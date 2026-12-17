@@ -20,7 +20,7 @@ def systemd(tmp_path, monkeypatch):
     monkeypatch.setattr(units.grp, "getgrgid", lambda gid: SimpleNamespace(gr_name={2222: "staff"}[gid]))
     run_real = subprocess.run
 
-    def run(argv, *, capture_output, text, timeout):
+    def run(argv, *, capture_output, text):
         box.calls.append(tuple(argv))
         stdout = ""
         if argv[:2] == ["sudo", "-n"]:
@@ -80,8 +80,10 @@ def test_render_units_quotes_the_account_and_checkout(systemd, tmp_path, monkeyp
         assert 'checkout with space%%$$\\"/scripts/oc.sh"' in rendered[name]
         assert str(snap) not in rendered[name]
         assert "@" not in rendered[name]
-    assert ' mem ingest\nTimeoutStartSec=840\n' in rendered[units.UNITS[0]]
-    assert ' mem claims run --no-wait\nTimeoutStartSec=600\n' in rendered[units.UNITS[2]]
+    assert " mem ingest\n" in rendered[units.UNITS[0]]
+    assert "\nTimeoutStartSec=3600\n" in rendered[units.UNITS[0]]
+    assert " mem claims run --no-wait\n" in rendered[units.UNITS[2]]
+    assert "\nTimeoutStartSec=3600\n" in rendered[units.UNITS[2]]
     assert "OnCalendar=*:13/15\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[0]]
     # Hourly at :30 UTC, beside the claims day (from 12:30 UTC) of the run's done-today check.
     assert "OnCalendar=*-*-* *:30:00 UTC\nPersistent=true\nAccuracySec=15s\n" in rendered[units.TIMERS[1]]
@@ -260,3 +262,133 @@ def test_nexus_files_use_only_the_injected_writer(nexus):
     assert [c[0] for c in calls] == ["seed"]
     assert [c[2]["part"] for c in calls] == ["readme"]
     assert repo.head() == head and repo.show("memory/README.md") is None
+
+
+def _write_mem_registry(path: Path, *, manager: str = "system", omit: tuple[str, ...] = ()) -> Path:
+    rows = []
+    for service, timer in units.UNIT_PAIRS:
+        if timer in omit:
+            continue
+        rows.append(
+            f'[[units]]\nunit = "{service}"\nowner_unit = "unit9"\n'
+            f'manager = "{manager}"\nclass = "timer_job"\n'
+            f'timer = "{timer}"\nhalt_class = "pause"\n'
+        )
+    path.write_text("\n".join(rows), encoding="utf-8")
+    return path
+
+
+def test_x12_registry_derives_user_manager_and_refuses_missing_or_mismatched(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(units.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(units.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="dev", pw_gid=2222, pw_dir=str(fake_home)))
+    monkeypatch.setattr(units.grp, "getgrgid", lambda gid: SimpleNamespace(gr_name="staff"))
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        assert "timeout" not in kwargs
+        calls.append(tuple(argv))
+        if argv[:3] == ["systemctl", "--user", "show"]:
+            stdout = "\n".join(
+                f"Id={name}\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\nNeedDaemonReload=no\n"
+                for name in argv[4:]
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    # Synthetic user-manager registry installs to ~/.config/systemd/user without sudo and uses systemctl --user.
+    user_reg = _write_mem_registry(tmp_path / "user.toml", manager="user")
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    assert units.install(Namespace(), {}, registry_path=user_reg) == 0
+    assert all((user_dir / name).is_file() for name in units.UNITS)
+    assert calls == [("systemctl", "--user", "daemon-reload")]
+    assert not any("enable" in cmd for cmd in calls)
+
+    calls.clear()
+    assert units.on(Namespace(), {}, registry_path=user_reg) == 0
+    assert units.off(Namespace(), {}, registry_path=user_reg) == 0
+    assert calls == [
+        ("systemctl", "--user", "enable", "--now", *units.TIMERS),
+        ("systemctl", "--user", "disable", "--now", *units.TIMERS),
+    ]
+
+    calls.clear()
+    data = units.status(Namespace(json=True), {}, registry_path=user_reg)
+    assert calls == [
+        ("systemctl", "--user", "show", "--property=Id,LoadState,UnitFileState,ActiveState,NeedDaemonReload", *units.UNITS)
+    ]
+    assert all(row["installed"] and row["matches"] for row in data["units"].values())
+
+    # Missing timer row refuses install and on before any write, reload, or enable.
+    calls.clear()
+    missing_dir = tmp_path / "missing-out"
+    missing_reg = _write_mem_registry(tmp_path / "missing.toml", omit=("oc-mem-claims.timer",))
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        units.install(Namespace(), {}, unit_dir=missing_dir, registry_path=missing_reg)
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        units.on(Namespace(), {}, unit_dir=missing_dir, registry_path=missing_reg)
+    assert not missing_dir.exists() and calls == []
+
+    # Target-dir mismatch (systemd/user against system registry) refuses before daemon-reload/enable.
+    sys_reg = _write_mem_registry(tmp_path / "sys.toml", manager="system")
+    bad_user_dir = tmp_path / "systemd" / "user"
+    bad_user_dir.mkdir(parents=True)
+    (bad_user_dir / units.TIMERS[0]).write_text("[Timer]\nOnCalendar=daily\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        units.on(Namespace(), {}, unit_dir=bad_user_dir, registry_path=sys_reg)
+    assert calls == []
+
+
+@pytest.mark.parametrize("manager", ["user", "system"])
+@pytest.mark.parametrize("copy_fails", [False, True], ids=["complete", "failed-copy"])
+def test_compaction_routes_stop_and_restart_through_registry(tmp_path, monkeypatch, manager, copy_fails):
+    """WO-5: real private compaction uses the unit owner's manager, including its restart on error."""
+    from memory import compact, store
+
+    registry = _write_mem_registry(tmp_path / "units.toml", manager=manager)
+    index = tmp_path / "index.sqlite3"
+    cfg = {"index_path": str(index), "state_dir": str(tmp_path / "state")}
+    db = store.open_index(index, cfg=cfg)
+    db.upsert_doc({"key": "h:private-dan-turn", "level": 1, "author": "dan", "kind": "turn",
+                   "event_ts": 1_796_803_200_000},
+                  [{"class": "said", "text": "Keep my memory."}])
+    db.commit()
+    db.close()
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        assert kwargs == {"capture_output": True, "text": True}
+        calls.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+    if copy_fails:
+        def fail_copy(*args, **kwargs):
+            raise ValueError("Private copy failure")
+        monkeypatch.setattr(compact, "build_copy", fail_copy)
+        with pytest.raises(ValueError, match="Private copy failure"):
+            compact.run(Namespace(copy=None), cfg, registry_path=registry)
+    else:
+        result = compact.run(Namespace(copy=None), cfg, registry_path=registry)
+        assert result["post_swap_integrity_check"] == ["ok"]
+        assert result["counts"]["docs"] == 1
+    prefix = ("systemctl", "--user") if manager == "user" else ("sudo", "-n", "systemctl")
+    assert calls == [(*prefix, "stop", *units.TIMERS), (*prefix, "start", *units.TIMERS)]
+
+
+def test_compaction_copy_proof_never_resolves_or_controls_timers(tmp_path, monkeypatch):
+    from memory import compact
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A copy proof must not resolve or control timers")
+    monkeypatch.setattr(units, "_resolve_managers", unexpected)
+    monkeypatch.setattr(units, "_run_systemctl", unexpected)
+    seen = []
+    monkeypatch.setattr(compact, "build_copy", lambda *args: seen.append(args) or {"copy": True})
+    source, target = tmp_path / "source", tmp_path / "target"
+    assert compact.run(Namespace(copy=str(source), output=str(target)), {}) == {"copy": True}
+    assert seen == [(source, target, {})]

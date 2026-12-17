@@ -1,221 +1,51 @@
-# Claude host core, read front door and health
+# Claude host core, Unix IPC dispatch, peer attestation, and restart store
 
 **Beacon tags:** `opc-host-core`, `opc-claude-host-sessions`.
-The session lifecycle is detailed in [opc-claude-host-sessions.md](opc-claude-host-sessions.md);
-persistence, Syncer durability and cross-runtime retention in
-[opc-host-store.md](opc-host-store.md).
-This is the existing implementation, not a proposed isolation design.
-Paths below are relative to `scripts/claude_headless/` unless stated otherwise.
+**Related diagrams:** [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`), [host store](opc-host-store.md) (`opc-host-store`), [host callers](opc-host-callers.md) (`opc-host-callers`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/claude_host.sh`, `scripts/claude_host.py`, `scripts/claude_headless/{host,host_start,launch,store,restart_record,restart,transfer,delete_guard,wire,channels,client,metrics}.py`, `scripts/claude_rig/host_main.py`, `config/field_ownership.toml`; includes Wave 30 Unit 3 H6 `af075771f` sealed one-shot writer and delete-guard denial notice). Seams `pending final changed-dependency check`: `retained seams [ap:OG7C7M]` and `B1 C3`.
 
-## Processes and ownership
+One local supervisor (`claude_host.sh` → `claude_host.py` → `claude_headless/host.py::Host`) owns native Claude Code and Antigravity child processes over a length-prefixed Unix domain socket (`wire.py`). Every managed session state lives in `engine.sqlite3` (`Room`), while `host.sqlite3` (`claude_headless/store.py`) holds strictly the two restart-lifecycle tables (`restart_record.py`).
+
+## 1. Host IPC front door, kernel peer attestation, and dispatch
 
 ```mermaid
-flowchart TB
-    CLI["CLI and App clients<br/>client.Client: fresh length-prefixed Unix connection"]
-    Socket["One owner-only Unix listener<br/>wire.read_packet and SO_PEERCRED"]
-    Door["claude-door<br/>frontdoor.door_main<br/>accepts beside the core; no Store"]
-    CoreAccept["Core FrontDoor.listen / take / route"]
-    Core["Host.connection → Host.dispatch<br/>one asyncio loop; sole host Store writer"]
-    Forker["reader.fork_parent<br/>forked before Host opens Store or starts threads<br/>fixed startup modules; owns child pidfds"]
-    Front["claude-reader<br/>reader._Reader<br/>queue, held callers, bounded fenced answers (FENCED_MAX=128)<br/>and nonblocking reply sender; stamps post-fence CorePage writer age (R8)"]
-    Query["Four claude-rq workers by default<br/>reader._WorkerProcess<br/>one interpreter and read-only connection each"]
-    Bulk["One claude-rbulk worker<br/>inventory by all; Neon changes from 0"]
-    Catalog["Committed Claude cards and catalog_meta<br/>cards.derive adds card_writer.claude_card as card1<br/>CARD_FORMAT 3: one background restage"]
-    Tick["reader.CorePage: one memfd, core writer<br/>tick_mono_ns, tick_wall_ms, ticks"]
-    DB["host.sqlite3<br/>Store records, receipts, controls and Neon events"]
-    Native["Resident Claude NativeSession tasks<br/>writer, stdout, stderr, exit and controls"]
-    Neon["Antigravity Runtime.dispatch<br/>mutations and native boundaries; stored reads only while the Reader is off"]
-    AgyReads["agy_reads.answer<br/>stored Neon reads: never writes, never computes a card;<br/>paged inventories and events; one large record whole"]
-    Sync["Optional Syncer thread<br/>durability barriers and channel tail"]
+flowchart LR
+    subgraph CALLERS["Same-UID Unix Socket Callers (client.py / wire.py)"]
+        CLI["oc_seat.py · oc_launch.py · oc_claude_restart.py<br/>oc_login_watch.py · oc_session_recover.py · oc_tripwire.py"]
+        APP["Manager App (:9911)<br/>claude_live.py · claude_accounts.py · note_writer.py (B1 C3 pending)"]
+        RIG["scripts/claude_rig/host_main.py<br/>isolated timing & store instrumentation harness"]
+    end
 
-    CLI --> Socket
-    Socket --> Door
-    Socket --> CoreAccept
-    Door -->|"reader_bound and ready route"| Front
-    Door -->|"Every other packet"| CoreAccept
-    CoreAccept -->|"Reader on and reader_bound"| Front
-    CoreAccept -->|"Core verb or Reader off"| Core
-    Front --> Query
-    Front --> Bulk
-    Query -->|"Short read snapshot"| Catalog
-    Query --> DB
-    Query -->|"method antigravity"| AgyReads
-    Bulk --> AgyReads
-    Neon -->|"stored reads, Reader off"| AgyReads
-    AgyReads --> DB
-    Bulk --> Catalog
-    Core -->|"serve creates; measure_loop_lag writes each wake"| Tick
-    Tick -.->|"descriptor handed at child spawn; unfenced age read in worker"| Query
-    Tick -.->|"post-fence age stamped on fenced card/changes release (R8)"| Front
-    Tick -.-> Bulk
-    Core --> Native
-    Core --> Neon
-    Core --> DB
-    DB -->|"record hook in the same transaction"| Catalog
-    Core --> Sync
-    Sync -.->|"published boundary releases fenced answers via fence_covered (R8)"| Front
-    Forker -.-> Door
-    Forker -.-> Front
-    Forker -.-> Query
-    Forker -.-> Bulk
+    subgraph AUTH["Host.connection (host.py:3034) · Kernel Boundary"]
+        CRED["SO_PEERCRED uid == os.getuid() (every connection)"]
+        PIDFD["SO_PEERPIDFD (option 77) -> engine.identity.attested_peer_unit<br/>refuses not_attested / act_not_listed before any store or spawn touch:<br/>- interrupt_all -> job:oc-tripwire ONLY<br/>- use_account -> role:primary | role:allocator | job:oc-login-watch<br/>- recovery=True resume -> job:oc-session-recover<br/>- attested_job_start=True launch -> declared job:* with scheduled_start|standing_recover"]
+    end
+
+    subgraph DISP["Host.dispatch (host.py:2958) · Surviving Verbs Only"]
+        V_CORE["health · launch (incl. H6 sealed one-shot writer)<br/>fork · resume · send · close_session (pidfd stop)<br/>kept CONTROL_VERBS (interrupt, effort; in-place model switch cut)"]
+        V_SYS["interrupt_all · use_account · account_status<br/>antigravity (Neon dispatch) · drain<br/>during host exit: ONLY health, close_session, antigravity close"]
+    end
+
+    subgraph SUB["Host Internals & Stores"]
+        LCH["launch.py (build_launch, prompt.md, output_tokens)<br/>channels.py (FIFO stdio, I-9 OS reads) · metrics.py"]
+        DG["delete_guard.py + host.py:873<br/>denies uncontained recursive delete -> I-3 attested notice (call_id) to role:desk"]
+        HDB[("host.sqlite3 (store.py · 2 restart tables only)<br/>restart_record.py · restart.py · transfer.py (C7 transfer)")]
+        EDB[("engine.sqlite3 (Store.write / Room)<br/>core sessions + F1 login_selection (accounts.commit_selection)")]
+    end
+
+    CLI & APP & RIG --> CRED --> PIDFD --> V_CORE & V_SYS
+    V_CORE --> LCH & DG
+    V_SYS --> HDB & EDB
+    LCH --> EDB
+    DG --> EDB
 ```
 
-There is no Projector and no `rows.sqlite3`: the Claude conversation row projection was retired with the
-conversation storage (`4b8caf967`, 2026-12-12; [Claude headless host](../claude-headless-host.md)), and
-`Store` unlinks a leftover `rows.sqlite3` at open.
+## 2. Host lifecycle, warm restart, and C7 transfer (`2a578068a`)
 
-The fork parent owns only its exact children; the core remains the native
-session owner. A Reader never launches or controls a native process.
-`reader.fork_parent`, `reader._Children`, `reader.ReaderLink` and
-`reader.read_host` establish these boundaries. `host_start.start_admission`
-and `Host.__init__` retain the host lock and startup operation identity.
-The Reader switch is stored in `catalog_meta.reader`, defaulting to off;
-`FrontDoor.route` also requires a serving Catalog for card-based verbs.
-An in-process Host without a fork parent has no Reader service.
-
-`Host.serve` creates `reader.CorePage` before starting the attached parts.
-Its descriptor reaches every Reader child, including the Reader front and any
-replacement child, through the fork parent's descriptor handoff.
-`Host.measure_loop_lag` writes the page at every one-second wake; it writes no
-store row. Unfenced answers stamp `writer.tick_age_ms` in the worker via shared
-`reader.decorate_writer`; fenced writer-age carriers (`session`, and
-`antigravity` `card`/`changes`/`select`/`list`, including unchanged held
-`changes` deadline answers) leave `writer` unstamped in the worker so the
-Reader front (`_Reader`, mapping `core_page_fd` read-only via `CorePage`)
-stamps post-fence `writer` via `decorate_writer` immediately after
-`syncer.fence_covered` releases the entry (part 1 R8). Host card writers are
-stalled above 10,000 ms; the `session_card` store-kind table also defines the
-engine's 30,000 ms bound. A Reader never asks or waits for the core to supply
-that age.
-
-Card answers carrying `card1` gain `writer` on the body and on `card1`.
-Every `changes` answer also carries top-level `writer`, including empty and
-held-deadline answers. The stored card remains unchanged. Filtered Neon
-`list` rows are state projections without `card1` and gain neither key;
-callers needing the lifecycle card read `card`. The stored-form adapters
-preserve answer-time age, so `session_card.phase` reads a stalled card
-`unknown`. Neon's `work_status` reads its `phase` directly from
-`session_card.phase(neon_card(...))` (H2).
-
-## Exact routing, not a generic read/write split
-
-`reader.reader_bound(packet)` is the one routing predicate, asked by
-`FrontDoor.route`, the door's `_Door._route` and the Reader's `_admit`: a
-method in `reader.READER_VERBS`, or `antigravity` with an operation in
-`reader.NEON_READER_OPERATIONS` or `context` without a `binding` (part 1 R4,
-[ap:NQ6Z23] §6). `CATALOG_VERBS` adds the Catalog's readiness:
-
-| Route with Reader on | Methods |
-|---|---|
-| Reader; Catalog must serve | `state`, `list`, `program_activity`, `session`, `live`, `inventory`, `changes`, `quota`, `seat_facts` |
-| Reader; no Catalog readiness dependency | `receipt`, `inputs`, `background_task_input`, `raw`, `raw_frames`, `incident`, `recoveries`, `quota_checks` |
-| Reader; stored Neon reads (`antigravity`) | `state`, `card`, filtered `list`, `changes`, `select`, `inputs`, `turn_reply`, `receipt`, `resolve`, `delivery`, and `context` without a `binding`: answered by `agy_reads.answer` on the worker's read-only connection; `changes` from 0 on the bulk worker |
-| Front door switch operation | `reader_switch` |
-| Core | Every other method, including `health` (with `lifecycle` and on-demand `lifecycle_memory`), `hold`, `release`, `close_input`, `control_receipt`, launch/resume/reconnect, Send/steer, controls, context reads, account and observer operations, forget/reinstate, the `sync_switch`, and every `antigravity` mutation or native boundary (`launch`, `send`, `close`, `hold`, `release`, `fork`, `resume`, `load`, `_hook`, `_hook_emitted`, `fork_call`, the bound `context`) |
-
-When the Reader is off, reads run in the core. While the Catalog is not
-serving, its methods stay on the core: questions return `questions_not_ready`,
-`list` and `program_activity` await the background build, and `state` can use
-the record path (`Host.dispatch`, `Host.catalog_built`).
-Reader failure after an eligible handoff returns `ReaderUnavailable`; there
-is no load-dependent fallback to the core. A handed-off connection permits
-one request only. `inventory by all` uses the separate bulk worker; other
-inventory selectors use ordinary query workers.
-
-With the Reader off, `Host.dispatch` awaits `Runtime.dispatch` for every
-`antigravity` operation, and its stored reads run `agy_reads.answer` on the core
-connection: the same function, so the same bytes, but on the loop. A Neon
-`receipt` or `state` the Reader answers takes the durability fence Claude's
-`receipt` takes (`syncer.reader_fence` in the worker, held in the Reader front
-until non-blocking `syncer.fence_covered` releases it; part 1 R8). Bounds are
-`agy_reads.answer`'s own: `limit` and the id lists at most 200
-(`limit_too_large`); `changes`, `select`, `list` and `delivery` apply the 1 MiB
-page rule (`agy_reads._page`, `PAGE_BYTES`) with at least one whole row. Continue
-by `next_after` or by `changes.version`, according to the operation. The old
-`events` and `export_original` reads are gone (`5e044929b`).
-An indivisible large row and a single-record answer travel whole. `resolve`
-uses a primary-key UUID range with `LIMIT 2`, not an inventory walk.
-Claude context and control operations remain
-core-owned because they can issue native controls or depend on live owner state.
-
-## What can hold the core, and what only waits
-
-`Host.connection` dispatches a request on the core and serializes its reply.
-An async wait releases the loop; synchronous Python, file operations, SQLite
-work and inline sync before the next await do not. There is no general
-per-verb CPU or wall-time deadline in `Host.dispatch`.
-
-| Work | Existing execution boundary and timing |
-|---|---|
-| Native frames | `NativeSession.stdout` → `frame` → `project`; state projection and its transaction execute on the core. Raw retention and inline durability can hold it. |
-| Neon methods | Stored operations use the Reader's `agy_reads.answer`, or the same function on the core while routing is off or unattached. Native boundaries still run their sequence synchronously; observer reconciliation runs in its worker process and applies version-checked frames on the core. |
-| Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` targets 12 ms of work inline or 6 ms in group mode; that is not a preemptive SQLite or commit deadline. |
-| Channel tail | `channels.tail_tick` checks resident readers every 50 ms in inline mode. Group mode uses the Syncer thread's tail and read coalescing instead. |
-| Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` drives `close_task.release_tick` on both runtimes, `Host.maintain_working_store`, bounded Neon backfill/observer ticks, and `collector.Collector.tick()` (card-change and deadline judgements over Claude and Neon, capped at 16 judgements/tick and 4 closes in flight, zero observing calls; no 180 s sweep). Card computation belongs to the separate publisher. |
-| Control-store maintenance | `Host.maintain_working_store` (the name outlived the working store) runs one cooperative pass of at most `ROW_SLICE_MS` (20 ms) per 1 s `lifecycle_tick` on the core loop, skipped while stopping or already running: bounded Neon closure steps (`closure_slice`), forgotten observations, finished-recovery expiry and control TTL steps (`maintain_once_slices`), then the adaptive, write-quiet freelist page reclaim (`_reclaim_working_store_step`). No conversation table or Projector is consulted. The SQLite slices remain synchronous on the core thread. |
-| Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `store.FORGET_TABLES` (`receipts`, `controls`, `recoveries`, `results`, `stream_ends`, `workflowy_invocations`, `background_task_inputs`, `escalations`; observations by owner; `NEON_FORGET_TABLES` for Neon) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. No transaction crosses a yield; individual database work is still synchronous. |
-| Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot and return their fence immediately to the Reader front, which holds fenced answers (bounded by `FENCED_MAX`) until `syncer.fence_covered` releases them (part 1 R8). See [opc-host-store.md](opc-host-store.md) and the host manual. |
-
-These are code budgets and cadences, not measured latency guarantees.
-External observations must name the answering host's startup commit and their
-measurement interval; current source alone cannot assign a duration to a verb.
-
-## Reader queues, holds and release
-
-`reader._Reader` has a 256-waiting-request queue, four query workers by
-default and one bulk worker. Each worker runs the same read implementation
-in a short read-only transaction and ends the snapshot before sending.
-`reader.StatementBudget` cuts each SQLite statement after 7 million VM
-steps, the configured approximation of 200 ms of database work; it does not
-preempt arbitrary Python, raw-file reads or JSON encoding.
-
-Held `since`/`wait` requests (`session` and `changes`, `catalog/waits.py:HOLDS`)
-live in the front, not in occupied workers. Its `PRAGMA data_version` watcher runs every 20 ms,
-rechecks are scheduled at most 20 times per second, `wait` is at most 60 s,
-and at most 1,024 callers are held (`catalog/waits.py:hold_terms`,
-`hold_ready`; `reader._Reader`, `_Wake`). A Neon `changes` with `hold_ms`
-(at most 30 s) is held the same way: one look, a wake on registration, a
-re-query on each `data_version` wake (`agy_reads.changed_since`), and its last
-query's answer at `hold_ms`. Host IPC `subscribe` is retired (`36a7de3ac`). `reader.ChildLink._from_child`
-reads with `recvmsg(65536)` and fail the link visibly on `MSG_TRUNC` or
-malformed packets. An abandoned sender is dropped
-after 30 s. A query unanswered for 30 s loses that caller; this is not an
-execution kill. Ended children use individual restart backoff of 1–30 s.
-Startup waits at most 5 s for Reader readiness,
-then the host serves regardless. The door waits at most 1 s for an incomplete
-first packet before handing it to the core.
-
-Under group sync, receipt-bearing reads capture their durability fence inside
-the read snapshot (`syncer.reader_fence`) and return immediately to the Reader
-front so the query worker stays free for unrelated reads (part 1 R8). The front
-holds fenced answers in its own set beside held callers (outside `HELD_MAX`,
-bounded by `FENCED_MAX=128`, answering `busy` on overflow without reporting an
-admission; no timer releases a fenced answer; disconnects drop and decrement
-`fenced`; reported in `health.reader.fenced` with count and oldest age). On
-each wake and every 1 ms while any fenced answer is held, one shared
-`syncer.fence_covered` check reads the 128-byte published boundary (plus `-shm`
-only while any fence position is unknown, and `meta.sync_run` at most every
-50 ms with zero busy timeout on the watcher connection). Neon answers use that
-same fence: an unwritten receipt, or a state/card/inventory row carrying a
-pending input, waits in the front for the round; held `changes` whose re-query
-is fenced moves from `held` to `fenced` and counts once.
-
-At core EOF the fork parent kills its exact door children immediately, gives
-its other exact children 2 s to end, then reaps them; it never signals a native
-session (`reader._Children.end_with_core`). Native sessions and their retained
-channels have a different lifetime.
-
-## Health is several different observations
-
-| Source | What it measures, and what it does not |
-|---|---|
-| `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes, per method (`verbs`), per operation (`verbs_by_operation`) and per caller label (`verbs_by_caller`; P1 [ap:NQ6Z23] §5.2). It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
-| `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb/operation/caller and peer-pid attribution and busy fraction. It is not a complete end-to-end request trace. |
-| `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. Each wake also writes the memory-only `CorePage` that Readers use for card writer age. |
-| `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/fenced/running/sending work (`health.reader.fenced` count, peak and oldest age), process RSS/CPU, door `to_core` / `to_reader`, stage histograms, and the Reader's answers per operation and per caller (`health.reader.verbs_by_operation`, `verbs_by_caller`: the core's fields and keys, every front since the core started; a held request is timed from its last look). These calls do not enter the core verb timer. |
-| `call_timing.CallTimings.observe` | Native model-call send/first-token/last-token clocks, with late-read qualification. This is not the host IPC latency meter. |
-| `collector.Collector.health` / `measure_lifecycle_memory` | `health.lifecycle` summarizes resident counts by class, `past_grace` (`count`, `by_class`, `without_item`), `causes_open`, `oldest_cause_age_s`, `closes_in_flight`, `close_stuck`, `defunct_children`, `deadlines` and `judged_last_minute` from the collector's in-memory index with zero store reads; `health` with `lifecycle_memory: true` computes `/proc/*/smaps_rollup` RSS/PSS per class and over past-grace sessions in a worker thread. |
-| `metrics.render`, `render_reader`; `scripts/oc_claude.py:main` | `oc.sh claude health` presents the above counters; `--json` retains the underlying fields. Health capability flags do not certify native work, collection or feature acceptance. |
-
-The stage clocks start when the front door takes a request, not when a client
-first attempts to connect. Add client timing to measure that missing interval.
+| Component | Source path | Verified contract |
+|---|---|---|
+| Startup & env | `claude_headless/host_start.py`, `claude_host.sh` | Re-execs published snapshot; `clean_host_env` + `service_env.service_environment('claude-host')` (`--env-built`). |
+| Peer attestation | `host.py::connection`, `host.py::dispatch` | Rejects caller-supplied `attested_peer`, `auto_initialize`, and IPC resume `cwd`/`system_prompt`; attests privileged unit peers solely via `SO_PEERPIDFD`. |
+| Sealed one-shot writer | `host.py` (`one_shot_future`), `launch.py` (`output_tokens`) | Merged in Wave 30 H6 (`af075771f`); single-source `writer_result` and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` forwarding. |
+| Delete guard | `claude_headless/delete_guard.py`, `host.py` | Enforces scratch/temp/worktree containment; emits I-3 attested denial notice with `call_id` to `role:desk` without overturning the denial. |
+| Restart & C7 transfer | `store.py`, `restart_record.py`, `restart.py`, `transfer.py` | `host.sqlite3` holds strictly restart-operation tables (`drop_legacy_tables`); `transfer_host_at_c7` maps live legacy Claude/Neon rows into `engine.sqlite3` at C7 step 8. |

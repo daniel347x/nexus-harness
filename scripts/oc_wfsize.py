@@ -2,9 +2,14 @@
 """Nightly Workflowy text sizes and the relay's read-only retained-root report.
 
 Text sizes come from the daemon's manifest-named disk cache, without a daemon
-request or refresh. The scheduled child also calls the existing relay report,
-which reads program metadata but never writes Workflowy or deletes relay roots.
-Bare invocation is a dry size measurement; only --scheduled changes local state.
+request or refresh. Program roots are identified strictly from Room.programs()
+(and kind/lifecycle/pause from Room.program / Room.program_kind) — zero #prog-root
+regexes, zero root-note state scraping, zero legacy archive-schedule coupling,
+and zero per-call timeouts.
+
+Bare invocation is a dry size measurement; --scheduled runs the nightly
+oc-wfsize.service accounting, 30-night prune (KEEP_NIGHTS = 30), and act-2
+Mail notice (job:oc-wfsize).
 """
 from __future__ import annotations
 
@@ -20,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -33,43 +39,43 @@ KEEP_NIGHTS = 30
 UTC = timezone.utc
 HERE = Path(__file__).resolve().parent
 LAUNCHER = HERE / "oc.sh"
+MANAGER_SESSIONS_DOCK = "adee3c89-5cf4-4c77-8887-a7c08b28f5cf"
 INBOX_LOG = re.compile(r"^📜\s*Inbox log\s*·\s*\d{4}-\d{2}-\d{2}(?:\s+#\S+)*$")
 NIGHT_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.(?:json\.gz|json|txt)$")
-# This is oc_steer.ARCHIVE_CAP, reused by the archive notice transport. Leave
-# room for its label and evidence pointer; overflow is explicitly named, not cropped.
 MESSAGE_BUDGET = 190_000
 
 
-def state_dir():
+def state_dir() -> Path:
     return Path.home() / ".local/state/opencode-companion/workflowy-size"
 
 
-def plain(value):
+def plain(value: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]*>", "", value)).split())
 
 
-def title(row):
+def title(row: dict[str, Any]) -> str:
     return row.get("name", row.get("nm", ""))
 
 
-def handle(key, name):
+def handle(key: str, name: str) -> str:
     """The node's own leading AP in its canonical spelling, else its short handle."""
     import anchor_ids
+
     found = anchor_ids.leading_ap(plain(name))
     return f"[ap:{found[1].upper()}]" if found else key[:8]
 
 
-def at(value):
+def at(value: Any) -> datetime:
     if isinstance(value, (float, int)):
         return datetime.fromtimestamp(value, UTC)
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(UTC)
 
 
-def stamp(value):
+def stamp(value: Any) -> str:
     return at(value).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def write_json(path, value):
+def write_json(path: Path, value: Any) -> None:
     """Atomic local state/report publication; gzip maps, never names or notes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
@@ -82,25 +88,95 @@ def write_json(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
-def read_json(path):
+def read_json(path: Path) -> Any:
     raw = path.read_bytes()
     return json.loads(gzip.decompress(raw) if path.name.endswith(".gz") else raw)
+
+
+def _cap_line(omitted: int, *, flag: str = "--all", noun: str = "") -> str | None:
+    if omitted <= 0:
+        return None
+    noun_text = (noun or "").strip()
+    flag_text = (flag or "").strip()
+    head = f"+{omitted} more {noun_text}" if noun_text else f"+{omitted} more"
+    return f"{head} · {flag_text}" if flag_text else head
+
+
+def _cap_list(items, limit: int | None, *, flag: str = "--all", noun: str = ""):
+    rows = list(items)
+    if limit is None or len(rows) <= limit:
+        return rows, None
+    shown = [] if limit == 0 else rows[:limit]
+    return shown, _cap_line(len(rows) - len(shown), flag=flag, noun=noun)
+
+
+def _room_programs_by_ap(room: Any = None) -> dict[str, dict[str, Any]]:
+    """Read every program row from Room.programs(include_sealed=True, live=False), keyed by uppercase AP core."""
+    import anchor_ids
+    from engine.room import Room
+
+    owned = room is None
+    active = Room.open() if owned else room
+    try:
+        by_core: dict[str, dict[str, Any]] = {}
+        cursor: str | None = None
+        seen: set[str] = set()
+        while True:
+            ans = active.programs(include_sealed=True, live=False, limit=100, cursor=cursor)
+            if not isinstance(ans, dict) or not ans.get("ok") or ans.get("error"):
+                err = ans.get("error") if isinstance(ans, dict) else ans
+                raise RuntimeError(f"Room.programs failed: {err}")
+            items = ans.get("items")
+            if not isinstance(items, list):
+                raise RuntimeError(f"Room.programs returned non-list items: {type(items).__name__}")
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                pid = row.get("id")
+                if not isinstance(pid, str):
+                    raise RuntimeError(f"Room.programs returned malformed program id: {pid!r}")
+                match = anchor_ids.leading_ap(pid)
+                if match is None:
+                    raise RuntimeError(f"Room.programs returned non-AP program id: {pid!r}")
+                core = match[1].upper()
+                kind_val = row.get("kind")
+                if kind_val is None and hasattr(active, "program_kind"):
+                    pk_ans = active.program_kind(pid)
+                    if isinstance(pk_ans, dict) and pk_ans.get("ok"):
+                        kind_val = (pk_ans.get("data") or {}).get("kind")
+                by_core[core] = {
+                    "id": pid,
+                    "kind": kind_val if kind_val is not None else "not recorded",
+                    "lifecycle": row.get("lifecycle") if row.get("lifecycle") is not None else "not recorded",
+                    "paused_until": row.get("paused_until"),
+                    "pause": row.get("paused_until") is not None,
+                    "shows": row.get("shows"),
+                }
+            nxt = ans.get("next_cursor") if ans.get("has_more") else None
+            if not nxt or nxt in seen:
+                break
+            seen.add(nxt)
+            cursor = nxt
+        return by_core
+    finally:
+        if owned:
+            active.store.close()
 
 
 # @beacon[
 #   id=oc-wfsize@measure_records,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Count exact UTF-8 name plus note bytes including completed nodes. Assign nearest-program ownership without double counting nested programs, with the program-root tag read from record_kinds (never a literal), and retain pure seal-reader root facts plus Manager Session block sizes for the census. No cards live status requests or note payloads are retained.,
+#   comment=Count exact UTF-8 name plus note bytes including completed nodes. Identify program roots strictly from Room.programs() (and kind/lifecycle/pause from Room) without double counting nested programs, and retain Manager Session block sizes for display; zero #prog-root tag regexes or root-note parse_root scrapes.,
 # ]
-def measure_records(nodes):
-    """Linear byte accounting and pure root facts; no card reads, runtime probes or retained note bodies."""
-    from oc_seal_status import parse_root
-    from record_kinds import program_root_tag
-    program_root = re.compile(rf"(?:^|\s)#{re.escape(program_root_tag())}(?:\s|$)")
+def measure_records(nodes, *, room: Any = None):
+    """Linear byte accounting using Room.programs() for program roots; no tag/note scrapes or runtime probes."""
+    import anchor_ids
+
+    room_progs = _room_programs_by_ap(room=room)
     rows = {row["id"]: row for row in nodes}
-    sizes = {}
-    programs = {}
+    sizes: dict[str, int] = {}
+    programs: dict[str, dict[str, Any]] = {}
     for key, row in rows.items():
         name, note = title(row), row.get("note", row.get("no", ""))
         if note is None:
@@ -108,15 +184,19 @@ def measure_records(nodes):
         if not isinstance(name, str) or not isinstance(note, str):
             raise ValueError(f"Node {key} has a non-text name or note")
         sizes[key] = len(name.encode("utf-8")) + len(note.encode("utf-8"))
-        if program_root.search(plain(name)):
-            parsed = parse_root(note)
-            quick = parsed.get("quick_state")
-            facts = {k: parsed.get(k) for k in ("program", "kind", "pointer")}
-            facts.update(quick_state={"state": quick.get("state")} if quick else None,
-                         pause=bool(parsed.get("pause")))
-            programs[key] = {"id": key, "handle": handle(key, name), "title": plain(name), "bytes": 0, "nodes": 0,
-                             "seal_facts": facts}
-    owners = {}
+        match = anchor_ids.leading_ap(plain(name))
+        core = match[1].upper() if match is not None else None
+        if core is not None and core in room_progs:
+            facts = room_progs[core]
+            programs[key] = {
+                "id": key,
+                "handle": facts["id"],
+                "title": plain(name),
+                "bytes": 0,
+                "nodes": 0,
+                "room_facts": facts,
+            }
+    owners: dict[str, str | None] = {}
     for key in rows:
         chain, active, current = [], set(), key
         while current in rows and current not in owners and current not in active:
@@ -128,42 +208,49 @@ def measure_records(nodes):
             if item in programs:
                 owner = item
             owners[item] = owner
-    identities = {}
-    families = {}
+    identities: dict[str, dict[str, Any]] = {}
+    families: dict[str, str] = {}
     for key, row in rows.items():
         owner = owners[key]
         name = plain(title(row))
-        identities[key] = {"id": key, "handle": handle(key, name), "title": name,
-                           "program": programs[owner]["handle"] if owner else None,
-                           "program_title": programs[owner]["title"] if owner else "outside a program",
-                           "bytes": sizes[key]}
+        identities[key] = {
+            "id": key,
+            "handle": handle(key, name),
+            "title": name,
+            "program": programs[owner]["handle"] if owner else None,
+            "program_title": programs[owner]["title"] if owner else "outside a program",
+            "bytes": sizes[key],
+        }
         if owner:
             programs[owner]["bytes"] += sizes[key]
             programs[owner]["nodes"] += 1
-        # Only this exact known daily series is grouped; unrelated dated pages
-        # and other parents remain distinct writers.
         without_ap = re.sub(r"^\[ap:[A-Za-z0-9]+\]\s*", "", name)
         if INBOX_LOG.fullmatch(without_ap):
             families[key] = "inbox-log:" + str(row.get("parent_id"))
-    return {"nodes": sizes, "programs": programs, "identities": identities, "families": families,
-            "manager_sessions": manager_session_blocks(rows, sizes),
-            "text_bytes": sum(sizes.values()), "node_count": len(rows)}
+    return {
+        "nodes": sizes,
+        "programs": programs,
+        "identities": identities,
+        "families": families,
+        "manager_sessions": manager_session_blocks(rows, sizes),
+        "text_bytes": sum(sizes.values()),
+        "node_count": len(rows),
+    }
 
 
 # @beacon[
 #   id=oc-wfsize@manager_session_blocks,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Measure each session Dock or containing block directly beneath Manager Sessions from the same UTF-8 node sizes. Reuse carry_forward's session-title reader and report each block's newest session number; the census compares it with the current primary. No program or session is moved or marked.,
+#   comment=Measure each session Dock or containing block directly beneath Manager Sessions from the same UTF-8 node sizes using oc_archive_inventory.title and manager_session_ids.extract_from_dock_name for display only.,
 # ]
 def manager_session_blocks(rows, sizes):
-    """A disjoint block inventory, not a second definition of which sessions may be archived."""
-    import manager_session_ids
-    from oc_common import MANAGER_SESSIONS_DOCK
-    from oc_archive_inventory import title as archive_title
+    """A disjoint display-only block inventory beneath Manager Sessions."""
     if MANAGER_SESSIONS_DOCK not in rows:
         return []
-    owners = {MANAGER_SESSIONS_DOCK: None}
+    import manager_session_ids
+    from oc_archive_inventory import title as archive_title
+    owners: dict[str, str | None] = {MANAGER_SESSIONS_DOCK: None}
     for key in rows:
         chain, active, current = [], set(), key
         while current in rows and current not in owners and current not in active:
@@ -175,14 +262,16 @@ def manager_session_blocks(rows, sizes):
             if rows[item].get("parent_id") == MANAGER_SESSIONS_DOCK:
                 owner = item
             owners[item] = owner
-    blocks = {}
+    blocks: dict[str, dict[str, Any]] = {}
     for key, row in rows.items():
         owner = owners.get(key)
         if owner is None:
             continue
         name = plain(title(rows[owner]))
-        block = blocks.setdefault(owner, {"id": owner, "handle": handle(owner, name), "title": name,
-                                          "bytes": 0, "newest_session": None})
+        block = blocks.setdefault(
+            owner,
+            {"id": owner, "handle": handle(owner, name), "title": name, "bytes": 0, "newest_session": None},
+        )
         block["bytes"] += sizes[key]
         if session := manager_session_ids.extract_from_dock_name(archive_title(row)):
             block["newest_session"] = max(block["newest_session"] or 0, session.ordinal)
@@ -193,48 +282,55 @@ def manager_session_blocks(rows, sizes):
 #   id=oc-wfsize@measure,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Reuse oc_archive.measure_cache by import for the authoritative manifest path and epoch check. Count text bytes from that same parse, retry the reader once on a vanished snapshot, and record snapshot provenance without replaying journals or contacting the daemon.,
+#   comment=Reuse oc_archive.measure_cache for the manifest path and epoch check, count text bytes with Room.programs() program ownership, and retry once on a vanished snapshot without contacting the daemon.,
 # ]
-def measure(runtime=None):
+def measure(runtime=None, *, room: Any = None):
     import oc_archive
 
     runtime = runtime if runtime is not None else oc_archive.runtime_path()
-    cache = oc_archive.measure_cache(runtime, include_nodes=True)
+    cache = oc_archive.measure_cache(runtime, include_nodes=True, room=room)
     if cache["status"] in ("missing", "changed_during_read") and cache["source"].get("snapshot"):
-        cache = oc_archive.measure_cache(runtime, include_nodes=True)
+        cache = oc_archive.measure_cache(runtime, include_nodes=True, room=room)
     if "node_records" not in cache:
         raise ValueError(f"Cache {cache['status']}: {cache.get('detail')}")
-    result = measure_records(cache.pop("node_records"))
-    result.update(snapshot_timestamp=stamp(cache["snapshot_timestamp"]), epoch_number=cache["epoch_number"],
-                  snapshot_path=cache["source"]["snapshot"], cache_file_bytes=cache["file_bytes"],
-                  manifest_updated_at=cache["manifest_updated_at"])
+    result = measure_records(cache.pop("node_records"), room=room)
+    result.update(
+        snapshot_timestamp=stamp(cache["snapshot_timestamp"]),
+        epoch_number=cache["epoch_number"],
+        snapshot_path=cache["source"]["snapshot"],
+        cache_file_bytes=cache["file_bytes"],
+        manifest_updated_at=cache["manifest_updated_at"],
+    )
     return result
 
 
-def identity_line(row):
-    program = (f"{row['program']} {row['program_title']}" if row.get("program") else "outside a program")
+def identity_line(row: dict[str, Any]) -> str:
+    program = f"{row['program']} {row['program_title']}" if row.get("program") else "outside a program"
     return f"{row['handle']} {row['title']} · {row['bytes']:,} bytes · program {program}"
 
 
-def compact_measurement(current):
+def compact_measurement(current: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in current.items() if k not in ("identities", "families")}
 
 
-def measurement_identity(current):
+def measurement_identity(current: dict[str, Any]) -> dict[str, Any]:
     """The named base and its total, without another copy of its node map."""
     return {k: current[k] for k in ("snapshot_path", "snapshot_timestamp", "epoch_number", "text_bytes", "node_count")}
 
 
-def first_report(current):
+def first_report(current: dict[str, Any]) -> dict[str, Any]:
     """Small human-readable dry-run evidence; no full node table or payload."""
     big = sorted(current["identities"].values(), key=lambda row: (-row["bytes"], row["id"]))
-    return {**{k: v for k, v in current.items() if k not in ("nodes", "identities", "families", "programs")},
-            "budget_bytes": BUDGET, "over_budget_bytes": current["text_bytes"] - BUDGET,
-            "budget_multiple": current["text_bytes"] / BUDGET,
-            "nodes_at_least_100_kib": sum(n >= NODE_STEP for n in current["nodes"].values()),
-            "nodes_at_least_256_kib": sum(n >= 256 * KIB for n in current["nodes"].values()),
-            "largest_nodes": big[:10],
-            "largest_programs": sorted(current["programs"].values(), key=lambda row: (-row["bytes"], row["id"]))[:10]}
+    return {
+        **{k: v for k, v in current.items() if k not in ("nodes", "identities", "families", "programs")},
+        "budget_bytes": BUDGET,
+        "over_budget_bytes": current["text_bytes"] - BUDGET,
+        "budget_multiple": current["text_bytes"] / BUDGET,
+        "nodes_at_least_100_kib": sum(n >= NODE_STEP for n in current["nodes"].values()),
+        "nodes_at_least_256_kib": sum(n >= 256 * KIB for n in current["nodes"].values()),
+        "largest_nodes": big[:10],
+        "largest_programs": sorted(current["programs"].values(), key=lambda row: (-row["bytes"], row["id"]))[:10],
+    }
 
 
 # @beacon[
@@ -251,21 +347,36 @@ def compare(current, previous, now, *, rebaseline_reason=None):
     day = now.date().isoformat()
     old = (previous["base"] if previous.get("day") == day else previous["measurement"]) if previous else None
     same = old is not None and (old["snapshot_path"], old["epoch_number"], old["snapshot_timestamp"]) == (
-        current["snapshot_path"], current["epoch_number"], current["snapshot_timestamp"])
+        current["snapshot_path"],
+        current["epoch_number"],
+        current["snapshot_timestamp"],
+    )
     anchors = dict(previous.get("anchors", {})) if previous else {}
     family_state = dict(previous.get("family_state", {})) if previous else {}
-    # Drop dead node anchors; daily family records remain only while their parent
-    # exists. History retention is independent of this small current noise state.
     anchors = {key: size for key, size in anchors.items() if key in current["nodes"]}
-    family_state = {key: value for key, value in family_state.items()
-                    if key.removeprefix("inbox-log:") in current["nodes"]}
-    report = {**first_report(current), "measured_at": stamp(now), "baseline": baseline, "same_snapshot": same,
-              "base": measurement_identity(old or current), "rebaseline": bool(rebaseline_reason),
-              "rebaseline_reason": rebaseline_reason,
-              "programs": list(current["programs"].values()),
-              "since": old["snapshot_timestamp"] if old else None, "interval_days": None,
-              "net_bytes": None, "added_bytes": None, "removed_bytes": None, "alerts": [],
-              "program_growth": [], "growth_sources": [], "repeat_nodes": 0, "repeat_bytes": 0}
+    family_state = {
+        key: value for key, value in family_state.items() if key.removeprefix("inbox-log:") in current["nodes"]
+    }
+    report = {
+        **first_report(current),
+        "measured_at": stamp(now),
+        "baseline": baseline,
+        "same_snapshot": same,
+        "base": measurement_identity(old or current),
+        "rebaseline": bool(rebaseline_reason),
+        "rebaseline_reason": rebaseline_reason,
+        "programs": list(current["programs"].values()),
+        "since": old["snapshot_timestamp"] if old else None,
+        "interval_days": None,
+        "net_bytes": None,
+        "added_bytes": None,
+        "removed_bytes": None,
+        "alerts": [],
+        "program_growth": [],
+        "growth_sources": [],
+        "repeat_nodes": 0,
+        "repeat_bytes": 0,
+    }
     if baseline:
         anchors = {key: size for key, size in current["nodes"].items() if size >= NODE_STEP}
         for key, family in current["families"].items():
@@ -287,9 +398,15 @@ def compare(current, previous, now, *, rebaseline_reason=None):
             size, before = row["bytes"], old["nodes"].get(key, 0)
             if not delta or size < NODE_STEP:
                 continue
-            reason = ("new node" if key not in old["nodes"] else f"first {NODE_STEP // KIB} KiB crossing" if before < NODE_STEP
-                      else f"another {NODE_STEP // KIB} KiB of growth"
-                      if size - anchors.get(key, before) >= NODE_STEP else None)
+            reason = (
+                "new node"
+                if key not in old["nodes"]
+                else f"first {NODE_STEP // KIB} KiB crossing"
+                if before < NODE_STEP
+                else f"another {NODE_STEP // KIB} KiB of growth"
+                if size - anchors.get(key, before) >= NODE_STEP
+                else None
+            )
             family = current["families"].get(key)
             if family:
                 entry = family_state.get(family, {"announced": False, "bytes": 0})
@@ -314,22 +431,34 @@ def compare(current, previous, now, *, rebaseline_reason=None):
             if added > PROGRAM_STEP:
                 report["alerts"].append({"kind": "program", "reason": "program additions exceed 1 MB", **row})
         if report["added_bytes"] > DOCUMENT_STEP:
-            report["alerts"].insert(0, {"kind": "document", "reason": "document additions exceed 2 MB",
-                                       "bytes": current["text_bytes"], "added_bytes": report["added_bytes"]})
-    # Small daily growth must accumulate from the baseline/last alert, not from
-    # last night. Keep an anchor for a newly large node even on an unchanged run.
+            report["alerts"].insert(
+                0,
+                {
+                    "kind": "document",
+                    "reason": "document additions exceed 2 MB",
+                    "bytes": current["text_bytes"],
+                    "added_bytes": report["added_bytes"],
+                },
+            )
     for key, size in current["nodes"].items():
         if size >= NODE_STEP:
             anchors.setdefault(key, size)
-    return report, {"day": day, "base": compact_measurement(old or current),
-                    "measurement": compact_measurement(current), "anchors": anchors, "family_state": family_state}
+    return report, {
+        "day": day,
+        "base": compact_measurement(old or current),
+        "measurement": compact_measurement(current),
+        "anchors": anchors,
+        "family_state": family_state,
+    }
 
 
-def budget_line(report):
+def budget_line(report: dict[str, Any]) -> str:
     size = report["text_bytes"]
     excess = size - BUDGET
-    line = (f"Workflowy: {size / MB:.1f} MB of text against a 50 MB budget ({size / BUDGET:.2f}×; "
-            + (f"{excess / MB:.1f} MB over budget)" if excess > 0 else f"{-excess / MB:.1f} MB under budget)"))
+    line = (
+        f"Workflowy: {size / MB:.1f} MB of text against a 50 MB budget ({size / BUDGET:.2f}×; "
+        + (f"{excess / MB:.1f} MB over budget)" if excess > 0 else f"{-excess / MB:.1f} MB under budget)")
+    )
     if report.get("rebaseline"):
         line += f" · rebaseline: {report['rebaseline_reason']}; no joined growth comparison"
     elif report.get("same_snapshot"):
@@ -337,9 +466,10 @@ def budget_line(report):
     elif report.get("baseline"):
         line += " · baseline, no growth comparison yet"
     elif report.get("net_bytes") is not None:
-        line += (f" · net {report['net_bytes'] / MB:+.2f} MB, additions +{report['added_bytes'] / MB:.2f} MB,"
-                 f" removed {report['removed_bytes'] / MB:.2f} MB"
-                 f" since {report['since']}")
+        line += (
+            f" · net {report['net_bytes'] / MB:+.2f} MB, additions +{report['added_bytes'] / MB:.2f} MB,"
+            f" removed {report['removed_bytes'] / MB:.2f} MB since {report['since']}"
+        )
     line += f" · snapshot {report['snapshot_timestamp']}"
     if report.get("repeat_bytes"):
         line += f" · known inbox logs +{report['repeat_bytes'] / MB:.2f} MB (summary only)"
@@ -349,55 +479,69 @@ def budget_line(report):
     return line
 
 
-def report_text(report, report_path):
+def report_text(report: dict[str, Any], report_path: Path) -> str:
     lines = [budget_line(report)]
     if base := report.get("base"):
-        lines.append(f"Comparison base: {base['snapshot_path']} · epoch {base['epoch_number']} · "
-                     f"snapshot {base['snapshot_timestamp']} · total {base['text_bytes']:,} bytes. "
-                     f"Current total: {report['text_bytes']:,} bytes.")
+        lines.append(
+            f"Comparison base: {base['snapshot_path']} · epoch {base['epoch_number']} · "
+            f"snapshot {base['snapshot_timestamp']} · total {base['text_bytes']:,} bytes. "
+            f"Current total: {report['text_bytes']:,} bytes."
+        )
     if report.get("same_snapshot"):
         lines.append("No growth claim is made from the same snapshot.")
     if report.get("interval_days") is not None:
         days = report["interval_days"]
-        lines.append(f"Snapshot interval: {days:.2f} days. Additions {report['added_bytes']:,} bytes; "
-                     f"net {report['net_bytes']:+,} bytes; removed or shrunk {report['removed_bytes']:,} bytes.")
+        lines.append(
+            f"Snapshot interval: {days:.2f} days. Additions {report['added_bytes']:,} bytes; "
+            f"net {report['net_bytes']:+,} bytes; removed or shrunk {report['removed_bytes']:,} bytes."
+        )
         if days > 1.5:
-            lines.append("Gap: apply the one-day thresholds to the whole interval, not its daily average; "
-                         "the peak day is unknown.")
-    # All contributing programs precede node details, not just the largest three.
+            lines.append(
+                "Gap: apply the one-day thresholds to the whole interval, not its daily average; "
+                "the peak day is unknown."
+            )
     for row in sorted(report.get("program_growth", []), key=lambda r: (-r["added_bytes"], r["id"])):
-        lines.append(f"Program {row['handle']} {row['title']} · {row['bytes']:,} bytes total · "
-                     f"additions +{row['added_bytes']:,} bytes · net {row['net_bytes']:+,} bytes")
+        lines.append(
+            f"Program {row['handle']} {row['title']} · {row['bytes']:,} bytes total · "
+            f"additions +{row['added_bytes']:,} bytes · net {row['net_bytes']:+,} bytes"
+        )
     for row in report.get("alerts", []):
         if row["kind"] == "node":
             lines.append(f"{row['reason']}: {identity_line(row)} · additions +{row['added_bytes']:,} bytes")
         elif row["kind"] == "document":
-            lines.append(f"Document additions exceed 2 MB: +{row['added_bytes']:,} bytes; "
-                         f"{row['bytes']:,} bytes total.")
+            lines.append(
+                f"Document additions exceed 2 MB: +{row['added_bytes']:,} bytes; " f"{row['bytes']:,} bytes total."
+            )
         else:
-            lines.append(f"Program additions exceed 1 MB: {row['handle']} {row['title']} · "
-                         f"+{row['added_bytes']:,} bytes; {row['bytes']:,} bytes total.")
+            lines.append(
+                f"Program additions exceed 1 MB: {row['handle']} {row['title']} · "
+                f"+{row['added_bytes']:,} bytes; {row['bytes']:,} bytes total."
+            )
     if any(row["kind"] in ("document", "program") for row in report.get("alerts", [])):
         named = {row["id"] for row in report["alerts"] if row["kind"] == "node"}
         for row in sorted(report.get("growth_sources", []), key=lambda r: (-r["added_bytes"], r["id"])):
             if row["id"] not in named:
                 lines.append(f"Addition source: {identity_line(row)} · additions +{row['added_bytes']:,} bytes")
     if report.get("repeat_bytes"):
-        lines.append(f"Known daily inbox logs: {report['repeat_nodes']} new page(s), "
-                     f"+{report['repeat_bytes']:,} bytes; summary only, not a fresh node alert.")
+        lines.append(
+            f"Known daily inbox logs: {report['repeat_nodes']} new page(s), "
+            f"+{report['repeat_bytes']:,} bytes; summary only, not a fresh node alert."
+        )
     lines.extend(report.get("relay_artifacts", []))
     lines.append(f"Full local report: {report_path}")
     lines.append("This is a size report, not a halt or a repair order. No acknowledgement is needed.")
     return "\n".join(lines)
 
 
-def notice_message(text, path):
-    """Whole rows within the existing archive cap; explicit overflow points to the whole report."""
+def notice_message(text: str, path: Path) -> str:
+    """Whole rows within the message budget; explicit overflow points to the whole report."""
     if len(text) <= MESSAGE_BUDGET:
         return text
     lines = text.splitlines()
-    tail = (f"\nFurther rows are in the full local report: {path}\n"
-            "This is a size report, not a halt. No acknowledgement is needed.")
+    tail = (
+        f"\nFurther rows are in the full local report: {path}\n"
+        "This is a size report, not a halt. No acknowledgement is needed."
+    )
     kept = []
     used = len(tail) + 120
     for line in lines:
@@ -408,54 +552,65 @@ def notice_message(text, path):
     return "\n".join(kept) + f"\n{len(lines) - len(kept)} further report rows were not inlined." + tail
 
 
-def notice_path(folder, day):
-    return folder / "notices" / f"{day}-wfsize.json"
+def send_notice(
+    day: str,
+    text: str,
+    report_path: Path,
+    *,
+    kind_key: str = "report",
+    store: Any = None,
+    send_fn: Any = None,
+    env: Any = None,
+) -> dict[str, Any]:
+    """Send act-2 Mail notice to role:inbox under job:oc-wfsize (T2U7C-3) directly via Mail."""
+    key = f"wfsize:{kind_key}:{day}"
+    body = notice_message(text, report_path)
+    if send_fn is not None:
+        return send_fn(kind="notice", to="role:inbox", key=key, body=body, attested_actor=True, act="notice", env=env)
+    from engine.msg.store import Mail
+    from engine.store import Store
+
+    owned = store is None
+    active_store = Store.open() if owned else store
+    try:
+        mail = Mail(active_store)
+        return mail.send(kind="notice", to="role:inbox", key=key, body=body, attested_actor=True, act="notice", env=env)
+    finally:
+        if owned:
+            active_store.close()
 
 
-def retain_notice(folder, day, text, report_path):
-    """Retain one size notice through the one notice writer: schema, frozen Mail key and delivery block included."""
-    import oc_archive_schedule
-    path = notice_path(folder, day)
-    oc_archive_schedule.write_notice(path, {"kind": "workflowy_size", "notice_kind": "workflowy_size", "day": day,
-                                            "report": str(report_path),
-                                            "text": notice_message(text, report_path)})
-    return path
-
-
-def prune(folder, notices, today):
-    """Thirty calendar nights; a notice still owing the Manager keeps its report pair and is never removed."""
-    import oc_archive_schedule
+def prune(folder: Path, today: date) -> list[str]:
+    """Keep the newest KEEP_NIGHTS = 30 calendar nights strictly by YYYY-MM-DD filename prefix (zero file-mtime)."""
     cutoff = (today - timedelta(days=KEEP_NIGHTS - 1)).isoformat()
-    nights = [path for child in ("nights", "reports") for path in (folder / child).glob("*")
-              if NIGHT_FILE.fullmatch(path.name) and path.name[:10] < cutoff]
-    notices_folder = notices / "notices"
-    expired = [path for path in notices_folder.glob("*-wfsize.json") if path.name[:10] < cutoff]
-    if not nights and not expired:
-        return  # nothing expires tonight: no lock, and no notices directory for a quiet night
-    with oc_archive_schedule.notices_lock(notices_folder):
-        for path in nights:
-            notice = notice_path(notices, path.name[:10])
-            if notice.exists() and oc_archive_schedule.pending(notice):
-                continue
-            path.unlink(missing_ok=True)
-        for path in expired:
-            if path.is_file() and not oc_archive_schedule.pending(path):
-                for suffix in (".admitted", ".seen", ".dispatched"):
-                    path.with_suffix(suffix).unlink(missing_ok=True)
+    removed: list[str] = []
+    for child in ("nights", "reports"):
+        sub = folder / child
+        if not sub.exists():
+            continue
+        for path in sorted(sub.glob("*")):
+            if NIGHT_FILE.fullmatch(path.name) and path.name[:10] < cutoff:
                 path.unlink(missing_ok=True)
+                removed.append(str(path))
+    return removed
 
 
 # @beacon[
 #   id=oc-wfsize@relay_artifact_lines,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Call the relay's existing read-only artifact report once and name each reported root problem with its program and available size. Exit 1 can mean findings, not a failed call; healthy roots stay quiet and a call failure becomes one notice line. No deletion, retry or relay-file threshold.,
+#   comment=Call the relay's read-only artifact report once with no shell timeout (bounded only by oc-wfsize.service TimeoutStartSec=3600) and name each reported root problem with its program and available size.,
 # ]
-def relay_artifact_lines():
+def relay_artifact_lines() -> list[str]:
     """Consume oc_relay.retained_artifacts' roots/errors JSON without duplicating its inventory."""
     try:
-        done = subprocess.run(["/bin/bash", str(LAUNCHER), "relay", "artifacts", "--json"],
-                              capture_output=True, text=True, encoding="utf-8", timeout=240, check=False)
+        done = subprocess.run(
+            ["/bin/bash", str(LAUNCHER), "relay", "artifacts", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
         if done.returncode not in (0, 1):
             raise RuntimeError(f"relay artifacts exited with {done.returncode}")
         report = json.loads(done.stdout)
@@ -465,7 +620,7 @@ def relay_artifact_lines():
         lines = []
         for row in roots:
             if not row["problem"]:
-                continue  # The report also lists healthy roots retained until seal.
+                continue
             problem = " ".join(row["problem"].split())
             line = f"Relay artifact root: {row['root']} · program {row['program']} · {problem}"
             if row.get("bytes") is not None:
@@ -476,41 +631,52 @@ def relay_artifact_lines():
         if done.returncode and not lines:
             raise RuntimeError("relay artifacts exited with 1 without reported problems")
         return lines
-    except Exception as error:  # Only this independent report fails; size measurement still runs.
+    except Exception as error:
         return [f"Relay artifact report failed: {type(error).__name__}: {' '.join(str(error).split())}"]
 
 
-def failure(folder, notices, now, error, *, extra_lines=()):
-    """Keep the last budget reading and new relay findings; suppress unchanged size-failure spam."""
+def _record_failure(folder: Path, now: datetime, error: Exception, *, extra_lines=(), store=None, send_fn=None, env=None):
+    """Record failure in status.json and send act-2 Mail notice when the failure detail changed or relay findings exist."""
     path = folder / "status.json"
-    try:
-        old = read_json(path)
-    except (OSError, ValueError):
-        old = {}
+    old: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = read_json(path)
+            if isinstance(loaded, dict):
+                old = loaded
+        except (OSError, ValueError):
+            old = {}
     detail = f"{type(error).__name__}: {error}"
     base = old.get("budget_line", "Workflowy: size not measured yet against the 50 MB budget")
-    write_json(path, {**old, "budget_line": base, "line": base + f" · size check failed: {detail}",
-                      "error": detail, "checked_at": stamp(now)})
+    write_json(
+        path,
+        {
+            **old,
+            "budget_line": base,
+            "line": base + f" · size check failed: {detail}",
+            "error": detail,
+            "checked_at": stamp(now),
+        },
+    )
     print(f"Workflowy size check failed: {detail}", file=sys.stderr, flush=True)
     if detail != old.get("error") or extra_lines:
-        text = (f"Workflowy size check failed at {stamp(now)}: {detail}\n{base}\n"
-                "No new growth measurement is available. The archive job continues unchanged. "
-                "No acknowledgement is needed.")
+        text = (
+            f"Workflowy size check failed at {stamp(now)}: {detail}\n{base}\n"
+            "No new growth measurement is available. No acknowledgement is needed."
+        )
         if extra_lines:
             text += "\n" + "\n".join(extra_lines)
-        return retain_notice(notices, now.date().isoformat(), text, path)
-    return None
+        send_notice(now.date().isoformat(), text, path, kind_key="error", store=store, send_fn=send_fn, env=env)
 
 
 # @beacon[
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Measure the text cache and compare against one named previous-night base, keeping it on same-day reruns. Retain thirty nights and publish the base total additions removals net and explicit rebaseline in reports and status; a missing unreadable or reset state starts a labelled baseline. Relay findings still share the one retained notice, delivered through the shared Mail commit, and no size failure stops the archive run.,
+#   comment=Nightly oc-wfsize.service runner: measures text cache using Room.programs(), compares against one named base, prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends act-2 Mail notice under job:oc-wfsize, and exits non-zero on failure so ExecStopPost= reports it.,
 # ]
-def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
-    """Publish an auditable nightly comparison and isolate relay and size failures from archiving."""
-    path = None
+def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=None, send_fn=None, env=None) -> int:
+    """Publish an auditable nightly comparison, prune 30 nights, and deliver act-2 notices under job:oc-wfsize."""
     relay_lines = None
     try:
         saved = folder / "state.json.gz"
@@ -520,7 +686,8 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
         except (OSError, ValueError, EOFError) as error:
             previous = None
             reason = f"saved comparison state is unreadable ({type(error).__name__})"
-        prior_reports = sorted((folder / "reports").glob("????-??-??.json"))
+        reports_dir = folder / "reports"
+        prior_reports = sorted(reports_dir.glob("????-??-??.json")) if reports_dir.exists() else []
         latest = read_json(prior_reports[-1]) if prior_reports else None
         if previous is None and latest is not None:
             reason = reason or "saved comparison state is missing"
@@ -531,7 +698,7 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
                 reason = "saved comparison state was reset without a matching nightly report"
             elif measurement_identity(previous["base"]) != latest.get("base"):
                 reason = "saved comparison base was reset"
-        current = measure(runtime)
+        current = measure(runtime, room=room)
         report, state = compare(current, previous, now, rebaseline_reason=reason)
         relay_lines = relay_artifact_lines()
         if relay_lines:
@@ -539,73 +706,74 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
         day = now.date().isoformat()
         report_path = folder / "reports" / f"{day}.json"
         write_json(report_path, report)
-        if report["alerts"] or relay_lines:
-            path = retain_notice(notices, day, report_text(report, report_path), report_path)
         write_json(folder / "nights" / f"{day}.json.gz", state["measurement"])
         write_json(saved, state)
         line = budget_line(report)
-        comparison = {k: report[k] for k in ("base", "baseline", "rebaseline", "rebaseline_reason", "since",
-                                             "added_bytes", "removed_bytes", "net_bytes")}
-        write_json(folder / "status.json", {**comparison, "line": line, "budget_line": line, "checked_at": stamp(now),
-                                          "snapshot_timestamp": report["snapshot_timestamp"],
-                                          "epoch_number": report["epoch_number"], "text_bytes": report["text_bytes"],
-                                          "node_count": report["node_count"], "report": str(report_path)})
+        comparison = {
+            k: report[k]
+            for k in ("base", "baseline", "rebaseline", "rebaseline_reason", "since", "added_bytes", "removed_bytes", "net_bytes")
+        }
+        write_json(
+            folder / "status.json",
+            {
+                **comparison,
+                "line": line,
+                "budget_line": line,
+                "checked_at": stamp(now),
+                "snapshot_timestamp": report["snapshot_timestamp"],
+                "epoch_number": report["epoch_number"],
+                "text_bytes": report["text_bytes"],
+                "node_count": report["node_count"],
+                "report": str(report_path),
+            },
+        )
         print(line, flush=True)
-        prune(folder, notices, now.date())
-    except Exception as error:  # Isolated reporting; never the archive's result or its critical path.
-        try:
-            if relay_lines is None:
-                relay_lines = relay_artifact_lines()
-            path = failure(folder, notices, now, error, extra_lines=relay_lines)
-        except Exception as failed:
-            print(f"Workflowy size failure report could not be stored: {failed}", file=sys.stderr, flush=True)
-    if path is not None and deliver is not None:
-        try:
-            deliver(path)
-        except Exception as error:
-            print(f"Workflowy size notice remains pending at {path}: {error}", file=sys.stderr, flush=True)
-    return 0
+        prune(folder, now.date())
+        if report["alerts"] or relay_lines:
+            send_notice(day, report_text(report, report_path), report_path, store=store, send_fn=send_fn, env=env)
+        return 0
+    except Exception as error:
+        if relay_lines is None:
+            relay_lines = relay_artifact_lines()
+        _record_failure(folder, now, error, extra_lines=relay_lines, store=store, send_fn=send_fn, env=env)
+        return 1
 
 
 # @beacon[
 #   id=oc-wfsize@status,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Read the small stored nightly result including its named base total additions removals net and rebaseline marker, never the daemon cache. An absent or unreadable result is unknown and an overdue run is named beside its last observed budget reading.,
+#   comment=Read the stored nightly status.json for oc.sh managers (R8), never the daemon cache: absent file returns 'not measured yet', while an unreadable or malformed status.json raises visibly by name.,
 # ]
-def status(folder=None, now=None):
-    folder, now = folder or state_dir(), now or datetime.now(UTC)
+def status(folder=None, now=None) -> dict[str, Any]:
+    folder, now = Path(folder) if folder is not None else state_dir(), now or datetime.now(UTC)
+    path = folder / "status.json"
+    if not path.exists():
+        return {"line": "Workflowy: size not measured yet against the 50 MB budget"}
     try:
-        result = read_json(folder / "status.json")
-        line = result["line"]
+        result = read_json(path)
+        if not isinstance(result, dict) or "line" not in result or "checked_at" not in result:
+            raise ValueError("missing required 'line' or 'checked_at' fields")
+        line = str(result["line"])
         if (now - at(result["checked_at"])).total_seconds() > 36 * 3600:
             line += f" · nightly size check overdue (last run {result['checked_at']})"
         return {**result, "line": line}
-    except (OSError, ValueError, KeyError, TypeError):
-        return {"line": "Workflowy: size not measured yet against the 50 MB budget (nightly size result unavailable)"}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RuntimeError(f"wfsize_status_unreadable: {path}: {error}") from error
 
 
-def deliver_notice(path):
-    """Only the one shared archive Mail commit sends; a failed commit leaves the notice pending for the next tick."""
-    import oc_archive_schedule
-    code = oc_archive_schedule.commit_notice_to_mail(Path(path))
-    if code:
-        print(f"Workflowy size notice is waiting for the next Manager: {path}", file=sys.stderr)
-    return code
-
-
-def dry_run_text(current, report, *, show_all=False):
+def dry_run_text(current, report, *, show_all=False) -> str:
     """Compact human/agent summary of a dry-run cache measurement."""
-    from oc_common import cap_list
-
     lines = [
         budget_line(report),
-        (f"Nodes: {report['node_count']:,} total · {report['nodes_at_least_100_kib']} ≥ 100 KiB · "
-         f"{report['nodes_at_least_256_kib']} ≥ 256 KiB · cache {report['cache_file_bytes'] / MB:.1f} MB "
-         f"(epoch {report['epoch_number']})"),
+        (
+            f"Nodes: {report['node_count']:,} total · {report['nodes_at_least_100_kib']} ≥ 100 KiB · "
+            f"{report['nodes_at_least_256_kib']} ≥ 256 KiB · cache {report['cache_file_bytes'] / MB:.1f} MB "
+            f"(epoch {report['epoch_number']})"
+        ),
     ]
     all_programs = sorted(current["programs"].values(), key=lambda r: (-r["bytes"], r["id"]))
-    shown_progs, prog_cap = cap_list(all_programs, None if show_all else 15, flag="--all", noun="programs")
+    shown_progs, prog_cap = _cap_list(all_programs, None if show_all else 15, flag="--all", noun="programs")
     if shown_progs:
         lines.append(f"\nLargest programs ({len(shown_progs)} of {len(all_programs)}):")
         for r in shown_progs:
@@ -615,23 +783,24 @@ def dry_run_text(current, report, *, show_all=False):
 
     all_nodes = sorted(current["identities"].values(), key=lambda r: (-r["bytes"], r["id"]))
     large_nodes = [r for r in all_nodes if r["bytes"] >= NODE_STEP] or all_nodes[:10]
-    shown_nodes, node_cap = cap_list(large_nodes if show_all else all_nodes, None if show_all else 10,
-                                     flag="--all", noun="nodes")
+    shown_nodes, node_cap = _cap_list(
+        large_nodes if show_all else all_nodes, None if show_all else 10, flag="--all", noun="nodes"
+    )
     if shown_nodes:
         lines.append(f"\nLargest nodes (top {len(shown_nodes)}):")
         for r in shown_nodes:
             prog = r.get("program") or "outside"
             lines.append(f"  {r['bytes'] / KIB:7.1f} KiB · {r['handle']} {r['title'][:60]} · {prog}")
         if not show_all and len(large_nodes) > len(shown_nodes):
-            from oc_common import cap_line
-            if cap := cap_line(len(large_nodes) - len(shown_nodes), flag="--all", noun="nodes ≥ 100 KiB"):
+            if cap := _cap_line(len(large_nodes) - len(shown_nodes), flag="--all", noun="nodes ≥ 100 KiB"):
                 lines.append("  " + cap)
         elif node_cap and show_all:
             lines.append("  " + node_cap)
 
     all_sessions = sorted(current["manager_sessions"], key=lambda r: (-r["bytes"], r["id"]))
-    shown_sess, sess_cap = cap_list(all_sessions, None if show_all else 5, flag="--all",
-                                    noun="Manager Session blocks")
+    shown_sess, sess_cap = _cap_list(
+        all_sessions, None if show_all else 5, flag="--all", noun="Manager Session blocks"
+    )
     if shown_sess:
         lines.append(f"\nLargest Manager Session blocks ({len(shown_sess)} of {len(all_sessions)}):")
         for r in shown_sess:
@@ -645,21 +814,18 @@ def dry_run_text(current, report, *, show_all=False):
 #   id=oc-wfsize@main,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=oc.sh wfsize defaults to a concise text dry-run measurement (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks capped via oc_common.cap_list; --all expands; --json emits the full dry-run JSON schema; --output writes that JSON file). The archive's scheduled child alone updates local state and delivers through the existing notice route.,
+#   comment=oc.sh wfsize defaults to a concise text dry-run measurement over Room.programs() (--all expands, --json emits JSON, --output writes JSON). --scheduled runs the nightly oc-wfsize.service state update, 30-night prune, and act-2 job:oc-wfsize notice.,
 # ]
-def main(argv=None):
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="write the dry-run JSON report here, not to live state")
     parser.add_argument("--runtime", type=Path, help="read a synthetic or explicitly named daemon runtime")
     parser.add_argument("--all", action="store_true", help="expand all programs, ≥100 KiB nodes, and Manager Session blocks")
     parser.add_argument("--json", action="store_true", help="print the full dry-run measurement as JSON")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--notice-folder", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.scheduled:
-        from oc_archive_schedule import schedule_dir
-        return run_nightly(state_dir(), args.notice_folder or schedule_dir(), datetime.now(UTC),
-                           runtime=args.runtime, deliver=deliver_notice)
+        return run_nightly(state_dir(), datetime.now(UTC), runtime=args.runtime)
     try:
         current = measure(args.runtime)
         report = first_report(current)

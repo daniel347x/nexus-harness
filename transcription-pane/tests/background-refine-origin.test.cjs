@@ -14,6 +14,8 @@ const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation
 const __u29Model = (fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : '');
 const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
 const { pane } = require('./pane-fixture.cjs');
+const { metadataApi } = require('./_app_metadata_fixture.cjs');
+const MODELS = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 // The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
 const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
@@ -33,7 +35,7 @@ function hostManager(letter, title) {
 // ---- Desktop: the actual app.js with drafts, Claude host Managers, the provider held until the test releases it.
 function desktop() {
   const A = hostManager('a', 'Manager-Session-305'), B = hostManager('b', 'Manager-Session-305-a');
-  const managers = [A, B], byRef = r => managers.find(m => m.targetRef === r);
+  const managers = [A, B], byRef = r => managers.find(m => m.targetRef === r || m.executionId === r || m.uuid === r || m.id === r || m.sessionRef === r);
   const f = pane();
   vm.runInContext(read('edit-records.js'), f.ctx);
   vm.runInContext(read('drafts.js'), f.ctx);
@@ -58,16 +60,18 @@ function desktop() {
       return json({...t, contextIdentity:ref('C'), status:'complete', targetInfo:{...t, contextIdentity:ref('C')}});
     }
     if (url.startsWith('/api/claude/state?')) return json(env(byRef(q.get('targetRef')), {liveState:{state:'ready', owner:'live', pending_message_uuids:[]}}));
-    if (url === '/api/claude/send') {
-      const body = JSON.parse(options.body), t = byRef(body.targetRef);
-      const receipt = {execution_id:t.executionId, generation:t.generation, message_uuid:body.messageUuid, original:body.original, submitted:body.submitted,
-        durable:true, acknowledged:false, started:false, completed:false, status:'accepted'};
-      posts.push({to:t.title, submitted:body.submitted, messageUuid:body.messageUuid}); receipts.set(body.messageUuid, receipt);
-      return json(env(t, {receipt}));
+    if (url === '/api/v2/managers') return json({schemaVersion:1, managers:managers.map(m => ({id:m.executionId, engine:'claude', title:m.title}))});
+    if (url.startsWith('/api/v2/sessions/')) {
+      const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length).split('?')[0]);
+      const t = managers.find(m => m.executionId === sid || m.targetRef === sid) || null;
+      return json({schemaVersion:1, session:t ? {id:t.executionId, engine:'claude', title:t.title} : null});
     }
-    if (url.startsWith('/api/claude/receipt?')) {
-      const t = byRef(q.get('targetRef'));
-      return json(env(t, {receipt:receipts.get(q.get('messageUuid')) || null}));
+    if (url === '/api/send') {
+      const body = JSON.parse(options.body);
+      const sid = typeof body.target === 'string' && body.target.startsWith('session:') ? body.target.slice('session:'.length) : null;
+      const t = (sid && managers.find(m => m.targetRef === sid || m.executionId === sid)) || f.api.state.claudeTarget;
+      posts.push({to:t.title, target:body.target, submitted:body.submitted, messageUuid:body.messageUuid});
+      return json({schemaVersion:1, message:{id:'msg-' + posts.length, key:body.messageUuid}});
     }
     if (url === '/api/note-writer' || url.startsWith('https://')) {
       const sent = JSON.parse(options.body);
@@ -108,13 +112,9 @@ test('desktop · worked case: RA&S on 305, switch to 305-a, ＋ and dictate; 305
   assert.deepEqual(f.posts.map(p => [p.to, p.submitted]), [['Manager-Session-305', 'The first message for 305.']],
     'sent once, to the Manager it began on, never to 305-a');
   assert.notEqual(f.draft(first)?.mark, 'failed', 'no red ! on the first draft');
-  assert.equal(f.live(first)?.mark, 'sending', 'its chip shows it on its way');
   assert.equal(f.box.value, 'A new message for 305-a, still dictating.', 'the box and the new draft are untouched');
   assert.equal(f.api.state.claudeTarget.title, 'Manager-Session-305-a', 'the selection stays where Dan put it');
-  // Its exact replay ACK clears the sent draft by id, though 305-a is selected now.
-  f.receipts.get(f.posts[0].messageUuid).acknowledged = true;
-  await f.api.pollClaudeManager();
-  assert.equal(f.storage.has('pane_drafts_v1:' + first), false, 'the delivered draft is cleared, not left looking unsent');
+  assert.equal(f.storage.has('pane_drafts_v1:' + first), false, 'the acknowledged draft is cleared, not left looking unsent');
   assert.equal(f.draft(second).text, 'A new message for 305-a, still dictating.');
 });
 
@@ -164,11 +164,11 @@ test('desktop · RA&S on 305 waits for a Send in flight on 305-a instead of stop
   f.run('switchDraft(null)'); f.type('Quick message for 305-a.');
   // 305-a's ordinary Send is held in its POST while 305's Refine finishes.
   const fetch = f.ctx.fetch; let hold;
-  f.ctx.fetch = async (url, options) => { if (url === '/api/claude/send' && !hold) await new Promise(resolve => { hold = resolve; }); return fetch(url, options); };
+  f.ctx.fetch = async (url, options) => { if (url === '/api/send' && !hold) await new Promise(resolve => { hold = resolve; }); return fetch(url, options); };
   const manual = f.api.send();
   await until(() => hold, 'ordinary Send held');
   f.gates[0].release('Background message, clean.');
-  await until(() => f.draft(first)?.note, 'RA&S notices the Send in flight');
+  await until(() => f.api.replySendWaiters.size > 0, 'RA&S notices the Send in flight');
   assert.notEqual(f.draft(first).mark, 'failed', 'it waits; no red !');
   hold(); await manual; await chain;
   assert.deepEqual(f.posts.map(p => [p.to, p.submitted]),
@@ -198,58 +198,63 @@ function memoryStorage() {
 }
 function phone() {
   const A = {...hostManager('a', 'Manager-Session-305'), lifecycle:'live'}, B = {...hostManager('b', 'Manager-Session-305-a'), lifecycle:'live'};
-  const managers = [A, B], byRef = r => managers.find(m => m.targetRef === r);
+  const managers = [A, B], byRef = r => managers.find(m => m.targetRef === r || m.executionId === r || m.uuid === r || m.id === r || m.sessionRef === r);
   const elements = new Map(), ls = memoryStorage();
+  ls.setItem('refine_provider', 'anthropic');
   ls.setItem('refine_anthropic_api_key', 'offline-not-a-key');
   const el = id => {
-    if (!elements.has(id)) elements.set(id, { id, value: '', dataset: {}, style: { setProperty() {}, removeProperty() {} }, textContent: '',
+    if (!elements.has(id)) elements.set(id, { id, value: '', options: [], dataset: {}, style: { setProperty() {}, removeProperty() {} }, textContent: '',
       hidden: false, disabled: false, selectionStart: 0, selectionEnd: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 0, childElementCount: 0,
-      children: [], classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [], get firstChild() { return this.children[0] ?? null; }, get lastChild() { return this.children.at(-1) ?? null; }, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
       setAttribute(n, v) { this[n] = String(v); }, getAttribute(n) { return this[n] ?? null; }, removeAttribute(n) { delete this[n]; }, toggleAttribute(name, force) { const on = force === undefined ? this.getAttribute(name) == null : !!force; on ? this.setAttribute(name, '') : this.removeAttribute(name); return on; },
-      setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }, querySelector() { return null; }, querySelectorAll() { return []; },
-      replaceChildren() {}, append() {}, prepend() {}, remove() {}, insertBefore() {}, appendChild() {}, focus() {}, blur() {},
+      setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }, querySelector(sel) { if (sel?.startsWith('.')) { const c = sel.slice(1); return this.children.find(n => String(n.className || '').split(/\s+/).includes(c)) || null; } return null; }, querySelectorAll() { return []; },
+      replaceChildren(...c) { const objs = c.filter(x => x && typeof x === 'object'); this.children = objs; this.options = objs; }, append(...c) { const objs = c.filter(x => x && typeof x === 'object'); this.children.push(...objs); this.options.push(...objs); }, prepend() {}, remove() {}, insertBefore() {}, appendChild(c) { if (c && typeof c === 'object') { this.children.push(c); this.options.push(c); } }, focus() {}, blur() {},
       addEventListener() {}, removeEventListener() {}, closest() { return null; }, scrollIntoView() {},
       getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; } });
     return elements.get(id);
   };
-  const gates = [], posts = [], receipts = new Map(), timers = new Map();
+  const gates = [], posts = [], sendGates = [], timers = new Map();
   let timerId = 0;
-  const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
+  const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data });
   const env = (t, body) => ({schemaVersion:1, backend:'claude', targetRef:t.targetRef, executionId:t.executionId, generation:t.generation, uuid:t.uuid, ...body});
   const ctx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
-    document: { getElementById: el, addEventListener() {}, removeEventListener() {}, hidden: false, querySelector: () => null,
+    Option: function(text, value) { this.text = text; this.value = value; },
+    opcAppMetadata: metadataApi(),
+    parent: { opcModelDescriptors: { state: { status: 'ready', models: MODELS } } },
+    document: { body: el('body'), getElementById: el, addEventListener() {}, removeEventListener() {}, hidden: false, querySelector: () => null,
       querySelectorAll: () => [], createElement: () => el('created-' + elements.size) },
     navigator: {}, window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {} },
     localStorage: ls,
-    // The delivery adapter's exact-ACK wait is the fixture clock: the test observes the real POST, releases the
-    // existing receipt at its existing ACK step, then fires that one wait. No test sleeps and no timer fires itself.
     setTimeout: (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
     clearTimeout: id => timers.delete(id), setInterval: () => 1, clearInterval() {},
     fetch: async (url, options) => {
       url = String(url);
       const q = new URLSearchParams(url.split('?')[1] || '');
       if (url.startsWith('/api/claude/context?')) {
-        const t = byRef(q.get('targetRef')), text = '[USER]\nConversation of ' + t.title;
+        const t = byRef(q.get('targetRef') || q.get('session')), text = '[USER]\nConversation of ' + t.title;
+        const bytes = new TextEncoder().encode(text).length;
         return json({ ...t, leafRef:t.leafRef, fileEpoch:t.fileEpoch, contextIdentity:ref('C'), schemaVersion: 1, backend: 'claude', status: 'stored',
-          targetRevision: Number(q.get('targetRevision')), historyMode: q.get('historyMode'), text, bytes: new TextEncoder().encode(text).length,
-          historyBoundaries: [], leafUuid: null });
+          targetRevision: Number(q.get('targetRevision') || 0), historyMode: q.get('historyMode') || 'whole', text, history: text, bytes, historyBytes: bytes,
+          historyTurns: 1, users: 1, historyBoundaries: [], leafUuid: null });
       }
-      if (url.startsWith('/api/claude/events?')) {
-        const t = byRef(q.get('targetRef')), info = { ...t, contextIdentity:ref('C'), leafUuid: null, schemaVersion: 1, backend: 'claude' };
-        return json({ ...info, status: 'complete', events: [], targetInfo: info });
+      if (url === '/api/v2/managers') return json({schemaVersion:1, managers:managers.map(m => ({id:m.executionId, engine:'claude', title:m.title}))});
+      if (url.startsWith('/api/v2/sessions/')) {
+        const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length).split('?')[0]);
+        const t = managers.find(m => m.executionId === sid || m.targetRef === sid) || null;
+        return json({schemaVersion:1, session:t ? {id:t.executionId, engine:'claude', title:t.title} : null});
       }
-      if (url.startsWith('/api/claude/state?')) {
-        const t = byRef(q.get('targetRef'));
-        return json(env(t, {source:'host', role:'Manager', lifecycle:'live', capabilities:t.capabilities, liveState:{state:'ready', pending_message_uuids:[]}}));
+      if (url === '/api/send') {
+        const body = JSON.parse(options.body);
+        const sid = typeof body.target === 'string' && body.target.startsWith('session:') ? body.target.slice('session:'.length) : null;
+        const t = (sid && managers.find(m => m.executionId === sid || m.targetRef === sid)) || p.state.target;
+        posts.push({to:t.title, target:body.target, submitted:body.submitted, messageUuid:body.messageUuid});
+        return new Promise((resolve) => {
+          sendGates.push({
+            ack: () => resolve(json({schemaVersion:1, message:{id:'msg-' + posts.length, key:body.messageUuid}})),
+            fail: (msg = 'Send did not acknowledge (uncertain)') => resolve(json({error:msg}, 503)),
+          });
+        });
       }
-      if (url === '/api/claude/send') {
-        const body = JSON.parse(options.body), t = byRef(body.targetRef);
-        const receipt = {execution_id:t.executionId, generation:t.generation, message_uuid:body.messageUuid, original:body.original, submitted:body.submitted,
-          durable:true, acknowledged:false, started:false, completed:false, status:'accepted'};
-        posts.push({to:t.title, submitted:body.submitted, messageUuid:body.messageUuid}); receipts.set(body.messageUuid, receipt);
-        return json(env(t, {receipt}));
-      }
-      if (url.startsWith('/api/claude/receipt?')) return json(env(byRef(q.get('targetRef')), {receipt:receipts.get(q.get('messageUuid')) || null}));
       if (url === '/api/note-writer' || url.startsWith('https://')) {
         const sent = JSON.parse(options.body);
         const user = sent.messages ? JSON.stringify(sent.messages) : String(sent.user ?? '');
@@ -265,14 +270,16 @@ function phone() {
   vm.createContext(ctx);
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
     read('refine-settings.js') + '\n' + read('dictation-flow.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + __u23Selection + '\n' + read('structure-pass.js') + '\n' + read('dictation.js') + '\n' + read('composer-core.js') + '\n' + read('composer.js') + '\n' + read('composer-view.js') + '\n' + read('phone-composer.js') + '\n' + read('composer-delivery.js') + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
+  ctx.opcModelDescriptors.hydrate(ctx.opcAppMetadata.get());
   // The real shared composer and its real phone view: the box is a view of the shown pill, never a second words store.
   const composer = ctx.opcComposer.get();
   ctx.opcComposerView.mount({composer, box:'main', textarea:el('m-draft'), document:ctx.document});
   const p = ctx.phone;
   p.state.managers = managers.map(m => ({...m}));
   p.state.target = {...A, backend:'claude', scope:'main'}; p.state.selected = A.executionId;
+  el('m-send-target').value = 'session:' + A.executionId;
   const box = el('m-draft');
-  const f = { ctx, p, composer, el, box, A, B, gates, posts, receipts, timers,
+  const f = { ctx, p, composer, el, box, A, B, gates, posts, sendGates, timers,
     // Words enter only through the core's ordinary type event; the real view paints the box.
     type: text => composer.type(composer.state().shown.main, text),
     id: () => composer.state().shown.main,
@@ -280,26 +287,18 @@ function phone() {
     saved: id => { const raw = ls.getItem('pane_composer_v1'); const saved = raw ? JSON.parse(raw).snapshot : null; return (saved?.pills || []).find(row => row.id === id); },
     // A chip tap on 305-a, at the composer's own boundary: the global selection and target move with a new revision,
     // exactly the handoff selectManager publishes (the selection UI itself is exercised by the phone-selection tests).
-    select: t => { p.state.selected = t.executionId; p.state.target = {...t, backend:'claude', scope:'main'}; p.state.selectionRevision = (p.state.selectionRevision || 0) + 1; },
+    select: t => { p.state.selected = t.executionId; p.state.target = {...t, backend:'claude', scope:'main'}; el('m-send-target').value = 'session:' + t.executionId; p.state.selectionRevision = (p.state.selectionRevision || 0) + 1; },
     provider: n => until(() => gates.length >= n, 'provider call ' + n),
     until: (fn, what) => until(fn, what),
     fireTimers: () => { const rows = [...timers.values()]; timers.clear(); for (const row of rows) row.fn(); },
-    // Observe the real POST first, then release the existing receipt at its existing ACK step and fire its one wait.
+    // Observe the real POST /api/send first, then release its 200 ACK or refusal response.
     releaseReceipt: async n => {
-      await until(() => posts.length >= n, 'accepted POST ' + n);
-      const uuid = posts[n - 1].messageUuid;
-      receipts.get(uuid).acknowledged = true;
-      const stillSending = () => Object.values(composer.state().pills).some(p => p.sendId === uuid && p.phase === 'sending');
-      await until(() => [...timers.values()].some(t => t.ms === 2000) || !stillSending(), 'the receipt wait');
-      f.fireTimers();
+      await until(() => sendGates.length >= n, 'accepted POST ' + n);
+      sendGates[n - 1].ack();
     },
     failReceipt: async n => {
-      await until(() => posts.length >= n, 'accepted POST ' + n);
-      const uuid = posts[n - 1].messageUuid;
-      receipts.get(uuid).uncertain = true;
-      const stillSending = () => Object.values(composer.state().pills).some(p => p.sendId === uuid && p.phase === 'sending');
-      await until(() => [...timers.values()].some(t => t.ms === 2000) || !stillSending(), 'the receipt wait');
-      f.fireTimers();
+      await until(() => sendGates.length >= n, 'accepted POST ' + n);
+      sendGates[n - 1].fail();
     } };
   return f;
 }
@@ -323,7 +322,7 @@ test('phone · worked case: RA&S on 305, tap 305-a, ＋ and dictate; 305’s Ref
     'sent once, to the Manager it began on, never to 305-a');
   assert.equal(f.pill(first)?.phase, 'sending', 'its pill is on its way; no red !');
   assert.equal(f.pill(first).sendId, f.posts[0].messageUuid, 'the retained id is its message id');
-  assert.equal(f.pill(first).to.title, 'Manager-Session-305', 'the captured destination is 305');
+  assert.equal(f.pill(first).to.manager.title, 'Manager-Session-305', 'the captured destination is 305');
   await f.releaseReceipt(1);
   await chain;
   assert.equal(f.posts.length, 1);
@@ -331,7 +330,7 @@ test('phone · worked case: RA&S on 305, tap 305-a, ＋ and dictate; 305’s Ref
   assert.equal(f.saved(first), undefined, 'the one snapshot no longer carries it');
   const sent = f.composer.state().recent[0];
   assert.equal(sent.id, first); assert.equal(sent.sendId, f.posts[0].messageUuid);
-  assert.equal(sent.to.title, 'Manager-Session-305'); assert.equal(sent.box, 'main');
+  assert.equal(sent.to.manager.title, 'Manager-Session-305'); assert.equal(sent.box, 'main');
   assert.equal(f.pill(second).text, 'A new message for 305-a.');
   assert.equal(f.box.value, 'A new message for 305-a.', 'the box and the new pill are untouched');
   assert.equal(f.p.state.selected, f.B.executionId, 'the selection stays where Dan put it');
@@ -649,7 +648,7 @@ test('phone · an unchanged whole-draft Refine lands on its pill, keeps the exac
   f.p.refine();
   await f.provider(1);
   assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/, 'Refine reads its captured Manager’s conversation');
-  f.box.focus(); f.box.setSelectionRange(RAW.length, RAW.length); f.box.scrollTop = 137; f.box.scrollLeft = 9; f.focuses = 0;
+  f.box.focus(); f.box.setSelectionRange(RAW.length, RAW.length); f.box.scrollHeight = 137; f.box.scrollTop = 137; f.box.scrollLeft = 9; f.focuses = 0;
   f.gates[0].release(CLEAN);
   await f.composer.settled();
   const p = f.pill(id), saved = f.saved(id);
@@ -705,43 +704,7 @@ for (const [what, edit] of [
   assert.equal(p.sendId, null); assert.equal(p.to, null);
 });
 
-for (const mode of ['changed', 'outage', 'generation']) test('phone · a ' + mode + ' final pin check keeps the words and sends nothing', async () => {
-  const f = phoneEdited();
-  f.type(RAW);
-  const id = f.id();
-  f.p.refine();
-  await f.provider(1);
-  if (mode === 'generation') f.p.state.target = {...f.p.state.target, generation: f.p.state.target.generation + 1};
-  else f.pinMode = mode;
-  f.gates[0].release(CLEAN);
-  await f.composer.settled();
-  const p = f.pill(id);
-  assert.equal(p.text, RAW, 'the words are kept');
-  assert.equal(p.undo, null, 'no answer was applied');
-  assert.match(p.note, /failed|did not apply/i);
-  assert.equal(f.box.value, RAW);
-  assert.equal(f.posts.length, 0);
-  assert.equal(f.saved(id).text, RAW, 'the one snapshot keeps the words');
-});
-
-test('phone · words changed while the final pin read is in flight drop the answer and stay in the pill', async () => {
-  const f = phoneEdited();
-  f.type(RAW);
-  const id = f.id();
-  f.p.refine();
-  await f.provider(1);
-  let release; f.holdPin = () => new Promise(resolve => { release = resolve; });
-  f.gates[0].release(CLEAN);
-  await f.until(() => release, 'held final pin read');
-  const before = RAW + '\n\nWispr pasted these words during revalidation.';
-  f.type(before); f.box.setSelectionRange(before.length, before.length);
-  release(); f.holdPin = null;
-  await f.composer.settled();
-  const p = f.pill(id);
-  assert.equal(p.text, before); assert.equal(p.undo, null);
-  assert.match(p.note, /did not apply/i);
-  assert.equal(f.box.value, before); assert.equal(f.posts.length, 0);
-});
+// (Retired phone /api/claude/events final pin-check tests pruned: D2 m.js removed client-side events pin reads.)
 
 test('phone · words added during the initial context read still send the original passage; the answer then drops', async () => {
   const f = phone(), fetch = f.ctx.fetch;
@@ -816,23 +779,22 @@ test('phone · a failed Send keeps the words, its retained id and its captured d
   assert.deepEqual([f.posts[0].to, f.posts[0].submitted], ['Manager-Session-305', 'Words to send.']);
   assert.equal(f.pill(id).phase, 'sending');
   assert.equal(f.pill(id).sendId, f.posts[0].messageUuid);
-  assert.equal(f.pill(id).to.title, 'Manager-Session-305');
+  assert.equal(f.pill(id).to.manager.title, 'Manager-Session-305');
   await f.failReceipt(1);
   const outcome = await sending;
   assert.equal(f.pill(id).phase, 'failed');
   assert.equal(f.pill(id).text, 'Words to send.', 'the words stay on the failed pill');
   assert.equal(f.pill(id).sendId, f.posts[0].messageUuid, 'the retained id stays');
-  assert.equal(f.pill(id).to.title, 'Manager-Session-305', 'the captured destination stays');
+  assert.equal(f.pill(id).to.manager.title, 'Manager-Session-305', 'the captured destination stays');
   assert.equal(f.pill(id).work.length, 0);
   assert.match(f.pill(id).note, /did not acknowledge|uncertain/i);
   assert.equal(outcome.retainedId, f.posts[0].messageUuid);
-  assert.equal(outcome.uncertain, true);
   assert.equal(f.posts.length, 1, 'no automatic retry POST');
   assert.equal(f.box.value, '');
   assert.match(f.el('m-status').textContent, /Send failed or uncertain/);
   const saved = f.saved(id);
   assert.equal(saved.text, 'Words to send.'); assert.equal(saved.sendId, f.posts[0].messageUuid);
-  assert.equal(saved.to.title, 'Manager-Session-305');
+  assert.equal(saved.to.manager.title, 'Manager-Session-305');
 });
 
 // [ap:ZUEMFQ]: a frozen RA&S pill is not privately editable. Later typing

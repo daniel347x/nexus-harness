@@ -33,7 +33,7 @@ def server(tmp_path, monkeypatch):
     (repo / "reports/2026/11/LOOSE1/index.html").write_text("<title>loose</title>", encoding="utf-8")
     settings = tmp_path / "export.json"
     settings.write_text(json.dumps({"repository": str(repo)}), encoding="utf-8")
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings))
+    monkeypatch.setattr(S.oc_export, "DEFAULT_SETTINGS_PATH", settings)
     old = tmp_path / "phone-links"
     old.mkdir()
     (old / "safe-archiving-gap-2.html").write_text("<title>old page</title>", encoding="utf-8")
@@ -159,22 +159,52 @@ def test_serve_logs_the_startup_identity_it_captured(tmp_path, monkeypatch, caps
     assert "a checkout, not a published snapshot" in capsys.readouterr().out
 
 
-def test_install_unit_writes_the_tracked_template_with_the_canonical_source_entry(tmp_path, monkeypatch, capsys):
-    home = tmp_path / "home"
-    monkeypatch.setattr(S.Path, "home", classmethod(lambda cls: home))
-    assert S.main(["--install-unit"]) == 0
-    target = home / ".config" / "systemd" / "user" / S.UNIT
+def test_install_unit_writes_the_tracked_template_with_the_canonical_source_entry(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    assert S.UNIT_DIR == S.Path("/etc/systemd/system")
+    unit_dir = tmp_path / "systemd-system"
+    unit_dir.mkdir()
+    seen: list[tuple[list[str], str | None]] = []
+
+    def fake_run(cmd, *, input=None, **kw):
+        assert "timeout" not in kw
+        assert "--user" not in cmd
+        seen.append((list(cmd), input))
+        if len(cmd) >= 3 and cmd[2] == "tee":
+            S.Path(cmd[-1]).write_text(input or "", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    assert S.install_unit(unit_dir=unit_dir, run=fake_run, user="daniel347x", home="/home/daniel347x") == 0
+    target = unit_dir / S.UNIT
     canonical = S.stable_entry("", origin=S.__file__)
-    expected = S.TEMPLATE.read_text(encoding="utf-8").replace("@REPO@", str(canonical))
-    assert target.read_text(encoding="utf-8") == expected
-    assert (f'ExecStart=/bin/bash "{canonical}/scripts/source_entry.sh" '
-            '--python-isolated scripts/phone_links_server.py') in expected
-    assert "@" not in expected
-    assert "installed" in capsys.readouterr().out
+    oc_sh = S.stable_entry("scripts/oc.sh", origin=S.__file__)
+    rendered = target.read_text(encoding="utf-8")
+    assert f'ExecStart=/bin/bash "{canonical}/scripts/source_entry.sh" --python-isolated scripts/phone_links_server.py' in rendered
+    assert f'ExecStopPost=/bin/bash "{oc_sh}" engine stopped' in rendered
+    assert "User=daniel347x" in rendered and "Group=daniel347x" in rendered and "Environment=HOME=/home/daniel347x" in rendered
+    assert "WantedBy=multi-user.target" in rendered
+    assert "@" not in rendered
+    assert [c for c, _ in seen] == [
+        ["sudo", "-n", "tee", str(target)],
+        ["sudo", "-n", "chmod", "0644", str(target)],
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", S.UNIT],
+    ]
+    assert "installed and enabled" in capsys.readouterr().out
+
+    # Loud failure when any sudo -n systemctl step fails.
+    def failing_run(cmd, **kw):
+        return SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required")
+
+    assert S.install_unit(unit_dir=unit_dir, run=failing_run) == 1
+    assert "sudo: a password is required" in capsys.readouterr().out
 
     # From a bound snapshot the same renderer still names the canonical checkout, never the snapshot folder.
     snap, checkout, _ = _snapshot(tmp_path, commit="f" * 40)
-    S.install_unit(unit_dir=tmp_path / "snapshot-units", origin=str(snap / "scripts" / "phone_links_server.py"))
-    text = (tmp_path / "snapshot-units" / S.UNIT).read_text(encoding="utf-8")
+    snap_dir = tmp_path / "snapshot-units"
+    snap_dir.mkdir()
+    assert S.install_unit(unit_dir=snap_dir, origin=str(snap / "scripts" / "phone_links_server.py"), run=fake_run) == 0
+    text = (snap_dir / S.UNIT).read_text(encoding="utf-8")
     assert f'ExecStart=/bin/bash "{checkout}/scripts/source_entry.sh"' in text
     assert str(snap) not in text

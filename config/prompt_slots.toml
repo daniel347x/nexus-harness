@@ -122,24 +122,6 @@ native_oversized_output = "keep_default"
 native_grep_glob = "keep_default"
 manager_gpt_bridge = { action = "replace", fragment = "agents/prompts/manager_gpt/bridge.md", suffix = "\n" }
 
-[profiles.opencode_manager_quick]
-runtime = "opencode"
-role = "manager_quick"
-kind = "manager-quick"
-agent = "manager-quick"
-doctrine = "quick_worker_doctrine"
-parts = [
-  { path = "agents/prompts/overlays/opencode_manager_quick_preamble.md" },
-  { doc = "quick_worker_doctrine" },
-]
-[profiles.opencode_manager_quick.slots.quick_worker_doctrine]
-native_workdir = "keep_default"
-native_workflowy_tools = "keep_default"
-native_grep_glob = "keep_default"
-native_helper_wait = "keep_default"
-native_context = "keep_default"
-native_oversized_output = "keep_default"
-
 [profiles.claude_quick_worker]
 runtime = "claude"
 role = "quick_worker"
@@ -151,7 +133,7 @@ parts = [
   { path = "agents/prompts/quick_worker.md", before = "\n\n---\n\n", trim = "strip", check_residuals = true },
   { doc = "quick_worker_doctrine", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_seat_runtime.md", before = "\n\n---\n\n", trim = "strip" },
-  { path = "scripts/claude_headless/context.py", assignment = "RUNTIME", before = "\n\n" },
+  { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_quick_worker.slots.quick_worker_doctrine]
 native_workdir = { action = "replace", fragment = "agents/prompts/fragments/claude/quick_native_workdir.md" }
@@ -174,7 +156,7 @@ parts = [
   # Legacy assembly stripped before D-MARKERS removed the final worker-only end
   # comment. Its preceding blank line therefore survives in the frozen prompt.
   { path = "agents/prompts/overlays/claude_cast_runtime.md", before = "\n\n\n---\n\n", trim = "strip" },
-  { path = "scripts/claude_headless/context.py", assignment = "RUNTIME", before = "\n\n" },
+  { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_cast_worker.slots.worker_doctrine]
 worker_only_1 = "keep_default"
@@ -200,7 +182,7 @@ parts = [
   { doc = "conductor", before = "\n\n---\n\n", trim = "strip" },
   { doc = "worker_doctrine", before = "\n\n---\n\n", trim = "strip" },
   { path = "agents/prompts/overlays/claude_conductor_runtime.md", before = "\n\n---\n\n", trim = "strip" },
-  { path = "scripts/claude_headless/context.py", assignment = "RUNTIME", before = "\n\n" },
+  { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_conductor.slots.conductor]
 native_context = { action = "replace", fragment = "agents/prompts/fragments/claude/conductor_native_context.md" }
@@ -227,7 +209,7 @@ check_residuals = true
 parts = [
   { doc = "manager", trim = "rstrip" },
   { path = "agents/prompts/overlays/claude_manager_runtime.md", before = "\n\n", trim = "strip" },
-  { path = "scripts/claude_headless/context.py", assignment = "RUNTIME", before = "\n\n" },
+  { path = "agents/prompts/overlays/claude_native_context_runtime.md", before = "\n\n" },
 ]
 [profiles.claude_manager.slots.manager]
 native_workflowy_tools = { action = "replace", fragment = "agents/prompts/fragments/claude/manager_native_workflowy_tools.md" }
@@ -236,26 +218,6 @@ native_context = { action = "replace", fragment = "agents/prompts/fragments/clau
 native_oversized_output = { action = "replace", fragment = "agents/prompts/fragments/claude/manager_native_oversized_output.md" }
 native_grep_glob = { action = "replace", fragment = "agents/prompts/fragments/claude/manager_native_grep_glob.md" }
 manager_gpt_bridge = "omit"
-
-[profiles.claude_manager_quick]
-runtime = "claude"
-role = "manager_quick"
-kind = "manager-quick"
-agent = "manager-quick"
-doctrine = "quick_worker_doctrine"
-# Deliberately no native overrides or residual scan: PREAMBLE forbids using the
-# primary Manager's context callback, exactly as the existing native child does.
-parts = [
-  { path = "agents/prompts/overlays/claude_manager_quick_preamble.md" },
-  { doc = "quick_worker_doctrine" },
-]
-[profiles.claude_manager_quick.slots.quick_worker_doctrine]
-native_workdir = "keep_default"
-native_workflowy_tools = "keep_default"
-native_grep_glob = "keep_default"
-native_helper_wait = "keep_default"
-native_context = "keep_default"
-native_oversized_output = "keep_default"
 
 [profiles.agy_quick_worker]
 runtime = "antigravity"

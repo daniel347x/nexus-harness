@@ -133,13 +133,12 @@ def date_bound(value, now_ms: int) -> int | None:
     return int(parsed.timestamp() * 1000)
 
 
-def program_bar(cfg, program) -> list[int]:
-    """Decide bars are stored in the engine Desk store; a missing store raises instead of guessing."""
-    from engine.desk.store import Desk
-    with Desk.reader(cfg.get("engine_store_path") if isinstance(cfg, dict) else None) as desk:
-        modes = desk.get_modes()
-    selected = (modes.get("programs") or {}).get(program, modes.get("default") or {})
-    return list(selected.get("bar", [1, 2]))
+def program_bar(cfg, program, *, room=None) -> list[int]:
+    """Decide bars come strictly from Room.desk_modes(); missing store or scope fails loudly."""
+    from memory import desk_records
+    modes = desk_records.load_modes(cfg, room=room)
+    selected = desk_records.mode_for(modes, program)
+    return list(selected["bar"])
 
 
 def query_levels(query: Query, cfg) -> tuple[list[int], list[int] | None]:
@@ -341,9 +340,10 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     meaning = None
     meaning_failure = None
     if not query.no_vectors:
+        from memory import embed
         try:
             meaning = vectors.source(db, phrasings, levels, cfg=cfg)
-        except Exception as error:
+        except (embed.EmbeddingError, OSError, ValueError, KeyError) as error:
             # Provider details can contain credentials; expose only the failure type.
             meaning_failure = f"query embedding failed: {type(error).__name__}"
     meaning_lists = (meaning or {}).get("lists") or {}

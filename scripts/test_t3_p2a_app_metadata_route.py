@@ -211,7 +211,6 @@ def test_at_t3_03_http_glimpse_render_typed_envelope_and_structured_error(monkey
 
 def test_at_t3_03_http_readonly_mark_poll_zero_writes(tmp_path, monkeypatch):
     _ensure_pane_path()
-    import app_room_hub
     from _mark_store_fixture import T0, scenario, sql_rows
     from engine.store import Store
     import hub_fixture
@@ -221,35 +220,30 @@ def test_at_t3_03_http_readonly_mark_poll_zero_writes(tmp_path, monkeypatch):
 
     db_path, _settings = scenario(tmp_path, monkeypatch)
     sql_rows(db_path, "INSERT INTO mark_meta VALUES ('round_reads_since', ?, ?)", ("1234.5", T0))
-    prev_hub = app_room_hub._default_hub
-    hub = hub_fixture.bind(db_path)
+    hub_fixture.bind(db_path)
+    rr = RoundReads(clock=lambda: 1234.5)
+    reg = marks.Registry({"round-reads": marks.RoundReadsKind(rr)})
+
+    writes: list[str] = []
+    orig_write = Store.write
+
+    def spy_write(self, *args, **kwargs):
+        writes.append(repr((args, kwargs)))
+        return orig_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "write", spy_write)
+    httpd, thread = _start_server(server.Handler, marks=reg)
     try:
-        rr = RoundReads(clock=lambda: 1234.5)
-        reg = marks.Registry({"round-reads": marks.RoundReadsKind(rr)})
-
-        writes: list[str] = []
-        orig_write = Store.write
-
-        def spy_write(self, *args, **kwargs):
-            writes.append(repr((args, kwargs)))
-            return orig_write(self, *args, **kwargs)
-
-        monkeypatch.setattr(Store, "write", spy_write)
-        httpd, thread = _start_server(server.Handler, marks=reg)
-        try:
-            port = httpd.server_address[1]
-            status, _, raw = _http_request(
-                port,
-                "GET",
-                "/api/marks/round-reads?session=claude:cc-11111111-2222-4333-8444-555555555555",
-            )
-            assert status == 200, f"GET /api/marks/round-reads failed ({status}): {raw[:200]!r}"
-            assert writes == [], f"Read-only HTTP mark poll invoked Store.write: {writes}"
-        finally:
-            _stop_server(httpd, thread)
+        port = httpd.server_address[1]
+        status, _, raw = _http_request(
+            port,
+            "GET",
+            "/api/marks/round-reads?session=claude:cc-11111111-2222-4333-8444-555555555555",
+        )
+        assert status == 200, f"GET /api/marks/round-reads failed ({status}): {raw[:200]!r}"
+        assert writes == [], f"Read-only HTTP mark poll invoked Store.write: {writes}"
     finally:
-        hub.stop()
-        app_room_hub.set_hub(prev_hub)
+        _stop_server(httpd, thread)
 
 
 # ---------------------------------------------------------------------------

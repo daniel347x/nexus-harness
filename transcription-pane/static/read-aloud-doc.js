@@ -7,7 +7,7 @@
 (() => {
   'use strict';
   const g = globalThis;
-  const SECTION_MAX = 48000, DOC_ONE = 24000, TITLE_MS = 20000;
+  const SECTION_MAX = 48000, DOC_ONE = 24000;
   const CACHE = 'pane_read_aloud_doc_v1:', VERSION = 1;
   const HEADING = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/;
   const FENCE = /^( *)(`{3,}|~{3,})(.*)$/;
@@ -272,34 +272,30 @@ COVERS: at most 14 words saying what the listener will hear across the WHOLE sec
 Output only those lines, in section order, nothing else. Do not regroup, move, add or remove sections.`;
 
   async function titleSections(plan, options) {
-    const timers = options.timers || g, controller = new AbortController();
-    let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = timers.setTimeout(() => { controller.abort(); reject(new Error('titling timed out')); }, TITLE_MS);
-    });
     try {
-      const call = async () => {
-        const response = await (options.fetch || g.fetch.bind(g))('/api/note-writer', { method: 'POST',
-          headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-          body: JSON.stringify({ schemaVersion: 1, system: TITLE_PROMPT, user: 'SKELETON:\n\n' + skeleton(plan),
-                                 model: 'claude-haiku-5-5', effort: 'low' }) });
-        if (!response.ok) throw new Error('titling failed');
-        const data = await response.json(), titles = new Map();
-        for (const line of String(data.text || '').split('\n')) {
-          const m = /^\s*(\d+)\s*\|\s*([^|]+)\|\s*([^|]+)\s*$/.exec(line);
-          if (!m) continue;
-          const index = Number(m[1]) - 1, title = cleanTitle(m[2]), covers = m[3].trim().replace(/\s+/g, ' ');
-          const words = title.split(' ').length;
-          if (index >= 0 && index < plan.sections.length && words >= 2 && words <= 6 && covers.split(' ').length <= 14 && !titles.has(index)) {
-            titles.set(index, { title, covers });
-          }
+      const response = await (options.fetch || g.fetch.bind(g))('/api/note-writer', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schemaVersion: 1, system: TITLE_PROMPT, user: 'SKELETON:\n\n' + skeleton(plan),
+                               model: 'claude-haiku-5-5', effort: 'low' }) });
+      if (!response.ok) throw new Error('the note writer answered HTTP ' + response.status);
+      let data;
+      try { data = await response.json(); } catch (_) { throw new Error('the note writer answered with no JSON'); }
+      const titles = new Map();
+      for (const line of String(data.text || '').split('\n')) {
+        const m = /^\s*(\d+)\s*\|\s*([^|]+)\|\s*([^|]+)\s*$/.exec(line);
+        if (!m) continue;
+        const index = Number(m[1]) - 1, title = cleanTitle(m[2]), covers = m[3].trim().replace(/\s+/g, ' ');
+        const words = title.split(' ').length;
+        if (index >= 0 && index < plan.sections.length && words >= 2 && words <= 6 && covers.split(' ').length <= 14 && !titles.has(index)) {
+          titles.set(index, { title, covers });
         }
-        return { titles, status: titles.size ? 'model' : 'fallback' };
-      };
-      return await Promise.race([call(), timeout]);
-    } catch (_) {
-      return { titles: new Map(), status: 'fallback' };
-    } finally { timers.clearTimeout(timer); }
+      }
+      return { titles, status: titles.size ? 'model' : 'fallback' };
+    } catch (error) {
+      // The call failed, so no titles were made: the deterministic headings stand, the error is kept for the player's
+      // status line, and the failure is never written to the cache as an answer.
+      return { titles: new Map(), status: 'error', error };
+    }
   }
 
   function deviceStorage(options) { try { return options.storage === undefined ? g.localStorage : options.storage; } catch (_) { return null; } }
@@ -329,7 +325,7 @@ Output only those lines, in section order, nothing else. Do not regroup, move, a
   //   id=opc-pane@readAloudDoc.prepare,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's foundation API: await only hashing/cache lookup then paint deterministic sections at once; .titled updates titles/covers from one Haiku low skeleton-only note-writer call with a 20 s abort and deterministic fallback. Cache boundaries/titles by document-content SHA-256 on this device; section keys use caller-supplied stable document identity plus section text, shared across devices. No player shell or page integration.,
+  //   comment=View's foundation API: await only hashing/cache lookup then paint deterministic sections at once; .titled updates titles/covers from one Haiku low skeleton-only note-writer call, and a failed call keeps the deterministic headings and reports its error to the player without caching it. Cache boundaries/titles by document-content SHA-256 on this device; section keys use caller-supplied stable document identity plus section text, shared across devices. No player shell or page integration.,
   // ]
   async function prepare({ identity, text: input, gatheredTags = false }, options = {}) {
     if (typeof identity !== 'string') throw new TypeError('Read Aloud needs a stable document identity string');
@@ -350,15 +346,17 @@ Output only those lines, in section order, nothing else. Do not regroup, move, a
     if (!titleFlights.has(hash)) {
       titleFlights.set(hash, titleSections(plan, options).finally(() => titleFlights.delete(hash)));
     }
-    plan.titled = titleFlights.get(hash).then(({ titles, status }) => {
+    plan.titled = titleFlights.get(hash).then(({ titles, status, error }) => {
       for (const [index, words] of titles) Object.assign(plan.sections[index], words);
       plan.titlesStatus = status;
-      cachePlan(storage, hash, plan);
+      plan.titlesError = status === 'error' ? String(error?.message || error) : '';
+      // A failed titling is not cached: the next open asks again, and the deterministic headings served meanwhile.
+      if (status !== 'error') cachePlan(storage, hash, plan);
       return plan;
     });
     return plan;
   }
 
   g.opcReadAloudDoc = Object.freeze({ section, prepare, sectionKey, units: input => units(canonical(input)),
-    constants: Object.freeze({ SECTION_MAX, DOC_ONE, TITLE_MS }) });
+    constants: Object.freeze({ SECTION_MAX, DOC_ONE }) });
 })();

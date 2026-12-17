@@ -25,11 +25,17 @@ function appMetadata() {
   return appMetadataSeam;
 }
 const contentText = content => typeof content === 'string' ? content : content.map(block => block.text).join('');
+const jsonReply = (body, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  text: async () => JSON.stringify(body),
+  json: async () => body,
+});
 
 // U31 T6(b): the plain-session context route's reply (/api/opencode/context?id=…&historyMode=…, P2).
 // A fixture states the settled prose it serves; the route-shaped fields follow from it: UTF-8 bytes and
 // one cumulative UTF-16 end per block, exactly as the server's own history serialization reports them.
-function plainSessionReply(sessionId, historyMode, spec) {
+function plainSessionReply(sessionId, historyMode, spec, witness = null) {
   const stated = typeof spec === 'string' ? { text: spec } : (spec || {});
   const text = typeof stated.text === 'string' ? stated.text : '';
   const blocks = text ? text.split('\n\n---\n\n') : [];
@@ -40,6 +46,7 @@ function plainSessionReply(sessionId, historyMode, spec) {
   });
   return { schemaVersion: 1, backend: 'opencode', sessionId, text, bytes: Buffer.byteLength(text, 'utf8'),
     historyMode, historyBoundaries,
+    ...(witness ? { target: { backend: 'opencode', sessionId, witness } } : {}),
     users: Number.isInteger(stated.users) ? stated.users : blocks.filter(block => block.startsWith('[USER]')).length,
     ...(Number.isInteger(stated.readAt) ? { readAt: stated.readAt } : {}) };
 }
@@ -82,17 +89,25 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     fetch: async (url, options) => {
       requests.push([url, options?.body && JSON.parse(options.body)]);
       if (fetchHook) await fetchHook(ctx, url);
-      if (url === '/oc/api/session/active') return { ok: true, json: async () => ({ data: {} }) };
-      if (url === '/api/send') return { ok: true, json: async () => ({ data: { id: 'offline-id' }, thinking: 'unchanged' }) };
+      if (url === '/api/send') return jsonReply({ schemaVersion: 1, message: { id: 'offline-id', key: 'offline-id' } });
+      if (url === '/api/v2/managers') return jsonReply({ schemaVersion: 1, managers: [] });
+      if (url.startsWith('/api/v2/sessions/')) {
+        const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length).split('?')[0]);
+        if (!plainSessions.has(sid)) return jsonReply({ schemaVersion: 1, session: null });
+        const spec = plainSessions.get(sid);
+        const witness = (spec && typeof spec === 'object' && spec.witness) || 'w-offline';
+        return jsonReply({ schemaVersion: 1, session: { id: sid, engine: 'opencode', title: 'Offline Manager' },
+          target: { backend: 'opencode', sessionId: sid, witness } });
+      }
       if (url.startsWith('/api/opencode/context?')) {
         const query = new URLSearchParams(url.slice(url.indexOf('?') + 1)), sid = query.get('id');
         if (!plainSessions.has(sid)) throw new Error('no plain-session context fixture for ' + url);
         const spec = plainSessions.get(sid);
-        return { ok: true, json: async () => plainSessionReply(sid, query.get('historyMode') || 'whole', spec) };
+        return jsonReply(plainSessionReply(sid, query.get('historyMode') || 'whole', spec, query.get('witness')));
       }
       if (url !== '/api/note-writer' && !url.startsWith('https://')) throw new Error('unexpected offline request ' + url);
       if (responseHook) return responseHook(ctx, url, options);
-      return { ok: true, json: async () => response };
+      return jsonReply(response);
     },
   };
   ctx.window = ctx;
@@ -108,8 +123,8 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   vm.runInContext(ocManager, ctx);
   if (coreHook) coreHook(ctx);
   vm.runInContext(reader, ctx);
-  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, paintDetailsSummary, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
-  vm.runInContext('Object.assign(this.api,{openCodeManagerApi,acceptOpenCodeManager,sendOpenCodeManager,controlOpenCodeManager,pollOpenCodeManager,applyOpenCodeSendReceipt,launchOpenCodeManager,adoptOpenCodeLaunch,newManagerRuntime,selectedOpenCodeModel,fillOpenCodeModels,loadOpenCodeManagerCatalog,syncComposerCardWatch,applyClaudeCard,hasPendingClaudeWork})',ctx);
+  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, renderClaudeLayout, controlClaude, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, renderNewManager, handleTargetMessage, claudeBusy, paintDetailsSummary, replayExclusions, copyText, status, resolveStatus, sendTargetValue, postSendBody, refreshRoomState};', ctx);
+  vm.runInContext('Object.assign(this.api,{openCodeManagerApi,acceptOpenCodeManager,controlOpenCodeManager,newManagerRuntime,selectedOpenCodeModel,moveToCurrentManager,replySends,replySendWaiters})',ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, heldDialogs, storage,
     // U31 T6(b): what the plain-session context route answers for one OpenCode session (prose only; the reply is route-shaped).
     plainContext: (sid, spec) => { plainSessions.set(sid, spec); },

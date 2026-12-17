@@ -133,15 +133,29 @@ def _registry_rows(rows):
 
 
 def gather(rows, *, interface=None, **kwargs):
+    from oc_view import extract_yaml_block
+
     wf = kwargs.pop("wf", None) or FakeWF(rows)
-    # W4-A: the registry is seats_tenures via Room; these cases describe it in the root note they already build.
-    original = S._all_room_tenures
-    S._all_room_tenures = lambda program: _registry_rows(rows)
+    room = kwargs.pop("room", None)
+    current = kwargs.pop("current", {"text": "", "messages": [], "errors": []})
+    owned_store = None
+    if room is None:
+        owned_store, room = _memory_room()
+        note = (rows[0] if rows else {}).get("note") or ""
+        pi = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
+        policy = (extract_yaml_block(note, "policy") or {}).get("policy") or {}
+        seed = pi.get("seed") if isinstance(pi, dict) and isinstance(pi.get("seed"), dict) else {}
+        skyview = S._record_handle(seed.get("skyview"))
+        kind = "quick" if isinstance(policy, dict) and policy.get("profile") == "quick" else "full"
+        _seed_program(owned_store, "[ap:PROG01]", kind=kind, skyview=skyview)
+    original = S._room_brief_tenures
+    S._room_brief_tenures = lambda program, *, room=None: _registry_rows(rows)
     try:
-        return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf,
-                                            current={"text": "", "messages": [], "errors": []}, **kwargs)), wf
+        return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, room=room, current=current, **kwargs)), wf
     finally:
-        S._all_room_tenures = original
+        S._room_brief_tenures = original
+        if owned_store is not None:
+            owned_store.close()
 
 
 def test_complete_numeric_registry_does_not_depend_on_native_survival_and_reports_are_whole():
@@ -258,7 +272,7 @@ def test_quick_assignment_and_actual_result_order_keep_partial_as_one_piece():
     assert result["text"].count("The original assignment.") == 1
     assert result["text"].count("First piece landed.") == 1
     assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
-    assert result["quick"]["state"] == "done"
+    assert result["quick"] == {}
     assert result["watermark"]["conductor"] is None
     assert not any(item["class"] in {"report", "ledger", "scope"} for item in result["items"])
     ranges = [window for item in result["items"] if item["id"] == uid(2) for window in item["ranges"]]
@@ -904,13 +918,7 @@ def test_gather_injects_current_unreported_material_and_cut_message_ids():
     wf = FakeWF(rows)
     current = {"text": "The current Conductor is working beyond the last report.",
                "messages": [{"id": "msg_current", "sessionId": "ses_2", "at": NOW, "text": "Unreported work."}], "errors": []}
-    result = None
-    original = S._all_room_tenures
-    S._all_room_tenures = lambda program: _registry_rows(rows)   # W4-A: the registry is Room's tenures
-    try:
-        result = asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current=current))
-    finally:
-        S._all_room_tenures = original
+    result, _ = gather(rows, wf=wf, current=current)
     assert result["text"].endswith(current["text"])
     assert result["cut"]["messages"]["msg_current"]["at"] == NOW
     assert result["cut"]["messages"]["msg_current"]["incorporated"]
@@ -1084,62 +1092,50 @@ def test_the_hour_appendix_shows_a_round_that_began_before_the_hour_whole():
 
 
 def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_hour(monkeypatch):
-    database = sqlite3.connect(":memory:")
-    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer, id text)")
+    import opencode_records
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
     history = [native("older", NOW - 20000, "An earlier round's reply."), native("ask", NOW - 9000, "Assess U57.", "user"),
                step("substance", NOW - 5000, "THE SUBSTANCE, written beside a tool call."),
                native("shell", NOW - 4000, "<shell state=completed>", "synthetic"), native("final", NOW - 100, "Done; see above.")]
-    for seq, message in enumerate(history):
-        database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
-                         ("ses_one", message["type"], message["time"]["created"], json.dumps(message), seq, message["id"]))
-    import oc_view_now
-    monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
+    st = Store.open(create=True)
+    try:
+        ensure_state(st)
+        _seed_conductor(st, "ses_one", engine="opencode", model="openai/gpt-6.1-sol")
+    finally:
+        st.close()
+    monkeypatch.setattr(opencode_records, "read_conversation", lambda sid, **kw: {"session_id": sid, "messages": list(history)})
     result = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
     assert [message["id"] for message in result["messages"]] == ["substance", "final"] and not result["errors"]
     assert "An earlier round's reply." not in result["text"]
-    monkeypatch.setattr(S, "LEAD_ROWS", 1)  # a round longer than the read-back bound says so
-    short = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
-    assert [message["id"] for message in short["messages"]] == ["final"]
-    assert "began more than 1 native messages before the hour" in short["text"]
-    database.close()
 
 
 def test_native_hour_reader_uses_database_time_filter_without_a_limit(monkeypatch):
-    database = sqlite3.connect(":memory:")
-    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer, id text)")
-    for number in range(550):
-        message = native(f"m_{number}", NOW - 2000 + number, str(number))
-        database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
-                         ("ses_one", "assistant", message["time"]["created"], json.dumps(message), number, message["id"]))
-    old = native("old", NOW - 7200, "not recent")
-    database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
-                     ("ses_one", "assistant", old["time"]["created"], json.dumps(old), -1, old["id"]))
-    statements = []
-    database.set_trace_callback(statements.append)
-    import oc_view_now
-    monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
-    messages = S._native_messages("ses_one", since=NOW - 3600)
+    import opencode_records
+
+    source = [native("old", NOW - 7200, "not recent")] + [
+        native(f"m_{number}", NOW - 2000 + number, str(number)) for number in range(550)
+    ]
+    calls = []
+    monkeypatch.setattr(opencode_records, "read_conversation",
+                        lambda sid, **kw: calls.append(sid) or {"session_id": sid, "messages": list(source)})
+    messages = S._native_messages("ses_one", since=NOW - 3600, session={"id": "ses_one", "engine": "opencode"})
+    assert calls == ["ses_one"]
     assert len(messages) == 550
     assert messages[0]["id"] == "m_0" and messages[-1]["id"] == "m_549"
-    select = next(statement for statement in statements if statement.lower().startswith("select"))
-    assert "time_created >=" in select
-    assert "limit" not in select.lower()
-    database.close()
 
 
 def test_native_api_fallback_pages_full_history_instead_of_newest_message_scan(monkeypatch):
     import oc_client
-    import oc_view_now
-
-    def unavailable():
-        raise OSError("database unavailable")
+    import opencode_records
 
     source = [native(f"m_{number}", NOW - 2000 + number, str(number)) for number in range(550)]
     calls = []
-    monkeypatch.setattr(oc_view_now, "_connect", unavailable)
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: calls.append(sid) or source)
+    monkeypatch.setattr(opencode_records, "read_conversation",
+                        lambda sid, **kw: calls.append(sid) or {"session_id": sid, "messages": list(source)})
     monkeypatch.setattr(oc_client, "oc_recent_messages", lambda *args, **kwargs: pytest.fail("newest-N API must not run"))
-    assert len(S._native_messages("ses_one", since=NOW - 3600)) == 550
+    assert len(S._native_messages("ses_one", since=NOW - 3600, session={"id": "ses_one", "engine": "opencode"})) == 550
     assert calls == ["ses_one"]
 
 
@@ -1220,7 +1216,7 @@ class EarlierWF(FakeWF):
         if family == "node" and verb == "scry" and params["root_handle"] != "[ap:PROG01]":
             self.calls.append((family, verb, params))
             return json.dumps({"success": False, "error": {"code": "root_not_in_cache", "message": "no such node"}})
-        if family == "anchor" and verb == "dock.peek":
+        if family == "anchor" and verb == "dock.peek" and not params.get("recursive"):
             self.calls.append((family, verb, params))
             assert params["dock_handle"] == SESSION_DOCK and params["include_archives"] and params["include_completed"]
             return json.dumps({"success": True, "rows": [{"uuid": row["id"], "title": row["name"].split(" #")[0],
@@ -1276,15 +1272,17 @@ def test_earlier_records_by_the_cut_ledger_join_the_packet_as_the_program_s_own_
 
 
 def test_earlier_records_by_the_sibling_rule_need_the_title_and_a_note_that_names_the_root():
+    # D2 eec5e073a retired sibling title/note heuristics: earlier records come strictly from Unit 7's cut ledger.
+    assert not hasattr(S, "_legacy_sibling_matches_earlier")
     rows, _ = earlier_program()
     old = earlier_dock(900, "DOCK02", "005 · 2026-11-12")
     decoy = earlier_dock(910, "DOCK03", "006", note="Moved out of [ap:ELSE99]: another program's record.")
     other = node(920, "OTHERX", "Another program · earlier record, cut at -001", EARLIER_NOTE, parent=500)
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, decoy], [old[0], decoy[0], other]),
                         earlier_records=True)
-    assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK02]", "a sibling of the root")]
-    assert uid(901) in result["cut"]["nodes"] and uid(911) not in result["cut"]["nodes"]
-    assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]", uid(900), uid(910)]
+    assert result["earlierRecords"] == []
+    assert uid(901) not in result["cut"]["nodes"] and uid(911) not in result["cut"]["nodes"]
+    assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]"]
 
 
 def test_a_ledger_dock_that_cannot_be_read_is_a_pending_gap_and_the_packet_still_builds():
@@ -1297,14 +1295,16 @@ def test_a_ledger_dock_that_cannot_be_read_is_a_pending_gap_and_the_packet_still
 
 
 def test_earlier_records_named_by_the_root_note_s_own_line_are_read_when_their_title_says_so():
+    # D2 eec5e073a retired root-note prose heuristics: earlier records come strictly from Unit 7's cut ledger.
+    assert not hasattr(S, "_legacy_root_note_earlier_handles")
     rows, _ = earlier_program()
     rows[0]["note"] = ("Earlier record, cut at -036 (everything before it): [ap:DOCK04], left beside this root's old "
                        "home in Manager-Session-104.\nEarlier record, misnamed: [ap:NOTDCK].\n\n" + rows[0]["note"])
     old = earlier_dock(930, "DOCK04", "036", note="A hand-made earlier record.")
     stray = [{**node(940, "NOTDCK", "📦 A plain node", "Not an earlier record.", parent=500), "_nexus_archive": True}]
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, stray]), earlier_records=True)
-    assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK04]", "the root note")]
-    assert uid(931) in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]
+    assert result["earlierRecords"] == []
+    assert uid(931) not in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]
 
 
 # ------------------------------------------------- the boom input changes: three packet fixes, block ids, the table
@@ -1550,8 +1550,7 @@ def test_packet_toc_names_the_quick_root_note_s_configuration_blocks():
     assert not any(item["class"] == "stage" for item in packet["items"])  # the seed names the root itself
     toc = S.packet_toc(packet)
     line = next(entry["line"] for entry in toc["entries"] if entry["handle"] == "[ap:PROG01]")
-    assert line.endswith(" · the quick program's configuration and its references: program_interface, policy, "
-                         "quick_state")
+    assert line.endswith(" · the quick program's configuration and its references: program_interface, policy")
 
 
 def test_packet_toc_groups_the_no_conductor_history_by_origin_even_when_its_blocks_interleave():
@@ -1568,6 +1567,8 @@ def test_packet_toc_groups_the_no_conductor_history_by_origin_even_when_its_bloc
 
 
 def test_earlier_records_accepts_typed_program_interface_list_without_title_wording():
+    # D2 eec5e073a retired program_interface.earlier_records YAML discovery: Unit 7's cut ledger is the sole source.
+    assert not hasattr(S, "_typed_root_earlier_records")
     rows, _ = earlier_program()
     rows[0]["note"] = (
         "```yaml\nprogram_interface:\n  earlier_records:\n    - '[ap:DOCK09]'\n  sessions: []\n```\n"
@@ -1575,15 +1576,19 @@ def test_earlier_records_accepts_typed_program_interface_list_without_title_word
     old = [{**node(960, "DOCK09", "📦 Renamed archive container", "Moved history.", parent=500), "_nexus_archive": True},
            {**node(961, "OLD009", "⚖️ DECISION · typed earlier", "Kept.", parent=960, tags=["prog-decision"]), "_nexus_archive": True}]
     result, _ = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old]), earlier_records=True)
-    assert [(r["handle"], r["source"]) for r in result["earlierRecords"]] == [("[ap:DOCK09]", "program_interface")]
-    assert uid(961) in result["cut"]["nodes"]
+    assert result["earlierRecords"] == []
+    assert uid(961) not in result["cut"]["nodes"]
 
 
 def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
-    """U06-L5 Surface 3: _native_messages routes agy- through oc_claude_view.agy_messages (preserving full rounds
-    when since is given), and recent_messages guards _round_lead_in strictly to opencode."""
+    """D2 Room-routed story _native_messages and recent_messages for antigravity via oc_claude_view.messages."""
     import oc_claude_view as cv
     import oc_view_story as S
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    assert not hasattr(cv, "agy_messages")
+    assert not hasattr(S, "_round_lead_in")
 
     EID = "agy-66666666-6666-4666-8666-666666666666"
     t0 = 1_796_700_000
@@ -1597,8 +1602,13 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
         {"id": "a2", "type": "assistant", "finish": "stop", "time": {"created": (t0 - 100) * 1000},
          "content": [{"type": "text", "text": "Final in hour"}]},
     ]
-    monkeypatch.setattr(cv, "agy_messages", lambda sid, **kw: list(fake_msgs))
-    monkeypatch.setattr(S, "_round_lead_in", lambda *a, **kw: pytest.fail("_round_lead_in must not run for agy-"))
+    st = Store.open(create=True)
+    try:
+        ensure_state(st)
+        _seed_conductor(st, EID, engine="antigravity", model="antigravity/gemini-4-neon")
+    finally:
+        st.close()
+    monkeypatch.setattr(cv, "messages", lambda sid, **kw: list(fake_msgs))
 
     # _native_messages with since drops wholly older rounds but preserves the full spanning round
     sliced = S._native_messages(EID, since=t0 - 3600)
@@ -1609,3 +1619,301 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
     rec = S.recent_messages(row, now=t0)
     assert rec["errors"] == []
     assert [m["id"] for m in rec["messages"]] == ["a1", "a2"]
+
+
+# ------------------------------------------------------------------ Unit 8: Room-backed Briefs Option A (D-902 rev 1 / WO-R1 + WO-R2)
+
+
+def _memory_room():
+    from engine.prog.reports import ensure as ensure_reports
+    from engine.room import Room
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    store = Store.memory()
+    ensure_state(store)
+    ensure_reports(store)
+    return store, Room.over(store)
+
+
+def _seed_program(store, prog_id="[ap:PROG01]", *, kind="full", title="Story Briefs Test",
+                  skyview="[ap:SKY001]", brief=None):
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle, skyview, brief, excluded_families) "
+            "VALUES (?, ?, ?, ?, 'open', ?, ?, '[]')",
+            (prog_id, kind, title, float(NOW - 10_000), skyview, brief),
+        )
+
+
+def _seed_message(store, *, key, to, body, kind="steer", sender="cc-mgr-001", state="passed",
+                  passed_to=None, ref=None, record=None, passed_seq=None, created_at=None):
+    created = float(NOW - 2000 if created_at is None else created_at)
+    with store.write("state") as tx:
+        cur = tx.execute(
+            'INSERT INTO messages(key, kind, sender, "to", body, record, ref, wake, delivery, '
+            "created_at, state, passed_to, claims, passed_at, passed_seq) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'now', 'steer', ?, ?, ?, ?, ?, ?)",
+            (
+                key, kind, sender, to, body, record, ref, created, state, passed_to,
+                1 if state in ("passing", "passed") else 0,
+                created + 1.0 if state == "passed" else None,
+                passed_seq,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def _seed_conductor(store, sid, *, prog_id="[ap:PROG01]", seat_number=1, holds_seat=1,
+                    seat_input=None, close_requested_at=None, engine="claude", model="claude-opus-5-5"):
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions(id, engine, program, role, model, seat, seat_number, holds_seat, "
+            "seat_input, covered_seq, started_at, close_requested_at, close_requested_by, close_on_done) "
+            "VALUES (?, ?, ?, 'conductor', ?, ?, ?, ?, ?, 0, ?, ?, ?, 0)",
+            (
+                sid, engine, prog_id, model, f"program:{prog_id}", seat_number, holds_seat,
+                seat_input, float(NOW - 5000 + seat_number * 100),
+                close_requested_at, sid if close_requested_at is not None else None,
+            ),
+        )
+
+
+def test_room_briefs_never_promote_steer_prose_ignition_or_ref_mentions_and_never_sweep_messages():
+    """WO-R1 + WO-R2 (D-902 rev 1 Option A): steer bodies mentioning #prog-brief handles ('superseding [ap:OLD]' /
+    'compare [ap:OLD]'), ignition Brief: clauses, --about refs, and stale programs.brief are NEVER promoted into
+    current_briefs or orientation; Room.messages is never swept; Room-backed tenures report Briefs: not known."""
+    import oc_launch
+
+    store, real_room = _memory_room()
+    try:
+        _seed_program(store, brief="[ap:STALE0]")
+        init_body = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:BRIEF1]", "[ap:EXTBR2]"])
+        m_init = _seed_message(store, key="init:cc-322", to="cc-322", body=init_body, passed_to="cc-322", passed_seq=1,
+                               created_at=NOW - 4000)
+        _seed_conductor(store, "cc-322", seat_number=322, holds_seat=1, seat_input=m_init)
+
+        # Steer bodies mentioning tagged #prog-brief handles (superseding / comparing) must NEVER promote them.
+        _seed_message(
+            store, key="steer:supersede", to="program:[ap:PROG01]", passed_to="cc-322", state="passed", kind="steer",
+            body="Superseding [ap:OLD] — please compare [ap:OLD] with [ap:BRIEF1], and ignore [ap:UNSEEN].",
+            record="[ap:OLD]", passed_seq=2, created_at=NOW - 3000,
+        )
+        # Waiting steer with --about ref pointing to an external #prog-brief must also NEVER be promoted or fetched.
+        _seed_message(
+            store, key="steer:waiting-ref", to="program:[ap:PROG01]", state="waiting", kind="steer",
+            body="Compare [ap:OLD] again before closing.", ref="[ap:EXTBR3]", created_at=NOW - 2000,
+        )
+
+        class _NoMessagesRoom:
+            def messages(self, *a, **kw):
+                raise AssertionError("WO-R2: oc_view_story must not sweep Room.messages for Brief discovery")
+
+            def __getattr__(self, name):
+                return getattr(real_room, name)
+
+        rows = [
+            root({"sessions": []}),
+            node(2, "SKY001", "SkyView", "Core architecture."),
+            node(3, "OLD", "Superseded Old Brief", "Old superseded brief body.", tags=["prog-brief"]),
+            node(4, "BRIEF1", "Primary Brief", "Primary brief body.", tags=["prog-brief"]),
+            node(5, "STALE0", "Stale Program Brief", "Stale program brief body.", tags=["prog-brief"]),
+        ]
+        ext_brief2 = node(6, "EXTBR2", "External Ignition Brief", "External ignition body.", parent=999, tags=["prog-brief"])
+        ext_brief3 = node(7, "EXTBR3", "External Ref Brief", "External ref body.", parent=999, tags=["prog-brief"])
+        unseen_ext = node(8, "UNSEEN", "Unrelated External", "Never fetched.", parent=999)
+        wf = FakeWF(rows, external=[ext_brief2, ext_brief3, unseen_ext])
+
+        result = asyncio.run(S.gather_program(
+            "[ap:PROG01]", wf=wf, room=_NoMessagesRoom(), current={"text": "", "messages": [], "errors": []},
+        ))
+
+        assert result["registry"][-1]["briefs_source"] == "room"
+        assert result["registry"][-1]["briefs"] == []
+        assert result["registry"][-1]["briefs_known"] is False
+        assert not [item for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
+        for forbidden in ("Old superseded brief body.", "Primary brief body.", "Stale program brief body.",
+                          "External ignition body.", "External ref body."):
+            assert forbidden not in result["orientation"]
+        assert "Conductor -322 · cc-322 · report: none · Briefs: not known" in result["text"]
+        assert "Current Briefs: not known" in result["orientation"]
+        assert any("Current Briefs: not known" in q for q in result["qualifications"])
+        for handle in ("[ap:EXTBR2]", "[ap:EXTBR3]", "[ap:UNSEEN]"):
+            assert not any(
+                params.get("node_handle") == handle or params.get("root_handle") == handle
+                for _, _, params in wf.calls
+            )
+    finally:
+        store.close()
+
+
+def test_room_briefs_multi_tenure_handoff_reports_not_known_honestly_without_prose_promotion():
+    """WO-R1 (D-902 rev 1 Option A): multi-tenure handoff keeps every Room tenure row in order with honest
+    Briefs: not known and never promotes Brief handles mentioned in handoff M1 prose."""
+    import oc_launch
+
+    store, room = _memory_room()
+    try:
+        _seed_program(store, brief="[ap:OLD001]")
+
+        m1_body = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:OLD001]"])
+        m1 = _seed_message(store, key="init:cc-001", to="cc-001", body=m1_body, passed_to="cc-001", passed_seq=1,
+                           created_at=NOW - 4000)
+        _seed_conductor(store, "cc-001", seat_number=1, holds_seat=0, seat_input=m1, close_requested_at=float(NOW - 2000))
+
+        m2_body = (
+            "You are Conductor -002 of [ap:PROG01]. Historical context: compare [ap:OLD001] with [ap:NEW002]."
+        )
+        m2 = _seed_message(store, key="handoff:cc-002", to="cc-002", sender="cc-001", body=m2_body,
+                           passed_to="cc-002", passed_seq=1, created_at=NOW - 1900)
+        _seed_conductor(store, "cc-002", seat_number=2, holds_seat=1, seat_input=m2)
+
+        rows = [
+            root({"sessions": []}),
+            node(2, "SKY001", "SkyView", "Architecture rule."),
+            node(3, "OLD001", "Old Brief", "Superseded wave 1 brief.", tags=["prog-brief"]),
+            node(4, "NEW002", "New Brief", "Active wave 2 brief.", tags=["prog-brief"]),
+        ]
+        result = asyncio.run(S.gather_program(
+            "[ap:PROG01]", wf=FakeWF(rows), room=room, current={"text": "", "messages": [], "errors": []},
+        ))
+        assert [entry["number"] for entry in result["registry"]] == [1, 2]
+        assert result["registry"][0]["briefs"] == [] and result["registry"][0]["briefs_known"] is False
+        assert result["registry"][1]["briefs"] == [] and result["registry"][1]["briefs_known"] is False
+        assert "Superseded wave 1 brief." not in result["orientation"]
+        assert "Active wave 2 brief." not in result["orientation"]
+        assert "Conductor -001 · cc-001 · report: none · Briefs: not known" in result["text"]
+        assert "Conductor -002 · cc-002 · report: none · Briefs: not known" in result["text"]
+        assert "Current Briefs: not known" in result["orientation"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("stopped_at", "stop_kind", "expected_stop"),
+    [
+        (None, None, "stopped at: not known · stop kind: not known"),
+        (float(NOW - 2000), "handoff", f"stopped at: {float(NOW - 2000)} · stop kind: handoff"),
+    ],
+    ids=["close request without stop", "close request with recorded stop"],
+)
+def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stopped_at, stop_kind, expected_stop):
+    """A historical close request is not a close or a stop; show only the real Room answer's facts."""
+    from engine.prog.reports import ensure as ensure_reports
+    from engine.room import Room
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
+    try:
+        ensure_state(store)
+        ensure_reports(store)
+        room = Room.over(store)
+        _seed_program(store)
+        close_requested_at = float(NOW - 1000)
+        _seed_conductor(store, "cc-history", holds_seat=0, close_requested_at=close_requested_at)
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET stopped_at = ?, stop_kind = ? WHERE id = ?",
+                (stopped_at, stop_kind, "cc-history"),
+            )
+
+        answer = room.seat_by_number("program:[ap:PROG01]", 1)
+        assert answer["ok"] is True
+        assert answer["data"]["holds_seat"] is False
+        assert answer["data"]["stopped_at"] == stopped_at
+        assert answer["data"]["stop_kind"] == stop_kind
+        assert answer["data"]["close_requested_at"] == close_requested_at
+        # No current holder or report supplies this row: exercise the historical backfill.
+        assert S._all_room_tenures("[ap:PROG01]", room=room) == []
+        result = asyncio.run(S.gather_program(
+            "[ap:PROG01]", wf=FakeWF([root({"sessions": []})]), room=room,
+            current={"text": "", "messages": [], "errors": []},
+        ))
+        assert len(result["registry"]) == 1
+        entry = result["registry"][0]
+        assert entry["sessionId"] == "cc-history"
+        assert entry["briefs"] == [] and entry["briefs_known"] is False
+        assert entry["state"] == (
+            f"holds seat: no · {expected_stop} · close requested at: {close_requested_at}"
+        )
+        assert entry["state"] not in ("closed", "running", "stopped")
+    finally:
+        store.close()
+
+
+def test_room_briefs_honest_not_known_on_full_program_and_quiet_on_quick_program():
+    """Full Room-backed programs disclose honest `not known` (never guessing from ConductorState, #prog-brief nodes,
+    or stale programs.brief); quick programs keep their assignment in orientation with no false Brief `not known`."""
+    import oc_launch
+
+    # 4a · full program, seat_input=None, with tempting ConductorState + unsent #prog-brief + stale programs.brief
+    store, room = _memory_room()
+    try:
+        _seed_program(store, kind="full", skyview=None, brief="[ap:STALE9]")
+        _seed_conductor(store, "cc-none", seat_number=1, holds_seat=1, seat_input=None)
+        rows = [
+            root({"sessions": []}),
+            node(3, "UNSENT", "Unsent Brief", "Never sent to holder.", tags=["prog-brief"]),
+            node(4, "STATE1", "⚙️ ConductorState", "```yaml\nconductor_state:\n  briefs: ['[ap:UNSENT]']\n```\n"),
+        ]
+        result = asyncio.run(S.gather_program(
+            "[ap:PROG01]", wf=FakeWF(rows), room=room, current={"text": "", "messages": [], "errors": []},
+        ))
+        assert result["registry"][-1]["briefs"] == []
+        assert result["registry"][-1]["briefs_known"] is False
+        assert "Conductor -001 · cc-none · report: none · Briefs: not known" in result["text"]
+        assert "Current Briefs: not known" in result["orientation"]
+        assert any("Current Briefs: not known" in q for q in result["qualifications"])
+        assert "Never sent to holder." not in result["orientation"]
+        assert "STALE9" not in result["text"]
+    finally:
+        store.close()
+
+    # 4b · quick program: assignment is orientation; never emit a false full-program Brief `not known` notice
+    store_q, room_q = _memory_room()
+    try:
+        _seed_program(store_q, kind="quick", skyview=None, brief=None)
+        q_body = oc_launch.compose_quick_ignition("[ap:PROG01]", "[ap:JOB001]", False, 1, True)
+        m_q = _seed_message(store_q, key="init:cc-q1", to="cc-q1", body=q_body, passed_to="cc-q1", passed_seq=1)
+        _seed_conductor(store_q, "cc-q1", seat_number=1, holds_seat=1, seat_input=m_q)
+        q_rows = [
+            root({"sessions": []}, policy={"profile": "quick", "job": "[ap:JOB001]"}),
+            node(2, "JOB001", "Quick Job", "Fix the bug.\n\n## Result\nFixed.\n", tags=["prog-result"]),
+        ]
+        result_q = asyncio.run(S.gather_program(
+            "[ap:PROG01]", wf=FakeWF(q_rows), room=room_q, current={"text": "", "messages": [], "errors": []},
+        ))
+        assert "Fix the bug." in result_q["orientation"]
+        assert "Current Briefs: not known" not in result_q["orientation"]
+        assert not any("Current Briefs: not known" in q for q in result_q["qualifications"])
+    finally:
+        store_q.close()
+
+
+@pytest.mark.parametrize("failing_method", ["program", "seat", "seat_latest_number", "seat_by_number"])
+def test_room_briefs_propagates_room_errors_loudly(failing_method):
+    """Failing Room.program / Room.seat / Room.seat_latest_number / Room.seat_by_number raises loudly."""
+    store, real_room = _memory_room()
+    try:
+        _seed_program(store, kind="full")
+        # Historical holder (holds_seat=0, close_requested_at set, no report) exercises Room.seat_by_number backfill too.
+        _seed_conductor(store, "cc-err", seat_number=1, holds_seat=0, seat_input=None, close_requested_at=float(NOW - 1000))
+
+        class _FailingRoom:
+            def __getattr__(self, name):
+                if name == failing_method:
+                    return lambda *a, **kw: {
+                        "ok": False,
+                        "error": {"code": "unknown_coverage", "message": f"injected {failing_method} error"},
+                    }
+                return getattr(real_room, name)
+
+        rows = [root({"sessions": []}), node(3, "BRIEF1", "Brief", "Body.", tags=["prog-brief"])]
+        with pytest.raises(RuntimeError, match=f"injected {failing_method} error"):
+            asyncio.run(S.gather_program(
+                "[ap:PROG01]", wf=FakeWF(rows), room=_FailingRoom(),
+                current={"text": "", "messages": [], "errors": []},
+            ))
+    finally:
+        store.close()

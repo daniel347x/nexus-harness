@@ -6,11 +6,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
-const answer = text => ({ ok: true, json: async () => ({ schemaVersion: 1, text }) });
+const answer = text => ({ ok: true, status: 200, json: async () => ({ schemaVersion: 1, text }) });
 function fixture({ output = 'Clean words.', hold = false } = {}) {
   let release;
   const f = pane({ coreHook: ctx => vm.runInContext(read('dictation-flow.js'), ctx),
     responseHook: async () => { if (hold) await new Promise(done => { release = done; }); return answer(output); } });
+  f.storage.set('pane_claude_no_context_v1', 'true');  // the explicit no-context choice: these cases exercise the draft seam alone
   f.run = code => vm.runInContext(code, f.ctx);
   vm.runInContext(read('edit-records.js') + '\n' + read('drafts.js'), f.ctx);
   f.box.style.setProperty = () => {};

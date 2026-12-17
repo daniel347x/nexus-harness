@@ -31,6 +31,7 @@ import sys
 import time
 from typing import Any, Callable
 
+from engine.state.process import capture_witness
 import oc_export_layout as L
 from oc_export_git import (
     Busy,
@@ -39,16 +40,12 @@ from oc_export_git import (
     IDENTITY,
     REF_LOCK_TIMEOUT_MS,
     Repo,
-    _flock_blocking,
     _read_retired,
-    proc_start_time,
+    verified_waiters,
 )
 
 HERE = Path(__file__).resolve().parent
 FENCE_GPG_PROGRAM = "/bin/false"
-DEFAULT_HOLDER_WAIT_S = 10.0
-HOLDER_POLL_S = 0.1
-SERVICE_INACTIVE_WAIT_S = 60.0
 VIEW_ITEM_SUBJECT = "nexus:view"
 VIEW_ITEM_GENERATION = "s10.5"
 VIEW_ITEM_REASON = "view_blocked"
@@ -101,18 +98,18 @@ class SystemdOps:
     def timer_status(self) -> tuple[bool, bool]:
         active = subprocess.run(
             ["systemctl", "is-active", f"{self.unit}.timer"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True,
         ).stdout.strip() == "active"
         enabled = subprocess.run(
             ["systemctl", "is-enabled", f"{self.unit}.timer"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True,
         ).stdout.strip() == "enabled"
         return active, enabled
 
     def stop_timer(self) -> None:
         done = subprocess.run(
             ["sudo", "-n", "systemctl", "stop", f"{self.unit}.timer"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True,
         )
         if done.returncode != 0:
             raise RelocateError(
@@ -122,17 +119,27 @@ class SystemdOps:
     def start_timer(self) -> None:
         done = subprocess.run(
             ["sudo", "-n", "systemctl", "start", f"{self.unit}.timer"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True,
         )
         if done.returncode != 0:
             raise RelocateError(
                 f"sudo systemctl start {self.unit}.timer failed: {(done.stderr or done.stdout).strip()[:300]}"
             )
 
+    def stop_service(self) -> None:
+        done = subprocess.run(
+            ["sudo", "-n", "systemctl", "stop", f"{self.unit}.service"],
+            capture_output=True, text=True,
+        )
+        if done.returncode != 0:
+            raise RelocateError(
+                f"sudo systemctl stop {self.unit}.service failed: {(done.stderr or done.stdout).strip()[:300]}"
+            )
+
     def service_active(self) -> bool:
         done = subprocess.run(
             ["systemctl", "is-active", f"{self.unit}.service"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True,
         )
         state = (done.stdout or "").strip()
         if state in ("active", "activating", "deactivating", "reloading"):
@@ -141,8 +148,8 @@ class SystemdOps:
 
     def restart_phone_links(self) -> tuple[bool, str]:
         done = subprocess.run(
-            ["systemctl", "--user", "restart", self.phone_links_unit],
-            capture_output=True, text=True, timeout=60,
+            ["sudo", "-n", "systemctl", "restart", self.phone_links_unit],
+            capture_output=True, text=True,
         )
         if done.returncode == 0:
             return True, f"restarted {self.phone_links_unit}"
@@ -150,21 +157,21 @@ class SystemdOps:
         return False, f"could not restart {self.phone_links_unit}: {msg}"
 
 
-def _wait_service_inactive(systemd: SystemdOps, *, timeout_s: float = SERVICE_INACTIVE_WAIT_S) -> None:
-    deadline = time.monotonic() + timeout_s
-    while systemd.service_active():
-        if time.monotonic() >= deadline:
-            raise RelocateError(f"{systemd.unit}.service is still active after {timeout_s:g} s")
-        time.sleep(0.25)
+def _ensure_service_inactive(systemd: SystemdOps) -> None:
+    """Stop the service synchronously if active and verify once; never sleep or poll."""
+    if systemd.service_active():
+        systemd.stop_service()
+        if systemd.service_active():
+            raise RelocateError(f"{systemd.unit}.service is still active after synchronous stop")
 
 
 # ============================================================================= git & fence primitives
 
-def _git(path: Path, *args: str, check: bool = True, timeout: int = 600) -> tuple[int, str, str]:
+def _git(path: Path, *args: str, check: bool = True) -> tuple[int, str, str]:
     env = {**os.environ, **GIT_ENV}
     done = subprocess.run(
         ["git", "-C", str(path), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
     if check and done.returncode != 0:
         raise GitError(f"git {' '.join(args[:4])}: {(done.stderr or done.stdout).strip()[:400]}")
@@ -347,46 +354,11 @@ def _parse_merge_blocked_files(stderr: str) -> list[str]:
     return list(dict.fromkeys(files))
 
 
-# ============================================================================= standing intake (nexus:view)
+# ============================================================================= Core Mail notices (nexus:view)
 
-def _default_standing_intake(verb: str, payload: list) -> bool:
-    """Invoke `oc.sh standing item raise|clear --json -`, failing soft if intake is unavailable."""
-    from published_source import stable_entry
-    try:
-        done = subprocess.run(
-            ["/bin/bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "standing", "item", verb, "--json", "-"],
-            input=json.dumps(payload, ensure_ascii=False),
-            capture_output=True, text=True, timeout=60,
-        )
-        if done.returncode != 0:
-            err = (done.stderr or done.stdout or "").strip()[:300]
-            print(f"oc_export_relocate: standing item {verb} failed: {err}", file=sys.stderr)
-            return False
-        return True
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f"oc_export_relocate: standing item {verb} unavailable: {error}", file=sys.stderr)
-        return False
-
-
-def _view_state_path(linux_repo: Repo, override: Path | None = None) -> Path:
-    if override is not None:
-        return Path(override)
-    return linux_repo.state_dir() / "view-state.json"
-
-
-def _read_view_state(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _write_view_state(path: Path, state: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    side = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    side.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(side, path)
+VIEW_NOTICE_SENDER = "job:oc-export"
+VIEW_BLOCKED_PREFIX = "nexus:view:blocked:"
+VIEW_CLEARED_PREFIX = "nexus:view:cleared:"
 
 
 def sync_view_item(
@@ -395,17 +367,42 @@ def sync_view_item(
     view_path: Path,
     blocked: dict[str, Any] | None,
     now: float,
-    intake: Callable[[str, list], bool] | None = None,
-    state_path: Path | None = None,
+    store: Any = None,
+    send_notice: Callable[..., Any] | None = None,
+    env: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Raise one `nexus:view` standing item on first blocked publication; clear when publication resumes."""
-    vpath = _view_state_path(linux_repo, state_path)
-    state = _read_view_state(vpath)
-    raised = bool(state.get("raised"))
-    call_intake = intake or _default_standing_intake
-    if blocked is not None:
-        if not raised:
-            detail = {
+    """Send act-2 Mail notice to role:inbox on nexus:view block/clear using core messages as sole truth."""
+    del linux_repo  # no local state file beside repository
+    from engine.msg.store import Mail
+    from engine.room import Room
+    from engine.store import Store
+
+    owned_store = None
+    active_store = store
+    if active_store is None and send_notice is None:
+        owned_store = Store.open()
+        active_store = owned_store
+    try:
+        latest = None
+        if active_store is not None:
+            ans = Room.over(active_store).messages(
+                to="role:inbox", sender=VIEW_NOTICE_SENDER, kind="notice", newest=True,
+            )
+            if not isinstance(ans, dict) or ans.get("ok") is not True:
+                raise RelocateError(f"Room.messages failed reading {VIEW_NOTICE_SENDER} notices: {ans}")
+            items = ans.get("items") or []
+            latest = items[0] if items else None
+        last_key = str(latest.get("key") or "") if isinstance(latest, dict) else ""
+        open_blocked = latest if last_key.startswith(VIEW_BLOCKED_PREFIX) else None
+
+        dispatch = send_notice if send_notice is not None else Mail(active_store).send
+
+        if blocked is not None:
+            if open_blocked is not None:
+                return {"raised": True, "key": last_key, "sent": False}
+            prev_id = latest["id"] if isinstance(latest, dict) and latest.get("id") is not None else 0
+            msg_key = f"{VIEW_BLOCKED_PREFIX}{prev_id}"
+            detail: dict[str, Any] = {
                 "owner": VIEW_ITEM_OWNER,
                 "view_repository": str(view_path),
                 "reason": blocked.get("reason"),
@@ -415,27 +412,57 @@ def sync_view_item(
             }
             if blocked.get("blocking_pids"):
                 detail["blocking_pids"] = list(blocked["blocking_pids"])
-            item = {
+            body = json.dumps({
+                "action": "raise",
+                "source": "oc-export",
                 "key": list(VIEW_ITEM_KEY),
                 "reason": VIEW_ITEM_REASON,
                 "raised_at": float(now),
                 "detail": detail,
-                "disposed": None,
+            }, ensure_ascii=False)
+            dispatch(
+                kind="notice",
+                to="role:inbox",
+                key=msg_key,
+                body=body,
+                attested_actor=True,
+                act="notice",
+                env=env,
+                now=float(now),
+            )
+            return {
+                "raised": True,
+                "key": msg_key,
+                "sent": True,
+                "raised_at": float(now),
+                "reason": blocked.get("reason"),
+                "files": list(blocked.get("files") or []),
             }
-            if call_intake("raise", [item]):
-                state = {
-                    "raised": True,
-                    "key": list(VIEW_ITEM_KEY),
-                    "raised_at": float(now),
-                    "reason": blocked.get("reason"),
-                    "files": list(blocked.get("files") or []),
-                }
-                _write_view_state(vpath, state)
-    elif raised:
-        if call_intake("clear", [list(VIEW_ITEM_KEY)]):
-            state = {"raised": False, "cleared_at": float(now)}
-            _write_view_state(vpath, state)
-    return state
+
+        if open_blocked is not None:
+            msg_key = f"{VIEW_CLEARED_PREFIX}{open_blocked['id']}"
+            body = json.dumps({
+                "action": "clear",
+                "source": "oc-export",
+                "key": list(VIEW_ITEM_KEY),
+                "view_repository": str(view_path),
+                "cleared_at": float(now),
+            }, ensure_ascii=False)
+            dispatch(
+                kind="notice",
+                to="role:inbox",
+                key=msg_key,
+                body=body,
+                attested_actor=True,
+                act="notice",
+                env=env,
+                now=float(now),
+            )
+            return {"raised": False, "key": msg_key, "sent": True, "cleared_at": float(now)}
+        return {"raised": False, "key": None, "sent": False}
+    finally:
+        if owned_store is not None:
+            owned_store.close()
 
 
 # ============================================================================= E: read-only publication (publish_view)
@@ -460,7 +487,7 @@ def _compute_view_behind_s(linux_path: Path, view_path: Path, linux_head: str | 
 #   id=oc-export-relocate@publish_view,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Fast-forwards the read-only E: clone from the Linux authoritative repo via exact-commit git fetch + git merge --ff-only taking no lock on Linux; never resets, unlinks or restores E: files; stops on dirty/untracked E: artifacts or merge collisions, records view_head/view_behind_s/view_blocked/late_e_artifacts and raises/clears one nexus:view standing item.,
+#   comment=Fast-forwards the read-only E: clone from the Linux authoritative repo via exact-commit git fetch + git merge --ff-only taking no lock on Linux; never resets, unlinks or restores E: files; stops on dirty/untracked E: artifacts or merge collisions, records view_head/view_behind_s/view_blocked/late_e_artifacts and sends act-2 Mail notices to role:inbox under job:oc-export with notice state read directly from core Room.messages.,
 # ]
 def publish_view(
     linux_repo: Repo,
@@ -470,8 +497,9 @@ def publish_view(
     paused_reason: str | None = None,
     blocking_pids: list[int] | None = None,
     now: float | None = None,
-    intake: Callable[[str, list], bool] | None = None,
-    state_path: Path | None = None,
+    store: Any = None,
+    send_notice: Callable[..., Any] | None = None,
+    env: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Publish Linux authoritative commits to the read-only E: clone without locking Linux or modifying dirty E: files.
 
@@ -499,8 +527,8 @@ def publish_view(
             "paused": bool(paused),
             "error": f"{view_path} is not configured as a clone with origin={linux_path}",
         }
-        sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts, intake=intake,
-                       state_path=state_path)
+        sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts,
+                       store=store, send_notice=send_notice, env=env)
         return {
             "view_head": view_head,
             "view_behind_s": _compute_view_behind_s(linux_path, view_path, linux_head, view_head, now_ts),
@@ -522,8 +550,8 @@ def publish_view(
         }
         if blocking_pids:
             blocked["blocking_pids"] = list(blocking_pids)
-        sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts, intake=intake,
-                       state_path=state_path)
+        sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts,
+                       store=store, send_notice=send_notice, env=env)
         return {
             "view_head": view_head,
             "view_behind_s": _compute_view_behind_s(linux_path, view_path, linux_head, view_head, now_ts),
@@ -542,8 +570,8 @@ def publish_view(
             "paused": False,
             "error": f"dirty or untracked artifact file(s) on read-only E: view: {', '.join(late_artifacts)}",
         }
-        sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts, intake=intake,
-                       state_path=state_path)
+        sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts,
+                       store=store, send_notice=send_notice, env=env)
         return {
             "view_head": view_head,
             "view_behind_s": _compute_view_behind_s(linux_path, view_path, linux_head, view_head, now_ts),
@@ -564,8 +592,8 @@ def publish_view(
                 "paused": False,
                 "error": (f_err or f_out).strip()[:400],
             }
-            sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts, intake=intake,
-                           state_path=state_path)
+            sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts,
+                           store=store, send_notice=send_notice, env=env)
             return {
                 "view_head": view_head,
                 "view_behind_s": _compute_view_behind_s(linux_path, view_path, linux_head, view_head, now_ts),
@@ -584,8 +612,8 @@ def publish_view(
                 "paused": False,
                 "error": (m_err or m_out).strip()[:400],
             }
-            sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts, intake=intake,
-                           state_path=state_path)
+            sync_view_item(linux_repo, view_path=view_path, blocked=blocked, now=now_ts,
+                           store=store, send_notice=send_notice, env=env)
             return {
                 "view_head": view_head,
                 "view_behind_s": _compute_view_behind_s(linux_path, view_path, linux_head, view_head, now_ts),
@@ -597,7 +625,8 @@ def publish_view(
 
     # Always read view_head back from E: itself.
     view_head = read_head(view_path)
-    sync_view_item(linux_repo, view_path=view_path, blocked=None, now=now_ts, intake=intake, state_path=state_path)
+    sync_view_item(linux_repo, view_path=view_path, blocked=None, now=now_ts,
+                   store=store, send_notice=send_notice, env=env)
     return {
         "view_head": view_head,
         "view_behind_s": _compute_view_behind_s(linux_path, view_path, linux_head, view_head, now_ts),
@@ -611,13 +640,7 @@ def publish_view(
 # ============================================================================= locking & /proc holder scan
 
 def relocate_lock_path() -> Path:
-    """~/.local/state/opencode-companion/export/relocate.lock, or isolated beside OC_EXPORT_SETTINGS."""
-    if os.environ.get("OC_EXPORT_RELOCATE_LOCK"):
-        return Path(os.environ["OC_EXPORT_RELOCATE_LOCK"])
-    if os.environ.get("OC_EXPORT_STATUS"):
-        return Path(os.environ["OC_EXPORT_STATUS"]).parent / "relocate.lock"
-    if os.environ.get("OC_EXPORT_SETTINGS"):
-        return Path(os.environ["OC_EXPORT_SETTINGS"]).parent / "relocate.lock"
+    """~/.local/state/opencode-companion/export/relocate.lock (tests pass explicit path= to acquire_relocate_lock)."""
     return Path.home() / ".local/state/opencode-companion/export/relocate.lock"
 
 
@@ -638,21 +661,18 @@ def acquire_relocate_lock(path: Path | None = None):
             handle.close()
 
 
-def _open_flock(path: Path, *, blocking: bool = True, timeout: float | None = 60.0):
+def _open_flock(path: Path):
+    """Acquire exclusive non-blocking OS flock; raises Busy('lock_busy: ...') immediately if held."""
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a")
     try:
-        if blocking:
-            _flock_blocking(handle, timeout, label=str(path))
-        else:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Busy(f"lock held: {path}") from None
-    except BaseException as exc:
-        if not getattr(exc, "_handle_abandoned", False):
-            with contextlib.suppress(OSError):
-                handle.close()
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy(f"lock_busy: {path}") from None
+    except BaseException:
+        with contextlib.suppress(OSError):
+            handle.close()
         raise
     return handle
 
@@ -670,21 +690,9 @@ def _close_quiet(handles: list) -> None:
     handles.clear()
 
 
-def _read_verified_waiters(waiting_dirs: list[Path]) -> set[tuple[int, str]]:
-    """Return {(pid, start_time)} entries from S10.2+ .git/nexus-export.retired/waiting/ (and race dirs)."""
-    verified: set[tuple[int, str]] = set()
-    for wdir in waiting_dirs:
-        try:
-            entries = list(wdir.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.name.startswith("."):
-                continue
-            pid_s, sep, start_s = entry.name.partition("-")
-            if sep and pid_s.isdigit() and start_s:
-                verified.add((int(pid_s), start_s))
-    return verified
+def _read_verified_waiters(waiting_dirs: list[Path], *, proc_root: Path = Path("/proc")) -> set[tuple[int, str]]:
+    """Return verified {(pid, start_time)} entries via oc_export_git's single waiting-mark parser/verifier."""
+    return verified_waiters(waiting_dirs, proc_root=proc_root)
 
 
 def _proc_state_in(proc_root: Path, pid: int) -> str | None:
@@ -767,7 +775,8 @@ def _proc_identity(proc_root: Path, pid: int, *, my_uid: int | None = None) -> t
 
 def _proc_start_time_in(proc_root: Path, pid: int) -> str | None:
     if proc_root == Path("/proc"):
-        return proc_start_time(pid)
+        witness = capture_witness(pid)
+        return str(witness["pid_start"]) if witness is not None else None
     if pid <= 0:
         return None
     try:
@@ -795,7 +804,7 @@ def scan_unverified_holders(
     if not target_inodes:
         return []
     my_pid = os.getpid() if self_pid is None else self_pid
-    verified = _read_verified_waiters(waiting_dirs)
+    verified = _read_verified_waiters(waiting_dirs, proc_root=proc_root)
     holders: list[dict[str, Any]] = []
     seen_pids: set[int] = set()
 
@@ -854,26 +863,6 @@ def scan_unverified_holders(
     return holders
 
 
-def wait_for_no_unverified_holders(
-    target_inodes: set[tuple[int, int]],
-    waiting_dirs: list[Path],
-    *,
-    wait_s: float = DEFAULT_HOLDER_WAIT_S,
-    poll_s: float = HOLDER_POLL_S,
-    proc_root: Path = Path("/proc"),
-) -> list[dict[str, Any]]:
-    """Poll /proc up to wait_s seconds while holding locks; returns remaining unverified holders (empty = clear)."""
-    deadline = time.monotonic() + max(0.0, float(wait_s))
-    while True:
-        holders = scan_unverified_holders(target_inodes, waiting_dirs, proc_root=proc_root)
-        if not holders:
-            return []
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return holders
-        time.sleep(min(poll_s, remaining))
-
-
 # ============================================================================= retire / restore helpers
 
 def _write_retired_file_atomic(repo_path: Path, target_repo: Path) -> Path:
@@ -888,22 +877,6 @@ def _write_retired_file_atomic(repo_path: Path, target_repo: Path) -> Path:
     return tmp
 
 
-def _rename_dir_retry_eacces(src: Path, dst: Path, *, wait_s: float = 2.0, poll_s: float = 0.05) -> None:
-    """os.rename(src, dst) with bounded retry on transient drvfs EACCES (e.g. brief waiting/ write)."""
-    deadline = time.monotonic() + max(0.0, float(wait_s))
-    while True:
-        try:
-            os.rename(src, dst)
-            return
-        except PermissionError:
-            if dst.exists():
-                raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise
-            time.sleep(min(poll_s, remaining))
-
-
 def _retire_nexus_export(
     repo_path: Path,
     target_repo: Path,
@@ -911,7 +884,6 @@ def _retire_nexus_export(
     race_prefix: str = "nexus-export.race",
     before_rename_hook: Callable[[], None] | None = None,
     before_replace_hook: Callable[[int], None] | None = None,
-    rename_wait_s: float = 2.0,
 ) -> tuple[Path, list, set[tuple[int, int]], list[Path]]:
     """Rename <repo>/.git/nexus-export/ -> .retired/ and atomically write RETIRED regular file -> target_repo.
 
@@ -931,9 +903,9 @@ def _retire_nexus_export(
     if nx.is_dir() and not _is_regular_file(nx):
         if retired_dir.exists():
             archived_prev = repo_path / ".git" / f"nexus-export.retired.prev.{os.getpid()}.{int(time.time())}"
-            _rename_dir_retry_eacces(retired_dir, archived_prev, wait_s=rename_wait_s)
+            os.rename(retired_dir, archived_prev)
             waiting_dirs.append(archived_prev / "waiting")
-        _rename_dir_retry_eacces(nx, retired_dir, wait_s=rename_wait_s)
+        os.rename(nx, retired_dir)
     if retired_dir.is_dir():
         waiting_dirs.append(retired_dir / "waiting")
 
@@ -954,7 +926,7 @@ def _retire_nexus_export(
             # Racing process recreated .git/nexus-export/ in the rename gap. Never clear commit fence!
             # Move the race dir aside FIRST (zero open fds inside nx for drvfs safety), then lock any writer.lock.
             race_dir = repo_path / ".git" / f"{race_prefix}.{os.getpid()}.{attempt}"
-            _rename_dir_retry_eacces(nx, race_dir, wait_s=min(rename_wait_s, 1.0))
+            os.rename(nx, race_dir)
             waiting_dirs.append(race_dir / "waiting")
             race_wlock = race_dir / "writer.lock"
             if race_wlock.exists():
@@ -969,7 +941,6 @@ def _retire_nexus_export(
 def _restore_e_directory(
     e_path: Path,
     *,
-    holder_wait_s: float = DEFAULT_HOLDER_WAIT_S,
     proc_root: Path = Path("/proc"),
     before_rename_hook: Callable[[int], None] | None = None,
 ) -> tuple[list, list[dict[str, Any]]]:
@@ -977,7 +948,7 @@ def _restore_e_directory(
 
     Unlinks E: RETIRED regular file and renames .retired/ back to .git/nexus-export/.
     Drvfs-safe: moves any racing .git/nexus-export/ aside FIRST before opening its writer.lock, retries
-    rename, and verifies via /proc that no unverified holder remains on the race inode.
+    rename, and verifies via a single fail-closed /proc scan that no unverified holder remains on the race inode.
     Returns (race_handles_to_close_at_4c, remaining_race_holders).
     """
     nx = e_path / ".git" / "nexus-export"
@@ -994,7 +965,7 @@ def _restore_e_directory(
             if before_rename_hook is not None:
                 before_rename_hook(attempt)
             try:
-                _rename_dir_retry_eacces(retired_dir, nx, wait_s=min(holder_wait_s, 2.0))
+                os.rename(retired_dir, nx)
                 break
             except OSError as error:
                 if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.EACCES) and not nx.is_dir():
@@ -1002,7 +973,7 @@ def _restore_e_directory(
                 if not nx.is_dir():
                     raise
                 race_dir = e_path / ".git" / f"nexus-export.restore-race.{os.getpid()}.{attempt}"
-                _rename_dir_retry_eacces(nx, race_dir, wait_s=min(holder_wait_s, 1.0))
+                os.rename(nx, race_dir)
                 race_waiting_dirs.append(race_dir / "waiting")
                 race_wlock = race_dir / "writer.lock"
                 if race_wlock.exists():
@@ -1018,9 +989,7 @@ def _restore_e_directory(
 
     remaining: list[dict[str, Any]] = []
     if race_inodes:
-        remaining = wait_for_no_unverified_holders(
-            race_inodes, race_waiting_dirs, wait_s=holder_wait_s, proc_root=proc_root,
-        )
+        remaining = scan_unverified_holders(race_inodes, race_waiting_dirs, proc_root=proc_root)
     return race_handles, remaining
 
 
@@ -1174,7 +1143,7 @@ def _clone_to_staging(e_path: Path, staging: Path, expected_head: str) -> None:
     env = {**os.environ, **GIT_ENV}
     done = subprocess.run(
         ["git", "clone", "--no-hardlinks", "--quiet", str(e_path), str(staging)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=1800,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
     if done.returncode != 0:
         raise RelocateError(f"git clone {e_path} -> {staging} failed: {(done.stderr or done.stdout).strip()[:400]}")
@@ -1221,7 +1190,7 @@ def _clone_to_staging(e_path: Path, staging: Path, expected_head: str) -> None:
 #   id=oc-export-relocate@relocate,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Crash-safe, drvfs-safe relocation of nexus-data from E: to Linux ext4 under exclusive export/relocate.lock: locks dedicated .git/nexus-export-locks/{run,writer}.lock outside .git/nexus-export/ (with live legacy-lock drain) so NTFS directory renames avoid EACCES; classifies durable state with universal is_ancestor commit-preservation guard; refuses standing git-intent.json or dirty/untracked E: artifacts unless --allow-dirty-view pauses publication; runs the 5-step atomic clone/fence/RETIRED/proc-fd handoff, clean abort, and pre-RETIRED error unwind.,
+#   comment=Crash-safe, drvfs-safe relocation of nexus-data from E: to Linux ext4 with zero wall-clock timeouts, sleep loops, or suppress(Exception) swallows: uses non-blocking OS flock (failing lock_busy by name), synchronous systemctl stop, direct os.rename, single fail-closed /proc/fd holder scan, atomic Git commit-fence ordering, and act-2 Mail notices via publish_view.,
 # ]
 def relocate(
     *,
@@ -1236,8 +1205,8 @@ def relocate(
     relocate_lock: Path | None = None,
     memory_state_dir: Path | None = None,
     systemd: SystemdOps | None = None,
-    intake: Callable[[str, list], bool] | None = None,
-    holder_wait_s: float = DEFAULT_HOLDER_WAIT_S,
+    store: Any = None,
+    send_notice: Callable[..., Any] | None = None,
     proc_root: Path = Path("/proc"),
     hooks: dict[str, Callable[..., Any]] | None = None,
     now: float | None = None,
@@ -1322,17 +1291,17 @@ def relocate(
         if state.relocate_class == 1:
             return _apply_class1(
                 state=state, settings=settings, settings_file=settings_file, status_file=status_file,
-                pause_view=pause_view, unpause_view=unpause_view, systemd=systemd, intake=intake,
-                holder_wait_s=holder_wait_s, proc_root=proc_root, hooks=hooks, now=now_ts,
+                pause_view=pause_view, unpause_view=unpause_view, systemd=systemd,
+                store=store, send_notice=send_notice, proc_root=proc_root, hooks=hooks, now=now_ts,
             )
         if state.relocate_class == 2:
             return _apply_class2(
-                state=state, systemd=systemd, holder_wait_s=holder_wait_s, proc_root=proc_root, hooks=hooks,
+                state=state, systemd=systemd, proc_root=proc_root, hooks=hooks,
             )
         return _apply_class3(
             state=state, settings=settings, settings_file=settings_file, status_file=status_file,
             mem_state=mem_state, allow_dirty_view=allow_dirty_view, pause_view=effective_pause,
-            systemd=systemd, intake=intake, holder_wait_s=holder_wait_s, proc_root=proc_root,
+            systemd=systemd, store=store, send_notice=send_notice, proc_root=proc_root,
             hooks=hooks, now=now_ts,
         )
 
@@ -1346,8 +1315,8 @@ def _apply_class1(
     pause_view: bool,
     unpause_view: bool,
     systemd: SystemdOps,
-    intake: Callable[[str, list], bool] | None,
-    holder_wait_s: float,
+    store: Any,
+    send_notice: Callable[..., Any] | None,
     proc_root: Path,
     hooks: dict[str, Callable[..., Any]],
     now: float,
@@ -1359,7 +1328,7 @@ def _apply_class1(
     timer_active, timer_enabled = systemd.timer_status()
     if timer_active:
         systemd.stop_timer()
-    _wait_service_inactive(systemd)
+    _ensure_service_inactive(systemd)
 
     e_handles: list = []
     l_handles: list = []
@@ -1386,9 +1355,9 @@ def _apply_class1(
 
         l_locks = l_path / ".git" / "nexus-export-locks"
         l_locks.mkdir(parents=True, exist_ok=True)
-        l_run = _open_flock(l_locks / "run.lock", blocking=True, timeout=60.0)
+        l_run = _open_flock(l_locks / "run.lock")
         l_handles.append(l_run)
-        l_writer = _open_flock(l_locks / "writer.lock", blocking=True, timeout=60.0)
+        l_writer = _open_flock(l_locks / "writer.lock")
         l_handles.append(l_writer)
 
         # Re-verify ancestry under locks.
@@ -1403,9 +1372,7 @@ def _apply_class1(
         # Ensure E:'s commit fence and RETIRED regular file are ON.
         set_commit_fence(e_path)
         if not _is_regular_file(e_path / ".git" / "nexus-export"):
-            _, r_handles, r_inodes, r_wdirs = _retire_nexus_export(
-                e_path, l_path, rename_wait_s=min(holder_wait_s, 2.0),
-            )
+            _, r_handles, r_inodes, r_wdirs = _retire_nexus_export(e_path, l_path)
             e_handles.extend(r_handles)
             target_inodes.update(r_inodes)
             waiting_dirs.extend(r_wdirs)
@@ -1437,10 +1404,8 @@ def _apply_class1(
         _git(l_path, "config", "--local", "commit.gpgsign", "false")
         Repo(l_path).ensure_ref_lock_timeouts()
 
-        # Check /proc for any remaining unverified I_old holders (up to holder_wait_s).
-        remaining_holders = wait_for_no_unverified_holders(
-            target_inodes, waiting_dirs, wait_s=holder_wait_s, proc_root=proc_root,
-        )
+        # Single fail-closed /proc scan for any remaining unverified I_old holders.
+        remaining_holders = scan_unverified_holders(target_inodes, waiting_dirs, proc_root=proc_root)
         effective_pause = bool(pause_view or (settings.view_paused and not unpause_view))
         if remaining_holders:
             effective_pause = True
@@ -1450,19 +1415,17 @@ def _apply_class1(
         updated = E.Settings(
             repository=l_path,
             cap=settings.cap,
-            quiet=settings.quiet,
-            wait=settings.wait,
             configured=True,
             view_repository=e_path,
             view_paused=effective_pause,
+            docks=list(settings.docks),
         )
         E.save_settings(updated, settings_file)
     except BaseException as exc:
         _close_quiet(l_handles)
         _close_quiet(e_handles)
         if isinstance(exc, (Exception, KeyboardInterrupt)) and timer_active and not ancestry_failed:
-            with contextlib.suppress(Exception):
-                systemd.start_timer()
+            systemd.start_timer()
         raise
     else:
         # Release Linux locks FIRST, then E: locks.
@@ -1476,7 +1439,7 @@ def _apply_class1(
         extra_err = f"Class 1 completed with E: publication paused due to remaining I_old holder PID(s): {pids}"
     view_status = publish_view(
         Repo(l_path), e_path, paused=effective_pause, paused_reason=extra_err,
-        blocking_pids=blocking_pids, now=now, intake=intake,
+        blocking_pids=blocking_pids, now=now, store=store, send_notice=send_notice,
     )
     E.write_status(Repo(l_path), ok=True, run_s=0.0, status_path=status_file, now=now, view_status=view_status)
 
@@ -1504,7 +1467,6 @@ def _apply_class2(
     *,
     state: RelocateState,
     systemd: SystemdOps,
-    holder_wait_s: float,
     proc_root: Path,
     hooks: dict[str, Callable[..., Any]],
 ) -> dict[str, Any]:
@@ -1513,7 +1475,7 @@ def _apply_class2(
     timer_active, timer_enabled = systemd.timer_status()
     if timer_active:
         systemd.stop_timer()
-    _wait_service_inactive(systemd)
+    _ensure_service_inactive(systemd)
 
     e_handles: list = []
     l_handles: list = []
@@ -1530,7 +1492,7 @@ def _apply_class2(
         l_locks = l_path / ".git" / "nexus-export-locks"
         l_locks.mkdir(parents=True, exist_ok=True)
         for name in ("run.lock", "writer.lock"):
-            fh = _open_flock(l_locks / name, blocking=True, timeout=60.0)
+            fh = _open_flock(l_locks / name)
             l_handles.append(fh)
 
         head_e = read_head(e_path)
@@ -1543,15 +1505,11 @@ def _apply_class2(
         # 4a idempotent: ensure Linux commit fence ON and reverse RETIRED -> E:.
         set_commit_fence(l_path)
         if not _is_regular_file(l_path / ".git" / "nexus-export"):
-            _, lr_handles, _, _ = _retire_nexus_export(
-                l_path, e_path, rename_wait_s=min(holder_wait_s, 2.0),
-            )
+            _, lr_handles, _, _ = _retire_nexus_export(l_path, e_path)
             l_handles.extend(lr_handles)
 
         # 4b idempotent: restore E: .git/nexus-export/ and verify any restore-race inode before clearing E: fence.
-        restore_handles, restore_holders = _restore_e_directory(
-            e_path, holder_wait_s=holder_wait_s, proc_root=proc_root,
-        )
+        restore_handles, restore_holders = _restore_e_directory(e_path, proc_root=proc_root)
         e_handles.extend(restore_handles)
         if restore_holders:
             # Leave E:'s commit fence ON!
@@ -1593,8 +1551,8 @@ def _apply_class3(
     allow_dirty_view: bool,
     pause_view: bool,
     systemd: SystemdOps,
-    intake: Callable[[str, list], bool] | None,
-    holder_wait_s: float,
+    store: Any,
+    send_notice: Callable[..., Any] | None,
     proc_root: Path,
     hooks: dict[str, Callable[..., Any]],
     now: float,
@@ -1621,20 +1579,18 @@ def _apply_class3(
         # Step 1: confirm oc-export.service inactive, acquire E: locks in dedicated .git/nexus-export-locks/
         # (outside .git/nexus-export/ so step 3's rename never holds open fds inside the renamed dir on drvfs),
         # and restore any mid-step-3 .retired/ if present.
-        _wait_service_inactive(systemd)
+        _ensure_service_inactive(systemd)
 
         e_locks = e_path / ".git" / "nexus-export-locks"
         e_locks.mkdir(parents=True, exist_ok=True)
-        e_run = _open_flock(e_locks / "run.lock", blocking=True, timeout=60.0)
+        e_run = _open_flock(e_locks / "run.lock")
         e_handles.append(e_run)
-        i_old = _open_flock(e_locks / "writer.lock", blocking=True, timeout=60.0)
+        i_old = _open_flock(e_locks / "writer.lock")
         e_handles.append(i_old)
         i_old_inode = _inode_of(i_old)
 
         if state.e_retired_dir and not state.e_retired:
-            r_handles, r_holders = _restore_e_directory(
-                e_path, holder_wait_s=holder_wait_s, proc_root=proc_root,
-            )
+            r_handles, r_holders = _restore_e_directory(e_path, proc_root=proc_root)
             e_handles.extend(r_handles)
             if r_holders:
                 restore_timer_on_error = False
@@ -1645,17 +1601,17 @@ def _apply_class3(
                 )
 
         # Live compatibility with any pre-fix lock files still inside E:/.git/nexus-export/:
-        # drain any in-flight legacy writer now, record legacy writer.lock's inode for /proc scans,
+        # acquire non-blocking, record legacy writer.lock's inode for /proc scans,
         # and close our legacy fds AFTER E:'s commit fence is ON and BEFORE step 3 renames the dir.
         e_nx = e_path / ".git" / "nexus-export"
         e_nx.mkdir(parents=True, exist_ok=True)
         legacy_inodes: set[tuple[int, int]] = set()
         legacy_run_path = e_nx / "run.lock"
         if legacy_run_path.is_file():
-            legacy_e_handles.append(_open_flock(legacy_run_path, blocking=True, timeout=60.0))
+            legacy_e_handles.append(_open_flock(legacy_run_path))
         legacy_wlock_path = e_nx / "writer.lock"
         if legacy_wlock_path.is_file():
-            legacy_wlock_fh = _open_flock(legacy_wlock_path, blocking=True, timeout=60.0)
+            legacy_wlock_fh = _open_flock(legacy_wlock_path)
             legacy_e_handles.append(legacy_wlock_fh)
             legacy_inodes.add(_inode_of(legacy_wlock_fh))
 
@@ -1704,9 +1660,9 @@ def _apply_class3(
 
         l_locks = l_path / ".git" / "nexus-export-locks"
         l_locks.mkdir(parents=True, exist_ok=True)
-        l_run = _open_flock(l_locks / "run.lock", blocking=True, timeout=60.0)
+        l_run = _open_flock(l_locks / "run.lock")
         l_handles.append(l_run)
-        i_linux = _open_flock(l_locks / "writer.lock", blocking=True, timeout=60.0)
+        i_linux = _open_flock(l_locks / "writer.lock")
         l_handles.append(i_linux)
 
         # Keep restore_timer_on_error active until RETIRED is durably written and verified in step 3!
@@ -1726,7 +1682,6 @@ def _apply_class3(
                 e_path, l_path,
                 before_rename_hook=hooks.get("step3_before_rename"),
                 before_replace_hook=hooks.get("step3_before_replace"),
-                rename_wait_s=min(holder_wait_s, 2.0),
             )
         except PermissionError:
             if legacy_inodes:
@@ -1752,11 +1707,9 @@ def _apply_class3(
         if "after_step3" in hooks:
             hooks["after_step3"](e_path=e_path, l_path=l_path)
 
-        # Step 4: prove zero unverified/pre-S10 open descriptors to I_old (and any legacy/race inodes)
-        # while holding BOTH locks.
-        remaining_holders = wait_for_no_unverified_holders(
-            target_inodes, waiting_dirs, wait_s=holder_wait_s, proc_root=proc_root,
-        )
+        # Step 4: single fail-closed /proc scan proving zero unverified/pre-S10 open descriptors to I_old
+        # (and any legacy/race inodes) while holding BOTH locks.
+        remaining_holders = scan_unverified_holders(target_inodes, waiting_dirs, proc_root=proc_root)
         if remaining_holders:
             aborted = True
             # Ordered clean abort while STILL holding BOTH I_old and I_linux!
@@ -1767,7 +1720,6 @@ def _apply_class3(
             _, lr_handles, _, _ = _retire_nexus_export(
                 l_path, e_path,
                 before_replace_hook=hooks.get("abort_4a_before_replace"),
-                rename_wait_s=min(holder_wait_s, 2.0),
             )
             l_handles.extend(lr_handles)
             if "after_4a_retired" in hooks:
@@ -1775,7 +1727,7 @@ def _apply_class3(
 
             # 4b: restore E: ONLY AFTER Linux is fenced and reverse-RETIRED.
             restore_handles, restore_holders = _restore_e_directory(
-                e_path, holder_wait_s=holder_wait_s, proc_root=proc_root,
+                e_path, proc_root=proc_root,
                 before_rename_hook=hooks.get("abort_4b_before_rename"),
             )
             e_handles.extend(restore_handles)
@@ -1809,11 +1761,10 @@ def _apply_class3(
         updated = E.Settings(
             repository=l_path,
             cap=settings.cap,
-            quiet=settings.quiet,
-            wait=settings.wait,
             configured=True,
             view_repository=e_path,
             view_paused=pause_view,
+            docks=list(settings.docks),
         )
         E.save_settings(updated, settings_file)
         restore_timer_on_error = False
@@ -1834,35 +1785,28 @@ def _apply_class3(
                     shutil.rmtree(stale_target, ignore_errors=True)
             _close_quiet(legacy_e_handles)
             can_clear_fence = e_fenced_by_us
-            if (e_path / ".git" / "nexus-export.retired").is_dir() and not _is_regular_file(
-                e_path / ".git" / "nexus-export"
-            ):
-                try:
-                    r_handles, r_holders = _restore_e_directory(
-                        e_path, holder_wait_s=min(holder_wait_s, 2.0), proc_root=proc_root,
-                    )
+            try:
+                if (e_path / ".git" / "nexus-export.retired").is_dir() and not _is_regular_file(
+                    e_path / ".git" / "nexus-export"
+                ):
+                    r_handles, r_holders = _restore_e_directory(e_path, proc_root=proc_root)
                     e_handles.extend(r_handles)
                     if r_holders:
                         can_clear_fence = False
                         restore_timer_on_error = False
-                except Exception:  # noqa: BLE001
-                    can_clear_fence = False
-                    restore_timer_on_error = False
-            if can_clear_fence:
-                with contextlib.suppress(Exception):
+                if can_clear_fence:
                     clear_commit_fence(e_path)
-            _close_quiet(e_handles)
+            finally:
+                _close_quiet(e_handles)
             if restore_timer_on_error:
-                with contextlib.suppress(Exception):
-                    systemd.start_timer()
+                systemd.start_timer()
             raise
         # SimulatedCrash or post-RETIRED failure: release Linux locks FIRST, then E: locks.
         _close_quiet(l_handles)
         _close_quiet(legacy_e_handles)
         _close_quiet(e_handles)
         if is_unwindable and restore_timer_on_error and not aborted:
-            with contextlib.suppress(Exception):
-                systemd.start_timer()
+            systemd.start_timer()
         raise
     else:
         # Release Linux locks FIRST (enabling Linux commits), then E: locks.
@@ -1870,8 +1814,9 @@ def _apply_class3(
         _close_quiet(legacy_e_handles)
         _close_quiet(e_handles)
 
-    # Record initial view status (and raise nexus:view immediately if paused due to --allow-dirty-view).
-    view_status = publish_view(Repo(l_path), e_path, paused=pause_view, now=now, intake=intake)
+    # Record initial view status (and send nexus:view notice immediately if paused due to --allow-dirty-view).
+    view_status = publish_view(Repo(l_path), e_path, paused=pause_view, now=now,
+                               store=store, send_notice=send_notice)
     E.write_status(Repo(l_path), ok=True, run_s=0.0, status_path=status_file, now=now, view_status=view_status)
 
     pl_ok, pl_msg = systemd.restart_phone_links()
@@ -1900,7 +1845,8 @@ def set_view_paused(
     settings_file: Path | None = None,
     status_file: Path | None = None,
     relocate_lock: Path | None = None,
-    intake: Callable[[str, list], bool] | None = None,
+    store: Any = None,
+    send_notice: Callable[..., Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Pause or unpause E: view publication in export.json under relocate.lock."""
@@ -1916,15 +1862,15 @@ def set_view_paused(
         updated = E.Settings(
             repository=settings.repository,
             cap=settings.cap,
-            quiet=settings.quiet,
-            wait=settings.wait,
             configured=True,
             view_repository=settings.view_repository,
             view_paused=bool(paused),
+            docks=list(settings.docks),
         )
         E.save_settings(updated, settings_file)
         view_status = publish_view(
-            Repo(updated.repository), updated.view_repository, paused=bool(paused), now=now_ts, intake=intake,
+            Repo(updated.repository), updated.view_repository, paused=bool(paused), now=now_ts,
+            store=store, send_notice=send_notice,
         )
         E.write_status(
             Repo(updated.repository), ok=True, run_s=0.0, status_path=status_file, now=now_ts,

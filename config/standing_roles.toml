@@ -1,15 +1,6 @@
-# The standing roles: who the engine keeps on duty (spec [ap:D0GOY0] §11.1; loaded by scripts/engine/seats/roles.py).
-#
-# A held role is started and numbered by the engine (Inbox-037, Allocator-059): its tenure titles, the Dock its
-# session pages go in, its launch template page, its ladder key (oc_seat_posture.standing_seat), its usage row
-# (oc_stamp.ROWS), its context target and a new holder's first-wake grace. An adopted or elected role's holder is
-# read, not started. Duties are of the closed kinds in scripts/engine/seats/duties.py (wake · nudge · batch).
-#
-# A new standing seat is one more [role.‹name›] entry, its rung list in the ladders page and its row code in
-# oc_stamp.ROWS, plus its template and job pages; code only for a new kind of duty (§11.2).
-# `template` is the role's launch template page ({number} {page} {predecessor} filled in by a prepared handover), placed
-# on the Manager's word ([ap:Y69A99]); a prepared handover refuses a role without one. `agent` is the seat started when
-# the ladder cannot be read.
+# Destination 2 static standing-role launch metadata (Unit 8 U8-P4, [ap:FFE6L8]).
+# Loaded strictly from this fixed repository path by scripts/oc_standing.py (no OC_STANDING_ROLES override).
+# Live holders, seat numbers, stand-downs, and deadlines live solely in engine.sqlite3 via Room.
 
 [role.inbox]
 title = "Inbox"
@@ -17,13 +8,17 @@ dock = "5d596123"
 template = "[ap:MUYUJ9]"
 ladder = "inbox_agent"
 row = "MGR_TOOL.inbox"
-target = 0.3
-grace = "30m"
-agent = "quick-grok47sub-high"
-duties = [
-  { name = "batch", kind = "batch" },                       # §13.3: the keeper sends the role's batch
-  { name = "undisposed", kind = "nudge", after = "20m" },   # an item left new 20 min re-nudges the holder
-]
+recoverable = true
+instructions = "Start every pass with `oc.sh checkin` before any work. Read your job page [ap:Z08PJ3] and template [ap:MUYUJ9], confirm your seat with `oc.sh standing holder inbox`, settle bookkeeping via `oc.sh inbox`, and relay via `oc.sh inbox relay`. Never arm a timer: items and the 50-minute check-in arrive on schedule."
+
+[role.desk]
+title = "Desk"
+dock = "[ap:S1GYXQ]"
+template = "[ap:DGIFE2]"
+ladder = "desk_dispatcher"
+row = "MGR_TOOL.desk"
+recoverable = true
+instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:9CZAZP], [ap:DGIFE2], and `agents/memory/desk.md`. Dispatch batches via `oc.sh desk run --from-messages ...` and cover only below open items. Never rule directly from `role:desk`."
 
 [role.allocator]
 title = "Allocator"
@@ -31,22 +26,14 @@ dock = "[ap:5HJ140]"
 template = "[ap:S9M5VD]"
 ladder = "allocator_agent"
 row = "MGR_TOOL.allocator"
-target = 0.3
-grace = "65m"
-agent = "quick-sol61-xhigh"
-duties = [
-  { name = "wake", kind = "wake", every = "50m", text = "Allocator wake due: run one wake." },
-]
+recoverable = true
+instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:51IP7G] and [ap:S9M5VD], confirm your seat with `oc.sh standing holder allocator`, run one allocator pass, and record `oc.sh ring --at +50m` to your own session at each pass per H9."
 
 [role.primary]
-adopt = "manager-sessions"   # the newest Manager-Session-NNN Dock and the conversation that carries its number
-
-[role.watch]
-elect = "mgr-watch"          # the newest open #mgr-watch page, else the inbox's holder
-duties = [
-  { name = "check-in", kind = "wake", every = "50m", text = "Check-in due: run the check, then `oc.sh standing done watch check-in`, then dispose the watch queue: `oc.sh standing items watch`." },
-  { name = "items", kind = "nudge", after = "30m", gates_coverage = false },
-]
-
-[address.manager]
-rule = "inbox-if-covering-else-primary"   # the Manager on duty: the inbox while it covers, else the primary
+title = "Manager"
+dock = "adee3c89"
+template = ""
+ladder = ""
+row = "MANAGER"
+recoverable = false
+instructions = "Read Manager Sessions instructions `adee3c89`. `role:primary` is never auto-recovered by `job:oc-standing-recover`."

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import history_archive  # noqa: E402
 import server  # noqa: E402
-from claude_reader import parse_record, preview_data  # noqa: E402
+from claude_headless.lexical import parse_record, preview_data  # noqa: E402
 from history_archive import HistoryArchive, archived_preview_data, refs  # noqa: E402
 from history_fixture import Archive, assistant, host_record, opencode_info, tool, user  # noqa: E402
 from opencode_programs import opencode_row  # noqa: E402
@@ -96,8 +96,9 @@ class Pane(unittest.TestCase):
                                       'library_dir': str(Path(self.temp.name) / 'library'),
                                       'lock_dir': str(Path(self.temp.name) / 'locks'),
                                       'export_dir': str(Path(self.temp.name) / 'exports')}), encoding='utf-8')
-        self.env = mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)})
-        self.env.start()
+        self.config = config
+        self.settings_patch = mock.patch.object(history_archive.oc_history_settings, 'CONFIG_PATH', config)
+        self.settings_patch.start()
         self.reader = HistoryArchive()
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.history_archive = self.reader
@@ -109,7 +110,7 @@ class Pane(unittest.TestCase):
         self.httpd.server_close()
         self.thread.join()
         self.reader._close()
-        self.env.stop()
+        self.settings_patch.stop()
         self.temp.cleanup()
 
     def get(self, route, method='GET', headers=None):
@@ -136,8 +137,8 @@ class Shapes(Pane):
     def test_programs_page_carries_whole_units_in_the_live_row_shapes_field_by_field(self):
         self.build().close()
         page = self.ok('/api/history/programs')
-        self.assertEqual(list(page), ['schemaVersion', 'backend', 'status', 'units', 'claude', 'opencode', 'hasMore',
-                                      'nextBefore', 'total', 'archive'])
+        self.assertEqual(list(page), ['schemaVersion', 'backend', 'status', 'copy', 'units', 'claude', 'opencode',
+                                      'hasMore', 'nextBefore', 'total', 'archive'])
         self.assertEqual((page['status'], page['hasMore'], page['nextBefore']), ('complete', False, None))
         self.assertEqual(page['total'], {'units': 6, 'sessions': 12}, 'raw table counts, the warm-only unit included')
         self.assertEqual([u['unit'] for u in page['units']],
@@ -163,10 +164,8 @@ class Shapes(Pane):
             'state': 'exited', 'liveState': None,
             'capabilities': {'history': True, 'live': False, 'context': False, 'inspect': False, 'nativeInput': False,
                              'controls': False, 'subagents': True, 'reconnect': False},
-            'lifecycle': 'ended', 'displayRole': 'quick-worker', 'roleSource': 'host', 'managerSession': '225',
-            'lineage': {'program': CORE, 'kind': 'seat', 'conductorN': 1, 'parent': 'cc-' + COND, 'conductorId': 'cc-' + COND,
-                        'seatRole': 'lead',
-                        'quick': True, 'managerSession': '225', 'title': LEAD_TITLE},
+            'lifecycle': 'ended', 'displayRole': 'worker', 'roleSource': 'room',
+            'lineage': {'kind': 'worker', 'program': CORE},
             'socket': '[ap:SOCKET1]', 'successor': None, 'lastContext': None,
             'turnFacts': {'status': 'complete', 'records': 4, 'models': ['claude-opus-5-5'], 'levels': ['high'],
                           'modelsComplete': True, 'levelsComplete': True, 'firstAt': (T0 + 10_000) / 1000,
@@ -178,7 +177,7 @@ class Shapes(Pane):
                             and re.fullmatch(r'h_[0-9a-f]{16}', r['fileEpoch']) for r in rows.values()))
         manager = rows['claude:cc-' + MANAGER]
         self.assertEqual((manager['sessionLabel'], manager['nameSource'], manager['title'], manager['displayRole']),
-                         ('Manager-Session-225', 'chosen', MANAGER, 'manager'), 'chosen_name → sessionLabel/nameSource')
+                         ('Manager-Session-225', 'chosen', MANAGER, 'Manager'), 'chosen_name → sessionLabel/nameSource')
         self.assertNotIn('sessionLabel', rows[key], 'no chosen name, no label (as the live public row)')
         sub = rows[f'claude:cc-{LEAD}/agent-a1b2c3d4']
         self.assertEqual({k: sub[k] for k in ('source', 'parentUuid', 'agentId', 'agentType', 'description', 'role', 'title',
@@ -205,19 +204,21 @@ class Shapes(Pane):
             self.assertIs(rows[sid]['busy'], False)
             self.assertEqual((rows[sid]['storeRef'], rows[sid]['lifecycle'], rows[sid]['archived']['key']),
                              ('history', 'ended', 'opencode:' + sid))
-        self.assertEqual((rows[HELPER]['kind'], rows[HELPER]['program'], rows[HELPER]['parentSeat']), ('helper', CORE, 'cc-' + LEAD))
-        self.assertEqual((rows[CHILD]['kind'], rows[CHILD]['program'], rows[CHILD]['parentId']), ('subagent', CORE, HELPER))
-        self.assertEqual((rows[ROOT]['kind'], rows[ROOT].get('program'), rows[ROOT_CHILD]['kind'], rows[ROOT_CHILD]['parentId']),
-                         ('seat', None, 'subagent', ROOT), 'an ordinary unprogrammed session and its child are drawn')
-        self.assertEqual((rows[ORPHAN]['kind'], rows[ORPHAN]['parentId']), ('subagent', 'ses_goneparent0001'),
-                         'a child whose parent is not archived keeps parentId; lineageTree draws it as its root')
+        # D2 opencode_row takes managed attribution solely from Room's placed row (zero fallback to native
+        # OpenCode metadata/parentID), so archived OpenCode rows match opencode_row(by_id[sid], by_id) plus
+        # History's fixed envelope fields, capabilities, and millisecond-to-second clock conversion.
+        self.assertEqual(rows[HELPER]['kind'], 'seat')
+        self.assertNotIn('program', rows[HELPER])
+        self.assertNotIn('parentSeat', rows[HELPER])
+        self.assertEqual((rows[CHILD]['kind'], rows[ROOT]['kind'], rows[ROOT_CHILD]['kind'], rows[ORPHAN]['kind']),
+                         ('seat', 'seat', 'seat', 'seat'))
         self.assertTrue(rows[HELPER]['capabilities']['subagents'])
         self.assertEqual(rows[HELPER]['createdAt'], (T0 + 30_000) / 1000, 'opencode_row converts ms to seconds')
 
     def test_sessions_by_unit_and_by_keys_with_missing(self):
         self.build().close()
         whole = self.ok('/api/history/sessions?' + urlencode({'unit': 'program:' + CORE}))
-        self.assertEqual(list(whole), ['schemaVersion', 'backend', 'status', 'claude', 'opencode', 'missing'])
+        self.assertEqual(list(whole), ['schemaVersion', 'backend', 'status', 'copy', 'claude', 'opencode', 'missing'])
         self.assertEqual((len(whole['claude']), len(whole['opencode']), whole['missing']), (3, 2, []))
         page = self.ok('/api/history/programs')
         unit_rows = [r for r in page['claude'] + page['opencode'] if r['archived']['key'] in
@@ -227,8 +228,9 @@ class Shapes(Pane):
         absent = self.ok('/api/history/sessions?' + urlencode({'unit': 'program:ZZZZZZ'}))
         self.assertEqual((absent['claude'], absent['opencode'], absent['missing']), ([], [], ['program:ZZZZZZ']))
         child = self.ok('/api/history/sessions?' + urlencode({'keys': 'opencode:' + CHILD}))
-        self.assertEqual((child['opencode'][0]['program'], child['opencode'][0]['kind']), (CORE, 'subagent'),
-                         'a key read alone keeps the attribution its unit gives it')
+        self.assertEqual((child['opencode'][0]['archived']['key'], child['opencode'][0]['kind']),
+                         ('opencode:' + CHILD, 'seat'),
+                         'a key read alone returns the archived OpenCode row without metadata attribution')
         keys = ['claude:cc-' + LEAD, 'opencode:' + WARM] + ['claude:cc-' + uid(1000 + n) for n in range(78)]
         many = self.ok('/api/history/sessions?' + urlencode({'keys': ','.join(keys)}))
         self.assertLessEqual(len(','.join(keys)), 4096)
@@ -270,7 +272,8 @@ class Lifecycle(Pane):
 
     def test_trimmed_counts_each_program_core_s_trimmed_sessions_across_both_backends(self):
         self.assertEqual(self.ok('/api/history/trimmed'),
-                         {'schemaVersion': 1, 'backend': 'history', 'status': 'empty', 'trimmed': {}}, 'no archive yet')
+                         {'schemaVersion': 1, 'backend': 'history', 'status': 'empty', 'copy': 'historical',
+                          'trimmed': {}}, 'no archive yet')
         archive = self.build()
         self.assertEqual(self.ok('/api/history/trimmed')['trimmed'], {}, 'nothing trimmed yet')
         # This program: a Claude seat and an OpenCode helper trimmed, its other members kept; a second program
@@ -280,7 +283,7 @@ class Lifecycle(Pane):
         archive.add('claude:cc-' + uid(9), program_core='OTHER1', turns=chat(start=T0 + 600_000), pruned_at=T0 + 960_000)
         archive.add('claude:cc-' + uid(10), program_core='OTHER1', turns=chat(start=T0 + 610_000))
         data = self.ok('/api/history/trimmed')
-        self.assertEqual(list(data), ['schemaVersion', 'backend', 'status', 'trimmed'])
+        self.assertEqual(list(data), ['schemaVersion', 'backend', 'status', 'copy', 'trimmed'])
         self.assertEqual((data['status'], data['trimmed']), ('complete', {CORE: 2, 'OTHER1': 1}))
         # A restored session clears pruned_at (oc_history._mark_restored) and leaves the count.
         archive.execute('UPDATE sessions SET pruned_at = NULL WHERE key = ?', ('opencode:' + HELPER,))
@@ -309,10 +312,66 @@ class Lifecycle(Pane):
         self.assertEqual(connection.getresponse().status, 200, 'a broken archive never touches a live route')
         connection.close()
         os.remove(self.path)
-        sqlite3.connect(str(self.path)).execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        con = sqlite3.connect(str(self.path))
+        con.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        con.close()
         status, data = self.get('/api/history/programs')
         self.assertEqual((status, data['status']), (503, 'unavailable'))
-        self.assertIn('lacks its tables', data['error'])
+        self.assertIn('schema_version', data['error'])
+
+    def test_schema_version_gate_requires_declared_v4_without_schema_probes(self):
+        """WO-2: _open() checks meta.schema_version == oc_history.SCHEMA_VERSION (4) directly with zero
+        sqlite_master / PRAGMA table_info probes, refusing missing meta, missing/invalid/older/mismatched
+        schema_version as 503 unavailable."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Missing meta table -> 503 unavailable.
+        con = sqlite3.connect(str(self.path))
+        con.execute('CREATE TABLE other (id INTEGER PRIMARY KEY)')
+        con.close()
+        status, data = self.get('/api/history/programs')
+        self.assertEqual((status, data['status']), (503, 'unavailable'))
+
+        # 2. meta exists without schema_version -> 503 unavailable.
+        os.remove(self.path)
+        con = sqlite3.connect(str(self.path))
+        con.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        con.close()
+        status, data = self.get('/api/history/programs')
+        self.assertEqual((status, data['status']), (503, 'unavailable'))
+        self.assertIn('lacks a declared schema_version', data['error'])
+
+        # 3. Non-integer schema_version -> 503 unavailable.
+        for bad_ver, expected in (('not-a-number', 'invalid schema_version'),
+                                  ('1', 'schema_version is 1; expected 4'),
+                                  ('3', 'schema_version is 3; expected 4'),
+                                  ('99', 'schema_version is 99; expected 4')):
+            os.remove(self.path)
+            con = sqlite3.connect(str(self.path))
+            con.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            con.execute("INSERT INTO meta VALUES ('schema_version', ?)", (bad_ver,))
+            con.commit()
+            con.close()
+            status, data = self.get('/api/history/programs')
+            self.assertEqual((status, data['status']), (503, 'unavailable'), bad_ver)
+            self.assertIn(expected, data['error'], bad_ver)
+
+        # 4. Valid v4 archive opens cleanly and executes zero sqlite_master or PRAGMA table_info SQL.
+        os.remove(self.path)
+        self.build().close()
+        traced = []
+        real_connect = history_archive.sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(traced.append)
+            return conn
+
+        with mock.patch.object(history_archive.sqlite3, 'connect', side_effect=tracing_connect):
+            page = self.ok('/api/history/programs')
+        self.assertEqual(page['status'], 'complete')
+        self.assertTrue(any("FROM meta WHERE key = 'schema_version'" in sql for sql in traced))
+        self.assertFalse(any('sqlite_master' in sql.lower() or 'table_info' in sql.lower() for sql in traced), traced)
 
     def test_the_archive_is_not_opened_or_located_before_the_first_history_request(self):
         self.build().close()
@@ -446,11 +505,11 @@ class Paging(Pane):
         archive.close()
         key, handles = 'claude:cc-' + MANAGER, refs('claude:cc-' + MANAGER, row['body_sha256'])
         newest = self.ok('/api/history/events?key=' + key)
-        self.assertEqual(list(newest), ['schemaVersion', 'backend', 'source', 'sessionRef', 'scopeRef', 'fileEpoch', 'events',
-                                        'hasMore', 'nextCursor', 'deltaCursor', 'rowsAhead', 'leafRef', 'targetRef',
-                                        'indexLimit', 'branches', 'traces', 'summaryUpdates', 'subagentActivity',
-                                        'diagnostics', 'eventUpdates', 'status', 'change', 'busy', 'runningCalls',
-                                        'observedAt', 'sessionInfo'])
+        self.assertEqual(list(newest), ['schemaVersion', 'backend', 'source', 'copy', 'sessionRef', 'scopeRef',
+                                        'fileEpoch', 'events', 'hasMore', 'nextCursor', 'deltaCursor', 'rowsAhead',
+                                        'leafRef', 'targetRef', 'indexLimit', 'branches', 'traces', 'summaryUpdates',
+                                        'subagentActivity', 'diagnostics', 'eventUpdates', 'status', 'change', 'busy',
+                                        'runningCalls', 'observedAt', 'sessionInfo'])
         self.assertEqual({k: newest[k] for k in ('source', 'sessionRef', 'scopeRef', 'fileEpoch', 'hasMore', 'nextCursor',
                                                  'deltaCursor', 'rowsAhead', 'status', 'change', 'busy', 'sessionInfo')},
                          {'source': 'history', **{k: handles[k] for k in ('sessionRef', 'scopeRef', 'fileEpoch')},
@@ -529,8 +588,8 @@ class Glance(Pane):
         archive.add('claude:cc-' + MANAGER, turns=turns, last_at=T0 + 9000, source=host_record(MANAGER, role='Manager'))
         archive.close()
         data = self.ok('/api/history/glance?key=claude:cc-' + MANAGER)
-        self.assertEqual(list(data), ['schemaVersion', 'backend', 'status', 'key', 'messages', 'call', 'lastAt', 'model',
-                                      'partial'])
+        self.assertEqual(list(data), ['schemaVersion', 'backend', 'status', 'copy', 'key', 'messages', 'call', 'lastAt',
+                                      'model', 'partial'])
         self.assertEqual(data['messages'], [
             {'role': 'user', 'time': (T0 + 2000) / 1000, 'chars': 6, 'text': 'second'},
             {'role': 'user', 'time': (T0 + 4000) / 1000, 'chars': 1500, 'text': 'x' * 1200 + '…'},
@@ -585,15 +644,34 @@ class Requests(Pane):
 
     def test_origin_guard_get_only_and_no_preflight(self):
         self.build().close()
-        for route in ('/api/history/programs', '/api/history/glance?key=claude:cc-' + LEAD):
-            status, data = self.get(route, headers={'Origin': 'http://evil.example'})
-            self.assertEqual((status, data['status']), (403, 'origin'))
-            status, data = self.get(route, headers={'Sec-Fetch-Site': 'cross-site'})
-            self.assertEqual((status, data['status']), (403, 'origin'))
-            for method in ('POST', 'PUT', 'DELETE', 'PATCH'):
-                status, data = self.get(route, method=method)
-                self.assertEqual((status, data['status']), (405, 'method'), method)
-            self.assertEqual(self.get(route, method='OPTIONS')[0], 403)
+
+        class RemoteHandler(server.Handler):
+            def setup(self):
+                super().setup()
+                self.client_address = ('203.0.113.9', 12345)
+
+        remote = ThreadingHTTPServer(('127.0.0.1', 0), RemoteHandler)
+        remote.history_archive = self.reader
+        thread = threading.Thread(target=remote.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for route in ('/api/history/programs', '/api/history/glance?key=claude:cc-' + LEAD):
+                # F4 replaces header-based origin guards with verified door admission:
+                # an unverified remote peer is refused before reaching the archive.
+                connection = http.client.HTTPConnection('127.0.0.1', remote.server_address[1], timeout=15)
+                connection.request('GET', route)
+                resp = connection.getresponse()
+                body = json.loads(resp.read())
+                connection.close()
+                self.assertEqual((resp.status, body['status']), (403, 'verified_door_required'))
+                for method in ('POST', 'PUT', 'DELETE', 'PATCH'):
+                    status, data = self.get(route, method=method)
+                    self.assertEqual((status, data['status']), (405, 'method'), method)
+                self.assertEqual(self.get(route, method='OPTIONS')[0], 403)
+        finally:
+            remote.shutdown()
+            remote.server_close()
+            thread.join()
         self.assertEqual(self.reader.stats['opens'], 0, 'refusals never reach the archive')
 
 

@@ -1,6 +1,7 @@
-"""Ollama Cloud balance adapter for ``oc.sh usage`` (contract [ap:LCTHYT] §3)."""
+"""Ollama Cloud balance adapter for ``oc.sh usage``, read directly at the act."""
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -11,16 +12,14 @@ USER_AGENT = "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"
 
 
 def _number(value: Any) -> float | None:
-    try:
-        number = float(value)
-        return number if math.isfinite(number) else None
-    except (TypeError, ValueError, OverflowError):
-        return None
+    """Finite non-boolean int/float only; bool, str, None, NaN, and Inf are rejected."""
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    return None
 
 
 def _iso(value: Any) -> float | None:
-    from oc_usage import _epoch
-    return _epoch(value)
+    return api._epoch(value)
 
 
 def _monthly_window(allowance: float, left: float, period: dict) -> dict:
@@ -35,7 +34,7 @@ def _monthly_window(allowance: float, left: float, period: dict) -> dict:
         "used": round(used, 4),
         "limit": allowance,
         "remaining": left,
-        "percent_used": round(used / allowance * 100, 2) if allowance > 0 else None,
+        "percent_used": round(min(100.0, used / allowance * 100), 2) if allowance > 0 else None,
         "percent_resolution": None,
         "resets_at": _iso(period.get("until")),
         "reset_semantics": "timestamp",
@@ -44,11 +43,8 @@ def _monthly_window(allowance: float, left: float, period: dict) -> dict:
     }
 
 
-def _legacy_window(key: str, row: dict) -> dict | None:
-    """A pre-2026-08-31 plan's session/weekly percentage; only a reported percentage is a window."""
-    left = _number(row.get("remaining_percent"))
-    if left is None:
-        return None
+def _legacy_window(key: str, row: dict, left: float) -> dict:
+    """A pre-2026-08-31 plan's validated session/weekly percentage window."""
     identifier, kind, seconds = (("5h", "rolling_5h", 18000) if key == "session"
                                  else ("weekly", "weekly", 604800))
     used = round(max(0.0, 100.0 - min(100.0, left)), 2)
@@ -70,42 +66,69 @@ def _legacy_window(key: str, row: dict) -> dict | None:
     }
 
 
+# @beacon[
+#   id=oc-usage-ollama@parse_ollama,
+#   slice_labels=opc-pool-choice,opc-provider-billing,
+#   kind=ast,
+#   comment=Fail-closed parser for Ollama Cloud /api/balance: requires complete included shapes (monthly allowance_usd > 0 with finite non-bool balance_usd <= allowance_usd, and/or paired legacy session+weekly objects with finite non-bool remaining_percent in [0, 100]); rejects booleans, nulls, partial legacy shapes, and out-of-range values; keeps purchased credits separate from subscription room.,
+# ]
 def parse_ollama(body: Any) -> dict:
-    """Normalize the balance endpoint's monthly dollar allowance, legacy windows and purchased credits."""
+    """Normalize Ollama's included allowance and legacy windows fail-closed; purchased credits stay separate."""
     if not isinstance(body, dict):
         raise api.ProviderError("Ollama balance endpoint returned no object")
     included = body.get("included")
     if not isinstance(included, dict):
         raise api.ProviderError("Ollama balance endpoint returned no included allowance")
-    windows, notes = [], []
-    allowance, left = _number(included.get("allowance_usd")), _number(included.get("balance_usd"))
+
+    windows: list[dict] = []
+    notes: list[str] = []
+    allowance: float | None = None
     period = included.get("period") if isinstance(included.get("period"), dict) else {}
-    if allowance is not None and left is not None:
+
+    if "allowance_usd" in included or "balance_usd" in included:
+        allowance = _number(included.get("allowance_usd"))
+        left = _number(included.get("balance_usd"))
+        if allowance is None or allowance <= 0.0 or left is None or left > allowance:
+            raise api.ProviderError("Ollama balance endpoint returned invalid monthly allowance_usd or balance_usd")
         windows.append(_monthly_window(allowance, left, period))
-    legacy = 0
-    for key in ("session", "weekly"):
-        row = included.get(key)
-        if isinstance(row, dict):
-            window = _legacy_window(key, row)
-            if window is not None:
-                windows.append(window)
-                legacy += 1
-    if legacy:
+
+    has_session = "session" in included
+    has_weekly = "weekly" in included
+    if has_session != has_weekly:
+        raise api.ProviderError("Ollama balance endpoint returned partial legacy session/weekly windows")
+    if has_session:
+        for key in ("session", "weekly"):
+            row = included.get(key)
+            if not isinstance(row, dict):
+                raise api.ProviderError(f"Ollama balance endpoint included.{key} is null or not an object")
+            rp = _number(row.get("remaining_percent"))
+            if rp is None or rp < 0.0 or rp > 100.0:
+                raise api.ProviderError(f"Ollama balance endpoint included.{key}.remaining_percent is invalid or out of range")
+            windows.append(_legacy_window(key, row, rp))
         notes.append("legacy Ollama plan: session and weekly windows, not the monthly dollar allowance")
+
     if not windows:
         raise api.ProviderError("Ollama balance endpoint returned no recognizable allowance")
-    purchased = _number((body.get("purchased") or {}).get("balance_usd")) \
-        if isinstance(body.get("purchased"), dict) else None
+
+    purchased_raw = body.get("purchased")
+    purchased = _number(purchased_raw.get("balance_usd")) if isinstance(purchased_raw, dict) else None
     balances = [] if purchased is None else [{
         "id": "purchased", "label": "purchased credits", "kind": "prepaid", "scope": "account",
         "currency": "USD", "remaining": purchased, "enabled": purchased > 0,
     }]
+    raw_included = copy.deepcopy(included)
     return {
         "windows": windows,
         "balances": balances,
         "plan": None,
-        "wallet_enabled": bool(purchased),
-        "provider_data": {"allowance_usd": allowance, "purchased_usd": purchased, "period": period},
+        "wallet_enabled": bool(purchased and purchased > 0),
+        "provider_data": {
+            "allowance_usd": allowance,
+            "purchased_usd": purchased,
+            "period": period,
+            "included": raw_included,
+            "raw_included": copy.deepcopy(raw_included),
+        },
         "notes": notes,
     }
 
@@ -118,28 +141,21 @@ def _no_credential(reading: dict) -> bool:
 
 
 def render_ollama(reading: dict) -> list[str]:
-    """Ollama's block: one monthly dollar allowance, purchased credits kept separate, legacy plans honest."""
-    from oc_usage import when
+    """Ollama's live block: monthly dollar allowance, purchased credits kept separate, legacy plans honest."""
     account = reading.get("account") or {}
     plan = account.get("plan") or reading.get("plan")
     title = f"🦙 Ollama Cloud{f' ({plan})' if plan else ''}" + api.account_suffix(reading, include_plan=False)
-    if not reading.get("ok") and not reading.get("stale"):
+    if not reading.get("ok"):
         if _no_credential(reading):
             return [f"{title}: no credential saved — save it with `opencode auth login ollama-cloud`"]
-        lines = [f"{title}: unavailable: {reading.get('error')}"]
-        if reading.get("retry_at"):
-            lines.append(f"   provider retry after {when(reading['retry_at'])}")
-        return lines
-    if reading.get("stale"):
-        title += "  ⚠️ STALE — historical reading, NOT current quota"
+        return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}"]
     lines = [title, *api.source_lines(reading)]
-    lines.append(f"   account: {account.get('label') or 'main'} — {account.get('binding') or 'binding unknown'}")
+    lines.append(f"   account: {api.account_label(account)} — {account.get('binding') or 'binding unknown'}")
     for window in reading.get("windows") or []:
         unit = window.get("unit") or "units"
         label = window.get("label") or "window"
         reset = window.get("resets_at")
-        reset_text = (("recorded reset " if reading.get("stale") else "resets ") + when(reset)) \
-            if reset else "reset not reported"
+        reset_text = ("resets " + api.when(reset)) if reset else "reset not reported"
         if unit == "percent":
             lines.append(f"   {label:<16}{api.fmt_count(window.get('used'))}% used · "
                          f"{api.fmt_count(window.get('remaining'))}% left · {reset_text}")
@@ -151,9 +167,6 @@ def render_ollama(reading: dict) -> list[str]:
             measure = "" if money else f" {unit}"
             lines.append(f"   {label:<16}{used} / {limit}{measure} used "
                          f"({api.fmt_percent(window.get('percent_used'))}) · {left} left · {reset_text}")
-        pace = api.pace_line(window)
-        if pace:
-            lines.append(f"      {pace}")
     for balance in reading.get("balances") or []:
         enabled = balance.get("enabled") is True
         lines.append(f"   purchased credits: {api.fmt_money(balance.get('remaining'), balance.get('currency') or 'USD')} "
@@ -163,12 +176,12 @@ def render_ollama(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-ollama@ollama_usage,
-#   slice_labels=opc-basic,opc-provider-billing,
+#   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
-#   comment=Read Ollama Cloud's documented /api/balance with an active or credential_id-selected OpenCode Bearer key; emit monthly dollars legacy percentages and separate purchased credits; report missing keys plainly while unreadable credentials remain unavailable and cached readings stay identity-matched.,
+#   comment=Direct stateless read of Ollama Cloud /api/balance with an active or credential_id-selected OpenCode Bearer key; fail-closed parsing with zero cache, backoff, or wake.,
 # ]
 def ollama_usage(**kwargs: Any) -> dict:
-    """Read Ollama's balance through the shared saved-key and identity-cache seam; never mutate credentials."""
+    """Read Ollama's balance directly at the act; never caches or mutates credentials."""
     return api.read_provider("ollama", **kwargs)
 
 
@@ -180,5 +193,4 @@ api.register_provider({
     "parse": parse_ollama,
     "render": render_ollama,
     "source": "api/balance · OpenCode saved credential",
-    "cache": "ollama-usage",
 })

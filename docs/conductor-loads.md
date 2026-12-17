@@ -99,20 +99,24 @@ unrecorded inventory presumes nothing resident: the baton goes whole, standing
 sources go as references with their current witnesses, and the chunk subtracts
 nothing. `chunk_text` renders a chunk the same way for a packet and for lane 2.
 
-The fork lane (`engine/switchboard/conductor_forks.py`) assembles each packet
-through `packet_material`, reading the program's recorded pointers through U1's
-own context reader and every selected note whole (`point.read`, whose `modified`
-time is the revision witness). The base's inventory is the newest of its U3
-records: its startup record (below) or the inventory an earlier fork action of
-it used. Each action keeps its packet witness and that inventory, unchanged, so
-a fork's reads never update its sleeping base. If the
-material cannot be assembled, the whole baton and the focused self-fetch still
-go when the baton itself can be read; a required return or baton that cannot be
-obtained hands the return to the Conductor with the gap named.
+`packet_material` compares a caller-supplied base inventory with the current
+profile when assembling a fork packet: the baton is identified by its inherited
+whole-copy witness or sent whole with prior and current witnesses; unchanged
+standing bodies and the card stay inherited; a changed, new or withdrawn standing
+source (the card included) is an identified complete replacement; then §6.8's act
+chunk, with resident spans and this packet's own replacements subtracted. An
+unrecorded inventory presumes nothing resident: the baton goes whole, standing
+sources go as references with their current witnesses, and the chunk subtracts
+nothing. `chunk_text` renders a chunk the same way for a packet and for lane 2.
+Neither `conductor_loads.py` nor `oc_conductor_loads.py` opens the engine store
+or scrapes baton, policy or tenure state.
 
-`oc.sh conductor_loads summary PROGRAM [--part N] [--json]` prints the startup
-material (`--init-model-page` supplies INIT's model rule; `--running-relay`
-selects the second profile); `--json` adds the inventory. It prints it in parts
+`oc.sh conductor_loads summary PROGRAM [--context-file ABSOLUTE_JSON_PATH] [--part N --material-sha256 DIGEST] [--json] [--init-model-page HANDLE] [--running-relay]`
+prints the §6.7 startup material from explicit CLI/file inputs (`--init-model-page`
+supplies INIT's model rule; `--running-relay` selects the second profile;
+`--context-file` supplies explicit program pointers such as `policy_source`,
+`state_source`, `policy`, `purpose_sources`, `registry_row`, `decision_inputs`,
+and `bindings`); `--json` adds the inventory. It prints in parts
 (`startup_parts`), each small enough to arrive whole in one tool result its
 runtime shows inline (Claude Code's 30,000 characters, the OpenCode guard's
 51,200 bytes): `--part N` prints part N (default 1), and every part but the last
@@ -122,17 +126,12 @@ material; nothing is capped. Part 1 saves its assembled snapshot under
 The next-part command carries that full digest as `--material-sha256`; later
 parts read the snapshot without re-reading Workflowy. If it is missing, the
 command exits 2 and tells the caller to start at `--part 1`, never substituting
-newer live material into the series. With `--record`, run in an adopted fresh base's own
-turn (or with `--base SESSION`), it records exactly the parts printed into that
-base, this one and those of the same material already recorded for it
-(`printed_inventory`: a span counts once every line of it was printed), as that
-base's startup record: one settled `fork_return` row in the engine store, keyed
-by the base's native session, never a handling action. `oc.sh conductor_loads chunk
-PROGRAM --context-file ABSOLUTE_JSON_PATH [--json]` prints one act chunk for the
+newer live material into the series. `oc.sh conductor_loads chunk PROGRAM
+--context-file ABSOLUTE_JSON_PATH [--json]` prints one §6.8 act chunk for the
 act context in the file (optionally with `retained` witnesses); off, lane 2 and
 an unknown act use this same command and keep reading live. Apart from the local
-startup snapshot and `--record`, both only read Workflowy and the checkout:
-no start, program-record write, adoption, refusal or
-cap. Nothing in
-startup, packets or this command calls `resident_set`: the named resident-set
-addition stays separate and open.
+startup snapshot under `~/.local/state/opencode-companion/conductor-loads/`,
+both commands only read Workflowy and the checkout from explicit inputs: no
+engine-store write, no start, no program-record write, no adoption, no refusal
+and no cap. Nothing in startup, packets or this command calls `resident_set`:
+the named resident-set addition stays separate and open.

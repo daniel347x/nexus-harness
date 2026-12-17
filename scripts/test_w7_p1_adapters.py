@@ -290,12 +290,11 @@ def test_path_translation_and_runtime_discovery_never_read_token(tmp_path, monke
 
 def test_pid_liveness_reexports_and_real_witness_zombie_rule(tmp_path, monkeypatch):
     probes = production("adapters.os_probes")
+    from engine.state import process as state_process
     import proc_witness
-    assert probes.proc_witness is proc_witness.proc_witness
-    assert probes.boot_id is proc_witness.boot_id
-    assert probes.witness_matches is proc_witness.witness_matches
-    assert probes.DEAD_STATES == proc_witness.DEAD_STATES
+    assert probes.capture_witness is state_process.capture_witness
     monkeypatch.setattr(proc_witness, "PROC", tmp_path)
+    monkeypatch.setattr(state_process, "PROC", tmp_path, raising=False)
     folder = tmp_path / "4242"
     folder.mkdir()
     for state, expected in (("S", True), ("Z", False), ("X", False)):
@@ -383,8 +382,9 @@ def test_delete_guard_declarations_preserve_prior_config_and_drive_policy(tmp_pa
     current = json.loads((SCRIPTS.parent / "config" / "delete-guard.json").read_text())
     for key, value in GUARD_PATHS.items():
         assert current.get(key) == value
-    for key in ("mode", "reviewer", "log_max_bytes", "review_timeout_seconds"):
-        assert key in current
+    # Live mode lives in engine.sqlite3 operations.delete_guard_mode (config/delete-guard.json holds static paths only).
+    for retired_key in ("mode", "reviewer", "log_max_bytes", "review_timeout_seconds"):
+        assert retired_key not in current
     custom = copy.deepcopy(current)
     custom.update(GUARD_PATHS)
     custom["protected_home_rel"] = ["", ".custom-protected"]

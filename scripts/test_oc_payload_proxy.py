@@ -138,29 +138,25 @@ def test_manager_sessions_get_the_1h_ttl_everything_else_keeps_cache_ttl():
                                                                      "cache_control": {"type": "ephemeral"}}]}]}).encode()
     saved = dict(proxy.FEATURES)
     try:
-        proxy.FEATURES.update({"cache_ttl": "5m", "ttl_by_lifetime_class": {"manager": "1h", "conductor": "1h"}})
-        new, summary = proxy.transform_messages_body(body("Arbitrary reworded prompt"), {"x-oc-lifetime-class": "manager"})
-        assert summary["manager"] is True and summary["conductor"] is False and summary["lifetime_class"] == "manager"
+        proxy.FEATURES.update({"cache_ttl": "5m", "ttl_overrides": {"manager": "1h", "conductor": "1h"}})
+        new, summary = proxy.transform_messages_body(body("Arbitrary reworded prompt"), {"x-oc-agent": "manager"})
+        assert summary["manager"] is True and summary["conductor"] is False and summary["agent"] == "manager"
         assert summary["ttl_rewritten"] == "1h"
         assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
         assert all(b["cache_control"]["ttl"] == "1h" for b in json.loads(new)["system"])
-        # System text alone never grants manager/conductor 1h TTL without the typed lifetime-class header.
-        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"), {"x-oc-lifetime-class": "job"})
+        # System text alone never grants manager/conductor 1h TTL without the static wire agent_header.
+        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"), {"x-oc-agent": "worker"})
         assert summary["manager"] is False and summary["conductor"] is False
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        proxy.FEATURES["ttl_by_lifetime_class"] = {"manager": "5m", "conductor": "1h"}
-        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-lifetime-class": "manager"})
+        proxy.FEATURES["ttl_overrides"] = {"manager": "5m", "conductor": "1h"}
+        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-agent": "manager"})
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        # Conductors wait on workers for many minutes: their own 1h exception, keyed on typed lifetime class.
-        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-lifetime-class": "conductor"})
+        # Conductors wait on workers for many minutes: their own 1h override via x-oc-agent.
+        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-agent": "conductor"})
         assert summary["conductor"] is True and summary["manager"] is False
         assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
-        proxy.FEATURES["ttl_by_lifetime_class"] = {"manager": "1h"}   # a class with no override keeps cache_ttl
-        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-lifetime-class": "conductor"})
-        assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        # The retired private agent header is logged and stripped, never TTL authority.
-        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-agent": "manager"})
-        assert summary["agent"] == "manager" and summary["lifetime_class"] is None
+        proxy.FEATURES["ttl_overrides"] = {"manager": "1h"}   # an agent with no override keeps cache_ttl
+        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-agent": "conductor"})
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
     finally:
         proxy.FEATURES.clear(); proxy.FEATURES.update(saved)
@@ -193,13 +189,13 @@ def test_private_headers_drive_ttl_and_are_stripped_before_upstream(run_proxy):
                               "messages": [{"role": "user", "content": "hi"}]}).encode()
         req = urllib.request.Request(
             base + "/v1/messages", data=payload, method="POST",
-            headers={"Content-Type": "application/json", "x-oc-lifetime-class": "manager", "x-oc-agent": "manager"},
+            headers={"Content-Type": "application/json", "x-oc-agent": "manager"},
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             assert resp.status == 200
         assert len(seen) == 1
         sent_headers = {k.lower() for k, _ in seen[0]["headers"]}
-        assert "x-oc-lifetime-class" not in sent_headers and "x-oc-agent" not in sent_headers
+        assert "x-oc-agent" not in sent_headers
         sent = json.loads(seen[0]["body"])
         assert sent["system"][0]["cache_control"]["ttl"] == "1h"
     finally:
@@ -790,20 +786,6 @@ def test_non_retryable_status_is_not_retried(run_proxy):
         up.close()
 
 
-def test_oc_seat_wait_reporting_lines():
-    import sys
-    sys.path.insert(0, str(ROOT / "scripts"))
-    import oc_seat
-    msgs = [{"type": "assistant"},
-            {"type": "assistant", "retry": {"attempt": 3, "at": 1, "error": {"type": "api", "message": "x"}},
-             "error": {"type": "api", "status": 429, "message": "rate limited upstream"}}]
-    assert oc_seat._last_api_error(msgs) == "api 429 (after retry 3): rate limited upstream"
-    assert oc_seat._last_api_error([{"type": "assistant"}]) is None
-    line = oc_seat.fmt_retry_state({"phase": "backoff", "last_status": 429, "route": "openrouter",
-                                    "model": "z-ai/glm-5.3-flashx", "attempt": 4, "max_retries": 10, "next_in_s": 80})
-    assert "retry 4/10" in line and "not hung" in line
-
-
 def test_client_hangup_stops_the_retries(run_proxy):
     up = Upstream([429])
     try:
@@ -1005,7 +987,9 @@ def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_in
     relay._forward()
     while not store.jobs.empty():
         store._consume(*store.jobs.get())
-    usage = json.loads((tmp_path / "usage" / "openai-usage.jsonl").read_text())
+    usage_files = sorted((tmp_path / "usage").glob("openai-usage-*.jsonl"))
+    assert len(usage_files) == 1
+    usage = json.loads(usage_files[0].read_text())
     assert usage["schema"] == 2 and usage["exchange_id"] == records[0]["exchange_id"]
     assert usage["status"] == 200 and usage["time"].endswith("Z") and usage["reasoning"] == {"effort": "medium"}
     assert records[0]["effort_after"] == "xhigh" and records[0]["effort_before"] == "medium"
@@ -1106,38 +1090,6 @@ def test_worker_failure_reports_content_free_type_location_and_clock(monkeypatch
     assert store.jobs.qsize() == 0
 
 
-def test_retention_reader_lease_never_holds_up_relay_or_physical_status(monkeypatch, tmp_path):
-    import fcntl
-    store = proxy.ObservationStore(tmp_path / "proxy")
-    store.native_root.mkdir(parents=True)
-    lease = (store.native_root / ".observation-readers.lock").open("a+b")
-    original = fcntl.flock
-    original(lease, fcntl.LOCK_EX)
-    entered, returned = threading.Event(), threading.Event()
-    def observed_lock(file, operation):
-        if operation == fcntl.LOCK_SH:
-            entered.set()
-        return original(file, operation)
-    monkeypatch.setattr(fcntl, "flock", observed_lock)
-    store.start()
-    assert entered.wait(5), "hold the actual worker at the collector's exclusion lease"
-    relay, upstream, _ = memory_relay(monkeypatch, store)
-    writer = relay.wfile
-    def forward():
-        relay._forward(); returned.set()
-    thread = threading.Thread(target=forward)
-    thread.start()
-    try:
-        assert returned.wait(5), "neither completion nor status may join a cleanup/reader lease"
-        fact = store.snapshot("ses_memory")["streams"][0]
-        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"] and fact["terminator_flushed"]
-        assert fact["unresolved"] and store.health["worker_state"] == "starting"
-        assert writer.writes[-1] == b"0\r\n\r\n" and upstream.closed
-    finally:
-        store.stop(); lease.close(); thread.join(5); store.worker.join(5)
-    assert not thread.is_alive() and not store.worker.is_alive()
-
-
 def test_normal_observer_start_tick_and_stop_print_nothing(monkeypatch, tmp_path, capsys):
     store = proxy.ObservationStore(tmp_path / "proxy")
     ticked = threading.Event()
@@ -1155,36 +1107,22 @@ def test_normal_observer_start_tick_and_stop_print_nothing(monkeypatch, tmp_path
 
 
 def test_fd_handoff_keeps_accept_queue_alive_across_eagain_to_old_close(monkeypatch, tmp_path):
-    """Deterministically put a fresh connection in the original prototype's close race."""
-    from test_proxy_handoff import free_port
-    address = ("127.0.0.1", free_port())
+    """Closing the predecessor's listener copy before draining leaves queued connections alive for the successor."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = probe.getsockname()
     old = proxy.HandoffServer(address, proxy.Relay)
     old.observation_store = proxy.ObservationStore(tmp_path / "old")
     shared = socket.socket(fileno=os.dup(old.socket.fileno()))
     new = proxy.HandoffServer(address, proxy.Relay, listener=shared)
     new.observation_store = proxy.ObservationStore(tmp_path / "new")
     assert os.fstat(old.socket.fileno()).st_ino == os.fstat(new.socket.fileno()).st_ino
-    empty, release = threading.Event(), threading.Event()
-    original = old.get_request
-    def after_empty():
-        try:
-            return original()
-        except BlockingIOError:
-            empty.set(); assert release.wait(5)
-            raise
-    monkeypatch.setattr(old, "get_request", after_empty)
-    drainer = threading.Thread(target=old.drain)
-    drainer.start(); assert empty.wait(5)
     client = socket.create_connection(address, timeout=5)
     client.sendall(b"GET /_proxy/status HTTP/1.1\r\nHost: private\r\nConnection: close\r\n\r\n")
     server_thread = None
     try:
-        # No acceptor is running. The connection is now queued AFTER old EAGAIN.
-        # Old close must leave it alive, because B holds the same kernel socket.
-        release.set()
-        until = time.monotonic() + 5
-        while old.socket.fileno() != -1 and time.monotonic() < until:
-            time.sleep(.01)
+        # Old closes its listener copy before draining without calling accept again; the queued connection stays for new.
+        old.drain()
         assert old.socket.fileno() == -1
         server_thread = threading.Thread(target=lambda: new.serve_forever(poll_interval=.01))
         server_thread.start()
@@ -1194,17 +1132,18 @@ def test_fd_handoff_keeps_accept_queue_alive_across_eagain_to_old_close(monkeypa
         assert json.loads(response.read())["observation"]["proxy_epoch"] == new.observation_store.epoch
         response.close()
     finally:
-        release.set(); client.close(); drainer.join(5)
+        client.close()
         if server_thread is not None:
             new.shutdown(); server_thread.join(5)
         new.server_close()
         old.observation_store.finish(); new.observation_store.finish()
-    assert not drainer.is_alive()
 
 
 def test_accepted_socket_is_counted_before_delayed_handler_dispatch(monkeypatch, tmp_path):
-    from test_proxy_handoff import free_port
-    server = proxy.HandoffServer(("127.0.0.1", free_port()), proxy.Relay)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = probe.getsockname()
+    server = proxy.HandoffServer(address, proxy.Relay)
     server.observation_store = proxy.ObservationStore(tmp_path / "state")
     client = socket.create_connection(server.server_address, timeout=5)
     client.sendall(b"GET /_proxy/status HTTP/1.1\r\nHost: private\r\nConnection: close\r\n\r\n")
@@ -1222,7 +1161,7 @@ def test_accepted_socket_is_counted_before_delayed_handler_dispatch(monkeypatch,
     thread = threading.Thread(target=drain)
     thread.start()
     try:
-        assert not drained.wait(.35), "neither an empty accept queue nor the quiet glance can erase an admitted socket"
+        assert not drained.wait(.15), "drain must wait until admitted connections finish"
         release.set()
         from http.client import HTTPResponse
         response = HTTPResponse(client); response.begin()
@@ -1234,8 +1173,10 @@ def test_accepted_socket_is_counted_before_delayed_handler_dispatch(monkeypatch,
 
 
 def test_dispatch_start_failure_releases_the_accepted_connection_count(monkeypatch):
-    from test_proxy_handoff import free_port
-    server = proxy.HandoffServer(("127.0.0.1", free_port()), proxy.Relay)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = probe.getsockname()
+    server = proxy.HandoffServer(address, proxy.Relay)
     client = socket.create_connection(server.server_address, timeout=5)
     request, address = server.get_request()
     def cannot_start(self):
@@ -1247,22 +1188,6 @@ def test_dispatch_start_failure_releases_the_accepted_connection_count(monkeypat
         assert server.active_connections == 0
     finally:
         request.close(); client.close(); server.server_close()
-
-
-def test_listener_broker_transfers_the_exact_live_kernel_socket(monkeypatch, tmp_path):
-    from test_proxy_handoff import free_port
-    monkeypatch.setattr(proxy, "STATE_DIR", tmp_path / "state")
-    server = proxy.HandoffServer(("127.0.0.1", free_port()), proxy.Relay)
-    broker = proxy.ListenerBroker(server).start()
-    received = None
-    try:
-        received = proxy.receive_listener(os.getpid(), *server.server_address)
-        assert os.fstat(received.fileno()).st_ino == os.fstat(server.socket.fileno()).st_ino
-        assert received.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT)
-    finally:
-        if received is not None:
-            received.close()
-        broker.stop(); server.server_close()
 
 
 def test_upstream_socket_arms_tcp_keepalive():

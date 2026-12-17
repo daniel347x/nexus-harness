@@ -31,12 +31,11 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 if TYPE_CHECKING:
     from .catalog import Catalog
 
-DECISIONS_DIR_ENV = "OC_BACKUP_DECISIONS_DIR"
 DEFAULT_DECISIONS_REL = ".local/state/opencode-companion/backup/decisions"
 MARKER_FILE = ".oc-backup-root.json"
 CONSUMED_RETENTION_DAYS = 90
@@ -101,41 +100,24 @@ def _new_id(prefix: str, now: datetime | None = None) -> str:
     return f"{prefix}-{stamp}-{secrets.token_hex(4)}"
 
 
-def _detect_session() -> str | None:
-    """The CLI's session, read lazily through the one Room API; None whenever the control plane is offline.
+def _detect_session(environ: Mapping[str, Any] | None = None) -> str:
+    """Read caller session identity strictly through I-3 (`engine.identity.session_identity`).
 
-    `engine.room` is imported by name at call time (never at module import), so this module keeps its
-    standard-library-only import surface for `delete_guard.py` and every offline backup operation.
+    `engine.identity` is imported lazily by name (and is pure Python stdlib), keeping this module's
+    standard-library-only import surface for `delete_guard.py` and offline backup operations.
+    Raises `engine.identity.IdentityRefused` (`no_identity` or `several_identities`) when caller
+    identity cannot be established.
     """
     import importlib
 
-    try:
-        Room = importlib.import_module("engine.room").Room
-    except Exception:
-        return None
-    room = None
-    try:
-        room = Room.open()
-        ans = room.me()
-        if isinstance(ans, dict) and ans.get("ok") and isinstance(ans.get("data"), dict):
-            sess = ans["data"].get("session")
-            return str(sess).strip() if isinstance(sess, str) and sess.strip() else None
-        return None
-    except Exception:
-        return None
-    finally:
-        if room is not None:
-            with contextlib.suppress(Exception):
-                room.store.close()
+    identity_mod = importlib.import_module("engine.identity")
+    return identity_mod.session_identity(environ)
 
 
 def resolve_decisions_dir(decisions_dir: Path | str | None = None) -> Path:
-    """Resolve the authoritative ext4 decisions directory."""
+    """Resolve the authoritative ext4 decisions directory (no env override)."""
     if decisions_dir is not None:
         return Path(decisions_dir)
-    env_dir = os.environ.get(DECISIONS_DIR_ENV)
-    if env_dir and env_dir.strip():
-        return Path(env_dir.strip())
     return Path.home() / DEFAULT_DECISIONS_REL
 
 
@@ -181,38 +163,53 @@ class HolderEvidence:
     open_fd_pids: tuple[int, ...] = ()
     lock_symlinks: tuple[dict[str, Any], ...] = ()
     active_in_use: bool = False
+    hidden_fd_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "checked_at": self.checked_at,
             "open_fd_pids": list(self.open_fd_pids),
             "lock_symlinks": [dict(item) for item in self.lock_symlinks],
             "active_in_use": self.active_in_use,
         }
+        if self.hidden_fd_count > 0:
+            out["hidden_fd_count"] = self.hidden_fd_count
+        return out
 
 
 @dataclass(frozen=True)
 class AuthorizedBy:
     role: str  # "dan" | "manager" | "desk"
-    actor: str
+    actor: str | None
     authority_ref: str
     session: str | None = None
+    session_refusal: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "role": self.role,
             "actor": self.actor,
             "authority_ref": self.authority_ref,
             "session": self.session,
         }
+        if self.session_refusal is not None:
+            out["session_refusal"] = self.session_refusal
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AuthorizedBy:
+        raw_actor = data.get("actor")
+        actor = None if raw_actor is None else str(raw_actor)
+        raw_session = data.get("session")
+        session = None if raw_session is None else str(raw_session)
+        raw_refusal = data.get("session_refusal")
+        session_refusal = None if raw_refusal is None else str(raw_refusal)
         return cls(
             role=str(data["role"]),
-            actor=str(data["actor"]),
+            actor=actor,
             authority_ref=str(data["authority_ref"]),
-            session=data.get("session"),
+            session=session,
+            session_refusal=session_refusal,
         )
 
 
@@ -371,6 +368,16 @@ class DecisionRecord:
 class ActiveDecisions:
     decisions: tuple[DecisionRecord, ...] = ()
     corrupt_files: tuple[str, ...] = ()
+
+    def refuse_if_corrupt(self, decision_id: str | None = None) -> None:
+        """Fail closed when active/ holds any corrupt decision file (or the named decision_id)."""
+        if decision_id is not None:
+            fname = decision_id if decision_id.endswith(".json") else f"{decision_id}.json"
+            if fname in self.corrupt_files:
+                raise GuardError(f"corrupt active decision file refused: {fname}")
+            return
+        if self.corrupt_files:
+            raise GuardError(f"corrupt active decision file(s) refused: {', '.join(self.corrupt_files)}")
 
     @property
     def delete_targets(self) -> dict[str, list[tuple[DecisionRecord, DecisionTarget]]]:
@@ -793,13 +800,11 @@ def _cat_protected_roots(cat: Catalog, decisions_dir: Path) -> tuple[Path, ...]:
 
 def _ensure_store_dirs(decisions_dir: Path) -> None:
     decisions_dir.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(decisions_dir, 0o700)
+    os.chmod(decisions_dir, 0o700)
     for sub in ("active", "consumed", "receipts"):
         p = decisions_dir / sub
         p.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(p, 0o700)
+        os.chmod(p, 0o700)
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -807,27 +812,41 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     raw = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    closed = False
     try:
         os.write(fd, raw)
         os.fsync(fd)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        with contextlib.suppress(OSError):
+        os.close(fd)
+        closed = True
+    except Exception as err:
+        cleanup_errors: list[str] = []
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError as close_err:
+                cleanup_errors.append(f"close({tmp}): {close_err}")
+        try:
             os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        except OSError as unlink_err:
+            cleanup_errors.append(f"unlink({tmp}): {unlink_err}")
+        if cleanup_errors:
+            err.add_note(f"cleanup failed: {'; '.join(cleanup_errors)}")
         raise
-    os.close(fd)
     os.replace(tmp, path)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
+    os.chmod(path, 0o600)
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
+def _read_json(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
+        data = json.loads(text)
+    except ValueError as err:
+        raise GuardError(f"{path}: invalid JSON: {err}") from err
+    if not isinstance(data, dict):
+        raise GuardError(f"{path}: expected a JSON object, got {type(data).__name__}")
+    return data
 
 
 @contextlib.contextmanager
@@ -851,19 +870,21 @@ def _validate_decision_id(decision_id: str) -> None:
         raise GuardError(f"invalid decision_id: {decision_id!r}")
 
 
-def _prune_old_records_locked(decisions_dir: Path, now: datetime | None = None) -> None:
-    """Prune consumed/ and receipts/ entries older than 90 days (called on write under lock)."""
+def _prune_old_records_locked(decisions_dir: Path, now: datetime | None = None) -> int:
+    """Prune consumed/ and receipts/ entries older than 90 days by recorded timestamp only (no st_mtime fallback).
+
+    Returns the count of records lacking a valid recorded timestamp (kept rather than guessed).
+    """
     cutoff = (now or utc_now()) - timedelta(days=CONSUMED_RETENTION_DAYS)
+    unprunable_without_timestamp = 0
     for sub, ts_keys in (
         ("consumed", ("cancelled_at", "created_at")),
         ("receipts", ("finished_at", "started_at")),
     ):
         folder = decisions_dir / sub
-        if not folder.is_dir():
-            continue
         try:
             entries = list(os.scandir(folder))
-        except OSError:
+        except FileNotFoundError:
             continue
         for entry in entries:
             if not entry.name.endswith(".json") or entry.name.startswith("."):
@@ -871,29 +892,27 @@ def _prune_old_records_locked(decisions_dir: Path, now: datetime | None = None) 
             path = Path(entry.path)
             data = _read_json(path)
             stamp: datetime | None = None
-            if isinstance(data, dict):
-                if sub == "consumed":
-                    target_times = [
-                        _parse_iso(t.get("consumed_at"))
-                        for t in (data.get("targets") or [])
-                        if isinstance(t, dict)
-                    ]
-                    valid_target_times = [t for t in target_times if t is not None]
-                    if valid_target_times:
-                        stamp = max(valid_target_times)
-                if stamp is None:
-                    for key in ts_keys:
-                        stamp = _parse_iso(data.get(key))
-                        if stamp is not None:
-                            break
+            if sub == "consumed":
+                target_times = [
+                    _parse_iso(t.get("consumed_at"))
+                    for t in (data.get("targets") or [])
+                    if isinstance(t, dict)
+                ]
+                valid_target_times = [t for t in target_times if t is not None]
+                if valid_target_times:
+                    stamp = max(valid_target_times)
             if stamp is None:
-                try:
-                    stamp = datetime.fromtimestamp(entry.stat(follow_symlinks=False).st_mtime, tz=timezone.utc)
-                except OSError:
-                    continue
+                for key in ts_keys:
+                    stamp = _parse_iso(data.get(key))
+                    if stamp is not None:
+                        break
+            if stamp is None:
+                unprunable_without_timestamp += 1
+                continue
             if stamp < cutoff:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(FileNotFoundError):
                     os.unlink(path)
+    return unprunable_without_timestamp
 
 
 # ---------------------------------------------------------------- -shm-immune witness & live holders
@@ -966,7 +985,7 @@ def capture_witness(canonical_path: str) -> Witness:
                 if entry.name == "SingletonLock":
                     try:
                         singleton_locks.append((rel, os.readlink(entry.path)))
-                    except OSError:
+                    except FileNotFoundError:
                         pass
             elif stat.S_ISDIR(est.st_mode):
                 # Directory inodes explicitly excluded from max_data_mtime_ns.
@@ -999,7 +1018,7 @@ def capture_witness(canonical_path: str) -> Witness:
 
 
 def check_live_holders(canonical_path: str) -> HolderEvidence:
-    """Check open fds and Chromium SingletonLock PIDs outside decisions.lock via the shared OS probe adapter."""
+    """Check open fds and Chromium SingletonLock PIDs outside decisions.lock; propagate OsProbeUnknown."""
     from adapters import os_probes
 
     scan = os_probes.scan_proc_fds([canonical_path], match_descendants=True)
@@ -1010,6 +1029,7 @@ def check_live_holders(canonical_path: str) -> HolderEvidence:
         open_fd_pids=scan.pids,
         lock_symlinks=tuple(locks),
         active_in_use=active,
+        hidden_fd_count=scan.hidden_count,
     )
 
 
@@ -1088,28 +1108,30 @@ def matching_strict_sources(cat: Catalog, canonical_path: str) -> list[tuple[str
 
 # ---------------------------------------------------------------- public ledger API
 
-def load_active(decisions_dir: Path | str | None = None) -> ActiveDecisions:
-    """Load all valid active/executing decisions (read-only; tolerates absent directory)."""
+def load_active(
+    decisions_dir: Path | str | None = None,
+    *,
+    refuse_corrupt: bool = False,
+) -> ActiveDecisions:
+    """Load valid active/executing decisions (absent directory -> empty; unreadable dir raises; corrupt entries named).
+
+    When ``refuse_corrupt=True``, any entry recorded in ``corrupt_files`` raises ``GuardError`` naming it.
+    """
     root = resolve_decisions_dir(decisions_dir)
     active_dir = root / "active"
-    if not active_dir.is_dir():
-        return ActiveDecisions()
     records: list[DecisionRecord] = []
     corrupt: list[str] = []
     try:
         entries = sorted(os.scandir(active_dir), key=lambda e: e.name)
-    except OSError:
+    except FileNotFoundError:
         return ActiveDecisions()
     for entry in entries:
         if not entry.name.endswith(".json") or entry.name.startswith("."):
             continue
-        data = _read_json(Path(entry.path))
-        if data is None:
-            corrupt.append(entry.name)
-            continue
         try:
+            data = _read_json(Path(entry.path))
             rec = DecisionRecord.from_dict(data)
-        except (KeyError, TypeError, ValueError):
+        except (OSError, GuardError, KeyError, TypeError, ValueError):
             corrupt.append(entry.name)
             continue
         if rec.action not in VALID_ACTIONS or rec.state not in ("active", "executing"):
@@ -1120,7 +1142,10 @@ def load_active(decisions_dir: Path | str | None = None) -> ActiveDecisions:
             continue
         records.append(rec)
     records.sort(key=lambda r: (r.created_at, r.decision_id))
-    return ActiveDecisions(decisions=tuple(records), corrupt_files=tuple(corrupt))
+    result = ActiveDecisions(decisions=tuple(records), corrupt_files=tuple(corrupt))
+    if refuse_corrupt:
+        result.refuse_if_corrupt()
+    return result
 
 
 @functools.lru_cache(maxsize=1)
@@ -1163,7 +1188,7 @@ def _validate_authority_ref(ref: str) -> str:
 #   id=backup.decisions@create_decision,
 #   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Validates a delete/ignore/allowlist DecisionRequest against config/delete-guard.json danger_hit and MANAGED declarations, vault/state bidirectional containment, config/actors.toml authorities and H19 codecs for a new authority_ref, captures -shm-immune disk witnesses outside decisions.lock, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 Decision-Record v1 (schema_version 1, decision_sha256 unchanged) atomically under <1 ms decisions.lock.,
+#   comment=Validates a delete/ignore/allowlist DecisionRequest against config/delete-guard.json danger_hit and MANAGED declarations, vault/state bidirectional containment, config/actors.toml authorities and H19 codecs for a new authority_ref, captures -shm-immune disk witnesses outside decisions.lock, records caller session strictly via I-3 engine.identity.session_identity (null + session_refusal on IdentityRefused) and explicit --by-actor or null, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 Decision-Record v1 atomically under <1 ms decisions.lock.,
 # ]
 def create_decision(
     req: DecisionRequest,
@@ -1258,13 +1283,25 @@ def create_decision(
     now = utc_now()
     created_at = utc_iso(now)
     decision_id = _new_id("bd", now)
-    actor = req.by_actor.strip() if isinstance(req.by_actor, str) and req.by_actor.strip() else req.by_role.capitalize()
-    session = req.session if req.session is not None else _detect_session()
+    actor = req.by_actor.strip() if isinstance(req.by_actor, str) and req.by_actor.strip() else None
+    session_refusal: str | None = None
+    if req.session is not None:
+        session: str | None = req.session
+    else:
+        import importlib
+
+        identity_mod = importlib.import_module("engine.identity")
+        try:
+            session = _detect_session()
+        except identity_mod.IdentityRefused as err:
+            session = None
+            session_refusal = str(err.code)
     auth = AuthorizedBy(
         role=req.by_role,
         actor=actor,
         authority_ref=req.by_ref.strip(),
         session=session,
+        session_refusal=session_refusal,
     )
     expires_at = req.expires_at  # None by default ([ap:XY27PH], A12)
     sha = _compute_decision_sha256(
@@ -1306,10 +1343,15 @@ def cancel_decision(decision_id: str, decisions_dir: Path | str | None = None) -
     now = utc_now()
     with _decisions_lock(store_dir):
         active_path = store_dir / "active" / f"{decision_id}.json"
-        data = _read_json(active_path)
-        if data is None:
+        if not active_path.exists():
             raise FileNotFoundError(f"active decision not found: {decision_id}")
-        record = DecisionRecord.from_dict(data)
+        data = _read_json(active_path)
+        try:
+            record = DecisionRecord.from_dict(data)
+        except (KeyError, TypeError, ValueError) as err:
+            raise GuardError(f"corrupt active decision {active_path.name}: {err}") from err
+        if not _verify_decision_sha256(record):
+            raise GuardError(f"corrupt active decision checksum mismatch: {active_path.name}")
         if record.state == "executing":
             raise GuardError(f"cannot cancel decision {decision_id}: currently executing in backup.vault")
         record.state = "cancelled"
@@ -1401,8 +1443,17 @@ def verify_target(
             changed_fields=tuple(id_changes),
         )
 
-    # Check live holders (/proc/*/fd + SingletonLock PIDs).
-    holders = check_live_holders(canonical)
+    # Check live holders (/proc/*/fd + SingletonLock PIDs); hold on OsProbeUnknown ("not known").
+    from adapters import os_probes
+
+    try:
+        holders = check_live_holders(canonical)
+    except os_probes.OsProbeUnknown as err:
+        return TargetVerifyResult(
+            ok=False,
+            post_state="held_in_use",
+            reason=f"cannot verify live holders at {canonical}: {err}",
+        )
     if holders.active_in_use:
         live_lock_pids = sorted(
             {int(ls["pid"]) for ls in holders.lock_symlinks if ls.get("pid_alive") and ls.get("pid") is not None}
@@ -1500,12 +1551,15 @@ def claim_for_vault(
     store_dir = resolve_decisions_dir(decisions_dir)
     with _decisions_lock(store_dir):
         active_path = store_dir / "active" / f"{decision_id}.json"
-        data = _read_json(active_path)
-        if data is None:
+        if not active_path.exists():
             raise FileNotFoundError(f"active decision not found: {decision_id}")
-        record = DecisionRecord.from_dict(data)
+        data = _read_json(active_path)
+        try:
+            record = DecisionRecord.from_dict(data)
+        except (KeyError, TypeError, ValueError) as err:
+            raise GuardError(f"corrupt active decision {active_path.name}: {err}") from err
         if not _verify_decision_sha256(record):
-            raise GuardError(f"decision checksum mismatch: {decision_id}")
+            raise GuardError(f"decision checksum mismatch: {decision_id} ({active_path.name})")
         if record.action != "delete":
             raise GuardError(f"decision {decision_id} has action={record.action!r}, not 'delete'")
         if record.state not in ("active", "executing"):
@@ -1534,9 +1588,11 @@ def claim_for_vault(
 
 def _load_shrink_credits_locked(store_dir: Path) -> dict[str, Any]:
     path = store_dir / "shrink-credits.json"
-    data = _read_json(path)
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
+    if not path.exists():
         return {"schema": "backup-shrink-credits/1", "schema_version": 1, "credits": [], "high_water": {}}
+    data = _read_json(path)
+    if data.get("schema_version") != 1:
+        raise GuardError(f"{path}: unsupported shrink-credits schema_version {data.get('schema_version')!r}")
     credits = data.get("credits")
     high_water = data.get("high_water")
     return {
@@ -1579,11 +1635,13 @@ def _prune_shrink_credits_locked(
 
     active_ids: set[str] = set()
     active_dir = store_dir / "active"
-    if active_dir.is_dir():
-        with contextlib.suppress(OSError):
-            for entry in os.scandir(active_dir):
-                if entry.name.endswith(".json") and not entry.name.startswith("."):
-                    active_ids.add(entry.name[:-5])
+    try:
+        active_entries = list(os.scandir(active_dir))
+    except FileNotFoundError:
+        active_entries = []
+    for entry in active_entries:
+        if entry.name.endswith(".json") and not entry.name.startswith("."):
+            active_ids.add(entry.name[:-5])
 
     hw = store.get("high_water") or {}
     kept_hw: dict[str, Any] = {}
@@ -1659,10 +1717,13 @@ def complete_vault_delete(
 
     with _decisions_lock(store_dir):
         active_path = store_dir / "active" / f"{decision_id}.json"
-        data = _read_json(active_path)
-        if data is None:
+        if not active_path.exists():
             raise FileNotFoundError(f"active decision not found: {decision_id}")
-        record = DecisionRecord.from_dict(data)
+        data = _read_json(active_path)
+        try:
+            record = DecisionRecord.from_dict(data)
+        except (KeyError, TypeError, ValueError) as err:
+            raise GuardError(f"corrupt active decision {active_path.name}: {err}") from err
 
         _append_shrink_credits_locked(store_dir, shrink_credits, now)
 
@@ -1716,13 +1777,10 @@ def write_delete_receipt(
     if mirror_root is not None:
         m_root = Path(mirror_root)
         marker = m_root / MARKER_FILE
-        try:
-            if m_root.is_dir() and marker.is_file():
-                deletes_dir = m_root / "receipts" / "deletes"
-                deletes_dir.mkdir(parents=True, exist_ok=True)
-                _write_json_atomic(deletes_dir / f"{receipt.receipt_id}.json", receipt.to_dict())
-        except OSError:
-            pass
+        if m_root.is_dir() and marker.is_file():
+            deletes_dir = m_root / "receipts" / "deletes"
+            deletes_dir.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(deletes_dir / f"{receipt.receipt_id}.json", receipt.to_dict())
     return receipt_path
 
 
@@ -1762,6 +1820,13 @@ def verify_and_admit_for_guard(
 
     # Step 1 (OUTSIDE decisions.lock): load active decisions and verify every target.
     active = load_active(store_dir)
+    if active.corrupt_files:
+        return GuardAdmitResult(
+            ok=False,
+            outcome="refused_decision_mismatch",
+            post_state="error",
+            reason=f"corrupt active decision file(s) refused: {', '.join(active.corrupt_files)}",
+        )
     protected_roots: list[Path | str] = [store_dir]
     if cat is not None:
         protected_roots.extend(_cat_protected_roots(cat, store_dir))
@@ -1839,14 +1904,23 @@ def verify_and_admit_for_guard(
         loaded: list[tuple[Path, DecisionRecord, list[DecisionTarget]]] = []
         for dec_id, paths_for_dec in by_dec_id.items():
             active_path = store_dir / "active" / f"{dec_id}.json"
-            data = _read_json(active_path)
-            if data is None:
+            if not active_path.exists():
                 return GuardAdmitResult(
                     ok=False,
                     outcome="not_approved",
                     reason=f"decision {dec_id} is no longer active",
                 )
-            rec = DecisionRecord.from_dict(data)
+            try:
+                data = _read_json(active_path)
+                rec = DecisionRecord.from_dict(data)
+            except (OSError, GuardError, KeyError, TypeError, ValueError) as err:
+                return GuardAdmitResult(
+                    ok=False,
+                    outcome="refused_decision_mismatch",
+                    post_state="error",
+                    reason=f"corrupt active decision {active_path.name}: {err}",
+                    decision_ids=(dec_id,),
+                )
             if not _verify_decision_sha256(rec) or rec.action != "delete":
                 return GuardAdmitResult(
                     ok=False,
@@ -1973,8 +2047,6 @@ def _inode_is_gone_or_replaced(canonical_path: str, witness: Witness) -> bool:
         st = os.lstat(canonical_path)
     except FileNotFoundError:
         return True
-    except OSError:
-        return False
     return (st.st_dev, st.st_ino) != (witness.st_dev, witness.st_ino)
 
 
@@ -1992,7 +2064,7 @@ def reconcile_admitted(
     store_dir = resolve_decisions_dir(
         decisions_dir if decisions_dir is not None else (getattr(cat, "decisions_dir", None) if cat is not None else None)
     )
-    active = load_active(store_dir)
+    active = load_active(store_dir, refuse_corrupt=True)
     if not active.decisions:
         return []
 
@@ -2053,9 +2125,9 @@ def reconcile_admitted(
         finalized_credits: list[ShrinkCredit] = []
         with _decisions_lock(store_dir):
             active_path = store_dir / "active" / f"{dec.decision_id}.json"
-            data = _read_json(active_path)
-            if data is None:
+            if not active_path.exists():
                 continue
+            data = _read_json(active_path)
             live_rec = DecisionRecord.from_dict(data)
             if live_rec.state != "active":
                 continue
@@ -2156,7 +2228,7 @@ def consume_shrink_credits(
     since_dt = _parse_iso(since_iso) if since_iso else None
 
     # Step 1 (OUTSIDE decisions.lock): inspect active in-flight targets and measure current disk delta.
-    active = load_active(store_dir)
+    active = load_active(store_dir, refuse_corrupt=True)
     # Map key -> (decision_id, canonical_path, source, cum_removed_files, cum_removed_bytes)
     in_flight_measured: dict[str, tuple[str, str, str, int, int]] = {}
     for dec in active.decisions:
@@ -2195,9 +2267,10 @@ def consume_shrink_credits(
                 except FileNotFoundError:
                     cum_files = w.file_count
                     cum_bytes = w.size_bytes
-                except (GuardError, OSError):
-                    cum_files = 0
-                    cum_bytes = 0
+                except (GuardError, OSError) as err:
+                    raise GuardError(
+                        f"cannot read witness for decision {dec.decision_id} target {target.canonical_path}: {err}"
+                    ) from err
 
             for _grp, src in scopes:
                 key = _hw_key(dec.decision_id, target.canonical_path, group, src)
@@ -2332,27 +2405,20 @@ def list_delete_receipts(
     decisions_dir: Path | str | None = None,
     limit: int = 20,
 ) -> list[DeleteReceipt]:
-    """List recent delete receipts newest-first (read-only; tolerates absent directory)."""
+    """List recent delete receipts newest-first (absent directory -> []; unreadable/corrupt raises)."""
     if limit <= 0:
         return []
     store_dir = resolve_decisions_dir(decisions_dir)
     receipts_dir = store_dir / "receipts"
-    if not receipts_dir.is_dir():
-        return []
-    receipts: list[DeleteReceipt] = []
     try:
         entries = list(os.scandir(receipts_dir))
-    except OSError:
+    except FileNotFoundError:
         return []
+    receipts: list[DeleteReceipt] = []
     for entry in entries:
         if not entry.name.endswith(".json") or entry.name.startswith("."):
             continue
         data = _read_json(Path(entry.path))
-        if data is None:
-            continue
-        try:
-            receipts.append(DeleteReceipt.from_dict(data))
-        except (KeyError, TypeError, ValueError):
-            continue
+        receipts.append(DeleteReceipt.from_dict(data))
     receipts.sort(key=lambda r: (r.finished_at, r.started_at, r.receipt_id), reverse=True)
     return receipts[:limit]

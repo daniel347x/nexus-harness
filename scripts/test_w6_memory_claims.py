@@ -11,6 +11,11 @@ _connection finds its real sqlite3.Connection. _invoke binds explicitly supplied
 context to unspecified helper signatures without catching implementation errors.
 These adapters do not implement storage, migration, import, rendering or ingest.
 Public signatures explicitly fixed by the brief are called directly.
+
+The claims schema is the locked v2 contract: the store under test creates a
+missing database itself, and test_at_a05 asserts the schema and pragmas it
+declares. The I-3 session-identity variables are removed per test so the process
+is the terminal caller a claim write requires.
 """
 from __future__ import annotations
 
@@ -39,13 +44,15 @@ import yaml
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
+
+from test_mem_claims import SESSION_VARS
+
 NOW = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
 MS = int(NOW.timestamp() * 1000)
 WORDS = "Make the small sure fix without asking me to approve it again."
 TURN_KEY = "h:claude:cc-11111111-2222-4333-8444-555555555555#turn-one"
 TURN_REF = TURN_KEY + "¶2"
 CLAIM_ID = "CLM-20261211-001"
-RUN_ID = "CW-20261211-120000"
 PREFIXES = {
     "history": "h:", "app_note": "app-note:", "reply_context": "reply:",
     "workflowy": "wf:", "nexus_export": "nx:", "claim": "claim:", "ruling": "ruling:",
@@ -56,6 +63,9 @@ ENUMS = {
     "claim_kinds": ["decision", "priority", "rule", "plan", "circumstance", "idea"],
     "claim_scopes": ["one-off", "time-bounded", "standing"],
     "claim_states": ["active", "superseded", "revoked"],
+    # config/memory_vocab.toml still declares the four v1 run states; the rebuilt
+    # ClaimsStore additionally accepts the v2 state 'timed_out' (reported production
+    # inconsistency: the store keeps its own CLAIM_RUN_STATES copy).
     "claim_run_states": ["starting", "running", "finished", "failed"],
     "chunk_classes": ["said", "relayed", "pasted", "unsure", "reply", "assistant",
                       "note", "body", "claim", "ruling", "summary"],
@@ -159,7 +169,14 @@ def _rejects(db, sql, parameters=()):
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """Real local Git, isolated config; no production stores or external processes."""
+    """Real local Git, isolated config; no production stores or external processes.
+
+    The three I-3 session-identity variables are removed so the test process is the
+    terminal caller a claim write requires. The claims database is created by the
+    store under test on first open.
+    """
+    for name in SESSION_VARS:
+        monkeypatch.delenv(name, raising=False)
     repo = _module("oc_export_git").Repo(tmp_path / "nexus-data")
     repo.init()
     cfg = {
@@ -171,11 +188,7 @@ def env(tmp_path, monkeypatch):
         "seats": {"claim_writer": {"model": "fixture-only", "effort": "high"}},
     }
     Path(cfg["state_dir"]).mkdir()
-    settings = tmp_path / "memory.json"
-    settings.write_text(json.dumps(cfg), encoding="utf-8")
-    monkeypatch.setenv("OC_MEMORY_CONFIG", str(settings))
-    monkeypatch.setenv("OC_MEMORY_STATE_DIR", cfg["state_dir"])
-    monkeypatch.setattr(_module("memory.config"), "load", lambda *a, **k: deepcopy(cfg))
+    Path(cfg["cache_dir"]).mkdir()
     return Namespace(repo=repo, cfg=cfg, root=tmp_path)
 
 
@@ -204,7 +217,8 @@ def _claim(**fields):
         "quotes": [{"ref": TURN_REF, "text": WORDS, "said_at": "2026-12-11T12:00:00Z",
                     "session": "Manager-Session-391", "class": "said"}],
         "supersedes": [], "superseded_by": None, "revoked": None,
-        "written": {"by": "terminal", "at": "2026-12-11T12:00:00Z", "run": RUN_ID},
+        "written": {"by": "terminal", "at": "2026-12-11T12:00:00Z",
+                    "run": "CW-20261211-120000"},
         **fields,
     }
 
@@ -215,30 +229,6 @@ def _commit_files(repo, files, message="Acceptance fixture"):
             repo.write(path, text.encode() if isinstance(text, str) else text)
         repo.add(sorted(files))
         return repo.commit(message + "\n")
-
-
-def _legacy_claims(env, *, corrupt=None):
-    """Committed Markdown and real legacy run.json, with a dirty decoy ignored."""
-    formats = _module("memory.formats")
-    topic = {"title": "Small fixes", "header": "> Small fixes and durable decisions.",
-             "claims": [_claim()]}
-    text = formats.render_topic_file(topic)
-    files = {"memory/claims/small-fixes.md": text}
-    if corrupt is not None:
-        files["memory/claims/zz-corrupt.md"] = corrupt
-    sha = _commit_files(env.repo, files)
-    run = Path(env.cfg["state_dir"]) / "claims/runs" / RUN_ID / "run.json"
-    run.parent.mkdir(parents=True)
-    run.write_text(json.dumps({
-        "run": RUN_ID, "state": "finished", "started_at": MS,
-        "finished_at": MS + 1000, "session": "ses_fixture12345678",
-        "counts": {"written": 1, "refused": 0, "superseded": 0, "topics": ["small-fixes"]},
-        "digests": [{"day": "2026-12-11", "turns": 1, "characters": len(WORDS),
-                     "path": "digest-2026-12-11.md", "company": False}],
-    }), encoding="utf-8")
-    (env.repo.path / "memory/claims/small-fixes.md").write_text(
-        "This uncommitted file is not the import source.\n", encoding="utf-8")
-    return sha, text
 
 
 def _seed_claim_sql(db, *, ident=CLAIM_ID, heading="Database claim", seq=1):
@@ -283,7 +273,7 @@ def test_at_a01_config_has_the_locked_vocabulary():
     assert value["claim_default_days"] == DEFAULT_DAYS
 
 
-def test_at_a01_loader_is_frozen_stat_cached_and_refs_share_its_prefix_order(tmp_path):
+def test_at_a01_loader_is_frozen_and_reads_the_file_on_every_call(tmp_path):
     vocab = _module("memory.vocab")
     path = ROOT / "config/memory_vocab.toml"
     assert path.is_file()
@@ -291,7 +281,10 @@ def test_at_a01_loader_is_frozen_stat_cached_and_refs_share_its_prefix_order(tmp
     copied.write_bytes(path.read_bytes())
     first = vocab.load_vocab(copied)
     assert is_dataclass(first)
-    assert vocab.load_vocab(copied) is first
+    assert vocab.load_vocab(copied) == first
+    assert vocab.load_vocab(copied) is not first, (
+        "The rebuilt loader parses config/memory_vocab.toml on every call with zero mtime cache"
+    )
     assert isinstance(first.source_kinds, MappingProxyType)
     for name, expected in ENUMS.items():
         values = getattr(first, name, None)
@@ -308,6 +301,7 @@ def test_at_a01_loader_is_frozen_stat_cached_and_refs_share_its_prefix_order(tmp
     second = vocab.load_vocab(copied)
     assert second is not first
     assert second.claim_default_days["decision"] == 31
+    assert first.claim_default_days["decision"] == 30  # the earlier snapshot stays frozen
     assert tuple(_module("memory.refs").REF_PREFIXES) == tuple(vocab.load_vocab().prefix_order)
 
 
@@ -469,7 +463,7 @@ V2_META = {
 }
 
 
-def _v2_index(path, *, bad_key=False, user_version=2):
+def _v2_index(path):
     with closing(sqlite3.connect(path)) as db:
         db.executescript(V2_INDEX_DDL)
         db.executemany("INSERT INTO meta VALUES(?,?)", V2_META.items())
@@ -495,81 +489,38 @@ def _v2_index(path, *, bad_key=False, user_version=2):
             db.execute(f"""CREATE VIRTUAL TABLE fts_l{level} USING fts5(text,heading,title,
                 content='fts_content_l{level}',content_rowid='chunk_id')""")
             db.execute(f"INSERT INTO fts_l{level}(fts_l{level}) VALUES('rebuild')")
-        if bad_key:
-            db.execute("UPDATE docs SET key='unknown:bad-source' WHERE doc_id=5")
-        db.execute(f"PRAGMA user_version={user_version}")
+        db.execute("PRAGMA user_version=2")
         db.commit()
 
 
-@pytest.mark.parametrize("user_version", [0, 2])
-def test_at_a03_v2_migration_preserves_rows_states_canonical_pairs_and_typed_metadata(env, user_version):
-    store = _module("memory.store")
-    _v2_index(env.cfg["index_path"], user_version=user_version)
-    with closing(store.open_index(env.cfg["index_path"], cfg=env.cfg)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
-        assert "meta" not in _tables(db)
-        docs = {r["key"]: dict(r) for r in db.execute("SELECT * FROM docs")}
-        assert len(docs) == 5 and db.execute("SELECT count(*) FROM chunks").fetchone()[0] == 5
-        assert docs["nx:record"]["source_kind"] == "nexus_export"
-        assert docs["nx:record"]["source_id"] == "record"
-        assert docs["nx:record"]["export_state"] == "frozen"
-        assert docs["nx:record"]["adjudication_state"] is None
-        assert docs["wf:dock"]["export_state"] == "live"
-        assert docs["claim:" + CLAIM_ID]["adjudication_state"] == "superseded"
-        assert docs["ruling:DR-20261211-001"]["adjudication_state"] == "wiped"
-        assert docs[TURN_KEY]["export_state"] is None and docs[TURN_KEY]["adjudication_state"] is None
-        original = docs[TURN_KEY]["doc_id"]
-        pairs = {r["doc_id"]: (r["canonical_doc_id"], r["canonical_chunk_index"])
-                 for r in db.execute("SELECT * FROM chunks")}
-        assert pairs[docs["nx:record"]["doc_id"]] == (original, 0)
-        assert pairs[docs["claim:" + CLAIM_ID]["doc_id"]] == (None, None)
-        manifest = store.get_manifest(db)
-        assert manifest["vec_generation"] == 9 and manifest["vector_encoding"] == "f16"
-        assert manifest["embed_mode"] == "keyword only"
-        assert json.loads(manifest["l1_reply_pending_json"]) == ["h:pending"]
-        assert json.loads(manifest["last_embed_json"]) == {"embedded": 2}
-        assert json.loads(manifest["last_ingest_json"]) == {"documents": 5}
-        marks = store.get_all_watermarks(db)
-        assert marks["l1_history"]["cursor_int"] == 1001
-        assert marks["l2_sessions"]["scan_ts"] == 1002
-        assert marks["l3_nexus"]["cursor_text"] == "a" * 40
-        assert marks["l3_history"]["cursor_int"] == 1003
-        assert marks["l4_claims"]["cursor_text"] == "b" * 40
-        assert marks["l5_desk"]["store_id"] == "desk-store"
-        assert marks["l5_desk"]["cursor_int"] == 17 and marks["l5_desk"]["chain_hash"] == "chain"
-        source_rows = db.execute("SELECT * FROM source_watermarks").fetchall()
-        assert source_rows, "Legacy app_notes:* metadata must survive in source_watermarks"
-        assert "note-signature" in json.dumps([dict(r) for r in source_rows])
-        assert db.execute("SELECT count(*) FROM edges").fetchone()[0] == 1
-        for level in range(1, 7):
-            expected = db.execute("SELECT count(*) FROM chunks WHERE level=?", (level,)).fetchone()[0]
-            assert len(db.execute(f"SELECT rowid FROM fts_l{level} WHERE fts_l{level} MATCH 'small'").fetchall()) == expected
-        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-
-
-def test_at_a03_migration_failure_is_atomic_and_does_not_relabel_the_legacy_file(env):
+# The rebuilt opener migrates nothing: any database whose PRAGMA user_version is
+# not the declared v3 is refused loudly with memory_schema_mismatch, and its file
+# is left byte-identical. The v2 fixture above is the frozen legacy file.
+def test_at_a03_open_refuses_an_older_database_and_leaves_it_untouched(env):
     store = _module("memory.store")
     path = Path(env.cfg["index_path"])
-    _v2_index(path, bad_key=True)
+    _v2_index(path)
     with closing(sqlite3.connect(path)) as db:
         before = list(db.iterdump())
-    with pytest.raises(ValueError):
+    exception = getattr(store, "MemorySchemaMismatch", None)
+    assert exception is not None, "The strict opener needs the named MemorySchemaMismatch"
+    assert issubclass(exception, RuntimeError)
+    with pytest.raises(exception) as caught:
         store.open_index(path)
+    assert "memory_schema_mismatch" in str(caught.value)
+    assert "user_version=2" in str(caught.value) and "expected 3" in str(caught.value)
+    with pytest.raises(exception) as caught:
+        store.open_reader(path=path, cfg=env.cfg)
+    assert "memory_schema_mismatch" in str(caught.value)
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert list(db.iterdump()) == before
         assert "source_kind" not in _columns(db, "docs")
 
 
-def test_at_a03_reader_refuses_unmigrated_v2_and_is_read_only_after_migration(env):
+def test_at_a03_reader_is_read_only_over_the_declared_v3_index(env):
     store = _module("memory.store")
-    exception = getattr(store, "IndexMigrationRequired", None)
-    assert exception is not None, "The strict reader needs IndexMigrationRequired"
-    assert issubclass(exception, RuntimeError)
-    _v2_index(env.cfg["index_path"])
-    with pytest.raises(exception):
-        store.open_reader(env.cfg)
-    with closing(store.open_index(env.cfg["index_path"])):
+    with closing(store.open_index(env.cfg["index_path"], cfg=env.cfg)):
         pass
     with closing(store.open_reader(env.cfg)) as db:
         assert db.execute("PRAGMA query_only").fetchone()[0] == 1
@@ -657,21 +608,38 @@ def test_at_a04_search_collapses_integer_canonical_chunks_and_emits_both_axes(en
         assert view["state"] == view["adjudication_state"] == "active" and view["export_state"] is None
 
 
-# AT-A05: durable schema and one-time, all-or-nothing legacy import.
+# AT-A05: durable schema v2 (claims, quotes, programs, supersessions, runs, run days, S10 ledger).
+def test_at_a05_claims_store_creates_a_brand_new_v2_database(tmp_path):
+    """A missing claims file is created with the locked v2 schema and identity."""
+    fresh = {"claims_db_path": str(tmp_path / "fresh" / "claims.sqlite3")}
+    with _claims_store(fresh) as claims:
+        db = _connection(claims)
+        assert CLAIM_TABLES <= _tables(db)
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        row = db.execute("SELECT store_id,seq,schema_version FROM mem_claims_meta WHERE id=1").fetchone()
+        assert row[0] and row[1] == 0 and row[2] == 2
+
+
 def test_at_a05_claims_store_schema_and_durability_pragmas(env):
     config = json.loads((ROOT / "config/memory.json").read_text())
     assert config.get("claims_db_path") == "~/.local/state/opencode-companion/memory/claims.sqlite3"
     with _claims_store(env.cfg) as claims:
         db = _connection(claims)
         assert CLAIM_TABLES <= _tables(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
         assert stat.S_IMODE(Path(env.cfg["claims_db_path"]).stat().st_mode) == 0o600
         row = db.execute("SELECT store_id,seq,schema_version FROM mem_claims_meta WHERE id=1").fetchone()
-        assert row[0] and row[1] == 0 and row[2] == 1
+        assert row[0] and row[1] == 0 and row[2] == 2
+        assert {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='mem_claim_runs'")} >= {
+                "mem_claim_runs_state_started"}
+        # The widened v2 CHECK holds the fifth run state, still with one row per run.
+        claims.create_run("CW-20261211-120001", state="timed_out", started_at_ms=MS)
+        assert tuple(db.execute("SELECT state FROM mem_claim_runs").fetchone()) == ("timed_out",)
 
 
 @pytest.mark.parametrize("column,bad", [
@@ -684,82 +652,7 @@ def test_at_a05_claim_constraints_reject_only_the_locked_invalid_values(env, col
         _seed_claim_sql(db)
         _rejects(db, f"UPDATE mem_claims SET {column}=?", (bad,))
         _rejects(db, "INSERT INTO mem_claim_supersedes VALUES(?,?)", (CLAIM_ID, CLAIM_ID))
-
-
-def test_at_a05_imports_committed_claims_runs_quotes_and_programs_once(env):
-    sha, _ = _legacy_claims(env)
-    with _claims_store(env.cfg) as claims:
-        claims.import_from_git(env.repo, Path(env.cfg["state_dir"]))
-        db = _connection(claims)
-        row = db.execute("SELECT claim_id,heading,state FROM mem_claims").fetchone()
-        assert tuple(row) == (CLAIM_ID, "Make the small sure fix", "active")
-        assert db.execute("SELECT ref,quote_text FROM mem_claim_quotes").fetchone()[1] == WORDS
-        assert db.execute("SELECT program_ap FROM mem_claim_programs").fetchone()[0] == "[ap:TE5SN4]"
-        assert tuple(db.execute("SELECT run_id,state FROM mem_claim_runs").fetchone()) == (RUN_ID, "finished")
-        assert db.execute("SELECT day FROM mem_claim_run_days").fetchone()[0] == "2026-12-11"
-        meta = tuple(db.execute("SELECT seq,imported_from_git_sha,imported_at_ms FROM mem_claims_meta").fetchone())
-        assert meta[1] == sha and meta[2] is not None
-        before = {name: list(db.execute(f"SELECT * FROM {name}")) for name in CLAIM_TABLES}
-        again = claims.import_from_git(env.repo, Path(env.cfg["state_dir"]))
-        assert again["already_imported"] is True
-        assert {name: list(db.execute(f"SELECT * FROM {name}")) for name in CLAIM_TABLES} == before
-
-
-@pytest.mark.parametrize("corruption", ["id", "yaml", "program", "enum"])
-def test_at_a05_import_failure_names_file_and_line_and_commits_no_domain_rows(env, corruption):
-    bad = _module("memory.formats").render_topic_file({
-        "title": "Corrupt topic", "header": "> One invalid committed record.",
-        "claims": [_claim(id="CLM-20261211-002")],
-    })
-    if corruption == "id":
-        bad = bad.replace("CLM-20261211-002", "CLM-20261399-002")
-    elif corruption == "yaml":
-        bad = bad.replace("kind: rule", "kind: [unterminated")
-    elif corruption == "program":
-        bad = bad.replace("[ap:TE5SN4]", "[ap:!invalid]")
-    else:
-        bad = bad.replace("kind: rule", "kind: unknown")
-    _legacy_claims(env, corrupt=bad)
-    with _claims_store(env.cfg) as claims:
-        with pytest.raises(ValueError) as caught:
-            claims.import_from_git(env.repo, Path(env.cfg["state_dir"]))
-        message = str(caught.value)
-        assert "zz-corrupt.md" in message
-        assert any(character.isdigit() for character in message.split("zz-corrupt.md", 1)[1]), (
-            "The importer must report the corrupt file's line"
-        )
-        db = _connection(claims)
-        for table in CLAIM_TABLES - {"mem_claims_meta"}:
-            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
-        assert db.execute("SELECT imported_from_git_sha FROM mem_claims_meta").fetchone()[0] is None
-
-
-def test_at_a05_import_refuses_corrupt_cw_run_id_without_committing_the_valid_topic(env):
-    _legacy_claims(env)
-    run = Path(env.cfg["state_dir"]) / "claims/runs" / RUN_ID / "run.json"
-    value = json.loads(run.read_text())
-    value["run"] = "CW-20261399-120000"
-    run.write_text(json.dumps(value))
-    with _claims_store(env.cfg) as claims:
-        with pytest.raises(ValueError, match="run.json"):
-            claims.import_from_git(env.repo, Path(env.cfg["state_dir"]))
-        db = _connection(claims)
-        assert db.execute("SELECT count(*) FROM mem_claims").fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM mem_claim_runs").fetchone()[0] == 0
-
-
-def test_at_a05_import_legacy_is_exposed_by_the_memory_cli(env, monkeypatch, capsys):
-    _legacy_claims(env)
-    command = _module("oc_mem")
-    # This is the same checkout-local handler the launcher dispatches, not a
-    # production launcher subprocess (which intentionally loads published main).
-    assert command.main(["claims", "import-legacy", "--dry-run"]) == 0
-    if Path(env.cfg["claims_db_path"]).exists():
-        with closing(sqlite3.connect(env.cfg["claims_db_path"])) as db:
-            assert db.execute("SELECT count(*) FROM mem_claims").fetchone()[0] == 0
-    capsys.readouterr()
-    assert command.main(["claims", "import-legacy"]) == 0
-    assert len(_disk_rows(env.cfg, "mem_claims")) == 1
+    assert _module("memory.claims_store").ClaimsStore
 
 
 # AT-A06: command writes precede S10; render appliers cannot read old Markdown.
@@ -769,8 +662,7 @@ def test_at_a06_live_add_confirm_revoke_and_horizon_commit_before_render_request
     with _claims_store(env.cfg):
         pass
     monkeypatch.setattr(claims, "_now", lambda: NOW)
-    monkeypatch.setattr(claims, "_ingest", lambda *args: None)
-    monkeypatch.setattr(claims.seats, "caller_category", lambda: "terminal")
+    monkeypatch.setattr(claims, "_ingest", lambda *args, **kwargs: None)
     _forbid_legacy(monkeypatch)
     minted, queued = [], []
     original_mint = ids.format_id
@@ -841,9 +733,8 @@ def test_at_a06_claim_writer_run_and_finish_use_durable_run_rows_and_h19_ids(env
     with _claims_store(env.cfg):
         pass
     monkeypatch.setattr(claims, "_now", lambda: NOW)
-    monkeypatch.setattr(claims, "_ingest", lambda *args: None)
+    monkeypatch.setattr(claims, "_ingest", lambda *args, **kwargs: None)
     monkeypatch.setattr(claims, "latest_published_root", lambda *args: ROOT, raising=False)
-    monkeypatch.setattr(claims.seats, "caller_category", lambda: "terminal")
     _forbid_legacy(monkeypatch)
     minted = []
     format_run_id = ids.format_run_id

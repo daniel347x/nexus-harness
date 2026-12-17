@@ -1,84 +1,40 @@
-# Payload proxy routing, retry, Anthropic TTL, and OpenCode plugin config wiring
+# Payload proxy (`proxy_exchanges`, H3) and kept OpenCode TypeScript plugins
 
-**Beacon tag:** `opc-proxy-plugins`. Related tags: `opc-opencode-sessions`
-([diagram](opc-opencode-sessions.md)), `opc-runtime-code` ([diagram](opc-runtime-code.md)),
-`opc-provider-billing` ([diagram](opc-provider-billing.md)),
-`opc-usage-store` ([diagram](opc-usage-store.md)), `opc-relay-series`, `opc-addressing`.
+**Beacon tags:** `opc-proxy-plugins`, `opc-runtime-compat`.
+**Related diagrams:** [provider policy and billing](opc-provider-billing.md) (`opc-provider-billing`), [usage store](opc-usage-store.md) (`opc-usage-store`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`), [relay series](opc-relay-series.md) (`opc-relay-series`), [data map](opc-data-map.md) (`opc-data-map`).
+**Status:** Replaced whole against `d2/part2` source (`scripts/engine/proxy/{schema,store}.py`, `proxy/oc_payload_proxy.py`, `proxy/stream_observation.py`, `proxy/raw_argument_recorder.py`, `plugins/*.ts`, `scripts/opencode_server.py`, `scripts/systemd/oc-opencode-restart.{service,timer}`; `H3`, `H4`, `A3`/`A4`, `O11` `plugins/delete-guard.ts` N-3 & `call_id` rebuild, locked `O21` `[ap:2D2Q2D]` / Desk D-899 rev 1 clean `OPENCODE_SESSION_ID` env forwarding on `runScopedJSON` + `runon-safeguard.ts` + `delete-guard.ts`, `[ap:95BZJ7]`, `[ap:HAOAN5]`, and `[ap:CDRNX9]` keeping run-on safeguard applied).
 
-**Scope:** `proxy/oc_payload_proxy.py` (:4097) and `proxy/stream_observation.py` on the landed
-`config/transport_routes.json` (`transport-routes/1`) and `config/proxy_wire_contract.json`
-(`proxy-wire-contract/1`); the zero-dependency shared loader `plugins/companion-schema.ts` (Bun and Node v24
-stdlib, not a 13th plugin); the 8 OpenCode TypeScript plugins that now read single-source JSON configs
-instead of hardcoded literals; and the retired Python regex/AST scrapers (`scripts/oc_common.py`,
-`scripts/claude_headless/context.py`, `scripts/oc_provider_check.py`, `scripts/oc_prose_probe.py`).
-`scripts/oc_pack.py:proxy_cache_ttl` reads the same wire contract.
+OpenCode routes outbound provider calls through one local payload proxy (`oc-payload-proxy.service`, `:4097`, declared as `job:oc-payload-proxy` in `config/field_ownership.toml`) and loads a minimal set of Effect-native TypeScript plugins under `plugins/`. Per-attempt wire billing and upstream HTTP/stream outcomes commit directly into `engine.sqlite3` `proxy_exchanges` (`Store.write("proxy")`). Removed crash-protocol extras (`[ap:95BZJ7]`), per-call login-note plugins (`[ap:HAOAN5]`), and legacy retired-conductor guards do not exist; `plugins/runon-safeguard.ts` stays intact (`[ap:CDRNX9]`).
 
-## 1. Payload proxy, stream observation, and the JSON-backed plugins
+## 1. H3 payload proxy (`proxy_exchanges`), stream observation, and kept OpenCode plugins (`O11` · `H4`)
 
 ```mermaid
-flowchart LR
-    subgraph CFG["Single-Source C0-Pinned JSON Configs (Zero Twins, Zero TOML in TS)"]
-        OCJ["config/opencode.json<br/>sole owner of providers.ID.settings.<br/>{baseURL, headerTimeout, chunkTimeout}"]
-        TRJ["config/transport_routes.json (transport-routes/1)<br/>12 live routes incl. moonshotai, unprefixed Anthropic fallback,<br/>xai direct_on_purpose, exact live RETRY_DEFAULTS"]
-        PWJ["config/proxy_wire_contract.json (proxy-wire-contract/1)<br/>x-oc-lifetime-class, legacy strip x-oc-agent, x-oc-observe-*,<br/>TTL overrides {manager:1h, conductor:1h}, observe schema 2"]
-        PLJ["Plugin JSON Configs:<br/>session_metadata.schema.json · context_profiles.json<br/>lifecycle_commands.json · command_memory_cap.json<br/>prompt_rules.json · stamp_rows.json (H04) · allocator-providers.json"]
-        FEAT["Optional local proxy/features.json (untracked)<br/>C19 safe: corrupt/unknown/retired keys warn stderr & fall back;<br/>never aborts :4097 startup"]
+flowchart TB
+    subgraph OC["OpenCode Server (:4096 · oc-opencode-restart.{service,timer} H4) & Kept TypeScript Plugins"]
+        P_GUARD["Guard & Safety Plugins (Effect-native execute.before via plugins/index.ts runScopedJSON + opencodeSessionEnv)<br/>runon-safeguard.ts (kept [ap:CDRNX9], O21 [ap:2D2Q2D]: runon_detector.py + config/runon-vocabulary.json;<br/>reads model once from ctx.session.context; emits repair_status + --key call_id + clean OPENCODE_SESSION_ID -> oc_runon_alert.py)<br/>delete-guard.ts (O11 + O21 [ap:2D2Q2D]: gatherSessionChain + call_id + clean OPENCODE_SESSION_ID -> oc_delete_guard.py bridge -> Tool.Error + I-3 notice)<br/>relay-leg-guard.ts (I-15 Room.session_chain on literal bash kill PID/PGID)"]
+        P_CTX["Runtime & Prompt Plugins<br/>context-status.ts · tool-output-stub.ts · mcp-fetch-timeout.ts<br/>command-memory-cap.ts · anthropic-cache-role.ts · readable-prose.ts<br/>openai-usage-tap.ts · source-context.ts · companion-schema.ts"]
     end
 
-    subgraph Loaders["Zero-Dep C0 Loaders & OpenCode Plugin Bundle"]
-        TSS["plugins/companion-schema.ts (Bun + Node v24 stdlib · fail-closed)<br/>(not a 13th plugin; plugins/index.ts stays exact 12 IDs)"]
-        PYT["scripts/transport_routes.py (@lru_cache · fail-closed)"]
-        PLG["8 OpenCode TS Plugins (JSON-backed via companion-schema.ts):<br/>anthropic-cache-role (x-oc-lifetime-class; never caches 'base')<br/>billing-identity (billedProviders()) · context-status<br/>openai-usage-tap · relay-leg-guard · retired-conductor-guard<br/>command-memory-cap · readable-prose (rule/reminder in prompt_rules.json; GPT match moves in AP-P4)"]
-        PYRD["Python Readers (Zero Regex/AST Scrapers):<br/>oc_common.context_profiles · claude_headless/context<br/>oc_provider_check (parity check) · oc_prose_probe · oc_pack"]
+    subgraph PROXY["Payload Proxy · oc-payload-proxy.service (:4097 · H3)"]
+        PX["proxy/oc_payload_proxy.py<br/>strips inbound credential headers · allocates unique e-<uuid4> exchange_id<br/>prompt-cache control · 429 backoff · upstream forward"]
+        OBS["proxy/stream_observation.py<br/>observes SSE / streaming responses -> stream_outcome & response_model"]
+        RAW["proxy/raw_argument_recorder.py<br/>wire-level tool argument capture"]
     end
 
-    subgraph Proxy["proxy/oc_payload_proxy.py (:4097) & stream_observation.py"]
-        RTR["route(path) via transport_routes.route_for_path<br/>12 routes + unprefixed Anthropic fallback"]
-        XFORM["transform_messages_body (x-oc-lifetime-class -> 5m|1h|off)<br/>transform_responses_body (effort fold)"]
-        STRIP["Pre-Forward Strip: HOP_BY_HOP + x-oc-lifetime-class<br/>+ legacy x-oc-agent + x-oc-observe-*"]
-        RETRY["Relay._forward Pre-Byte Retry Loop<br/>live RETRY_DEFAULTS + proxy_refusal_mode (429_only/all_errors)<br/>delegates to allocator_providers.proxy_refusal_kind"]
-        OBS["stream_observation.py (wire contract from proxy_wire_contract.json)<br/>-> openai-usage-YYYY-MM-DD.jsonl & /_proxy/status (+schema_versions)"]
+    subgraph STORE["engine.sqlite3 · proxy module (v1) + Room (I-4)"]
+        PS["engine/proxy/store.py · ProxyStore (Store.write('proxy'))<br/>record_forwarded: strict plain INSERT state='forwarded'<br/>complete_exchange: CAS -> 'completed' (http_status, response_model, stream_outcome)<br/>fail_exchange: CAS -> 'failed' (error_type)<br/>retention: fail-closed proxy_exchange_retention_days pruned by job:oc-engine-retention"]
+        TBL[("proxy_exchanges (13 cols · 3 proxy_* indexes)<br/>exchange_id · session_id · route · requested_model · response_model<br/>wire_account_id · wire_account_kind (chatgpt_account_id | opencode_credential_id)<br/>state (forwarded | completed | failed) · http_status · stream_outcome ·<br/>error_type · forwarded_at · ended_at")]
+        ROOM["Room.proxy_exchanges · Room.proxy_exchanges_by_account<br/>consumed by usage_db_login.py & usage_db_refusals.py"]
     end
 
-    TRJ --> PYT & TSS
-    PWJ --> Proxy & TSS & PYRD
-    PLJ --> TSS & PYRD
-    OCJ --> PYT
-    FEAT -.-> Proxy & PYRD
-    TSS --> PLG
-    PYT --> Proxy & PYRD
-    PLG -- "x-oc-lifetime-class & x-oc-observe-*" --> RTR --> XFORM --> STRIP --> RETRY
-    RETRY -.-> OBS
+    P_CTX --> PX
+    PX --> OBS
+    PX -. "optional wire capture" .-> RAW
+    PX --> PS --> TBL --> ROOM
 ```
 
-## 2. Live route roster, retry budgets, and refusal modes (config/transport_routes.json)
+## 2. Kept vs. deleted plugins and proxy invariants (`2a578068a`)
 
-| `route_id` | Upstream origin (`routes[].upstream_base`) | `opencode.json` `settings.baseURL` | `max_retries` | `retry_budget_s` | `proxy_refusal_mode` | Notes |
-|---|---|---|---|---|---|---|
-| `anthropic` | `https://api.anthropic.com` | `http://127.0.0.1:4097/v1` | `10` (default) | *(none)* | *(null — status only)* | Also `default_upstream` for any path whose first segment is not one of the twelve routes |
-| `openrouter` | `https://openrouter.ai` | `http://127.0.0.1:4097/openrouter/api/v1` | `10` | *(none)* | *(null — status only)* | Cash route |
-| `openai` | `https://api.openai.com` | `http://127.0.0.1:4097/openai/v1` | `10` | *(none)* | *(null — status only)* | `/openai/v1/responses` observed by `stream_observation.py` + effort fold |
-| `google` | `https://generativelanguage.googleapis.com` | `http://127.0.0.1:4097/google/v1beta` | `10` | *(none)* | *(null — status only)* | |
-| `xai` | `https://api.x.ai` | *(omitted — direct on purpose)* | `10` | *(none)* | *(null — status only)* | `direct_on_purpose: true` with reason `"direct on purpose: a used-up Grok pool must reach the Sol fallback at once"`; route kept in `routes` |
-| `moonshotai` | `https://api.moonshot.ai` | `http://127.0.0.1:4097/moonshotai/v1` | `10` | *(none)* | *(null — status only)* | Active Kimi K3 route; no `deepseek` route exists |
-| `kimi` | `https://api.kimi.ai` | `http://127.0.0.1:4097/kimi/coding/v1` | `5` | *(none)* | `429_only` | Non-transient 429 stops with `x-should-retry: false` |
-| `zai` | `https://api.z.ai` | `http://127.0.0.1:4097/zai/api/coding/paas/v4` | `5` | *(none)* | `429_only` | Non-transient 429 stops with `x-should-retry: false` |
-| `go` | `https://opencode.ai` | `http://127.0.0.1:4097/go/zen/go/v1` | `6` | `150.0` | `all_errors` | Body `retry_hints` read via `allocator_providers.body_retry_after_seconds` |
-| `ollama` | `https://ollama.com` | `http://127.0.0.1:4097/ollama/v1` | `6` | `150.0` | `all_errors` | Exhausted short budget stamps `x-should-retry: false` |
-| `cmdcode` | `https://api.commandcode.ai` | `http://127.0.0.1:4097/cmdcode/provider/v1` | `6` | `150.0` | `all_errors` | Exhausted short budget stamps `x-should-retry: false` |
-| `opendesign` | `https://amr-link.open-design.ai` | `http://127.0.0.1:4097/opendesign/v1` | `6` | `150.0` | `all_errors` | Body ISO reset hint via `allocator_providers.body_retry_after_seconds` |
-
-`allocator_providers.proxy_refusal_kind` is the one refusal classifier the retry loop delegates to; the
-`proxy_refusal_mode` column says which errors of a route may still be refused after retries (`429_only`)
-and which are always classified (`all_errors`). The exact live `RETRY_DEFAULTS` (`enabled: true`,
-`max_retries: 10`, `initial_s: 5.0`, `factor: 2.0`, `max_wait_s: 300.0`, `max_retry_after_s: 900.0`,
-`statuses: [408, 429, 502, 503, 504, 529]`) and the per-route `max_retries`/`retry_budget_s` above are the
-only retry policy; `transport_routes.retry_defaults_dict()` synthesizes the live object with zero in-file
-duplication.
-
-*(The other 4 of the 12 loaded plugins — `delete-guard.ts`, `mcp-fetch-timeout.ts`, `runon-safeguard.ts`,
-and `tool-output-stub.ts` — remain untouched outside this slice; `delete-guard.ts` already reads
-`config/delete-guard.json` and is covered by `opc-delete-guard`. `plugins/companion-schema.ts` is a loader,
-not a 13th plugin: `plugins/index.ts` stays the exact 12 IDs. `plugins/readable-prose.ts` keeps inline
-`GPT_FAMILIES`/`GPT_MODEL_IDS` intact until Tail Packet 2 `AP-P4` retargets it to
-`config/models.json:gpt_readable_prose`.)*
+- **Kept plugins (`plugins/`):** `index.ts` (shared `runScopedJSON` with optional `env` forwarding + `opencodeSessionEnv` single-identity helper, detached process group, zero local subprocess deadlines), `runon-safeguard.ts` (rebuilt stateless Workflowy write guard, explicitly not cut `[ap:CDRNX9]`, emitting `repair_status`, `--key <call_id>`, and clean `OPENCODE_SESSION_ID` env under locked O21 `[ap:2D2Q2D]`), `delete-guard.ts` (`O11` + `O21` `[ap:2D2Q2D]`: `gatherSessionChain` + `call_id` + clean `OPENCODE_SESSION_ID` env + N-3 `Room.delete_guard_mode`), `relay-leg-guard.ts`, `context-status.ts`, `mcp-fetch-timeout.ts`, `openai-usage-tap.ts`, `readable-prose.ts`, `tool-output-stub.ts`, `command-memory-cap.ts`, `anthropic-cache-role.ts`, `companion-schema.ts`, `source-context.ts`.
+- **Deleted plugins:** `billing-identity.ts` (replaced by H3 `proxy_exchanges`; zero per-call non-ChatGPT login-note JSONL `[ap:HAOAN5]`) and `retired-conductor-guard.ts`.
+- **Proxy invariants (`scripts/engine/proxy/{schema,store}.py`):** `wire_account_id` and `wire_account_kind` are paired `NULL` or both non-null (`chatgpt_account_id` | `opencode_credential_id`); `state='completed'` requires `http_status` + `stream_outcome` (`normal_end` | `read_error` | `write_error` | `unknown`); `state='failed'` requires `error_type`; `ended_at` is `NULL` iff `state='forwarded'`; zero proxy crash-protocol side tables (`[ap:95BZJ7]`).

@@ -11,8 +11,9 @@
 // refresh cadence for the page (every metadata cadence_ms while the page, and any frame it sits in, is shown, with `rev`;
 // on becoming visible; and each own write's reply). A read asked during a GET shares that turn's follow-up; a superseded
 // GET stays outstanding and cannot repaint. A late reply cannot repaint over a newer one. A failed read keeps the last
-// good document and sets unavailable, quietly — never an empty success, never a toast on the poll. Only a 404 makes a
-// kind gone. recoverRead asks the server to bypass its stat witness. Writes stay usable unless the kind is gone.
+// good document, says so once on the host's status line and reports its kind's status as `error`, so no surface can
+// present that document as current — never an empty success, never a quiet poll. Only a 404 makes a kind gone.
+// recoverRead asks the server to bypass its stat witness. Writes stay usable unless the kind is gone.
 // Operations keep their captured owner through watch changes. A later kind is a declaration in the server's KINDS, not a
 // new client.
 (function () {
@@ -129,19 +130,9 @@
     if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; e.data = data; throw e; }
     return data;
   }
-  // Marks-unavailable is a condition the host's status line carries (Dan, 2026-11-21: no floating marks banner):
-  // said once when a kind first drops to unavailable-but-not-gone, through the same host hook as write failures.
-  let wasQuiet = false;
-  function paintQuiet() {
-    if (typeof document === 'undefined') return;
-    const quiet = [...kinds.values()].some(api => api.status?.() === 'unavailable' && !api.gone?.());
-    if (quiet === wasQuiet) return;
-    wasQuiet = quiet;
-    if (quiet) hostNote('Marks unavailable — showing the last list', false);
-  }
-  // A write failure line for the host page's own status surface: /m's notice() (Status messages, the red ⋯), the
-  // sessions frame's notice() under the list, View's own note line. Set globalThis.opcMarksNote = fn after load;
-  // without it the console keeps the reason. No floating toast anywhere.
+  // A read or write failure line for the host page's own status surface (Dan, 2026-11-21: no floating marks banner):
+  // /m's notice() (Status messages, the red ⋯), the sessions frame's notice() under the list, View's own note line.
+  // Set globalThis.opcMarksNote = fn after load; without it the console keeps the reason. No floating toast anywhere.
   function showNote(text) { hostNote(text, true); }
   function hostNote(text, error) {
     const fn = globalThis.opcMarksNote;
@@ -295,7 +286,7 @@
   //   id=opc-pane@opcMarks.openKind,
   //   slice_labels=opc-pane,opc-marks,opc-rounds,opc-app-surface,
   //   kind=ast,
-  //   comment=The one ordered marks core for both client forms; the kind's descriptor (shape, key prefixes, failure label and batch size) arrives hydrated from the App metadata payload, never from a fallback here. Item favourites assemble revisioned pages within one existing read job and adopt only the complete same-revision document; a moved revision restarts the assembly and a superseded job stops fetching. The unchanged envelope and every existing adoption fence stay in place. A read asked during a GET shares one follow-up launched without waiting for the earlier GET; the superseded GET cannot repaint clear the newer lane settle its waiters or advance the fence. A failed read keeps the last good document quietly; only a 404 makes the kind gone. Keyed replies without a list leave status entries and the order fence alone. Failed writes reread without rev; recoverRead bypasses the stat witness. Operations keep their captured owner chunks and previous values through watch changes.,
+  //   comment=The one ordered marks core for both client forms; the kind's descriptor (shape, key prefixes, failure label and batch size) arrives hydrated from the App metadata payload, never from a fallback here. Item favourites assemble revisioned pages within one existing read job and adopt only the complete same-revision document; a moved revision restarts the assembly and a superseded job stops fetching. The unchanged envelope and every existing adoption fence stay in place. A read asked during a GET shares one follow-up launched without waiting for the earlier GET; the superseded GET cannot repaint clear the newer lane settle its waiters or advance the fence. A failed read keeps the last good document only as last-good, reports its kind as error and says so once on the host's status line; only a 404 makes the kind gone, and a check after an unsettled write that cannot be made is said too. Keyed replies without a list leave status entries and the order fence alone. Failed writes reread without rev; recoverRead bypasses the stat witness. Operations keep their captured owner chunks and previous values through watch changes.,
   // ]
   function openKind(name, spec) {
     const sharded = spec.shape === 'sharded';
@@ -321,13 +312,18 @@
     function emit() { for (const fn of [...listeners]) { try { fn(); } catch (e) { console.error('marks listener', e); } } }
     function markGone() {
       lane.gone = true; lane.available = false; lane.readStatus = 'unavailable';
-      entries.clear(); pending.clear(); emit(); paintQuiet();
+      entries.clear(); pending.clear(); emit();
     }
-    function noteUnavailable() {
-      if (lane.readStatus === 'unavailable') return;
-      lane.readStatus = 'unavailable';
+    // A read that failed is not the same fact as a read that never happened: the kind says `error` until a read
+    // succeeds, keeps the last good document only as the last good one, and the host's status line hears about the
+    // change once, with the server's own words. Nothing here calls the old list current.
+    function noteReadFailure(error) {
+      if (lane.gone) return;
+      const message = (error && error.message) || 'unknown error';
+      const first = lane.readStatus !== 'error';
+      lane.readStatus = 'error';
       emit();
-      paintQuiet();
+      if (first) showNote(spec.what + ' could not be read (' + message + ') — the last list is shown and is not current');
     }
     function applyDocument(key, value) {
       const next = value === null ? null : spec.project ? spec.project(copy(value), entries.get(key)) : copy(value);
@@ -356,10 +352,10 @@
     }
     function acceptRead(data) {
       const first = !lane.available;
-      if (data.unchanged) { lane.available = true; lane.readStatus = 'ok'; paintQuiet(); if (first) emit(); return true; }
+      if (data.unchanged) { lane.available = true; lane.readStatus = 'ok'; if (first) emit(); return true; }
       const adopted = sharded ? adoptShard(data) : adoptDocument(spec.normalize ? spec.normalize(data) : data);
-      if (!adopted) { noteUnavailable(); return false; }
-      lane.available = true; lane.readStatus = 'ok'; paintQuiet(); emit(); return true;
+      if (!adopted) { noteReadFailure(new Error('the reply carried no readable list')); return false; }
+      lane.available = true; lane.readStatus = 'ok'; emit(); return true;
     }
     lane.query = job => {
       const params = new URLSearchParams();
@@ -403,9 +399,10 @@
     lane.onRead = data => acceptRead(data);
     lane.onReadError = (error, job) => {
       const keyed = job.fields && Object.keys(job.fields).length;
+      // A 404 for a keyed lookup answers that key; a 404 for the list makes the kind gone.
       if (error.status === 404 && !keyed) { markGone(); return; }
       if (error.status === 404) return;
-      noteUnavailable();
+      noteReadFailure(error);
     };
     function refresh() { return scheduleRead(lane, {}); }
     function recoverRead(fields) { return scheduleRead(lane, {recover: true, fields: fields || null}); }
@@ -457,7 +454,11 @@
             if (data?.session === op.session && data.reads && chunk.keys.every(key => chunk.set[key] === null
               ? !Object.prototype.hasOwnProperty.call(data.reads, key)
               : valid(data.reads[key]) && data.reads[key].read === chunk.set[key])) return data;
-          } catch (_) { /* one check, then the chunk stays uncertain */ }
+          } catch (e) {
+            // The one check could not be made. The change stays uncertain, and the failure is said rather than
+            // returned as a bare "not proven": a reader must be able to tell the two apart.
+            showNote(spec.what + ': the check after an unsettled write failed (' + ((e && e.message) || 'unknown error') + ') — the change stays uncertain');
+          }
           return null;
         },
         onError() {},
@@ -513,6 +514,10 @@
         return post(operation(receipt.session, Object.fromEntries(keys.map(key => [key, receipt.previousValues[key]])), limits().batch));
       }
       function reconcile(receipt) { return isReceipt(receipt) ? post(receipt) : Promise.resolve(null); }
+      // A read without watching, named by the session key the page already holds. Its failures are answers, not a
+      // silent absence: a kind gone (404) and a shape the server refuses (400) keep their own forms, and every other
+      // failure is said on the host's status line and returned as {ok: false, status, error} so the caller can tell
+      // "no read-state" from "the read itself failed".
       async function peek(sessionKey, rev = null) {
         if (lane.gone || typeof sessionKey !== 'string' || !/^(?:claude|opencode):/.test(sessionKey)) return null;
         try {
@@ -525,8 +530,11 @@
           return {session: sessionKey, since: at, revision, marked: [...held.values()].filter(entry => !entry.read).length,
             isRead: (key, time) => readRule(held, at, key, time)};
         } catch (e) {
-          if (e.status === 404) markGone();
-          return e.status === 400 ? {unsupported: true} : null;
+          if (e.status === 404) { markGone(); return null; }
+          if (e.status === 400) return {unsupported: true};
+          const message = (e && e.message) || 'unknown error';
+          showNote(spec.what + ': could not read this conversation\'s read-state (' + message + ')');
+          return {ok: false, status: e.status || 0, error: message};
         }
       }
       const api = {available: false, watch, since: () => lane.since, explicit, isRead: (key, time) => readRule(entries, lane.since, key, time),
@@ -687,7 +695,7 @@
   //   id=opc-pane@opcMarks.kind,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,opc-app-surface,
   //   kind=ast,
-  //   comment=The public marks client. Each kind's shape, key prefixes, failure label and batch size come from the App metadata payload at call time (a loud error when it is absent or undeclared, never a fallback), so a new kind is a server KINDS declaration, not a client edit. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps last-good and sets unavailable; only a 404 refuses writes. writesUsable and listKnown are separate. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
+  //   comment=The public marks client. Each kind's shape, key prefixes, failure label and batch size come from the App metadata payload at call time (a loud error when it is absent or undeclared, never a fallback), so a new kind is a server KINDS declaration, not a client edit. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps the last good document only as last-good and reports error, said on the host's status line; only a 404 refuses writes. writesUsable and listKnown are separate. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
   // ]
   function kind(name) {
     if (kinds.has(name)) return kinds.get(name);

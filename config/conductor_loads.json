@@ -99,7 +99,7 @@
     {"id":"seats_note","handle":"[ap:H7FOFB]","select":{"kind":"note"},"evidence":["[ap:1AJIEE] 6.8"]},
     {"id":"seat_shelf","handle":"2570856e","select":{"kind":"note"},"evidence":["[ap:1AJIEE] 6.8"]},
     {"id":"helper_shelf","handle":"00db5a85","select":{"kind":"note"},"evidence":["[ap:1AJIEE] 6.8"]},
-    {"id":"relay_parser","file":"scripts/oc_relay.py","select":{"kind":"python_symbols","symbols":["heading_rows","findings_complete","run_audit_pair"]},"evidence":["[ap:1AJIEE] 6.8","A37","de3aff37cb669c8479e5d8e57e59dc46d99da8b5","55eb14be33889176069ce91a944fa2d73456e751"]},
+    {"id":"relay_parser","file":"scripts/oc_relay.py","select":{"kind":"python_symbols","symbols":["run_audit_pair"]},"evidence":["[ap:1AJIEE] 6.8","A37","de3aff37cb669c8479e5d8e57e59dc46d99da8b5","55eb14be33889176069ce91a944fa2d73456e751"]},
     {"id":"prompt_author_guidance","handle":"[ap:24DKOF]","select":{"kind":"note"},"evidence":["[ap:1AJIEE] 6.8"]},
     {"id":"prepare_note","handle":"[ap:NPXTVF]","select":{"kind":"note"},"evidence":["[ap:1AJIEE] 6.8"]},
     {"id":"dispatch_schema","handle":"[ap:Y4DHSH]","select":{"kind":"note"},"evidence":["[ap:1AJIEE] 6.8","[ap:DTQY8P] L2","[ap:PMDZD7]"]},

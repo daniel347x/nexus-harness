@@ -12,58 +12,65 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SUBCOMMAND_BUDGETS: dict[str, int] = {
     "create": 1400,
-    "fork": 3200,
+    "fork": 2500,
     "forks": 600,
-    "quick": 4500,
-    "report": 4000,   # the contracted structured report flags make the command's own help necessarily long
-    "fork-reads": 800,
-    "dispatch": 2700,
+    "quick": 3600,
+    "report": 2800,
+    "dispatch": 2400,
     "socket": 500,
-    "wait": 1500,
-    "state": 600,
-    "info": 800,
-    "resume": 2200,
+    "state": 500,
+    "info": 600,
+    "resume": 1000,
     "list": 500,
-    "cancel": 800,
-    "close": 900,
-    "resolve": 1400,
+    "cancel": 600,
+    "close": 500,
+    "resolve": 500,
 }
 
 EXPECTED_FLAGS: dict[str, set[str]] = {
-    "create": {"--program", "--agent", "--model", "--allow-gpt62", "--role", "--manifest-ap", "--variant", "--label",
-               "--json"},
-    "fork": {"--base", "--return-action", "--self", "--socket", "--return", "--note", "--max", "--allow-high-context",
-             "--parent-seat", "--title", "--title-file", "--no-wait", "--timeout", "--force", "--variant", "--target",
-             "--model", "--row", "--line", "--line-file", "--allow-gpt62", "--then-start", "--json"},
-    "forks": {"--live", "--all"},
-    "quick": {"--agent", "--socket", "--fork-self", "--forklift", "--kind", "--doorbell", "--max",
-              "--allow-high-context", "--login", "--fork-from", "--before", "--map", "--no-map", "--map-levels",
-              "--program", "--parent-seat", "--helper", "--model", "--variant", "--target", "--title",
-              "--title-file", "--no-wait", "--timeout", "--force", "--row", "--standing-role", "--line",
-              "--line-file", "--allow-gpt62", "--then-start", "--json"},
-    "report": {"--receipt", "--title", "--title-file", "--human-file", "--no-human", "--report-file",
-               "--report-json", "--fork-session", "--manager-session-num", "--manager-session-sub",
-               "--manager-session-id", "--fork-kind", "--route-kind", "--route-summary", "--route-summary-file",
-               "--ring-mode", "--ring-reason", "--ring-reason-file", "--pending-program-ap", "--pending-reason",
-               "--pending-reason-file", "--program-json", "--program-item"},
-    "fork-reads": {"--group", "--fork", "--max"},
-    "dispatch": {"--agent", "--socket", "--program", "--lead", "--pre-pass", "--model", "--variant", "--target",
-                 "--title", "--title-file", "--no-wait", "--timeout", "--force", "--row", "--line", "--line-file",
-                 "--allow-gpt62", "--then-start", "--json"},
-    "socket": set(),
-    "wait": {"--socket", "--max", "--keep-others", "--force", "--fork", "--forklift", "--doorbell", "--tail", "--all"},
+    "create": {
+        "--after-refusal", "--agent", "--allow-gpt62", "--cwd", "--json",
+        "--manifest-ap", "--model", "--program", "--role", "--variant",
+    },
+    "fork": {
+        "--base", "--before", "--cwd", "--json", "--keep-open", "--key", "--model",
+        "--no-auto-resume", "--no-wait", "--note", "--override-context", "--parent-seat",
+        "--queue", "--return", "--row", "--self", "--socket", "--target", "--title",
+        "--title-file", "--variant",
+    },
+    "forks": {"--json"},
+    "quick": {
+        "--after-refusal", "--agent", "--allow-gpt62", "--before", "--cwd", "--fork-from",
+        "--fork-self", "--helper", "--json", "--keep-open", "--key", "--ladder", "--map",
+        "--map-levels", "--model", "--no-auto-resume", "--no-chinese", "--no-map", "--no-wait",
+        "--override-context", "--parent-seat", "--program", "--queue", "--row", "--socket",
+        "--standing-role", "--target", "--title", "--title-file", "--variant",
+    },
+    "report": {
+        "--fork-kind", "--fork-session", "--human-file", "--manager-session-id",
+        "--manager-session-num", "--manager-session-sub", "--no-human", "--pending-program-ap",
+        "--pending-reason", "--pending-reason-file", "--program-item", "--program-json",
+        "--receipt", "--report-file", "--report-json", "--ring-mode", "--ring-reason",
+        "--ring-reason-file", "--route-kind", "--route-summary", "--route-summary-file",
+        "--title", "--title-file",
+    },
+    "dispatch": {
+        "--after-refusal", "--agent", "--allow-gpt62", "--cwd", "--json", "--keep-open",
+        "--key", "--ladder", "--lead", "--model", "--no-auto-resume", "--no-wait",
+        "--program", "--queue", "--row", "--socket", "--target", "--title", "--title-file",
+        "--variant",
+    },
+    "socket": {"--json"},
     "state": {"--json"},
-    "info": {"--tail", "--diagnostics", "--relay"},
-    "resume": {"--socket", "--check-only", "--no-wait", "--timeout", "--window", "--land-by", "--force", "--variant",
-               "--model", "--extend", "--row", "--line", "--line-file", "--json"},
-    "list": {"--program", "--all"},
+    "info": {"--json", "--tail"},
+    "resume": {"--follow-up", "--json", "--model", "--variant"},
+    "list": {"--json", "--program", "--role"},
     "cancel": {"--note", "--note-file"},
-    "close": {"--force", "--why", "--decider"},
-    "resolve": {"--note", "--note-file", "--incident", "--recovery", "--all-escalations", "--release-input",
-                "--clear-infrastructure"},
+    "close": set(),
+    "resolve": {"--json"},
 }
 
-DOC_POINTER_SUBCOMMANDS = set(SUBCOMMAND_BUDGETS) - {"socket"}
+TOP_LEVEL_BUDGET = 2600
 
 
 def _subparsers():
@@ -79,15 +86,11 @@ def test_top_level_seat_help_is_concise_and_lists_all_subcommands(monkeypatch):
     monkeypatch.setenv("COLUMNS", "80")
     ap, subs = _subparsers()
     text = ap.format_help()
-    assert len(text.encode("utf-8")) <= 2200, f"top-level help grew to {len(text.encode('utf-8'))} B"
+    assert len(text.encode("utf-8")) <= TOP_LEVEL_BUDGET, f"top-level help grew to {len(text.encode('utf-8'))} B"
     assert set(subs) == set(SUBCOMMAND_BUDGETS)
     for name in SUBCOMMAND_BUDGETS:
         assert name in text
-    assert "--session" in text
     assert "--help-full" not in text
-    assert "docs/REFERENCE.md" in text
-    assert "docs/claude-headless-host.md" in text
-    assert "Managers exit 0 for stopped, still running or handed over" in oc_seat.__doc__
 
 
 @pytest.mark.parametrize("name", sorted(SUBCOMMAND_BUDGETS), ids=sorted(SUBCOMMAND_BUDGETS))
@@ -104,27 +107,25 @@ def test_subcommand_help_is_concise_and_lists_every_option(monkeypatch, name):
     assert actual_flags == EXPECTED_FLAGS[name]
     for opt in sorted(actual_flags):
         assert opt in text, f"{opt} missing from `seat {name} --help`"
-    if name in DOC_POINTER_SUBCOMMANDS:
-        assert "Docs:" in text and "docs/" in text
 
 
 def test_main_help_exits_zero_with_concise_output(monkeypatch, capsys):
     monkeypatch.setenv("COLUMNS", "80")
-    for argv, budget in ((["--help"], 2200), (["quick", "--help"], SUBCOMMAND_BUDGETS["quick"])):
+    for argv, budget in ((["--help"], TOP_LEVEL_BUDGET), (["quick", "--help"], SUBCOMMAND_BUDGETS["quick"])):
         with pytest.raises(SystemExit) as raised:
             oc_seat.main(argv)
         assert raised.value.code == 0
         out = capsys.readouterr().out
         assert len(out.encode("utf-8")) <= budget
-        assert "docs/REFERENCE.md" in out
 
 
 def test_docs_hold_moved_seat_prose_and_diagnostics_pointer():
     reference = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
     host = (ROOT / "docs/claude-headless-host.md").read_text(encoding="utf-8")
     assert "seat info agy-UUID --diagnostics" in reference
-    assert "seat info agy-UUID --diagnostics" in host
+    assert "docs/claude-headless-host.md" in reference
+    assert "### Seat CLI (`scripts/oc_seat.py`, `oc.sh seat`)" in host
+    assert "info [--tail N]" in host
     assert "## Seat bases, follow-ups and live model preflight" in reference
-    for needle in ("packages/seatbases.json", "oc_pack.parse_manifest", "[ap:BQP053]", "record_first_input",
-                   "/api/model"):
+    for needle in ("oc_pack.parse_manifest", "[ap:BQP053]", "record_first_input", "/api/model"):
         assert needle in reference, needle

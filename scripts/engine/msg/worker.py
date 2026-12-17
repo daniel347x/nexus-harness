@@ -1,1062 +1,1129 @@
-"""The runtime mail worker (W2-A §6.6 item 3): custody, the accepted write mark and honest look-only recovery.
+"""Destination 2 per-claim pass process (`pass_one`, U4-P3) and OpenCode settler (`settle_one`, U4-P4).
 
-What a caller learns:
-
-- ``MailWorker(store, runtime, …)`` drains one runtime's due looks and eligible message rows.
-- ``take`` commits custody for one pending message: ``pending -> delivering`` plus one ``msg_attempts`` row in
-  ``state='sending'`` with a minted native id, the composed body and its sha, the exact message version it took
-  (``message_version``) and ``write_started_at=NULL``. Its due rows are keyset-paged in bounded batches, so rows
-  that are unheld, busy or bound for another runtime can never hide an independently deliverable row behind them.
-- ``deliver`` runs any closed-holder resume strictly before the write mark, then commits ``write_started_at`` in a
-  fresh ``BEGIN IMMEDIATE`` that re-resolves the holder INSIDE that transaction and re-verifies witness, message
-  state and custodied version, an ask's ``answered_by IS NULL``, tenure, socket pinning, ``not_before`` and the
-  validity predicates, and only then calls the Door's prepared send outside every transaction. A scheduled wait's
-  wake first reads the program records' cutover gate and its open wait inside that same ``"msg"`` transaction (no card
-  flock): an unmigrated store raises ``ProgNotMigrated`` with the mark never stamped, and a cleared wait is withdrawn
-  with the mark never stamped. A Desk row settles its mirror in the same literal outbox transaction. A W2-C cutover
-  import in progress fences every entry point with zero mutations and zero native calls, and a pre-populated
-  ``msg_messages.native_message_id`` is reused by the first take rather than reminted.
-- ``look`` reads the native record of the exact message id: a found admission settles the message; an absent one on
-  OpenCode may re-take the same id in ONE ``BEGIN IMMEDIATE`` that re-verifies the live holder, tenure, leg and
-  validity and stamps the fresh write mark in that same transaction, while Claude and Neon never resend on absent
-  evidence. A superseded retry, or a retake refused before its input, stays look-only ``uncertain``.
-- ``run_once`` runs one bounded pass: due looks first, then up to ``MAX_TAKES`` takes/deliveries sharing one
-  per-``(session, when)`` busy-skip set and one examined-row set, so a busy ``when='idle'`` row never starves a due
-  ``when='now'`` row.
+Every write runs strictly as `engine` over Unit 2's core `messages` table (`engine.store.Store`) with
+I-9 process witnesses (`engine.state.process`), core X11 protected-program claim proof, X-13 halt.lock
+preflight + required F8 gate `X21`, bound `X3` claim hooks, native `delivery` forwarding into OpenCode
+(`oc_client.oc_prompt`) and Claude/Neon I-12 host `send`, and exact `native_id` OpenCode inbox settlement.
+Zero Door, Meta, Seats, Switchboard, or `proc_witness` imports.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import contextmanager
-import hashlib
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Iterator
+from typing import Any
+import uuid
 
-import proc_witness
+import allocator_providers
 
-from .. import meta as engine_meta
-from ..door import RESUME_FAILED, SEND_BUSY, Door, Native
-from ..room import Room
-from ..seats import Seats
-from ..seats import address
-from ..seats.address import Resolved, ResolveStatus
-from ..store import ProgNotMigrated, Store, Tx
-from .store import (Mail, WorkerWitness, ensure_seats_read_schemas, _should_return_unlive,
-                    _checker_takes_tx, _call_validity_checker, _validity_checkers)
-from .vocab import InvalidRecipient
+from .. import identity
+from ..state import (
+    CoreExtensions,
+    StateRefused,
+    _write_modules_for,
+    check_tx_modules,
+    messages as state_messages,
+    process as state_process,
+    require_executable_filler,
+    sessions as state_sessions,
+)
+from ..store import Store
+from .vocab import STANDING_SEATS, parse_message_id
 
-RUNTIMES = frozenset({"claude", "opencode", "antigravity"})
-LOOK_BACKOFF_S = (60.0, 120.0, 240.0, 480.0, 900.0, 1800.0, 3600.0)
-UNCERTAIN_SURFACE_S = 86400.0
-MAX_TAKES = 100
-LOOK_PAGE = 100
-TAKE_PAGE = 100                     # rows per keyset query in MailWorker.take
-TAKE_PAGES = 20                     # the per-call safety cap: at most 2,000 due rows examined for one eligible take
-ACTIVE_RANK = {"now": 0, "idle": 1}
-
-
-def _runtime_of(session: str | None) -> str | None:
-    """The runtime adapter a destination session id belongs to, or None for an unrecognized form."""
-    if not session:
-        return None
-    if session.startswith("cc-"):
-        return "claude"
-    if session.startswith("ses_"):
-        return "opencode"
-    if session.startswith("agy-"):
-        return "antigravity"
-    return None
+DEFAULT_HALT_LOCK = Path("/var/lib/oc-tripwire/halt.lock")
+ROOM_ANSWER_CMD = (
+    "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh room answer"
+)
 
 
-def _current_witness(unit: str) -> WorkerWitness:
-    """This process's kernel witness, read through the one shared owner (never a private proc read)."""
-    pw = proc_witness.proc_witness(os.getpid(), include_boot_id=True)
-    if not pw:
-        return WorkerWitness(boot_id="unknown", pid=os.getpid(), start_ticks=0, unit=unit)
-    return WorkerWitness(boot_id=str(pw["boot_id"] or "unknown"), pid=int(pw["pid"]),
-                         start_ticks=int(pw["start_ticks"]), unit=unit)
+def read_halt_lock(path: Path | str = DEFAULT_HALT_LOCK) -> tuple[str, str | None]:
+    """Read `/var/lib/oc-tripwire/halt.lock` outside SQLite.
 
-
-def _program_tenure_number(meta, program: str | None, session: str | None) -> int | None:
-    """The program's tenure number for ``session`` when the current Conductor (or a listed tenure) is that session."""
-    if meta is None or not program or not session:
-        return None
+    Returns:
+      - ``("absent", None)`` strictly on ``FileNotFoundError``.
+      - ``("active", incident_id)`` when JSON parses to an object carrying a non-empty string
+        ``incident`` (canonical tripwire field) or ``incident_id`` (agreeing if both present).
+      - ``("unreadable", None)`` on any other OSError, decode error, or malformed JSON (fail-closed).
+    """
+    lock_path = Path(path)
     try:
-        pview = meta.program(program, index_only=True)
-    except Exception:  # noqa: BLE001 — an unreadable program gives no tenure number
-        return None
-    current = getattr(pview, "conductor", None)
-    if isinstance(current, dict) and current.get("session") == session and current.get("number") is not None:
-        return int(current["number"])
-    for entry in getattr(pview, "tenures", ()) or ():
-        if isinstance(entry, dict) and entry.get("session") == session and entry.get("number") is not None:
-            return int(entry["number"])
-    return None
+        raw = lock_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ("absent", None)
+    except (OSError, UnicodeDecodeError):
+        return ("unreadable", None)
 
-
-def _delivered_scope_and_tenure(resolved: Resolved, meta) -> tuple[str | None, int | None]:
-    """The canonical delivered scope and the holder's tenure number for one LIVE resolution."""
-    if resolved.kind == "role":
-        return (f"role:{resolved.role}",
-                resolved.holder.number if resolved.holder is not None else None)
-    if resolved.kind == "program":
-        return (f"program:{resolved.program}",
-                _program_tenure_number(meta, resolved.program, resolved.session))
-    return (resolved.canonical, None)
-
-
-def _next_backoff_s(attempt: Mapping[str, Any], now: float) -> float:
-    """The first look backoff strictly greater than the elapsed uncertainty, capped at one hour."""
-    elapsed = max(0.0, now - float(attempt["unknown_since"] or attempt["admitted_at"] or attempt["taken_at"]))
-    for step in LOOK_BACKOFF_S:
-        if step > elapsed:
-            return step
-    return LOOK_BACKOFF_S[-1]
-
-
-def _is_wait_wake(msg: Mapping[str, Any]) -> bool:
-    """Whether ``msg`` is a scheduled-wait wake whose open-wait authority lives in ``prog_records``."""
-    about = msg.get("about")
-    return (msg.get("kind") == "wake" and isinstance(about, str)
-            and about.startswith("wait:") and bool(msg.get("program")))
-
-
-def _prog_migrated(conn_or_tx) -> bool:
-    """Read ``prog_meta['records_migrated_at']`` via Store or open Tx without importing ``engine.prog``."""
-    sql = "SELECT value FROM prog_meta WHERE key = 'records_migrated_at'"
     try:
-        if hasattr(conn_or_tx, "execute"):
-            row = conn_or_tx.execute(sql).fetchone()
-        else:
-            rows = conn_or_tx.read(sql)
-            row = rows[0] if rows else None
-    except sqlite3.OperationalError:
-        return False
+        parsed = json.loads(raw)
+    except ValueError:
+        return ("unreadable", None)
+    if not isinstance(parsed, dict):
+        return ("unreadable", None)
+
+    has_inc = "incident" in parsed
+    has_inc_id = "incident_id" in parsed
+    if has_inc and has_inc_id and parsed["incident"] != parsed["incident_id"]:
+        return ("unreadable", None)
+    value = parsed.get("incident") if has_inc else parsed.get("incident_id")
+    if not isinstance(value, str) or not value.strip():
+        return ("unreadable", None)
+    return ("active", value.strip())
+
+
+def _is_seat_address(to_addr: str) -> bool:
+    return to_addr in STANDING_SEATS or to_addr.startswith("program:")
+
+
+def _target_program_lifecycle(tx: Any, to_addr: str, target_session: Mapping[str, Any] | None = None) -> str | None:
+    prog_id: str | None = None
+    if to_addr.startswith("program:"):
+        prog_id = to_addr[len("program:") :]
+    elif target_session is not None and target_session.get("program") is not None:
+        prog_id = str(target_session["program"])
+    if prog_id is None:
+        return None
+    prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
+    return None if prow is None else prow["lifecycle"]
+
+
+def resolve_target_session(tx: Any, to_addr: str) -> dict[str, Any] | None:
+    """Resolve a canonical message `to` address to its current target `sessions` row, or None."""
+    if to_addr.startswith("program:"):
+        prog_id = to_addr[len("program:") :]
+        prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
+        if prow is None or prow["lifecycle"] != "open":
+            return None
+        row = tx.execute(
+            "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+            (to_addr,),
+        ).fetchone()
+        return None if row is None else dict(row)
+    if to_addr in STANDING_SEATS:
+        row = tx.execute(
+            "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+            (to_addr,),
+        ).fetchone()
+        return None if row is None else dict(row)
+    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (to_addr,)).fetchone()
     if row is None:
-        return False
+        return None
+    sess = dict(row)
+    if sess.get("program") is not None:
+        prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (sess["program"],)).fetchone()
+        if prow is None or prow["lifecycle"] != "open":
+            return None
+    return sess
+
+
+def _read_effective_exclusions(tx: Any, target_session: Mapping[str, Any]) -> tuple[list[str] | None, str | None]:
+    """Return (exclusions_list, error_code) for target_session; fails closed on unrecorded program exclusions."""
+    prog_id = target_session.get("program")
+    if prog_id is not None:
+        prow = tx.execute(
+            "SELECT lifecycle, excluded_families FROM programs WHERE id = ?",
+            (prog_id,),
+        ).fetchone()
+        if prow is None:
+            return None, "no_program"
+        if prow["lifecycle"] != "open":
+            return None, "program_not_open"
+        raw = prow["excluded_families"]
+        if raw is None:
+            return None, "not_recorded"
+    else:
+        raw = target_session.get("excluded_families")
+        if raw is None:
+            return [], None
+
+    if isinstance(raw, list):
+        if not all(isinstance(x, str) and x.strip() for x in raw):
+            return None, "invalid_exclusions"
+        return [x.strip() for x in raw], None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None, "invalid_exclusions"
+        if not isinstance(parsed, list) or not all(isinstance(x, str) and x.strip() for x in parsed):
+            return None, "invalid_exclusions"
+        return [x.strip() for x in parsed], None
+    return None, "invalid_exclusions"
+
+
+# Single authoritative wake evaluator lives in engine.state.messages (SkyView Rule 1).
+evaluate_wake = state_messages.evaluate_wake
+
+
+def check_claim_predicates(
+    tx: Any,
+    row: Mapping[str, Any],
+    *,
+    now: float,
+    active_halt_incident: str | None = None,
+    exts: CoreExtensions | None = None,
+    read_proc: Callable[..., str] = state_process.read_process,
+    boot_id_path: Path = state_process.BOOT_ID_PATH,
+    catalog: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None, dict[str, Any] | None, str | None, str | None]:
+    """Evaluate every §7 step 3 / step 1 predicate for one waiting message row.
+
+    Returns ``(admitted, reason_code, target_session, rang_on, gone_detail)``.
+    Raises ``StateRefused('required_piece_missing:F8', ...)`` when ``active_halt_incident`` is
+    set and F8's X21 filler is absent.
+    """
+    if row["state"] != "waiting":
+        return False, "not_waiting", None, None, None
+
+    root = state_messages.root_of(tx, row)
+    if state_messages.is_superseded(tx, int(root["id"])):
+        return False, "superseded", None, None, None
+
+    sess = resolve_target_session(tx, row["to"])
+    if sess is None:
+        return False, "no_target_holder", None, None, None
+    if sess["close_requested_at"] is not None:
+        return False, "session_closed", None, None, None
+
+    # X-13: required F8 gate X21 when halt.lock holds live incident I.
+    if active_halt_incident is not None:
+        x21 = require_executable_filler("F8", "X21", registry=exts)
+        try:
+            x21(tx, resolved_to=sess["id"], incident_id=active_halt_incident)
+        except StateRefused as err:
+            return False, err.code, None, None, None
+
+    # At most one passing row per target session.
+    passing = tx.execute(
+        "SELECT 1 FROM messages WHERE passed_to = ? AND state = 'passing' LIMIT 1",
+        (sess["id"],),
+    ).fetchone()
+    if passing is not None:
+        return False, "session_has_passing", None, None, None
+
+    # First-input gate (§5.2): a seat holder receives nothing while seat_input IS NULL, and
+    # receives ONLY seat_input until seat_input has reached state = 'passed'.
+    if sess["holds_seat"] == 1:
+        seat_input_id = sess["seat_input"]
+        if seat_input_id is None:
+            return False, "nothing_claimed_while_seat_input_null", None, None, None
+        seat_input_row = tx.execute(
+            "SELECT state FROM messages WHERE id = ?",
+            (seat_input_id,),
+        ).fetchone()
+        if seat_input_row is None or seat_input_row["state"] != "passed":
+            if int(row["id"]) != int(seat_input_id):
+                return False, "first_input_gate", None, None, None
+
+    # Engine & liveness predicate (chosen strictly from sessions.engine, never from id shape).
+    engine = sess["engine"]
+    if engine in ("claude", "antigravity"):
+        if sess["generation"] is None:
+            return False, "generation_not_recorded", None, None, None
+        pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
+        if pstate != "alive":
+            return False, f"process_{pstate.replace(' ', '_')}", None, None, None
+    elif engine == "opencode":
+        # Stored-fact claim only: OpenCode process is not known; zero read_proc call.
+        pass
+    else:
+        return False, "unknown_engine", None, None, None
+
+    # Neon one-prompt predicate (§5.2): hold while any row on this generation is passing,
+    # not known, or passed with replied_at IS NULL.
+    if engine == "antigravity":
+        blocking = tx.execute(
+            """SELECT 1 FROM messages
+               WHERE passed_to = ? AND generation = ?
+                 AND (state IN ('passing', 'not known') OR (state = 'passed' AND replied_at IS NULL))
+               LIMIT 1""",
+            (sess["id"], sess["generation"]),
+        ).fetchone()
+        if blocking is not None:
+            return False, "neon_prompt_open", None, None, None
+
+    # Protected-program X11 claim predicate (D4-19; Dan [ap:JN7YK8]).
+    exclusions, ex_err = _read_effective_exclusions(tx, sess)
+    if ex_err is not None:
+        return False, ex_err, None, None, None
+    if exclusions:
+        proof = state_sessions.x11_prove_claim(
+            exclusions,
+            engine=engine,
+            model=sess["model"],
+            requested_model=sess["requested_model"],
+            requested_ladder=sess["requested_ladder"],
+            catalog=catalog,
+        )
+        if not proof["proved"]:
+            return False, proof["code"] or "not_proved", None, None, None
+
+    is_due, rang_on, gone_detail = evaluate_wake(
+        tx,
+        row,
+        now=now,
+        read_proc=read_proc,
+        boot_id_path=boot_id_path,
+    )
+    if not is_due:
+        return False, "wake_not_due", None, None, None
+
+    # FIFO per address: an older non-superseded due waiting row on the same `to` passes first
+    # (unless this row is the target holder's own seat_input, which leads all other messages).
+    if sess["seat_input"] is None or int(row["id"]) != int(sess["seat_input"]):
+        earlier_rows = tx.execute(
+            'SELECT id, kind, wake, carry_of FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
+            (row["to"], int(row["id"])),
+        ).fetchall()
+        for erow in earlier_rows:
+            eroot = int(erow["carry_of"]) if erow["carry_of"] is not None else int(erow["id"])
+            if state_messages.is_superseded(tx, eroot):
+                continue
+            edue, _erang, _egone = evaluate_wake(
+                tx,
+                erow,
+                now=now,
+                read_proc=read_proc,
+                boot_id_path=boot_id_path,
+            )
+            if edue:
+                return False, "not_oldest_due", None, None, None
+
+    return True, None, sess, rang_on, gone_detail
+
+
+def _parse_deadline_key(key: Any) -> tuple[str, int] | None:
+    """Return ``(session_id, deadline_n)`` for a canonical ``deadline:<S>:<n>`` key, else None."""
+    if not isinstance(key, str) or not key.startswith("deadline:"):
+        return None
+    rest = key[len("deadline:") :]
+    session_id, sep, raw_n = rest.rpartition(":")
+    if not sep or not session_id or not raw_n.isascii() or not raw_n.isdigit() or int(raw_n) <= 0:
+        return None
+    return session_id, int(raw_n)
+
+
+def _read_deadline_claim_evidence(
+    tx: Any,
+    row: Mapping[str, Any],
+    root: Mapping[str, Any],
+    *,
+    claim_ts: float,
+) -> dict[str, Any] | None:
+    """Read claim-time uncovered inputs for a ``deadline:<S>:<n>`` ring inside the claim tx via idx_messages_owes_work."""
+    if row["kind"] != "ring" and root["kind"] != "ring":
+        return None
+    parsed = _parse_deadline_key(root.get("key"))
+    if parsed is None:
+        return None
+    subject_sid, deadline_n = parsed
+    wake = root.get("wake")
+    until_raw = wake[3:].strip() if isinstance(wake, str) and wake.startswith("at:") else None
+    until = state_messages._parse_wake_at(until_raw) if until_raw else None
+
+    uncovered: list[str] = []
+    subj = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (subject_sid,)).fetchone()
+    if subj is not None:
+        passed_rows = tx.execute(
+            """SELECT id FROM messages
+               WHERE passed_to = ?
+                 AND state = 'passed'
+                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
+                 AND passed_seq > ?
+               ORDER BY passed_seq ASC""",
+            (subject_sid, subj["covered_seq"]),
+        ).fetchall()
+        for prow in passed_rows:
+            uncovered.append(f"M-{int(prow['id'])}")
+        passing_rows = tx.execute(
+            """SELECT id FROM messages
+               WHERE passed_to = ?
+                 AND state = 'passing'
+                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
+                 AND id != ?""",
+            (subject_sid, int(row["id"])),
+        ).fetchall()
+        for prow in passing_rows:
+            uncovered.append(f"M-{int(prow['id'])} (passing)")
+
+    return {
+        "session": subject_sid,
+        "deadline_n": deadline_n,
+        "until": until,
+        "until_raw": until_raw,
+        "claim_ts": float(claim_ts),
+        "uncovered": uncovered,
+    }
+
+
+def _read_fork_report_for_ring(
+    tx: Any,
+    row: Mapping[str, Any],
+    root: Mapping[str, Any],
+) -> dict[str, str | None] | None:
+    """Read recorded single-store `seats_fork_reports` handles for a covered-target manager_fork ring."""
+    if row["kind"] != "ring" and root["kind"] != "ring":
+        return None
+    mid = state_messages.covered_target_message_id(root.get("wake"))
+    if mid is None:
+        return None
+    origin = tx.execute(
+        'SELECT id, "to", passed_to FROM messages WHERE id = ?',
+        (mid,),
+    ).fetchone()
+    if origin is None:
+        return None
+    fork_sid = origin["passed_to"] or origin["to"]
+    if not isinstance(fork_sid, str) or not fork_sid:
+        return None
+    srow = tx.execute("SELECT role FROM sessions WHERE id = ?", (fork_sid,)).fetchone()
+    if srow is None or srow["role"] != "manager_fork":
+        return None
     try:
-        float(row["value"])
-    except (TypeError, ValueError):
+        rep = tx.execute(
+            "SELECT receipt_ap, human_page_ap FROM seats_fork_reports WHERE fork_session = ?",
+            (fork_sid,),
+        ).fetchone()
+    except sqlite3.OperationalError as err:
+        if "no such table" in str(err).lower():
+            return None
+        raise
+    if rep is None:
+        return None
+    receipt_ap = rep["receipt_ap"].strip() if isinstance(rep["receipt_ap"], str) and rep["receipt_ap"].strip() else None
+    human_page_ap = (
+        rep["human_page_ap"].strip()
+        if isinstance(rep["human_page_ap"], str) and rep["human_page_ap"].strip()
+        else None
+    )
+    if receipt_ap is None and human_page_ap is None:
+        return None
+    return {"receipt_ap": receipt_ap, "human_page_ap": human_page_ap}
+
+
+def compose_delivered_text(
+    row: Mapping[str, Any],
+    root: Mapping[str, Any],
+    *,
+    rang_on: str | None = None,
+    gone_detail: str | None = None,
+    deadline_claim: Mapping[str, Any] | None = None,
+    fork_report: Mapping[str, Any] | None = None,
+    tx: Any = None,
+) -> str:
+    """Compose delivered input text with `[M-<id>]`, claim-time deadline evidence, held `rang_on`, manager_fork report APs, and ask answer command."""
+    prefix = f"[M-{row['id']}]"
+    if deadline_claim is not None:
+        uncovered_items = list(deadline_claim.get("uncovered") or ())
+        uncovered_str = ", ".join(uncovered_items) if uncovered_items else "none"
+        claim_iso = datetime.fromtimestamp(float(deadline_claim["claim_ts"]), timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        due_at = deadline_claim.get("until")
+        if due_at is not None:
+            until_iso = datetime.fromtimestamp(float(due_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            deadline_label = f"{until_iso} (epoch {float(due_at):.3f})"
+        else:
+            deadline_label = str(deadline_claim.get("until_raw") or "unknown")
+        body = (
+            f"{deadline_claim['session']}'s recorded deadline {deadline_label} "
+            f"passed without a later recorded renewal; "
+            f"as of this claim ({claim_iso}), uncovered inputs: {uncovered_str}."
+        )
+    else:
+        body = row["body"] or ""
+    text = f"{prefix} {body}" if body else prefix
+    eff_rang_on = rang_on if rang_on is not None else row.get("rang_on")
+    if (row["kind"] == "ring" or root["kind"] == "ring") and eff_rang_on:
+        if eff_rang_on == "gone" and gone_detail:
+            condition_line = f"(rang_on: gone) ({gone_detail})"
+        else:
+            condition_line = f"(rang_on: {eff_rang_on})"
+        if condition_line not in text:
+            text = f"{text}\n{condition_line}"
+    eff_fork_report = fork_report
+    if eff_fork_report is None and tx is not None:
+        eff_fork_report = _read_fork_report_for_ring(tx, row, root)
+    if (row["kind"] == "ring" or root["kind"] == "ring") and eff_fork_report:
+        report_parts: list[str] = []
+        receipt_ap = eff_fork_report.get("receipt_ap")
+        human_page_ap = eff_fork_report.get("human_page_ap")
+        if isinstance(receipt_ap, str) and receipt_ap.strip():
+            report_parts.append(f"receipt_ap: {receipt_ap.strip()}")
+        if isinstance(human_page_ap, str) and human_page_ap.strip():
+            report_parts.append(f"human_page_ap: {human_page_ap.strip()}")
+        if report_parts:
+            report_line = " · ".join(report_parts)
+            if report_line not in text:
+                text = f"{text}\n{report_line}"
+    if row["kind"] == "ask" or root["kind"] == "ask":
+        answer_line = f"Answer this ask by running: {ROOM_ANSWER_CMD} M-{root['id']} --file <path>"
+        text = f"{text}\n{answer_line}"
+    return text
+
+
+def _mint_native_id(engine: str, message_id: int, next_claims: int, now: float) -> str:
+    if engine == "opencode":
+        import oc_client
+
+        return oc_client.new_message_id(now * 1000.0)
+    if engine == "claude":
+        return str(uuid.uuid4())
+    return f"msg-{message_id}-c{next_claims}-{uuid.uuid4().hex[:8]}"
+
+
+def _default_host_send(engine: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    from claude_headless.client import Client
+
+    client = Client()
+    if engine == "claude":
+        return client.call("send", **payload)
+    if engine == "antigravity":
+        return client.call("antigravity", operation="send", **payload)
+    raise ValueError(f"unsupported host engine: {engine!r}")
+
+
+def _next_passed_seq(tx: Any, session_id: str) -> int:
+    row = tx.execute(
+        "SELECT COALESCE(MAX(passed_seq), 0) AS max_seq FROM messages WHERE passed_to = ?",
+        (session_id,),
+    ).fetchone()
+    return int(row["max_seq"]) + 1
+
+
+def _maybe_carry_on_holder_change(
+    tx: Any,
+    row: Mapping[str, Any],
+    passed_to: str,
+    *,
+    now: float,
+) -> dict[str, Any] | None:
+    to_addr = row["to"]
+    if not _is_seat_address(to_addr):
+        return None
+    holder = tx.execute(
+        "SELECT id FROM sessions WHERE seat = ? AND holds_seat = 1",
+        (to_addr,),
+    ).fetchone()
+    if holder is not None and holder["id"] != passed_to:
+        carried = state_messages.carry(tx, int(row["id"]), now=now)
+        if carried is not None:
+            return carried[0]
+    return None
+
+
+def _record_not_known_with_notice(
+    tx: Any,
+    row: Mapping[str, Any],
+    *,
+    claim_witness: Mapping[str, Any],
+    reason: str,
+    now: float,
+) -> bool:
+    cur = tx.execute(
+        """UPDATE messages
+              SET state = 'not known'
+            WHERE id = ? AND state = 'passing'
+              AND claim_pid = ? AND claim_start = ? AND claim_boot = ?""",
+        (
+            int(row["id"]),
+            claim_witness["pid"],
+            claim_witness["pid_start"],
+            claim_witness["boot_id"],
+        ),
+    )
+    if cur.rowcount != 1:
         return False
+    state_messages.notice(
+        tx,
+        key=f"not-known:{row['id']}:{row['claims']}",
+        sender="engine",
+        to="role:primary",
+        body=(
+            f"Message M-{row['id']} (claim {row['claims']}, target {row['passed_to']}) "
+            f"entered 'not known': {reason}. Decide drop or resend via oc.sh room mail resolve."
+        ),
+        now=now,
+    )
     return True
 
 
-def _tx_cutover_in_progress(tx: Tx) -> bool:
-    """Whether a W2-C cutover import is in progress, read inside the caller's own transaction."""
+# @beacon[
+#   id=msg@pass_one,
+#   slice_labels=opc-mail,
+#   kind=ast,
+#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings plus single-store seats_fork_reports receipt_ap/human_page_ap via state_messages.covered_target_message_id for manager_fork covered rings, composes delivered text with every held rang_on condition and claim-time evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
+# ]
+def pass_one(
+    store: Store,
+    message_id: int | str,
+    *,
+    halt_incident: str | None = None,
+    halt_lock_path: Path | str = DEFAULT_HALT_LOCK,
+    host_send: Callable[[str, Mapping[str, Any]], Any] | None = None,
+    opencode_prompt: Callable[..., tuple[int, Any]] | None = None,
+    read_proc: Callable[..., str] = state_process.read_process,
+    capture_self_witness: Callable[..., dict[str, Any] | None] = state_process.capture_witness,
+    boot_id_path: Path = state_process.BOOT_ID_PATH,
+    exts: CoreExtensions | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Claim, mark, deliver, and record one waiting message as a per-claim pass process (U4-P3)."""
+    mid = parse_message_id(message_id)
+
+    # 1. X-13 preflight read of halt.lock OUTSIDE SQLite (never holds SQLite writer).
+    lock_state, lock_incident = read_halt_lock(halt_lock_path)
+    if halt_incident is None:
+        if lock_state != "absent":
+            return {
+                "claimed": False,
+                "outcome": "halted",
+                "message_id": mid,
+                "reason": "halt_lock_present" if lock_state == "active" else "halt_lock_unreadable",
+            }
+        active_halt_incident: str | None = None
+    else:
+        if lock_state == "unreadable":
+            return {
+                "claimed": False,
+                "outcome": "halted",
+                "message_id": mid,
+                "reason": "halt_lock_unreadable",
+            }
+        if lock_state == "active":
+            if lock_incident != halt_incident:
+                return {
+                    "claimed": False,
+                    "outcome": "halted",
+                    "message_id": mid,
+                    "reason": "halt_incident_mismatch",
+                }
+            active_halt_incident = lock_incident
+        else:
+            # Halt already lifted: proceed normally without invoking X21.
+            active_halt_incident = None
+
+    # Whole-or-none self process witness (never claim without a complete I-9 witness).
+    witness = capture_self_witness(os.getpid())
+    if (
+        not isinstance(witness, Mapping)
+        or witness.get("pid") is None
+        or witness.get("pid_start") is None
+        or not witness.get("boot_id")
+    ):
+        raise StateRefused("witness_unavailable", "cannot capture complete I-9 process witness for pass-one")
+
+    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    eff_catalog = allocator_providers.load_provider_data() if catalog is None else catalog
+    claim_modules = _write_modules_for(("X3",), exts=loaded_exts)
+    ts = float(clock())
+
+    # 2. Claim transaction: CAS waiting -> passing rechecking every predicate + X21 + X3 hooks.
+    claimed_row: dict[str, Any] | None = None
+    root_row: dict[str, Any] | None = None
+    target_session: dict[str, Any] | None = None
+    rang_on: str | None = None
+    gone_detail: str | None = None
+    deadline_claim: dict[str, Any] | None = None
+    fork_report: dict[str, str | None] | None = None
+    claim_refused_reason: str | None = None
+
     try:
-        rows = tx.execute(
-            "SELECT key, value, text_value FROM msg_counters WHERE key IN ('cutover_state', 'cutover_phase')"
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return False
-    by_key = {str(row["key"]): (int(row["value"]), str(row["text_value"] or "")) for row in rows}
-    if by_key.get("cutover_state") == (1, "live"):
-        return False
-    phase = by_key.get("cutover_phase")
-    if phase is None:
-        return False
-    return phase[0] not in (0, 4) or phase[1] not in ("pre_cutover", "live")
+        with store.write(claim_modules) as tx:
+            check_tx_modules(tx, loaded_exts, ("X3",))
+            raw = tx.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
+            if raw is None:
+                return {"claimed": False, "outcome": "not_found", "message_id": mid}
+            row = dict(raw)
+            admitted, reason, sess, r_on, g_detail = check_claim_predicates(
+                tx,
+                row,
+                now=ts,
+                active_halt_incident=active_halt_incident,
+                exts=loaded_exts,
+                read_proc=read_proc,
+                boot_id_path=boot_id_path,
+                catalog=eff_catalog,
+            )
+            if not admitted or sess is None:
+                return {
+                    "claimed": False,
+                    "outcome": "not_admitted",
+                    "message_id": mid,
+                    "reason": reason,
+                }
+
+            next_claims = int(row["claims"]) + 1
+            native_id = _mint_native_id(sess["engine"], mid, next_claims, ts)
+            target_gen = sess["generation"] if sess["engine"] in ("claude", "antigravity") else None
+
+            try:
+                cur = tx.execute(
+                    """UPDATE messages
+                          SET state = 'passing',
+                              claims = ?,
+                              passed_to = ?,
+                              generation = ?,
+                              native_id = ?,
+                              claim_pid = ?,
+                              claim_start = ?,
+                              claim_boot = ?,
+                              rang_on = ?,
+                              marked_at = NULL,
+                              refused_at = NULL,
+                              refused_why = NULL
+                        WHERE id = ? AND state = 'waiting' AND claims = ?""",
+                    (
+                        next_claims,
+                        sess["id"],
+                        target_gen,
+                        native_id,
+                        witness["pid"],
+                        witness["pid_start"],
+                        witness["boot_id"],
+                        r_on,
+                        mid,
+                        int(row["claims"]),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                return {
+                    "claimed": False,
+                    "outcome": "not_admitted",
+                    "message_id": mid,
+                    "reason": "session_has_passing",
+                }
+            if cur.rowcount != 1:
+                return {
+                    "claimed": False,
+                    "outcome": "not_admitted",
+                    "message_id": mid,
+                    "reason": "claim_race_lost",
+                }
+
+            claimed_row = dict(tx.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
+            root_row = state_messages.root_of(tx, claimed_row)
+            target_session = sess
+            rang_on = r_on
+            gone_detail = g_detail
+            deadline_claim = _read_deadline_claim_evidence(tx, claimed_row, root_row, claim_ts=ts)
+            fork_report = _read_fork_report_for_ring(tx, claimed_row, root_row)
+
+            for _piece, hook in loaded_exts.hooks_for("X3"):
+                hook(
+                    tx,
+                    message=claimed_row,
+                    root=root_row,
+                    session=target_session,
+                    generation=target_gen,
+                    program=target_session["program"],
+                    now=ts,
+                )
+    except StateRefused as err:
+        # Required-piece missing propagates loudly (fail-closed); X3 gate refusals abort claim cleanly.
+        if err.code.startswith("required_piece_missing:"):
+            raise
+        claim_refused_reason = err.code
+        return {
+            "claimed": False,
+            "outcome": "refused_by_gate",
+            "message_id": mid,
+            "reason": claim_refused_reason,
+            "detail": err.message,
+        }
+
+    assert claimed_row is not None and root_row is not None and target_session is not None
+    delivered_text = compose_delivered_text(
+        claimed_row,
+        root_row,
+        rang_on=rang_on,
+        gone_detail=gone_detail,
+        deadline_claim=deadline_claim,
+        fork_report=fork_report,
+    )
+
+    # 3. Mark transaction BEFORE calling any adapter (CAS on own witness).
+    # For OpenCode, recheck X11 write-half against the current session row inside the mark tx
+    # so an in-flight switch that nulled requested_model refuses cleanly before mark/write.
+    mark_ts = float(clock())
+    with store.write("state") as tx:
+        if target_session["engine"] == "opencode":
+            fresh_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (target_session["id"],)).fetchone()
+            if fresh_row is None or fresh_row["close_requested_at"] is not None:
+                return {"claimed": True, "outcome": "target_unavailable_before_mark", "message_id": mid}
+            fresh_sess = dict(fresh_row)
+            exclusions, ex_err = _read_effective_exclusions(tx, fresh_sess)
+            if ex_err is not None:
+                proof_ok, proof_why = False, ex_err
+            elif exclusions:
+                proof = state_sessions.x11_prove_claim(
+                    exclusions,
+                    engine="opencode",
+                    model=fresh_sess["model"],
+                    requested_model=fresh_sess["requested_model"],
+                    requested_ladder=fresh_sess["requested_ladder"],
+                    catalog=eff_catalog,
+                )
+                proof_ok, proof_why = bool(proof["proved"]), proof["code"] or "not_proved"
+            else:
+                proof_ok, proof_why = True, None
+            if not proof_ok:
+                tx.execute(
+                    """UPDATE messages
+                          SET state = 'waiting', passed_to = NULL, generation = NULL, native_id = NULL,
+                              claim_pid = NULL, claim_start = NULL, claim_boot = NULL, rang_on = NULL,
+                              marked_at = NULL, refused_at = ?, refused_why = ?
+                        WHERE id = ? AND state = 'passing'
+                          AND claim_pid = ? AND claim_start = ? AND claim_boot = ? AND marked_at IS NULL""",
+                    (mark_ts, proof_why, mid, witness["pid"], witness["pid_start"], witness["boot_id"]),
+                )
+                return {
+                    "claimed": True,
+                    "outcome": "refused",
+                    "message_id": mid,
+                    "refused_why": proof_why,
+                }
+        cur = tx.execute(
+            """UPDATE messages
+                  SET marked_at = ?
+                WHERE id = ? AND state = 'passing'
+                  AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
+                  AND marked_at IS NULL""",
+            (
+                mark_ts,
+                mid,
+                witness["pid"],
+                witness["pid_start"],
+                witness["boot_id"],
+            ),
+        )
+        if cur.rowcount != 1:
+            return {
+                "claimed": True,
+                "outcome": "claim_lost_before_mark",
+                "message_id": mid,
+            }
+        claimed_row["marked_at"] = mark_ts
+
+    # 4. Adapter write outside SQLite (I-12).
+    engine = target_session["engine"]
+    write_status: str
+    write_detail: str | None = None
+
+    if engine == "opencode":
+        if opencode_prompt is None:
+            import oc_client
+
+            prompt_fn = oc_client.oc_prompt
+        else:
+            prompt_fn = opencode_prompt
+        try:
+            http_status, data = prompt_fn(
+                target_session["id"],
+                delivered_text,
+                delivery=claimed_row["delivery"],
+                id=claimed_row["native_id"],
+            )
+        except Exception as err:  # noqa: BLE001 — uncertain post-mark transport failure -> not known
+            write_status = "not_known"
+            write_detail = f"{type(err).__name__}: {err}"
+        else:
+            if 200 <= int(http_status) < 300:
+                write_status = "written"
+            elif 400 <= int(http_status) < 500:
+                write_status = "refused"
+                write_detail = f"http_{http_status}: {str(data)[:240]}"
+            else:
+                write_status = "not_known"
+                write_detail = f"http_{http_status}: {str(data)[:240]}"
+    else:
+        send_fn = _default_host_send if host_send is None else host_send
+        payload = {
+            "execution_id": target_session["id"],
+            "generation": claimed_row["generation"],
+            "message_id": mid,
+            "native_id": claimed_row["native_id"],
+            "witness": dict(witness),
+            "delivery": claimed_row["delivery"],
+            "text": delivered_text,
+        }
+        try:
+            reply = send_fn(engine, payload)
+        except Exception as err:  # noqa: BLE001 — classify proved pre-write vs post-mark uncertain
+            from claude_headless.client import HostError, HostNotSent, HostReplyLost
+
+            if isinstance(err, HostNotSent):
+                write_status = "refused"
+                write_detail = f"host_not_sent: {err}"
+            elif isinstance(err, HostReplyLost):
+                write_status = "not_known"
+                write_detail = f"host_reply_lost: {err}"
+            elif isinstance(err, HostError):
+                write_status = "refused"
+                write_detail = f"{err.code}: {err}"
+            else:
+                write_status = "not_known"
+                write_detail = f"{type(err).__name__}: {err}"
+        else:
+            status_val = reply.get("status") if isinstance(reply, Mapping) else None
+            if status_val == "written":
+                write_status = "written"
+            elif status_val in ("refused", "not_written"):
+                code = reply.get("code") or status_val
+                detail = reply.get("detail") or ""
+                write_status = "refused"
+                write_detail = f"{code}: {detail}".strip(": ")
+            elif status_val == "stdin_ended_mid_frame":
+                write_status = "not_known"
+                write_detail = f"stdin_ended_mid_frame: {reply.get('detail') or ''}".strip(": ")
+            else:
+                write_status = "not_known"
+                write_detail = f"unexpected_host_reply: {reply!r}"
+
+    # 5. Outcome recording transaction (CAS on own claim witness).
+    end_ts = float(clock())
+    with store.write("state") as tx:
+        if write_status == "written":
+            seq = _next_passed_seq(tx, target_session["id"])
+            cur = tx.execute(
+                """UPDATE messages
+                      SET state = 'passed',
+                          passed_at = ?,
+                          passed_seq = ?
+                    WHERE id = ? AND state = 'passing'
+                      AND claim_pid = ? AND claim_start = ? AND claim_boot = ?""",
+                (
+                    end_ts,
+                    seq,
+                    mid,
+                    witness["pid"],
+                    witness["pid_start"],
+                    witness["boot_id"],
+                ),
+            )
+            if cur.rowcount != 1:
+                return {"claimed": True, "outcome": "claim_lost_after_write", "message_id": mid}
+            carried = _maybe_carry_on_holder_change(tx, claimed_row, target_session["id"], now=end_ts)
+            return {
+                "claimed": True,
+                "outcome": "passed",
+                "message_id": mid,
+                "passed_to": target_session["id"],
+                "passed_seq": seq,
+                "native_id": claimed_row["native_id"],
+                "delivery": claimed_row["delivery"],
+                "carry_id": None if carried is None else int(carried["id"]),
+            }
+
+        if write_status == "refused":
+            lifecycle = _target_program_lifecycle(tx, claimed_row["to"], target_session)
+            if lifecycle == "sealed":
+                cur = tx.execute(
+                    """UPDATE messages
+                          SET state = 'returned',
+                              returned_why = 'sealed',
+                              passed_to = NULL,
+                              generation = NULL,
+                              native_id = NULL,
+                              claim_pid = NULL,
+                              claim_start = NULL,
+                              claim_boot = NULL,
+                              rang_on = NULL,
+                              marked_at = NULL,
+                              refused_at = ?,
+                              refused_why = ?
+                        WHERE id = ? AND state = 'passing'
+                          AND claim_pid = ? AND claim_start = ? AND claim_boot = ?""",
+                    (
+                        end_ts,
+                        write_detail,
+                        mid,
+                        witness["pid"],
+                        witness["pid_start"],
+                        witness["boot_id"],
+                    ),
+                )
+                return {
+                    "claimed": True,
+                    "outcome": "returned" if cur.rowcount == 1 else "claim_lost",
+                    "returned_why": "sealed",
+                    "message_id": mid,
+                    "refused_why": write_detail,
+                }
+            cur = tx.execute(
+                """UPDATE messages
+                      SET state = 'waiting',
+                          passed_to = NULL,
+                          generation = NULL,
+                          native_id = NULL,
+                          claim_pid = NULL,
+                          claim_start = NULL,
+                          claim_boot = NULL,
+                          rang_on = NULL,
+                          marked_at = NULL,
+                          refused_at = ?,
+                          refused_why = ?
+                    WHERE id = ? AND state = 'passing'
+                      AND claim_pid = ? AND claim_start = ? AND claim_boot = ?""",
+                (
+                    end_ts,
+                    write_detail,
+                    mid,
+                    witness["pid"],
+                    witness["pid_start"],
+                    witness["boot_id"],
+                ),
+            )
+            return {
+                "claimed": True,
+                "outcome": "refused" if cur.rowcount == 1 else "claim_lost",
+                "message_id": mid,
+                "refused_why": write_detail,
+            }
+
+        # Uncertain / stdin_ended_mid_frame -> not known + engine notice to role:primary.
+        recorded = _record_not_known_with_notice(
+            tx,
+            claimed_row,
+            claim_witness=witness,
+            reason=write_detail or "uncertain post-mark delivery outcome",
+            now=end_ts,
+        )
+        return {
+            "claimed": True,
+            "outcome": "not known" if recorded else "claim_lost",
+            "message_id": mid,
+            "detail": write_detail,
+        }
+
+
+# @beacon[
+#   id=msg@settle_one,
+#   slice_labels=opc-mail,
+#   kind=ast,
+#   comment=U4-P4 OpenCode settler for dead marked OpenCode claims: verifies passing + marked_at + opencode engine + I-9 gone claim witness, queries oc_client.oc_inbox for an exact native_id match (zero text/look heuristics), and commits passed (+ carry on holder change) or not known (+ engine notice) by CAS on the dead claim witness.,
+# ]
+def settle_one(
+    store: Store,
+    message_id: int | str,
+    *,
+    opencode_inbox: Callable[[str], list[dict[str, Any]]] | None = None,
+    read_proc: Callable[..., str] = state_process.read_process,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Settle one dead marked OpenCode claim by exact native_id match in `oc_client.oc_inbox` (U4-P4)."""
+    mid = parse_message_id(message_id)
+
+    with store.read_snapshot() as snap:
+        rows = snap.read("SELECT * FROM messages WHERE id = ?", (mid,))
+        if not rows:
+            return {"settled": False, "outcome": "not_found", "message_id": mid}
+        row = dict(rows[0])
+        if row["state"] != "passing" or row["marked_at"] is None or not row["passed_to"]:
+            return {"settled": False, "outcome": "not_marked_passing", "message_id": mid}
+        srows = snap.read("SELECT id, engine FROM sessions WHERE id = ?", (row["passed_to"],))
+        if not srows or srows[0]["engine"] != "opencode":
+            return {"settled": False, "outcome": "not_opencode", "message_id": mid}
+
+    pstate = read_proc(row["claim_pid"], row["claim_start"], row["claim_boot"])
+    if pstate != "gone":
+        return {
+            "settled": False,
+            "outcome": "claim_not_gone",
+            "message_id": mid,
+            "process": pstate,
+        }
+
+    if opencode_inbox is None:
+        import oc_client
+
+        inbox_fn = oc_client.oc_inbox
+    else:
+        inbox_fn = opencode_inbox
+
+    inbox_items = inbox_fn(row["passed_to"])
+    matched = any(
+        isinstance(item, Mapping) and item.get("id") == row["native_id"]
+        for item in inbox_items
+    )
+
+    dead_witness = {
+        "pid": row["claim_pid"],
+        "pid_start": row["claim_start"],
+        "boot_id": row["claim_boot"],
+    }
+    ts = float(clock())
+
+    with store.write("state") as tx:
+        if matched:
+            seq = _next_passed_seq(tx, row["passed_to"])
+            cur = tx.execute(
+                """UPDATE messages
+                      SET state = 'passed',
+                          passed_at = ?,
+                          passed_seq = ?
+                    WHERE id = ? AND state = 'passing'
+                      AND claim_pid = ? AND claim_start = ? AND claim_boot = ?
+                      AND marked_at IS NOT NULL""",
+                (
+                    ts,
+                    seq,
+                    mid,
+                    dead_witness["pid"],
+                    dead_witness["pid_start"],
+                    dead_witness["boot_id"],
+                ),
+            )
+            if cur.rowcount != 1:
+                return {"settled": False, "outcome": "already_settled", "message_id": mid}
+            carried = _maybe_carry_on_holder_change(tx, row, row["passed_to"], now=ts)
+            return {
+                "settled": True,
+                "outcome": "passed",
+                "message_id": mid,
+                "passed_to": row["passed_to"],
+                "passed_seq": seq,
+                "carry_id": None if carried is None else int(carried["id"]),
+            }
+
+        recorded = _record_not_known_with_notice(
+            tx,
+            row,
+            claim_witness=dead_witness,
+            reason=f"dead marked OpenCode claim had no exact native_id {row['native_id']!r} in session inbox",
+            now=ts,
+        )
+        if not recorded:
+            return {"settled": False, "outcome": "already_settled", "message_id": mid}
+        return {
+            "settled": True,
+            "outcome": "not known",
+            "message_id": mid,
+            "passed_to": row["passed_to"],
+        }
 
 
 # @beacon[
 #   id=msg@MailWorker,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One runtime's bounded Mail custody, accepted-write and exact-receipt worker. Preserve cutover fencing, source validity, wait gates, holder/version rechecks, busy skips and same-id OpenCode recovery. Apply Seats schemas before transactions, declare Desk and ingress writers upfront across every terminal path, and mirror ordered outcomes atomically without native I/O under a lock.,
+#   comment=Destination 2 thin facade over pass_one (U4-P3) and settle_one (U4-P4): holds store and clock only with zero Door, Seats, Meta, or look heuristics.,
 # ]
 class MailWorker:
-    """Drain one runtime's mailbox: eligible takes, accepted write marks, prepared sends and look-only recovery."""
+    """Thin Destination 2 worker facade over `pass_one` and `settle_one`."""
 
-    def __init__(
-        self,
-        store: Store,
-        runtime: str,
-        *,
-        door: Door | None = None,
-        mail: Mail | None = None,
-        unit: str | None = None,
-        clock=time.time,
-        witness: WorkerWitness | None = None,
-        seats_mirror=None,
-    ):
-        if runtime not in RUNTIMES:
-            raise ValueError(f"runtime is one of {sorted(RUNTIMES)}, not {runtime!r}")
+    def __init__(self, store: Store, *, clock: Callable[[], float] = time.time) -> None:
         self.store = store
-        self.runtime = runtime
         self.clock = clock
-        self.unit = unit or f"oc-mail-{runtime}.service"
-        if mail is not None:
-            self.mail = mail
-            if seats_mirror is not None:
-                self.mail.seats_mirror = seats_mirror
-            self.door = door if door is not None else (getattr(mail, "door", None) or Door(store))
-        else:
-            self.door = door if door is not None else Door(store)
-            seats = Seats(store, door=self.door)
-            meta_reader = engine_meta.Meta(store)
-            from ..desk import mirror_mail
-            from ..seats import batch as seats_batch, queue as seats_queue
-            self.mail = Mail(store, seats, meta=meta_reader, door=self.door, clock=clock,
-                             desk_mirror=mirror_mail, return_mirror=seats_batch.on_mail_returned,
-                             seats_mirror=seats_mirror or seats_queue.on_mail_settled)
-        # The accepted write mark (deliver's Step B) and the OpenCode retake re-resolve the holder INSIDE BEGIN
-        # IMMEDIATE; address.resolve reads the Seats read-path schemas lazily, so those one-time schema writes must
-        # land here, before any mailbox transaction opens (a widening write inside one is refused).
-        ensure_seats_read_schemas(store, self.mail.seats)
-        self.witness = witness if witness is not None else _current_witness(self.unit)
-        self._busy_skip: set[tuple[str, str]] = set()
 
-    # ------------------------------------------------------------------ resolution & validity
+    def pass_one(self, message_id: int | str, **kwargs: Any) -> dict[str, Any]:
+        kwargs.setdefault("clock", self.clock)
+        return pass_one(self.store, message_id, **kwargs)
 
-    def _resolve_target(self, msg: Mapping[str, Any]) -> tuple[Resolved, bool, str | None]:
-        """Resolve one pending row, pin a socket occupant and verify any Conductor redirect's live hold."""
-        resolved = address.resolve(
-            self.mail.seats, msg["recipient"], meta=self.mail.meta, index_only=True,
-            fallback_program=msg["program"], wake_landed=bool(msg["wake_landed"]),
-            no_redirect=bool(msg["no_redirect"]),
-        )
-        if resolved.status == ResolveStatus.LIVE and resolved.kind == "socket":
-            changed = ((msg["intended_session"] and resolved.session != msg["intended_session"])
-                       or (msg["intended_leg"] and resolved.leg_id != msg["intended_leg"]))
-            if changed:
-                owner_prog = msg["program"] or resolved.program
-                if owner_prog and not msg["no_redirect"]:
-                    cond = address.resolve(self.mail.seats, f"program:{owner_prog}", meta=self.mail.meta,
-                                           index_only=True)
-                    header = (f"{msg['recipient']} occupant changed; "
-                              f"routed to {owner_prog}'s current Conductor.")
-                    return cond, True, header
-                return (Resolved(msg["recipient"], "socket", target=resolved.socket,
-                                 status=ResolveStatus.LANDED, session=None, canonical=resolved.canonical,
-                                 socket=resolved.socket, program=owner_prog,
-                                 reason="intended socket occupant changed"), False, None)
-        if (str(msg["recipient"]).startswith("socket:") and resolved.kind == "program"
-                and resolved.status == ResolveStatus.LIVE):
-            program_ok = not msg["program"] or resolved.program == msg["program"]
-            hold = None
-            if program_ok:
-                hold = Room.over(self.store, meta=self.mail.meta, seats=self.mail.seats,
-                                 clock=self.clock).holds(
-                    f"program:{resolved.program}", session=resolved.session, index_only=True
-                )["data"]["ok"]
-            if hold is None:
-                return (Resolved(msg["recipient"], "program", target=resolved.program,
-                                 status=ResolveStatus.UNKNOWN, session=None, canonical=resolved.canonical,
-                                 program=resolved.program, reason="redirect target hold unknown"), False, None)
-            if not program_ok or hold is not True:
-                return (Resolved(msg["recipient"], "program", target=resolved.program,
-                                 status=ResolveStatus.NOT_LIVE, session=None, canonical=resolved.canonical,
-                                 program=resolved.program,
-                                 reason="redirect target does not hold program"), False, None)
-            return (resolved, True,
-                    resolved.redirect or f"Redirected from {msg['recipient']} to {resolved.canonical}.")
-        return resolved, bool(resolved.redirect), resolved.redirect
-
-    def _check_validity(self, msg: Mapping[str, Any], ts: float, *,
-                        resolved: Resolved | None = None, tx=None) -> tuple[str, str | None]:
-        """Re-check ``not_before``, the source validity predicates and a handover presentation's review state.
-
-        A ``handover:M-`` presentation carrying ``intended_session`` must name the CURRENT live holder: when a
-        ``resolved`` object is supplied, the stored obligation owner is not enough and a presentation addressed to a
-        session that no longer holds the address withdraws as ``review_owner_changed`` (its key stays rearmable).
-
-        The source validity predicates run with the accepting transaction when one is open (the docket's
-        ``instruction_valid`` fence, called ``(tx, message)``); a predicate that needs a transaction and meets none
-        here is left to the in-transaction re-check in :meth:`take`. A W3-A Desk ruling carrier (``about='D-n'`` with
-        a ``desk:ruling:<DR-…>`` key) must pass BOTH the docket fence and the Desk ruling's delivery validity."""
-        if msg["not_before"] is not None and float(msg["not_before"]) > ts:
-            return "not_before", "not_before in future"
-        about = msg["about"] or ""
-        for checker in _validity_checkers(self.mail, msg):
-            if tx is None and _checker_takes_tx(checker):
-                continue   # a transaction-scoped fence is re-checked inside the accepting transaction
-            try:
-                ok, reason = _call_validity_checker(checker, tx, dict(msg))
-            except Exception as exc:  # noqa: BLE001 — a failed validity read fails closed, pending for review
-                return "validity_error", f"{type(exc).__name__}: {exc}"
-            if not ok:
-                return "invalid_withdraw", reason or "source validity predicate returned False"
-        if about.startswith("handover:M-"):
-            try:
-                orig_id = int(about[len("handover:M-"):])
-            except ValueError:
-                return "invalid_withdraw", "review_owner_changed"
-            first_sql = "SELECT consumed_state FROM msg_messages WHERE id = ?"
-            second_sql = "SELECT state, owner_session FROM msg_handover_obligations WHERE message = ?"
-            if tx is not None:
-                orig = tx.execute(first_sql, (orig_id,)).fetchall()
-                ob = tx.execute(second_sql, (orig_id,)).fetchall()
-            else:
-                orig = self.store.read(first_sql, (orig_id,))
-                ob = self.store.read(second_sql, (orig_id,))
-            if (not ob or ob[0]["state"] != "open"
-                    or (orig and orig[0]["consumed_state"] == "consumed")
-                    or (msg["intended_session"] and ob[0]["owner_session"] != msg["intended_session"])):
-                return "invalid_withdraw", "review_owner_changed"
-            if msg["intended_session"] and resolved is not None and not (
-                    resolved.status == ResolveStatus.LIVE and resolved.session == msg["intended_session"]):
-                return "invalid_withdraw", "review_owner_changed"
-        return "ok", None
-
-    def _compose_body(self, tx, msg: Mapping[str, Any], resolved: Resolved,
-                      redirect_header: str | None, ts: float) -> tuple[str, str, list[int]]:
-        """Compose the exact body: any redirect header, an ask's reply line, carried notes, then the original body."""
-        base_body = msg["body"] or ""
-        note_rows: list[Any] = []
-        if resolved.kind == "program" and resolved.program and msg["kind"] != "note":
-            note_rows = tx.execute(
-                'SELECT id, body FROM msg_messages WHERE state = \'pending\' AND "when" = \'with_next\' '
-                'AND recipient = ? AND (not_before IS NULL OR not_before <= ?) AND id != ? '
-                'ORDER BY due_at ASC, id ASC LIMIT 20',
-                (f"program:{resolved.program}", ts, msg["id"]),
-            ).fetchall()
-        carried_note_ids = [int(r["id"]) for r in note_rows]
-        parts: list[str] = []
-        if redirect_header:
-            parts.append(f"[{redirect_header}]")
-        if msg["kind"] == "ask" and msg["when"] == "now":
-            parts.append(f"[Message M-{msg['id']} — reply with: oc.sh room answer M-{msg['id']} --file F]")
-        for nr in note_rows:
-            parts.append(f"[Note M-{nr['id']}]\n{nr['body'] or ''}")
-        composed_body = ("\n\n".join(parts) + "\n\n" + base_body) if parts else base_body
-        body_sha = hashlib.sha256(composed_body.encode("utf-8")).hexdigest()
-        return composed_body, body_sha, carried_note_ids
-
-    # ------------------------------------------------------------------ custody
-
-    # @beacon[
-    #   id=msg@MailWorker.take,
-    #   slice_labels=opc-mail,opc-engine,
-    #   kind=ast,
-    #   comment=Keyset-page eligible pending rows and commit custody only after cutover, wait, holder, version and source-validity checks inside BEGIN IMMEDIATE. Preserve one sending attempt per session and the first pinned native id. Invalid-withdraw runs declared Desk and ingress mirrors in that same transaction; no native send or commit-time arrival occurs here.,
-    # ]
-    def take(self, now: float | None = None, busy_skip: set[tuple[str, str]] | None = None,
-             *, seen: set[int] | None = None) -> dict | None:
-        """Take one eligible pending row into custody, or None when nothing is eligible.
-
-        Due rows are read in keyset pages ordered by ("when" rank, due_at, id) until one is taken, the due set is
-        exhausted, or ``TAKE_PAGES`` pages were examined; ``seen`` (one ``run_once`` pass's examined set) keeps a row
-        that was already skipped in this pass from being resolved again."""
-        ts = float(self.clock()) if now is None else float(now)
-        if self.mail.cutover_in_progress():
-            return None
-        skip = busy_skip if busy_skip is not None else self._busy_skip
-        examined = seen if seen is not None else set()
-        after: tuple[int, float, int] | None = None
-        for _ in range(TAKE_PAGES):
-            page = self._take_page(ts, after, TAKE_PAGE)
-            if not page:
-                return None
-            for candidate in page:
-                row = dict(candidate)
-                after = (ACTIVE_RANK.get(str(row["when"]), 1), float(row["due_at"]), int(row["id"]))
-                if int(row["id"]) in examined:
-                    continue
-                examined.add(int(row["id"]))
-                if _is_wait_wake(row) and not _prog_migrated(self.store):
-                    continue   # W4-B: an unmigrated scheduled wait's wake stays pending, untouched
-                resolved, is_redirect, redirect_header = self._resolve_target(row)
-                if resolved.status != ResolveStatus.LIVE or not resolved.session:
-                    self._dispose_unlive(row, resolved, ts)
-                    continue
-                target_session = resolved.session
-                if _runtime_of(target_session) != self.runtime:
-                    continue
-                if (target_session, row["when"]) in skip:
-                    continue
-                v_state, v_why = self._check_validity(row, ts, resolved=resolved)
-                if v_state == "invalid_withdraw":
-                    self._withdraw_row(row, v_why or "source validity predicate returned False", ts)
-                    continue
-                if v_state == "not_before":
-                    self._set_waiting(row["id"], "not_before")
-                    continue
-                if v_state == "validity_error":
-                    self._set_waiting(row["id"], "invalid")
-                    continue
-                target_leg = resolved.leg_id
-                scope, tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
-                use_desk = self.mail.desk_mirror is not None and str(row["key"]).startswith("desk:")
-                use_seats = self.mail.seats_mirror is not None and row["recipient"] == "role:inbox"
-                with self._outcome_tx(use_desk, use_seats) as tx:
-                    if _tx_cutover_in_progress(tx):
-                        return None
-                    cur = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
-                    if cur is None or cur["state"] != "pending" or cur["version"] != row["version"]:
-                        continue
-                    if _is_wait_wake(dict(cur)) and not _prog_migrated(tx):
-                        continue
-                    busy = tx.execute(
-                        "SELECT 1 FROM msg_attempts WHERE session = ? AND state = 'sending' LIMIT 1",
-                        (target_session,),
-                    ).fetchone()
-                    if busy:
-                        continue
-                    if cur["not_before"] is not None and float(cur["not_before"]) > ts:
-                        tx.execute("UPDATE msg_messages SET waiting_for = 'not_before' "
-                                   "WHERE id = ? AND state = 'pending'", (cur["id"],))
-                        continue
-                    v_state, v_why = self._check_validity(dict(cur), ts, resolved=resolved, tx=tx)
-                    if v_state == "invalid_withdraw":
-                        tx.execute(
-                            "UPDATE msg_messages SET state = 'withdrawn', why = ?, settled_at = ?, waiting_for = NULL, "
-                            "version = version + 1 WHERE id = ? AND state = 'pending'",
-                            (v_why or "source validity predicate returned False", ts, cur["id"]))
-                        tx.event("mail.withdrawn", at=ts, program=cur["program"], subject=f"M-{cur['id']}",
-                                 module="msg", by="engine",
-                                 why=v_why or "source validity predicate returned False", auto=True)
-                        self._mirror_updated(tx, cur["id"])
-                        continue
-                    if v_state == "not_before":
-                        tx.execute("UPDATE msg_messages SET waiting_for = 'not_before' "
-                                   "WHERE id = ? AND state = 'pending'", (cur["id"],))
-                        continue
-                    if v_state == "validity_error":
-                        tx.execute("UPDATE msg_messages SET waiting_for = 'invalid' "
-                                   "WHERE id = ? AND state = 'pending'", (cur["id"],))
-                        continue
-                    composed_body, body_sha, carried_note_ids = self._compose_body(
-                        tx, dict(cur), resolved, redirect_header if is_redirect else None, ts)
-                    next_n = int(tx.execute(
-                        "SELECT COALESCE(MAX(n), 0) + 1 FROM msg_attempts WHERE message = ?",
-                        (cur["id"],)).fetchone()[0])
-                    pinned_id = cur["native_message_id"]
-                    if next_n == 1 and isinstance(pinned_id, str) and pinned_id.strip():
-                        native_id = pinned_id
-                    else:
-                        native_id = self.door.mint_id(target_session)
-                    changed = tx.execute(
-                        "UPDATE msg_messages SET state = 'delivering', waiting_for = NULL, version = version + 1 "
-                        "WHERE id = ? AND state = 'pending' AND version = ?",
-                        (cur["id"], cur["version"])).rowcount
-                    if changed != 1:
-                        continue
-                    cursor = tx.execute(
-                        "INSERT INTO msg_attempts(message, n, state, requested_by, worker_boot_id, worker_pid, "
-                        "worker_start_ticks, worker_unit, taken_at, session, target_leg, tenure, adapter, resumed, "
-                        "native_message_id, body_sha, composed_body, carried_note_ids, write_started_at, version, "
-                        "message_version) "
-                        "VALUES (?, ?, 'sending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, 1, ?)",
-                        (cur["id"], next_n, self.runtime, self.witness.boot_id, self.witness.pid,
-                         self.witness.start_ticks, self.witness.unit, ts, target_session, target_leg, tenure,
-                         self.runtime, native_id, body_sha, composed_body, json.dumps(carried_note_ids),
-                         int(cur["version"]) + 1),
-                    )
-                    attempt_id = int(cursor.lastrowid)
-                    return dict(tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt_id,)).fetchone())
-            if len(page) < TAKE_PAGE:
-                return None
-        return None
-
-    def _take_page(self, ts: float, after: tuple[int, float, int] | None,
-                   limit: int) -> list[Any]:
-        """One keyset page of due pending rows ordered by ("when" rank, due_at, id) strictly after ``after``."""
-        clause = ""
-        keyset: list[Any] = []
-        if after is not None:
-            rank, due_at, last_id = after
-            clause = ('AND (CASE "when" WHEN \'now\' THEN 0 ELSE 1 END > ? '
-                      'OR (CASE "when" WHEN \'now\' THEN 0 ELSE 1 END = ? AND due_at > ?) '
-                      'OR (CASE "when" WHEN \'now\' THEN 0 ELSE 1 END = ? AND due_at = ? AND id > ?)) ')
-            keyset = [rank, rank, due_at, rank, due_at, last_id]
-        return self.store.read(
-            'SELECT * FROM msg_messages WHERE state = \'pending\' AND "when" IN (\'now\', \'idle\') '
-            'AND due_at <= ? AND (not_before IS NULL OR not_before <= ?) ' + clause +
-            'ORDER BY CASE "when" WHEN \'now\' THEN 0 ELSE 1 END, due_at ASC, id ASC LIMIT ?',
-            (ts, ts, *keyset, limit),
-        )
-
-    def _dispose_unlive(self, row: Mapping[str, Any], resolved: Resolved, ts: float) -> None:
-        """Return gone recipients with additive, non-shadowing mirrors; otherwise keep typed waiting."""
-        if _should_return_unlive(resolved):
-            current = self.store.read("SELECT state FROM msg_messages WHERE id = ?", (row["id"],))
-            if not current or current[0]["state"] != "pending":
-                return
-            why = resolved.reason or resolved.status.value
-            need_desk = str(row["key"]).startswith("desk:") and self.mail.desk_mirror is not None
-            need_seats = self.mail.return_mirror is not None or self.mail.seats_mirror is not None
-            extra = (("desk", "seats") if need_desk and need_seats else
-                     ("desk",) if need_desk else ("seats",) if need_seats else ())
-            self.mail.settle(row["id"], attempt_id=None, state="returned",
-                             extra_modules=extra, why=why)
-            return
-        status = resolved.status
-        if status in (ResolveStatus.UNKNOWN, ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE):
-            target = "unknown_coverage" if status == ResolveStatus.UNKNOWN else "no_live_holder"
-            if row["waiting_for"] != target:
-                with self.store.write("msg") as tx:
-                    tx.execute("UPDATE msg_messages SET waiting_for = ? WHERE id = ? AND state = 'pending'",
-                               (target, row["id"]))
-            return
-
-    def _set_waiting(self, message_id: int, target: str) -> None:
-        with self.store.write("msg") as tx:
-            tx.execute("UPDATE msg_messages SET waiting_for = ? WHERE id = ? AND state = 'pending'",
-                       (target, message_id))
-
-    def _withdraw_row(self, row: Mapping[str, Any], why: str, ts: float) -> None:
-        """Withdraw pending Mail and its declared Desk/ingress projection in one outcome transaction."""
-        use_desk = self.mail.desk_mirror is not None and str(row["key"]).startswith("desk:")
-        use_seats = self.mail.seats_mirror is not None and row["recipient"] == "role:inbox"
-        with self._outcome_tx(use_desk, use_seats) as tx:
-            current = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
-            if current is None or current["state"] != "pending":
-                return
-            tx.execute(
-                "UPDATE msg_messages SET state = 'withdrawn', why = ?, settled_at = ?, waiting_for = NULL, "
-                "version = version + 1 WHERE id = ? AND state = 'pending'",
-                (why, ts, row["id"]),
-            )
-            self._mirror_updated(tx, row["id"])
-            tx.event("mail.withdrawn", at=ts, program=current["program"], subject=f"M-{row['id']}",
-                     module="msg", by="engine", why=why, auto=True)
-
-    # ------------------------------------------------------------------ delivery
-
-    def _resume_claude(self, attempt: Mapping[str, Any]) -> tuple[bool, bool]:
-        """Resume one closed Claude holder through the existing gate seam; (resume_ok, resumed)."""
-        import oc_backend
-        import oc_claude
-        import oc_steer
-        try:
-            host = oc_claude.connect(require_seats=False, wait=False)
-            record = host.call("state", execution_id=attempt["session"], wait=False)
-            verdict, _reason = oc_steer.claude_gate(
-                record, oc_steer.claude_recovery(host, attempt["session"], record, wait=False),
-                steers=oc_claude.host_steers(host),
-                records_escalations=oc_claude.host_records_escalations(host),
-                manager=True,
-                stuck=oc_claude.undelivered(host, attempt["session"], record, wait=False),
-            )
-            if verdict == "resume":
-                host.call("resume", execution_id=attempt["session"])
-                oc_claude.wait_ready(host, attempt["session"])
-                return True, True
-            if verdict in ("open", "steer"):
-                return True, False
-            return False, False
-        except (oc_backend.SeatError, oc_claude.NotSent, Exception):  # noqa: BLE001 — no resume, no send
-            return False, False
-
-    def _resume_neon(self, attempt: Mapping[str, Any]) -> tuple[bool, bool]:
-        """Resume one closed Neon frontend in place, always with ``reopen=False``; (resume_ok, resumed)."""
-        import oc_agy
-        try:
-            out = oc_agy.resume_frontend(attempt["session"], reopen=False)
-            if isinstance(out, dict) and out.get("ok") is True:
-                return True, True
-        except Exception:  # noqa: BLE001 — a failed resume refuses the send, never a resend
-            pass
-        return False, False
-
-    @contextmanager
-    def _outcome_tx(self, use_desk: bool, use_seats: bool = False) -> Iterator[Tx]:
-        """The complete outcome writer set, declared through four closed AST-literal branches."""
-        if use_desk and use_seats:
-            with self.store.write(("msg", "desk", "seats")) as tx:
-                yield tx
-        elif use_desk:
-            with self.store.write(("msg", "desk")) as tx:
-                yield tx
-        elif use_seats:
-            with self.store.write(("msg", "seats")) as tx:
-                yield tx
-        else:
-            with self.store.write("msg") as tx:
-                yield tx
-
-    def _mirror_updated(self, tx: Tx, message_id: int, attempt_id: int | None = None) -> None:
-        """Read post-update facts once and pass them to Mail's ordered declared mirrors."""
-        message = dict(tx.execute("SELECT * FROM msg_messages WHERE id=?", (message_id,)).fetchone())
-        attempt = (dict(tx.execute("SELECT * FROM msg_attempts WHERE id=?", (attempt_id,)).fetchone())
-                   if attempt_id is not None else None)
-        self.mail._mirror_outcome(tx, message, attempt)
-
-    # @beacon[
-    #   id=msg@MailWorker.deliver,
-    #   slice_labels=opc-mail,opc-engine,
-    #   kind=ast,
-    #   comment=Resume outside locks, then re-resolve and verify custody, message version, unanswered ask, wait gate, source validity and holder/tenure/leg inside the accepted write transaction. All three terminal Step B withdrawals mirror Desk and ingress atomically. Only a stamped attempt sends outside locks; outcome custody and busy/unknown semantics remain Mail-owned.,
-    # ]
-    def deliver(self, attempt_row: Mapping[str, Any], now: float | None = None, *,
-                busy_skip: set[tuple[str, str]] | None = None) -> dict:
-        """Deliver one attempt: pre-mark resume, accepted write mark, prepared send, outcome CAS."""
-        ts = float(self.clock()) if now is None else float(now)
-        if self.mail.cutover_in_progress():
-            return {"outcome": "fenced", "reason": "cutover_in_progress"}
-        skip = busy_skip if busy_skip is not None else self._busy_skip
-        attempt_rows = self.store.read("SELECT * FROM msg_attempts WHERE id = ?", (attempt_row["id"],))
-        msg_rows = self.store.read("SELECT * FROM msg_messages WHERE id = ?", (attempt_row["message"],))
-        if not attempt_rows or not msg_rows:
-            return {"outcome": "stale"}
-        attempt, msg = dict(attempt_rows[0]), dict(msg_rows[0])
-        if attempt["state"] != "sending" or not self._witness_matches(attempt):
-            return {"outcome": "stale"}
-        is_wait_wake = _is_wait_wake(msg)
-        wait_id = msg["about"][len("wait:"):] if is_wait_wake else None
-        if is_wait_wake and not _prog_migrated(self.store):
-            raise ProgNotMigrated("prog_records migration pending")
-
-        # Step A — pre-mark closed-holder resume: no transaction, write_started_at stays NULL.
-        pre_res, _, _ = self._resolve_target(msg)
-        holder_state = pre_res.holder_state
-        if holder_state is None and self.mail.meta is not None:
-            try:
-                holder_state = getattr(
-                    self.mail.meta.session(attempt["session"], index_only=True), "lifecycle_state", None)
-            except Exception:  # noqa: BLE001 — an unreadable holder is not a reason to resume
-                holder_state = None
-        resumed = False
-        if (holder_state == "closed" and pre_res.status == ResolveStatus.LIVE
-                and pre_res.session == attempt["session"] and msg["state"] == "delivering"):
-            if self.runtime == "claude":
-                resume_ok, resumed = self._resume_claude(attempt)
-            elif self.runtime == "antigravity":
-                resume_ok, resumed = self._resume_neon(attempt)
-            else:
-                resume_ok = True
-            if not resume_ok:
-                with self.store.write("msg") as tx:
-                    changed = tx.execute(
-                        "UPDATE msg_attempts SET state = 'refused', refusal = 'resume_failed', "
-                        "version = version + 1 WHERE id = ? AND state = 'sending' AND write_started_at IS NULL "
-                        "AND worker_boot_id = ? AND worker_pid = ? AND worker_start_ticks = ?",
-                        (attempt["id"], self.witness.boot_id, self.witness.pid,
-                         self.witness.start_ticks)).rowcount
-                    if changed == 1:
-                        tx.execute(
-                            "UPDATE msg_messages SET state = 'pending', waiting_for = 'resume_failed', "
-                            "version = version + 1 WHERE id = ? AND state = 'delivering'",
-                            (msg["id"],))
-                return {"outcome": "refused", "code": RESUME_FAILED}
-
-        # Step B — the accepted write mark, in one fresh BEGIN IMMEDIATE. A scheduled wait's wake is verified inside
-        # this same transaction against prog_records (no card flock), and the transaction is released before Step C's
-        # native call.
-        resolved, is_redirect, redirect_header = self._resolve_target(msg)
-        use_desk = self.mail.desk_mirror is not None and str(msg["key"]).startswith("desk:")
-        use_seats = self.mail.seats_mirror is not None and msg["recipient"] == "role:inbox"
-
-        with self._outcome_tx(use_desk, use_seats) as tx:
-            if _tx_cutover_in_progress(tx):
-                return {"outcome": "fenced", "reason": "cutover_in_progress"}
-            # W4-B: the cutover gate is read FIRST, before any custody row is touched, so an unmigrated store fails
-            # closed (ProgNotMigrated) with the attempt unmarked and the wake still pending.
-            if is_wait_wake and not _prog_migrated(tx):
-                raise ProgNotMigrated("prog_records migration pending")
-
-            cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
-            cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
-            if (cur_a is None or cur_a["state"] != "sending"
-                    or not self._witness_matches(dict(cur_a)) or cur_a["write_started_at"] is not None):
-                return {"outcome": "stale"}
-            cur_a = dict(cur_a)
-            cur_m = dict(cur_m) if cur_m is not None else None
-            if cur_m is None or cur_m["state"] != "delivering":
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                return {"outcome": "abandoned", "reason": "message_state_changed"}
-            expected_version = cur_a["message_version"] if "message_version" in cur_a else None
-            answered = str(cur_m["kind"]) == "ask" and cur_m["answered_by"] is not None
-            if answered or (expected_version is not None and int(cur_m["version"]) != int(expected_version)):
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                if answered:
-                    tx.execute("UPDATE msg_messages SET state = 'withdrawn', why = 'answered_before_delivery', "
-                               "settled_at = ?, waiting_for = NULL, version = version + 1 "
-                               "WHERE id = ? AND state = 'delivering'", (ts, cur_m["id"]))
-                    tx.event("mail.withdrawn", at=ts, program=cur_m["program"], subject=f"M-{cur_m['id']}",
-                             module="msg", by="engine", why="answered_before_delivery", auto=True)
-                    self._mirror_updated(tx, cur_m["id"], cur_a["id"])
-                    return {"outcome": "abandoned", "reason": "answered_before_delivery"}
-                tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = NULL, "
-                           "version = version + 1 WHERE id = ? AND state = 'delivering'", (cur_m["id"],))
-                return {"outcome": "abandoned", "reason": "message_version_changed"}
-            if cur_m["not_before"] is not None and float(cur_m["not_before"]) > ts:
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = 'not_before', "
-                           "version = version + 1 WHERE id = ? AND state = 'delivering'",
-                           (cur_m["id"],))
-                return {"outcome": "abandoned", "reason": "not_before"}
-            if is_wait_wake and not tx.execute(
-                    "SELECT 1 FROM prog_records WHERE program = ? AND kind = 'wait' AND id = ? AND ended_at IS NULL",
-                    (cur_m["program"], wait_id)).fetchone():
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                tx.execute("UPDATE msg_messages SET state = 'withdrawn', why = 'wait_cleared', settled_at = ?, "
-                           "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'delivering'",
-                           (ts, cur_m["id"]))
-                tx.event("mail.withdrawn", at=ts, program=cur_m["program"], subject=f"M-{cur_m['id']}",
-                         module="msg", by="engine", why="wait_cleared", auto=True)
-                self._mirror_updated(tx, cur_m["id"], cur_a["id"])
-                return {"outcome": "abandoned", "reason": "wait_cleared"}
-            resolved, is_redirect, redirect_header = self._resolve_target(cur_m)
-            scope, cur_tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
-            pin = (resolved.status == ResolveStatus.LIVE and resolved.session == cur_a["session"]
-                   and cur_tenure == cur_a["tenure"])
-            if pin and resolved.kind == "socket":
-                pin = (resolved.leg_id == cur_a["target_leg"]
-                       and (not cur_m["intended_session"] or resolved.session == cur_m["intended_session"])
-                       and (not cur_m["intended_leg"] or resolved.leg_id == cur_m["intended_leg"]))
-            if pin and str(cur_m["recipient"]).startswith("socket:") and resolved.kind == "program":
-                pin = (cur_a["target_leg"] is None and not cur_m["no_redirect"]
-                       and (not cur_m["program"] or resolved.program == cur_m["program"])
-                       and Room.over(self.store, meta=self.mail.meta, seats=self.mail.seats,
-                                     clock=self.clock).holds(
-                           f"program:{resolved.program}", session=resolved.session, index_only=True
-                       )["data"]["ok"] is True)
-            if not pin:
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                wf = ("unknown_coverage" if resolved.status == ResolveStatus.UNKNOWN else
-                      "no_live_holder" if (resolved.status in (ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE)
-                                           and not _should_return_unlive(resolved))
-                      else None)
-                tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = ?, version = version + 1 "
-                           "WHERE id = ? AND state = 'delivering'", (wf, cur_m["id"]))
-                return {"outcome": "abandoned", "reason": "pin_or_holder_changed"}
-            v_state, v_why = self._check_validity(cur_m, ts, resolved=resolved, tx=tx)
-            if v_state == "invalid_withdraw":
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                tx.execute("UPDATE msg_messages SET state = 'withdrawn', why = ?, settled_at = ?, "
-                           "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'delivering'",
-                           (v_why, ts, cur_m["id"]))
-                self._mirror_updated(tx, cur_m["id"], cur_a["id"])
-                tx.event("mail.withdrawn", at=ts, program=cur_m["program"], subject=f"M-{cur_m['id']}",
-                         module="msg", by="engine", why=v_why, auto=True)
-                return {"outcome": "abandoned", "reason": v_why}
-            if v_state == "validity_error":
-                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
-                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
-                           (cur_a["id"],))
-                tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = 'invalid', "
-                           "version = version + 1 WHERE id = ? AND state = 'delivering'",
-                           (cur_m["id"],))
-                return {"outcome": "abandoned", "reason": v_why}
-            stamped = tx.execute(
-                "UPDATE msg_attempts SET write_started_at = ?, resumed = ?, version = version + 1 "
-                "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL "
-                "AND worker_boot_id = ? AND worker_pid = ? AND worker_start_ticks = ?",
-                (ts, 1 if resumed else 0, cur_a["id"], self.witness.boot_id, self.witness.pid,
-                 self.witness.start_ticks),
-            )
-            if stamped.rowcount != 1:
-                return {"outcome": "stale"}
-
-        return self._send_and_settle(cur_a, cur_m, scope, cur_tenure, resumed=bool(resumed), skip=skip,
-                                     retry=False)
-
-    def _send_and_settle(self, cur_a: dict, cur_m: dict, scope: str | None, cur_tenure: int | None, *,
-                         resumed: bool, skip: set[tuple[str, str]], retry: bool) -> dict:
-        """The prepared send strictly outside every transaction and its outcome CAS on this custodian.
-
-        Desk and ingress mirrors share the outcome transaction. ``retry`` marks an OpenCode same-id re-take:
-        a pre-input refusal or an unknown outcome there returns the
-        attempt and its message to look-only ``uncertain`` under the SAME native id, never to ``pending`` for a new
-        one."""
-        # The native call, strictly outside every transaction.
-        body_to_send = cur_a["composed_body"] if cur_a["composed_body"] is not None else (cur_m["body"] or "")
-        stamp = json.loads(cur_m["stamp"]) if cur_m["stamp"] else None
-        mail_meta = {"mail_id": int(cur_m["id"]), "mail_kind": str(cur_m["kind"]),
-                     "author_kind": str(cur_m["author_kind"]), "sender_addr": str(cur_m["sender"])}
-        try:
-            native = self.door.send_prepared(
-                cur_a["session"], body_to_send, message_id=cur_a["native_message_id"],
-                when=cur_m["when"], stamp=stamp, mail_meta=mail_meta, resume=bool(resumed))
-        except Exception as exc:  # noqa: BLE001 — unknown outcome: never resent on absent evidence
-            native = Native("uncertain", f"{type(exc).__name__}: {exc}")
-
-        # Step D — the outcome CAS on the same custodian; a Desk row's mirror commits in the same literal outbox pair.
-        done_ts = float(self.clock())
-        use_desk = self.mail.desk_mirror is not None and str(cur_m["key"]).startswith("desk:")
-        use_seats = self.mail.seats_mirror is not None and cur_m["recipient"] == "role:inbox"
-        with self._outcome_tx(use_desk, use_seats) as tx:
-            check = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone()
-            if check is None or check["state"] != "sending" or not self._witness_matches(dict(check)):
-                return {"outcome": "lost_custody"}
-            ev_json = json.dumps(dict(native.evidence), sort_keys=True) if native.evidence is not None else None
-            if native.state in ("delivered", "admitted", "pending"):
-                c_state = (native.consumed_state if native.consumed_state in ("consumed", "not_consumed", "unknown")
-                           else "unknown")
-                next_look = None if c_state == "consumed" else done_ts + LOOK_BACKOFF_S[0]
-                tx.execute(
-                    "UPDATE msg_attempts SET state = 'admitted', admitted_at = ?, "
-                    "consumed_at = CASE WHEN ? = 'consumed' THEN COALESCE(consumed_at, ?) ELSE consumed_at END, "
-                    "next_look_at = ?, evidence = COALESCE(?, evidence), version = version + 1 "
-                    "WHERE id = ? AND state = 'sending'",
-                    (done_ts, c_state, done_ts, next_look, ev_json, cur_a["id"]))
-                tx.execute(
-                    "UPDATE msg_messages SET state = 'delivered', "
-                    "delivered_at = COALESCE(delivered_at, ?), settled_at = COALESCE(settled_at, ?), "
-                    "delivered_to = ?, delivered_scope = ?, delivered_tenure = ?, native_message_id = ?, "
-                    "consumed_state = ?, "
-                    "consumed_at = CASE WHEN ? = 'consumed' THEN COALESCE(consumed_at, ?) ELSE consumed_at END, "
-                    "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'delivering'",
-                    (done_ts, done_ts, cur_a["session"], scope, cur_tenure, cur_a["native_message_id"],
-                     c_state, c_state, done_ts, cur_m["id"]))
-                for note_id in json.loads(cur_a["carried_note_ids"] or "[]"):
-                    tx.execute(
-                        "UPDATE msg_messages SET state = 'delivered', "
-                        "delivered_at = COALESCE(delivered_at, ?), settled_at = COALESCE(settled_at, ?), "
-                        "delivered_to = ?, delivered_scope = ?, delivered_tenure = ?, delivered_via = ?, "
-                        "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'pending'",
-                        (done_ts, done_ts, cur_a["session"], scope, cur_tenure, cur_m["id"], int(note_id)))
-                updated_msg = dict(tx.execute(
-                    "SELECT * FROM msg_messages WHERE id = ?", (cur_m["id"],)).fetchone())
-                updated_attempt = dict(tx.execute(
-                    "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
-                self.mail._mirror_outcome(tx, updated_msg, updated_attempt)
-                tx.event("mail.delivered", at=done_ts, program=cur_m["program"], session=cur_a["session"],
-                         subject=f"M-{cur_m['id']}", module="msg", attempt_id=cur_a["id"],
-                         consumed_state=c_state)
-                return {"outcome": "delivered", "attempt_id": cur_a["id"], "message_id": cur_m["id"]}
-            if native.state == "refused":
-                code = native.code or "refused"
-                if retry:
-                    tx.execute("UPDATE msg_attempts SET state = 'uncertain', refusal = ?, "
-                               "unknown_since = COALESCE(unknown_since, ?), next_look_at = ?, "
-                               "evidence = COALESCE(?, evidence), version = version + 1 "
-                               "WHERE id = ? AND state = 'sending'",
-                               (code, done_ts, done_ts + LOOK_BACKOFF_S[0], ev_json, cur_a["id"]))
-                    tx.execute("UPDATE msg_messages SET state = 'uncertain', waiting_for = NULL, "
-                               "version = version + 1 WHERE id = ? AND state = 'delivering'", (cur_m["id"],))
-                    return {"outcome": "uncertain", "code": code}
-                wf = "busy" if code == SEND_BUSY else ("resume_failed" if code == RESUME_FAILED else None)
-                tx.execute("UPDATE msg_attempts SET state = 'refused', refusal = ?, "
-                           "evidence = COALESCE(?, evidence), version = version + 1 "
-                           "WHERE id = ? AND state = 'sending'", (code, ev_json, cur_a["id"]))
-                tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = ?, "
-                           "version = version + 1 WHERE id = ? AND state = 'delivering'",
-                           (wf, cur_m["id"]))
-                if code == SEND_BUSY:
-                    skip.add((cur_a["session"], cur_m["when"]))
-                    if cur_m["when"] == "now":
-                        skip.add((cur_a["session"], "idle"))
-                return {"outcome": "refused", "code": code}
-            tx.execute("UPDATE msg_attempts SET state = 'uncertain', "
-                       "unknown_since = COALESCE(unknown_since, ?), next_look_at = ?, "
-                       "evidence = COALESCE(?, evidence), version = version + 1 "
-                       "WHERE id = ? AND state = 'sending'",
-                       (done_ts, done_ts + LOOK_BACKOFF_S[0], ev_json, cur_a["id"]))
-            tx.execute("UPDATE msg_messages SET state = 'uncertain', waiting_for = NULL, "
-                       "version = version + 1 WHERE id = ? AND state = 'delivering'", (cur_m["id"],))
-            if use_desk:
-                updated_msg = dict(tx.execute(
-                    "SELECT * FROM msg_messages WHERE id = ?", (cur_m["id"],)).fetchone())
-                updated_attempt = dict(tx.execute(
-                    "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
-                self.mail.desk_mirror(tx, updated_msg, updated_attempt)
-            return {"outcome": "uncertain"}
-
-    def _witness_matches(self, attempt: Mapping[str, Any]) -> bool:
-        return (str(attempt["worker_boot_id"]) == self.witness.boot_id
-                and int(attempt["worker_pid"]) == self.witness.pid
-                and int(attempt["worker_start_ticks"]) == self.witness.start_ticks)
-
-    # ------------------------------------------------------------------ look-only recovery
-
-    # @beacon[
-    #   id=msg@MailWorker.look,
-    #   slice_labels=opc-mail,opc-engine,
-    #   kind=ast,
-    #   comment=Read one exact native receipt outside locks and settle delivery plus declared Desk and ingress mirrors atomically, with consumption-only looks never reopening an item. Only proved once-per-id OpenCode absence may retake the same id under a fresh write mark; Claude and Neon remain look-only. Preserve cutover fencing, backoff and unresolved notices.,
-    # ]
-    def look(self, attempt_row: Mapping[str, Any], now: float | None = None) -> dict:
-        """Reconcile one attempt's native record; never resend Claude/Neon on absent evidence."""
-        ts = float(self.clock()) if now is None else float(now)
-        if self.mail.cutover_in_progress():
-            return {"outcome": "fenced", "reason": "cutover_in_progress"}
-        attempt_rows = self.store.read("SELECT * FROM msg_attempts WHERE id = ?", (attempt_row["id"],))
-        msg_rows = self.store.read("SELECT * FROM msg_messages WHERE id = ?", (attempt_row["message"],))
-        if not attempt_rows or not msg_rows:
-            return {"outcome": "missing"}
-        attempt, msg = dict(attempt_rows[0]), dict(msg_rows[0])
-        use_desk = self.mail.desk_mirror is not None and str(msg["key"]).startswith("desk:")
-        use_seats = self.mail.seats_mirror is not None and msg["recipient"] == "role:inbox"
-        try:
-            native = self.door.look(attempt["session"], attempt["native_message_id"])
-        except Exception:  # noqa: BLE001 — an unreadable record advances the backoff, never a resend
-            with self.store.write("msg") as tx:
-                tx.execute("UPDATE msg_attempts SET next_look_at = ?, version = version + 1 "
-                           "WHERE id = ? AND state IN ('uncertain', 'admitted')",
-                           (ts + _next_backoff_s(attempt, ts), attempt["id"]))
-            return {"outcome": "look_error"}
-        ended = False
-        if self.mail.meta is not None:
-            try:
-                ended = getattr(
-                    self.mail.meta.session(attempt["session"], index_only=True), "lifecycle_state", None) == "ended"
-            except Exception:  # noqa: BLE001 — an unreadable destination is not an ended one
-                ended = False
-        if native is not None and native.state in ("delivered", "admitted", "pending"):
-            c_state = (native.consumed_state if native.consumed_state in ("consumed", "not_consumed", "unknown")
-                       else "unknown")
-            next_look = None if (c_state == "consumed" or ended) else ts + _next_backoff_s(attempt, ts)
-            with self._outcome_tx(use_desk, use_seats) as tx:
-                cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
-                cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
-                if cur_a is None or cur_a["state"] not in ("uncertain", "admitted"):
-                    return {"outcome": "stale"}
-                cur_a, cur_m = dict(cur_a), dict(cur_m)
-                scope = cur_m["delivered_scope"] or cur_m["recipient"]
-                tx.execute(
-                    "UPDATE msg_attempts SET state = 'admitted', admitted_at = COALESCE(admitted_at, ?), "
-                    "consumed_at = CASE WHEN ? = 'consumed' THEN COALESCE(consumed_at, ?) ELSE consumed_at END, "
-                    "next_look_at = ?, evidence = COALESCE(?, evidence), version = version + 1 "
-                    "WHERE id = ? AND version = ?",
-                    (ts, c_state, ts, next_look, None, cur_a["id"], cur_a["version"]))
-                tx.execute(
-                    "UPDATE msg_messages SET state = 'delivered', "
-                    "delivered_at = COALESCE(delivered_at, ?), settled_at = COALESCE(settled_at, ?), "
-                    "delivered_to = COALESCE(delivered_to, ?), delivered_scope = COALESCE(delivered_scope, ?), "
-                    "delivered_tenure = COALESCE(delivered_tenure, ?), "
-                    "native_message_id = COALESCE(native_message_id, ?), consumed_state = ?, "
-                    "consumed_at = CASE WHEN ? = 'consumed' THEN COALESCE(consumed_at, ?) ELSE consumed_at END, "
-                    "waiting_for = NULL, version = version + 1 "
-                    "WHERE id = ? AND state IN ('uncertain', 'delivering', 'delivered')",
-                    (ts, ts, cur_a["session"], scope, cur_a["tenure"], cur_a["native_message_id"],
-                     c_state, c_state, ts, cur_m["id"]))
-                for note_id in json.loads(cur_a["carried_note_ids"] or "[]"):
-                    tx.execute(
-                        "UPDATE msg_messages SET state = 'delivered', "
-                        "delivered_at = COALESCE(delivered_at, ?), settled_at = COALESCE(settled_at, ?), "
-                        "delivered_to = COALESCE(delivered_to, ?), delivered_scope = COALESCE(delivered_scope, ?), "
-                        "delivered_tenure = COALESCE(delivered_tenure, ?), delivered_via = ?, "
-                        "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'pending'",
-                        (ts, ts, cur_a["session"], scope, cur_a["tenure"], cur_m["id"], int(note_id)))
-                transitioned = cur_m["state"] != "delivered"
-                consumed_changed = cur_m["consumed_state"] != c_state
-                updated_msg = dict(tx.execute(
-                    "SELECT * FROM msg_messages WHERE id = ?", (cur_m["id"],)).fetchone())
-                updated_attempt = dict(tx.execute(
-                    "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
-                if (transitioned or consumed_changed) and use_desk:
-                    self.mail.desk_mirror(tx, updated_msg, updated_attempt)
-                if use_seats:
-                    self.mail.seats_mirror(tx, updated_msg, updated_attempt)
-                if transitioned:
-                    tx.event("mail.delivered", at=ts, program=cur_m["program"], session=cur_a["session"],
-                             subject=f"M-{cur_m['id']}", module="msg", attempt_id=cur_a["id"],
-                             consumed_state=c_state)
-            return {"outcome": "admitted", "consumed_state": c_state}
-        if (native is None and attempt["state"] == "uncertain"
-                and self.door.once_per_id(attempt["session"]) is True
-                and int(msg["legacy"]) == 0 and msg["state"] == "uncertain"):
-            outcome = self._retake_opencode(attempt, msg, ts, ended)
-            if outcome is not None:
-                return outcome
-        unknown_since = float(attempt["unknown_since"] or attempt["taken_at"])
-        next_look = None if ended else ts + _next_backoff_s(attempt, ts)
-        with self.store.write("msg") as tx:
-            tx.execute("UPDATE msg_attempts SET next_look_at = ?, version = version + 1 "
-                       "WHERE id = ? AND state IN ('uncertain', 'admitted')", (next_look, attempt["id"]))
-        if attempt["state"] == "uncertain" and (ended or (ts - unknown_since) >= UNCERTAIN_SURFACE_S):
-            try:
-                self.mail.send(
-                    key=f"uncertain-unresolved:M-{msg['id']}", kind="notice", when="now", sender="engine",
-                    recipient=msg["sender"],
-                    body=(f"Message M-{msg['id']} delivery to {attempt['session']} remains uncertain "
-                          f"(native id {attempt['native_message_id']})."),
-                    authority="system", sender_actor="engine", sender_class="system",
-                    author_kind="system_notice", program=msg["program"],
-                )
-            except InvalidRecipient:
-                pass
-        return {"outcome": "still_uncertain"}
-
-    # ------------------------------------------------------------------ one pass
-
-    def _retake_opencode(self, attempt: Mapping[str, Any], msg: Mapping[str, Any], ts: float,
-                         ended: bool) -> dict | None:
-        """Re-take one uncertain OpenCode attempt under the SAME native id in ONE ``BEGIN IMMEDIATE``.
-
-        The live holder, tenure, leg, message state and validity are re-verified inside the transaction and the fresh
-        write mark is stamped in that same transaction, so a superseded retry changes nothing (look-only
-        ``uncertain``) and a real ``SIGKILL`` right after the commit leaves ``write_started_at`` set — ``Mail.step``
-        then classifies ``uncertain``, never ``abandoned``/``pending``. The prepared send runs outside every
-        transaction, and a pre-input refusal returns the pair to ``uncertain`` rather than ``pending``."""
-        with self.store.write("msg") as tx:
-            cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
-            cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
-            if cur_a is None or cur_m is None:
-                return None
-            cur_a, cur_m = dict(cur_a), dict(cur_m)
-            if (cur_a["state"] != "uncertain" or cur_m["state"] != "uncertain"
-                    or int(cur_m["legacy"]) != 0):
-                return None
-            other = tx.execute(
-                "SELECT 1 FROM msg_attempts WHERE session = ? AND state = 'sending' LIMIT 1",
-                (cur_a["session"],)).fetchone()
-            if other:
-                return None
-            resolved, _, _ = self._resolve_target(cur_m)
-            if not (not ended and resolved.status == ResolveStatus.LIVE
-                    and resolved.session == cur_a["session"]
-                    and resolved.holder_state != "ended"):
-                return None
-            scope, cur_tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
-            if cur_a["tenure"] is not None and cur_tenure != cur_a["tenure"]:
-                return None
-            if resolved.kind == "socket" and resolved.leg_id != cur_a["target_leg"]:
-                return None
-            if self._check_validity(cur_m, ts, resolved=resolved)[0] != "ok":
-                return None
-            changed = tx.execute(
-                "UPDATE msg_attempts SET state = 'sending', worker_boot_id = ?, worker_pid = ?, "
-                "worker_start_ticks = ?, worker_unit = ?, taken_at = ?, write_started_at = ?, "
-                "next_look_at = NULL, version = version + 1 "
-                "WHERE id = ? AND state = 'uncertain' AND version = ?",
-                (self.witness.boot_id, self.witness.pid, self.witness.start_ticks, self.witness.unit,
-                 ts, ts, cur_a["id"], cur_a["version"])).rowcount
-            if changed != 1:
-                return None
-            tx.execute("UPDATE msg_messages SET state = 'delivering', version = version + 1 "
-                       "WHERE id = ? AND state = 'uncertain'", (cur_m["id"],))
-            retaken = dict(tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
-        return self._send_and_settle(retaken, cur_m, scope, cur_tenure, resumed=False, skip=self._busy_skip,
-                                     retry=True)
-
-    def run_once(self, now: float | None = None) -> dict:
-        """One bounded pass: due looks, then eligible takes/deliveries sharing one busy-skip set."""
-        ts = float(self.clock()) if now is None else float(now)
-        if self.mail.cutover_in_progress():
-            return {"runtime": self.runtime, "looked": 0, "taken": 0, "delivered": 0, "refused": 0,
-                    "uncertain": 0, "abandoned": 0, "fenced": "cutover_in_progress"}
-        busy_skip: set[tuple[str, str]] = set()
-        looked = 0
-        for row in self.store.read(
-                "SELECT * FROM msg_attempts WHERE adapter = ? AND next_look_at IS NOT NULL "
-                "AND next_look_at <= ? ORDER BY next_look_at ASC, id ASC LIMIT ?",
-                (self.runtime, ts, LOOK_PAGE)):
-            self.look(dict(row), now=ts)
-            looked += 1
-        taken = delivered = refused = uncertain = abandoned = 0
-        examined: set[int] = set()
-        for _ in range(MAX_TAKES):
-            attempt = self.take(now=ts, busy_skip=busy_skip, seen=examined)
-            if attempt is None:
-                break
-            taken += 1
-            outcome = self.deliver(attempt, now=ts, busy_skip=busy_skip)
-            name = outcome.get("outcome")
-            if name == "delivered":
-                delivered += 1
-            elif name == "refused":
-                refused += 1
-            elif name == "uncertain":
-                uncertain += 1
-            elif name == "abandoned":
-                abandoned += 1
-        return {"runtime": self.runtime, "looked": looked, "taken": taken, "delivered": delivered,
-                "refused": refused, "uncertain": uncertain, "abandoned": abandoned}
+    def settle_one(self, message_id: int | str, **kwargs: Any) -> dict[str, Any]:
+        kwargs.setdefault("clock", self.clock)
+        return settle_one(self.store, message_id, **kwargs)

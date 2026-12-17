@@ -88,6 +88,9 @@ CREATE INDEX mark_history_op ON mark_history(entity_kind,entity_id,operation_id)
 
 def scenario(tmp_path, monkeypatch, *, migrated=True):
     """Private ext4 database and settings; no live host, Library, or runtime."""
+    from engine.mark import schema as mark_schema
+    from engine.purge import schema as purge_schema
+    from engine.state import schema as state_schema
     from engine.store import Store
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
@@ -105,13 +108,17 @@ def scenario(tmp_path, monkeypatch, *, migrated=True):
     }.items():
         monkeypatch.setenv(key, str(value))
     path = engine_dir / "engine.sqlite3"
-    with Store.open(path):
-        pass
+    with Store.open(path, create=True) as store:
+        state_schema.ensure(store)
+        purge_schema.ensure(store)
+        mark_schema.ensure(store)
+    del migrated
     with sqlite3.connect(path) as db:
-        db.executescript(SCENARIO_DDL)
-        if migrated:
-            db.execute("INSERT INTO mark_meta VALUES ('migrated_at',?,?)", (str(T0), T0))
-        db.execute("INSERT INTO mark_meta VALUES ('view_roots_limit','30',?)", (T0,))
+        db.execute(
+            "INSERT INTO mark_meta(key,value,updated_at) VALUES ('view_roots_limit','30',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (T0,),
+        )
     import oc_history_settings
     return path, oc_history_settings.load()
 
@@ -159,15 +166,15 @@ def sql_rows(path, sql, args=()):
 def production(tmp_path, *, migrated=True):
     from engine.mark import MarkStore
     from engine.mark import schema
+    from engine.purge import schema as purge_schema
+    from engine.state import schema as state_schema
     from engine.store import Store
-    with Store.open(tmp_path / "engine.sqlite3") as store:
+    del migrated
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
+        state_schema.ensure(store)
+        purge_schema.ensure(store)
         schema.ensure(store)
         marks = MarkStore(store, clock=lambda: T0)
-        if migrated:
-            # This is explicit fixture admission, not a production bypass.
-            with store.write("mark") as tx:
-                tx.execute("INSERT INTO mark_meta(key,value,updated_at) VALUES ('migrated_at',?,?) "
-                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(T0), T0))
         yield store, marks
 
 
@@ -212,27 +219,21 @@ def test_schema_tables_constraints_and_authorizer(tmp_path):
         for statement, args in invalid:
             with pytest.raises(sqlite3.IntegrityError), store.write("mark") as tx:
                 tx.execute(statement, args)
-        # Real foreign module tables, admitted by their own owner.
-        store.schema("meta.w5a_probe", ("CREATE TABLE IF NOT EXISTS meta_sessions(id TEXT PRIMARY KEY)",))
-        store.schema("seats.w5a_probe", ("CREATE TABLE seats_w5a_probe(id TEXT PRIMARY KEY)",))
-        for table in ("meta_sessions", "seats_w5a_probe"):
+        # Real foreign module tables (sessions and programs from state), admitted by their owner.
+        for sql in (
+            "INSERT INTO sessions(id, engine, role, covered_seq, close_on_done, started_at) VALUES ('ses_forbid','opencode','worker',0,0,0.0)",
+            "DELETE FROM programs",
+        ):
             with pytest.raises(WriteRefused), store.write("mark") as tx:
-                tx.execute(f"INSERT INTO {table}(id) VALUES ('forbidden')")
-        assert not store.read("SELECT * FROM seats_w5a_probe")
-        assert not store.read("SELECT * FROM meta_sessions")
+                tx.execute(sql)
+        assert not store.read("SELECT * FROM sessions")
+        assert not store.read("SELECT * FROM programs")
 
 
 def test_marks_cas_keep_tag_cascade_views_and_zero_bare_uuids(tmp_path):
-    from engine.mark import (MarkAddressError, MarkConflictError, MarkMigrationPendingError,
-                             MarkNotFoundError)
+    from engine.mark import MarkAddressError, MarkConflictError, MarkNotFoundError
     from engine.mark.addresses import to_canonical, to_wire, round_reads_range
-    with production(tmp_path, migrated=False) as (store, marks):
-        with pytest.raises(MarkMigrationPendingError):
-            marks.set_mark(PROGRAM, "star")
-        with pytest.raises(MarkMigrationPendingError):
-            marks.require_migrated()
-        with store.write("mark") as tx:
-            tx.execute("INSERT INTO mark_meta VALUES ('migrated_at',?,?)", (str(T0), T0))
+    with production(tmp_path) as (store, marks):
         for subject in ("session:" + UUID, "turn:" + UUID + "@msg_1"):
             with pytest.raises(MarkAddressError):
                 marks.set_mark(subject, "star")
@@ -277,12 +278,19 @@ def test_marks_cas_keep_tag_cascade_views_and_zero_bare_uuids(tmp_path):
         assert dump_mark_tables(store) == before
         assert marks.open_view("node", "[ap:9VKC60]", render_spec={"node": "[ap:9VKC60]"}).view_id == view.view_id
         assert len(store.read("SELECT * FROM mark_views")) == 1
-        for wire in ("program:W5AP01", "session:claude:" + CC, "session:antigravity:" + AGY,
-                     "session:opencode:" + OC, "session:claude:" + CC + "/agent-a1bc_2",
-                     "item:claude:" + CC + "@msg_1/toolu_1", "item:antigravity:" + AGY + "@msg_2",
-                     "item:opencode:" + OC + "@msg_3/call_1",
-                     "view:" + view.view_id, "model:openai/gpt-6.1-sol"):
-            assert to_wire(to_canonical(wire)) == wire
+        for wire, eng in (
+            ("program:W5AP01", None),
+            ("session:claude:" + CC, "claude"),
+            ("session:antigravity:" + AGY, "antigravity"),
+            ("session:opencode:" + OC, "opencode"),
+            ("session:claude:" + CC + "/agent-a1bc_2", "claude"),
+            ("item:claude:" + CC + "@msg_1/toolu_1", "claude"),
+            ("item:antigravity:" + AGY + "@msg_2", "antigravity"),
+            ("item:opencode:" + OC + "@msg_3/call_1", "opencode"),
+            ("view:" + view.view_id, None),
+            ("model:openai/gpt-6.1-sol", None),
+        ):
+            assert to_wire(to_canonical(wire), engine=eng) == wire
         assert round_reads_range(CC) == ("turn:" + CC + "@", "turn:" + CC + "A")
 
 

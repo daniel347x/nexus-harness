@@ -1,0 +1,55 @@
+"""Kept `operations` Store module (F8, Unit 8 O0, Design §5.1 & §11.5)."""
+from __future__ import annotations
+
+from .fillers import build_f8_fillers, read_halt_recovery_preflight
+from .schema import OPERATIONS_SCHEMA, SCHEMA_NAME, ensure
+from .store import (
+    STANDING_STAND_DOWN_SEATS,
+    VALID_DELETE_GUARD_MODES,
+    cancel_opencode_restart_request,
+    cancel_unrunnable_waiting_restart_requests,
+    claim_ready_opencode_restart_cohort,
+    clear_program_wait,
+    create_opencode_restart_request,
+    finish_opencode_restart_run,
+    issue_first_backup_deadline,
+    mark_interrupted_opencode_restart_runs,
+    record_halt_recovery_session,
+    record_program_archive,
+    record_standing_stand_down,
+    recover_opencode_restart_run,
+    renew_backup_deadline,
+    set_archive_target,
+    set_delete_guard_mode,
+    set_program_wait,
+    stand_down_standing_seat,
+    stand_down_write_modules,
+)
+
+__all__ = [
+    "OPERATIONS_SCHEMA",
+    "SCHEMA_NAME",
+    "STANDING_STAND_DOWN_SEATS",
+    "VALID_DELETE_GUARD_MODES",
+    "build_f8_fillers",
+    "cancel_opencode_restart_request",
+    "cancel_unrunnable_waiting_restart_requests",
+    "claim_ready_opencode_restart_cohort",
+    "clear_program_wait",
+    "create_opencode_restart_request",
+    "ensure",
+    "finish_opencode_restart_run",
+    "issue_first_backup_deadline",
+    "mark_interrupted_opencode_restart_runs",
+    "read_halt_recovery_preflight",
+    "record_halt_recovery_session",
+    "record_program_archive",
+    "record_standing_stand_down",
+    "recover_opencode_restart_run",
+    "renew_backup_deadline",
+    "set_archive_target",
+    "set_delete_guard_mode",
+    "set_program_wait",
+    "stand_down_standing_seat",
+    "stand_down_write_modules",
+]

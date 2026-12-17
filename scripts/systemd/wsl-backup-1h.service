@@ -11,7 +11,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # Group G every hour; then the Library job only when today's set is missing (a 05:15 run refused inside SyncBack's
 # 08:45-09:15 window, or a missed day), never inside that window.
 ExecStart=/bin/bash "@OC_SH@" backup run --tier 1h --library-catch-up
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run deadline basis: 90 healthy runs, longest 811.6 s (2026-12-12 11:05 UTC); twice 1623 s < 3600 s floor; measured 2026-12-14; Dan [ap:ERSQ0A].
 TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full

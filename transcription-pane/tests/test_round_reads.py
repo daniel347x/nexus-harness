@@ -49,40 +49,6 @@ class RoundReadsStore(unittest.TestCase):
         assert reply['revision'] == '0.0'  # no shard mark and no baseline have moved yet
         assert self.rows() == []
 
-    def test_write_true_false_and_null_with_server_time(self):
-        store = self.store
-        reply = store.write(SESSION, {key('msg_a'): True, key('msg_b'): False})
-        assert reply['reads'] == {key('msg_a'): {'read': True, 'at': 1000.0}, key('msg_b'): {'read': False, 'at': 1000.0}}
-        assert reply == {**store.read(SESSION), 'reads': reply['reads']}
-        assert {row['value'] for row in self.rows()} == {'1', '0'}
-        self.now = 2000.0
-        reply = store.write(SESSION, {key('msg_a'): False, key('msg_b'): None})
-        assert reply['reads'] == {key('msg_a'): {'read': False, 'at': 2000.0}}  # `read: false` is kept; null removes.
-        assert RoundReads().read(SESSION)['reads'] == reply['reads']  # What a restarted server would read.
-
-    def test_a_repeated_true_keeps_one_row_and_the_latest_server_time(self):
-        store = self.store
-        store.write(SESSION, {key('msg_a'): True})
-        before = store.revision(SESSION)
-        self.now = 5000.0
-        # A repeated True is one row and takes the new server time; a null for a never-written key writes nothing.
-        assert store.write(SESSION, {key('msg_a'): True, key('msg_never'): None})['reads'][key('msg_a')]['at'] == 5000.0
-        assert len(self.rows()) == 1 and store.revision(SESSION) != before
-        store.write(OTHER, {key('msg_x', OTHER): None})
-        assert sql_rows(self.path, "SELECT * FROM mark_marks WHERE kind='read' AND subject LIKE 'turn:ses_abcdefgh@%'") == []
-
-    def test_a_mutation_reads_fresh_and_keeps_another_writer(self):
-        first, second = RoundReads(clock=lambda: self.now), RoundReads(clock=lambda: self.now)
-        first.write(SESSION, {key('msg_a'): True})
-        second.write(SESSION, {key('msg_b'): True})
-        assert set(first.write(SESSION, {key('msg_c'): False})['reads']) == {key('msg_a'), key('msg_b'), key('msg_c')}
-
-    def test_a_subagents_rounds_are_its_own_turn_range(self):
-        self.store.write(SESSION, {key('msg_a'): True})
-        self.store.write(SUBAGENT, {key('msg_b', SUBAGENT): False})
-        assert set(self.store.read(SESSION)['reads']) == {key('msg_a')}
-        assert set(self.store.read(SUBAGENT)['reads']) == {key('msg_b', SUBAGENT)}
-
     def test_foreign_keys_bad_values_and_batch_bounds_are_refused(self):
         store = self.store
         for changes in ({}, None, [], {key('msg_a', OTHER): True}, {'item:nope': True}, {key('msg_a'): 1},

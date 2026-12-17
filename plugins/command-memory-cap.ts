@@ -8,9 +8,9 @@ const capNativeNames = new Set(MEMORY_CAP.native_names)
 
 // @beacon[
 //   id=oc-memory-cap@setupCommandMemoryCap,
-//   slice_labels=opc-basic,opc-proxy-plugins,
+//   slice_labels=opc-basic,opc-proxy-plugins,opc-runtime-code,
 //   kind=ast,
-//   comment=Selects the installed same-dialect shim (its path and native shell names from config/command_memory_cap.json) before the local shell spawn. The shell tool stamps the exact session ID after the hook. The original command and permission parser dialect are unchanged.,
+//   comment=OpenCode shell create.before hook loading config/command_memory_cap.json: verifies the installed shim is executable (propagating access errors visibly with zero bare catch), points event.shell at the shim, sets OC_MEMORY_REAL_SHELL and deletes OC_MEMORY_CLAUDE_ID.,
 // ]
 export async function setupCommandMemoryCap(ctx: any, install = MEMORY_CAP.install_path) {
   if (process.platform !== "linux" || ctx.location?.workspaceID !== undefined) return
@@ -19,11 +19,7 @@ export async function setupCommandMemoryCap(ctx: any, install = MEMORY_CAP.insta
     const name = basename(original).toLowerCase()
     const shim = join(install, capNativeNames.has(name) ? name : "shell")
     if (shim === original) return
-    try {
-      accessSync(shim, constants.X_OK)
-    } catch {
-      return // an uninstalled cap must never make the native shell unspawnable
-    }
+    accessSync(shim, constants.X_OK)
     event.env.OC_MEMORY_REAL_SHELL = original
     delete event.env.OC_MEMORY_CLAUDE_ID
     event.shell = shim

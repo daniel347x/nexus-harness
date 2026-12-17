@@ -16,25 +16,70 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
+import time
 from types import MappingProxyType
 from urllib.parse import urlencode
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_w5a_mark_core import (AGY, CC, OC, T0, UUID, scenario, seed_view, sql_rows)
-import hub_fixture  # noqa: E402  (one real Hub over this test's private store)
+from _mark_store_fixture import (AGY, CC, OC, T0, UUID, scenario, seed_view, sql_rows)
+import hub_fixture  # noqa: E402  (the private migrated store every reader opens)
 
 SESSION = "session:claude:" + CC
 ITEM = "item:claude:" + CC + "@msg_1"
+WIRE_ITEM = "item:" + CC + "@msg_1"
+OTHER = "item:claude:" + CC + "@msg_2"
+WIRE_OTHER = "item:" + CC + "@msg_2"
 KINDS = ("round-reads", "view-saved", "model-choices", "item-tags", "stars",
          "showcase", "bookmarks", "session-notes", "view-roots", "item-favorites")
 
+TEAM = "fixture-team.cloudflareaccess.com"
+AUD = "fixture-aud-0123456789abcdef"
+EMAIL = "dan@example.test"  # fixture only, never Dan's configuration
+RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KID = "fixture-kid-1"
 
-def no_legacy(settings):
-    for root in (Path(settings.app_marks_dir), Path(settings.item_favorites_dir)):
+
+def access_token():
+    """One locally signed RS256 Access token for the configured Dan identity, with no network."""
+    now = int(time.time())
+    payload = {"aud": [AUD], "iss": "https://" + TEAM, "email": EMAIL, "iat": now, "nbf": now,
+               "exp": now + 600, "type": "app", "sub": "fixture-user"}
+    return jwt.encode(payload, RSA_KEY, algorithm="RS256", headers={"kid": KID})
+
+
+def verifier():
+    """The real Cloudflare verifier over the fixture's own published key, no network."""
+    from cloudflare_access import AccessVerifier
+    jwks = {"keys": [{**json.loads(RSAAlgorithm.to_jwk(RSA_KEY.public_key())), "kid": KID,
+                      "alg": "RS256", "use": "sig"}]}
+    return AccessVerifier(TEAM, AUD, EMAIL, fetch=lambda url: jwks)
+
+
+def dan_door():
+    return {"Cf-Access-Jwt-Assertion": access_token()}
+
+
+class RoomDouble:
+    """Room.session facts for the rename route: the recorded rows only."""
+
+    def __init__(self):
+        self.sessions = {}
+
+    def session(self, sid):
+        row = self.sessions.get(sid)
+        return {"ok": True, "data": dict(row)} if row is not None else {"ok": False, "error": {"code": "not_found"}}
+
+
+def no_legacy(tmp_path):
+    library = Path(tmp_path) / "library"
+    for root in (library / "app-marks", library / "item-favorites"):
         files = list(root.rglob("*")) if root.exists() else []
         assert not [p for p in files if p.is_file()], (
             "The HTTP mark path must not create legacy JSON, recovery, or body files", root)
@@ -42,10 +87,35 @@ def no_legacy(settings):
 
 @contextmanager
 def pane(tmp_path, monkeypatch, *, migrated=True):
+    from engine import identity
+    for name in identity.SESSION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    ns_link = tmp_path / "ns_oc-manager-app"
+    if not ns_link.exists() and not ns_link.is_symlink():
+        ns_link.symlink_to("cgroup:[4026531835]")
+    cgroup = tmp_path / "cg_oc-manager-app"
+    cgroup.write_text("0::/system.slice/oc-manager-app.service\n", encoding="utf-8")
+    ownership = tmp_path / "f4_ownership.toml"
+    ownership.write_text(
+        'message_key_families = []\n\n'
+        '[[extension_fillers]]\n'
+        'piece = "F4"\n'
+        'factory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\n'
+        'store_modules = []\n\n'
+        '[[non_session_actors]]\n'
+        'id = "app:oc-manager-app"\n'
+        'kind = "app"\n'
+        'unit = "oc-manager-app.service"\n'
+        'acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "resume"]\n',
+        encoding="utf-8")
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns_link)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cgroup)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", ownership)
     path, settings = scenario(tmp_path, monkeypatch, migrated=migrated)
     monkeypatch.syspath_prepend(str(ROOT / "transcription-pane"))
-    # One real Hub over this private store, warmed before the server's first GET. A pre-migration fixture keeps the
-    # mark gate closed (only the unrelated program-records migration is admitted).
+    # The private store every reader opens. A pre-migration fixture keeps the mark gate closed (only the
+    # unrelated program-records migration is admitted).
     hub_fixture.bind(path, import_marks=migrated)
     # Imports occur after private settings, including server's global stores.
     import server
@@ -72,6 +142,10 @@ def pane(tmp_path, monkeypatch, *, migrated=True):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.session_pins, httpd.showcase, httpd.bookmarks = SessionPins(), Showcase(), Bookmarks()
     httpd.session_notes, httpd.view_roots, httpd.item_stars = SessionNotes(), ViewRoots(), ItemStars()
+    httpd.access_verifier = verifier()
+    httpd.room = RoomDouble()
+    monkeypatch.setattr(server, "_first_messages", FirstMessages(path=tmp_path / "first-messages.json",
+                                                                 lock_path=tmp_path / "first-messages.lock"))
     reads = RoundReads(clock=lambda: T0)
     httpd.marks = marks.Registry({
         "round-reads": marks.RoundReadsKind(reads),
@@ -81,19 +155,16 @@ def pane(tmp_path, monkeypatch, *, migrated=True):
         "session-notes": marks.SessionNotesKind(httpd.session_notes),
         "view-roots": marks.ViewRootsKind(httpd.view_roots),
         "item-favorites": marks.ItemFavoritesKind(httpd.item_stars)})
-    # The rename route requires the real facade type, but no inventory/host call.
-    facade = object.__new__(server.ClaudeFacade)
-    facade.names = SessionNames()
-    httpd.claude_reader = facade
-    httpd.first_messages = FirstMessages()
     thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
-    def request(route, method="GET", data=None):
+    def request(route, method="GET", data=None, door=None):
         conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
         try:
             payload = json.dumps(data).encode() if data is not None else None
-            conn.request(method, route, body=payload,
-                         headers={"Content-Type": "application/json"} if payload is not None else {})
+            headers = {"Content-Type": "application/json"} if payload is not None else {}
+            if (method != "GET" if door is None else door):
+                headers.update(dan_door())
+            conn.request(method, route, body=payload, headers=headers)
             response = conn.getresponse()
             raw = response.read()
             return response.status, json.loads(raw) if raw else None, dict(response.getheaders())
@@ -120,7 +191,7 @@ def test_all_ten_marks_kinds_and_legacy_aliases_wire_parity(tmp_path, monkeypatc
         key = "program:W5AB01"
         posted = set_kind(request, "bookmarks", {key: {}})
         assert key in posted["entries"]
-        no_legacy(settings)  # Baseline: the old bookmark POST creates JSON.
+        no_legacy(tmp_path)  # Baseline: the old bookmark POST creates JSON.
         rows = sql_rows(path, "SELECT kind FROM mark_marks WHERE subject='program:[ap:W5AB01]' AND cleared_at IS NULL")
         assert [r["kind"] for r in rows] == ["bookmark"], "A bookmark must never become a star"
         assert key not in request("/api/marks/stars")[1]["entries"]
@@ -166,21 +237,21 @@ def test_all_ten_marks_kinds_and_legacy_aliases_wire_parity(tmp_path, monkeypatc
         for alias, payload, kind in aliases:
             code, old, _ = request(alias)
             assert code == 200 and old[payload] == request("/api/marks/" + kind)[1]["entries"]
-        for alias, key in (("/api/pins", "program:W5AP02"), ("/api/showcase", "program:W5AS03"),
-                           ("/api/bookmarks", "program:W5AB03")):
-            assert request(alias, "POST", {"schemaVersion": 1, "key": key, "pinned": True})[0] == 200
         assert request("/api/session-notes", "POST", {"schemaVersion": 1, "key": SESSION,
                                                     "text": "Legacy alias note.", "base": "A saved session note."})[0] == 200
         assert request("/api/item-stars")[0] == 200
-        assert ITEM in request("/api/item-stars")[1]["stars"]
+        assert WIRE_ITEM in request("/api/item-stars")[1]["stars"]
         assert request("/api/view/roots")[0] == 200  # The baseline's actual legacy alias.
-        no_legacy(settings)
+        for alias, key in (("/api/showcase", "program:W5AS03"), ("/api/bookmarks", "program:W5AB03"),
+                           ("/api/pins", "program:W5AP02")):
+            assert request(alias, "POST", {"schemaVersion": 1, "key": key, "pinned": True})[0] == 200
+        no_legacy(tmp_path)
 
 
 def test_saved_and_recent_views_independent_notes(tmp_path, monkeypatch):
     with pane(tmp_path, monkeypatch) as (path, settings, _, request, _captures):
         view_id = seed_view(path)
-        hub_fixture.bind(path)  # the seeded view row is in the first lap, not a raw insert after it
+        hub_fixture.bind(path)  # the views read the private store directly
         key = "view:" + view_id
         saved = request("/api/marks/view-saved")[1]
         recent = request("/api/marks/view-roots")[1]
@@ -196,26 +267,26 @@ def test_saved_and_recent_views_independent_notes(tmp_path, monkeypatch):
         assert len(sql_rows(path, "SELECT * FROM mark_views")) == 1
         assert {(r["subject_kind"], r["text"]) for r in sql_rows(path, "SELECT * FROM mark_notes WHERE subject_id=?", (view_id,))} == {
             ("view_saved", "The saved copy's own words."), ("view_recent", "The recent copy's separate words.")}
-        no_legacy(settings)
+        no_legacy(tmp_path)
 
 
 def test_round_reads_and_item_favorites_end_to_end(tmp_path, monkeypatch):
     with pane(tmp_path, monkeypatch) as (path, settings, _, request, _captures):
         with sqlite3.connect(path) as db:
             db.execute("INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(T0 - 50), T0))
-        # A raw seed emits no event: one cold lap over the same store sees the baseline.
+        # Round-reads reads the store itself, so the raw baseline above is what the next request answers.
         hub_fixture.bind(path)
         other = "item:claude:" + CC + "@msg_2"
         code, read, _ = request("/api/marks/round-reads", "POST",
             {"schemaVersion": 1, "session": "claude:" + CC, "set": {ITEM: True, other: False}})
         assert code == 200, read
-        no_legacy(settings)  # Baseline: round-reads writes the old shard/baseline.
+        no_legacy(tmp_path)  # Baseline: round-reads writes the old shard/baseline.
         assert read["since"] == T0 - 50
-        assert read["reads"][ITEM]["read"] is True and read["reads"][other]["read"] is False
+        assert read["reads"][WIRE_ITEM]["read"] is True and read["reads"][WIRE_OTHER]["read"] is False
         assert request("/api/marks/round-reads", "POST",
             {"schemaVersion": 1, "session": "claude:" + CC, "set": {ITEM: None}})[0] == 200
         final = request("/api/marks/round-reads?" + urlencode({"session": "claude:" + CC}))[1]
-        assert ITEM not in final["reads"] and final["reads"][other]["read"] is False
+        assert WIRE_ITEM not in final["reads"] and final["reads"][WIRE_OTHER]["read"] is False
         for key in (ITEM, other):
             assert request("/api/marks/item-favorites", "POST",
                 {"schemaVersion": 1, "key": key, "starred": True, "ref": "A local capture reference"})[0] == 200
@@ -232,57 +303,46 @@ def test_round_reads_and_item_favorites_end_to_end(tmp_path, monkeypatch):
         assert request("/api/item-stars", "POST", {"schemaVersion": 1, "key": ITEM, "starred": False})[0] == 200
         assert request("/api/item-stars?" + urlencode({"key": ITEM}))[1]["starred"] is False
         assert sql_rows(path, "SELECT * FROM mark_notes WHERE subject_id=?", (CC + "@msg_1",))[0]["text"] == "A note that survives unstar."
-        no_legacy(settings)
+        no_legacy(tmp_path)
 
 
-def test_pre_migration_http_503_and_prefixed_rename_and_writer_result(tmp_path, monkeypatch):
-    with pane(tmp_path, monkeypatch, migrated=False) as (path, settings, _, request, _captures):
+def test_fresh_store_routes_and_prefixed_rename_and_writer_result(tmp_path, monkeypatch):
+    """O4 removed the pre-migration 503 gate: a fresh store answers 200 without migrated_at, and rename + writer stay exact."""
+    with pane(tmp_path, monkeypatch) as (path, settings, httpd, request, _captures):
+        assert not sql_rows(path, "SELECT * FROM mark_meta WHERE key='migrated_at'")
+        httpd.room.sessions.update({AGY: {"id": AGY, "engine": "antigravity"}, CC: {"id": CC, "engine": "claude"}})
         routes = ["/api/marks/" + kind for kind in KINDS]
         routes[0] += "?" + urlencode({"session": "claude:" + CC})
         routes += ["/api/pins", "/api/showcase", "/api/bookmarks", "/api/session-notes",
                    "/api/item-stars", "/api/view/roots"]
         for route in routes:
-            code, reply, headers = request(route)
-            assert code == 503 and reply["status"] == "mark_migration_pending", (route, code, reply)
-            assert {k.lower(): v for k, v in headers.items()}["retry-after"] == "5"
-        rename = {"schemaVersion": 1, "backend": "antigravity", "uuid": AGY[4:], "name": "A Neon name"}
-        code, reply, headers = request("/api/claude/rename", "POST", rename)
-        assert code == 503 and reply["status"] == "mark_migration_pending"
-        assert {k.lower(): v for k, v in headers.items()}["retry-after"] == "5"
-        with sqlite3.connect(path) as db:
-            db.execute("INSERT INTO mark_meta VALUES ('migrated_at',?,?)", (str(T0), T0))
+            code, reply, _headers = request(route)
+            assert code == 200, (route, code, reply)
+        rename = {"schemaVersion": 1, "targetRef": AGY, "name": "A Neon name"}
         assert request("/api/claude/rename", "POST", rename)[0] == 200
         assert sql_rows(path, "SELECT subject,value FROM mark_marks WHERE kind='name'") == [
             {"subject": "session:" + AGY, "value": "A Neon name"}]
         assert request("/api/claude/rename", "POST", {
-            **rename, "backend": "claude", "uuid": UUID, "name": "A Claude name"})[0] == 200
+            "schemaVersion": 1, "targetRef": CC, "name": "A Claude name"})[0] == 200
         assert {r["subject"] for r in sql_rows(path, "SELECT subject FROM mark_marks WHERE kind='name'")} == {
             "session:" + CC, "session:" + AGY}
         assert request("/api/claude/first-messages")[0] == 200
-        no_legacy(settings)
-        # An inert sealed CLI supplies a typed WriterResult; no native/provider call.
+        no_legacy(tmp_path)
+        # An injectable admitted start supplies a typed WriterResult; no unrowed claude -p child or native call.
         import note_writer
         parts = [{"kind": k, "authorship_source": "writer_structured", "text": text, "source_refs": []}
                  for k, text in (("dan", "My exact words."), ("summary", "An agent summary."), ("overview", "An overview."))]
         result = {"schema_version": 1, "outcome": "written", "reply_blocks": ["My exact words."],
                   "note_parts": parts, "feedback": [], "omissions": [], "diagnostics": []}
-        native = [
-            {"type": "system", "subtype": "init", "apiKeySource": "none", "tools": [], "mcp_servers": [],
-             "model": "claude-opus-5-5"},
-            {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(result),
-             "usage": {"input_tokens": 1, "output_tokens": 1}}]
-        cli = tmp_path / "inert-writer"
-        cli.write_text("#!" + sys.executable + "\nimport sys\nsys.stdin.read()\n"
-                       + "\n".join("print(" + repr(json.dumps(frame)) + ")" for frame in native) + "\n",
-                       encoding="utf-8")
-        cli.chmod(0o700)
-        @contextmanager
-        def gate(**kwargs):
-            yield
-        route = note_writer.WriterRoute(MappingProxyType({"label": "fixture", "config_dir": str(tmp_path / "writer-config")}))
+
+        def admitted(**kwargs):
+            return note_writer.AdmittedReply(
+                text=json.dumps(result), session=CC, generation=1,
+                model="claude-opus-5-5", account="fixture",
+                usage={"input_tokens": 1, "output_tokens": 1})
+
         output = note_writer.write("Return the typed note result.", "The fixture material.",
-                                   "claude-opus-5-5", "high", cli=str(cli), route=route, gate=gate,
-                                   workdir=tmp_path / "writer", base_env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]})
+                                   "claude-opus-5-5", "high", start=admitted)
         assert output["note_parts"] == parts
 
 
@@ -292,18 +352,21 @@ def test_session_names_bare_uuid_reader_contract(tmp_path, monkeypatch):
     hub_fixture.bind(path)
     from claude_launch import SessionNames
     names = SessionNames()
-    names.set(UUID, "Manager-Session-901", manager_session="901")
-    no_legacy(settings)  # Baseline stores a bare UUID in session-names.json.
+    names.set(CC, "Manager-Session-901", manager_session="901")
+    no_legacy(tmp_path)  # Baseline stores a bare UUID in session-names.json.
     # A2, verbatim boundary requirements: native bare-UUID-keyed readers.
     assert SessionNames().all()[UUID] == "Manager-Session-901"
     assert SessionNames().manager_sessions()[UUID] == "901"
-    assert SessionNames().get(UUID) == SessionNames().get("cc-" + UUID) == "Manager-Session-901"
-    assert SessionNames().manager_session(UUID) == "901"
+    assert SessionNames().get(CC) == "Manager-Session-901"
+    assert SessionNames().get(UUID) is None  # a bare UUID is refused by name, never guessed to an engine
+    with pytest.raises(ValueError):
+        SessionNames().manager_session(UUID)
+    assert SessionNames().manager_session(CC) == "901"
     assert sql_rows(path, "SELECT subject,value FROM mark_marks WHERE kind='name'") == [
         {"subject": "session:cc-" + UUID, "value": "Manager-Session-901"}]
-    names.set("cc-" + UUID, "A renamed Manager")
+    names.set(CC, "A renamed Manager")
     assert names.all()[UUID] == "A renamed Manager" and names.manager_sessions()[UUID] == "901"
-    no_legacy(settings)
+    no_legacy(tmp_path)
 
 
 def test_c8_note_versions_and_structured_parts_over_http(tmp_path, monkeypatch):
@@ -314,7 +377,7 @@ def test_c8_note_versions_and_structured_parts_over_http(tmp_path, monkeypatch):
         set_kind(request, "session-notes", {SESSION: {"text": base, "base": "", "operationId": "first save"}})
         set_kind(request, "session-notes", {SESSION: {"text": left, "base": base, "operationId": "left save"}})
         reply = set_kind(request, "session-notes", {SESSION: {"text": right, "base": base, "operationId": "right save"}})
-        no_legacy(settings)  # Baseline: C8 writes app-marks/recovery/.
+        no_legacy(tmp_path)  # Baseline: C8 writes app-marks/recovery/.
         assert reply["outcome"] in ("displaced", "keptBoth")  # Domain name / preserved C8 wire name.
         code, versions, _ = request("/api/marks/session-notes?" + urlencode({"key": SESSION, "versions": 1}))
         assert code == 200 and {base, left, right} <= {v["text"] for v in versions["versions"]}
@@ -330,4 +393,4 @@ def test_c8_note_versions_and_structured_parts_over_http(tmp_path, monkeypatch):
         assert [(p["kind"], p["authorship_source"], p["text"]) for p in actual] == [
             (p["kind"], p["authorship_source"], p["text"]) for p in parts]
         assert request("/api/session-notes?" + urlencode({"key": SESSION, "versions": 1}))[0] == 200
-        no_legacy(settings)
+        no_legacy(tmp_path)

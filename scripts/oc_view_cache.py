@@ -56,7 +56,6 @@ TOOL_SIZES = {"small": 60_000, "medium": 150_000, "large": 250_000}
 TOOL_DEFAULT_SIZE = "large"
 TOOL_MIN_TOKENS, TOOL_MAX_TOKENS = 30_000, 300_000
 ANSWER_ROOM_TOKENS = 150_000
-ANSWER_WINDOW_TOKENS = 1_000_000
 # A tool-mode follow-up: under the guard (the ten candidates' questions and whole answers) the combiner selects;
 # over it all ten go to the gatherer, each answer over ELIDE_CHARS shown as its head and tail around its path.
 THREAD_GUARD_TOKENS = 80_000
@@ -92,15 +91,14 @@ def opus_tokens(value):
 #   id=oc-view-cache@tool_numbers,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The tool mode's numbers for one --tools SIZE (small 60K, medium 150K, large 250K the default, or a token count from 30K to 300K such as 180K): the direct budget D, the selection aim 0.8·D and the ceiling 1.5·D in tokens, and the answering seat's context target (the ceiling plus 150K of working room over a 1M window); anything else raises ValueError naming the valid forms.,
+#   comment=The tool mode's numbers for one --tools SIZE (small 60K, medium 150K, large 250K the default, or a token count from 30K to 300K such as 180K): the direct budget D, the selection aim 0.8·D and the ceiling 1.5·D in tokens (plus optional target fraction only when an explicit declared model window is supplied; never a 1M default); anything else raises ValueError naming the valid forms.,
 # ]
-def tool_numbers(size=None):
-    """{"size", "budget", "selection", "ceiling", "target"} for one --tools SIZE.
+def tool_numbers(size=None, *, window: int | None = None):
+    """{"size", "budget", "selection", "ceiling"} (plus "target" when explicit `window` is supplied) for one --tools SIZE.
 
     SIZE is small, medium or large (None, the flag without a value, is large), or a token count from 30K to
     300K: 180K, 180k, 180000 (an int is a count). `size` is the normalized label (large, 180K); the budget D,
-    the selection aim 0.8·D and the ceiling 1.5·D are tokens; `target` is the answering seat's context fraction,
-    (ceiling + ANSWER_ROOM_TOKENS) / ANSWER_WINDOW_TOKENS (for another window, divide by that one instead).
+    the selection aim 0.8·D and the ceiling 1.5·D are tokens. No 1M default window is invented here.
     Anything else raises ValueError naming the valid forms (an argparse type turns it into the flag's error)."""
     if size is None:
         size = TOOL_DEFAULT_SIZE
@@ -120,8 +118,10 @@ def tool_numbers(size=None):
                              f"to {TOOL_MAX_TOKENS // 1000}K, written 180K, 180k or 180000")
         label = f"{budget // 1000}K" if budget % 1000 == 0 else str(budget)
     ceiling = budget * 3 // 2
-    return {"size": label, "budget": budget, "selection": budget * 4 // 5, "ceiling": ceiling,
-            "target": (ceiling + ANSWER_ROOM_TOKENS) / ANSWER_WINDOW_TOKENS}
+    out = {"size": label, "budget": budget, "selection": budget * 4 // 5, "ceiling": ceiling}
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        out["target"] = min(1.0, (ceiling + ANSWER_ROOM_TOKENS) / window)
+    return out
 
 
 def normalize_hint(text):
@@ -166,28 +166,29 @@ def account_key(program_uuid, hint, thread=None, tools=False):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-# Who is Dan ([ap:NO3P6I] §1.5): his Manager and its forks, and a caller with no session (a terminal, the App).
-DAN_ASKERS = frozenset({"manager", "fork", "unknown"})
+# Who is Dan ([ap:NO3P6I] §1.5; U9-P1): his recorded Manager and its forks only — never "unknown" or absent.
+DAN_ASKERS = frozenset({"manager", "fork"})
 
 
 # @beacon[
 #   id=oc-view-cache@agent_asker,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Who is Dan for the boom ([ap:NO3P6I] §1.5): his Manager, its forks and a caller with no session (DAN_ASKERS), and every legacy unmarked question; any other asker kind is an agent's, returned as its kind and, when its program is known, whether it is this program's own, for the who-asked marks, the selector and the briefs; an entry's promptAuthor marker decides a prompt author's question, so Dan's claim wins.,
+#   comment=Classify whether a boom asker is Dan (recorded manager or fork only; never 'unknown' or unrecorded) or another/unrecorded asker for who-asked marks, selector and briefs; promptAuthor overrides when True.,
 # ]
 def agent_asker(asker, *, prompt_author=None):
-    """Who asked a stored question when it was an agent, not Dan (contract [ap:NO3P6I] §1.5): {"kind"} plus "own" (the
-    asker's program is this one) when its program is known; None when Dan asked it. `asker` is the stored
-    {kind, session, runtime, program, own} (oc_view_run.asker_of); `manager`, `fork` and `unknown` are Dan's, and so
-    is a legacy question with no asker. `prompt_author`, when given, is an entry's promptAuthor marker and decides a
-    prompt author's question on its own: an answer Dan asked for or already holds is his, though its asker says
-    prompt_author (oc_view_run._entry_after). A slim record has no marker and goes by its asker."""
+    """Who asked a stored question when it was not Dan's recorded Manager or fork: returns None only for
+    `DAN_ASKERS` (`manager`, `fork`) or explicit `prompt_author=False` Dan claim; an unknown or unrecorded asker
+    returns `{"kind": "unknown"}` / `{"kind": "not_recorded"}` instead of claiming Dan."""
     asker = asker if isinstance(asker, dict) else {}
-    kind = "prompt_author" if prompt_author else asker.get("kind")
-    if not kind or kind in DAN_ASKERS or (kind == "prompt_author" and prompt_author is False):
+    raw_kind = str(asker.get("kind") or "").strip()
+    if prompt_author is True:
+        return {"kind": "prompt_author"}
+    if raw_kind in DAN_ASKERS or (raw_kind == "prompt_author" and prompt_author is False):
         return None
-    return {"kind": str(kind), **({"own": bool(asker.get("own"))} if asker.get("program") else {})}
+    if not raw_kind:
+        return {"kind": "not_recorded"}
+    return {"kind": raw_kind, **({"own": bool(asker.get("own"))} if asker.get("program") else {})}
 
 
 # @beacon[
@@ -548,21 +549,16 @@ class Cache:
             _publish_json(self.directory / "threads.json", threads)
 
     def touch(self, key=None, now=None, claim=False, human=False):
-        """Record one debounced non-standing use through Boom.touch (last_used_at only, never published_at).
-
-        `claim` and `human` remain accepted for caller compatibility; their old JSON marker mutation has no
-        SQLite equivalent in this piece, so publication-time `_entry_after` markers are the authority."""
+        """Record one debounced non-standing use through Boom.touch (last_used_at only, never published_at);
+        store errors propagate visibly instead of being swallowed."""
         if key is None:
             return False
-        try:
-            from engine.prog.boom import Boom
-            from engine.store import Store, default_path
-            if not default_path().exists():
-                return False
-            with Store.open() as store:
-                return Boom(store).touch(self.program_uuid, key, at=time.time() if now is None else now)
-        except Exception:  # noqa: BLE001 - a read path's touch never fails the read
+        from engine.prog.boom import Boom
+        from engine.store import Store, default_path
+        if not default_path().exists():
             return False
+        with Store.open() as store:
+            return Boom(store).touch(self.program_uuid, key, at=time.time() if now is None else now)
 
     def question_path(self, record):
         """questions/‹record›.json; a record id that is not a run id (a path, say) raises ValueError."""
@@ -606,7 +602,7 @@ class Cache:
     #   id=oc-view-cache@Cache.questions,
     #   slice_labels=opc-boom,
     #   kind=ast,
-    #   comment=The Boom history read: every permanent question is loaded through the shared shape and checksum verifier, newest answered first with optional time and count selection. Missing files miss, corruption fails closed, legacy checksum-free records remain valid, and no account state is read or written; the W4-C migration owns backfill.,
+    #   comment=The Boom history read: every permanent question is loaded through the shared shape and checksum verifier, newest answered first with optional time and count selection. Missing files miss, corruption fails closed, legacy checksum-free records remain valid, and no account state is read or written.,
     # ]
     def questions(self, since=None, limit=None):
         """The program's slim records, newest answered first: only those answered at or after `since` (epoch
@@ -741,7 +737,7 @@ def full_owed(base, configuration, now=None):
 #   id=oc-view-cache@question_action,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The same-words decision for a question ([ap:NO3P6I] §1.8), pure: from its base (oc_view_run.question_base) within the hour of the stored answer, or of the last check that found the program's records unchanged, the stored answer (no run; UNCHANGED_LINE when that check said so); older, an update on it (kind delta: the owner checks the records without a model call and then shows the stored answer, builds the delta, or a full build on a trigger, question_full_reason); a near-repeat (the selector's base) an update on that answer; no base a full build, a swept answer to these words attached as related; --refresh a full build. Age alone never forces a full build.,
+#   comment=Pure same-words decision for a question: from its base (oc_view_run.question_base) within the hour of the stored answer or last unchanged-records check returns the stored answer (no run); older runs a delta check (stored answer, delta, or full on question_full_reason); a near-repeat updates the selector's base; no base or --refresh runs a full build. Age alone never forces a full build.,
 # ]
 def question_action(base, *, refresh=False, now=None):
     """How a question is answered from its base ([ap:NO3P6I] §1.8) → {"kind", "reason"}: kind None (the stored answer:
@@ -777,7 +773,7 @@ def question_action(base, *, refresh=False, now=None):
 #   id=oc-view-cache@question_full_reason,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Why a full build replaces a question's delta ([ap:NO3P6I] §1.8), or None when the delta runs: --refresh; a partial or failed base; three deltas in a row (MAX_DELTAS); a swept cut (no heavy entry or no fingerprints); a wider scope than the base answered (asked at a larger size than it; for a near-repeat the selector's base already means the same scope); the changes since its cut over the size's ceiling C. Age is never a reason.,
+#   comment=Why a full build replaces a question's delta, or None when the delta runs: --refresh, a partial or failed base, three deltas in a row (MAX_DELTAS), a swept cut without fingerprints, a wider size scope than the base answered, or changes over the size's ceiling C. Age is never a reason.,
 # ]
 def question_full_reason(base, *, refresh=False, numbers=None, changes_tokens=None):
     """Why a full build replaces the delta on this base entry (one line), or None. `numbers` is the run's tool_numbers;

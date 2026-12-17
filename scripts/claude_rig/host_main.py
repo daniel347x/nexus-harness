@@ -4,8 +4,9 @@ Run only by ``scripts/claude_rig/run.py`` (never by hand, never on the live root
 of this file. ``--host-scripts`` names the ``scripts/`` folder whose ``claude_headless`` is measured: the run's
 extract of a git ref (default ``HEAD``), so the same rig measures another branch's host (R1's, line B's) unchanged.
 Before the host exists it cuts every path to anything live exactly as ``scripts/conftest.py`` does for the suite: its
-own socket for every ``oc_*`` lookup, private doorbell, History, inbox, allocator, meter-wake and archive state, no
-Workflowy daemon, no OpenCode prompt, no live Conductor resolution, no account selection. The host is otherwise
+own socket for every ``oc_*`` lookup, private ``engine.sqlite3`` (``OC_ENGINE_DIR``), doorbell, History, inbox,
+allocator, meter-wake and archive state, no Workflowy daemon, no OpenCode prompt, no live Conductor resolution, no
+account selection. The host is otherwise
 unchanged: the stand-ins reach it through its ordinary launch path on the channels transport (FIFO stdin, appended
 stdout/stderr files), as production processes do. A tree that has line B's Reader gets its fork parent started
 before ``Host(...)``, exactly as ``scripts/claude_host.py serve`` does (``--reader`` is the scratch start override).
@@ -15,6 +16,7 @@ import argparse
 import asyncio
 import json
 import os
+import pwd
 import sys
 import time
 from pathlib import Path
@@ -23,12 +25,109 @@ HERE = Path(__file__).resolve().parent
 LIVE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 
 
+def _path_is_under(path: Path, root: Path) -> bool:
+    resolved = path.expanduser().resolve()
+    target = root.expanduser().resolve()
+    return resolved == target or target in resolved.parents
+
+
+def _live_default_engine_dir(engine_store_mod=None) -> Path:
+    """Resolve the live default engine store directory independent of any scratch OC_ENGINE_DIR."""
+    if engine_store_mod is not None:
+        prev = os.environ.pop('OC_ENGINE_DIR', None)
+        try:
+            return Path(engine_store_mod.default_path()).expanduser().resolve().parent
+        finally:
+            if prev is not None:
+                os.environ['OC_ENGINE_DIR'] = prev
+    state = os.environ.get('XDG_STATE_HOME') or str(Path.home() / '.local' / 'state')
+    return (Path(state).expanduser() / 'opencode-companion' / 'engine').resolve()
+
+
+def _live_forbidden_roots(engine_store_mod=None) -> tuple[Path, ...]:
+    """Return every resolved live state/engine directory that the scratch rig must never touch."""
+    roots: list[Path] = [
+        LIVE_ROOT.expanduser().resolve(),
+        (Path.home() / '.local' / 'state' / 'opencode-companion').resolve(),
+        (Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local' / 'state' / 'opencode-companion').resolve(),
+    ]
+    xdg_state = os.environ.get('XDG_STATE_HOME')
+    if xdg_state:
+        roots.append((Path(xdg_state).expanduser() / 'opencode-companion').resolve())
+    roots.append(_live_default_engine_dir(engine_store_mod))
+    if engine_store_mod is not None and hasattr(engine_store_mod, '_canonical_live_path'):
+        roots.append(Path(engine_store_mod._canonical_live_path()).expanduser().resolve().parent)
+    return tuple(dict.fromkeys(roots))
+
+
+def _assert_scratch_engine_path(path: Path, *, label: str, engine_store_mod=None) -> Path:
+    """Refuse loudly if ``path`` equals or lies under LIVE_ROOT or any live engine/state directory."""
+    resolved = Path(path).expanduser().resolve()
+    for forbidden in _live_forbidden_roots(engine_store_mod):
+        if _path_is_under(resolved, forbidden):
+            raise RuntimeError(
+                f'refused: {label} ({resolved}) must stay strictly under scratch and never touch live path ({forbidden})'
+            )
+    return resolved
+
+
+def _open_scratch_engine_store(engine_path: Path):
+    """Open an isolated scratch ``engine.sqlite3`` with ``create=True`` and all required Destination 2 schemas."""
+    import engine.store as engine_store_mod
+    from engine.alloc import schema as alloc_schema
+    from engine.app import schema as app_schema
+    from engine.desk import schema as desk_schema
+    from engine.login import schema as login_schema
+    from engine.mark import schema as mark_schema
+    from engine.neon_gate import schema as neon_gate_schema
+    from engine.operations import ensure as operations_ensure
+    from engine.purge import schema as purge_schema
+    from engine.state import schema as state_schema
+    from engine.supervision import schema as supervision_schema
+
+    resolved = _assert_scratch_engine_path(
+        engine_path,
+        label='scratch engine_path',
+        engine_store_mod=engine_store_mod,
+    )
+    store = engine_store_mod.Store.open(resolved, create=True)
+    try:
+        state_schema.ensure(store)
+        alloc_schema.ensure(store)
+        supervision_schema.ensure(store)
+        purge_schema.ensure(store)
+        mark_schema.ensure(store)
+        desk_schema.ensure(store)
+        login_schema.ensure(store)
+        app_schema.ensure(store)
+        operations_ensure(store)
+        neon_gate_schema.ensure(store)
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 def isolate(scratch, socket_path, scripts):
     """Everything live cut off before any host or oc_* module runs (mirrors scripts/conftest.py)."""
-    os.environ.update({'OC_CLAUDE_HOST_SOCKET': str(socket_path), 'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
-                       'OC_STREAM_NATIVE_ROOT': str(scratch / 'stream-native'), 'OC_SEAT_POSTURE': 'off',
-                       'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl'),
-                       'OPENCODE_BASE': 'http://127.0.0.1:9'})
+    _ = socket_path
+    scratch = Path(scratch).expanduser().resolve()
+    scripts = Path(scripts).expanduser().resolve()
+    engine_dir = _assert_scratch_engine_path(scratch / 'engine', label='scratch engine dir')
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import engine.store as engine_store_mod
+
+    engine_dir = _assert_scratch_engine_path(
+        engine_dir,
+        label='scratch engine dir',
+        engine_store_mod=engine_store_mod,
+    )
+    engine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.environ.update({'OC_ENGINE_DIR': str(engine_dir),
+                       'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
+                       'OC_SEAT_POSTURE': 'off',
+                       'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl')})
     history = scratch / 'history-settings.json'
     history.write_text(json.dumps({key: str(scratch / value) for key, value in (
         ('library_dir', 'library'), ('lock_dir', 'locks'), ('archive_path', 'history/archive.sqlite3'),
@@ -37,32 +136,20 @@ def isolate(scratch, socket_path, scripts):
     for name in ('CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'OPENCODE_SESSION_ID', 'CLAUDE_PID',
                  'OC_CLAUDE_BACKEND', 'WORKFLOWY_MCP_URL'):
         os.environ.pop(name, None)
-    sys.path.insert(0, str(scripts))
-    import oc_allocator_agent
     import oc_backend
     import oc_client
-    import oc_common
     import oc_inbox_agent
-    import oc_usage_wake
-    import oc_view
-    from claude_headless import observer_recovery
+    import transport_routes
+    import workflowy_endpoint
 
-    def no_daemon():
-        raise RuntimeError('the rig never reaches the live Workflowy daemon')
+    transport_routes.opencode_base = lambda **_kw: 'http://127.0.0.1:9'
 
     def no_prompt(*args, **kwargs):
         raise RuntimeError('the rig never prompts OpenCode')
 
-    async def no_conductor(program):
-        raise RuntimeError('the rig never resolves a live Conductor')
-    oc_common._mcp_url = oc_view._mcp_url = no_daemon
+    workflowy_endpoint.DEFAULT_OPENCODE_CONFIG = scratch / 'no-workflowy-opencode.json'
     oc_client.oc_prompt = no_prompt
-    observer_recovery.resolve_current_conductor = no_conductor
-    oc_allocator_agent.STATE_DIR = scratch / 'allocator-agent'
     oc_inbox_agent.STATE_DIR = scratch / 'inbox-agent'
-    oc_usage_wake.WAKE_DIR = scratch / 'meter-wake'
-    oc_usage_wake._SPAWN = lambda *args, **kwargs: None
-    oc_backend.selected_account = lambda: dict(oc_backend.DEFAULT_ACCOUNT)
     oc_backend._quota_usage = lambda account, now: {'ok': False}
 
 
@@ -546,67 +633,62 @@ def main(argv=None):
     if root == LIVE_ROOT.resolve() or LIVE_ROOT.resolve() in root.parents or socket_path.name == 'host.sock' and \
             socket_path.parent.name.startswith('cc-'):
         raise SystemExit('refused: the rig runs on a scratch root and socket, never the live host')
-    isolate(root.parent, socket_path, Path(args.host_scripts).resolve())
+    engine_path = (root.parent / 'engine' / 'engine.sqlite3').resolve()
+    try:
+        _assert_scratch_engine_path(engine_path, label='scratch engine_path')
+        isolate(root.parent, socket_path, Path(args.host_scripts).resolve())
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
+    import engine.store as engine_store_mod
+    try:
+        engine_path = _assert_scratch_engine_path(
+            engine_path,
+            label='scratch engine_path',
+            engine_store_mod=engine_store_mod,
+        )
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
     split = Split() if args.split else None
     if split is not None:
         split.install()  # before the store's connection exists
     if args.sync:
-        # R2.2: a scratch host's sync mode, through syncer.start_override and the environment form.
-        os.environ['CLAUDE_HOST_SYNC'] = args.sync
-        import importlib.util
-        if importlib.util.find_spec('claude_headless.syncer') is not None:
-            from claude_headless import syncer
-            syncer.start_override(args.sync)
-            if args.boot_id and hasattr(syncer, '_boot_id'):
-                syncer._boot_id = lambda: args.boot_id  # this process only: the imitated power cut is a new boot
-            print(json.dumps({'rig_host': 'sync', 'mode': args.sync, 'boot_id': args.boot_id}), flush=True)
-        else:
-            print(json.dumps({'rig_host': 'sync', 'mode': None, 'why': 'this tree has no syncer'}), flush=True)
-    from claude_headless import reader
+        print(json.dumps({'rig_host': 'sync', 'mode': None, 'why': 'syncer is retired in Destination 2'}), flush=True)
     from claude_headless.host import Host
     from claude_headless.store import Store, private_file
     if split is not None:
         split.instrument_store(Store)
-
-    async def auth():
-        return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}
 
     agent_env = {key: value for key, value in os.environ.items() if key in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'HOME')}
     agent_env.update(RIG_REPORT_DIR=args.reports, RIG_FRAME_RATE=args.frame_rate, RIG_HOOK_EVERY=args.hook_every,
                      RIG_PERMISSION_EVERY=args.permission_every)
 
     def builder(run_dir, **kwargs):
-        write = kwargs.get('write') or private_file  # R2 leg 9 ([ap:BQKQDF] 139): the host's writer under group sync
+        write = kwargs.get('write') or private_file
         for name in ('settings.json', 'mcp.json', 'prompt.md'):
             write(run_dir / name, b'rig')
         return {'argv': [sys.executable, '-I', '-S', str(HERE / 'agent.py'), '--run-dir', str(run_dir)],
                 'env': dict(agent_env), 'safe': {'rig': True}}
 
-    # Line B's Reader ([ap:BQKQDF] item 36): its fork parent is forked here, before Host(...), exactly as
-    # scripts/claude_host.py serve does, and with it R1's Projector, a second child of the same fork parent
-    # (R1.4, R1.10); a tree without it (K0, today's host) runs with neither.
-    if getattr(reader, 'fork_parent', None) is not None:
-        if args.profile_reader:  # before the fork parent: only the Reader child it forks runs the profile
-            ReaderProfile(args.profile_reader).arm(reader)
-        try:
-            print(json.dumps({'rig_host': 'fork_parent', 'mode': args.reader,
-                              'pid': reader.fork_parent(host_lock_fd=None, mode=args.reader)}), flush=True)
-        except (OSError, RuntimeError) as error:
-            print(json.dumps({'rig_host': 'no_reader', 'error': f'{type(error).__name__}: {error}'}), flush=True)
-    pauses = GcPauses().install()  # after the fork parent: the core's own collections, not its children's
-    started = time.monotonic()
-    host = Host(root, socket_path, launch_builder=builder, auth_check=auth,
-                stdio_proof={'ok': True, 'reason': 'rig stand-in agents'})
-    if getattr(host, 'health_parts', None) is not None:  # K0's hook; a tree before K0 reports no rig_gc
-        host.health_parts.append(lambda: {'rig_gc': pauses.view()})
-    if split is not None:
-        host.health_parts.append(lambda: {'rig_split': split.view()})
-        host.serve_parts.insert(0, SplitPart(split))
-    if args.freeze_file:
-        print(json.dumps({'rig_host': 'exact_cut', 'armed': exact_cut(host, args.freeze_file)}), flush=True)
-    print(json.dumps({'rig_host': 'constructed', 'pid': os.getpid(), 'seconds': round(time.monotonic() - started, 3),
-                      'startup': host.startup}), flush=True)
-    asyncio.run(host.serve())
+    engine_store = _open_scratch_engine_store(engine_path)
+    host = None
+    try:
+        pauses = GcPauses().install()
+        started = time.monotonic()
+        host = Host(root, socket_path, engine_store=engine_store, launch_builder=builder)
+        if getattr(host, 'health_parts', None) is not None:  # K0's hook; a tree before K0 reports no rig_gc
+            host.health_parts.append(lambda: {'rig_gc': pauses.view()})
+        if split is not None:
+            host.health_parts.append(lambda: {'rig_split': split.view()})
+            host.serve_parts.insert(0, SplitPart(split))
+        if args.freeze_file:
+            print(json.dumps({'rig_host': 'exact_cut', 'armed': exact_cut(host, args.freeze_file)}), flush=True)
+        print(json.dumps({'rig_host': 'constructed', 'pid': os.getpid(), 'seconds': round(time.monotonic() - started, 3),
+                          'startup': getattr(host, 'startup', None)}), flush=True)
+        asyncio.run(host.serve())
+    finally:
+        if host is not None and hasattr(host, 'close_stores'):
+            host.close_stores()
+        engine_store.close()
 
 
 if __name__ == '__main__':

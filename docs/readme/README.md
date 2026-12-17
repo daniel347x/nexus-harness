@@ -14,7 +14,8 @@ Workflowy account, daemon, Claude host or production Manager App is used.
 
 ## Re-shoot
 
-From this checkout, in WSL with Windows Chrome and Node installed:
+From this checkout, in WSL with Linux `node` and the headless Chrome binary resolved by
+`scripts/headless_chrome.sh` installed:
 
 ```sh
 bash docs/readme/capture.sh
@@ -26,20 +27,29 @@ bash docs/readme/capture.sh desktop-hero phone-chat
 View uses that checkout’s actual Markdown renderer, Marked and KaTeX files;
 it never loads the NEXUS example harness or its private catalogs.
 
-The temporary HTTP origin serves the app’s real `index.html`, `sessions.html`,
-`m.html` and `m-programs.html`. `fixture.js` supplies the made-up inventory,
-conversation, tool snapshot, quota/telemetry values and View document. There are
-no styling substitutes or banners; the one style rule `fixture.js` adds hides the
-header's Claude account switcher, so the shots show no account names. The only source instrumentation exposes the
-existing sidebar/phone controller for navigation; the app renders every widget.
+The temporary local HTTP origin (`capture.py` on ephemeral `127.0.0.1:0`) serves the
+app’s real `transcription-pane/static/` files — including `index.html`, `sessions.html`,
+`m.html`, `m-programs.html`, `tool-record-text.js`, and `tool-preview-core.js` — plus
+`fixture.js` and `NEXUS_MD_CHECKOUT/workflowy-glimpse-cache/`. `fixture.js` intercepts
+`/api/*` and `/oc/*` requests to supply the made-up inventory, conversation, tool
+snapshot, quota/telemetry values and View document (forwarding static asset requests to
+`realFetch`). There are no styling substitutes or banners; the one style rule
+`fixture.js` adds hides the header's Claude account switcher, so the shots show no
+account names. The only source instrumentation exposes the existing sidebar/phone
+controller for navigation; the app renders every widget.
 
-`capture.cjs` uses Chrome’s DevTools protocol with desktop 1600 × 1000 CSS pixels
-at 2×, and phone 390 × 844 CSS pixels with touch emulation at 3×. It selects the
-Manager and the requested tab through the app’s controls. It captures the viewport
-without browser chrome. Profiles and raw diagnostics live only under
-`/mnt/c/tmp/companion-readme-shots/` and are removed after the run.
-`capture-manifest.json` records the viewport, zero-error page diagnostics, PNG
-hashes, source commit/tree and hashes of the actual UI/renderer files served.
+`capture.py` runs WSL Linux `node` on `docs/readme/capture.cjs`, which launches isolated
+headless Chrome strictly through `bash scripts/headless_chrome.sh --full-chrome
+--headless=new … --remote-debugging-port=0 about:blank` (never spawning an unwrapped
+browser binary directly) and closes it via CDP `Browser.close` (falling back to `SIGTERM` and waiting for
+exit so `headless_chrome.sh`'s cleanup runs). `capture.cjs` uses Chrome’s DevTools
+protocol with desktop 1600 × 1000 CSS pixels at 2×, and phone 390 × 844 CSS pixels with
+touch emulation at 3×. It selects the Manager and the requested tab through the app’s
+controls and captures the viewport without browser chrome. Scratch receipts live in a
+temporary Linux directory (`tempfile.mkdtemp(prefix='companion-readme-shots-')`) and are
+removed in `finally` after the run. `capture-manifest.json` records the viewport,
+zero-error page diagnostics, PNG hashes, source commit/tree and hashes of the actual
+UI/renderer files served.
 
 ## Privacy review
 

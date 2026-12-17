@@ -1,60 +1,41 @@
-"""Pane-side New Manager: one fresh, named Manager conversation through the host's own launch path.
+"""Pane-side New Manager and its display records.
 
-The pane composes nothing of its own. It runs the operator launcher's exact ``run_launch``
-(``scripts/claude_manager_headless.py``: compose and publish the Manager prompt, then one host
-``launch`` with role ``Manager``) against the running host, so a pane launch and
-``claude_manager_headless.sh launch --model M --effort E`` are the same request. The existing
-Manager is never touched: a new conversation gets a new native UUID, and selecting it as the
-Send target is the browser's own explicit step afterwards.
+The New Manager press is one call to U2-P5's own Manager start (I-6 case 4): the operator launcher
+``claude_manager_headless.run_launch`` composes and publishes the Manager prompt, makes one host
+``launch``, then seats ``role:primary`` in the engine store with its typed number and its first
+input. The pane composes nothing of its own: no launch client, no host start, no transition wait,
+no filesystem evidence and no registered-UUID replay table. The browser's own UUID is the replay
+key, so a repeated or lost-reply press cannot create a second conversation.
 
-The browser allocates the native UUID. The host refuses a second launch of a registered UUID,
-so a repeated or lost-reply request can never create two conversations; it answers with the
-first launch's record instead.
-
-Names are display-only: the engine store's ``mark_marks(kind='name')`` maps a native UUID
-to its chosen name, never identity or authority. Saved first messages still live in the
-Library's ``first-messages.json``. Both stores are read and published atomically.
+Display names and typed manager_session stamps are MarkStore ``name`` marks, read and written
+through the one marks door per request; saved first messages are the Library's own
+``first-messages.json`` templates. Names are display-only: they never grant identity or authority.
 """
 from __future__ import annotations
 
-import argparse
 import json
-from collections.abc import Mapping
 from pathlib import Path
 import re
-import sqlite3
 import sys
 import threading
-import time
 import uuid as uuid_module
 
 from claude_reader import ReaderError
-import hub_mark_projection
+import mark_document
 import mark_files
 import oc_history_settings
 
-_SCRIPTS_PATH = str(Path(__file__).resolve().parent.parent / 'scripts')
-if _SCRIPTS_PATH not in sys.path:
-    sys.path.insert(0, _SCRIPTS_PATH)
-import mark_document  # noqa: E402  (the one lazily opened MarkStore per call)
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 import model_catalog  # noqa: E402  (the one models, effort and launch catalog)
 from engine.mark.addresses import MarkAddressError, validate_subject  # noqa: E402  (canonical session subjects)
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / 'scripts'
-OC_CONFIG = SCRIPTS / '.oc_config.json'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
 BACKENDS = ('claude', 'antigravity')
-# One launch runs the host's native auth/version preflight before it answers. This bounds only
-# this observer's wait; the host's launch is never cancelled by it.
-LAUNCH_OBSERVER_SECONDS = 120.0
-HOST_START_WAIT_SECONDS = 30.0
-# Between tries while a live host refuses a launch because a recorded transition holds its gate.
-HOST_TRANSITION_PAUSE_SECONDS = 5.0
-
-_launch_lock = threading.Lock()
-
 
 _MANAGER_SESSION_RE = re.compile(r'0*(\d{1,6})(-[a-z])?', re.I)
 _KEEP = object()
@@ -82,14 +63,10 @@ def valid_manager_session(value):
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=Display-only names and optional typed manager_session numbers in the engine store as mark_marks(kind='name'): storage is prefixed session:cc-/agy-/ses_, while all()/manager_sessions() answer by native bare UUID and get/set/forget accept both. Reads answer from the AppRoomHub's frozen RAM projection (no name cache), writes go through one mark transaction and wake the Hub, and set/set_manager_session/forget preserve any existing typed manager_session stamp. Display names never grant identity or Send authority.,
+#   comment=Display-only names and optional typed manager_session numbers as MarkStore name marks, read and written through the one marks door per request: storage is the canonical session:cc-/agy-/ses_ subject, get/set/set_manager_session/forget require the exact recorded session id with zero bare-UUID-to-Claude-or-Neon guessing or candidate lookup, while all()/manager_sessions() answer by the record's own native key. set/set_manager_session/forget preserve any existing typed manager_session stamp. Display names never grant identity or Send authority.,
 # ]
 class SessionNames:
-    """Durable display names and typed manager_session stamps in the engine store; prefixed storage, native readers."""
-
-    def __init__(self, path=None, lock_path=None):
-        self.path = path          # accepted from callers that still pass a Library path; never read
-        self.lock_path = lock_path
+    """Durable display names and typed manager_session stamps in MarkStore; prefixed storage, native readers."""
 
     # ---- addresses (binding A2: prefixed storage, native bare-UUID readers)
 
@@ -105,57 +82,47 @@ class SessionNames:
 
     @classmethod
     def _to_subject(cls, ident):
-        """The canonical `session:` subject one ident names: prefixed sid, or a canonical bare UUID as Claude."""
+        """The canonical `session:` subject for one exact recorded session id.
+
+        Only an exact id is accepted: a `session:` subject, or a recorded `cc-`, `agy-` or `ses_`
+        session id. A bare UUID is refused by name: which engine owns it would be a guess, and a
+        display name must never be attached by trying two candidates until one resolves."""
         if not isinstance(ident, str) or not ident:
-            raise ValueError('a canonical session UUID or a prefixed session id is required')
+            raise ValueError('an exact recorded session id is required (cc-…, agy-…, ses_… or session:…)')
         if ident.startswith('session:'):
             subject = ident
         elif ident.startswith(('cc-', 'agy-', 'ses_')):
             subject = 'session:' + ident
         else:
-            try:
-                canonical = str(uuid_module.UUID(ident))
-            except (ValueError, AttributeError, TypeError):
-                raise ValueError('a canonical session UUID or a prefixed session id is required') from None
-            if canonical != ident:
-                raise ValueError('a canonical session UUID or a prefixed session id is required')
-            subject = 'session:cc-' + ident
+            raise ValueError('an exact recorded session id is required (cc-…, agy-…, ses_… or session:…)')
         try:
             return validate_subject(subject)
         except MarkAddressError as error:
             raise ValueError(str(error)) from None
 
-    @classmethod
-    def _candidates(cls, ident):
-        """The subjects one ident names, in lookup order: its own, or Claude then Antigravity for a bare UUID."""
-        if not isinstance(ident, str) or not ident:
-            raise ValueError('a canonical session UUID or a prefixed session id is required')
-        if ident.startswith(('session:', 'cc-', 'agy-', 'ses_')):
-            return (cls._to_subject(ident),)
-        canonical = cls._to_subject(ident)[len('session:cc-'):]
-        return ('session:cc-' + canonical, 'session:agy-' + canonical)
-
     @staticmethod
-    def _hub_rows():
-        """The AppRoomHub projection's subject-keyed name rows, each {'value', 'manager_session'}."""
-        return hub_mark_projection.mark_snapshot('session-names')[2]['by_subject']
+    def _rows():
+        """Every stored name mark, keyed by its canonical subject."""
+        try:
+            with mark_document.read_marks() as marks:
+                return {row.subject: {'value': row.value or '',
+                                      'manager_session': (row.meta or {}).get('manager_session')}
+                        for row in marks.list_marks('name')}
+        except mark_document.ReadFailure as error:
+            raise ReaderError(502, 'read-failure', f'the session names could not be read: {error}') from error
 
     def _row(self, ident):
-        """One name row by subject, or None; a bare UUID tries Claude, then Antigravity, as storage does."""
-        rows = self._hub_rows()
-        for subject in self._candidates(ident):
-            if subject in rows:
-                return rows[subject]
-        return None
+        """One name row for this exact recorded session id, or None."""
+        return self._rows().get(self._to_subject(ident))
 
     def _read(self):
         """Every remembered name, keyed by its native bare UUID (or its own ses_… id), for display readers."""
         return {self._to_native_key(subject): info['value']
-                for subject, info in self._hub_rows().items() if info['value']}
+                for subject, info in self._rows().items() if info['value']}
 
     def _numbers(self):
         return {self._to_native_key(subject): info['manager_session']
-                for subject, info in self._hub_rows().items() if info.get('manager_session')}
+                for subject, info in self._rows().items() if info.get('manager_session')}
 
     def get(self, native_uuid):
         """The chosen display name for a session, or None; a display read never raises on an odd ident."""
@@ -255,28 +222,30 @@ DEFAULT_FIRST_MESSAGES = {
 #   id=opc-pane@FirstMessages,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved first messages for new Managers/sub-sessions in the Library with their own WSL flock and strict verified mutations; damaged-byte copy failures propagate before publication. Display reads fall back to built-ins and empty/default text removes an override. Desktop and phone share the same templates.,
+#   comment=Saved first-message templates in their existing Library file with one write lock; an absent override uses the declared initial templates, but unreadable or corrupt saved text fails by name instead of becoming a default. Desktop and phone share this one owner.,
 # ]
 class FirstMessages:
-    """Shared Library first-message templates; strict mutations require verified damaged-byte preservation."""
+    """Shared Library first-message templates; a corrupt recorded override is never replaced silently."""
 
     KINDS = tuple(DEFAULT_FIRST_MESSAGES)
 
     def __init__(self, path=None, lock_path=None):
         settings = oc_history_settings.load() if path is None or lock_path is None else None
-        self.path = Path(path if path is not None else settings.mark_path('first_messages'))
-        self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock('first_messages'))
+        self.path = Path(path) if path is not None else Path(settings.library_dir) / 'app-marks' / 'first-messages.json'
+        self.lock_path = Path(lock_path) if lock_path is not None else Path(settings.lock_dir) / 'first-messages.json.lock'
         self.lock = threading.Lock()
 
-    def _saved(self, strict=False):
+    def _saved(self):
         state, data, error = mark_files.read_document(self.path)
-        if strict and state == 'unreadable':
-            raise error
-        if strict and state == 'unparseable':
-            mark_files.preserve_unreadable(self.path)
+        if state == 'absent':
+            return {}
+        if state != 'ok':
+            raise ReaderError(503, 'first_messages_unreadable', f'{self.path}: {error}') from error
         saved = data.get('messages') if isinstance(data, dict) else None
-        return {k: v for k, v in saved.items() if k in self.KINDS and isinstance(v, str) and v.strip()} \
-            if isinstance(saved, dict) else {}
+        if not isinstance(saved, dict) or set(saved) - set(self.KINDS) or not all(
+                isinstance(value, str) and value.strip() for value in saved.values()):
+            raise ReaderError(503, 'first_messages_unreadable', 'the saved first-message document has an invalid shape')
+        return saved
 
     def get(self):
         """{manager, subSession, defaults, custom}: the text each launch sends, the built-ins, which are Dan's own."""
@@ -293,7 +262,7 @@ class FirstMessages:
             if not isinstance(text, str) or len(text) > FIRST_MESSAGE_LIMIT:
                 raise ValueError(f'a first message is text of at most {FIRST_MESSAGE_LIMIT} characters')
         with self.lock, mark_files.locked(self.lock_path):
-            saved = self._saved(strict=True)
+            saved = self._saved()
             for kind, text in changes.items():
                 if text.strip() and text != DEFAULT_FIRST_MESSAGES[kind]:
                     saved[kind] = text
@@ -304,34 +273,47 @@ class FirstMessages:
         return self.get()
 
 
-def apply_names(rows, names):
+def apply_names(rows, table):
     """Show each primary inventory row by its chosen name, when it has one (display only).
 
-    A chosen name (New Manager launch or sidebar rename) wins over the transcript's
-    Manager-Session token and the host title; it never changes identity or authority."""
+    ``table`` is one read of the name marks (``SessionNames.all()``), performed by the caller once
+    per request; a chosen name (New Manager launch or sidebar rename) wins over the transcript's
+    Manager-Session token and the host title, and never changes identity or authority."""
     for row in rows:
         if isinstance(row, dict) and not row.get('parentUuid') and row.get('role') != 'subagent':
-            name = names.get(row.get('uuid'))
+            name = table.get(row.get('uuid'))
             if name:
                 row['sessionLabel'], row['nameSource'] = name, 'chosen'
     return rows
 
 
-def next_session_number(config_path=OC_CONFIG, *, stamped=()):
-    """Next numeric Manager-Session integer: one above the Hub's primary holder or the highest typed stamp.
+# @beacon[
+#   id=opc-pane@next_manager_session,
+#   slice_labels=opc-pane,opc-agents-prompts,
+#   kind=ast,
+#   comment=Next Manager-Session number: one above Room's recorded role:primary seat number (the seating act's own typed fact) or the highest typed manager_session stamp supplied by the caller. No title parse, no config file and no Hub projection.,
+# ]
+def next_manager_session(stamped=(), *, room=None):
+    """The next numeric Manager-Session integer, from Room's primary seat number or typed stamps.
 
-    The number comes from the AppRoomHub's RAM ``primary_holder`` (``Room.holder("primary")``): the
-    ``Manager-Session-NNN`` ordinal in its title first, else its number — never the legacy
-    `.oc_config.json` at ``config_path`` (the parameter stays only for caller compatibility). An unavailable
-    engine raises the Hub's own unavailable error to the route; there is no fallback number."""
+    The default opens one read-only store for this request and closes it; Room has no close of its own."""
+    from engine.room import Room
+    from engine.store import Store
     numbers = []
-    held = hub_mark_projection.hub().primary_holder()
-    if isinstance(held, Mapping) and held.get("session"):
-        match = re.search(r"Manager-Session-([0-9]+)", str(held.get("title") or ""), re.I)
-        if match:
-            numbers.append(int(match.group(1)))
-        elif held.get("number") is not None:
-            numbers.append(int(held["number"]))
+    if room is not None:
+        answer = room()
+    else:
+        store = Store.reader()
+        try:
+            answer = Room.over(store).seat('role:primary')
+        finally:
+            store.close()
+    if not answer.get('ok'):
+        raise ReaderError(503, 'read-failure',
+                          f"Room.seat('role:primary') answered {answer.get('code') or 'no envelope'}")
+    data = answer.get('data') or {}
+    if isinstance(data, dict) and type(data.get('seat_number')) is int:
+        numbers.append(int(data['seat_number']))
     for value in stamped:
         text = str(value).strip() if value is not None else ''
         if re.fullmatch(r'[0-9]{1,6}', text):
@@ -339,22 +321,9 @@ def next_session_number(config_path=OC_CONFIG, *, stamped=()):
     return max(numbers) + 1 if numbers else 1
 
 
-def next_session_name(names=(), labels=(), config_path=OC_CONFIG, *, stamped=()):
-    """Default name: one above the highest stamped Manager-Session number.
-
-    Sources: Room's primary standing holder (`Room.holder("primary")`) and any typed numeric
-    ``manager_session`` launch labels supplied in ``stamped``. Free-text session names and transcript
-    labels are never regex-parsed. Dan can edit the default name.
-    """
-    return f'Manager-Session-{next_session_number(config_path, stamped=stamped)}'
-
-
-def _launcher():
-    import sys
-    if str(SCRIPTS) not in sys.path:
-        sys.path.insert(0, str(SCRIPTS))
-    import claude_manager_headless
-    return claude_manager_headless
+def next_session_name(stamped=()):
+    """Default name: one above the highest recorded Manager-Session number."""
+    return f'Manager-Session-{next_manager_session(stamped=stamped)}'
 
 
 # @beacon[
@@ -392,7 +361,6 @@ def _validated_choices(model, effort, backend='claude'):
                 or not clean_effort or len(clean_effort) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in clean_effort)):
             raise ReaderError(400, 'schema', 'nonempty printable Antigravity model and thinking level are required')
         return clean_model, clean_effort
-    _launcher()
     from claude_headless.launch import _validated_effort, _validated_model
     try:
         return _validated_model(model), _validated_effort(effort)
@@ -400,87 +368,21 @@ def _validated_choices(model, effort, backend='claude'):
         raise ReaderError(400, 'schema', str(error)) from error
 
 
-def _run_agy_launch(client, args):
-    """Reuse native Manager registry birth labels and doctrine for one Neon launch; sends nothing."""
-    launcher = _launcher()
-    from claude_headless.client import required_call
-    from claude_headless.manager import compose_agy_manager_prompt
-    prompt = compose_agy_manager_prompt(strict=bool(getattr(args, 'strict', False)))
-    labels = dict(launcher.launch_labels(prompt, getattr(args, 'manager_session', None)) or {})
-    labels['result_required'] = 'false'
-    record = required_call(
-        client, 'antigravity', operation='launch', host_uuid=args.uuid,
-        model=args.model, effort=args.effort, system_prompt=prompt['text'],
-        doctrine_source=prompt['doctrine_source'], agent='manager',
-        program=None, socket=None, parent=None, labels=labels, role='Manager',
-    )
-    return {'status': 'launch_requested', 'sent': False, 'warnings': prompt['warnings'], 'record': record}
-
-
-def _transport_down(error):
-    from claude_headless.client import HostNotSent
-    if isinstance(error, HostNotSent):
-        error = error.cause
-    return isinstance(error, (ConnectionRefusedError, FileNotFoundError, ConnectionResetError, BrokenPipeError))
-
-
-def _host_owned(client):
-    """Someone else is bringing the host up (see PaneLaunchClient.host_owned): join, never start."""
-    owned = getattr(client, 'host_owned', None)
-    return owned is not None and owned()
-
-
-def _reach_host(client, start_host, clock, sleep):
-    """Make the host answer health: True if this request started it, False if it was up, None to join.
-
-    A host another owner is bringing up is joined, never raced; only a host nobody owns is started."""
-    try:
-        client.call('health')
-        return False
-    except ReaderError:
-        raise
-    except OSError as error:
-        if _transport_down(error) and _host_owned(client):
-            return None
-        if not _transport_down(error) or start_host is None:
-            raise ReaderError(502, 'host-unavailable', 'the Claude host is not answering; nothing was launched. '
-                              'Check it with: bash scripts/claude_host.sh call health') from error
-    try:
-        start_host()
-    except Exception as start_error:  # noqa: BLE001 - reported verbatim, nothing launched
-        if _host_owned(client):
-            return None  # the start lost to a restart or start that got there first
-        raise ReaderError(502, 'host-unavailable', 'the Claude host was not running and could not be started: '
-                          f'{start_error}; nothing was launched') from start_error
-    deadline = clock() + HOST_START_WAIT_SECONDS
-    while True:
-        try:
-            client.call('health')
-            return True
-        except OSError:
-            if clock() >= deadline:
-                raise ReaderError(502, 'host-unavailable', 'the Claude host was started but is not answering '
-                                  'yet; nothing was launched — try New Manager again in a moment') from None
-            sleep(0.5)
-
-
 # @beacon[
-#   id=opc-pane@launch_manager,
+#   id=opc-pane@launch_new_manager,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-agents-prompts,
 #   kind=ast,
-#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session using launch_defaults_payload() — the one config/models.json catalog's Claude and Antigravity defaults, suggestion lists and canonical efforts — and retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
+#   comment=One New Manager as a thin attested wrapper over F4's oc_seat.launch_manager_session (U2-P5 / I-6 case 4): validates the browser UUID, name, model, effort and optional typed number, stamps the display name, and delegates directly to oc_seat.launch_manager_session (or an injected start callable in unit tests), mapping SeatError cleanly.,
 # ]
-def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
-                   manager_session=None, backend='claude', clock=time.monotonic, sleep=time.sleep):
-    """One fresh Manager through the host's launch path with shared registry birth labels; nothing is sent.
+def launch_new_manager(*, native_uuid, name, model, effort, names, manager_session=None,
+                       backend='claude', start=None, first_input=None, door=None,
+                       store=None, room=None, host=None, env=None, catalog=None):
+    """One fresh Manager through F4's published `oc_seat.launch_manager_session` (I-6 case 4).
 
-    ``client.call(method, **params)`` reaches the host (``health``/``launch``/``state``/``antigravity``);
-    ``client.host_owned()`` and ``client.wait_host()``, when present, say a host is coming and
-    wait a lap for it; ``start_host()`` starts a stopped host nobody owns (its own lock refuses
-    a second host); ``run_launch`` defaults to ``claude_manager_headless.run_launch`` for Claude
-    or ``_run_agy_launch`` for Antigravity; ``manager_session`` is the optional typed number
-    (e.g. ``'364'`` or ``'364-a'``) stamped into both ``SessionNames`` and the host's immutable
-    ``labels.manager_session``. Returns a small JSON-safe summary.
+    When ``start`` is injected (unit tests), calls it directly with ``native_uuid``, ``name``,
+    ``model``, ``effort``, ``manager_session`` and ``first_input``. Otherwise delegates to
+    ``oc_seat.launch_manager_session`` with ``m1_key=f'app:new-manager:{native_uuid}'``,
+    ``no_wait=True``, ``attested_app_start=True`` and the caller's verified Dan ``door``.
     """
     if not isinstance(native_uuid, str) or not native_uuid:
         raise ReaderError(400, 'schema', 'a canonical native UUID is required')
@@ -499,155 +401,76 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
         if stamped_session is None:
             raise ReaderError(400, 'schema', 'managerSession must be a Manager-Session number (e.g. 364 or 364-a)')
     model, effort = _validated_choices(model, effort, backend=backend)
-    joined, host_started = False, False
-    while True:
-        # A join holds no lock, so one launch waiting out a gap never refuses another; a
-        # launch that already waited queues behind the current one rather than bouncing.
-        if not _launch_lock.acquire(blocking=joined):
-            raise ReaderError(409, 'busy', 'a New Manager launch is already in progress; wait for it to appear')
+    sid = ('agy-' if backend == 'antigravity' else 'cc-') + native_uuid
+
+    def _default_start(**_kwargs):
+        import oc_backend
+        import oc_seat
+        from engine.room import Room
+        from engine.store import Store
+
+        owned = store is None
+        target_store = Store.open() if owned else store
         try:
-            if not joined:
-                sid = ('agy-' if backend == 'antigravity' else 'cc-') + native_uuid
-                if stamped_session is not None:
-                    names.set(sid, clean, manager_session=stamped_session)
-                else:
-                    names.set(sid, clean)  # the row shows its name from its very first appearance
-            reached = _reach_host(client, start_host, clock, sleep)
-            result = None
-            if reached is not None:
-                host_started = host_started or reached
-                result = _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep,
-                                         manager_session=stamped_session, backend=backend)
-            if result is not None:
-                return result
+            target_room = room if room is not None else Room.over(target_store)
+            number = int(stamped_session) if stamped_session and stamped_session.isdigit() else None
+            body = first_input if isinstance(first_input, str) and first_input else FirstMessages().get()['manager']
+            try:
+                return oc_seat.launch_manager_session(
+                    store=target_store,
+                    room=target_room,
+                    engine=backend,
+                    body=body,
+                    m1_key=f'app:new-manager:{native_uuid}',
+                    model=model,
+                    variant=effort,
+                    title=clean,
+                    number=number,
+                    no_wait=True,
+                    attested_app_start=True,
+                    door=door,
+                    env=env,
+                    catalog=catalog,
+                    host=host,
+                )
+            except oc_backend.SeatError as err:
+                code = getattr(err, 'code', None) or 'refused'
+                http_code = (
+                    403 if code in ('dan_door_required', 'door_required', 'not_attested', 'no_authority', 'act_not_listed')
+                    else 400 if code in ('invalid_argument', 'invalid_door')
+                    else 409
+                )
+                raise ReaderError(http_code, code, str(err)) from err
         finally:
-            _launch_lock.release()
-        joined = True
-        if reached is None:
-            client.wait_host()
+            if owned:
+                target_store.close()
 
-
-# @beacon[
-#   id=opc-pane@_request_launch,
-#   slice_labels=opc-pane,opc-claude-restart,
-#   kind=ast,
-#   comment=One staged Manager UUID through the existing Claude operator launcher or Antigravity Manager launch (passing any typed manager_session for host launch labels); joins only confirmed no-effect connect/transition refusals, reads a registered UUID instead of relaunching, and leaves possible-write losses query-only.,
-# ]
-def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep,
-                    manager_session=None, backend='claude'):
-    """One launch request and its summary, or None when it certainly never launched: rejoin."""
-    from claude_headless.client import HostNotSent
-    is_agy = backend == 'antigravity'
-    prefix = 'agy-' if is_agy else 'cc-'
-    execution = prefix + native_uuid
-    if is_agy:
-        runner = run_launch or _run_agy_launch
+    runner = start if start is not None else _default_start
+    if stamped_session is not None:
+        names.set(sid, clean, manager_session=stamped_session)
     else:
-        launcher = None if run_launch is not None else _launcher()
-        runner = run_launch or launcher.run_launch
-    args = argparse.Namespace(uuid=native_uuid, cwd=None, model=model, effort=effort,
-                              agent='manager' if is_agy else None,
-                              program=None, socket_handle=None, parent=None, workflowy_url=None,
-                              manager_session=manager_session, strict=False,
-                              **({'backend': 'antigravity'} if is_agy else {}))
-    already = False
+        names.set(sid, clean)  # the row shows its name from its very first appearance
     try:
-        result = runner(client, args)
-        record = result.get('record') if isinstance(result, dict) else None
-        warnings = result.get('warnings') if isinstance(result, dict) else []
-    except ReaderError as error:
-        from claude_headless.errors import EXECUTION_EXISTS, TRANSITION_IN_PROGRESS, UNKNOWN_METHOD, error_code
-        code = error_code(error)
-        if code == TRANSITION_IN_PROGRESS:
-            sleep(HOST_TRANSITION_PAUSE_SECONDS)  # the live host's launch gate, shut for a recorded transition
-            return None
-        if is_agy and code == UNKNOWN_METHOD:
-            raise ReaderError(409, 'refused', 'this host does not support Antigravity Manager launches yet '
-                              '(restart the host to enable it); nothing was launched') from error
-        if code != EXECUTION_EXISTS:
-            raise
-        # The same browser request reached the host before (lost reply or double click):
-        # answer with that first launch, never a second conversation.
-        record = (client.call('antigravity', operation='state', execution_id=execution) if is_agy
-                  else client.call('state', execution_id=execution))
-        warnings, already = [], True
-    except ValueError as error:  # composition drift or host refusal before any launch
+        result = runner(native_uuid=native_uuid, name=clean, model=model, effort=effort,
+                        manager_session=stamped_session, first_input=first_input)
+    except ReaderError:
+        raise
+    except (RuntimeError, ValueError) as error:
         raise ReaderError(409, 'refused', f'the Manager launch was refused: {error}; nothing was launched') from error
-    except HostNotSent:
-        return None
     except OSError as error:
-        # The request may already be with the host: never relaunch, just watch for the row.
-        raise ReaderError(502, 'reply-lost', 'the host did not answer in time; the launch may still be '
-                          'starting and is selected automatically when it appears') from error
-    record_uuid = record.get('host_uuid') if is_agy and isinstance(record, dict) else (
-        record.get('native_uuid') if isinstance(record, dict) else None)
-    if (not isinstance(record, dict) or record_uuid != native_uuid or record.get('role') != 'Manager'
-            or (is_agy and record.get('execution_id') != execution)):
-        raise ReaderError(502, 'reply-mismatch', 'the host answered a different session; re-read the session list')
-    summary = {'executionId': execution, 'uuid': native_uuid, 'name': clean,
-               'generation': record.get('generation'), 'state': record.get('state'),
-               'model': model, 'effort': effort, 'hostStarted': host_started, 'alreadyLaunched': already,
-               'warnings': [str(w)[:400] for w in (warnings or [])][:20], 'sent': False}
-    if is_agy:
-        summary['backend'] = 'antigravity'
-    if manager_session is not None:
-        summary['managerSession'] = manager_session
-    return summary
-
-
-# @beacon[
-#   id=opc-pane@PaneLaunchClient,
-#   slice_labels=opc-pane,opc-claude-restart,
-#   kind=ast,
-#   comment=Fixed local Manager-launch transport (Claude and Antigravity) and read-only owner evidence: joins pending lifecycle records or live locks on the same root/socket, with injected scratch paths and no competing start or native cancellation.,
-# ]
-class PaneLaunchClient:
-    """The pane's launch transport: health/launch/state/antigravity only, over the read client's framing.
-
-    The observer budget covers the host's native preflight; disconnecting never cancels it.
-    ``socket_path`` and ``state_root`` default to the live host's own."""
-    METHODS = frozenset(('health', 'launch', 'state', 'antigravity'))
-
-    def __init__(self, budget=LAUNCH_OBSERVER_SECONDS, *, socket_path=None, state_root=None):
-        from claude_live import PaneHostClient
-        self.budget = budget
-        self.state_root = state_root
-        self.transport = PaneHostClient(socket_path)
-        self.transport.METHODS = self.METHODS
-
-    def host_owned(self):
-        """A recorded unfinished transition, or a live holder of a host lock, owns bringing it up.
-
-        Read-only. Evidence that cannot be read is unknown, never leave to start a host."""
-        _launcher()
-        from claude_headless.host import STATE_ROOT
-        from claude_headless.restart_state import lock_free, physical_pending, read_operations
-        root = Path(self.state_root if self.state_root is not None else STATE_ROOT)
-        try:
-            return (any(physical_pending(row) for row in read_operations(root))
-                    or not lock_free(root / 'host.lock', read_only=True)
-                    or not lock_free(root / 'account-transition.lock', read_only=True))
-        except (OSError, ValueError, KeyError, sqlite3.Error):
-            return True
-
-    def wait_host(self):
-        """One lap of joining a host that is coming, so its owner can be asked again after it."""
-        from claude_headless.client import HostNotSent
-        try:
-            self.transport.wait_for_host(deadline=time.monotonic() + HOST_START_WAIT_SECONDS)
-        except HostNotSent:
-            pass
-
-    def call(self, method, **params):
-        if method not in self.METHODS:
-            raise ValueError('pane launch client: health/launch/state/antigravity only')
-        is_launch = method == 'launch' or (method == 'antigravity' and params.get('operation') == 'launch')
-        deadline = time.monotonic() + (self.budget if is_launch else 12)
-        return self.transport.call(method, reader_deadline=deadline, **params)
-
-
-def start_host_process():
-    """Start a stopped host exactly as ``claude_host.sh start`` does; it refuses a second host."""
-    _launcher()
-    from claude_headless.restart import start_host_fresh
-    return start_host_fresh()
+        raise ReaderError(502, 'reply-lost', 'the manager start did not answer; the App reads Room when '
+                          'the launch appears') from error
+    record = result.get('record') if isinstance(result, dict) else None
+    record_uuid = record.get('native_uuid') if isinstance(record, dict) else None
+    if not isinstance(result, dict) or record_uuid not in (None, native_uuid):
+        raise ReaderError(502, 'reply-mismatch', 'the start answered a different session; re-read the session list')
+    session_id = result.get('session') or sid
+    return {'executionId': session_id, 'sid': session_id, 'session_id': session_id,
+            'session': session_id, 'uuid': native_uuid, 'name': clean,
+            'generation': record.get('generation') if isinstance(record, dict) else None,
+            'state': record.get('state') if isinstance(record, dict) else None,
+            'seat': result.get('seat'), 'seatNumber': result.get('seat_number'),
+            'model': model, 'effort': effort, 'sent': False,
+            'warnings': [str(w)[:400] for w in (result.get('warnings') or [])][:20],
+            'backend': backend,
+            **({'managerSession': stamped_session} if stamped_session is not None else {})}

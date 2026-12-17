@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import threading
+import time
 
 from memory.store import digest
 
@@ -170,7 +171,7 @@ def response_notes(text: str) -> dict:
 #   id=opc-memory@note_parts.classify,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies every changed unlabelled note in packed sealed Opus high calls with exact covering-span checks and resumable content-hash receipts; retries a failed note once then keeps it as flagged L3 text.,
+#   comment=Classifies every changed unlabelled note in packed sealed Sol high calls with exact covering-span checks and resumable content-hash receipts; retries a failed note once then keeps it as flagged L3 text.,
 # ]
 def classify(notes: list[dict], *, call=sealed_call, cfg=None) -> tuple[dict, dict]:
     """Batch the first pass; retry only failed notes once, never guess L1."""
@@ -200,8 +201,13 @@ def classify(notes: list[dict], *, call=sealed_call, cfg=None) -> tuple[dict, di
         if cache:
             path = cache / (digest(note["id"] + "\0" + note["text"]) + ".json")
             temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"version": VERSION, "sha": digest(note["text"]),
-                "partition": results[note["id"]]}, ensure_ascii=False), encoding="utf-8")
+            temporary.write_text(json.dumps({
+                "version": VERSION,
+                "sha": digest(note["text"]),
+                "created_at": int(time.time() * 1000),
+                "model": MODEL,
+                "partition": results[note["id"]],
+            }, ensure_ascii=False), encoding="utf-8")
             temporary.replace(path)
 
     def attempt(batch, retry=False):
@@ -225,10 +231,16 @@ def classify(notes: list[dict], *, call=sealed_call, cfg=None) -> tuple[dict, di
                     receipt["routes"].append(route)
                 if cache:
                     with (cache / "calls.jsonl").open("a", encoding="utf-8") as output:
-                        output.write(json.dumps({"model": answer.get("model"), "effort": EFFORT,
-                            "account": answer.get("account"), "route": answer.get("route"),
-                            "seconds": answer.get("seconds"), "usage": answer.get("usage"),
-                            "notes": len(batch)}, ensure_ascii=False) + "\n")
+                        output.write(json.dumps({
+                            "created_at": int(time.time() * 1000),
+                            "model": answer.get("model") or MODEL,
+                            "effort": EFFORT,
+                            "account": answer.get("account"),
+                            "route": answer.get("route"),
+                            "seconds": answer.get("seconds"),
+                            "usage": answer.get("usage"),
+                            "notes": len(batch),
+                        }, ensure_ascii=False) + "\n")
             parsed = response_notes(answer["text"])
             if set(parsed) != {note["id"] for note in batch}:
                 raise PartitionError("the returned note ids do not match the requested batch")

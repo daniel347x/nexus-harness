@@ -95,7 +95,7 @@
     if(f.item(k).dataset.open!=='true')await tap(f.item(k).querySelector('.opc-stars-head'));await until(()=>f.item(k).querySelector('.opc-stars-reader'),'saved copy');
     await tap(f.item(k).querySelector('.opc-stars-expand'));await until(big,'Expand');};
   try{
-    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>fetch('../../chrome-extension/codenomad-session-watcher/'+n).then(r=>r.text())));
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>fetch('../static/'+n).then(r=>r.text())));
     for(const code of [shared,preview]){const s=document.createElement('script');s.textContent=code;document.body.append(s);}
     for(const src of ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','marks.js','item-stars.js'])await load('../static/'+src);
     await opcItemStars.ready;

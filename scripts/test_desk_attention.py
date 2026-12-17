@@ -11,7 +11,7 @@ import pytest
 
 import oc_desk
 from memory import desk_records as records
-from test_mem_desk import cfg, db, draft, desk, seed_run, caller, args  # noqa: F401
+from test_mem_desk import DESK_ENV, NOW, cfg, db, draft, desk, seed_run, args  # noqa: F401
 
 RUN = "DK-20261202-110000"
 REF = "B0231.1"
@@ -34,13 +34,22 @@ def write_draft(tmp_path, draft, *, outcome, show_dan=None, **extra):
     return path
 
 
-def rule(args_extra, tmp_path, cfg, db, desk, draft, *, outcome, steer=None, **extra):
-    seed_run(desk, refs=(REF,), program=PROGRAM)
-    file = write_draft(tmp_path, draft, outcome=outcome, **extra)
+def rule(args_extra, tmp_path, cfg, db, desk, draft, *, outcome, **extra):
+    items = seed_run(desk, refs=(REF,), program=PROGRAM)
+    root_id = items[0]["root_message_id"]
+    deliver = ("to-manager" if outcome == "to-manager"
+               else "to-program" if outcome in records.TO_PROGRAM
+               else "recorded")
+    file = write_draft(tmp_path, draft, outcome=outcome, program=PROGRAM, **extra)
     return oc_desk.cmd_rule(
-        args("rule", "--run", RUN, "--file", str(file), *args_extra), cfg, db=db,
-        caller_details=caller(), ingest=lambda c: {"exit": 0},
-        steer_fn=steer or (lambda argv, on_dispatch=None: (0, "delivered")),
+        args("rule", "--run", RUN, "--root", f"M-{root_id}", "--deliver", deliver, "--file", str(file), *args_extra),
+        cfg,
+        desk=desk,
+        db=db,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+        ingest=lambda c: {"ok": True},
     )
 
 
@@ -63,22 +72,17 @@ def test_absent_attention_is_still_a_valid_draft_preserved_green_at_base(draft):
 ])
 def test_existing_rule_entry_stamps_only_information_attention(
         tmp_path, cfg, db, desk, draft, outcome, show_dan, value, expected):
-    sent = []
-
-    def steer(argv, on_dispatch=None):
-        sent.append(Path(argv[argv.index("--file") + 1]).read_text())
-        return 0, "delivered"
-
     shaped = {"show_dan": show_dan, "recommend": "Continue." if outcome in records.CARDS else None}
     if value is not None:
         shaped["attention"] = value
-    assert rule([], tmp_path, cfg, db, desk, draft, outcome=outcome, steer=steer, **shaped) == 0
+    assert rule([], tmp_path, cfg, db, desk, draft, outcome=outcome, **shaped) == 0
     ruling = desk.run_rulings(RUN)[0]
     assert ruling.get("attention") == expected
     assert ("attention" in ruling) is (expected is not None)
     assert ruling["outcome"] == outcome and ruling["show_dan"] == show_dan and ruling["state"] == "active"
     if expected is not None and outcome == "to-manager":
-        assert "Attention: 1 (ordinary)" in sent[0]
+        msg = desk.store.read("SELECT body FROM messages WHERE \"to\" = 'role:primary' ORDER BY id DESC LIMIT 1")[0]
+        assert "Attention: 1 (ordinary)" in msg["body"]
 
 
 @pytest.fixture
@@ -112,11 +116,20 @@ def test_rule_stamps_the_injected_judge_without_a_second_qualification_check(
         calls.append((source, item, evaluation))
         return value
 
-    file = write_draft(tmp_path, draft, outcome="to-dan", attention=2, show_dan=True)
-    seed_run(desk, refs=(REF,), program=PROGRAM)
-    assert oc_desk.cmd_rule(args("rule", "--run", RUN, "--file", str(file)), cfg, db=db,
-                            caller_details=caller(), attention=counted, ingest=lambda c: {"exit": 0},
-                            steer_fn=lambda argv, on_dispatch=None: (0, "delivered")) == 0
+    file = write_draft(tmp_path, draft, outcome="to-dan", attention=2, show_dan=True, program=PROGRAM)
+    items = seed_run(desk, refs=(REF,), program=PROGRAM)
+    root_id = items[0]["root_message_id"]
+    assert oc_desk.cmd_rule(
+        args("rule", "--run", RUN, "--root", f"M-{root_id}", "--deliver", "recorded", "--file", str(file)),
+        cfg,
+        desk=desk,
+        db=db,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+        attention=counted,
+        ingest=lambda c: {"ok": True},
+    ) == 0
     ruling = desk.run_rulings(RUN)[0]
     assert len(calls) == 1 and calls[0][0]["attention"] == 2 and calls[0][1]["program"] == PROGRAM
     assert ("attention" in ruling) is (value is not None) and ruling.get("attention") == value
@@ -145,18 +158,19 @@ def test_no_attention_header_for_older_records_preserved_green_at_base():
 @pytest.mark.parametrize("outcome", ["to-manager", "decided"])
 def test_attention_header_reaches_the_existing_pass_up_and_finish_notice(
         tmp_path, cfg, db, desk, draft, outcome):
-    messages = []
-
-    def steer(argv, on_dispatch=None):
-        if argv[0] == "--manager":
-            messages.append(Path(argv[argv.index("--file") + 1]).read_text())
-        return 0, "delivered"
-
-    assert rule([], tmp_path, cfg, db, desk, draft, outcome=outcome, steer=steer,
+    assert rule([], tmp_path, cfg, db, desk, draft, outcome=outcome,
                 attention=3, show_dan=True, recommend="Continue.") == 0
-    assert oc_desk.cmd_finish(args("finish", "--run", RUN), cfg, caller_details=caller(),
-                              steer_fn=steer) == 0
-    manager_messages = [text for text in messages if "Attention: 3 (high)" in text]
+    assert oc_desk.cmd_finish(
+        args("finish", "--run", RUN),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+        explain_fn=lambda *a, **kw: 0,
+    ) == 0
+    rows = desk.store.read("SELECT body FROM messages WHERE \"to\" = 'role:primary' ORDER BY id")
+    manager_messages = [row["body"] for row in rows if "Attention: 3 (high)" in (row["body"] or "")]
     assert len(manager_messages) == 1
     if outcome == "to-manager":
         assert "Passed up to the Manager" in manager_messages[0]

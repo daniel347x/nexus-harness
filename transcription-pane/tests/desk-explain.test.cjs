@@ -4,11 +4,13 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/desk-history.js'), 'utf8');
+const { inject } = require('./_app_metadata_fixture.cjs');
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/desk/history.json'), 'utf8'));
 const NOW = 1800000000000, RID = 'DR-20270115-004';
 const copy = value => JSON.parse(JSON.stringify(value));
 function load() {
-  const win = {console}; vm.runInNewContext(source, win); return win.opcDeskHistory;
+  const win = {console}; inject(win);
+  vm.runInNewContext(source, win); return win.opcDeskHistory;
 }
 function helpEntry() {
   const win = {window: {}};

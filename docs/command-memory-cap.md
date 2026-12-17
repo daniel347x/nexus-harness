@@ -1,9 +1,17 @@
 # Agent command memory cap
 
-On the Engine Room WSL host, one cgroup budget covers the local command trees of
-each OpenCode or host-managed Claude Code conversation, in the foreground and
-background. It applies to every role. It does not cover work run on Windows, on
-a remote host, or in a separately launched service.
+On the Engine Room WSL host, one cgroup budget (`engine-room-tools.slice`) covers
+the local command trees of each OpenCode or host-managed Claude Code conversation,
+in the foreground and background. It applies to every role. It does not cover
+work run on Windows, on a remote host, or in a separately launched service.
+
+**Antigravity (Neon) is session-scoped, not per-command wrapped:** there is no
+per-command Neon tool wrapper (cut by Dan `[ap:CDRNX9]`). Instead,
+`scripts/claude_headless/antigravity.py` launches each Neon generation inside a
+dedicated transient system scope (`oc-neon-<sid>-g<gen>.scope`,
+`CollectMode=inactive-or-failed`) directly under static **`engine-room.slice`**
+via `sudo -n /usr/bin/busctl --system StartTransientUnit`, with zero unscoped
+fallback.
 
 | Budget | Start reclaim and slow allocation | Hard memory limit | Separate swap limit |
 |---|---:|---:|---:|
@@ -16,8 +24,10 @@ process in the affected group. It can pick a child or another command in that
 group, not necessarily the shell that started it. At the shared limit, a
 different agent's command may be the victim. This is not a session stop,
 automatic retry, or new tool timeout. The conversation can still receive a
-message. The hosts stay outside the tools slice; their placement and warm
-handoff do not change.
+message. The hosts stay outside `engine-room-tools.slice`; at the exec boundary of
+host/daemon launchers, `scripts/memory_cap_host.py` escapes back into `/init.scope`
+(failing closed with `escape_failed` on any migration error), so host placement
+and warm handoff do not change.
 
 ## One-time installation
 
@@ -33,9 +43,15 @@ bash "$C/scripts/oc.sh" memory_cap --status
 bash -lc "bash '$C/scripts/restart_oc_server.sh' --activate"
 ```
 
-The installer starts and enables `engine-room-tools.slice` and
-`oc-memory-cap-watch.service`, supplies the per-session slice defaults and
-installs the user-run shell adapters. No new sudo rule is required.
+The installer validates the shim AST closure and `python3 -I` import, installs the
+commit-addressed closure into `/usr/local/lib/oc-memory-cap/commits/<commit>/`
+(`memory_cap_exec.py`, `engine/__init__.py`, `engine/identity.py`,
+`config/command_memory_cap.json`, `manifest.json`) from a published snapshot,
+atomically symlinks the configured `native_names` (`bash`, `zsh`, `sh`, `pwsh`,
+`powershell`, `cmd`, `shell`) plus `memory_cap_exec.py`, installs and starts
+`engine-room-tools.slice`, `engine-room-tools-.slice.d/50-session-memory.conf`,
+`oc-memory-cap-watch.service`, and `journald-oc-oom.conf`, and verifies the live
+installation via `--status`. No new sudo rule is required.
 OpenCode's next shell call uses the plugin after activation; a running shell
 does not move. For an already running Claude host, the Manager runs
 `bash "$C/scripts/oc.sh" claude_restart --warm`. It must say it kept the old
@@ -46,30 +62,38 @@ a new machine already uses the new launch code.
 
 ## Check and respond
 
-- `oc.sh memory_cap --status` shows the watcher and actual shared and active
-  session limits. In a new shell tool call try `cat /proc/$$/cgroup`: it should
+- `oc.sh memory_cap --status` checks that `oc-memory-cap-watch.service` is
+  `active`, that the running watcher, installed shim, and published snapshot share
+  the same 40-hex commit, that every installed closure file and
+  `journald-oc-oom.conf` match by SHA-256 and import cleanly under `python3 -I`,
+  and that the live shared and active session cgroup budgets match config
+  (printing `not known` with the exact reason and exiting non-zero on any failure).
+  In a new shell tool call try `cat /proc/$$/cgroup`: it should
   show an `oc-mem-….scope` under that conversation's tools slice. When two tool
   calls of the same conversation overlap, their last components differ, but
   their session slice is identical. An ordinary terminal is not a check of the
   agent path. Inspect `memory.events`, `memory.events.local` and
   `memory.oom.group` at the path under `/sys/fs/cgroup`.
-- `journalctl -u oc-memory-cap-watch.service` shows the watcher. A confirmed
-  kill produces one incident per affected command, with a time, command
-  preview and session ID. When available it includes the program and socket.
+- `journalctl -u oc-memory-cap-watch.service` shows the `Type=notify` watcher.
+  On startup it sends `READY=1`, replays every journald-retained boot over kernel
+  and PID 1 OOM match sets, then tails live events. A confirmed kill commits one
+  idempotent act-2 `Mail.send` notice (`kind='notice'`, `delivery='steer'`,
+  `wake='now'`, `key='memory-cap:<scope>'`) directly to **`role:primary`** as
+  attested `job:oc-memory-cap-watch`, with the time, command preview, session ID,
+  and (when `Room.session(..., live=False)` returns them) program and socket.
+  Any `Mail.send` or journal read failure propagates loudly (non-zero exit).
   The watcher does not depend on the killed process. The affected tool output
-  shows the kill when its output is still open. The notification goes to the
-  inbox while it covers and otherwise directly to the current primary.
-  The Manager may wait, tell Dan, talk to the Conductor, or resume and clean
-  up if safe. Nothing is restarted automatically.
-- A notice with no available recipient waits locally. A lost send reply is
-  reconciled by its exact native message ID, not sent again blindly.
-  `--status` distinguishes pending, admitted and unconfirmed dispatches.
-  A scope-attachment failure is logged and the original command runs once.
+  shows the kill when its output is still open. The Manager may wait, tell Dan,
+  talk to the Conductor, or resume and clean up if safe. Nothing is restarted
+  automatically.
+- A scope-attachment failure is logged and the original command runs once.
 - To see the actual route when the Manager is expecting a test, run
   `oc.sh memory_cap --test-notice /absolute/scratch/directory` (the directory
   must exist). This deliberately kills a bounded allocator under a **separate
-  1 GiB limit**, never the real limit, and sends a clearly labelled test
-  notice. Do not use an oversized workload to test the actual 80 GiB cap.
+  1 GiB limit** in a disposable namespace, runs `watch(once=True)` to commit its
+  keyed `Mail.send` notice to `role:primary`, and verifies the committed row
+  through `Room.message_by_key` and `Room.messages`. Do not use an oversized
+  workload to test the actual 80 GiB cap.
 
 Design and deployment receipts: [ap:X67R0V]. The original failure and the
 reason not to repeat its Git command: [ap:X0OI5D].

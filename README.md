@@ -79,7 +79,7 @@ From the outside, it comes down to one command. `oc.sh view` (the boom) lists ev
 
 Not every job needs the full procedure. A **quick program** is one bounded job, started in a minute or two, owned by a Conductor so that it outlives the conversation that launched it, with one place that says where it stands. It promotes itself to the full procedure if the job turns out bigger than it looked.
 
-A **forklift** is the fastest way to start one. Say "forklift this" (or "engage …", "fork it", "fork boom"), and the Manager forks its own conversation, in one background call, into a copy that already knows everything you discussed. The copy decides as it goes: it answers itself, asks or follows up with the programs the topic belongs to, or checks for running work it would collide with, prepares zero, one or several quick programs and launches them while you keep talking (a fork that launched is a forklift). Its **doorbell**, a background wait in the Manager's conversation, rings once, when it is done or its program is running or done, and its report names every program it touched. `oc.sh engage "[ap:PROG]"` is the one look at a program before engaging it: its state, its agents and every open move's exact command ([`docs/REFERENCE.md`](docs/REFERENCE.md), *Manager forks and forklifts*).
+A **forklift** is the fastest way to start one. Say "forklift this" (or "engage …", "fork it", "fork boom"), and the Manager forks its own conversation (`oc.sh seat quick --fork-self`) into a copy that already knows everything you discussed. The copy decides as it goes: it answers itself, asks or follows up with the programs the topic belongs to, or checks for running work it would collide with, prepares zero, one or several quick programs and launches them while you keep talking (a fork that launched is a forklift). Its **ring** (`oc.sh ring`) wakes the Manager's conversation once it finishes or its program is running or done, and its report names every program it touched. `oc.sh room` is the sole managed-state read path ([`docs/REFERENCE.md`](docs/REFERENCE.md), *Manager forks and forklifts*).
 
 Why that matters, in its author's words: *"that few minutes is when I've got five things on my mind … I just want to say them, and only have to wait thirty seconds between each thing."*
 
@@ -124,10 +124,9 @@ The Manager App is a local web app that sits beside your agents on the desktop a
 Both runtimes are supported, and one program can use both.
 
 - **Claude Code** runs headless on your Claude Max subscription through this repository's host (`scripts/claude_host.sh`), a local owner of the official Claude Code CLI. It starts and supervises Managers, Conductors and workers, keeps exact send receipts and replayable records, offers interrupt, model and effort controls that read back what was applied, and halts in plain view at a usage limit instead of retrying blind.
-- **OpenCode** runs as one local server, with any provider; on it, GPT-6.1 Sol does most of the doing. This repository adds a layer around it: a payload proxy in front of every model provider (prompt caching under control, and rate limits ridden out for about 25 minutes before OpenCode sees one), six plugins (`context_status` and a [readable-prose writer instruction](docs/readable-prose.md) among them), a master configuration with auto-compaction off, a restart that proves every new configuration on a throwaway server first, and upgrades checked against the new OpenCode source, with rollback.
-- **One set of tools drives both:** more than 30 `oc_*` commands behind one launcher, `scripts/oc.sh`. A session is `ses_…` on OpenCode and `cc-…` on Claude Code, and the tools take either.
+- **OpenCode** runs as one local server, with any provider; on it, GPT-6.1 Sol does most of the doing. This repository adds a layer around it: a payload proxy in front of every model provider (prompt caching under control, and rate limits ridden out for about 25 minutes before OpenCode sees one), a set of plugins (`context_status`, the [readable-prose writer instruction](docs/readable-prose.md) and the [run-on safeguard](docs/runon-safeguard.md) among them), a master configuration with auto-compaction off, a restart that proves every new configuration on a throwaway server first, and upgrades checked against the new OpenCode source, with rollback.
+- **One store, one read path, one set of tools:** `engine.sqlite3` holds managed program, session and message state (`oc.sh room` reads it; `oc.sh ring` arms wakes; `oc.sh room answer M-‹n› --file F` answers asks), and more than 30 `oc_*` commands run behind one launcher, `scripts/oc.sh`, across OpenCode (`ses_…`), Claude Code (`cc-…`) and Antigravity/Neon (`agy-…`).
 - **The cast:** 140 dispatched and quick agent files, most of them one per model and thinking level, across Claude, GPT, DeepSeek, Gemini, GLM, Grok, Kimi and Qwen: model wrappers for this setup, not drop-in files. On Claude Code, the prompts are composed at launch from the same sources, with a drift check that warns loudly if the two have come apart.
-- **CodeNomad:** a small Chrome extension tells the app which session is on screen in CodeNomad, a third-party OpenCode web client. It is used less now that the Manager runs on Claude Code.
 
 ## The skill is a Workflowy subtree
 
@@ -173,10 +172,10 @@ I'm Daniel Nissenbaum: an ex-principal at Microsoft (five years), an individual 
 
 ## Reference and license
 
-- [`docs/REFERENCE.md`](docs/REFERENCE.md): the operator reference (the previous README): the Manager CLI, seats, forks and forklifts, doorbells, telemetry.
+- [`docs/REFERENCE.md`](docs/REFERENCE.md): the operator reference (the previous README): the Manager CLI, seats, forks and forklifts, rings, telemetry.
 - [`docs/claude-headless-host.md`](docs/claude-headless-host.md) and [`docs/claude-headless-manager.md`](docs/claude-headless-manager.md): the Claude Code host and the headless Manager.
 - [`docs/server-lifecycle.md`](docs/server-lifecycle.md): what the OpenCode restart does, step by step.
-- The guards on every agent shell call: [`docs/root-search-guard.md`](docs/root-search-guard.md) (whole-tree searches from a root) and [`docs/delete-guard.md`](docs/delete-guard.md) (recursive deletes outside scratch, with a reviewing agent and one switch: `oc.sh delete_guard mode`).
+- The guards on every agent shell call: [`docs/root-search-guard.md`](docs/root-search-guard.md) (whole-tree searches from a root) and [`docs/delete-guard.md`](docs/delete-guard.md) (recursive deletes outside scratch, reviewed through the Desk with one switch: `oc.sh delete_guard mode`).
 - [`transcription-pane/README.md`](transcription-pane/README.md): the Manager App, part by part.
 - [`docs/readme/README.md`](docs/readme/README.md): how this page's screenshots are made.
 - [NEXUS](https://github.com/daniel347x/workflowy-nexus): the Workflowy tooling underneath.

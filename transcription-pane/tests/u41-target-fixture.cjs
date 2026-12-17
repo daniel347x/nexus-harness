@@ -61,7 +61,7 @@ function editor(t, {storage, records = [], older = false} = {}) {
   }};
   f.el('claude-sessions-frame').contentWindow = child;
   f.api.state.editorId = 'u41-editor-' + f.api.state.pageEpoch;
-  vm.runInContext('Object.assign(this.api,{recoverClaudeTarget,moveToCurrentManager,freezeRefineTarget,replySends,replySendWaiters});', f.ctx);
+  vm.runInContext('Object.assign(this.api,{moveToCurrentManager,freezeRefineTarget,replySends,replySendWaiters});', f.ctx);
   if (older) {
     vm.runInContext(readAsset('manager-order.js') + '\n' + readAsset('older-manager.js'), f.ctx);
     f.el('older-manager').querySelector = selector => f.el(selector === 'button' ? 'older-button' : 'older-line');

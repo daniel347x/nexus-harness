@@ -1,10 +1,8 @@
-"""Stored stream clocks, not token-rate estimates; offline phase-view and peek-duration regressions."""
+"""Stored stream clocks, not token-rate estimates; offline phase-view regressions."""
 import json
-import sqlite3
 
 import pytest
 
-import oc_peek
 import oc_telemetry as T
 
 
@@ -120,18 +118,24 @@ def test_real_cut2b_seq2359_timestamp_geometry():
 
 
 class FakeInventory:
-    sessions = [dict(sid="ses_author", backend="opencode", title="Retitled author", row="PROMPT_AUTHOR", agent="sol", created=0),
-                dict(sid="ses_helper", backend="opencode", title="helper", kind="helper", agent="sol", created=0),
-                dict(sid="cc-native", backend="claude", title="Claude", agent="opus", created=0)]
+    sessions = [dict(sid="ses_author", engine="opencode", backend="opencode", title="Retitled author",
+                     role="prompt_author", row="PROMPT_AUTHOR", agent="sol", created=0),
+                dict(sid="ses_helper", engine="opencode", backend="opencode", title="helper",
+                     role="helper", agent="sol", created=0),
+                dict(sid="cc-native", engine="claude", backend="claude", title="Claude",
+                     role="implementer", agent="opus", created=0)]
+
+    def __init__(self, room=None, request=None):
+        self._owns_room = False
+
+    def close(self):
+        pass
 
     def resolve(self, sid):
         return next(s for s in self.sessions if s["sid"] == sid)
 
     def program(self, _prog):
         return self.sessions
-
-    def _oc(self, _where, _args):
-        return []
 
 
 def fake_load(_inv, _s, _cache):
@@ -149,7 +153,7 @@ def test_program_mode_all_roles_window_filter_json_and_totals(monkeypatch, capsy
     assert doc["total"]["steps"] == 2 and doc["elapsed_ms"] == 1400
     assert doc["total"]["wall_ms"] == 2800  # summed session time, NOT elapsed
     assert set(doc["by_role"]) == {"PROMPT AUTHOR", "HELPER"}
-    assert doc["unsupported"][0]["sid"] == "cc-native"
+    assert doc["unsupported"][0] == {"sid": "cc-native", "reason": "phases unavailable"}
     assert [s["step_details"][0]["idx"] for s in doc["sessions"]] == [9, 9]
     assert "_spans" not in doc["sessions"][0]["step_details"][0]
     report = "\n".join(T.phase_report(doc, full=True))
@@ -178,30 +182,20 @@ def test_copied_fork_history_is_not_the_forks_time(monkeypatch):
 
 def test_program_includes_unlabelled_native_children_and_helpers_not_unrelated_sessions():
     class Family(FakeInventory):
-        def _oc(self, _where, _args):
+        class room:
+            sessions_born = staticmethod(
+                lambda *a, **k: {"ok": True, "items": [], "has_more": False, "next_cursor": None})
+
+        def all_sessions(self):
             return [dict(sid="child", parent="ses_author", created=1),
                     dict(sid="grandchild", parent="child", created=2),
                     dict(sid="unrelated", parent="someone_else", created=3)]
 
+        def _session_row(self, item):
+            return dict(item)
+
     assert {s["sid"] for s in T.phase_program_targets(Family(), "ABCDEF")} == {
         "ses_author", "ses_helper", "cc-native", "child", "grandchild"}
-
-
-def test_clock_cache_roundtrip_and_rewritten_streaming_step():
-    con = sqlite3.connect(":memory:")
-    con.execute("create table session_message (seq integer, id text, type text, time_created integer, "
-                "time_updated integer, data text, session_id text)")
-    data = {"time": {"created": 1000}, "content": [reasoning(1100, None)]}
-    con.execute("insert into session_message values (0, 'msg_0', 'assistant', 1000, 1000, ?, 'ses_cache')",
-                (json.dumps(data),))
-    first, _ = T.load_opencode(con, "ses_cache", None)
-    assert T.phase_step(first["steps"][0])["flags"] == ["incomplete"]
-    data["time"].update(streamed=1800, completed=2400)
-    data["content"] = [reasoning(1100, 1500), tool(1501, 1800, 2300)]
-    con.execute("update session_message set time_updated=2500, data=?", (json.dumps(data),))
-    updated, how = T.load_opencode(con, "ses_cache", json.loads(json.dumps(first)))
-    assert how == "+1 rows" and T.phase_step(updated["steps"][0])["ms"]["execution"] == 500
-    assert T.load_opencode(con, "ses_cache", updated)[1] == "cached"
 
 
 @pytest.mark.parametrize("args", [["--since", "2026-01-01"], ["--phases", "--since", "bad"],
@@ -211,16 +205,6 @@ def test_bad_windows_fail_without_opening_a_database(args, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         T.main(["--sid", "ses_author", *args])
     assert exc.value.code == 2
-
-
-def test_peek_index_duration_and_unknown_live_times(capsys):
-    oc_peek.render_index([{"type": "assistant", "time": {"created": 1000, "completed": 220649}, "content": []},
-                          {"type": "assistant", "time": {"created": 230000}, "content": []},
-                          {"type": "user", "time": {"created": 240000}, "text": "go"}])
-    rows = capsys.readouterr().out.splitlines()
-    assert "219.6s" in rows[0] and "#0" in rows[0]
-    assert "—" in rows[1] and "—" in rows[2]
-    assert not any("None" in r for r in rows)
 
 
 # ---------------------------------------------------------------- the pane's per-run phase lines (GPT sessions only)
@@ -248,7 +232,7 @@ class PaneInventory:
     def __init__(self, sessions):
         self.sessions = {s["sid"]: s for s in sessions}
 
-    def get(self, sid):
+    def get(self, sid, live=True):
         return self.sessions.get(sid)
 
     def resolve(self, sid):
@@ -260,69 +244,67 @@ class PaneInventory:
     def program(self, _prog):
         return list(self.sessions.values())
 
-    def _oc(self, _where, _args):
-        return []
+    def close(self):
+        pass
 
 
-GPT = dict(sid="ses_gpt", backend="opencode", title="⚡ quick worker · U01 implementer", agent="quick-sol61-fast-xhigh",
+GPT = dict(sid="ses_gpt", engine="opencode", backend="opencode", role="implementer",
+           title="⚡ quick worker · U01 implementer", agent="quick-sol61-fast-xhigh",
            model="openai/gpt-6.1-sol-fast", created=T0)
 
 
-def test_a_gpt_session_with_two_runs_shows_two_phase_lines_equal_to_the_cli(monkeypatch, capsys):
+def test_a_gpt_session_phase_line_matches_the_cli_and_formats_wall_share(monkeypatch, capsys):
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
     inv = PaneInventory([GPT])
     entry = T.pane_session(inv, "ses_gpt")
-    assert entry["streamPhases"] is True and len(entry["segments"]) == 2
-    lines = [seg["stream"]["line"] for seg in entry["segments"]]
-    assert all(lines) and all(line.startswith("wall · wait ") and " · tools " in line for line in lines)
-    first, second = (seg["stream"] for seg in entry["segments"])
-    assert (first["since"], first["until"]) == (None, T0 + 30 * 60_000) and second["until"] is None
-    assert first["completed"] == 2 and second["completed"] == 1, "each run counts its own steps only"
-    assert first["wall_ms"] == 90_990, "the 30-minute gap between runs is in neither run"
+    assert entry["streamPhases"] is True and len(entry["segments"]) == 1
+    stream = entry["segments"][0]["stream"]
+    assert stream is not None and stream["line"].startswith("wall · wait ") and " · tools " in stream["line"]
+    assert (stream["since"], stream["until"]) == (None, None)
+    assert stream["completed"] == 3 and stream["wall_ms"] == 2_100_990
     monkeypatch.setattr(T, "Inventory", lambda: inv)
-    for seg in entry["segments"]:
-        argv = seg["stream"]["cli"].split()[2:]          # drop "oc.sh telemetry"
-        assert T.main([*argv, "--json"]) == 0
-        cli = json.loads(capsys.readouterr().out)["total"]
-        assert (cli["ms"], cli["wall_ms"], cli["completed"]) == (seg["stream"]["ms"], seg["stream"]["wall_ms"],
-                                                                 seg["stream"]["completed"])
+    argv = stream["cli"].split()[2:]          # drop "oc.sh telemetry"
+    assert T.main([*argv, "--json"]) == 0
+    cli = json.loads(capsys.readouterr().out)["total"]
+    assert (cli["ms"], cli["wall_ms"], cli["completed"]) == (stream["ms"], stream["wall_ms"], stream["completed"])
     assert T.iso_to_ms(T.ms_to_iso(T0 + 1)) == T0 + 1
 
 
 def test_idle_and_other_join_the_phase_line_only_when_non_trivial(monkeypatch):
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
     entry = T.pane_session(PaneInventory([GPT]), "ses_gpt")
-    first, second = (seg["stream"] for seg in entry["segments"])
-    assert first["shares"]["idle"] >= T.PANE_OTHER_SHOWN and " · idle " in first["line"]
-    assert first["shares"]["other"] < T.PANE_OTHER_SHOWN and " · other " not in first["line"]
-    assert second["shares"]["other"] < T.PANE_OTHER_SHOWN and " · other " not in second["line"]
+    stream = entry["segments"][0]["stream"]
+    assert stream["shares"]["idle"] >= T.PANE_OTHER_SHOWN and " · idle " in stream["line"]
+    assert stream["shares"]["other"] < T.PANE_OTHER_SHOWN and " · other " not in stream["line"]
 
 
 def test_transcript_only_claude_is_explicitly_unavailable_while_other_models_are_unchanged(monkeypatch):
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
     others = [dict(GPT, sid="ses_ds", agent="quick-ds41-flash", model="openrouter/deepseek/deepseek-v4.1-flash"),
-              dict(GPT, sid="cc-00000001", backend="claude", agent="quick-opus55-high", model="claude-opus-5-5"),
+              dict(GPT, sid="cc-00000001", engine="claude", backend="claude", agent="quick-opus55-high",
+                   model="claude-opus-5-5"),
               dict(GPT, sid="ses_glm", agent="quick-glm", model="openrouter/z-ai/glm-5")]
     inv = PaneInventory(others)
     for s in others:
         entry = T.pane_session(inv, s["sid"])
-        if s["backend"] == "claude":
+        if s["engine"] == "claude":
             assert entry["streamPhases"] is True
             assert all(seg["stream"]["available"] is False and seg["stream"]["line"] == "phases unavailable"
                        for seg in entry["segments"])
         else:
             assert entry["streamPhases"] is False and all("stream" not in seg for seg in entry["segments"]), s["sid"]
-    assert T.is_gpt(dict(backend="opencode", model="", agent="quick-astra-max"))
+    assert T.is_gpt(dict(backend="opencode", model="openai/gpt-6.1-sol-fast"))
+    assert not T.is_gpt(dict(backend="opencode", model="", agent="quick-astra-max"))
     assert not T.is_gpt(dict(backend="opencode", model="", agent="conductor"))
 
 
 def test_a_gpt_session_of_another_role_in_a_program_has_its_phase_lines_too(monkeypatch):
     monkeypatch.setattr(T, "load_steps", lambda *_a, **_k: (two_runs(), "read"))
-    recon = dict(GPT, sid="ses_recon", title="[ap:PROGAA] ▸ RECON")
+    recon = dict(GPT, sid="ses_recon", role="recon", row="RECON", title="[ap:PROGAA] ▸ RECON")
     res = T.pane_program(PaneInventory([recon]), "[ap:PROGAA]")
     entry = res["sessions"]["ses_recon"]
     assert entry["phases"] is False and entry["streamPhases"] is True
-    assert [bool(seg["stream"]["line"]) for seg in entry["segments"]] == [True, True]
+    assert [bool(seg["stream"]["line"]) for seg in entry["segments"]] == [True]
 
 
 # ---------------------------------------------------------------- helper waits vs the worker's own active time

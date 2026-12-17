@@ -1,8 +1,7 @@
-"""Usage-database prices: OpenCode Go's DeepSeek list price, doubled in DeepSeek's peak hours by call time."""
+"""Usage-database prices: published list prices, direct catalog reads, and peak doublings by call time."""
 from __future__ import annotations
 
 import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,7 +39,7 @@ def test_go_deepseek_is_priced_at_list_and_doubled_at_peak(tmp_path):
         db.execute("INSERT INTO calls (id, session_id, timestamp, provider, model, usage_known, input_uncached, "
                    "cache_read, output) VALUES (?, 's', ?, 'opencode-go', 'deepseek-v4.1-flash', 1, ?, ?, ?)",
                    (f"c{index}", stamp, 1_000_000, 100_000_000, 1_000_000))
-    prices.seed_prices(db, catalog=tmp_path / "no-catalog.json")      # the LIST_PRICES row alone prices it
+    prices.seed_prices(db, catalog={})      # the LIST_PRICES row alone prices it
     prices.price_calls(db)
     usd = dict(db.execute("SELECT id, api_proxy_usd FROM calls").fetchall())
     assert usd["c1"] == pytest.approx(0.15 + 0.3 + 0.6)                  # off-peak list price
@@ -78,7 +77,7 @@ def test_peak_multipliers_are_data_for_actual_calls(tmp_path, monkeypatch):
         db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
                    "cache_read,cache_write,output) VALUES (?,'s',?,?,?,1,1000000,0,0,0)",
                    (cid, stamp, provider, model))
-    prices.seed_prices(db, catalog=tmp_path / "no-catalog")
+    prices.seed_prices(db, catalog={})
     prices.price_calls(db)
     rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM calls")}
     assert rows["go_peak"]["api_proxy_usd"] == pytest.approx(3 * rows["go_off"]["api_proxy_usd"])
@@ -113,7 +112,7 @@ def test_go_cache_writes_use_the_miss_price_instead_of_leaving_the_whole_call_un
     db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
                "cache_read,cache_write,output) VALUES ('c','s',?,'opencode-go','deepseek-v4.1-flash',1,0,0,1000000,0)",
                (MON_OFF,))
-    prices.seed_prices(db, tmp_path / "missing-catalog")
+    prices.seed_prices(db, catalog={})
     prices.price_calls(db)
     assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(0.15)
 
@@ -131,7 +130,7 @@ def test_the_deepseek_subscription_plans_are_stored_at_their_full_rate(tmp_path,
     db.execute("INSERT INTO calls (id,session_id,timestamp,provider,model,usage_known,input_uncached,"
                "cache_read,output) VALUES (?,'s',?,?,?,1,1000000,1000000,1000000)",
                (cid, MON_PEAK, provider, model))
-    prices.seed_prices(db, tmp_path / "no-catalog.json")
+    prices.seed_prices(db, catalog={})
     prices.price_calls(db)
     assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(expected)
 
@@ -163,49 +162,40 @@ def test_a_cache_write_priced_per_cache_lifetime_stores_its_shortest_lifetime(tm
     assert db.execute("SELECT api_proxy_usd FROM calls").fetchone()[0] == pytest.approx(2 + 0.2 + 2.5 + 8)
 
 
-def test_the_live_v2_catalog_is_normalized_and_snapshotted(tmp_path):
+def test_a_v2_catalog_file_is_normalized_with_its_derived_endpoint(tmp_path):
     live = tmp_path / "api.json"
     live.write_text(json.dumps(V2_CATALOG), encoding="utf-8")
-    snapshot = tmp_path / "cache" / "models-v2.json"
-    catalog = prices.load_catalog(snapshot=snapshot, legacy=tmp_path / "no-legacy.json", url=live.as_uri())
-    assert not catalog.degraded and "v2 catalog" in catalog.source
+    catalog = prices.load_catalog(live)
+    assert isinstance(catalog, prices.Catalog)
+    assert catalog.source == str(live)
     assert catalog["example"]["models"]["m1"]["cost"] == {"input": 2, "cache_read": 0.2, "cache_write": 2.5,
                                                          "output": 8}
-    assert json.loads(snapshot.read_text(encoding="utf-8"))["catalog"]["example"]["models"]["m1"]["cost"]["output"] == 8
-    again = prices.load_catalog(snapshot=snapshot, legacy=tmp_path / "no-legacy.json",
-                                url=(tmp_path / "gone.json").as_uri())
-    assert not again.degraded and "snapshot" in again.source       # the snapshot spares the download
-    assert again["example"]["api"] == "https://api.example.com/v1"  # the derived endpoint survives the round trip
-    assert again["example"]["api_derived"] is True
+    assert catalog["example"]["api"] == "https://api.example.com/v1"  # the derived endpoint survives normalization
+    assert catalog["example"]["api_derived"] is True
 
 
-def test_a_stale_snapshot_is_used_but_marked(tmp_path):
-    snapshot = tmp_path / "models-v2.json"
-    snapshot.write_text(json.dumps({"version": prices.CATALOG_SNAPSHOT_VERSION, "url": "…", "catalog": V2_CATALOG}),
-                        encoding="utf-8")
-    os.utime(snapshot, (0, 0))
-    catalog = prices.load_catalog(snapshot=snapshot, legacy=tmp_path / "no-legacy.json",
-                                  url=(tmp_path / "unreachable.json").as_uri())
-    assert catalog.degraded and "stale v2" in catalog.source
+def test_a_fetched_catalog_names_its_declared_url_and_never_a_snapshot(tmp_path):
+    url = "https://catalog.example/api.json"
+    catalog = prices.load_catalog(url=url, fetcher=lambda _url: V2_CATALOG)
+    assert catalog.source == f"OpenCode v2 catalog {url}"
     assert catalog["example"]["models"]["m1"]["cost"]["output"] == 8
+    assert not hasattr(prices, "CATALOG_SNAPSHOT") and not hasattr(prices, "LEGACY_CATALOG")
 
 
-def test_the_legacy_v1_file_is_only_a_warned_fallback(tmp_path):
-    legacy = tmp_path / "models.json"
-    legacy.write_text(json.dumps({"anthropic": {"models": {"claude-haiku-5-5": {"cost": {
-        "input": 0.1, "cache_read": 0.01, "cache_write": 0.125, "output": 0.5}}}}}), encoding="utf-8")
-    catalog = prices.load_catalog(snapshot=tmp_path / "no-snapshot.json", legacy=legacy,
-                                  url=(tmp_path / "unreachable.json").as_uri())
-    assert catalog.degraded and "legacy v1 catalog" in catalog.source
-    assert catalog["anthropic"]["models"]["claude-haiku-5-5"]["cost"]["input"] == 0.1
-
-
-def test_seed_prices_says_out_loud_when_only_a_fallback_answered(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(prices, "load_catalog", lambda path=None: prices.Catalog(
-        {}, source="legacy v1 catalog ~/.cache/opencode/models.json (written 2026-10-07)", degraded=True))
+def test_an_unreadable_or_empty_catalog_raises_loudly(tmp_path):
+    with pytest.raises(prices.CatalogLoadError) as missing:
+        prices.load_catalog(tmp_path / "gone.json")
+    assert "catalog_load_failed" in str(missing.value)
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"nothing": {}}', encoding="utf-8")
+    with pytest.raises(prices.CatalogLoadError):
+        prices.load_catalog(empty)
+    with pytest.raises(prices.CatalogLoadError):
+        prices.load_catalog(url="https://catalog.example/api.json",
+                            fetcher=lambda _url: (_ for _ in ()).throw(OSError("fixture offline")))
     db = usage_db_store.connect(tmp_path / "usage.sqlite")
-    prices.seed_prices(db)
-    assert "legacy v1 catalog" in capsys.readouterr().err
+    with pytest.raises(prices.CatalogLoadError):
+        prices.seed_prices(db, tmp_path / "absent.json")
 
 
 @pytest.mark.parametrize("provider,model,cache", [

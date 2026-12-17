@@ -243,7 +243,8 @@ test('W2.4 item favourites keep the last complete list when page two fails',asyn
   changed=true;await loaded.context.opcItemStars.refresh();
   assert.equal(kind.has(KEY),true);
   assert.equal(kind.has(favoriteKey(0)),false);
-  assert.equal(kind.status(),'unavailable');
+  assert.equal(kind.status(),'error');
+  assert.equal(kind.gone(),false);
 });
 
 test('W2.4 item favourites fence out a superseded page walk',async()=>{

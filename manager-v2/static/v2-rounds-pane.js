@@ -1,6 +1,6 @@
 /* Manager App v2 direct-mount unified Rounds + Starred pane.
- * Mounts directly into desktop #rounds-pane, standalone :9912, and (in Track 2) phone /m #m-rounds.
- * Preserves V1's exact Desk-stamped turn filter (⚖️ + on-demand Room.decision), shared OR/AND/NOT tag filtering,
+ * Mounts directly into desktop #rounds-pane, /v2/, and phone /m #m-rounds.
+ * Preserves V1's exact Desk-stamped turn filter (⚖️ + on-demand /api/v2/decisions/<id>), shared OR/AND/NOT tag filtering,
  * page-local note folds with 6-line collapsed summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion
  * via GET /api/v2/notes/turn/<id>, and Conversation-only read dots + Mark all read with 10 s inline Undo.
  */
@@ -96,7 +96,7 @@
   //   id=opc-v2@mountV2Rounds,
   //   slice_labels=opc-v2,opc-v2-rounds,
   //   kind=ast,
-  //   comment=Direct-mount unified V2 Rounds and Starred pane controller: mounts scoped .v2-rounds-mount with This conv vs All scopes, Manager-session vs Date sort, ★/📝/⚖️ Desk-turn filter + on-demand Room.decision(ruling_id) disclosure, dynamically loaded shared OR/AND/NOT filter and chip gestures, page-local note folds with 6-line summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion via GET /api/v2/notes/turn/<id>, Conversation-only read dots + Mark all read with 10 s inline Undo, and calm HTTP 503 degradation.,
+  //   comment=Direct-mount unified V2 Rounds and Starred pane controller: mounts scoped .v2-rounds-mount with This conv vs All scopes, Manager-session vs Date sort, ★/📝/⚖️ Desk-turn filter + on-demand /api/v2/decisions/<id> disclosure (labelling retired Docket D-<n> rows historical), dynamically loaded shared OR/AND/NOT filter and chip gestures, page-local note folds with 6-line summary, All-scope unstar confirmation + dim-in-place, on-demand saved body expansion via GET /api/v2/notes/turn/<id>, Conversation-only read dots + Mark all read with 10 s inline Undo, and calm HTTP 503 degradation.,
   // ]
   function mountV2Rounds(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Rounds requires a host element');
@@ -519,7 +519,9 @@
       const idEl = doc.createElement('strong');
       idEl.textContent = [d.id, dec && dec.id !== d.id ? dec.id : null].filter(Boolean).join(' · ');
       dhead.append(idEl);
+      const isHistoricalDocket = Boolean(d.historical || /^D-\d+$/i.test(String(d.id || '')));
       for (const chipText of [
+        isHistoricalDocket ? 'historical (Docket retired at C7)' : null,
         ruling?.outcome,
         ruling?.state || dec?.state,
         ruling?.item?.program || dec?.program,
@@ -772,7 +774,7 @@
 
         card.append(chead);
 
-        // Desk-stamped turn chips (DR-… clickable for on-demand Room.decision + View ↗).
+        // Desk-stamped turn chips (DR-… / historical D-… clickable for on-demand /api/v2/decisions/<id> + View ↗).
         if (dEntries.length) {
           const chips = doc.createElement('div');
           chips.className = 'v2-desk-chips';

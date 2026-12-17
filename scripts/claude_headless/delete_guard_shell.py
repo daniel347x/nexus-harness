@@ -1100,7 +1100,7 @@ def _py_code_offsets(code):
     import io, tokenize
     try:
         toks = list(tokenize.generate_tokens(io.StringIO(code).readline))
-    except Exception:
+    except (tokenize.TokenError, IndentationError):
         return None
     lines = code.split('\n')
     starts = [0]

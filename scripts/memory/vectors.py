@@ -11,10 +11,11 @@ Search owns filters, RRF, protection, copies, time, climbs and rendering.
 """
 from __future__ import annotations
 
-import sys
+import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -44,8 +45,10 @@ def database_identity(db):
 
 
 def file_stamp(path):
-    stat = path.stat()
-    return [stat.st_ino, stat.st_mtime_ns, stat.st_size]
+    target = Path(path)
+    stat = target.stat()
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    return [stat.st_ino, stat.st_size, digest]
 
 
 def load_matrix(paths, generation, identity, *, space=HOSTED, encoding=codec.ENCODING):
@@ -246,6 +249,6 @@ def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None =
         missing = [str(level) for level, (_, ids) in matrices.items() if not len(ids)]
         if missing:
             result["reason"] = "no vectors yet in levels " + ", ".join(missing) + ": run oc.sh mem embed"
-    except Exception as exc:
+    except (embed.EmbeddingError, OSError, ValueError, KeyError) as exc:
         result.update(lists={}, reason="meaning vectors unavailable: " + embed.failure_name(exc))
     return result

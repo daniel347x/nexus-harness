@@ -11,9 +11,13 @@ Environment=HOME=@HOME@
 # minute's imports cheap (the sampler must stay well under 1% of one core).
 # --slot 30 matches OnCalendar's second, so the record carries how late the sampler started (sampler.start_lag_ms).
 ExecStart=/bin/bash "@OC_SH@" vitals --sample --slot 30
-# Every source has its own short timeout and the sampler ends itself after about 12 s; this is the backstop. A oneshot
-# unit never overlaps itself: a tick that finds it still running starts nothing.
-TimeoutStartSec=55
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T11:09:42Z
+# (0 healthy runs retained in journal due to LogLevelMax=notice; 3600 s floor per Desk D-504; latest live
+# systemctl show healthy run 1.328 s at 2026-12-15T11:09:30Z inv 57c93129e922). A oneshot unit never overlaps itself.
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=5
 ProtectSystem=full
 # Once a minute: keep the routine start/finish lines out of the journal; warnings and failures still reach it.

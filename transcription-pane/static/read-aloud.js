@@ -197,6 +197,14 @@
     return h ? h + ':' + String(m).padStart(2, '0') + ':' + r : m + ':' + r;
   }
   function plain(message, extra = {}) { return Object.assign(new Error(message), extra); }
+  // The host page's own status line for a failure that has no control of its own (the shared opcMarksNote hook: the
+  // sessions frame's status, /m's notice, View's note line; marks.js hostNote). Without a host the console keeps the
+  // reason, and nothing floats over the page.
+  function hostNote(text) {
+    const fn = globalThis.opcMarksNote;
+    if (typeof fn === 'function') { try { fn(text, true); return; } catch (_) { /* the host's line, never ours */ } }
+    try { console.warn('read-aloud: ' + text); } catch (_) { /* no console */ }
+  }
 
   // Refine's provider settings through the one resolver (refine-settings.js): a thin delegate
   // that adapts the resolved shape to this player's. The desktop conversation frame passes the
@@ -225,10 +233,10 @@
   }
   // The rewrite's own provider/model and thinking level from the 🔊 Read Aloud settings (server-side, shared by phone and
   // desktop), each independently else Refine's (null = both Refine's). Another provider uses Refine's key for it in this
-  // browser; history stays Refine's.
+  // browser; history stays Refine's. A read that fails throws: a guessed provider, model or thinking is never put in its place.
   async function rewriteChoice() {
-    try { const got = await api('GET', '/api/read-aloud/settings'); return got && got.rewrite && (got.rewrite.provider || got.rewrite.thinking) ? got.rewrite : null; }
-    catch (_) { return null; }
+    const got = await api('GET', '/api/read-aloud/settings');
+    return got && got.rewrite && (got.rewrite.provider || got.rewrite.thinking) ? got.rewrite : null;
   }
   // An explicit saved rewrite level: with live levels it must be one of them; before the catalog
   // settles (no live levels) a non-empty saved value passes verbatim rather than becoming a guess.
@@ -260,6 +268,10 @@
     const revision = warningRevision;
     warningRead = rewriteChoice().then(choice => {
       if (revision === warningRevision) observeRewriteWarning(choice);
+    }, error => {
+      // Nothing guesses Refine's provider, model or thinking when this read fails: the page's own line says so, and a
+      // rewrite asked for meanwhile refuses with the same reason instead of starting on values nobody recorded.
+      if (revision === warningRevision) hostNote('Read Aloud could not read its rewrite settings: ' + (error?.message || error));
     }).finally(() => { warningRead = null; });
   }
   function rewriteUpdates() {
@@ -532,16 +544,6 @@
     if (!response.ok) throw plain((data && data.error) || 'HTTP ' + response.status, { httpCode: response.status, reason: data && data.status });
     return data;
   }
-  // The desktop's PaneActivity lease (app.js paneActivity): a pane-server restart waits while a rewrite runs.
-  function lease() {
-    const beacon = globalThis.navigator?.sendBeacon?.bind(globalThis.navigator);
-    if (typeof beacon !== 'function' || typeof Blob !== 'function') return () => {};
-    const id = globalThis.crypto?.randomUUID?.() || 'read-aloud-' + Date.now() + '-' + Math.random().toString(36).slice(2);
-    const post = active => { try { beacon('/api/pane-activity', new Blob([JSON.stringify({ schemaVersion: 1, id, kind: 'read-aloud', active })], { type: 'text/plain' })); } catch (_) {} };
-    post(true);
-    const renew = setInterval(() => post(true), 60000);
-    return () => { clearInterval(renew); post(false); };
-  }
   // The passes' measured cost and cache counts, added up for the saved reading (a pass without a price leaves it unpriced).
   function tally(sums, result) {
     if (typeof result.cost === 'number') sums.cost += result.cost; else sums.priced = false;
@@ -586,37 +588,17 @@
   function providerError(e, s, kept = false) {
     const lost = kept ? 'the rest of the message was not rewritten' : 'nothing was saved';
     if (e && (e.userCanceled || e.name === 'AbortError')) return 'Cancelled · ' + lost + '.';
-    if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; ' + lost + '. Try again, or lower ' +
-      (s.readAloudThinking ? 'the rewrite thinking in 🔊 Read Aloud settings.' : 'Refine\'s thinking level.');
+    if (e && e.wasAbort) return 'The rewrite was stopped before it finished; ' + lost + '. Try again.';
     if (s.provider !== 'anthropic' && e && (e.status === 401 || e.status === 403)) return providerLabel(s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
     if (e && e.status === 429) return providerLabel(s.provider) + ' is rate-limiting (HTTP 429) even after retries; try again in a minute.';
     return 'The rewrite failed: ' + ((e && e.message) || String(e));
   }
 
   // @beacon[
-  //   id=opc-pane@readAloudPassDeadline,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Read Aloud-only provider budget: hidden-page time does not spend the existing per-pass limit while mobile JavaScript or network processing may be suspended. The same in-flight job and pass continue; visible stalls still time out and explicit cancellation is unchanged. One visibility listener is released when this pass settles; shared Refine timing is untouched.,
-  // ]
-  function passDeadline(milliseconds, doc) {
-    let end = Date.now() + milliseconds, hiddenSince = doc?.hidden ? Date.now() : null;
-    const changed = () => {
-      if (doc.hidden) { if (hiddenSince === null) hiddenSince = Date.now(); }
-      else if (hiddenSince !== null) { end += Date.now() - hiddenSince; hiddenSince = null; }
-    };
-    doc?.addEventListener?.('visibilitychange', changed);
-    return {
-      read: () => end + (hiddenSince === null ? 0 : Date.now() - hiddenSince),
-      dispose: () => doc?.removeEventListener?.('visibilitychange', changed),
-    };
-  }
-
-  // @beacon[
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One listening job keeps captured context frozen prompts short-first passes bounded frames and coherent saved deltas. Claude shares Refine's Max route without a browser key; all providers retain the existing bounded retry. Catalog loading caller deadlines hidden-page suspension cancellation leases and saved-prefix recovery stay with their owners; Regenerate replaces only this job.,
+  //   comment=One listening job keeps captured context frozen prompts short-first passes bounded frames and coherent saved deltas. Claude shares Refine's Max route without a browser key; all providers retain the existing bounded retry. Catalog loading hidden-page suspension cancellation and saved-prefix recovery stay with their owners; Regenerate replaces only this job.,
   // ]
   function rewrite(spec, { noContext = false, replace = false } = {}) {
     spec = captureSpec(spec);
@@ -629,13 +611,16 @@
     const progress = (phase, text) => { job.phase = phase; job.text = text; for (const f of job.listeners) { try { f(phase, text); } catch (_) {} } };
     const publish = reply => { job.reply = reply; for (const f of job.replies) { try { f(reply); } catch (_) {} } };
     job.promise = (async () => {
-      const release = lease(), started = Date.now();
+      const started = Date.now();
       try {
         // A rewrite click waits for the catalog's own answer, then reads the saved choice through
         // it; an unanswered catalog leaves explicit saved values usable in withChoice.
         await catalogReady();
         if (job.controller.signal.aborted) throw plain('cancelled');
-        const s = withChoice(settingsFor(spec), await rewriteChoice());
+        let choice;
+        try { choice = await rewriteChoice(); }
+        catch (e) { throw plain('Could not read 🔊 Read Aloud\'s rewrite settings (' + (e?.message || e) + '): the rewrite was not started, and no provider, model or thinking was guessed in their place.'); }
+        const s = withChoice(settingsFor(spec), choice);
         if (s.provider !== 'anthropic' && !s.apiKey && s.readAloudModel) throw plain('No ' + providerLabel(s.provider) + ' API key in this browser for Read Aloud\'s rewrite model (' + s.model + '): add that provider\'s key in ⚙ Refine settings (the editor) or Refine setup (the phone), or set 🔊 Read Aloud back to Refine\'s model.');
         if (s.provider !== 'anthropic' && !s.apiKey) throw plain('No Refine API key in this browser. Read Aloud rewrites with Refine\'s provider: add the key in ⚙ Refine settings (the editor) or Refine setup (the phone), then try again.');
         let ctx = null, contextNote = noContext ? 'without the conversation (your choice)' : spec.contextQuery ? '' : (spec.contextNote || 'no conversation context for this view');
@@ -693,15 +678,13 @@
             messageAfter = (messageAfter + (j > k + 1 ? '\n\n' : '') + passes[j].slice(0, FRAME_AHEAD)).slice(0, FRAME_AHEAD);
           const req = request({ text: passes[k], speaker: spec.speaker, history: ctx ? ctx.text : '', historyBoundaries: ctx ? ctx.historyBoundaries : [],
             spokenBefore: spoken.join('\n\n'), messageAfter, sourceChars: spec.text.length }, promptParts);
-          const deadline = passDeadline(({ xhigh: 240000, max: 360000 }[s.thinking] || 120000) + 60000, spec.doc || globalThis.document);
           let result;
           try {
             result = await opcRefineCore.callWithRetry({ provider: s.provider, model: s.model, apiKey: s.apiKey, thinking: s.thinking,
               ...(Number.isInteger(s.outputTokens) ? { outputTokens: s.outputTokens } : {}),
               system: req.system, user: req.user, anthropicUser: req.anthropicUser, routerCache: true,
-              signal: job.controller.signal, deadline: deadline.read });
+              signal: job.controller.signal });
           } catch (e) { throw plain(label + providerError(e, s, !!reply), { cancelled: !!(e && e.userCanceled) }); }
-          finally { deadline.dispose(); }
           const text = continueHeadings(String(result.text || '').replace(/\s+$/, ''), spoken.join('\n\n'));
           if (!text.trim()) throw plain(label + 'The rewrite came back empty; ' + (reply ? 'the rest of the message was not rewritten.' : 'nothing was saved.'));
           spoken.push(n > 1 ? text.trim() : text);
@@ -724,7 +707,7 @@
       } catch (e) {
         if (job.controller.signal.aborted) throw plain(job.reply ? 'Cancelled · the rest of the message was not rewritten.' : 'Cancelled · nothing was saved.', { cancelled: true });
         throw e;
-      } finally { release(); if (jobs.get(key) === job) jobs.delete(key); }
+      } finally { if (jobs.get(key) === job) jobs.delete(key); }
     })();
     jobs.set(key, job);
     return job;
@@ -1687,7 +1670,12 @@
       else for (let i = 0; i < count; i++) if (view.contents[i].index <= index) at = i;
       const title = sections ? plan.sections[at]?.title : view.contents[at]?.title;
       contentsToggle.textContent = 'Contents · ' + (at + 1) + '/' + count + (title ? ' · ' + title : '');
-      contentsStatus.textContent = view.item?.complete === false ? 'More topics are coming as the rewrite continues.' : plan?.titlesStatus === 'pending' ? 'Section titles are being refined; boundaries are fixed.' : '';
+      // The one Contents status line: more topics still coming, the title refinement in flight, or the reason it failed
+      // (the section headings below are the document's own, never withheld or hidden).
+      contentsStatus.textContent = view.item?.complete === false ? 'More topics are coming as the rewrite continues.'
+        : plan?.titlesStatus === 'pending' ? 'Section titles are being refined; boundaries are fixed.'
+        : plan?.titlesStatus === 'error' ? 'Section titles could not be refined: ' + (plan.titlesError || 'the note writer failed') + '. The headings below are the document\'s own.'
+        : '';
       let topicAt = -1;
       for (let i = 0; i < view.contents.length; i++) if (view.contents[i].index <= index) topicAt = i;
       for (const [i, entry] of view.contents.entries()) entry.node.setAttribute('aria-current', String(i === topicAt));

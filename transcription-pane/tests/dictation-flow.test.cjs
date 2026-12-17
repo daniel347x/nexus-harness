@@ -70,7 +70,8 @@ function page() {
   class Worklet {
     constructor(ctx, name, options) {
       this.options = options; this.sent = []; log.nodes.push(this);
-      this.port = { postMessage: msg => { this.sent.push(msg); if (msg === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: 'done' })); }, onmessage: null };
+      this.port = { postMessage: msg => { this.sent.push(msg);
+        if (msg && typeof msg === 'object' && msg.type === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: { type: 'done', id: msg.id } })); }, onmessage: null };
     }
     connect() {} disconnect() {}
     say(data) { this.port.onmessage?.({ data }); }

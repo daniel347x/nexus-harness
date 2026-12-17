@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="diff-view.css">
   <link rel="stylesheet" href="read-aloud.css">
   <link rel="stylesheet" href="help.css">
+  <link rel="stylesheet" href="pairing.css">
 </head>
 <body>
   <header>
@@ -70,7 +71,7 @@
           <strong data-account-viewing></strong>
           <div data-account-quotas></div>
           <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="mini" data-account-refresh>Refresh quota</button></div>
-          <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
+          <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button></div>
           <div class="account-hint">Switch restarts the Claude host after running work finishes, then resumes the Manager. Account names only view quota.</div>
           <div class="claude-renewal-controls" data-account-renewal-controls hidden></div>
           <span class="account-status" data-account-status role="status"></span>
@@ -115,10 +116,20 @@
       </div>
     </div>
     </div>
+    <button id="pair-device-btn" type="button" class="mini" title="Pair this device: request a code, then have Dan type it on a Cloudflare-admitted page">Pair device</button>
     <!-- ❓ Help (help.js; content in help-content.js): the header's last button, a modal with tabs. -->
     <button id="help-open" type="button" class="mini" data-opc-help aria-haspopup="dialog" aria-expanded="false" title="Help: every way to ask an agent, and where its answer comes back">❓ Help</button>
     <div class="claude-login-header" data-claude-login-header hidden></div>
   </header>
+
+  <div id="c7-recovery-banner" class="c7-recovery-banner" role="status" aria-live="polite" hidden style="padding:8px 12px;border:1px solid #b58900;background:#2a2410;color:#f4e6b0;">
+    <div class="row small" style="display:flex;gap:8px;align-items:center;">
+      <strong>Pre-C7 recovery — legacy delivery entries in this browser (read-only)</strong>
+      <span class="spacer" style="flex:1;"></span>
+      <button id="c7-recovery-dismiss" type="button" class="mini" title="Remove only these pre-C7 legacy delivery entries; unsent drafts and originals are untouched">Dismiss</button>
+    </div>
+    <pre id="c7-recovery-text" class="c7-recovery-text" style="max-height:160px;overflow:auto;white-space:pre-wrap;margin:6px 0 0;"></pre>
+  </div>
 
   <div id="pane-layout">
   <div id="pane-editor">
@@ -133,19 +144,19 @@
     <summary title="Show or hide the surface, target, Manager model and thinking, and the context line"><span id="dictation-details-model">model · thinking</span><span id="dictation-details-target">Send →</span></summary>
   <section id="target-row" class="row">
     <label for="backend-select">surface</label>
-    <select id="backend-select" aria-label="Conversation surface"><option value="opencode">OpenCode / CodeNomad (legacy)</option><option value="claude">Managers · Claude / OpenCode</option></select>
+    <select id="backend-select" aria-label="Conversation surface"><option value="claude">Managers · Claude / OpenCode</option></select>
     <span class="label">→</span>
     <span id="target-pill" class="pill pill-none">no session</span>
-    <select id="target-select" title="Which session Send and Refine use"></select>
+    <button id="claude-close-btn" class="mini" type="button" title="Close the selected session through its recorded close request (no confirmation)">Close session</button>
   </section>
   <section id="claude-manager-panel" class="small" aria-label="Native Manager controls" hidden>
     <div id="claude-effective" role="status">Model unknown · thinking unknown · pending</div>
+    <div id="room-state" class="small dim" role="status"></div>
     <div class="row claude-choices">
-      <label>Manager model <select id="claude-model"><option value="claude-haiku-5-5">Haiku 5.5</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-fable-5-2">Fable 5.2</option></select></label>
+      <label>Manager model <select id="claude-model"></select><span id="claude-models-status" class="dim small" role="status"></span></label>
       <button id="claude-model-apply" class="mini">Apply model</button>
-      <label>thinking <select id="claude-effort"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+      <label>thinking <select id="claude-effort"></select></label>
       <button id="claude-effort-apply" class="mini">Apply thinking</button>
-      <button id="claude-settings-recheck" class="mini" title="Ask Claude Code for the applied model and thinking now. A matching readback clears a stale settings hold; nothing is changed or sent.">Re-check settings</button>
     </div>
   </section>
 
@@ -168,12 +179,9 @@
     <button id="ctx-view" class="mini" title="Show exactly what Refine will send as context">view</button>
   </section>
   </details>
-  <!-- Outside the details, each shown by itself only while it applies: reselecting the Manager, its open incidents, and the
-       way out of a Send or journal that is stuck. -->
-  <button id="claude-reselect" class="mini" hidden>Reselect current Manager</button>
+  <!-- Outside the details, shown only while it applies: reconnecting the selected Manager, its open incidents. -->
+  <button id="claude-reselect" class="mini" hidden>Reconnect Manager</button>
   <div id="claude-incidents" class="incidents" role="status" hidden></div>
-  <div id="claude-way-out" class="row small" role="status" hidden><span id="claude-way-out-text"></span>
-    <button id="claude-journal-export" class="mini" title="Download the unreadable Send/control journal (originals included), keep a copy here when there is room, record the disposition, then clear it so Send opens. Nothing is resent." hidden>Export &amp; clear journal</button></div>
 
   <main id="work-area">
   <section id="dictation-area" aria-label="Dictation">
@@ -188,9 +196,13 @@
   <div id="structure" class="structure-bar" role="status" aria-live="polite" hidden><span id="structure-text"></span><button id="structure-now" type="button" class="btn btn-quiet" hidden>Send now</button><button id="structure-cancel" type="button" class="btn btn-quiet" hidden>✕ Cancel send</button><button id="structure-undo" type="button" class="btn btn-quiet" title="Undo the last structure pass" hidden>↶</button></div>
   <section class="row buttons">
     <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
+    <label class="small dim" for="send-target-select">Send to</label>
+    <select id="send-target-select" aria-label="Send target" title="Explicit Send target, never inferred from the selected conversation">
+      <option value="role:primary">role:primary</option>
+      <option value="role:inbox">role:inbox</option>
+      <option value="role:desk">role:desk</option>
+    </select>
     <button id="send-btn" class="btn btn-send">📤 Send</button>
-    <button id="claude-send-release" type="button" class="btn btn-quiet" aria-haspopup="dialog" title="Explain this held Send and its local release; no cancellation or resend" hidden>Release held Send…</button>
-    <button id="opencode-send-release" type="button" class="btn btn-quiet" aria-haspopup="dialog" title="Explain this held OpenCode Send and its local release; no cancellation or resend" hidden>Release held Send…</button>
     <span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send: refines, and once Refine has applied its result sends the whole box; nothing is sent if Refine fails, is canceled, or the target or text changes">✨📤 RA&amp;S</button>
       <span id="ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
         <button id="ras-refine" type="button" role="menuitem" title="Refine, then Send · Ctrl+Alt+Shift+R">Refine, then Send<small>The selection, else everything · Ctrl+Alt+Shift+R</small></button>
@@ -303,7 +315,7 @@
   </dialog>
   <dialog id="recovery-dialog">
     <div class="row"><strong>Recent originals</strong><span class="spacer"></span><button id="recovery-close" class="mini">close</button></div>
-    <p class="small dim">Browser-local, this origin only. Native legacy originals: up to 10 / 2 MiB total. OpenCode Manager originals and Send journals retain their complete text in separate slots without cropping. Not a server backup; clearing browser data removes these.</p>
+    <p class="small dim">Browser-local, this origin only. Native legacy originals: up to 10 / 2 MiB total. Not a server backup; clearing browser data removes these.</p>
     <select id="recovery-select" aria-label="Saved original"></select>
     <textarea id="recovery-text" readonly rows="16" aria-label="Full saved original"></textarea>
     <button id="recovery-restore" class="btn">Restore to box</button>
@@ -366,6 +378,7 @@
   <script src="reply.js"></script>
   <script src="paste-markdown.js"></script>
   <script src="conversation-reader.js"></script>
+  <script src="pairing.js"></script>
   <script src="app.js"></script>
   <script src="claude-renewal.js"></script>
   <script src="backup-warning.js"></script>

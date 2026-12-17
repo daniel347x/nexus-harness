@@ -5,10 +5,9 @@ or a default claim horizon is written down. Every store and reader asks this
 module instead of keeping its own copy, so a new source kind or a changed
 horizon reaches all of them at once.
 
-load_vocab() is stat-keyed: an unchanged file returns the very same frozen
-MemoryVocab instance, and an edited file is re-read on the next call. No
-mutable structure ever leaves the loader, so a caller cannot edit the
-vocabulary it was handed.
+load_vocab() parses the small static config/memory_vocab.toml directly on each
+call with zero mtime cache. No mutable structure ever leaves the loader, so a
+caller cannot edit the vocabulary it was handed.
 """
 from __future__ import annotations
 
@@ -61,9 +60,6 @@ class MemoryVocab:
     edge_hows: frozenset[str]
     ingest_scopes: frozenset[str]
     claim_default_days: Mapping[str, int]
-
-
-_CACHE: dict[Path, tuple[tuple[int, int], MemoryVocab]] = {}
 
 
 def _table(data: Mapping[str, object], field: str) -> dict:
@@ -141,19 +137,12 @@ def _parse(target: Path) -> MemoryVocab:
 #   id=opc-memory@load_vocab,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Sole stat-keyed loader for config/memory_vocab.toml returning frozen immutable MemoryVocab with source-kind prefixes, closed enums, and claim default horizons.,
+#   comment=Direct static loader for config/memory_vocab.toml returning frozen immutable MemoryVocab with source-kind prefixes, closed enums, and claim default horizons; parsed directly per call without caching.,
 # ]
 def load_vocab(path: str | os.PathLike[str] | None = None) -> MemoryVocab:
-    """Return the vocabulary for one file, re-parsed only when its stat changes."""
+    """Parse and return the frozen vocabulary directly from disk on every call."""
     target = DEFAULT_PATH.resolve() if path is None else Path(path).expanduser().resolve()
-    stat = target.stat()
-    stat_key = (stat.st_mtime_ns, stat.st_size)
-    cached = _CACHE.get(target)
-    if cached is not None and cached[0] == stat_key:
-        return cached[1]
-    vocab = _parse(target)
-    _CACHE[target] = (stat_key, vocab)
-    return vocab
+    return _parse(target)
 
 
 def split_doc_key(key: str, *, vocab: MemoryVocab | None = None) -> tuple[str, str]:

@@ -9,9 +9,8 @@ stand-ins, the quiet probes, a five-minute storm, a warm restart). The ordinary 
 ``CLAUDE_RIG_RECORDS``, ``CLAUDE_RIG_SMALL``, ``CLAUDE_RIG_LIVE``, ``CLAUDE_RIG_CALLERS``. Which host:
 ``CLAUDE_RIG_HOST_REF`` (the git ref whose host is measured, default ``HEAD``: e.g. ``origin/host-architecture-r1``
 after a ``git fetch``), ``CLAUDE_RIG_HOST_SCRIPTS`` (a checkout's ``scripts`` folder as it is on disk, instead of a
-ref), ``CLAUDE_RIG_READER`` (``on``/``off``: line B's Reader switch for the scratch host) and ``CLAUDE_RIG_SYNC``
-(``inline``/``group``: R2's sync mode, which
-sets ``CLAUDE_HOST_SYNC`` for the rig's host). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
+ref), ``CLAUDE_RIG_READER`` (``on``/``off``: retired Reader switch) and ``CLAUDE_RIG_SYNC``
+(legacy R2 sync switch). ``CLAUDE_RIG_SPLIT=1`` times every core step and commit in wall and CPU
 time (the commit/sync split in ``split``). ``CLAUDE_RIG=b10`` is B10 on the full rig with the Reader on (about twenty
 minutes); its phases take ``CLAUDE_RIG_HOLD`` (30), ``CLAUDE_RIG_FREEZE`` (60), ``CLAUDE_RIG_FLOOD`` (600),
 ``CLAUDE_RIG_SLOW`` (16) and ``CLAUDE_RIG_ABANDONED`` (64). ``CLAUDE_RIG=reader`` profiles the Reader on the same rig
@@ -80,24 +79,23 @@ def test_rig():
 
 
 # --- the rig's own guards (the ordinary suite) -----------------------------------------------------------------------
+_STAGE_BOUNDS_MS = (0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000)
+_STAGES = ('door', 'flush', 'transit', 'queue', 'to_worker', 'run', 'from_worker', 'send', 'drain', 'answer', 'total')
+
+
 def stages_view(by_kind):
-    from claude_headless import reader
-    return {'bounds_ms': list(reader.STAGE_BOUNDS_MS), 'order': list(reader.STAGES), 'answers': 0, 'held': 0,
+    return {'bounds_ms': list(_STAGE_BOUNDS_MS), 'order': list(_STAGES), 'answers': 0, 'held': 0,
             'by_kind': by_kind}
 
 
 def test_the_rigs_stage_reading_is_line_bs():
-    """``run.stage_delta`` reads ``health.reader.stages`` exactly as line B's ``reader.stage_summary`` does, whole
-    and as a phase's delta, so the rig needs no import of the host's Reader to read any host's histograms."""
-    from claude_headless import reader
+    """``run.stage_delta`` computes histogram percentiles and phase deltas cleanly without importing deleted reader.py."""
     run, _ = rig_modules()
     before = stages_view({'state': {'answer': [0, 3, 5], 'drain': [9]}, 'list': {'answer': [0, 0, 0, 0, 0, 0, 0, 4]}})
     after = stages_view({'state': {'answer': [0, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
                                    'drain': [9, 1, 1, 1]},
                          'list': {'answer': [0, 0, 0, 0, 0, 0, 0, 4]},
                          'live': {'answer': [0, 0, 0, 0, 0, 1, 99], 'queue': [100]}})
-    for old in (None, before):
-        assert run.stage_delta(after, old) == reader.stage_summary(after, old)
     delta = run.stage_delta(after, before)
     assert delta['state']['answer'] == {'n': 2, 'p50': '>10000', 'p99': '>10000'}
     assert 'list' not in delta  # nothing new in the phase
@@ -126,11 +124,10 @@ def test_at_the_host_adds_the_accept_and_judges_each_budget():
     assert run.at_host_verdict(table) == 'missed: state 11.5, session 23.5'
     unmeasured = run.at_host({'list': {'answer': {'n': 3, 'p50': 7, 'p99': 30}}}, {}, {'accept_ms': {'n': 0}})
     assert unmeasured['rows'][0]['held'] is None and run.at_host_verdict(unmeasured) == 'unjudged'
-    from claude_headless import reader
     edges = run.at_host({'state': {'answer': {'n': 80, 'p50': 3, 'p99': 10}},
                          'inventory': {'answer': {'n': 40, 'p50': 15, 'p99': 50}},
                          'quota': {'answer': {'n': 40, 'p50': 3, 'p99': 7}}},
-                        {}, {'accept_ms': {'n': 30, 'p99': 0.41}}, reader.STAGE_BOUNDS_MS)
+                        {}, {'accept_ms': {'n': 30, 'p99': 0.41}}, _STAGE_BOUNDS_MS)
     edge = {row['kind']: row for row in edges['rows']}
     assert edge['state']['held'] is None and edge['state']['edge'] == [7.41, 10.41]  # its p99 in (7, 10]: unknown
     assert edge['inventory']['edge'] == [30.41, 50.41] and edge['quota']['held'] is True  # 7 + 0.41 <= 10

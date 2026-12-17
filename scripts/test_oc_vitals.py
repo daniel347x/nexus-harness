@@ -4,6 +4,7 @@ import gzip
 import json
 import socket
 import struct
+import subprocess
 import threading
 import time
 from datetime import date, timedelta
@@ -64,25 +65,24 @@ PROCS = [(10, "python3", 1, 500, 50, 1000, 7, HOST_ARGV),
 
 
 def health(busy_s, uptime_s, stalls, stall_s, recent=(), pid=10, since=111.0,
-           antigravity=None, fenced=None, lifecycle=None, **load):
+           antigravity=None, fenced=None, **load):
     reader = {"queued": 2}
     if fenced is not None:
         reader["fenced"] = fenced
     payload = {"host_pid": pid, "verbs": {"since": since, "uptime_s": uptime_s},
                "slow_steps": {"busy_s": busy_s, "busy_fraction": busy_s / uptime_s, "stalls": stalls, "stall_s": stall_s,
                               "recent": list(recent)},
-               "load": {"loop_lag_ms_max_60s": 250.0, "wal_bytes": 3 * v.MB, "rows_behind_sets": 0, **load},
+               "load": {"loop_lag_ms_max_60s": 250.0, "wal_bytes": 3 * v.MB, **load},
                "reader": reader}
     if antigravity is not None:
         payload["antigravity"] = antigravity
-    if lifecycle is not None:
-        payload["lifecycle"] = lifecycle
     return (payload, 150_000, 4.2)
 
 
-def probes(host=None, windows=None):
-    return {"host": (host, None) if host else (None, "timeout (still running after 12 s)"),
-            "opencode": ({"answer_ms": 12.0, "pid": 40, "active": 3, "active_error": None}, None),
+def probes(host=None, windows=None, opencode_active=3):
+    return {"host": (host, None) if host else (None, "ConnectionRefusedError: host down"),
+            "opencode": ({"answer_ms": 12.0, "pid": 40}, None),
+            "opencode_active": (opencode_active, None),
             "daemon": ({"control_ms": 2.0, "pid": 999, "active_work": 1, "active_operations": 1,
                         "active_background": 0}, None),
             "workflowy": ({"handshake_ms": 9.0, "read_ms": 1200.0}, None),
@@ -126,8 +126,6 @@ def test_first_then_second_sample_deltas(tmp_path):
                                                    "failing": 0, "oldest_failing_s": None, "tick_error": None,
                                                    "last_error": None}},
                          fenced={"count": 0, "peak": 4, "oldest_age_s": None},
-                         lifecycle={"past_grace": {"count": 0, "without_item": 0},
-                                    "close_stuck": 0, "closes_in_flight": 0},
                          sessions_held=5, sessions_running=4),
                                    {"pid": 999, "cpu_s": 80, "at": 1060.0, "ws_mb": 2048}))
     second = v.finish(rec)
@@ -150,11 +148,11 @@ def test_failed_sources_and_a_host_restart(tmp_path):
     _, state = v.build({}, now=1000.0, read_t=1000.0, proc=proc, probes=probes(health(1.0, 10.0, 0, 0.0)))
     rec, _ = v.build(state, now=1060.0, read_t=1060.0, proc=proc, probes=probes())
     out = v.finish(rec)
-    assert out["claude_host"]["answer_ms"] is None and out["missing"]["claude_host"].startswith("timeout")
+    assert out["claude_host"]["answer_ms"] is None and out["missing"]["claude_host"].startswith("ConnectionRefusedError")
     assert "claude_host.answer_ms" not in out["missing"]
     assert out["missing"]["components.nexus_daemon"].startswith("RuntimeError")
     assert out["sessions"]["claude_host_held"] is None
-    assert out["missing"]["sessions.claude_host_held"].startswith("timeout")
+    assert out["missing"]["sessions.claude_host_held"].startswith("ConnectionRefusedError")
     assert any("claude_host" in reason for reason in v.slow_reasons(out))
     rec, _ = v.build(state, now=1060.0, read_t=1060.0, proc=proc, probes=probes(health(1.0, 5.0, 0, 0.0, since=222.0)))
     out = v.finish(rec)
@@ -171,17 +169,12 @@ def test_kind_and_shares():
     assert v.shares([1] * 8, [1] * 8) is None
 
 
-def test_run_probes_bounds_and_reasons():
-    def slow():
-        time.sleep(5)
-
+def test_run_probes_joins_threads_and_records_reasons():
     def broken():
         raise ConnectionRefusedError(111, "Connection refused")
 
-    started = time.monotonic()
-    found = v.run_probes({"ok": lambda: 7, "slow": slow, "broken": broken}, overall=0.3)
-    assert time.monotonic() - started < 2
-    assert found["ok"] == (7, None) and found["slow"][1].startswith("timeout (still running")
+    found = v.run_probes({"ok": lambda: 7, "broken": broken})
+    assert found["ok"] == (7, None)
     assert found["broken"][0] is None and found["broken"][1].startswith("ConnectionRefusedError")
     assert v._why(RuntimeError("Bearer abc123 refused")) == "RuntimeError: Bearer … refused"
 
@@ -233,13 +226,13 @@ def test_workflowy_read_is_one_bounded_mcp_session():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     endpoint = lambda: (f"http://127.0.0.1:{server.server_port}/mcp", "tok")  # noqa: E731
     try:
-        found = v.workflowy_read(wait=5, endpoint=endpoint)
+        found = v.workflowy_read(endpoint=endpoint)
         assert found["handshake_ms"] >= 0 and found["read_ms"] >= 0
         assert [m for m, _, _ in seen] == ["initialize", "notifications/initialized", "tools/call", "DELETE"]
         assert seen[0][1] == "Bearer tok" and seen[0][2] is None and seen[2][2] == "s1"
         Daemon.answer_text = "Error: node not found"
         with pytest.raises(RuntimeError, match="node.read answered: Error: node not found"):
-            v.workflowy_read(wait=5, endpoint=endpoint)
+            v.workflowy_read(endpoint=endpoint)
     finally:
         server.shutdown()
 
@@ -261,13 +254,13 @@ def test_host_health_speaks_the_framed_protocol(tmp_path):
 
     thread = threading.Thread(target=answer)
     thread.start()
-    result, size, elapsed = v.host_health(path, wait=2)
+    result, size, elapsed = v.host_health(path)
     thread.join()
     server.close()
     assert seen["request"] == {"method": "health", "params": {}, "caller": "oc_vitals"}  # P1 §5.1's label
     assert result == {"host_pid": 5, "load": {}} and size > 0 and elapsed >= 0
     with pytest.raises(OSError):
-        v.host_health(tmp_path / "absent.sock", wait=0.5)
+        v.host_health(tmp_path / "absent.sock")
 
 
 def test_windows_process_parses_tasklist():
@@ -398,8 +391,86 @@ def test_install_renders_units_and_rewrites_only_changes(tmp_path, monkeypatch):
     assert not (tmp_path / "oc-vitals.timer").exists()
 
 
-def test_claude_host_24h_capture_records_slow_steps_observer_fenced_and_lifecycle(tmp_path):
-    """P1 §8 / R8 / P2 §8 minute capture from the single read-only health payload (Audit 1 L1 / CF-09)."""
+def test_vitals_x12_registry_derives_user_manager_and_refuses_bad_registry(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(v.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(v, "LOG_DIR", tmp_path / "vitals-logs")
+
+    user_reg = tmp_path / "vitals-user.toml"
+    user_reg.write_text(
+        '[[units]]\nunit = "oc-vitals.service"\nowner_unit = "unit9"\n'
+        'manager = "user"\nclass = "timer_job"\ntimer = "oc-vitals.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+
+    calls = []
+
+    def fake_subprocess(argv, *, input=None, capture_output=False, text=False, **kwargs):
+        assert "timeout" not in kwargs
+        calls.append(tuple(argv))
+        if argv[0] == "tee":
+            Path(argv[1]).write_text(input or "", encoding="utf-8")
+        elif argv[0] == "rm":
+            Path(argv[-1]).unlink(missing_ok=True)
+        elif argv[:3] == ["systemctl", "--user", "is-enabled"]:
+            return subprocess.CompletedProcess(argv, 0, "enabled\n", "")
+        elif argv[:3] == ["systemctl", "--user", "is-active"]:
+            return subprocess.CompletedProcess(argv, 0, "active\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(v.subprocess, "run", fake_subprocess)
+
+    # Synthetic manager=user installs into ~/.config/systemd/user with zero sudo and systemctl --user.
+    assert v.install(out=lambda *_: None, registry_path=user_reg) == 0
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    assert (user_dir / "oc-vitals.service").is_file() and (user_dir / "oc-vitals.timer").is_file()
+    assert all(c[0] != "sudo" for c in calls)
+    assert ("systemctl", "--user", "daemon-reload") in calls
+    assert ("systemctl", "--user", "enable", "--now", "oc-vitals.timer") in calls
+
+    calls.clear()
+    v.status(out=lambda *_: None, registry_path=user_reg)
+    assert ("systemctl", "--user", "is-enabled", "oc-vitals.timer") in calls
+    assert ("systemctl", "--user", "is-active", "oc-vitals.timer") in calls
+
+    calls.clear()
+    assert v.uninstall(out=lambda *_: None, registry_path=user_reg) == 0
+    assert ("systemctl", "--user", "disable", "--now", "oc-vitals.timer") in calls
+    assert ("systemctl", "--user", "daemon-reload") in calls
+    assert not (user_dir / "oc-vitals.timer").exists()
+
+    # Missing timer row, unreadable registry, and target-path mismatch refuse fail-closed.
+    calls.clear()
+    missing_reg = tmp_path / "vitals-missing.toml"
+    missing_reg.write_text(
+        '[[units]]\nunit = "oc-other.service"\nowner_unit = "unit9"\n'
+        'manager = "system"\nclass = "timer_job"\ntimer = "oc-other.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "never-written"
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        v.install(out_dir, out=lambda *_: None, registry_path=missing_reg)
+    with pytest.raises(OSError):
+        v.status(out_dir, out=lambda *_: None, registry_path=tmp_path / "absent.toml")
+    assert not out_dir.exists() and calls == []
+
+    bad_dir = tmp_path / "systemd" / "user"
+    bad_dir.mkdir(parents=True)
+
+    def write_only(*command, input_text=None):
+        calls.append(command)
+        if command[0] == "tee":
+            Path(command[1]).write_text(input_text or "", encoding="utf-8")
+        return ""
+
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        v.install(bad_dir, run=write_only, out=lambda *_: None)
+    assert not any(c[0] == "systemctl" for c in calls)
+
+
+def test_claude_host_24h_capture_records_slow_steps_observer_and_fenced(tmp_path):
+    """P1 §8 / R8 / P2 §8 minute capture from the single read-only health payload (lifecycle & rows_behind_sets removed)."""
     proc = fake_proc(tmp_path / "p", cores=[[100, 0, 0, 900, 0, 0, 0, 0]], total=[100, 0, 0, 900, 0, 0, 0, 0], procs=PROCS)
     recent = [
         {"at": 990.0, "ms": 500.0, "step": "Host.connection", "operation": "antigravity.card", "caller": "old"},
@@ -424,11 +495,6 @@ def test_claude_host_24h_capture_records_slow_steps_observer_fenced_and_lifecycl
             },
         },
         fenced={"count": 2, "peak": 7, "oldest_age_s": 0.142, "oldest_age_ms": 142.0},
-        lifecycle={
-            "past_grace": {"count": 3, "by_class": {"job": 3}, "without_item": 1},
-            "close_stuck": 1,
-            "closes_in_flight": 2,
-        },
         sessions_held=10,
         sessions_running=8,
     )
@@ -465,12 +531,8 @@ def test_claude_host_24h_capture_records_slow_steps_observer_fenced_and_lifecycl
         "last_error": "malformed line",
     }
     assert ch["reader_fenced"] == {"count": 2, "peak": 7, "oldest_age_s": 0.142}
-    assert ch["lifecycle"] == {
-        "past_grace_count": 3,
-        "past_grace_without_item": 1,
-        "close_stuck": 1,
-        "closes_in_flight": 2,
-    }
+    assert "lifecycle" not in ch
+    assert "rows_behind_sets" not in ch
     assert not any(key.startswith("claude_host") for key in out["missing"])
     # Backwards compatibility: existing readers still format the extended record cleanly.
     assert v.line(out, utc=True).startswith("01-01 ")
@@ -482,15 +544,15 @@ def test_claude_host_24h_capture_tolerates_missing_and_partial_subdicts(tmp_path
     """Older hosts, partial sub-dicts, and down hosts never crash or raise spurious --slow alerts."""
     proc = fake_proc(tmp_path / "p", cores=[[1, 0, 0, 1, 0, 0, 0, 0]], total=[1, 0, 0, 1, 0, 0, 0, 0], procs=PROCS)
 
-    # 1. Host unreachable -> all 4 new keys are None under the single claude_host missing entry.
+    # 1. Host unreachable -> all 3 sub-dict keys are None under the single claude_host missing entry.
     rec, _ = v.build({}, now=1000.0, read_t=1000.0, proc=proc, probes=probes())
     down = v.finish(rec)
-    for key in ("slow_steps", "observer", "reader_fenced", "lifecycle"):
+    for key in ("slow_steps", "observer", "reader_fenced"):
         assert down["claude_host"][key] is None
         assert f"claude_host.{key}" not in down["missing"]
     assert "claude_host" in down["missing"]
 
-    # 2. Older host without observer, reader.fenced, or lifecycle -> None with benign 'predates' reasons.
+    # 2. Older host without observer or reader.fenced -> None with benign 'predates' reasons.
     rec, _ = v.build({}, now=1000.0, read_t=1000.0, proc=proc,
                      probes=probes(health(1.0, 10.0, 0, 0.0), {"pid": 999, "cpu_s": 1, "at": 1000.0, "ws_mb": 512}))
     older = v.finish(rec)
@@ -498,7 +560,7 @@ def test_claude_host_24h_capture_tolerates_missing_and_partial_subdicts(tmp_path
         "worst_ms": 0.0, "worst_step": None, "worst_operation": None, "worst_caller": None,
         "stored_neon_reads": 0, "recent": [],
     }
-    for key in ("observer", "reader_fenced", "lifecycle"):
+    for key in ("observer", "reader_fenced"):
         assert older["claude_host"][key] is None
         assert "predates" in older["missing"][f"claude_host.{key}"]
     assert v.slow_reasons(older) == []
@@ -510,10 +572,9 @@ def test_claude_host_24h_capture_tolerates_missing_and_partial_subdicts(tmp_path
             "verbs": {"since": 111.0, "uptime_s": 20.0},
             "slow_steps": {"busy_s": 1.0, "busy_fraction": 0.05, "stalls": 1, "stall_s": 0.1,
                            "recent": ["not-a-dict", {"at": 1050.0}, {"at": 1055.0, "ms": 62.5}]},
-            "load": {"loop_lag_ms_max_60s": 10.0, "wal_bytes": v.MB, "rows_behind_sets": 0},
+            "load": {"loop_lag_ms_max_60s": 10.0, "wal_bytes": v.MB},
             "reader": {"queued": 0, "fenced": {"count": 1}},
             "antigravity": {"observer": {"worker": "starting", "oversize": "bad"}},
-            "lifecycle": {"close_stuck": 2},
         },
         10_000,
         2.0,
@@ -527,6 +588,3 @@ def test_claude_host_24h_capture_tolerates_missing_and_partial_subdicts(tmp_path
     assert partial["claude_host"]["observer"]["oversize"] == []
     assert partial["claude_host"]["observer"]["failing_over_1h"] is False
     assert partial["claude_host"]["reader_fenced"] == {"count": 1, "peak": None, "oldest_age_s": None}
-    assert partial["claude_host"]["lifecycle"] == {
-        "past_grace_count": None, "past_grace_without_item": None, "close_stuck": 2, "closes_in_flight": None,
-    }

@@ -43,8 +43,7 @@ TITLE_CHARS = 180          # a title is cropped here: real titles average 200 an
 LINE_CHARS = 180           # a prose value printed as a line (a quick program's authority) is cropped the same way
 CONDUCTOR_LINES = 20       # Part B lists the newest 20 Conductors
 OTHER_LINES = 30           # and the newest 30 other sessions (a helper only while live)
-LIVE_SECONDS = 24 * 3600   # "live" for the always-listed set: busy now, or active within a day of the build
-USAGE_DB_SECONDS = 2.0     # the usage database's read bound
+USAGE_DB_SECONDS = 2.0     # SQLite WAL lock wait for read-only usage ledger reads
 BATCH = 150                # symbols per batched title read
 
 # One general line per field, printed only for the fields a program populates (the catalogue [ap:QZHOPS], as listed
@@ -394,36 +393,28 @@ def _ms(value):
 #   comment=Project collected boom status without I/O: gone or ended is ended and never busy, explicit canonical unknown stays unknown, and only a trimmed row is labelled trimmed; attention and done are idle rather than busy turns while absent-status wording stays unchanged.,
 # ]
 def _liveness(session):
-    """Display canonical work separately from process presence; attention and done are not busy turns."""
+    """Display canonical work strictly from Room's shows/status fields (never by update recency)."""
     if session.get("trimmed"):
         return "trimmed"
-    if "status" in session:
-        state = session["status"]
-    elif isinstance(session.get("claude"), dict):
-        from oc_claude_view import status_token
-        info = session["claude"]
-        state = status_token(info.get("turn_phase") or info.get("phase"), list(info.get("reasons") or []),
-                             busy_kinds=info.get("busy_kinds")) or "idle"
-    else:
-        return "live"
-    if state in ("unknown", "UNKNOWN"):
-        return "unknown"
-    if state in ("gone", "ended", "not_found"):
-        return "ended"
+    state = session.get("shows") if "shows" in session else session.get("status")
     if state is None:
-        return "live"
-    return "live idle" if state in ("idle", "idle?", "bg-wait", "attention", "done", "gone") else "live busy"
+        return "not known"
+    if state in ("unknown", "UNKNOWN", "not known", "not_known"):
+        return "not known"
+    if state in ("gone", "ended", "not_found", "closed"):
+        return "ended"
+    return "live idle" if state in ("idle", "idle?", "bg-wait", "attention", "done", "waiting", "prompt_open") else "live busy"
 
 
 def _usage_rows(path, ids):
-    """{session id: {row_code, seat_role, agent, model, thinking_level}} from the usage database, opened read-only with
-    a two-second bound; an unreadable database is an empty answer, never a failure."""
+    """{session id: {row_code, seat_role, agent, model, thinking_level}} from the usage database (read-only);
+    an absent file returns {}, while an unreadable/corrupt database raises visibly."""
     if not path or not ids:
         return {}
-    try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=USAGE_DB_SECONDS)
-    except sqlite3.Error:
+    db_path = Path(path).expanduser()
+    if not db_path.exists():
         return {}
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=USAGE_DB_SECONDS)
     out = {}
     try:
         db.execute(f"PRAGMA busy_timeout = {int(USAGE_DB_SECONDS * 1000)}")
@@ -434,8 +425,6 @@ def _usage_rows(path, ids):
                     "SELECT s.id, r.row_code, coalesce(r.seat_role, s.seat_role), s.agent, s.model, s.thinking_level "
                     f"FROM sessions s LEFT JOIN session_rows r ON r.session_id = s.id WHERE s.id IN ({marks})", part):
                 out[sid] = {"row_code": row_code, "seat_role": seat_role, "agent": agent, "model": model, "level": level}
-    except sqlite3.Error:
-        return out
     finally:
         db.close()
     return out
@@ -457,22 +446,10 @@ def _who(session, usage):
 #   id=oc-view-sources@session_lines,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Part B of the other-sources index: the program's sessions from the NOW snapshot's members plus registry-only Conductors (trimmed), one line each (id · row code and its oc_stamp label · agent or model#level · live idle | live busy | ended | unknown | trimmed, -NNN for a Conductor, the socket for a worker); the row from the launch stamp, else the usage database's session_rows (read-only, two-second bound), else the title-derived role marked (from title); lists busy or recently active sessions, the newest 20 Conductors and the newest 30 others (a helper only while busy or recent), then one count line; ended and unknown labels never set busy.,
+#   comment=Part B of the other-sources index: the program's sessions from Room and registry-only Conductors (trimmed), listed strictly by Room's shows/role/socket and ledger counts with no recency heuristics.,
 # ]
 def session_lines(members, registry, *, usage_db=None, now=None, program=None):
-    """Part B: {"lines", "rows" (the JSON twin's part-B rows), "counts"}.
-
-    ``members`` are the program's sessions as the NOW snapshot holds them (``oc_view_run._row_data``'s "members"):
-    {id, title, agent, model {providerID, id, variant}, time {created, updated} in ms, metadata (OpenCode's, with its
-    launch stamp; a Claude session's kind, socket, conductor_n …), parentID}, a Claude one with "backend": "claude"
-    and "claude": {phase, reasons}; optionally "status" (the collected state: busy, retry, bg-wait, idle, gone or
-    explicit unknown; None retains legacy unspecified wording) and "trimmed": True for a session History alone
-    still holds. ``registry`` is the packet's normalized
-    registry; its Conductors absent from ``members`` are listed as trimmed. ``usage_db`` is the usage database's
-    path, or None. ``now`` (Unix seconds) defaults to the newest member activity, so the same inputs give the same
-    lines. ``program`` is the handle the count line's command names."""
-    from engine.meta.rules import is_conductor_session
-    from oc_stamp import ROWS, read_launch_stamp
+    """Part B: {"lines", "rows" (the JSON twin's part-B rows), "counts"} strictly from Room fields and the ledger."""
     numbers = {row.get("sessionId"): row.get("number") for row in registry or [] if row.get("sessionId")}
     universe, seen = [], set()
     for session in members or []:
@@ -484,50 +461,40 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
         if sid and sid not in seen:
             seen.add(sid)
             universe.append({"id": sid, "trimmed": True, "registryOnly": True,
-                             "backend": row.get("backend")})
+                             "engine": row.get("engine") or row.get("backend")})
     usage = _usage_rows(usage_db, [session["id"] for session in universe])
-    newest = max((_ms((session.get("time") or {}).get("updated")) for session in universe), default=0) / 1000
-    now = newest if now is None else now
     facts = []
     for session in universe:
         sid, md, known = session["id"], _metadata(session), usage.get(session["id"], {})
-        conductor = is_conductor_session(session, numbers)
-        number = numbers.get(sid) or md.get("conductor_n") or (md.get("registry_n") if conductor else None)
+        raw_role = str(session.get("role") or md.get("role") or md.get("kind") or "").strip().lower()
+        conductor = sid in numbers or raw_role == "conductor"
+        number = numbers.get(sid) or session.get("number") or md.get("conductor_n")
         try:
             number = int(number) if conductor and number is not None else None
         except (TypeError, ValueError):
             number = None
-        stamp = read_launch_stamp(session) or {}
-        row, row_source = stamp.get("row"), "stamp"
-        if not row and known.get("row_code"):
-            row, row_source = known["row_code"], "read"
+        row = session.get("row") or known.get("row_code")
+        row_source = "room" if session.get("role") else ("read" if known.get("row_code") else "not_recorded")
         if row:
-            label = ROWS.get(row) or ROWS.get(str(row).split(".", 1)[0])
-            role = f"{row} {label}" if label and label != row else str(row)
+            role = str(row)
         else:
-            row_source = "metadata"
-            seat_role = known.get("seat_role")
-            if not seat_role and not session.get("registryOnly"):
-                from usage_db_sources import role as metadata_role
-                seat_role = metadata_role(session, conductor=conductor)[0]
-            seat_role = "Conductor" if conductor and seat_role in (None, "unknown") else seat_role
-            role = seat_role or "role unknown"
+            seat_role = session.get("role") or known.get("seat_role")
+            seat_role = "conductor" if conductor and not seat_role else seat_role
+            role = str(seat_role) if seat_role else "not recorded"
         liveness = _liveness(session)
-        updated = _ms((session.get("time") or {}).get("updated")) / 1000
-        created = _ms((session.get("time") or {}).get("created")) / 1000
-        helper = md.get("kind") == "helper" or str(row or "").startswith(("HELPER", "MEASURE_HELPER"))
-        socket = md.get("socket") or stamp.get("socket")
+        created = _ms((session.get("time") or {}).get("created") or session.get("started_at")) / 1000
+        helper = raw_role == "helper" or str(row or "").startswith(("HELPER", "MEASURE_HELPER"))
+        socket = session.get("socket") or md.get("socket")
         line = f"{sid} · {role} · {_who(session, known)} · {liveness}"
         if number is not None:
             line += f" · -{number:03d}"
         elif socket and not conductor:
             line += f" · socket {socket}"
         facts.append({"id": sid, "line": line, "conductor": conductor, "number": number, "helper": helper,
-                      "live": liveness != "trimmed", "busy": liveness == "live busy",
-                      "recent": liveness != "trimmed" and now - updated <= LIVE_SECONDS and updated > 0,
+                      "live": liveness in ("live busy", "live idle"), "busy": liveness == "live busy",
                       "created": created, "row": row, "rowSource": row_source, "who": _who(session, known),
                       "liveness": liveness, "socket": socket})
-    always = {fact["id"] for fact in facts if fact["busy"] or fact["recent"]}
+    always = {fact["id"] for fact in facts if fact["live"]}
     conductors = sorted((fact for fact in facts if fact["conductor"]),
                         key=lambda fact: (-(fact["number"] if fact["number"] is not None else -1), -fact["created"], fact["id"]))
     others = sorted((fact for fact in facts if not fact["conductor"] and (not fact["helper"] or fact["id"] in always)),
@@ -672,12 +639,9 @@ def parse_render(text, symbols):
     return out
 
 
-async def _render_symbols(wf, symbols, known):
+async def _render_symbols(wf, symbols, known, notes=None):
     """The symbols a title read may ask for: every AP handle, UUID and short token, except a bare 8-hex string that
-    is confirmed not to be a node. Known handles need no check; unknown tokens use the node-only resolve verb,
-    never code-symbol search. This covers Git objects and other hex noise without guessing from their spelling.
-    Unique and ambiguous real handles survive, including a node whose prefix also names a Git object.
-    Failed checks keep the token, so an unavailable daemon cannot silently hide a real handle."""
+    is confirmed not to be a node. Failed checks report the named error in `notes` and keep the token."""
     unknown = {symbol.lower() for symbol in symbols
                if re.fullmatch(r"[0-9a-fA-F]{8}", symbol) and symbol.lower() not in known}
     if not unknown:
@@ -686,11 +650,13 @@ async def _render_symbols(wf, symbols, known):
     async def non_node(token):
         try:
             reply = _json(await wf.call("node", "resolve", {"node_handle": token}))
-        except Exception:  # noqa: BLE001 — no proof of absence means keep the handle
+        except Exception as error:
+            if notes is not None:
+                notes.append(f"Resolve check failed for {token} ({type(error).__name__}: {_crop(error, 120)}); kept token.")
             return None
         if isinstance(reply, dict) and reply.get("success") is True and reply.get("match_count") == 0:
             return token
-        return None  # a unique/ambiguous node or an unavailable read must survive
+        return None
 
     absent = set(await asyncio.gather(*(non_node(token) for token in sorted(unknown))))
     return [symbol for symbol in symbols if symbol.lower() not in absent]
@@ -698,7 +664,7 @@ async def _render_symbols(wf, symbols, known):
 
 async def _titles(wf, symbols, program, notes):
     """One batched headings-only title read of the outside handles (in chunks of BATCH symbols), scoped to the
-    Workflowy root (an unresolved symbol is listed, not fatal), then one ancestry read per title marked 📦."""
+    Workflowy root, then one ancestry read per title marked 📦 (unreadable archive status -> 'not known')."""
     resolved = {}
     if not symbols:
         return resolved
@@ -709,8 +675,8 @@ async def _titles(wf, symbols, program, notes):
         root = top.get("id") or top.get("uuid")
         if not root:
             raise RuntimeError(_failure(json.dumps(ancestry)) or "no ancestor rows")
-    except Exception as error:  # noqa: BLE001 — titles degrade to handles; the index still stands
-        notes.append(f"Titles unavailable: the Workflowy root could not be read ({_crop(error, 160)}).")
+    except Exception as error:
+        notes.append(f"Titles unavailable: Workflowy root read failed ({type(error).__name__}: {_crop(error, 160)}).")
         return resolved
     for start in range(0, len(symbols), BATCH):
         part = symbols[start:start + BATCH]
@@ -720,18 +686,24 @@ async def _titles(wf, symbols, program, notes):
             if failure := _failure(text):
                 raise RuntimeError(failure)
             resolved.update(parse_render(text, part))
-        except Exception as error:  # noqa: BLE001
-            notes.append(f"Titles unavailable for {len(part)} handles: the batched read failed ({_crop(error, 160)}).")
+        except Exception as error:
+            notes.append(
+                f"Titles unavailable for {len(part)} handles: render_nodes failed "
+                f"({type(error).__name__}: {_crop(error, 160)})."
+            )
     archived = {}
     for heading in {value["short"]: value for value in resolved.values() if value["marked"]}.values():
         try:
             reply = await wf.call("node", "ancestors", {"node_handle": heading["short"], "uuids": "none"})
             archived[heading["short"]] = isinstance(reply, str) and reply.startswith(BANNER)
-        except Exception:  # noqa: BLE001 — unknown stays unmarked, the render's own 📦 kept in the title
-            archived[heading["short"]] = False
+        except Exception as error:
+            archived[heading["short"]] = "not known"
+            notes.append(
+                f"Archive status for {heading['short']} not known ({type(error).__name__}: {_crop(error, 120)})."
+            )
     for value in resolved.values():
         value["archived"] = archived.get(value["short"], False)
-        if value["archived"]:
+        if value["archived"] is True:
             value["title"] = ARCHIVE_MARK.sub("", value["title"], count=1)
     return resolved
 
@@ -740,44 +712,61 @@ async def _titles(wf, symbols, program, notes):
 #   id=oc-view-sources@stage_source,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Part A's source from Room.policy: a quick program returns its policy block, a full one the StageConfiguration its stage_config_handle names (packet copy first, else one wf read); no seed.stage_configuration re-promotion and no quick_policy fallback.,
+#   comment=Part A's source from Room.program/Room.program_kind: a quick program parses its root note's policy block; a full program reads its declared StageConfiguration handle; every Room or Workflowy error is reported visibly by name.,
 # ]
-async def _stage_source(packet, wf, index, notes):
-    """(parsed Part A source, its handle or None): a quick program's `policy:` block from Room.policy; else the
-    StageConfiguration Room's `stage_config_handle` names, whole from the packet when it carries it, else read
-    through `wf`. The root note stays a parse input only; a self-pointing seed is never re-promoted to policy."""
+async def _stage_source(packet, wf, index, notes, *, room=None):
+    """(parsed Part A source, its handle or None) using Room.program / Room.program_kind."""
     root_note = _root_note(packet)
     prog_handle = _handle((packet or {}).get("handle"))
     if not prog_handle and (packet or {}).get("program"):
         found = index.resolve((packet or {}).get("program"))
         prog_handle = (found or {}).get("ap_id") if isinstance(found, dict) else None
-    pdata = {}
+    pdata: dict = {}
+    kind: str | None = None
     if prog_handle:
-
         try:
             from engine.room import Room
 
-            def read_policy():
-                room = Room.open()
+            def read_program():
+                owned = room is None
+                r = Room.open() if owned else room
                 try:
-                    return room.policy(prog_handle)
+                    p_ans = r.program(prog_handle, live=False)
+                    k_ans = r.program_kind(prog_handle)
+                    return p_ans, k_ans
                 finally:
-                    room.store.close()
-            pol_ans = await asyncio.to_thread(read_policy)
-            pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
-        except Exception:  # noqa: BLE001 — an unreadable store never re-promotes the seed
-            pdata = {}
-    handle = _handle(pdata.get("stage_config_handle"))
-    pol_dict = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else None
-    kind = pdata.get("kind")
-    if kind == "quick" or pdata.get("policy_source") in ("quick_policy", "root_policy", "seed_stub"):
-        return (_parsed(pol_dict, "policy", POLICY_LINES, None)
-                if isinstance(pol_dict, dict) else policy_entries(root_note)), None
+                    if owned:
+                        r.store.close()
+
+            p_ans, k_ans = await asyncio.to_thread(read_program)
+            if not isinstance(p_ans, dict) or p_ans.get("ok") is False or p_ans.get("error"):
+                err = p_ans.get("error") if isinstance(p_ans, dict) else p_ans
+                raise RuntimeError(f"Room.program({prog_handle}): {err}")
+            pdata = p_ans.get("data") if isinstance(p_ans.get("data"), dict) else {}
+            if isinstance(k_ans, dict) and k_ans.get("ok") is not False and not k_ans.get("error"):
+                kdata = k_ans.get("data")
+                kind = kdata.get("kind") if isinstance(kdata, dict) else (kdata if isinstance(kdata, str) else None)
+            kind = kind or pdata.get("kind")
+        except Exception as error:
+            msg = f"Room.program({prog_handle}) unreadable ({type(error).__name__}: {_crop(error, 160)})"
+            notes.append(msg)
+            return _parsed(None, "stage_configuration", (), msg), None
+    if kind == "quick":
+        return policy_entries(root_note), None
+    handle = _handle(pdata.get("stage_configuration") or pdata.get("stage_config_handle"))
+    if not handle:
+        for item in (packet or {}).get("items") or []:
+            if item.get("class") == "state" and isinstance(item.get("text"), str):
+                block = extract_yaml_block(item["text"], "conductor_state") or {}
+                cs = block.get("conductor_state") if isinstance(block, dict) else None
+                if isinstance(cs, dict):
+                    handle = _handle(cs.get("stage_configuration"))
+                    if handle:
+                        break
     if handle:
         target = index.resolve(handle)
         if target and target["id"] == (packet or {}).get("program"):
-            return (_parsed(pol_dict, "policy", POLICY_LINES, None)
-                    if isinstance(pol_dict, dict) else policy_entries(root_note)), None
+            return policy_entries(root_note), None
         note = next((item["text"] for item in (packet or {}).get("items") or []
                      if target and item.get("id") == target["id"] and item.get("full") and isinstance(item.get("text"), str)), None)
         if note is None:
@@ -787,13 +776,11 @@ async def _stage_source(packet, wf, index, notes):
                 else:
                     text = await wf.read_note_text(handle)
                     note = (text.split("\n", 1)[1] if text.startswith(BANNER) else text).partition("\n")[2]
-            except Exception as error:  # noqa: BLE001
-                if isinstance(pol_dict, dict):
-                    return _parsed(pol_dict, "stage_configuration", ("cast", "standing_tabs"), None), handle
-                return _parsed(None, "stage_configuration", (), f"it could not be read ({_crop(error, 160)})"), handle
+            except Exception as error:
+                msg = f"StageConfiguration {handle} unreadable ({type(error).__name__}: {_crop(error, 160)})"
+                notes.append(msg)
+                return _parsed(None, "stage_configuration", (), msg), handle
         return stage_entries(note), handle
-    if isinstance(pol_dict, dict):
-        return _parsed(pol_dict, "policy", POLICY_LINES, None), None
     return _parsed(None, "none", ()), None
 
 
@@ -976,7 +963,7 @@ async def _reference_parts(packet, wf, notes):
             known.add(locator.lower())  # a packet row is a real node, whatever hex string spells its segment
         if row is None or row["id"] not in owned_rows:
             symbols.append(locator)
-    symbols = await _render_symbols(wf, list(dict.fromkeys(symbols)), known)
+    symbols = await _render_symbols(wf, list(dict.fromkeys(symbols)), known, notes=notes)
     resolved = await _titles(wf, symbols, (packet or {}).get("program") or (packet or {}).get("handle"), notes)
     aps = {value["short"]: value["ap"] for value in resolved.values() if value.get("ap")}
 

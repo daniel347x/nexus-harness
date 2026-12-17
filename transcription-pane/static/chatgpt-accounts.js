@@ -1,13 +1,14 @@
 /* Saved OpenAI account views and deliberate native selection, desktop + phone.
  * Native public readback alone owns the active badge. Quota is optional, never a switch gate.
  * This controller deliberately does NOT inherit Claude's restart/wait/cancel protocol.
+ * Every answer is read at the request that asks for it: the status display refreshes every 60 s while the
+ * page is visible, and a Switch is one synchronous POST whose outcome is shown by name; a lost reply reads
+ * "not known" and is never replayed or polled.
  */
 'use strict';
 (function () {
-  const instances = new WeakMap(), STORE = 'pane_chatgpt_account_switch_v1';
+  const instances = new WeakMap();
   const STATUS = '/api/chatgpt/accounts', SWITCH = '/api/chatgpt/account-switch', USAGE = '/api/chatgpt/usage';
-  const EVIDENCE_DAY = 86400;
-  const pending = op => op && ['pending', 'attempting'].includes(op.phase);
   const epoch = value => typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) / 1000 : NaN;
   const duration = seconds => {
     const m = Math.max(0, Math.ceil(seconds / 60)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
@@ -20,8 +21,13 @@
   }
   async function json(url, options) {
     const response = await fetch(url, Object.assign({cache: 'no-store'}, options || {}));
-    const data = await response.json();
-    if (!response.ok) throw new Error(data?.error || 'HTTP ' + response.status);
+    let data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (!response.ok) {
+      const failure = new Error((data && data.error) || 'HTTP ' + response.status);
+      failure.status = response.status;
+      throw failure;
+    }
     if (data?.schemaVersion !== 1) throw new Error('Unexpected GPT account reply');
     return data;
   }
@@ -30,27 +36,22 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone show dated GPT work evidence for the viewed native binding and a separate Codex meter. The renewal guide uses the page's existing View opener. Only current native status owns active badges; view comparisons do not select and neither reading gates Switch. Immutable receipts recover by reads only.,
+  //   comment=Desktop and phone show dated GPT work evidence for the viewed native binding and a separate Codex meter, each read fresh at the request: the display refreshes every 60 s while the page is visible and a Switch is one synchronous POST whose reply is applied by name (a lost reply reads not known, never replayed or polled). Only current native status owns active badges; view comparisons do not select and neither reading gates Switch. Read and switch failures surface visibly.,
   // ]
   function mount(root) {
     if (!root) return null;
     if (instances.has(root)) return instances.get(root);
     const doc = root.ownerDocument || document, part = name => root.querySelector('[data-gpt-' + name + ']');
     const state = {status: null, statusReceivedAt: null, shown: null, lastActive: null, quota: null, quotaError: null, quotaBusy: false,
-      operation: null, intent: null, submitting: false, statusBusy: false, statusRevision: 0,
-      quotaRevision: 0, error: null, timer: null, quotaTimer: null};
+      operation: null, submitting: false, statusBusy: false, statusRevision: 0,
+      quotaRevision: 0, error: null, timer: null};
     const node = (tag, value, cls) => { const n = doc.createElement(tag); if (value != null) n.textContent = value; if (cls) n.className = cls; return n; };
     const rows = () => state.status?.accounts || [];
     const name = id => rows().find(r => r.id === id)?.label || id || '—';
     const active = () => state.status?.active?.known ? state.status.active.credential_id : null;
     const detail = () => { const d = part('details'); if (d) d.open = true; };
-    function remember(intent) {
-      state.intent = intent;
-      try { if (intent) sessionStorage.setItem(STORE, JSON.stringify(intent)); else sessionStorage.removeItem(STORE); }
-      catch (error) { /* Server receipt still exists; loss of browser storage does not replay a selection. */ }
-    }
     function paint() {
-      const selected = active(), accounts = rows(), busy = state.submitting || !!state.intent || pending(state.operation);
+      const selected = active(), accounts = rows(), busy = state.submitting;
       const caption = row => window.OCAccounts?.caption?.(row.label, row.email) ?? row.label;
       const row = accounts.find(account => account.id === state.shown);
       const viewed = row ? caption(row) : name(state.shown);
@@ -72,19 +73,19 @@
         state.status ? 'No saved OpenAI login' : 'Reading saved OpenAI logins…';
       const button = part('switch');
       if (button) {
-        button.textContent = busy ? 'Checking native selection…' : selected === state.shown && selected ? viewed + ' is active' : 'Switch to ' + viewed;
+        button.textContent = busy ? 'Switching this saved login…' : selected === state.shown && selected ? viewed + ' is active' : 'Switch to ' + viewed;
         button.disabled = busy || !state.status?.available || !accounts.some(r => r.id === state.shown) || selected === state.shown;
         button.title = 'Select this saved OpenAI login for new requests. No restart; in-flight requests keep their captured login.';
       }
       if (busy) detail();
       const op = state.operation;
       let message = state.error || state.status?.error || '';
-      if (state.intent || state.submitting) message = 'Checking the outcome of this exact Switch; it will not be sent again.' + (message ? ' ' + message : '');
-      else if (op) message = (op.label || name(op.credentialId)) + ' · ' + op.phase + ': ' + op.detail +
+      if (state.submitting) message = 'Switching this saved OpenAI login; the reply decides the outcome.';
+      else if (op) message = (op.label || name(op.credentialId)) + ' · ' + op.phase + ': ' + (op.detail || 'no detail recorded') +
         (op.phase === 'confirmed' && active() !== op.credentialId ? ' This is a historical receipt; that login is NOT currently confirmed active.' : '') +
         (op.nativeProblem ? ' ' + op.nativeProblem + '; current selection was verified separately.' : '') + (message ? ' ' + message : '');
       if (part('status')) part('status').textContent = message;
-      root.setAttribute('data-phase', state.intent ? 'pending' : op?.phase || (state.status?.available ? 'ready' : 'unavailable'));
+      root.setAttribute('data-phase', state.submitting ? 'pending' : op?.phase || (state.status?.available ? 'ready' : 'unavailable'));
       root.setAttribute('data-busy', String(busy));
       if (part('enrollment')) part('enrollment').hidden = accounts.length > 1;
       paintQuota();
@@ -109,10 +110,10 @@
         if (el && el.textContent !== value) el.textContent = value;
       };
       set('evidence', proof
-        ? (entry.state === 'stale' || proof.age >= EVIDENCE_DAY ? 'Stale evidence. ' : '') +
-          'Last observed GPT work: ' + dateText(proof) + ' (' + ageText(proof.age) + '). ' +
+        ? 'Last observed GPT work: ' + dateText(proof) + ' (' + ageText(proof.age) + '). ' +
           'Native completion with a billing sample; not proof of current sign-in or of the exact login used by the request.'
-        : !state.status ? 'Reading GPT work evidence…' : !available ? 'GPT work evidence unavailable.'
+        : !state.status ? 'Reading GPT work evidence…' : !available ? 'GPT work evidence unavailable.' +
+          (state.status?.login_evidence_error ? ' ' + state.status.login_evidence_error : '')
           : !viewed ? 'No saved login to verify.' : entry?.state === 'unverified'
             ? 'Unverified: no qualifying GPT work observed for this saved login.'
             : 'Unverified: no verified evidence binding for this saved login.');
@@ -122,17 +123,18 @@
 
       // Only native OpenAI assistant authorization/grant evidence, never a generic HTTP
       // status, entitlement/quota, or the provider-unknown terminal authorization event.
+      // The newest recorded one is shown with its own timestamp, however old it is.
       let latest = null;
       if (available && Array.isArray(evidence.unattributed_failures)) {
         for (const item of evidence.unattributed_failures) {
           if (item?.source !== 'opencode_native' || !['authentication_rejected', 'grant_rejected',
             'authorization_without_http'].includes(item.category)) continue;
           const clock = evidenceClock(item, elapsed);
-          if (clock && clock.age < EVIDENCE_DAY && (!latest || clock.at > latest.at)) latest = clock;
+          if (clock && (!latest || clock.at > latest.at)) latest = clock;
         }
       }
       set('auth-warning', latest ? 'OpenAI authorization problem recorded ' + dateText(latest) +
-        '. The affected login is unknown.' : '');
+        ' (' + ageText(latest.age) + '). The affected login is unknown.' : '');
     }
     function resetText(value, now) {
       const at = epoch(value);
@@ -144,7 +146,7 @@
       const data = state.quota, reading = data?.chatgpt;
       const now = data ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
       const age = Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
-      const stale = !!reading?.stale || age !== null && age > 300 || !!data?.error || !!state.quotaError;
+      const stale = !!reading?.stale || !!data?.error || !!state.quotaError;
       const out = [], addNote = value => out.push(node('div', value, 'account-quota-note'));
       const warning = node('div', 'Codex quota is stale. Showing the last reading; current quota is unknown.', 'gpt-meter-warning');
       if (part('plan')) part('plan').textContent = reading?.plan || '';
@@ -176,7 +178,7 @@
       const retry = epoch(data?.retryAt || reading?.retry_at), wait = Number.isFinite(retry) && retry > now;
       if (part('quota-status')) part('quota-status').textContent = name(state.shown) + ' · ' +
         (age === null ? 'no provider reading yet' : 'read ' + duration(age) + ' ago') +
-        (stale ? ' · stale' : '') + (state.quotaBusy || data?.refreshing ? ' · updating…' : '') +
+        (stale ? ' · stale' : '') + (state.quotaBusy ? ' · updating…' : '') +
         (wait ? ' · next read in ' + duration(retry - now) : '');
       if (part('refresh')) part('refresh').disabled = !state.shown || state.quotaBusy;
       const banked = part('banked');
@@ -215,36 +217,24 @@
       } finally {
         if (revision === state.quotaRevision) { state.quotaBusy = false; paintQuota(); }
       }
-      clearTimeout(state.quotaTimer);
-      if (state.quota?.refreshing && state.shown === id) state.quotaTimer = setTimeout(() => void readQuota(id), 2000);
     }
     function viewAccount(id) {
       if (!rows().some(r => r.id === id)) return;
       state.shown = id; state.quota = null; state.quotaError = null;
       detail(); paint(); void readQuota(id);
     }
-    function apply(data, exactId = null) {
+    function applyStatus(data) {
       if (data.backend !== 'chatgpt-accounts') throw new Error('Unexpected GPT account status');
-      if (exactId && state.intent?.id === exactId && data.operation &&
-          (data.operation.id !== exactId || data.operation.credentialId !== state.intent.credentialId)) throw new Error('Different GPT intent receipt rejected');
       state.status = data; state.statusReceivedAt = Date.now(); state.error = null;
-      state.operation = data.operation || null;
-      if (exactId && state.intent?.id === exactId) {
-        if (!data.operation) {
-          state.error = 'No retained receipt for that Switch; its outcome is unknown. Nothing was replayed. Read the active login before a new explicit Switch.';
-          remember(null); state.submitting = false;
-        }
-        else if (!pending(data.operation)) { remember(null); state.submitting = false; }
-      }
       const selected = active(), changed = selected && selected !== state.lastActive;
       // Follow native truth, regardless of who switched. An unknown read is not a switch;
-      // ordinary polls and recovery of the same ID preserve a deliberate comparison.
+      // an ordinary refresh preserves a deliberate comparison.
       if (selected) state.lastActive = selected;
       if (changed || !rows().some(r => r.id === state.shown)) {
         const shown = selected || rows()[0]?.id || null;
         if (shown !== state.shown) {
           state.shown = shown; state.quota = null; state.quotaError = null;
-          ++state.quotaRevision; state.quotaBusy = false; clearTimeout(state.quotaTimer);
+          ++state.quotaRevision; state.quotaBusy = false;
         }
       }
       paint();
@@ -252,11 +242,11 @@
     async function refresh(forceQuota = false) {
       if (state.statusBusy) return;
       state.statusBusy = true;
-      const revision = ++state.statusRevision, intent = state.intent;
+      const revision = ++state.statusRevision;
       try {
-        const data = await json(intent ? SWITCH + '?operationId=' + encodeURIComponent(intent.id) : STATUS);
+        const data = await json(STATUS);
         if (revision !== state.statusRevision) return;
-        apply(data, intent?.id);
+        applyStatus(data);
         if (state.shown) void readQuota(state.shown, forceQuota);
       } catch (error) {
         if (revision !== state.statusRevision) return;
@@ -265,31 +255,39 @@
         if (state.status) state.status = {...state.status, available: false, active: {known: false, detail: error.message}, login_evidence: null};
         paint();
       } finally {
-        state.statusBusy = false; schedule();
+        state.statusBusy = false;
       }
     }
     function schedule() {
       clearTimeout(state.timer);
-      state.timer = setTimeout(() => { if (!doc.hidden) void refresh(); else schedule(); }, state.intent || pending(state.operation) ? 2000 : 60000);
+      state.timer = setTimeout(() => {
+        if (doc.hidden === true) { schedule(); return; }
+        void refresh();
+        schedule();
+      }, 60000);
     }
     async function switchAccount() {
-      if (part('switch')?.disabled || state.submitting || state.intent || !state.shown) return;
+      if (part('switch')?.disabled || state.submitting || !state.shown) return;
       const id = window.crypto?.randomUUID?.() || 'gpt-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
-      const intent = {id, credentialId: state.shown, expectedActiveCredentialId: active()};
-      remember(intent); state.submitting = true; state.error = null;
+      const credentialId = state.shown, expectedActiveCredentialId = active();
+      state.submitting = true; state.error = null;
       const revision = ++state.statusRevision;
-      paint(); schedule(); // Read-only recovery runs even if the POST response never arrives.
+      paint();
       try {
         const data = await json(SWITCH, {method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({schemaVersion: 1, backend: 'chatgpt', credentialId: intent.credentialId,
-            operationId: intent.id, expectedActiveCredentialId: intent.expectedActiveCredentialId})});
-        if (state.intent?.id !== intent.id || revision !== state.statusRevision) return;
-        apply(data, intent.id);
+          body: JSON.stringify({schemaVersion: 1, backend: 'chatgpt', credentialId, operationId: id,
+            expectedActiveCredentialId})});
+        if (revision !== state.statusRevision) return;
+        applyStatus(data);
+        state.operation = data.operation || {id, credentialId, phase: 'not known',
+          detail: 'the switch reply carried no operation record'};
         doc.dispatchEvent(new CustomEvent('oc-chatgpt-account-switch', {detail: {provider: 'openai', operation: data.operation, active: data.active}}));
       } catch (error) {
-        if (state.intent?.id === intent.id) state.error = error.message + ' · querying this intent only, never repeating the POST.';
+        const refused = Number.isInteger(error.status) && error.status >= 400 && error.status < 500;
+        state.error = refused ? error.message + ' · nothing was selected.' : error.message +
+          ' · the switch outcome is not known; nothing was replayed. Read the active login before a new explicit Switch.';
       } finally {
-        if (state.intent?.id === intent.id) state.submitting = false;
+        state.submitting = false;
         paint(); void refresh();
       }
     }
@@ -306,12 +304,11 @@
     part('switch')?.addEventListener('click', () => void switchAccount());
     part('refresh')?.addEventListener('click', () => void refresh(true));
     part('details')?.addEventListener('toggle', () => { if (part('details').open) void refresh(); });
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(STORE) || 'null');
-      if (saved?.id && saved?.credentialId) state.intent = saved;
-    } catch (error) { state.error = 'Stored GPT intent could not be read; nothing was replayed.'; }
+    if (typeof doc.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', () => { if (doc.hidden !== true) { void refresh(); schedule(); } });
+    }
     const api = {refresh, viewAccount, readQuota, switchAccount, paintQuota, snapshot: () => state};
-    instances.set(root, api); paint(); void refresh();
+    instances.set(root, api); paint(); void refresh(); schedule();
     return api;
   }
   window.OCChatGPTAccounts = {mount, get: root => instances.get(root) || null};

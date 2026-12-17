@@ -205,7 +205,7 @@ test('refresh status: independent pending read preserves held content and settle
   assert.equal(p.log.fetches.some(([url])=>url.includes('cache-refresh')),false);
 });
 
-test('refresh status: full downstream delay and residence age cannot renew the same sample',async()=>{
+test('refresh status: full downstream delay and residence age neither expire nor renew the same sample',async()=>{
   const clock=activityClock(),p=page({refreshClock:clock});await flush();
   await p.api.openHandle('[ap:HELD01]');
   const priorReads=p.log.status.length;
@@ -213,16 +213,16 @@ test('refresh status: full downstream delay and residence age cannot renew the s
   clock.advance(20000);await flush();
   assert.equal(p.log.status.length,priorReads+1,'one GET stays in flight');
   p.statusPending[0](activity());await flush();
-  assert.match(p.el('g-refresh-status').textContent,/last reported.*2026-12-06T09:00:00Z/);
-  assert.doesNotMatch(p.el('g-refresh-status').textContent,/in progress/);
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress.*Status observed 2026-12-06T09:00:00Z/);
+  assert.doesNotMatch(p.el('g-refresh-status').textContent,/unavailable/);
   p.setStatus(()=>activity(1,{}, {ageMsUpperBound:0}));
   clock.advance(1000);await flush();
-  assert.match(p.el('g-refresh-status').textContent,/current refresh status is unavailable/);
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress.*Status observed 2026-12-06T09:00:00Z/,'a smaller residence bound never reclassifies the sample');
   p.setStatus(()=>activity(2));clock.advance(1000);await flush();
   assert.match(p.el('g-refresh-status').textContent,/in progress/);
-  // A visible delayed expiry must age by wall time even if monotonic pauses.
+  // A visible delayed tick must not expire the sample by wall time.
   clock.advance(6000,{mono:0,callbacks:false});p.api.setView('source');
-  assert.match(p.el('g-refresh-status').textContent,/last reported/);
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress.*Status observed 2026-12-06T09:00:00Z/);
   p.api.shown(false);
 });
 
@@ -240,7 +240,7 @@ test('refresh status: hide show suspension and late pre-resume results cannot re
   clock.advance(20000,{mono:0});p.event('resume',true);await flush();
   assert.match(p.el('g-refresh-status').textContent,/last reported/);
   p.statusPending[2](activity(2));await flush();
-  assert.match(p.el('g-refresh-status').textContent,/last reported/,'same sample stays aged across suspension');
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress/,'the same sample returns unaged across suspension');
   p.api.shown(false);
 });
 
@@ -273,31 +273,34 @@ test('refresh status: stale A/B orders incarnation fences failure and pagehide o
   p.api.shown(false);
 });
 
-test('refresh status: backward clocks become unavailable without failing or aborting render',async()=>{
+test('refresh status: backward clocks never reclassify the sample or abort render and still schedule the next poll',async()=>{
   const clock=activityClock(),p=page({refreshClock:clock});await flush();
   p.setReply(()=> 'defer');p.setStatus(()=> 'defer');void p.api.openHandle('[ap:WAIT01]');await flush();
   clock.advance(-1000,{mono:0});p.statusPending[0](activity());await flush();
-  assert.match(p.el('g-refresh-status').textContent,/unavailable/);assert.equal(p.api.state.busy,true);
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress.*Status observed 2026-12-06T09:00:00Z/);
+  assert.equal(p.api.state.busy,true);
   assert.equal(p.log.fetches.find(([url])=>url==='/api/glimpse/render')[1],'POST');
+  assert.equal([...clock.tasks.values()].filter(task=>task.at===clock.mono+1000).length,1,'a backward clock still schedules the next poll one second ahead');
   p.api.shown(false);
 });
 
-test('refresh status: expiry remains live during a newer GET but an old revision cannot repaint a new sample',async()=>{
+test('refresh status: no local age repaints a sample and an older or contradictory revision cannot replace it',async()=>{
   const clock=activityClock(),p=page({refreshClock:clock});await flush();
   p.setReply(()=> 'defer');p.setStatus(()=>activity());void p.api.openHandle('[ap:WAIT01]');await flush();
-  const oldExpiry=[...clock.tasks.values()].find(task=>task.at>4000).fn;
+  assert.equal(p.log.status.length,1);
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress.*Status observed 2026-12-06T09:00:00Z/);
   p.setStatus(()=> 'defer');clock.advance(1000);await flush();
   assert.equal(p.statusPending.length,1);
   clock.advance(5000);await flush();
-  assert.match(p.el('g-refresh-status').textContent,/last reported/,'expiry is not invalidated merely by a newer GET');
+  assert.match(p.el('g-refresh-status').textContent,/reports a map refresh in progress.*Status observed 2026-12-06T09:00:00Z/,'no locally computed age reclassifies the held sample while a newer GET is in flight');
   p.statusPending[0](activity(2,{mapJobs:0,cache:'queued'}));await flush();
-  p.setStatus(()=>activity(3,{mapJobs:0,cache:'queued'}));clock.advance(1000);await flush();
   assert.match(p.el('g-refresh-status').textContent,/work queued/);
-  const size=p.el('g-size');let writes=0,text=size.textContent;
-  Object.defineProperty(size,'textContent',{configurable:true,get:()=>text,set:value=>{writes++;text=String(value);}});
-  oldExpiry();
-  assert.equal(writes,0,'a stale observation revision cannot perform any status repaint');
-  assert.match(p.el('g-refresh-status').textContent,/work queued/);
+  p.setStatus(()=>activity(1,{mapJobs:1}));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/work queued/,'a lower sequence cannot replace the newer sample');
+  p.setStatus(()=>activity(2,{}, {source:{producerInstance:'producer-a',sequence:2,observedAt:'2026-12-06T09:00:01Z'}}));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/current refresh status is unavailable/,'a contradictory duplicate sequence hides the sample');
+  p.setStatus(()=>activity(3,{mapJobs:0,cache:'running'}));clock.advance(1000);await flush();
+  assert.match(p.el('g-refresh-status').textContent,/work running/);
   p.api.shown(false);
 });
 const descendant=(el,cls)=>{
@@ -844,7 +847,7 @@ test('L11 the daemon\'s status lines show as notices beside the document, never 
 test('L12 a long fault scrolls inside a bounded #g-error; L8 the phone tabs fit; L1 a no-files diff hides its control row',()=>{
   const css=fs.readFileSync(path.join(root,'glimpse.css'),'utf8');
   assert.match(css,/#g-error \{[^}]*max-height: 20svh;[^}]*overflow-y: auto;/);
-  assert.match(fs.readFileSync(path.join(root,'m.css'),'utf8'),/@media \(max-width: 440px\) \{[\s\S]*?#m-views \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); overflow-x: hidden; \}/);
+  assert.match(fs.readFileSync(path.join(root,'m.css'),'utf8'),/@media \(max-width: 560px\) \{[\s\S]*?#m-views \{ flex: 1 0 100%; display: grid; grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); overflow-x: hidden; \}/);
   assert.match(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),/controls\.hidden = !value\?\.files\?\.length;/);
   assert.match(pageHtml,/<div id="g-psheet-list" class="g-picker-list" aria-label="Choose one" data-opc-no-handles><\/div>/);
   assert.ok(pageHtml.indexOf('/view-pickers.js')<pageHtml.indexOf('/glimpse.js'),'the pickers load before the page script');

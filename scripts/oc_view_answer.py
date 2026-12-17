@@ -1,127 +1,124 @@
-"""The boom's file-backed answering agent, through the shared seat lifecycle.
+"""Boom's file-backed answering agent, routed strictly through Room and declared model windows.
 
-answer(run, prompt) returns the sealed writer's result shape plus answerer provenance. The existing brief, writer
-rules, three live clauses and full material go inline. The preselected boom_answerers ladder starts programless
-seats; typed ends and nonblank answer.md decide success. unchecked.md marks important unchecked work and is shown
-verbatim. Chat, its size and provider wording decide nothing.
-
-One same-seat nudge and one fallback replace the bespoke completion and cap-retry paths. Claimed seats, their own
-child sockets and separate output directories are adopted after an owner restart. Running and unknown observations
-re-arm without a deadline. The owner retains quota precheck, publication, cache cadence and scratch cleanup.
+Reads seat provenance strictly from Room.session(S), dispatches conversation reads by
+Room.session(S).engine and transcript_path (never id prefixes), reads the started model's
+context window from allocator_providers.model_entry(model) (failing closed with
+model_window_not_declared when absent), and lets a written deliverable succeed on its own
+when conversation history is copy unavailable (timing, message_count, tool_count = 'not known').
 """
 from __future__ import annotations
 
 import asyncio
-import os
+from datetime import datetime
 import re
 import shlex
-import sys
 import time
 from pathlib import Path
-import oc_backend
-import oc_common as common
-import oc_pack as pack
+from typing import Any
+
 import oc_seat as seat
 import oc_view_research as research
 from oc_client import msg_tokens, msg_tools, msg_type
 from oc_running import brief as _brief
 
 DEFAULT_ANSWER_AGENT = "quick-opus55-xhigh"
-ANSWER_AGENT_ENV = "OC_VIEW_ANSWER_AGENT"
 LAUNCHER, DEFAULT_ROW = "oc_view.answer", "MGR_TOOL.boom"
-WAIT_SECONDS = research.WAIT_SECONDS          # one native wait window, never an answer deadline
-# PROJECT MAP — FOR WORKERS, SLICE CATALOG, BEACON SLICE READS: read live by the build, pasted verbatim.
 CLAUSES = ("[ap:SIICV9]", "[ap:70F9IK]", "[ap:FUQ5BQ]")
 CLAUSES_LINE = "You only read: their rules about changing code, beacons and dispatch fields do not apply to you."
 NO_NEW_ANSWER = "No new answer: "
-GATHERED_HEAD = "## Gathered for this question"  # build_prompt's heading for the gatherer's outside material
+GATHERED_HEAD = "## Gathered for this question"
 CURRENT_HEAD = "## Newest current Conductor / primary-worker material"
-# Dan on asking (Manager-Session-288), verbatim: specification §8.1. The gatherer's tool-mode brief quotes it too.
-DAN_ON_ASKING = ('"whatever the worker is in the program that actually has in its context the actual using of the '
-                 'tools, the actual reading of the material ... they have developed a *semantic universe* that is '
-                 'maybe different from the semantic universe of all of the material that\'s been now sent to be '
-                 'available even to the gatherer. Why not allow that to be taken advantage of? ... How do you gain '
-                 'access to that semantic universe? Well, why not ask those things a question? Just ask them. Let them '
-                 'take advantage of the context they have to do your work for you for free. It minimizes the tool '
-                 'calls."')
-# `oc.sh ask` (or oc_ask.py) being run: at the start of a command, after a separator, or after bash, sh or python;
-# the same path in another command's arguments (rg, sed, cat reading the code) asks nothing.
-_ASK_CALL = re.compile(r"(?:^|[\n;&|(]|\b(?:bash|sh|python3?)\s)\s*[\"']?[^\s\"';&|()]*"
-                       r"(?:oc\.sh[\"']?\s+ask\b|oc_ask\.py\b)")
-_SHELL_OPERATOR = re.compile(r"[|&;<>]")   # where an ask's own arguments end: a pipe, redirect, heredoc, next command
-SHELL_TOOLS = {"bash", "shell"}            # a shell call's tool name, lowercased: Claude Code's Bash, OpenCode's shell
+DAN_ON_ASKING = (
+    '"whatever the worker is in the program that actually has in its context the actual using of the '
+    'tools, the actual reading of the material ... they have developed a *semantic universe* that is '
+    "maybe different from the semantic universe of all of the material that's been now sent to be "
+    'available even to the gatherer. Why not allow that to be taken advantage of? ... How do you gain '
+    'access to that semantic universe? Well, why not ask those things a question? Just ask them. Let them '
+    'take advantage of the context they have to do your work for you for free. It minimizes the tool '
+    'calls."'
+)
+_ASK_CALL = re.compile(
+    r"(?:^|[\n;&|(]|\b(?:bash|sh|python3?)\s)\s*[\"']?[^\s\"';&|()]*"
+    r"(?:oc\.sh[\"']?\s+ask\b|oc_ask\.py\b)"
+)
+_SHELL_OPERATOR = re.compile(r"[|&;<>]")
+SHELL_COMMAND_KEYS = {"bash": "command", "shell": "command", "run_command": "CommandLine"}
+SHELL_TOOLS = set(SHELL_COMMAND_KEYS)
 _HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]")
+
 
 class AnswerError(RuntimeError):
     """A readable failure of the answering seat: the build fails with this one line."""
+
+    def __init__(self, message: str, *, code: str | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+class CopyUnavailableError(AnswerError):
+    """Raised when a seat's conversation copy is absent (missing transcript_path or unreadable copy)."""
 
 
 # @beacon[
 #   id=oc-view-answer@answer_agent_choice,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The single answering seat by name: an explicit --answer-agent (including Neon aliases), else OC_VIEW_ANSWER_AGENT, else the crunch file's first boom_answerers seat while config/claude-crunch.json names one, else quick-opus55-xhigh. An unknown name warns and falls to the next default; under the no-Chinese rule only an allow-listed seat (Anthropic, OpenAI, xAI, Antigravity) starts.,
+#   comment=Select the answering agent strictly via oc_view_research.choose_boom_seat(..., program=P) with no env overrides.,
 # ]
-def answer_agent_choice(requested=None, *, no_chinese=False) -> str:
-    """The answering agent: an explicit name (--answer-agent), else OC_VIEW_ANSWER_AGENT, else the crunch file's first
-    boom_answerers seat while config/claude-crunch.json names one, else quick-opus55-xhigh.
-
-    An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else the crunch seat,
-    else Opus): a headless boom never stops because a flag was mistyped. Under the no-Chinese rule a choice outside
-    the allow-list (Anthropic, OpenAI, xAI, Antigravity) warns too and becomes the env agent when that is allowed,
-    else the crunch seat when that is allowed, else Opus."""
-    explicit = (requested or "").strip()
-    env = (os.environ.get(ANSWER_AGENT_ENV) or "").strip()
-    crunch = research.crunch_first("answerer", no_chinese=no_chinese) or DEFAULT_ANSWER_AGENT
-    known = research._registered_quick
-    if explicit and known(explicit):
-        agent = explicit
-    elif explicit:
-        agent = env if known(env) else crunch
-        print(f"⚠️  answer agent {explicit!r} is not a registered quick agent; using {agent}", file=sys.stderr)
-    elif env and known(env):
-        agent = env
-    else:
-        if env:
-            print(f"⚠️  answer agent {env!r} is not a registered quick agent; using {crunch}", file=sys.stderr)
-        agent = crunch
-    if no_chinese and not research.non_chinese_agent(agent):
-        safe = env if research.non_chinese_agent(env) else crunch
-        print(f"⚠️  answer agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
-        agent = safe
-    return agent
+def answer_agent_choice(requested=None, *, program: str | None = None, room: Any = None) -> str:
+    """Resolve the answering agent through oc_seat_posture.choose_seat(..., program=P)."""
+    pick = research.choose_boom_seat("answerer", program=program, agent=requested, room=room)
+    return pick.agent or DEFAULT_ANSWER_AGENT
 
 
 def answer_launch(agent: str) -> dict:
-    """{agent, model, effort, backend} from the agent file, the pins start_quick itself derives (no second table):
-    a Claude model by its bare id (claude-opus-5-5), an OpenCode one as provider/model."""
+    """{agent, model, effort, backend} from agent metadata."""
     pins = research.research_launch(agent)
     model, effort = pins["model"].partition("#")[0], pins["variant"]
     backend = seat.seat_backend(agent, None)
-    return {"agent": agent, "model": model.split("/", 1)[1] if backend == "claude" and "/" in model else model,
-            "effort": effort, "backend": backend}
+    return {
+        "agent": agent,
+        "model": model.split("/", 1)[1] if backend == "claude" and "/" in model else model,
+        "effort": effort,
+        "backend": backend,
+    }
 
 
-def agent_window(agent: str) -> int | None:
-    """The known window from a native quick alias's planning reference, the context profile, or OpenCode catalog."""
-    native = oc_backend.native_quick_worker(agent)
-    if native:
-        ref = (native.get("context_reference") or {}).get("planning_reference")
-        return int(ref) if isinstance(ref, int) and ref > 0 else None
-    provider, _, model_id = research.research_launch(agent)["model"].partition("#")[0].partition("/")
-    profile = common.context_profile(model_id)
-    if profile.get("window"):
-        return int(profile["window"])
-    if seat.seat_backend(agent, None) == "opencode":
-        return common.catalog_window(provider, model_id) or None
-    return None
+# @beacon[
+#   id=oc-view-answer@model_window,
+#   slice_labels=opc-boom,opc-allocator,
+#   kind=ast,
+#   comment=Read the started model's declared integer context window from allocator_providers.model_entry(model); fails closed with model_window_not_declared when absent (no 1M fallback).,
+# ]
+def model_window(model: str, *, catalog_path: str | Path | None = None) -> int:
+    """Read the declared positive integer context window from allocator_providers.model_entry(model)."""
+    import allocator_providers
+
+    bare = str(model or "").strip().partition("#")[0]
+    if not bare:
+        raise AnswerError("model_window_not_declared: empty model id", code="model_window_not_declared")
+    entry = allocator_providers.model_entry(bare, path=catalog_path)
+    if entry is None and "/" in bare:
+        entry = allocator_providers.model_entry(bare.split("/", 1)[1], path=catalog_path)
+    window = entry.get("window") if isinstance(entry, dict) else None
+    if type(window) is int and window > 0:
+        return window
+    raise AnswerError(
+        f"model_window_not_declared: allocator_providers.model_entry({bare!r}) declares no integer window",
+        code="model_window_not_declared",
+    )
 
 
-def seat_target(window: int | None, ceiling: int) -> float:
-    """The answering seat's context target: the largest first message (C) plus about 150K of working room, over the
-    agent's window (or the existing 1M planning fallback), never above the whole window."""
-    from oc_view_cache import ANSWER_ROOM_TOKENS, ANSWER_WINDOW_TOKENS
-    return min(1.0, (ceiling + ANSWER_ROOM_TOKENS) / (window or ANSWER_WINDOW_TOKENS))
+def seat_target(window: int, ceiling: int) -> float:
+    """The answering seat's context target from a declared positive integer window (fails closed if undeclared)."""
+    from oc_view_cache import ANSWER_ROOM_TOKENS
+
+    if type(window) is not int or window <= 0:
+        raise AnswerError(
+            "model_window_not_declared: seat_target requires a declared positive integer window",
+            code="model_window_not_declared",
+        )
+    return min(1.0, (ceiling + ANSWER_ROOM_TOKENS) / window)
 
 
 async def read_clauses(wf) -> list[tuple[str, str]]:
@@ -221,10 +218,8 @@ def waiting_paragraph(run: dict) -> str:
 def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) -> str:
     """Appendix C.2 of the specification: a boom agent's request that the Conductor pause a running agent, ask it and
     resume it, in its own foreground; `role` is "gatherer" or "answering agent". ‹id›, its row and title, why it is
-    best placed and the question are the asking agent's to fill in. The resume steer carries --force, which C.2's
-    text lacks: after the pause and the ask the agent is idle, and a steer to an idle worker is refused without it.
-    `waiting` (the session ids waiting_seats names) adds one line telling the Conductor to decline a pause of any of
-    them, a second guard beside the brief's own."""
+    best placed and the question are the asking agent's to fill in. `waiting` (the session ids waiting_seats names)
+    adds one line telling the Conductor to decline a pause of any of them, a second guard beside the brief's own."""
     program = _quoted(target)
     held = [str(session) for session in waiting if session]
     many = len(held) > 1
@@ -238,10 +233,11 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
         ">",
         f"> If yes, in your foreground: pause it with `bash {launcher} steer {program} --sid ‹id› --rules --file -` "
         "saying *Pause: finish the tool call in hand, then end your turn with one line saying where you stopped; a "
-        f"question comes next, then the word to continue*; wait for it, `bash {launcher} seat wait ‹id› --max 540`; "
-        f"ask it, `bash {launcher} ask ‹id› --max 540 --check-answer` with the question in a heredoc; resume it with "
-        f"`bash {launcher} steer {program} --sid ‹id› --rules --force --file -` saying *Continue your task exactly "
-        "where you stopped*, and re-arm your own background wait on it as usual. Then reply here with its answer "
+        f"question comes next, then the word to continue*; wait for it to settle with "
+        f"`bash {launcher} ring --on M-‹n›` on that pause message id; "
+        f"ask it, `bash {launcher} ask ‹id› --wait --max 540` with the question in a heredoc; resume it with "
+        f"`bash {launcher} steer {program} --sid ‹id› --rules --file -` saying *Continue your task exactly "
+        f"where you stopped*, and arm `bash {launcher} ring --on M-‹n›` on its work as usual. Then reply here with its answer "
         "verbatim, labelled as its words, and add anything you know.",
         ">",
         "> If not: say why, and answer what you can yourself.",
@@ -327,7 +323,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     from oc_view_cache import opus_tokens
     from oc_view_summary import FOCUS_SYSTEM, SYSTEM, THREAD_HEAD
     from published_source import stable_entry
-    scratch = pack.host_path(str(run.get("answerScratch") or run["scratch"]))
+    scratch = Path(str(run.get("answerScratch") or run["scratch"]))
     if not scratch.is_absolute():
         raise AnswerError(f"The answer scratch must be an absolute host-readable directory, not {scratch}.")
     scratch.mkdir(parents=True, exist_ok=True)
@@ -336,9 +332,8 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     title = str(run.get("title") or target)
     launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     gathered = run.get("route") == "gathered"
-    no_chinese = research.run_no_chinese(run)
-    check = f" --check-model {shlex.quote(str(run['checkModel']))}" if run.get("checkModel") else ""
-    ask_flags = f"--max 540 --when-idle 300 --check-answer{check}"
+    exclusions = tuple(run.get("exclusions") or ())
+    ask_flags = "--wait --max 540"
 
     held = [("a selection the gatherer made for this question" if gathered else
              "the program's whole deterministic packet") + f" (about {opus_tokens(prompt):,} tokens)",
@@ -387,7 +382,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "the command below, in the foreground; on exit 2 run its `--wait-on` line again, never resending. A running "
         "agent: ask the Conductor to relay, with the request at the end of this brief. A trimmed agent: read its "
         "history. Label every answer as that agent's word, and check what can be checked.\n"
-        + ("- No web lookups: this program is company-facing.\n" if no_chinese else
+        + ("- No web lookups when this program declares restricted exclusions.\n" if exclusions else
            "- Web lookups: only public references, never with program content in the query.\n")
         + "- Check your context before a large read. At your context target, stop looking and answer with what you "
         "have. Save a usable answer early and update it as you go.\n\n"
@@ -446,14 +441,21 @@ def _coalesced(messages) -> list[dict]:
 
 
 def _is_ask(tool: dict) -> bool:
-    """A shell call that asks one of the program's agents (`oc.sh ask` being run), on either backend: Claude Code's
-    `Bash` or OpenCode's `shell`. A --wait-on that collects an earlier ask, --help, or a command that only reads
-    oc_ask.py asks nothing; only the ask's own arguments are read for the flags, so a question that mentions either
-    flag in its heredoc still counts."""
+    """A shell call that asks one of the program's agents (`oc.sh ask` being run), on any backend: Claude Code's
+    `Bash` (`command`), OpenCode's `shell` (`command`), or Neon's `run_command` (`CommandLine`). A --wait-on that
+    collects an earlier ask, --help, or a command that only reads oc_ask.py asks nothing; only the ask's own
+    arguments are read for the flags, so a question that mentions either flag in its heredoc still counts."""
+    command_key = SHELL_COMMAND_KEYS.get(str(tool.get("name") or "").lower())
+    if command_key is None:
+        return False
     data = tool.get("input")
-    command = str(data.get("command") or "") if isinstance(data, dict) else str(data or "")
+    if not isinstance(data, dict):
+        return False
+    command = data.get(command_key)
+    if not isinstance(command, str):
+        return False
     call = _ASK_CALL.search(command)
-    if str(tool.get("name") or "").lower() not in SHELL_TOOLS or not call:
+    if not call:
         return False
     words = _SHELL_OPERATOR.split(command[call.end():].split("\n", 1)[0], 1)[0].split()
     return not any(word in ("--help", "-h") or word.split("=", 1)[0] == "--wait-on" for word in words)
@@ -491,38 +493,332 @@ def _seconds(messages, mid, fallback: float) -> float:
     return round(fallback, 1)
 
 
-def read_conversation(sid: str) -> list[dict]:
-    """The seat's whole conversation, oldest first: OpenCode history, Claude native transcript
-    (oc_claude_view.messages), or Antigravity stored host events v2 (oc_claude_view.agy_messages)."""
-    if oc_backend.is_agy_handle(sid):
-        import oc_claude_view
-        try:
-            return oc_claude_view.agy_messages(sid, include_tool_bodies=False)
-        except Exception as error:
-            raise AnswerError(f"unavailable: {error}") from None
-    if oc_backend.is_claude_handle(sid):
-        import oc_claude_view
-        return oc_claude_view.messages(sid)
-    return common.oc_messages(sid)
+def _read_session_row(sid: str, *, room: Any = None) -> dict[str, Any]:
+    from engine.room import Room
 
-
-def seat_provenance(sid: str, model: str) -> tuple[str | None, int | None]:
-    """Best effort: the seat's login and, for Claude or Antigravity, the window reported by the native host."""
+    owned = room is None
+    active_room = Room.open() if owned else room
     try:
-        if oc_backend.is_agy_handle(sid):
-            import oc_agy
-            record = oc_agy.state(oc_agy.connect(wait=False), sid) or {}
-            window = (record.get("context") or {}).get("reported_window") or record.get("reported_window")
-            return None, int(window) if isinstance(window, int) and window > 0 else None
-        if oc_backend.is_claude_handle(sid):
-            record = oc_backend.connect(require_seats=False, wait=False).call("state", execution_id=sid, wait=False) or {}
-            account = oc_backend._frame_account(record) or {}
-            window = (record.get("context_windows") or {}).get(model)
-            return account.get("label"), window
-        session = common.oc_session(sid)
-        return session.get("account") or (session.get("metadata") or {}).get("account"), None
-    except Exception:  # noqa: BLE001 - provenance only
-        return None, None
+        ans = active_room.session(sid, live=False)
+        if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
+            err = ans.get("error") if isinstance(ans, dict) else ans
+            code = err.get("code") if isinstance(err, dict) else None
+            if code == "not_found":
+                raise AnswerError(f"no_session_row: {sid}", code="no_session_row")
+            raise AnswerError(f"Room.session({sid}) unreadable: {err}", code="room_unreadable")
+        data = ans.get("data")
+        if not isinstance(data, dict):
+            raise AnswerError(f"no_session_row: {sid}", code="no_session_row")
+        return data
+    finally:
+        if owned:
+            active_room.store.close()
+
+
+def _claude_iso_ms(value: Any) -> int | None:
+    """Convert Claude's declared timezone-aware ISO-8601 timestamp string to epoch milliseconds; None if absent."""
+    if value is None:
+        return None
+    import claude_records
+
+    if not isinstance(value, str) or not value:
+        raise claude_records.ClaudeReadError(
+            f"invalid Claude timestamp: expected ISO-8601 string, got {type(value).__name__}",
+        )
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise claude_records.ClaudeReadError(
+            f"invalid Claude timestamp {value!r}: {error}",
+        ) from error
+    if at.tzinfo is None:
+        raise claude_records.ClaudeReadError(
+            f"invalid Claude timestamp: missing timezone offset in {value!r}",
+        )
+    return int(at.timestamp() * 1000)
+
+
+def _claude_items_to_messages(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize claude_records.read_conversation()['items'] into seat_usage/_seconds message shape."""
+    import claude_records
+
+    out: list[dict[str, Any]] = []
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        created = _claude_iso_ms(item.get("timestamp"))
+        if kind == "assistant":
+            parts: list[dict[str, Any]] = []
+            latest = created
+            for block in item.get("content") or ():
+                if not isinstance(block, dict):
+                    continue
+                for ts_key in ("timestamp", "result_timestamp"):
+                    ts_ms = _claude_iso_ms(block.get(ts_key))
+                    if ts_ms is not None and (latest is None or ts_ms > latest):
+                        latest = ts_ms
+                btype = block.get("type")
+                if btype == "text":
+                    parts.append({"type": "text", "text": block.get("text") or ""})
+                elif btype in ("thinking", "redacted_thinking"):
+                    parts.append({"type": "reasoning", "text": block.get("thinking") or ""})
+                elif btype == "tool_use":
+                    tool_input = block.get("input")
+                    if tool_input is not None and not isinstance(tool_input, dict):
+                        raise claude_records.ClaudeReadError(
+                            f"invalid Claude tool_use input: expected dict, got {type(tool_input).__name__}",
+                        )
+                    status = block.get("status") or "pending"
+                    tuid = block.get("tool_use_id")
+                    parts.append(
+                        {
+                            "type": "tool",
+                            "id": tuid,
+                            "callID": tuid,
+                            "name": block.get("name") or "?",
+                            "state": {
+                                "status": "running" if status == "pending" else status,
+                                "input": tool_input,
+                            },
+                        }
+                    )
+            time_obj: dict[str, Any] = {"created": created}
+            if latest is not None and (item.get("stop_reason") or (created is not None and latest > created)):
+                time_obj["completed"] = latest
+            msg: dict[str, Any] = {
+                "id": item.get("id"),
+                "type": "assistant",
+                "time": time_obj,
+                "content": parts,
+            }
+            usage = item.get("usage")
+            if isinstance(usage, dict):
+                msg["tokens"] = {
+                    "input": usage.get("input_tokens") or 0,
+                    "output": usage.get("output_tokens") or 0,
+                    "reasoning": 0,
+                    "cache": {
+                        "read": usage.get("cache_read_input_tokens") or 0,
+                        "write": usage.get("cache_creation_input_tokens") or 0,
+                    },
+                }
+            out.append(msg)
+        elif kind in ("user", "synthetic", "task-notification"):
+            out.append(
+                {
+                    "id": item.get("id"),
+                    "type": "synthetic" if kind == "task-notification" else kind,
+                    "time": {"created": created},
+                    "text": item.get("text") or "",
+                }
+            )
+    return out
+
+
+def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize agy_records.read_conversation()['rows'] into seat_usage/_seconds message shape.
+
+    Reads only agy_records' declared millisecond timestamp (`created_at_ms`: int | None) and
+    PLANNER_RESPONSE/MODEL `tool_calls` (`args`: dict | None). Subsequent GENERIC/MODEL rows
+    advance the preceding assistant call's completion timestamp only.
+    """
+    import agy_records
+
+    out: list[dict[str, Any]] = []
+    last_assistant: dict[str, Any] | None = None
+
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        ntype = row.get("native_type")
+        nsrc = row.get("native_source")
+        nstatus = row.get("native_status")
+        raw_at = row.get("created_at_ms")
+        if raw_at is not None and type(raw_at) is not int:
+            raise agy_records.AgyReadError(
+                f"invalid Neon created_at_ms: expected int milliseconds, got {type(raw_at).__name__}",
+            )
+        if raw_at is None and row.get("created_at") is not None:
+            raise agy_records.AgyReadError(
+                f"invalid Neon created_at: decoder produced no created_at_ms for {row.get('created_at')!r}",
+            )
+        at: int | None = raw_at
+
+        if (ntype, nsrc) == ("USER_INPUT", "USER_EXPLICIT"):
+            if row.get("result_frame"):
+                continue
+            out.append(
+                {
+                    "id": row.get("uuid"),
+                    "type": "user",
+                    "time": {"created": at},
+                    "text": row.get("text") if isinstance(row.get("text"), str) else "",
+                }
+            )
+            last_assistant = None
+            continue
+
+        if (ntype, nsrc) == ("USER_INPUT", "SYSTEM_SDK"):
+            if row.get("result_frame"):
+                continue
+            out.append(
+                {
+                    "id": row.get("uuid"),
+                    "type": "synthetic",
+                    "time": {"created": at},
+                    "text": row.get("text") if isinstance(row.get("text"), str) else "",
+                }
+            )
+            continue
+
+        if (ntype, nsrc) == ("SYSTEM_MESSAGE", "SYSTEM"):
+            out.append(
+                {
+                    "id": row.get("uuid"),
+                    "type": "synthetic",
+                    "time": {"created": at},
+                    "text": row.get("text") if isinstance(row.get("text"), str) else "",
+                }
+            )
+            continue
+
+        if (ntype, nsrc) == ("PLANNER_RESPONSE", "MODEL"):
+            parts: list[dict[str, Any]] = []
+            thinking = row.get("thinking")
+            if isinstance(thinking, str) and thinking:
+                parts.append({"type": "reasoning", "text": thinking})
+            text = row.get("text")
+            if isinstance(text, str) and text:
+                parts.append({"type": "text", "text": text})
+            for tc in row.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                tc_args = tc.get("args")
+                if tc_args is not None and not isinstance(tc_args, dict):
+                    raise agy_records.AgyReadError(
+                        f"invalid Neon tool_call args: expected dict, got {type(tc_args).__name__}",
+                    )
+                cid = tc.get("id")
+                parts.append(
+                    {
+                        "type": "tool",
+                        "id": cid if isinstance(cid, str) and cid else None,
+                        "callID": cid if isinstance(cid, str) and cid else None,
+                        "name": tc.get("name") or "?",
+                        "state": {
+                            "status": "completed" if nstatus == "DONE" else "error" if nstatus in ("ERROR", "INVALID", "CANCELED") else "running",
+                            "input": tc_args,
+                        },
+                    }
+                )
+            time_obj: dict[str, Any] = {"created": at}
+            if at is not None and nstatus in ("DONE", "ERROR"):
+                time_obj["completed"] = at
+            msg: dict[str, Any] = {
+                "id": row.get("uuid"),
+                "type": "assistant",
+                "time": time_obj,
+                "content": parts,
+            }
+            usage = row.get("usage")
+            if (
+                isinstance(usage, dict)
+                and type(usage.get("input_tokens")) is int
+                and usage["input_tokens"] >= 0
+                and type(usage.get("cache_read_tokens")) is int
+                and usage["cache_read_tokens"] >= 0
+            ):
+                out_tok = usage.get("output_tokens")
+                msg["tokens"] = {
+                    "input": usage["input_tokens"],
+                    "output": out_tok if type(out_tok) is int and out_tok >= 0 else 0,
+                    "reasoning": 0,
+                    "cache": {"read": usage["cache_read_tokens"], "write": 0},
+                }
+            out.append(msg)
+            last_assistant = msg
+            continue
+
+        if (ntype, nsrc) == ("GENERIC", "MODEL"):
+            if last_assistant is not None and at is not None:
+                prev_end = last_assistant["time"].get("completed") or last_assistant["time"].get("created")
+                if prev_end is None or at > prev_end:
+                    last_assistant["time"]["completed"] = at
+    return out
+
+
+# @beacon[
+#   id=oc-view-answer@read_conversation,
+#   slice_labels=opc-boom,opc-addressing,
+#   kind=ast,
+#   comment=Read an answerer seat's conversation strictly by Room.session(S).engine, transcript_path, and (for Neon) recorded engine_session_id via opencode_records, claude_records['items'] (ISO-8601 timestamp, dict input), or agy_records['rows'] (int created_at_ms, PLANNER_RESPONSE tool_calls dict args), failing with CopyUnavailableError or the decoder's ReadError outside each declared shape.,
+# ]
+def read_conversation(sid: str, *, room: Any = None, session: dict[str, Any] | None = None) -> list[dict]:
+    """Read conversation strictly by (engine, transcript_path, engine_session_id) from Room.session(S) with zero prefix guessing."""
+    row = session if isinstance(session, dict) else _read_session_row(sid, room=room)
+    engine = str(row.get("engine") or "").strip().lower()
+    if not engine:
+        raise AnswerError(f"no_session_engine: {sid}", code="no_session_engine")
+    if engine == "opencode":
+        import opencode_records
+        from oc_view_reports import _opencode_messages_for_view
+
+        conv = opencode_records.read_conversation(sid)
+        return _opencode_messages_for_view(conv.get("messages") or [])
+    transcript_path = row.get("transcript_path")
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        raise CopyUnavailableError(
+            f"copy unavailable: {sid} ({engine}) has no transcript_path",
+            code="copy_unavailable",
+        )
+    if engine == "claude":
+        import claude_records
+
+        try:
+            conv = claude_records.read_conversation(transcript_path)
+        except claude_records.CopyUnavailableError as error:
+            raise CopyUnavailableError(str(error), code="copy_unavailable") from error
+        return _claude_items_to_messages(conv["items"])
+    if engine == "antigravity":
+        import agy_records
+
+        engine_sid = row.get("engine_session_id")
+        if not isinstance(engine_sid, str) or not engine_sid.strip():
+            raise CopyUnavailableError(
+                f"copy unavailable: {sid} (antigravity) has no recorded engine_session_id",
+                code="copy_unavailable",
+            )
+        try:
+            conv = agy_records.read_conversation(
+                transcript_path,
+                engine_session_id=engine_sid.strip(),
+                host_session_id=sid,
+                retained=row.get("run_dir"),
+                include_tool_bodies=False,
+            )
+        except agy_records.CopyUnavailableError as error:
+            raise CopyUnavailableError(str(error), code="copy_unavailable") from error
+        return _agy_rows_to_messages(conv["rows"])
+    raise AnswerError(f"unsupported_engine: {engine} ({sid})", code="unsupported_engine")
+
+
+# @beacon[
+#   id=oc-view-answer@seat_provenance,
+#   slice_labels=opc-boom,opc-room-api,
+#   kind=ast,
+#   comment=Read answerer seat provenance (login, context_window) strictly from Room.session(S) with zero host RPCs or error swallows.,
+# ]
+def seat_provenance(sid: str, model: str | None = None, *, room: Any = None) -> tuple[str | None, int | None]:
+    """Read (login, context_window) strictly from Room.session(S); fail visibly on Room errors."""
+    del model
+    row = _read_session_row(sid, room=room)
+    login = row.get("login")
+    window = row.get("context_window")
+    return (
+        str(login).strip() if isinstance(login, str) and login.strip() else None,
+        int(window) if type(window) is int and window > 0 else None,
+    )
 
 
 def _minutes(seconds) -> str:
@@ -561,12 +857,14 @@ def answerer_line(answerer) -> str:
     if info.get("usageUnavailable"):
         reason = info["usageUnavailable"]
         detail = "native usage unavailable" if reason == "unavailable" else f"native usage unavailable: {reason}"
-        line = (f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
-                f"{_minutes(info.get('seconds'))} · {detail}")
+        timing = info.get("timing")
+        when = timing if isinstance(timing, str) else _minutes(info.get("seconds"))
+        line = (
+            f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
+            f"{when} · {detail}"
+        )
     if info.get("completionTurn"):
         line += " · written after one nudge for a missing or unusable answer file"
-    if info.get("noChinese"):
-        line += " · no Chinese model (the no-Chinese rule)"
     if info.get("fallback"):
         previous = info["seats"][0]
         end = previous.get("end") or {}
@@ -586,16 +884,16 @@ def answerer_line(answerer) -> str:
 #   id=oc-view-answer@answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Answer through the shared claimed-seat lifecycle and boom_answerers ladder using kind boom for registry birth attribution; preserve nonblank deliverables unchecked partials exact file text nudge fallback restart adoption and existing usage provenance. Chat never decides an outcome.,
+#   comment=Run the answering stage via run_stage_seat with declared model_window (failing closed when undeclared) and Room.session(S) provenance; a written answer.md succeeds on its own when optional conversation/usage reads fail (timing, message_count, tool_count read 'not known', never 0, with usageUnavailable recorded).,
 # ]
-async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
-    """One file-backed answer in the sealed writer's result shape; the shared table owns every seat decision."""
+async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = None, catalog_path: str | Path | None = None) -> dict:
+    """One file-backed answer in the sealed writer's result shape; deliverable succeeds even if conversation is unavailable."""
     from oc_view_cache import tool_numbers
     from oc_view_summary import summary_result
+
     began = time.monotonic()
-    no_chinese = research.run_no_chinese(run)
-    launch = {"model": None, "effort": None}
-    facts = {"noChinese": no_chinese}
+    launch: dict[str, Any] = {"model": None, "effort": None}
+    facts: dict[str, Any] = {}
     title = str(run.get("title") or run.get("target") or "program")
     owned = None
 
@@ -603,51 +901,70 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
         rows = (updates.get("seats") or run.get("seats") or {}).get("answerer") or []
         if rows:
             row = rows[-1]
-            updates.update(answerSessionId=row["session"], answerSocket=row["socket"],
-                           answerPath=row["deliverable"], uncheckedPath=row.get("unchecked"),
-                           answerCompletionSocket=row.get("nudgeSocket"))
-            facts.update(agent=row["agent"], sessionId=row["session"], socket=row["socket"],
-                         completionTurn=row["nudged"], end=row["end"], reasons=row["reasons"], seats=rows)
+            updates.update(
+                answerSessionId=row["session"],
+                answerSocket=row["socket"],
+                answerPath=row["deliverable"],
+                uncheckedPath=row.get("unchecked"),
+                answerCompletionSocket=row.get("nudgeSocket"),
+            )
+            facts.update(
+                agent=row["agent"],
+                sessionId=row["session"],
+                socket=row["socket"],
+                completionTurn=row["nudged"],
+                end=row["end"],
+                reasons=row["reasons"],
+                seats=rows,
+            )
         run.update(updates)
         await research._notify(progress, **updates)
 
     try:
-        scratch = pack.host_path(str(run["scratch"]))
+        scratch = Path(str(run["scratch"]))
         scratch.mkdir(parents=True, exist_ok=True)
         log = str(scratch / "answerer.log")
         if wf is None:
-            owned = common.Workflowy()
+            from oc_view import Workflowy
+
+            owned = Workflowy()
             wf = await owned.__aenter__()
-        if run.get("answerSessionId") and run.get("answerSocket") and not (run.get("seats") or {}).get("answerer"):
-            agent = run.get("answerAgent") or DEFAULT_ANSWER_AGENT
-            run.setdefault("seats", {})["answerer"] = [{
-                "rung": 0, **research.research_launch(agent), "session": run["answerSessionId"],
-                "socket": run["answerSocket"], "startedAt": time.time(), "end": None,
-                "deliverable": run.get("answerPath") or str(scratch / "answer.md"),
-                "unchecked": run.get("uncheckedPath") or str(scratch / "unchecked.md"),
-                "nudged": bool(run.get("answerCompletionSocket")), "reasons": []}]
 
         async def prepare(row, parent):
-            folder = scratch if row["rung"] == 0 else scratch / f"answerer-{row['rung'] + 1}"
+            folder = Path(row["attemptDir"])
             prepared = prepare_answer({**run, "answerScratch": str(folder)}, prompt, clauses=await read_clauses(wf))
             row["deliverable"], row["unchecked"] = prepared["paths"]["answer"], prepared["paths"]["unchecked"]
             for path in (row["deliverable"], row["unchecked"]):
                 Path(path).unlink(missing_ok=True)
             row["inputs"] = prepared["paths"]
-            row["socket"] = await research._capture_socket(wf, parent or run.get("gathererParent") or run.get("result"),
-                                                          "🧰 Boom answer · " + title, prepared["brief"])
+            row["socket"] = await research._capture_socket(
+                wf,
+                parent or run.get("gathererParent") or run.get("result"),
+                "🧰 Boom answer · " + title,
+                prepared["brief"],
+            )
 
         def start(row, allocated):
-            try:
-                window = agent_window(row["agent"])
-            except (SystemExit, Exception) as error:
-                window = None
-                row["reasons"].append("Context window unavailable: " + (str(error) or type(error).__name__))
-            target = seat_target(window, (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"])
-            return research._start_one(row, socket=row["socket"], title="Boom answer · " + title,
-                                       log_path=log, allocated=allocated, launcher=LAUNCHER, default_row=DEFAULT_ROW,
-                                       target=target, socket_result=False, kind="boom",
-                                       attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"))
+            model_id = str(row["model"]).partition("#")[0]
+            window = model_window(model_id, catalog_path=catalog_path)
+            ceiling = (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"]
+            target = seat_target(window, ceiling)
+            return research._start_one(
+                row,
+                socket=row["socket"],
+                title="Boom answer · " + title,
+                log_path=log,
+                allocated=allocated,
+                launcher=LAUNCHER,
+                default_row=DEFAULT_ROW,
+                target=target,
+                socket_result=False,
+                kind="boom",
+                program=(None if run.get("programless") else run.get("program")),
+                exclusions=run.get("exclusions") or (),
+                producer_key=row["attemptKey"],
+                attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"),
+            )
 
         async def check(row):
             text = Path(row["deliverable"]).read_text(encoding="utf-8")
@@ -657,51 +974,114 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
             return text, unchecked.read_text(encoding="utf-8") if unchecked.is_file() else None
 
         await report(phase="summarizing")
-        row, (text, unchecked) = await research.seat_lifecycle(run, "answerer", prepare=prepare, start=start,
-                                                            check=check, wf=wf, log=log, progress=report)
+        row, (text, unchecked) = await research.run_stage_seat(
+            run,
+            "answerer",
+            prepare=prepare,
+            start=start,
+            check=check,
+            wf=wf,
+            log=log,
+            progress=report,
+            room=room,
+        )
         sid, socket = row["session"], row["socket"]
-        model = row["model"].partition("#")[0]
-        backend = "claude" if oc_backend.is_claude_handle(sid) else (
-            "antigravity" if oc_backend.is_agy_handle(sid) else "opencode")
-        launch = {"agent": row["agent"], "model": model.split("/", 1)[-1] if backend == "claude" else model,
-                  "effort": row["variant"], "backend": backend}
+        session_row = await asyncio.to_thread(_read_session_row, sid, room=room)
+        engine = str(session_row.get("engine") or "not recorded").strip().lower()
+        model_raw = str(session_row.get("model") or row["model"]).partition("#")[0]
+        launch = {
+            "agent": row["agent"],
+            "model": model_raw.split("/", 1)[-1] if engine == "claude" and "/" in model_raw else model_raw,
+            "effort": session_row.get("variant") or row["variant"],
+            "backend": engine,
+        }
+        account = session_row.get("login")
+        native_window = session_row.get("context_window")
+        declared_window = model_window(model_raw, catalog_path=catalog_path)
+
         try:
-            window = await asyncio.to_thread(agent_window, row["agent"])
-        except (SystemExit, Exception):
-            window = None  # provenance cannot turn a usable answer into a failed seat
-        try:
-            messages = await asyncio.to_thread(read_conversation, sid)
+            messages = await asyncio.to_thread(read_conversation, sid, room=room, session=session_row)
             spend = seat_usage(messages)
-        except (SystemExit, Exception) as error:
-            messages = []
-            spend = {"usage": {key: None for key in ("input", "cacheRead", "cacheWrite", "output")},
-                     "modelCalls": None, "peakInputTokens": None, "toolCalls": None, "asks": None}
+            first = next((m.get("id") for m in messages if msg_type(m) == "user"), None)
+            seconds_val: float | str = _seconds(messages, first, time.monotonic() - began)
+            timing_val: float | str = seconds_val
+            message_count: int | str = len(messages)
+            tool_count: int | str = spend["toolCalls"]
+        except (CopyUnavailableError, AnswerError, OSError, ValueError, RuntimeError) as error:
+            spend = {
+                "usage": {key: None for key in ("input", "cacheRead", "cacheWrite", "output")},
+                "modelCalls": None,
+                "peakInputTokens": None,
+                "toolCalls": "not known",
+                "asks": "not known",
+            }
             facts["usageUnavailable"] = str(error) or type(error).__name__
-        first = next((m.get("id") for m in messages if msg_type(m) == "user"), None)
-        seconds = _seconds(messages, first, time.monotonic() - began)
-        account, native_window = await asyncio.to_thread(seat_provenance, sid, launch["model"])
+            seconds_val = "not known"
+            timing_val = "not known"
+            message_count = "not known"
+            tool_count = "not known"
+
         usage = spend["usage"]
-        facts.update(spend, **launch, sessionId=sid, socket=socket, contextWindowTokens=native_window or window,
-                     messages=1, seconds=seconds, seats=run["seats"]["answerer"],
-                     fallback=row["rung"] > 0, requested=run["seats"]["answerer"][0]["agent"])
-        partial = "unchecked" if unchecked is not None else (
-            row["end"].get("category") or row["end"]["phase"] if row["end"]["phase"] != "done" else None)
+        facts.update(
+            spend,
+            **launch,
+            sessionId=sid,
+            socket=socket,
+            contextWindowTokens=native_window or declared_window,
+            timing=timing_val,
+            message_count=message_count,
+            tool_count=tool_count,
+            messages=message_count,
+            seconds=seconds_val,
+            seats=run["seats"]["answerer"],
+            fallback=row["rung"] > 0,
+            requested=run["seats"]["answerer"][0]["agent"],
+        )
+        partial = (
+            "unchecked"
+            if unchecked is not None
+            else (row["end"].get("category") or row["end"]["phase"] if row["end"]["phase"] != "done" else None)
+        )
         if partial is not None:
             facts["partialReason"] = partial
-            reason = ("Important work remains unchecked." if unchecked is not None else
-                      f"The answering turn ended {row['end']['phase']} ({partial}).")
+            reason = (
+                "Important work remains unchecked."
+                if unchecked is not None
+                else f"The answering turn ended {row['end']['phase']} ({partial})."
+            )
             text = f"Partial answer — {reason}\n\n{text}"
             if unchecked is not None:
                 text += "\n\nUnchecked work (verbatim):\n" + unchecked
-        writer_usage = {"input_tokens": usage["input"], "output_tokens": usage["output"],
-                         "cache_read_input_tokens": usage["cacheRead"], "cache_creation_input_tokens": usage["cacheWrite"]}
-        return {"status": "ready", "error": None, "text": text, "seconds": seconds,
-                "usage": {**usage, **writer_usage}, "model": launch["model"], "effort": launch["effort"],
-                "account": account, "route": {"backend": launch["backend"], "seat": sid, "launcher": LAUNCHER},
-                "cached": False, "at": time.time(), "answerer": facts}
+        writer_usage = {
+            "input_tokens": usage["input"],
+            "output_tokens": usage["output"],
+            "cache_read_input_tokens": usage["cacheRead"],
+            "cache_creation_input_tokens": usage["cacheWrite"],
+        }
+        return {
+            "status": "ready",
+            "error": None,
+            "text": text,
+            "seconds": seconds_val,
+            "timing": timing_val,
+            "message_count": message_count,
+            "tool_count": tool_count,
+            "usage": {**usage, **writer_usage},
+            "model": launch["model"],
+            "effort": launch["effort"],
+            "account": account,
+            "route": {"backend": launch["backend"], "seat": sid, "launcher": LAUNCHER},
+            "cached": False,
+            "at": time.time(),
+            "answerer": facts,
+        }
     except (SystemExit, Exception) as error:
-        failed = summary_result("unavailable", model=launch["model"], effort=launch["effort"],
-                                error=NO_NEW_ANSWER + (str(error) or type(error).__name__))
+        failed = summary_result(
+            "unavailable",
+            model=launch["model"],
+            effort=launch["effort"],
+            error=NO_NEW_ANSWER + (str(error) or type(error).__name__),
+        )
         return {**failed, "answerer": facts}
     finally:
         if owned is not None and wf is not None:

@@ -27,20 +27,8 @@ from zoneinfo import ZoneInfo
 from oc_running import brief
 
 DEFAULT_MODEL = "claude-opus-5-5:high"
-CALL_SECONDS = 180  # The sealed writer's per-call limit up to CALL_SCALE_TOKENS of prompt, not a research deadline.
-CALL_SCALE_TOKENS = 200_000  # past it the limit grows with the prompt: size is never a failure
-EFFORT_FACTOR = {"xhigh": 3, "max": 5}  # deeper thinking takes longer: a --summary-model at xhigh or max is never stopped for its level
 PARALLEL = 6
 PANE = Path(__file__).resolve().parents[1] / "transcription-pane"
-
-
-def call_limit(prompt: str, effort: str | None = None) -> int:
-    """Seconds the sealed writer may take: CALL_SECONDS up to CALL_SCALE_TOKENS estimated prompt tokens, proportionally
-    more above (about 630 s at the 700K ceiling), so a large gathered selection is never stopped for its size; times
-    EFFORT_FACTOR at xhigh (3x) and max (5x), so a deeper level is never stopped for its thinking."""
-    from oc_view_cache import opus_tokens
-    base = max(CALL_SECONDS, math.ceil(CALL_SECONDS * opus_tokens(prompt) / CALL_SCALE_TOKENS))
-    return base * EFFORT_FACTOR.get(str(effort or "").strip().lower(), 1)
 
 SYSTEM = """You write one account of an AI-agent program for Dan, who follows dozens of programs over hours or days.
 Give him perspective before the leading edge: what it is for, the meaningful journey, how far the actual plan has
@@ -105,9 +93,8 @@ contains no deterministic live-message appendix. Size and format the replacement
 
 
 def model_choice(value=None) -> tuple[str, str]:
-    """Explicit value and environment win over the reversible crunch model and existing default."""
-    from claude_crunch import sealed_model
-    text = (value or os.environ.get("OC_VIEW_SUMMARY_MODEL") or sealed_model("standing", DEFAULT_MODEL)).strip()
+    """Explicit value or DEFAULT_MODEL parsed through the shared writer grammar (no env override)."""
+    text = (value or DEFAULT_MODEL).strip()
     return sealed_choice(text, "medium")
 
 
@@ -120,7 +107,7 @@ def sealed_choice(value, default_effort):
 
 
 def _writer():
-    """The shared one-shot writer, including its reversible public OpenCode stopgap."""
+    """The shared one-shot writer."""
     if str(PANE) not in sys.path:
         sys.path.append(str(PANE))
     import note_writer
@@ -131,55 +118,36 @@ def _writer():
 #   id=oc-view-summary@quota_check,
 #   slice_labels=opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=Admit the captured writer route: OpenCode stateless calls skip Claude quota and account state while Claude keeps its exact annual or monthly check. Tool answering agents retain their unbound precheck and unknown remains distinct from refusal.,
+#   comment=Admit a writer route using Room.login_watch_health (F1) without _annual_guard_snapshot or silent error swallows; OpenCode stateless calls skip Claude quota.,
 # ]
-def quota_check(*, route=None) -> tuple[str | None, str]:
-    """Check the bound standing writer, or keep the existing unbound precheck for a tool answering agent."""
+def quota_check(*, route=None, room=None) -> tuple[str | None, str]:
+    """Check Claude writer quota strictly via Room.login_watch_health (no _annual_guard_snapshot, no silent swallows)."""
     if getattr(route, "backend", None) == "opencode":
         return None, "OpenCode stateless writer; Claude quota is not used"
-    annual = route is not None and route.annual is not None
+    owned = False
+    if room is None:
+        from engine.room import Room
+        if not hasattr(Room, "login_watch_health"):
+            return None, "Claude quota check: Room.login_watch_health pending Unit 2 F1"
+        room = Room.open()
+        owned = True
     try:
-        import oc_backend
-        host = oc_backend.connect(require_seats=False, wait=False)
-        rows = oc_backend.quota_rows(host)
-        if annual:
-            snap = oc_backend._annual_guard_snapshot(rows, route.account, route.binding, None)
-            line = oc_backend.quota_line(snap)
-            used = (snap["windows"].get("seven_day") or {}).get("utilization")
-            seven = oc_backend.load_settings()["claude_quota_seven_day"]
-            high_week = isinstance(used, (int, float)) and used >= seven
-            if snap["exhausted"] or ((high_week or snap["using_overage"])
-                                     and snap["native_overage"]["state"] == "rejected"):
-                return "the provider rejected the applicable Max quota; no summary sent", line
-            if not snap["extra_usage_covers_limit"]:
-                if (high_week or snap["using_overage"]) and snap["extra_usage_state"] in ("disabled", "exhausted"):
-                    return "extra usage unavailable; no summary sent", line
-                if high_week:
-                    return f"Max quota high: seven-day utilization {used:.0%} ≥ {seven:.0%}; no summary sent", line
-            return None, line
-        captured = {"account": route.account, "credential_binding": route.binding} if route is not None else {}
-        snap = oc_backend.quota_snapshot(rows, include_extra_usage=True, **captured)
-        if route is None:
-            line = oc_backend.quota_line(snap)
-        else:
-            # The legacy renderer can include unrecognized strings from a native frame or usage response.
-            # The bound writer records only fixed statuses and numerical weekly usage from that snapshot.
-            window = snap["windows"].get("seven_day") or {}
-            used = window.get("utilization")
-            weekly = f"weekly {used:.0%}" if type(used) in (int, float) and math.isfinite(used) else "weekly unknown"
-            line = f"🔋 Max quota: {weekly} · account {route.account['label']} · stored login"
-    except Exception as error:
-        return None, "Max quota unreadable" if route is not None else f"Max quota unreadable ({brief(error, 80)})"
-    if route is not None and route.monthly_identity is not None and snap.get("exhausted"):
-        return "the Max quota is exhausted; no summary sent", line
-    if snap.get("extra_usage_covers_limit"):
+        if not hasattr(room, "login_watch_health"):
+            return None, "Claude quota check: Room.login_watch_health pending Unit 2 F1"
+        ans = room.login_watch_health()
+        if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
+            err = ans.get("error") if isinstance(ans, dict) else ans
+            raise RuntimeError(f"Room.login_watch_health unreadable: {err}")
+        data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
+        status = str(data.get("status") or "unknown").strip().lower()
+        detail = str(data.get("detail") or "").strip()
+        line = f"🔋 Claude login health: {status}" + (f" ({detail})" if detail else "")
+        if status == "exhausted":
+            return "the Claude login quota is exhausted; no summary sent", line
         return None, line
-    if snap.get("using_overage") and snap.get("extra_usage_state") in ("disabled", "exhausted"):
-        why = "" if route is not None else " (" + str(snap.get("extra_usage_reason")) + ")"
-        return "extra usage unavailable" + why + "; no summary sent", line
-    if snap.get("exhausted"):
-        return "the Max quota is exhausted; no summary sent", line
-    return None, line
+    finally:
+        if owned:
+            room.store.close()
 
 
 # The follow-up combiner reads whole answers on its own model and level (--combiner-model MODEL[:EFFORT]).
@@ -238,12 +206,14 @@ it, whoever asks; an agent's new question follows the bar as it is."""
 
 
 def asker_label(asker) -> str:
-    """Who asked, as the marks say it: "Dan" for None, else the agent's kind (AGENT_ASKERS; a kind not listed, by its
-    name) and, when "own" is known, "of this program" or "from outside this program"; the prompt author is always
-    AUTHOR_ASKER."""
-    if not asker:
+    """Who asked: 'Dan' only when recorded as Dan/manager/fork; 'not recorded' when absent or unknown."""
+    if not asker or not isinstance(asker, dict):
+        return "not recorded"
+    kind = str(asker.get("kind") or "").strip()
+    if not kind or kind in ("unknown", "not_recorded"):
+        return "not recorded"
+    if kind in ("dan", "manager", "fork"):
         return "Dan"
-    kind = str(asker.get("kind") or "")
     if kind == "prompt_author":
         return AUTHOR_ASKER
     name = AGENT_ASKERS.get(kind) or f"an agent ({kind.replace('_', ' ')})"
@@ -294,10 +264,9 @@ def _asked(at) -> str:
 
 
 def combiner_choice(value=None) -> tuple[str, str]:
-    """The selector's existing model owner, using the common sealed grammar and reversible crunch choice."""
-    from claude_crunch import sealed_model
+    """The selector's model choice parsed through the shared writer grammar."""
     try:
-        return sealed_choice(value or sealed_model("selector", TOOL_COMBINER_MODEL), "xhigh")
+        return sealed_choice(value or TOOL_COMBINER_MODEL, "xhigh")
     except ValueError as error:
         raise ValueError(f"invalid combiner model: {error}") from None
 
@@ -306,25 +275,12 @@ def combiner_choice(value=None) -> tuple[str, str]:
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Select a base and related earlier questions by number through the shared one-shot writer on the chosen model and effort; preserve whole-answer reading asker labels COMBINER_RULES and the existing structured result without rewriting earlier answers.,
+#   comment=Select a base and related earlier questions by number through the shared one-shot writer on the chosen model and effort with zero wall-clock deadline; preserve whole-answer reading, asker labels, COMBINER_RULES, and visible failure propagation.,
 # ]
 def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False,
                       asker=None) -> dict:
     """Which of `candidates` (oc_view_cache.earlier_questions rows, oldest first) the new question needs, as
-    {"base": key or None, "related": [keys, oldest first]} (contract [ap:NO3P6I] §1.7).
-
-    The reply is {"base": N | null, "related": [N, …]}: numbers outside the candidates are ignored, a base also listed
-    in related counts once (as the base), and the older {"related": […]} reply reads with no base. A reply with
-    neither a usable base (a candidate's number) nor a related list raises ValueError.
-
-    Every answer is shown whole, within a limit that grows with the prompt and the level as the writer's does
-    (call_limit); `model` and `effort` are the combiner's own (combiner_choice). The real writer
-    captures its route only here, with no early standing quota check. Who asks the new question: `asker` (an
-    agent's {"kind", "own"?}, oc_view_cache.agent_asker), or `author` (--prompt-author: the program's prompt
-    author), else Dan. When it is an agent, or a candidate's row says an agent asked it (its "asker", or the older
-    "promptAuthor"), every question is marked with who asked it (asker_label) and COMBINER_ASKERS joins the rules;
-    otherwise no question is marked. An earlier question answered with others attached says so (`it was answered
-    with N attached`)."""
+    {"base": key or None, "related": [keys, oldest first]} (contract [ap:NO3P6I] §1.7). Zero wall-clock deadline."""
     numbers = {row["key"]: number for number, row in enumerate(candidates, 1)}
     new = asker if isinstance(asker, dict) and asker.get("kind") else {"kind": "prompt_author"} if author else None
     askers = bool(new) or any(_row_asker(row) for row in candidates)
@@ -340,8 +296,9 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
     for number, row in enumerate(candidates, 1):
         followed = [str(numbers[key]) for key in ((row["entry"].get("thread") or {}).get("related") or []) if key in numbers]
         answer = str(row["entry"]["account"].get("text") or "")
+        row_who = _row_asker(row)
         parts.append(f"### Earlier question {number} · answered {_asked(row['at'])}"
-                     + (f" · asked by {asker_label(_row_asker(row))}" if askers else "")
+                     + (f" · asked by {asker_label(row_who or ({'kind': 'dan'} if row.get('asker') is None else None))}" if askers else "")
                      + (f" · it was answered with {', '.join(followed)} attached" if followed else "")
                      + "\nQuestion: " + json.dumps(row["hint"], ensure_ascii=False) + "\nAnswer:\n" + answer)
     parts.append("### New question" + (f" · asked by {asker_label(new)}" if askers else "")
@@ -349,15 +306,10 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
     prompt = "\n\n".join(parts)
     args = (COMBINER_SYSTEM, prompt, model, effort)
     if write is not None:
-        reply = write(*args, limit=call_limit(prompt, effort))
+        reply = write(*args)
     else:
         native = _writer()
-        try:
-            reply = native.write(*args, limit=call_limit(prompt, effort))
-        except Exception as error:
-            if isinstance(error, getattr(native, "WriterError", ())):
-                raise
-            raise RuntimeError("The question combiner could not complete its sealed call") from None
+        reply = native.write(*args)
     chosen = _decode_combiner_reply(reply)
     keys = {number: row["key"] for number, row in enumerate(candidates, 1)}
     usable = lambda n: isinstance(n, int) and not isinstance(n, bool) and n in keys  # noqa: E731
@@ -602,7 +554,7 @@ DELTA_HEAD = ("{intro} Below it are the records new or revised since it was writ
 #   id=oc-view-summary@delta_prompt,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=A question's delta material ([ap:NO3P6I] §1.8, E2 [ap:X2YFT0]): the earlier answer verbatim under its heading and DELTA_HEAD (Part C's second heading: the answer these words, or a question this one nearly repeats, were last given; the changes below; the whole packet's path), then the changes' table of contents (packet_toc of changes.md), the changes themselves inline only when small, the other related answers (thread_block), and the question last, headed as Dan's or the asking agent's; no frame inline (the changes file opens with it).,
+#   comment=Compose a question's delta material: the earlier answer verbatim under DELTA_HEAD, the changes table of contents (packet_toc of changes.md), small changes inline, other related answers (thread_block), and the question last headed as Dan's or the asking agent's; omits the frame because changes.md opens with it.,
 # ]
 def delta_prompt(*, handle, title, answer, delta, toc, changes=None, thread="", hint=None, asker=None) -> str:
     """The answering seat's material for a question's delta, in this order: the earlier answer (under DELTA_HEAD), the
@@ -653,20 +605,20 @@ def question_head(level, asker, *, dans="Dan's question") -> str:
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=One sealed generation of the standing account with the run owner's exact in-memory writer route from early quota admission. The owner controls cache reuse and writer slots; the call keeps its prompt and effort scaled timeout and returns useful text and safe provenance. A failure carries the writer's own typed detail_code (or a safe writer_status/writer_unexpected_error fallback) with zero prose parsing.,
+#   comment=One sealed generation of the standing account on the owner-admitted writer route with zero wall-clock deadline; typed WriterError maps to summary_result while unexpected failures propagate visibly.,
 # ]
 def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
-    """The standing account's one sealed call on the owner-admitted route, with no prompt-hash reuse."""
+    """The standing account's one sealed call on the owner-admitted route, with zero wall-clock deadline."""
     native = _writer()
+    writer_err = getattr(native, "WriterError", None)
     try:
-        answer = native.write(SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort),
+        answer = native.write(SYSTEM, prompt, model, effort,
                               **({"route": route} if route is not None else {}))
     except Exception as error:
-        if isinstance(error, getattr(native, "WriterError", ())):
+        if writer_err is not None and isinstance(error, writer_err):
             code = getattr(error, "detail_code", None) or f"writer_{getattr(error, 'status', 'failed')}"
             return summary_result("unavailable", model=model, effort=effort, error=str(error), error_code=code)
-        return summary_result("unavailable", model=model, effort=effort, error="The summary writer failed",
-                              error_code="writer_unexpected_error")
+        raise
     text = str(answer.get("text") or "").strip()
     if not text:
         return summary_result("unavailable", model=model, effort=effort,
@@ -867,20 +819,18 @@ def summary_lines(result: dict) -> list[str]:
     for note in result.get("notes") or []:
         lines.append("   (" + note + ")")
     if update:
-        if update.get("state") not in ("ready", "failed"):
+        terminal = ("ready", "failed", "cancelled")
+        if update.get("state") not in terminal:
             lines.append(f"↻ Account update {update['runId']} · {update['state']}; the account above remains available.")
             lines.extend(lost_reply_lines(update.get("readRetries")))
-        if update.get("error") and not answer_stopped:
-            retry = clock(update["nextAutomaticAt"]) if update.get("nextAutomaticAt") else "unknown"
+        elif update.get("state") == "cancelled":
+            reason = update.get("error") or "cancelled"
+            lines.append(f"   Update cancelled: {reason}.")
+        if update.get("error") and not answer_stopped and update.get("state") != "cancelled":
+            retry = clock(update["nextAutomaticAt"]) if update.get("nextAutomaticAt") else "not recorded"
             lines.append(f"   Update failed: {update['error']} · next automatic eligibility {retry}; --refresh retries now.")
-        doorbell = update.get("doorbell")
-        if doorbell and update.get("state") not in ("ready", "failed"):
-            import oc_doorbell
-            bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
-            lines.append(f"🛎️ To be notified, arm `oc.sh seat wait --socket \"{doorbell['target']}\" --max 3000` {bg}. "
-                         "Exit 2: re-arm; then rerun this view without --refresh. This descriptor is not an armed wait.")
-        elif update.get("state") not in ("ready", "failed"):
-            lines.append("   Rerun the same view to poll local readiness; do not add --refresh to polls.")
+        if update.get("state") not in terminal:
+            lines.append("   Rerun the same view to check readiness (or use --wait); do not add --refresh to checks.")
     return lines
 
 
@@ -902,58 +852,42 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Return requested or labelled fallback accounts and native messages before admission or gathering; eligible replacements share the detached owner. Pass raw gatherer and answerer requests so only the owner reads posture and resolves ladders. Preserve question size helper rule models collected receipts prompt-author and keep-under; a waiting caller attaches no marker AP. A durable operation_id reaches observe only when that seam accepts it, and a pre-cutover BoomNotMigrated refusal is re-raised rather than reported as an unavailable account.,
+#   comment=Return requested or labelled accounts via oc_view_run.observe with visible error propagation.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
-                   json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
-                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None,
-                   prompt_author=False, keep_under=None, operation_id=None) -> dict:
-    """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
-    small follow-up selector call is the one exception: oc_view_run.follow_up).
-    `collected` carries standing receipts that the caller has already waited on. `prompt_author` (--prompt-author)
-    and `keep_under` (--keep-under: the answer node's targets) reach observe only when set, so every other call is
-    as it was.
-
-    A question (a nonblank `hint`) is always asked in tool mode ([ap:GMOCN3] §2.1, §10; [ap:UZA2ED] §4): `tools`
-    (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) sets its size, the default size when absent;
-    raw gatherer and answering-agent requests pass to the owner, which resolves both ladders once before spending.
-    The helper agent (helper_agent_choice) keeps its no-Chinese rule here.
-    `check_model` and `combiner_model` (MODEL:EFFORT, validated by the caller) ride on the run as
-    given. With no question every call is the standing account's on the sealed writer, unchanged.
-    `operation_id` is the CLI's durable --operation-id: it reaches `observe` only when that seam accepts it
-    (P4b adds it), so pre-cutover callers keep working unchanged."""
+                   json_mode=False, research_agent=None, wait=False, standalone=False, tools=None,
+                   answer_agent=None, helper_agent=None, combiner_model=None, collected=None,
+                   prompt_author=False, keep_under=None, operation_id=None, programless=False,
+                   exclusions=None) -> dict:
+    """Delegate per-program Boom account observation to oc_view_run.observe without swallowing failures."""
     from oc_view_cache import effective_hint
     from oc_view_run import observe
-    from oc_view_research import helper_agent_choice, no_chinese_requested
-    from engine.prog.boom import BoomNotMigrated
+    from oc_view_research import helper_agent_choice
     import inspect
+    obs_params = inspect.signature(observe).parameters
     operation = {}
-    if operation_id is not None and "operation_id" in inspect.signature(observe).parameters:
+    if operation_id is not None and "operation_id" in obs_params:
         operation["operation_id"] = operation_id
+    if programless and "programless" in obs_params:
+        operation["programless"] = True
+    if exclusions is not None and "exclusions" in obs_params:
+        operation["exclusions"] = exclusions
     model, effort = model_choice(model)
-    no_chinese = no_chinese_requested(no_chinese)
     extra = {}
     if tools or effective_hint(hint) is not None:
         from oc_view_cache import tool_numbers
         extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(tools if tools and tools is not True else None),
                  "answer_agent": answer_agent,
-                 "helper_agent": helper_agent_choice(helper_agent, no_chinese=no_chinese),
-                 "check_model": check_model, "combiner_model": combiner_model}
+                 "helper_agent": helper_agent_choice(helper_agent),
+                 "combiner_model": combiner_model}
     out = {}
     for row in rows:
-        try:
-            # A caller that waits in this call polls the local receipt: no marker AP.
-            out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
-                                      mode="tools" if extra else "summary", refresh=refresh,
-                                      json_mode=json_mode or wait, research_agent=research_agent, standalone=standalone,
-                                      no_chinese=no_chinese, **extra,
-                                      **({"collected": collected} if collected else {}),
-                                      **({"prompt_author": True} if prompt_author and extra else {}),
-                                      **({"keep_under": list(keep_under)} if keep_under and extra else {}),
-                                      **operation)
-        except BoomNotMigrated:
-            raise
-        except Exception as error:
-            out[row.handle] = summary_result("unavailable", model=model, effort=effort,
-                                             error=f"Account cache unavailable: {brief(error, 220)}")
+        out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
+                                  mode="tools" if extra else "summary", refresh=refresh,
+                                  json_mode=json_mode or wait, research_agent=research_agent, standalone=standalone,
+                                  **extra,
+                                  **({"collected": collected} if collected else {}),
+                                  **({"prompt_author": True} if prompt_author and extra else {}),
+                                  **({"keep_under": list(keep_under)} if keep_under and extra else {}),
+                                  **operation)
     return out if structured else {handle: summary_lines(value) for handle, value in out.items()}

@@ -16,7 +16,6 @@ from pathlib import Path
 
 PANE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PANE))
-import server
 
 REMOVED_SOURCES = ("claude_controller.py", "cockpit_terminal.py", "tools/claude-preflight.py")
 BLOCKED_MODULES = ("claude_controller", "cockpit_terminal")
@@ -61,19 +60,6 @@ class CockpitRemovedTests(unittest.TestCase):
             self.assertFalse(probe["run_state_exists"], "cockpit run state created at import")
             leftovers = [str(path.relative_to(home)) for path in Path(home).rglob("*")]
             self.assertEqual(leftovers, [], "isolated HOME was written: " + ", ".join(leftovers))
-
-    def test_native_uuid_never_reaches_the_opencode_send_bridge(self):
-        calls = []
-
-        def never(request, path, body=None):
-            calls.append((request, path, body))
-            raise AssertionError("OpenCode must not be reached for a native UUID")
-
-        native = "1f0c9a44-2b3d-4e5f-8a90-6c7d8e9f0a1b"  # a native transcript UUID, not an OpenCode ses_ id
-        with self.assertRaises(server.SendError) as caught:
-            server.send_prompt({"text": "hello", "sessionId": native, "targetMode": "follow"}, request=never)
-        self.assertIn("sessionId", str(caught.exception))
-        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

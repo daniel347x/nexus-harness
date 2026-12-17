@@ -19,12 +19,6 @@ from oc_view import extract_yaml_block
 
 AP_RE = re.compile(r"\[ap:([a-z0-9]{3,})\]", re.I)
 EMOJI_VS16_BASES = frozenset({0x203C, 0x2049, 0x2139, *range(0x2194, 0x219A), 0x2934, 0x2935, 0x3030, 0x303D})
-TAGS_RE = re.compile(r"(?:^|\s)(#[\w-]+)(?=\s|$)")
-HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
-TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles", "region", "regions",
-                 "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
-WORKING = "📁 Working notes"
-CONDUCTOR_HISTORY = "📁 Conductor history"
 
 
 class InventoryIncomplete(ValueError):
@@ -37,24 +31,11 @@ def title(row):
     return re.sub(r"\s+#[\w-]+", "", re.sub(r"^\[ap:[^\]]+\]\s*", "", text)).strip()
 
 
-def is_conductor_history(row, root_id):
-    """W4-D Inv. 8: a root child titled exactly `📁 Conductor history`, or that plus ` · ‹program›`.
-
-    Placement only (connective, the Conductor-history lane), never closure. Near misses
-    (`📁 Conductor history ·`, a bare ` ·`, a deeper node) do not match.
-    """
-    if not isinstance(row, dict) or root_id is None or row.get("parent_id") != root_id:
-        return False
-    text = title(row)
-    return text == CONDUCTOR_HISTORY or (
-        text.startswith(CONDUCTOR_HISTORY + " · ") and bool(text[len(CONDUCTOR_HISTORY) + 3:].strip()))
-
-
 # @beacon[
 #   id=oc-archive-cut@leading_ap,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Recognizes only an AP at the name's leading edge after NEXUS-supported whitespace emoji components keycaps and VS16 fallback bases; mid-title citations never become identity.,
+#   comment=Recognizes only an AP at the name's leading edge after NEXUS-supported whitespace, emoji components, keycaps and VS16 fallback bases; mid-title citations never become identity.,
 # ]
 def leading_ap(name):
     """Mirror NEXUS's _split_leading_ap_handle decoration scan on raw names.
@@ -83,65 +64,6 @@ def leading_ap(name):
         else:
             break
     return AP_RE.match(name, offset)
-
-
-def target_field(key):
-    """Explicit spatial target fields, not role/what/on_return or target_version."""
-    return key in TARGET_FIELDS or isinstance(key, str) and re.fullmatch(
-        r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?", key) is not None
-
-
-# @beacon[
-#   id=oc-archive-cut@handle_tokens,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Tokenizes handle-valued fields with diagnostic continuations (carry_forward's keep targets, the sweep's gate-record handles); ordinary description words after a handle are never mined into targets.,
-# ]
-def handle_tokens(value, known_cores=(), *, include_diagnostics=True):
-    """Tokens in a handle-valued field, never a whole state's arbitrary prose.
-
-    Bare entry-leading atoms use the shared >=3-base36 grammar (case-insensitive).
-    Subsequent bracket/UUID references and exact known AP cores in any case or
-    position are accepted too. Unknown mixed-alphanumeric or uppercase mnemonic
-    continuations are returned for diagnostics, not silently dropped. A compact
-    uppercase handle list also admits short cores; ordinary description words
-    after a handle are not mined into new targets. Wrappers use this same grammar.
-    include_diagnostics=False reproduces ccdbc59 admission (no mnemonic continuations).
-    """
-    if isinstance(value, dict):
-        return [h for k in ("handle", "handles", "node_handle", "node") if k in value
-                for h in handle_tokens(value[k], known_cores, include_diagnostics=include_diagnostics)]
-    if isinstance(value, (list, tuple)):
-        return [h for v in value for h in handle_tokens(v, known_cores, include_diagnostics=include_diagnostics)]
-    if not isinstance(value, str):
-        return []  # source-aware YAML decoding restores numeric handle spellings
-    found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
-    compact = re.fullmatch(r"\s*[A-Z0-9]{3,}(?:[\s,;]+[A-Z0-9]{3,})*\s*", value) is not None
-    for token in re.finditer(r"(?<![\w-])[a-z0-9]{3,}(?![\w-])", value, re.I):
-        if any(start <= token.start() and token.end() <= start + len(text) for start, text in found):
-            continue  # do not tokenize the interior of an explicit AP/UUID twice
-        # Multiple bare handles may share an entry without commas. Exact known
-        # AP cores work at every position/case. Unknown canonical uppercase
-        # mnemonic cores are identifiers too, even with no digit. Description
-        # words ("Ledger", "explanatory prose", "U35 OPEN, Implementation") are
-        # not identifiers; a wholly compact uppercase list can name short cores.
-        text = token.group()
-        if (text.upper() in known_cores or
-                len(text) >= 6 and re.search(r"[a-z]", text, re.I) and
-                (re.search(r"\d", text) or include_diagnostics and text.isupper()) or
-                include_diagnostics and compact and text.isupper()):
-            found.append((token.start(), text))
-    for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
-        # A later prose clause ('; Purpose [ap:...]') is not a bare handle.
-        # Canonical bare AP entries are uppercase; the entry-leading atom is
-        # case-insensitive just like the shared normalizer.
-        if segment.start() == 0 or segment[1] == segment[1].upper():
-            found.append((segment.start(1), segment[1]))
-    for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value) if include_diagnostics else ():
-        # Recurse only into the designated handle-valued wrapper, not prose.
-        for token in handle_tokens(wrapper[1], known_cores):
-            found.append((wrapper.start(1) + wrapper[1].index(token), token))
-    return [h for _, h in sorted(set(found))]
 
 
 class HandleIndex:
@@ -206,6 +128,20 @@ def decode_record(note, key):
         except yaml.YAMLError:
             continue
 
+    _in_flight_handle_fields = frozenset({
+        "socket", "target", "targets", "target_handle", "target_handles",
+        "region", "regions", "write_region", "write_regions",
+        "declared_write_region", "declared_write_regions",
+    })
+    _in_flight_handle_re = re.compile(
+        r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?"
+    )
+
+    def _is_in_flight_handle_field(name):
+        return name in _in_flight_handle_fields or (
+            isinstance(name, str) and _in_flight_handle_re.fullmatch(name) is not None
+        )
+
     def restore(typed, lexical, path=()):
         if isinstance(typed, dict) and isinstance(lexical, dict):
             return {k: restore(v, lexical.get(str(k)), path + (str(k),)) for k, v in typed.items()}
@@ -213,7 +149,7 @@ def decode_record(note, key):
             return [restore(v, lexical[i], path) for i, v in enumerate(typed)]
         handle_field = any(re.fullmatch(r"active_scopes(?:_\d+)?", p) for p in path) or "stage_configuration" in path
         handle_field |= "nodes" in path and any(re.fullmatch(r"keep_writable(?:_\d+)?", p) for p in path)
-        handle_field |= "in_flight" in path and any(target_field(p) for p in path)
+        handle_field |= "in_flight" in path and any(_is_in_flight_handle_field(p) for p in path)
         if key == "gate_record":
             handle_field |= any(p in ("scope", "rows", "sources", "evidence", "decision") for p in path)
         if key == "program_interface":

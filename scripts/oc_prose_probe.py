@@ -187,19 +187,18 @@ def capture_turn(root, args, capture):
     }), encoding="utf-8")
 
     password = secrets.token_urlsafe(24)
+    (cfg / "service.json").write_text(json.dumps({"password": password}), encoding="utf-8")
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(root),
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_DATA_HOME": str(root / "data"),
-        "XDG_STATE_HOME": str(root / "state"),
         "XDG_CACHE_HOME": str(root / "cache"),
         "XDG_RUNTIME_DIR": str(root / "run"),
         "TMPDIR": str(root / "tmp"),
         "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
-        "OPENCODE_PASSWORD": password,
         "OPENAI_API_KEY": "sk-capture-dummy",
     }
     for path in (root / "run", root / "tmp"):

@@ -1,20 +1,17 @@
 [Unit]
-Description=Daily Workflowy archive at 19:00 UTC (opencode-companion oc.sh archive_schedule --apply)
+Description=Daily Workflowy archive at 19:00 UTC (opencode-companion)
 After=local-fs.target
 
 [Service]
 Type=exec
-# An automatic seal can start a detached conversation archive; let it finish in this unit.
-ExitType=cgroup
 User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# The schedule wrapper claims today's slot and runs oc.sh archive_daily --apply --sweep-apply under its existing cut
-# lock: the cut, the archive and each program's freeze sweep apply.
-ExecStart=/bin/bash "@OC_SH@" archive_schedule --apply
-# A hung run would block every later slot without a word: stop it well before the next one (the cut ledger keeps
-# every confirmed move, and the next slot reports the interrupted one).
-RuntimeMaxSec=20h
+ExecStart=/bin/bash "@OC_SH@" archive_daily --apply
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# deadline basis: journal 2026-12-11T19:00:00Z..2026-12-14T22:44:38Z, 3 healthy runs, longest 23315s (INVOCATION_ID=398a56c2442648ab98464bdf2a8e57c6), 2x=46680s < floor 72000s
+RuntimeMaxSec=72000
+TimeoutStopSec=72000
 Nice=10
 ProtectSystem=full

@@ -89,7 +89,7 @@ test('ordered and nested lists, nested fences, setext headings and no-leading-pi
 
 test('final sizing constants, inclusive DOC_ONE and square-root target are the written design, not the prototype', () => {
   const api = boot();
-  assert.deepEqual(plain(api.constants), { SECTION_MAX: 48000, DOC_ONE: 24000, TITLE_MS: 20000 });
+  assert.deepEqual(plain(api.constants), { SECTION_MAX: 48000, DOC_ONE: 24000 });
   for (const [n, target] of [[0, 16000], [48000, 16000], [200000, Math.sqrt(800000000)], [400000, 40000], [1000000, 40000]]) {
     assert.equal(api.section('x'.repeat(n)).target, target);
   }
@@ -312,32 +312,44 @@ test('partial and malformed titles leave deterministic rows intact and can never
 });
 
 test('HTTP, network, JSON and malformed-output failures keep deterministic titles without retries', async () => {
-  for (const fetch of [async () => ({ ok: false, status: 409 }), async () => { throw new Error('offline'); },
-    async () => ({ ok: true, json: async () => { throw new Error('bad JSON'); } }), async () => response('not the requested lines')]) {
+  const failures = [async () => ({ ok: false, status: 409 }), async () => { throw new Error('offline'); },
+    async () => ({ ok: true, json: async () => { throw new Error('bad JSON'); } })];
+  for (const fetch of failures) {
     const api = boot(), text = topicDoc(2), expected = api.section(text);
-    const plan = await api.prepare({ identity: 'failure', text }, { fetch, storage: null });
+    let calls = 0;
+    const plan = await api.prepare({ identity: 'failure', text }, { fetch: () => { calls++; return fetch(); }, storage: null });
     await plan.titled;
-    assert.equal(plan.titlesStatus, 'fallback');
+    assert.equal(plan.titlesStatus, 'error');
+    assert.ok(plan.titlesError.length > 0);
+    assert.equal(calls, 1);
     assert.deepEqual(plain(plan.sections.map(s => [s.title, s.covers])), plain(expected.sections.map(s => [s.title, s.covers])));
   }
+  let malformedCalls = 0;
+  const api = boot(), text = topicDoc(2), expected = api.section(text);
+  const plan = await api.prepare({ identity: 'failure', text },
+    { fetch: async () => { malformedCalls++; return response('not the requested lines'); }, storage: null });
+  await plan.titled;
+  assert.equal(plan.titlesStatus, 'fallback');
+  assert.equal(malformedCalls, 1);
+  assert.deepEqual(plain(plan.sections.map(s => [s.title, s.covers])), plain(expected.sections.map(s => [s.title, s.covers])));
 });
 
-test('20-second timeout aborts the request and a late response never overwrites the deterministic fallback', async () => {
-  const api = boot(), held = deferred();
-  let fire, signal, delay, cleared = 0;
-  const plan = await api.prepare({ identity: 'timeout', text: topicDoc(2) }, { storage: null,
-    timers: { setTimeout: (fn, ms) => { fire = fn; delay = ms; return 1; }, clearTimeout: () => { cleared++; } },
+test('the titling call has no client-side timer or abort signal, and an error status is reported without caching', async () => {
+  const api = boot(), store = storage(), held = deferred();
+  let signal, timers = 0;
+  const plan = await api.prepare({ identity: 'no timer', text: topicDoc(2) }, { storage: store,
+    timers: { setTimeout: () => { timers++; return 1; }, clearTimeout: () => { timers++; } },
     fetch: (_, request) => { signal = request.signal; return held.promise; } });
   const titles = plain(plan.sections.map(s => s.title));
-  assert.equal(delay, 20000);
-  fire();
+  assert.equal(timers, 0);
+  assert.equal(signal, undefined);
+  held.resolve({ ok: false, status: 503 });
   await plan.titled;
-  assert.equal(signal.aborted, true);
-  assert.equal(plan.titlesStatus, 'fallback');
-  assert.equal(cleared, 1);
-  held.resolve(response('1 | A late title | Too late.'));
-  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(plan.titlesStatus, 'error');
+  assert.match(plan.titlesError, /note writer answered HTTP 503/);
   assert.deepEqual(plain(plan.sections.map(s => s.title)), titles);
+  assert.equal(JSON.parse([...store.values.values()][0]).titlesStatus, 'pending',
+    'a failed titling is never cached as an answer: the cache keeps only the deterministic pending state');
 });
 
 test('per-device document-hash cache reuses boundaries/titles but keys always use the current identity', async () => {

@@ -1,133 +1,205 @@
-"""The crunch file (config/claude-crunch.json): one committed switch for Dan's Claude-less days, never an admission gate.
+"""Unit 6 6f (U6-P12): rebuilt claude_crunch over Room.allocator_ladders with zero retired file and loud Room errors."""
+from __future__ import annotations
 
-The boom's ladder crunches are typed now: `engine.sqlite3` holds them as `crunch_overlay:boom` rows, and the
-file's retired `seat_ladders` key only earns one deprecation warning.
-"""
 import json
-import sys
 from pathlib import Path
+import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import claude_crunch
-import published_source
+import pytest
 
-CRUNCH = {"desk_reports_auto": False}
-RETIRED = {"seat_ladders": {"helpers": {"preferred": ["deprecated-file-rung"]}}}
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import claude_crunch  # noqa: E402
+from engine.alloc import Allocator  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import schema as state_schema  # noqa: E402
+from engine.store import Store, StoreError  # noqa: E402
+
 PAGE = {
     "boom_answerers": {"preferred": ["opus55-xhigh"], "acceptable": [], "last_resort": ["sol61-xhigh"]},
-    "boom_gatherers": {"preferred": ["grok47sub-xhigh"], "acceptable": ["glm54sub-max"],
-                       "company_facing": {"preferred": ["grok47sub-xhigh"], "acceptable": ["haiku55-xhigh"]}},
+    "boom_gatherers": {
+        "preferred": ["grok47sub-xhigh"],
+        "acceptable": ["glm54sub-max"],
+        "last_resort": [],
+        "roles": ["gatherer"],
+    },
     "helpers": {"preferred": ["ds41go-flash"]},
 }
 OVERLAY = {
     "boom_answerers": {"preferred": ["sol61-xhigh"]},
-    "boom_gatherers": {"preferred": ["glm54sub-max"],
-                       "acceptable": ["ds41opendesign-flash", "ds41go-flash"]},
+    "boom_gatherers": {
+        "preferred": ["glm54sub-max"],
+        "acceptable": ["ds41opendesign-flash", "ds41go-flash"],
+    },
 }
 
 
-def seed_boom_overlay(ladders, *, scope_kind="crunch_overlay", scope_key="boom", rungs=None):
-    """Write the boom's typed crunch overlay into this test's own engine store."""
-    from engine.alloc import Allocator
-    from engine.store import Store
+def _setup_store() -> Store:
+    store = Store.memory()
+    state_schema.ensure(store)
+    Allocator(store)
+    with store.write("state") as tx:
+        tx.execute(
+            """
+            INSERT INTO sessions
+                (id, engine, program, role, seat, holds_seat, generation, covered_seq, close_on_done)
+            VALUES ('ses_primary', 'opencode', NULL, 'manager', 'role:primary', 1, 1, 0, 0)
+            """
+        )
+    return store
 
-    store = Store.open()
+
+def _seed_ladders(store: Store, ladders: dict, *, scope_kind: str = "crunch_overlay", scope_key: str = "boom", enabled: int = 1) -> None:
+    alloc = Allocator(store)
+    env = {"OPENCODE_SESSION_ID": "ses_primary"}
+    for name, tiers in ladders.items():
+        ladder_id = f"{scope_kind}:{scope_key}:{name}"
+        rows = []
+        for tier, seats in tiers.items():
+            listed = [seats] if isinstance(seats, str) else list(seats)
+            rows.extend(
+                {"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
+                for ordinal, seat in enumerate(listed)
+            )
+        alloc.create_ladder(
+            row={
+                "ladder_id": ladder_id,
+                "scope_kind": scope_kind,
+                "scope_key": scope_key,
+                "ladder_name": name,
+                "roles_json": ["implementer"],
+                "enabled": enabled,
+                "pinned": 0,
+            },
+            rungs=rows,
+            env=env,
+        )
+
+
+def test_retired_file_not_read_and_boom_overlay_fails_loudly(tmp_path, monkeypatch):
+    """Locked 6f: retired claude-crunch.json interface is deleted; store/Room failures raise loudly, never returning page."""
+    # 1. Retired file attributes & functions are deleted whole.
+    for retired in ("FILE", "SOURCE", "_published", "_read", "policy", "sealed_model", "desk_reports_auto", "source"):
+        assert not hasattr(claude_crunch, retired), f"claude_crunch.{retired} must be deleted"
+
+    # 2. A stray config/claude-crunch.json on disk is never read or applied.
+    retired_file = tmp_path / "config" / "claude-crunch.json"
+    retired_file.parent.mkdir(parents=True)
+    retired_file.write_text(
+        json.dumps({"seat_ladders": {"helpers": {"preferred": ["deprecated-file-rung"]}}, "desk_reports_auto": False}),
+        encoding="utf-8",
+    )
+
+    store = _setup_store()
     try:
-        writer = Allocator(store)
-        for name, tiers in ladders.items():
-            ladder_id = f"{scope_kind}:{scope_key}:{name}"
-            rows = []
-            if rungs is not None:
-                rows = rungs(name)
-            else:
-                for tier, seats in tiers.items():
-                    listed = [seats] if isinstance(seats, str) else list(seats)
-                    rows += [{"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
-                             for ordinal, seat in enumerate(listed)]
-            writer.create_ladder(row={"ladder_id": ladder_id, "scope_kind": scope_kind, "scope_key": scope_key,
-                                      "ladder_name": name, "roles_json": ["implementer"], "enabled": 1,
-                                      "no_chinese": 0, "source": "dan", "updated_by": "fixture"}, rungs=rows)
+        out = claude_crunch.ladders(PAGE, room=Room.over(store))
+        assert out == PAGE
+        assert "deprecated-file-rung" not in json.dumps(out)
+    finally:
+        store.close()
+
+    # 3. Uninitialized store (missing alloc_ladders table -> Room unknown_coverage) raises StoreError loudly.
+    bare_store = Store.memory()
+    try:
+        with pytest.raises(StoreError, match="unknown_coverage"):
+            claude_crunch.ladders(PAGE, room=Room.over(bare_store))
+        with pytest.raises(StoreError, match="unknown_coverage"):
+            claude_crunch._has_boom_overlay(room=Room.over(bare_store))
+        with pytest.raises(StoreError, match="unknown_coverage"):
+            claude_crunch._boom_ladders(room=Room.over(bare_store))
+    finally:
+        bare_store.close()
+
+    # 4. Store open error propagates loudly (never swallowed into page, None, or False).
+    def broken_open(*_args, **_kwargs):
+        raise StoreError("store unavailable")
+
+    monkeypatch.setattr(Room, "open", classmethod(broken_open))
+    with pytest.raises(StoreError, match="store unavailable"):
+        claude_crunch.ladders(PAGE)
+    with pytest.raises(StoreError, match="store unavailable"):
+        claude_crunch._has_boom_overlay()
+
+    # 5. Error envelope on resolved=True raises loudly rather than returning page or None.
+    class FailingResolvedRoom:
+        def allocator_ladders(self, *, overlay_scope=None, resolved=False, **_kw):
+            if not resolved:
+                return {
+                    "ok": True,
+                    "items": [{"scope_kind": "crunch_overlay", "scope_key": "boom", "enabled": 1}],
+                    "error": None,
+                }
+            return {
+                "ok": False,
+                "code": "unknown_coverage",
+                "message": "boom resolve failed",
+                "error": {"code": "unknown_coverage", "message": "boom resolve failed"},
+            }
+
+    with pytest.raises(StoreError, match="unknown_coverage"):
+        claude_crunch.ladders(PAGE, room=FailingResolvedRoom())
+
+
+def test_clean_ok_true_with_zero_enabled_boom_overlay_returns_page_unchanged():
+    """Clean ok=True with zero enabled crunch_overlay:boom rows (including global or disabled boom rows) keeps page."""
+    store = _setup_store()
+    try:
+        room = Room.over(store)
+        assert claude_crunch.ladders(PAGE, room=room) == PAGE
+        assert claude_crunch.ladders(None, room=room) == {}
+
+        # Global ladder alone is not a boom overlay.
+        _seed_ladders(store, {"helpers": {"preferred": ["sol61-xhigh"]}}, scope_kind="global", scope_key="*", enabled=1)
+        assert claude_crunch.ladders(PAGE, room=room) == PAGE
+
+        # Disabled crunch_overlay:boom row is not active.
+        _seed_ladders(store, OVERLAY, scope_kind="crunch_overlay", scope_key="boom", enabled=0)
+        assert claude_crunch._has_boom_overlay(room=room) is False
+        assert claude_crunch.ladders(PAGE, room=room) == PAGE
     finally:
         store.close()
 
 
-def test_policy_reads_the_published_file_and_an_absent_unreadable_or_malformed_one_is_empty(tmp_path, monkeypatch):
-    """The file is read from the newest published main; nothing that can go wrong with it is ever a refusal."""
-    monkeypatch.setattr(published_source, "latest_published_root", lambda origin: tmp_path)
-    monkeypatch.setattr(claude_crunch, "_read", claude_crunch._published)   # the suite's own switch is off
-    assert claude_crunch.policy() == {}
-    path = tmp_path / claude_crunch.FILE
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps(CRUNCH), encoding="utf-8")
-    assert claude_crunch.policy() == CRUNCH
-    path.write_text("not json", encoding="utf-8")
-    assert claude_crunch.policy() == {}
-    path.write_text("[1, 2]", encoding="utf-8")
-    assert claude_crunch.policy() == {}
-    path.unlink()
+def test_enabled_boom_overlay_merges_three_tiers_only_without_company_facing():
+    """Enabled crunch_overlay:boom replaces strictly preferred/acceptable/last_resort and emits zero company_facing tier."""
+    store = _setup_store()
+    try:
+        _seed_ladders(store, OVERLAY, scope_kind="crunch_overlay", scope_key="boom", enabled=1)
+        out = claude_crunch.ladders(PAGE, room=Room.over(store))
 
-    def lost(origin):
-        raise OSError("no published tree")
-    monkeypatch.setattr(published_source, "latest_published_root", lost)
-    assert claude_crunch.policy() == {} and claude_crunch.desk_reports_auto() is True
+        assert out["boom_answerers"] == {"preferred": ["sol61-xhigh"], "acceptable": [], "last_resort": []}
+        assert out["boom_gatherers"] == {
+            "roles": ["gatherer"],
+            "preferred": ["glm54sub-max"],
+            "acceptable": ["ds41opendesign-flash", "ds41go-flash"],
+            "last_resort": [],
+        }
+        assert "company_facing" not in out["boom_gatherers"]
+        assert "company_facing" not in out["boom_answerers"]
+        assert out["helpers"] == PAGE["helpers"]
+        # Input page is never mutated.
+        assert PAGE["boom_answerers"]["preferred"] == ["opus55-xhigh"]
+    finally:
+        store.close()
 
 
-def test_the_typed_boom_overlay_replaces_a_named_ladder_whole_and_keeps_its_company_facing_order():
-    seed_boom_overlay(OVERLAY)
+def test_ladders_default_room_open_and_close_on_private_store():
+    """Default room=None opens private conftest Room.open(), reads enabled overlay, and closes cleanly."""
+    with Store.open(create=True) as store:
+        state_schema.ensure(store)
+        Allocator(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """
+                INSERT INTO sessions
+                    (id, engine, program, role, seat, holds_seat, generation, covered_seq, close_on_done)
+                VALUES ('ses_primary', 'opencode', NULL, 'manager', 'role:primary', 1, 1, 0, 0)
+                """
+            )
+        _seed_ladders(store, OVERLAY, scope_kind="crunch_overlay", scope_key="boom", enabled=1)
+
     out = claude_crunch.ladders(PAGE)
-    # The page's Opus rung is gone with its tiers; an absent tier is empty.
-    assert out["boom_answerers"] == {"preferred": ["sol61-xhigh"], "acceptable": [], "last_resort": []}
-    assert out["boom_gatherers"] == {
-        "company_facing": {"preferred": ["grok47sub-xhigh"], "acceptable": ["haiku55-xhigh"]},
-        "preferred": ["glm54sub-max"], "acceptable": ["ds41opendesign-flash", "ds41go-flash"], "last_resort": []}
-    assert out["helpers"] == PAGE["helpers"]                     # a ladder it does not name is as read
-    assert PAGE["boom_answerers"]["preferred"] == ["opus55-xhigh"]   # the page as read is not touched
-
-
-def test_no_typed_overlay_leaves_every_ladder_as_read(monkeypatch):
-    monkeypatch.setattr(claude_crunch, "_read", lambda: {})
-    assert claude_crunch.ladders(PAGE) == PAGE and claude_crunch.ladders(None) == {}
-    # A global ladder alone is not a crunch overlay: the ordinary ladders are already the page's own authority.
-    seed_boom_overlay({"helpers": {"preferred": ["sol61-xhigh"]}}, scope_kind="global", scope_key="*")
-    assert claude_crunch.ladders(PAGE) == PAGE
-
-
-def test_a_retired_file_seat_ladders_is_one_deprecation_and_is_never_applied(capsys, monkeypatch):
-    import claude_crunch as crunch
-    seed_boom_overlay(OVERLAY)
-    monkeypatch.setattr(crunch, "_read", lambda: RETIRED)
-    out = crunch.ladders(PAGE)
-    warning = capsys.readouterr().err.lower()
-    assert "seat_ladders" in warning and "deprecated" in warning
-    assert "deprecated-file-rung" not in json.dumps(out)
     assert out["boom_answerers"]["preferred"] == ["sol61-xhigh"]
-
-
-def test_the_source_names_the_typed_overlay_scope():
-    assert claude_crunch.source("[ap:UM3CSW]") == "[ap:UM3CSW]"      # no overlay row, no crunch in force
-    assert claude_crunch.source(None) is None
-    seed_boom_overlay(OVERLAY)
-    assert claude_crunch.source("[ap:UM3CSW]") == "[ap:UM3CSW] · crunch_overlay:boom"
-    assert claude_crunch.source(None) == "engine.sqlite3 · crunch_overlay:boom"
-
-
-def test_desk_reports_pause_only_on_a_json_false(monkeypatch):
-    assert claude_crunch.desk_reports_auto() is True
-    for value in (False,):
-        monkeypatch.setattr(claude_crunch, "_read", lambda value=value: {"desk_reports_auto": value})
-        assert claude_crunch.desk_reports_auto() is False
-    for value in (True, 0, None, "false", "no"):
-        monkeypatch.setattr(claude_crunch, "_read", lambda value=value: {"desk_reports_auto": value})
-        assert claude_crunch.desk_reports_auto() is True
-
-
-def test_committed_crunch_file_keeps_sol_first_and_adds_neon_on_both_boom_ladders(monkeypatch):
-    committed = json.loads((Path(__file__).resolve().parents[1] / claude_crunch.FILE).read_text(encoding="utf-8"))
-    monkeypatch.setattr(claude_crunch, "_read", lambda: committed)
-    out = claude_crunch.ladders(PAGE)
-    assert out["boom_answerers"] == {"preferred": ["sol61-xhigh"], "acceptable": ["neon-xhigh"], "last_resort": []}
     assert out["boom_gatherers"]["preferred"] == ["glm54sub-max"]
-    assert out["boom_gatherers"]["acceptable"] == [
-        "ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"]
-    assert out["boom_gatherers"]["last_resort"] == ["neon-xhigh"]
-    assert out["boom_gatherers"]["company_facing"] == PAGE["boom_gatherers"]["company_facing"]

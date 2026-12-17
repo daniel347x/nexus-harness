@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
-"""Relay-owned piece checks: the scoped checker packet and the delegated check
-phase's advance step (U2 contract [ap:YTGG90] §§5.1, 6.4–6.5). Checker state and
-effects are the series' committed typed rows in the engine Store; a verdict is
-only ever the checker's own `relay piece-check submit` row, never prose scraped
-from a note. This module owns no queue, seat or file of its own."""
+"""Relay-owned piece checks: scoped checker packet and explicit step-driven check phase.
+
+Checker state and effects are the series' committed typed rows in the engine Store; a verdict is
+only ever the checker's own ``relay piece-check submit`` row (``relay_piece_checks.verdict``),
+never prose scraped from a note and never a polling wait. Every checker start, ring check,
+single BACK steer, and release goes through ``oc.sh relay step`` and seat-addressed rings
+(``program:[ap:P]``).
+"""
 from __future__ import annotations
 
 import argparse
-import contextlib
 import copy
 import hashlib
-import io
 import json
-import os
 import re
 import time
-from datetime import datetime, timezone
-from pathlib import Path
 
 import yaml
 
 
 class ReturnRuleError(ValueError):
-    """A refused return form: `code` names the refusal family and `field` the
+    """A refused return form: ``code`` names the refusal family and ``field`` the
     offending structured path; the message explains it in normal prose."""
 
     def __init__(self, message: str, *, code: str, field: str = ""):
@@ -31,6 +29,7 @@ class ReturnRuleError(ValueError):
 
 
 CHECK_MENU = ("accept", "repair: cheap", "repair: frontier", "contract")
+RESOLVED_PHASES = ("applied", "escalated")
 SELECTION_INSTRUCTION = (
     "The selection is complete. Read this packet, the named source diff and the cited "
     "governing clauses. Do not read the whole standing prompt, piece plan or leg Result. "
@@ -44,7 +43,8 @@ def attribute_lines(mapping: dict) -> str:
 
 
 def _outside_fences(text: str) -> tuple[str, str | None]:
-    """A text's lines outside every fence joined by newlines (fence lines dropped), and the kind of a fence still open at its end, or None."""
+    """A text's lines outside every fence joined by newlines (fence lines dropped),
+    and the kind of a fence still open at its end, or None."""
     kept, fenced = [], None
     for line in text.splitlines():
         stripped = line.strip()
@@ -59,25 +59,61 @@ def _outside_fences(text: str) -> tuple[str, str | None]:
     return "\n".join(kept), fenced
 
 
+def _markdown_headings(text: str) -> list[tuple[int, int, str]]:
+    """Static Markdown headings outside fenced blocks: ``(0-based line, level, title)``."""
+    rows: list[tuple[int, int, str]] = []
+    fenced: str | None = None
+    for idx, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            if fenced is None:
+                fenced = stripped[:3]
+            elif stripped.startswith(fenced):
+                fenced = None
+            continue
+        if fenced is not None:
+            continue
+        match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if match:
+            rows.append((idx, len(match.group(1)), match.group(2).strip()))
+    return rows
+
+
+def _static_section(text: str, heading: str) -> str | None:
+    """Extract one static Markdown section by exact case-insensitive heading match."""
+    headings = _markdown_headings(text)
+    target = heading.strip().casefold()
+    lines = text.splitlines()
+    for pos, (line_no, level, title) in enumerate(headings):
+        if title.casefold() != target:
+            continue
+        end = len(lines)
+        for other_line, other_level, _ in headings[pos + 1:]:
+            if other_level <= level:
+                end = other_line
+                break
+        body = "\n".join(lines[line_no + 1:end]).strip()
+        return body or None
+    return None
+
+
 def _heading_matches(name: str, pid: str) -> bool:
     return name == pid or bool(re.fullmatch(rf"{re.escape(pid)}\s*[·:—–-].*", name))
 
 
 def _piece_prose(prompt: str, pid: str, fence_start: int | None) -> str | None:
-    """The piece's verbatim prose window, selected by parsed heading, never a substring."""
-    import oc_relay as R
-    rows = [row for row in R.heading_rows(prompt) if _heading_matches(row[2], pid)]
+    """The piece's verbatim prose window from the static standing prompt at start time."""
+    headings = _markdown_headings(prompt)
+    rows = [row for row in headings if _heading_matches(row[2], pid)]
     if len(rows) != 1:
-        return None  # absent or ambiguous: the packet escalates rather than infer relevance.
+        return None
     line, level, _ = rows[0]
     lines = prompt.splitlines()
     end = len(lines)
-    for other_line, other_level, _ in R.heading_rows(prompt):
+    for other_line, other_level, _ in headings:
         if other_line > line and other_level <= level:
             end = min(end, other_line)
     if fence_start is not None and fence_start > line:
-        # A fence that follows the heading bounds the window; one that precedes
-        # the piece headings (the prescribed layout) bounds nothing.
         end = min(end, fence_start)
     window = "\n".join(lines[line + 1:end]).strip("\n")
     return window or None
@@ -125,21 +161,16 @@ def _delegation_block(note: str) -> dict:
 
 
 def _purpose(runtime, program: str) -> dict:
-    """The program's purpose/SkyView handle and a short applicable text with no fence lines or fenced content, best effort."""
-    import oc_relay as R
-    handle, text = program, ""
-    try:
-        _, note = runtime.read(program)
-        match = re.search(r"(?im)^(?:\s*\*{0,2})?(?:purpose|skyview)\s*[:\-]\s*(\[ap:[A-Z0-9]+\])", note)
-        if match:
-            handle = match[1]
-            _, other = runtime.read(handle)
-            note = other
-        section = R.section_text(note, "Purpose") or R.section_text(note, "SkyView")
-        chosen = section if section else "\n".join(note.splitlines()[:8])
-        text = _outside_fences(chosen)[0]
-    except Exception:
-        pass
+    """Read the program's purpose/SkyView handle and static excerpt explicitly (no silent swallow)."""
+    handle = program
+    _, note = runtime.read(program)
+    match = re.search(r"(?im)^(?:\s*\*{0,2})?(?:purpose|skyview)\s*[:\-]\s*(\[ap:[A-Z0-9]+\])", note)
+    if match:
+        handle = match[1]
+        _, note = runtime.read(handle)
+    section = _static_section(note, "Purpose") or _static_section(note, "SkyView")
+    chosen = section if section else "\n".join(note.splitlines()[:8])
+    text = _outside_fences(chosen)[0]
     return {"handle": handle, "text": (text or "").strip()[:2000]}
 
 
@@ -174,7 +205,7 @@ def validate_piece_check_arming(args, runtime, plan: dict, prompt: str) -> dict 
         bindings = []
         for sid in selection["bindings"]:
             R.require(sid in lines, f"The delegation names unknown standing line {sid} for {pid}")
-        for sid in lines:  # source order
+        for sid in lines:
             if sid in set(selection["bindings"]):
                 bindings.append({"id": sid, "text": lines[sid]["text"]})
         contract = []
@@ -193,7 +224,11 @@ def validate_piece_check_arming(args, runtime, plan: dict, prompt: str) -> dict 
                              "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(), "text": body})
         sources[pid] = {"paragraph": window, "block": copy.deepcopy(planned[pid]),
                         "bindings": bindings, "contract": contract}
-    return {"ruling": f"[ap:{core}]", "purpose": _purpose(runtime, args.program),
+    try:
+        purpose = _purpose(runtime, args.program)
+    except Exception as exc:
+        raise R.FormError(f"The program purpose for {args.program} could not be read: {exc}") from None
+    return {"ruling": f"[ap:{core}]", "purpose": purpose,
             "delegation": block, "sources": sources}
 
 
@@ -250,12 +285,7 @@ def _red_or_unknown(leg: dict) -> list[str]:
 #   comment=Builds the scoped checker packet with its committed check id and absolute stable launcher command, retaining complete file locators and explicit unavailable evidence without a live verdict parser.,
 # ]
 def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
-    """The selected material itself ([ap:24ZVP5]'s checker purpose, warning, scratch
-    procedure and menu preserved), never an instruction to reload whole pages.
-    Its purpose text carries no fenced lines, and an exact excerpt that leaves a fence open is followed by its closing fence, so the packet never ends inside one.
-    File-backed selections retain the complete verified locator and never print
-    a raw output tail; unavailable file evidence is named, not read as legacy."""
-    import oc_relay as R
+    """The selected material itself, never an instruction to reload whole pages."""
     arming = state.get("piece_check") or {}
     sources = (arming.get("sources") or {}).get(piece)
     if not sources:
@@ -283,8 +313,6 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
         red_or_unknown = list(check_lines)
         base, head = git.get("base"), git.get("head")
     elif "checks" in selection:
-        # U4's evaluation_check_selection: the exact summary rows and red or
-        # unknown issue rows with their evidence locators, never the raw claims.
         check_lines = []
         for check in selection["checks"]:
             line = f"{check['id']} · {check['status']}"
@@ -310,7 +338,7 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
             if (issue.get("evidence") or {}).get("file") and "stdout_chars" in issue:
                 line += f" · {issue.get('stdout_chars')} output chars"
             elif issue.get("stdout_chars"):
-                line += f" · {issue['stdout_chars']} output chars, closing: {issue.get('stdout_tail')}"
+                line += f" · {issue.get('stdout_chars')} output chars, closing: {issue.get('stdout_tail')}"
             locator = issue.get("evidence") or {}
             if locator.get("file"):
                 line += " · evidence " + json.dumps(locator, ensure_ascii=False, sort_keys=True)
@@ -319,8 +347,6 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
             red_or_unknown.append(line)
         base, head = selection.get("base"), selection.get("head")
     else:
-        # A legacy evaluation answers with its leg handle; the old-page window
-        # procedure projects the leg's own record fields.
         check_lines = _check_lines(leg)
         red_or_unknown = _red_or_unknown(leg)
         base, head = git.get("base"), git.get("head")
@@ -450,7 +476,7 @@ def _packet_note(state: dict, packet: dict) -> str:
 
 def piece_check_rows(state: dict) -> dict:
     """The series report's and pre-screen's piece-check projection: applications,
-    repairs, check attempts and unresolved causes, each row factual."""
+    repairs, check attempts, and unresolved causes, each row factual."""
     records = state.get("piece_checks") or []
     ruling = (state.get("piece_check") or {}).get("ruling")
     series = state["series"]
@@ -496,10 +522,12 @@ def _pending(run, reason: str = "") -> dict:
     return {"state": "pending", "checks": run.read().get("piece_checks", []), "reason": reason}
 
 
+def _waiting(run, reason: str = "", **extra) -> dict:
+    return {"state": "waiting", "checks": run.read().get("piece_checks", []), "reason": reason, **extra}
+
+
 def _stop(run, runtime, reason: str, problem: str = "", *, landing_stop="held", note: str = "") -> dict:
-    """Every stop of the check phase. The stop is journaled on the phase first, so a
-    re-entered owner, or a pass whose state moved, reaches the same stop; _finish_phase
-    then resolves the landing's checks together before the Conductor is woken."""
+    """Journal the phase stop first so re-entered steps reach the same stop cleanly."""
     phase = run.read().get("piece_check_phase") or {}
     if not phase.get("stop"):
         run.writer.update_piece_check_phase(
@@ -509,8 +537,6 @@ def _stop(run, runtime, reason: str, problem: str = "", *, landing_stop="held", 
 
 
 def _landing_records(state) -> list:
-    """This phase's landing's checks, with every earlier check of the same pieces
-    (a second check's stop carries both checks)."""
     phase = state.get("piece_check_phase") or {}
     records = state.get("piece_checks") or []
     pieces = {c["piece"] for c in records
@@ -519,8 +545,6 @@ def _landing_records(state) -> list:
 
 
 def _unapplied_reopens(state) -> list:
-    """The landing's first cheap repairs already applied as a reopen whose piece the
-    series state does not yet hold in Re-opened under that check."""
     phase = state.get("piece_check_phase") or {}
     reopened = state.get("reopened") or {}
     return [c for c in state.get("piece_checks") or []
@@ -545,8 +569,6 @@ def _check_line(state, record) -> str:
 
 
 def _stop_detail(state, stop: dict, extra: str = "") -> str:
-    """The stop's detail: the held causes, every check of the landing with its line and
-    what was applied, any piece left unchecked, then the stop's own problem."""
     phase = state.get("piece_check_phase") or {}
     lines = [phase.get("cause_detail", ""), *(_check_line(state, c) for c in _landing_records(state)),
              *(f"{piece} · not checked" for piece in phase.get("queue") or [])]
@@ -562,9 +584,7 @@ def _stop_outcome(state, stop: dict, extra: str = "") -> dict:
 
 
 def _not_applied(run, runtime, records: list, why: str) -> None:
-    """A landing's cheap reopen that no transition applied: its application node says so
-    and the series state records it, so no application claims a reopen the state does
-    not hold. The piece stays in done and the Conductor rules on it at the stop."""
+    """Record a cheap reopen that no transition applied so the Conductor rules on it."""
     for record in records:
         if record.get("application"):
             section = (f"## Not applied\n\n{record['piece']} was not re-opened: {why}. It stays in "
@@ -577,89 +597,18 @@ def _not_applied(run, runtime, records: list, why: str) -> None:
             problem=f"The reopen was not applied: {why}")
 
 
-OBSERVATION_BASIS = "The relay series owner's wait observation of the checker's done"
-
-
-def _observation_file(program) -> Path | None:
-    """The program's return projection, U1's OperationJournal convention
-    (``~/.local/state/opencode-companion/conductor-bookkeeping/<CORE>/returns.jsonl``,
-    as return_lanes.observation_file_for resolves it); a program with no [ap:…] core
-    keeps a named gap."""
-    match = re.search(r"\[ap:([A-Za-z0-9]+)\]", str(program or ""))
-    if match is None:
-        return None
-    return Path.home() / ".local/state/opencode-companion/conductor-bookkeeping" / match[1] / "returns.jsonl"
-
-
-def _observation_value(state, record) -> dict:
-    """One check as one return episode (contract §6.12): the checker's done and its
-    mechanical application together, the proved series and the actual checker session,
-    handled by script with no paid-call ids, its id stable across restarts and retries."""
-    program, series = state["program"], state["series"]
-    identity = json.dumps([program, series, record["id"]], ensure_ascii=False, separators=(",", ":"))
-    landed = record["landed"]
-    return {"program": program, "return_id": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
-            "returned_at": landed["at"].replace("+00:00", "Z"), "kind": "in_series_piece_check",
-            "series": series, "target_session": landed["session"], "handler": "script",
-            "handled_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "check": record["id"], "piece": record["piece"], "check_socket": record.get("socket"),
-            "verdict": (record.get("verdict") or {}).get("verdict"),
-            "application": record.get("application"), "completion_basis": OBSERVATION_BASIS}
-
-
-# @beacon[
-#   id=oc-relay@_observe,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Projects each resolved check whose checker's done was observed as one in_series_piece_check return through U1's observe_return: the value is committed to the check row first and published under the same id; a failed append keeps its error and is retried at the next resolution or phase end without gating any work.,
-# ]
-def _observe(run) -> None:
-    """Contract §6.12 for the relay's delegated checks: each check resolved by this owner
-    (applied, or stopped for the Conductor) is one ``in_series_piece_check`` episode in the
-    program's ``returns.jsonl``. The exact value is committed to the check row before it
-    is published; a projection failure keeps that value with its error, never undoes or
-    stops the phase, and is repaired under the same id."""
-    import conductor_bookkeeping
-    def due(record):
-        return (not record.get("observation") and record.get("phase") in RESOLVED_PHASES
-                and bool((record.get("landed") or {}).get("session")))
-    state = run.read()
-    for record in state.get("piece_checks") or []:
-        if due(record):
-            run.writer.update_piece_check(run.series, record["id"],
-                                          observation_value=_observation_value(state, record),
-                                          observation_published=False, observation_error=None)
-    state = run.read()
-    path = _observation_file(state.get("program"))
-    for record in state.get("piece_checks") or []:
-        observation = record.get("observation") or {}
-        if observation.get("published") is not False:
-            continue
-        error = "the program names no [ap:…] core; its projection path is unknown" if path is None else None
-        if path is not None:
-            try:
-                conductor_bookkeeping.observe_return(observation["value"], observation_file=str(path))
-            except Exception as exc:  # noqa: BLE001 — the pending value survives; work goes on
-                error = f"{type(exc).__name__}: {exc}"
-        run.writer.update_piece_check(run.series, record["id"],
-                                      observation_published=error is None, observation_error=error)
-
-
-RESOLVED_PHASES = ("applied", "escalated")
+def _stage_name(check_id: str) -> str:
+    return f"piece_check:{check_id}"
 
 
 # @beacon[
 #   id=oc-relay@advance_piece_checks,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Advances the delegated check phase one journaled step at a time through capture start wait committed verdict application and the guarded reopen transition; every stop is journaled and goes through the phase end so the landing's earlier cheap reopens are applied first (or recorded not applied) and the stop lists every check of the landing.,
+#   comment=Explicit step-driven delegated piece-check advancement: starts checker stages via U2-P5 seat-addressed rings, completes missing BACK rings by key, releases strictly on passed ring plus committed relay_piece_checks.verdict (never polling or reading sockets), sends at most one keyed BACK steer, and finishes phase transitions under series CAS.,
 # ]
 def advance_piece_checks(run, runtime) -> dict:
-    """One step of the relay's own check phase: pending belongs to this owner,
-    continued means the existing transition is durable, escalate carries the evidence.
-    A journaled stop is finished before anything else, and a check left applied by a
-    crash between its row and its phase pointer is settled before the phase ends."""
-    import oc_relay as R
+    """Advance delegated piece checks by one explicit Conductor ``relay step`` act (zero polling)."""
     state = run.read()
     phase = state.get("piece_check_phase") or {}
     if not phase.get("active"):
@@ -681,17 +630,10 @@ def advance_piece_checks(run, runtime) -> dict:
         return _capture_check(run, runtime, state, current)
     if current["phase"] == "captured":
         return _start_check(run, runtime, state, current)
-    if current["phase"] in ("running", "followup"):
-        return _wait_check(run, runtime, state, current)
+    if current["phase"] in ("running", "followup", "resolved"):
+        return _step_running_check(run, runtime, state, current)
     if current["phase"] == "landed":
         return _land_check(run, runtime, state, current)
-    if current["phase"] == "resolved":
-        # A verdict committed before the checker's done was observed still owes the
-        # wait observation (the return clock and the one restart rule), so collect it
-        # once before resolving.
-        if not current.get("landed"):
-            return _wait_check(run, runtime, state, current)
-        return _resolve_verdict(run, runtime, current, _committed_verdict(current))
     if current["phase"] == "applied":
         return _complete_resolution(run, runtime, state, current)
     if current["phase"] in ("escalated", "failed"):
@@ -700,9 +642,6 @@ def advance_piece_checks(run, runtime) -> dict:
 
 
 def _complete_resolution(run, runtime, state, current) -> dict:
-    """A crash after the applied row but before its phase pointer: settle the pointer,
-    keep the check among the phase's resolved ids, and let the next step open any
-    queued piece or end the phase."""
     phase = state.get("piece_check_phase") or {}
     resolved = list(phase.get("resolved") or [])
     if current["id"] not in resolved:
@@ -710,15 +649,12 @@ def _complete_resolution(run, runtime, state, current) -> dict:
         run.writer.update_piece_check_phase(run.series, current_check_id=None, resolved=resolved)
     elif phase.get("current") == current["id"]:
         run.writer.update_piece_check_phase(run.series, current_check_id=None)
-    _observe(run)
     return _pending(run, "The applied check is settled")
 
 
 def _open_check(run, state, phase, piece) -> dict:
     import oc_relay as R
     records = state.get("piece_checks") or []
-    # A crash between opening the row and pointing the phase at it leaves one prepared
-    # row with no socket: adopt it rather than open a duplicate check number.
     orphan = next((c for c in reversed(records)
                    if c["piece"] == piece and c["phase"] == "prepared" and not c.get("socket")
                    and c["leg"] == phase["leg"] and c.get("evaluation") == phase.get("evaluation")
@@ -741,36 +677,29 @@ def _open_check(run, state, phase, piece) -> dict:
                     pins={"from": git.get("base"), "to": git.get("head"),
                           "prompt_sha256": state["standing_prompt"]["sha256"]})
             except R.RelayConflict:
-                pass  # an earlier attempt of this same step opened it; adopt it below
+                pass
     queue = [p for p in phase.get("queue") or [] if p != piece]
     run.writer.update_piece_check_phase(run.series, current_check_id=check_id, queue=queue)
     return _pending(run, f"Check {check_id} opened")
 
 
 def _capture_check(run, runtime, state, current) -> dict:
+    """Capture the checker packet once directly by stored socket handle (zero title scans)."""
     import oc_relay as R
     leg = _leg_by_number(state, current["leg"]) or {}
-    try:
-        # U4's projection is the one owner of the checker-facing evaluation
-        # selection; the packet consumes it and falls back to the leg's own
-        # fields for a legacy evaluation without an evidence receipt.
+    eval_row = next(
+        (ev for ev in leg.get("evaluations") or [] if ev.get("number") == current.get("evaluation")),
+        None,
+    )
+    if eval_row is not None and (eval_row.get("evidence") or {}).get("file"):
         selection = R.evaluation_check_selection(runtime, state, leg, current["evaluation"])
         leg = {**leg, "check_selection": selection}
-    except R.FormError:
-        pass
     try:
         packet = piece_check_packet(state, leg, current["piece"], current["number"])
     except ReturnRuleError as exc:
         return _stop(run, runtime, "check_due", str(exc), note="packet")
-    title = (f"🔎 Piece check · {state['unit']} · S{state['n']} · {current['piece']} · {current['number']}")
-    socket = None
-    for child in runtime.children(state["series"]):
-        if title in child["name"]:
-            socket = child["uuid"]
-            _, existing = runtime.read(socket)
-            R.require(existing.strip() == packet["note"].strip(),
-                      f"The existing piece-check socket {socket} holds different material")
-            break
+    title = f"🔎 Piece check · {state['unit']} · S{state['n']} · {current['piece']} · {current['number']}"
+    socket = current.get("socket")
     if socket is None:
         socket = runtime.capture(state["series"], title, packet["note"])
         _, readback = runtime.read(socket)
@@ -781,110 +710,135 @@ def _capture_check(run, runtime, state, current) -> dict:
 
 
 def _start_check(run, runtime, state, current) -> dict:
+    """Start one piece-check stage via U2-P5 seat-addressed ring + CAS attach (zero polling)."""
     import oc_relay as R
-    import oc_backend
-    if current.get("session"):
+    attempt = int(current.get("attempt_num") or 1)
+    if current.get("session") and current.get("m1_message_id"):
         run.writer.update_piece_check(run.series, current["id"], phase="running")
-        return _pending(run, "The checker session is adopted")
-    failed = {a.get("session") for a in current.get("attempts", [])
-              if a.get("status") in ("provider_error", "no_report", "failed")}
-    found = runtime.find_session(current["socket"]) if current.get("socket") else R.known(None)
-    if found.status == "unknown":
-        mapped = R.wait_mapping(5, text=found.detail, now=time.time(),
-                                unknown_since=current.get("unknown_since"),
-                                unknown_minutes=state["options"]["unknown_minutes"])
-        run.writer.update_piece_check(
-            run.series, current["id"],
-            unknown_since=(mapped.data or {}).get("unknown_since", current.get("unknown_since")))
-        if mapped.status == "stop":
-            return _stop(run, runtime, mapped.reason, mapped.detail, note="unknown start")
-        time.sleep(1)
-        return _pending(run, "The checker start cannot be observed yet")
-    if found.value and found.value not in failed:
-        run.writer.update_piece_check(run.series, current["id"], session_id=found.value, phase="running")
-        return _pending(run, f"Adopted the checker session {found.value}")
+        return _waiting(run, "The checker session is already attached",
+                        check_id=current["id"], session=current["session"],
+                        m1_message_id=current["m1_message_id"])
     agents = (state.get("cast") or {}).get("piece_check") or []
-    if not agents:
-        return _stop(run, runtime, "start_refused", "No piece-check agent is armed", note="no agent")
-    index = min(current.get("agent_index", 0), len(agents) - 1)
-    agent = agents[index]
-    output = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            session = runtime.start_leg(agent, current["socket"], state["program"], "piece checker")
-    except (SystemExit, oc_backend.SeatError) as exc:
-        detail = (output.getvalue() + str(exc)).strip()
-        exhausted = index + 1 >= len(agents)
-        attempts = [*current.get("attempts", []),
-                    {"agent": agent, "session": None, "start": R.utc_now(),
-                     "status": "start_refused", "detail": detail, "end": R.utc_now()}]
-        run.writer.update_piece_check(run.series, current["id"], attempts=attempts,
-                                      agent_index=index if exhausted else index + 1)
-        if exhausted:
-            return _stop(run, runtime, "start_refused", detail, note="start refused")
-        return _pending(run, f"The checker start was refused; trying {agents[index + 1]}")
-    attempts = [*current.get("attempts", []),
-                {"agent": agent, "session": session, "start": R.utc_now(), "status": "running"}]
-    run.writer.update_piece_check(run.series, current["id"], session_id=session, agent=agent,
-                                  phase="running", agent_index=index, attempts=attempts)
-    return _pending(run, f"Checker {agent} started as {session}")
+    agent = agents[min(current.get("agent_index", 0), len(agents) - 1)] if agents else None
+    stage = _stage_name(current["id"])
+    body = (
+        f"You are the delegated piece checker for {state['series']} check {current['id']} "
+        f"(piece {current['piece']}). Read your socket {current['socket']} in full, run the checks, "
+        f"and commit your typed verdict with:\n{_submission_command(state, current['id'])}"
+    )
+    started = runtime.start_stage(
+        run=run,
+        series=state["series"],
+        program=state["program"],
+        stage_kind="piece_check",
+        stage_key=current["id"],
+        stage_name=stage,
+        attempt_num=attempt,
+        role="relay-auditor",
+        socket=current["socket"],
+        body=body,
+        agent=agent,
+    )
+    if started.get("conflict"):
+        return _waiting(run, f"Checker {current['id']} already owned by M1 target {started['session']}",
+                        check_id=current["id"], session=started["session"],
+                        m1_message_id=started["m1_message_id"])
+    attempts = [
+        *current.get("attempts", []),
+        {"agent": started.get("agent") or agent, "session": started["session"],
+         "start": R.utc_now(), "status": "running"},
+    ]
+    run.writer.update_piece_check(run.series, current["id"], attempts=attempts)
+    return _waiting(run, f"Checker started as {started['session']}",
+                    check_id=current["id"], session=started["session"],
+                    m1_message_id=started["m1_message_id"])
 
 
-def _wait_check(run, runtime, state, current) -> dict:
-    import oc_relay as R
-    code, text = runtime.wait_leg(current["session"])
-    if code in (0, 4):
-        first = runtime.first_turn_error(current["session"])
-        if first.value:
-            return _record_failure(run, state, current, "provider_error", first.detail, advance_agent=True,
-                                   runtime=runtime)
-    mapped = R.wait_mapping(code, text=text, now=time.time(),
-                            unknown_since=current.get("unknown_since"),
-                            unknown_minutes=state["options"]["unknown_minutes"])
-    fields = {"last_wait_code": code, "last_wait_text": text}
-    if code == 5 and mapped.data:
-        fields["unknown_since"] = mapped.data["unknown_since"]
-    run.writer.update_piece_check(run.series, current["id"], **fields)
-    if mapped.status == "stop":
-        return _record_failure(run, state, current, "failed", text or mapped.detail, advance_agent=False,
-                               runtime=runtime)
-    if code != 0:
-        return _pending(run, "The checker is still running")
+def _step_running_check(run, runtime, state, current) -> dict:
+    """Evaluate a running/followup/resolved checker strictly by ring state + typed verdict row."""
+    attempt = int(current.get("attempt_num") or 1)
+    stage = _stage_name(current["id"])
+    seat = f"program:{state['program']}"
+    back_mid = current.get("back_message_id")
+    m1_mid = current.get("m1_message_id")
+
+    # Retry rule (15-s15:74): if BACK was recorded without its ring, arm that ring first.
+    if back_mid is not None:
+        ring_completed = runtime.ensure_stage_back_ring(
+            series=state["series"],
+            program=state["program"],
+            stage_name=stage,
+            attempt_num=attempt,
+            back_message_id=int(back_mid),
+        )
+        if ring_completed:
+            return _waiting(run, f"Completed missing BACK ring for {current['id']}",
+                            check_id=current["id"], back_message_id=int(back_mid))
+        target_mid = int(back_mid)
+    else:
+        if m1_mid is None:
+            return _start_check(run, runtime, state, current)
+        target_mid = int(m1_mid)
+
+    # Ring must have passed (Room.rings / message state) before release or BACK — never early release.
+    if not runtime.stage_ring_passed(target_mid, seat=seat):
+        return _waiting(run, f"Checker ring on M-{target_mid} has not passed yet",
+                        check_id=current["id"], session=current.get("session"),
+                        waiting_on_message_id=target_mid)
+
     record = _record(run.read(), current["id"])
-    landed = record.get("landed") or {}
-    fields = {}
-    # The actual checker's done as this owner observed it: the return clock of the
-    # check's one episode (§6.12). A follow-up on the same session keeps it.
-    if landed.get("session") != record["session"]:
-        fields.update(landed_session_id=record["session"], landed_at=time.time())
-    # A checker that committed its verdict before ending already owns the phase
-    # (resolved); the owner must not walk it back to landed, but the wait step must
-    # still leave the row ready for the resolver rather than re-wait a dead session.
-    fields["phase"] = "landed" if _committed_verdict(record) is None else "resolved"
-    run.writer.update_piece_check(run.series, record["id"], **fields)
-    return _pending(run, "The checker landed")
+    verdict = _committed_verdict(record)
+    if verdict is not None:
+        landed = record.get("landed") or {}
+        if landed.get("session") != record.get("session"):
+            run.writer.update_piece_check(
+                run.series, record["id"],
+                landed_session_id=record.get("session"), landed_at=time.time(), phase="landed",
+            )
+        return _land_check(run, runtime, run.read(), _record(run.read(), record["id"]))
 
+    # Ring passed with no committed verdict: either send one keyed BACK or fail.
+    if back_mid is not None:
+        problem = "The checker submitted no committed piece-check verdict after BACK"
+        run.writer.mark_stage_failed(
+            run.series, stage_kind="piece_check", stage_key=record["id"],
+            attempt_num=attempt, detail=problem,
+        )
+        return _stop(run, runtime, "check_due", problem, note="verdict not submitted")
 
-def _record_failure(run, state, current, status, detail, *, advance_agent, runtime) -> dict:
-    import oc_relay as R
-    attempts = [dict(row) for row in current.get("attempts") or []]
-    if attempts:
-        attempts[-1].update(status=status, detail=str(detail), end=R.utc_now())
-    if current.get("restarted"):
-        problem = f"The piece checker {status} twice: {detail}"
-        run.writer.update_piece_check(run.series, current["id"], attempts=attempts,
-                                      problem=problem, phase="escalated")
-        return _stop(run, runtime, "check_due", problem, note=status)
-    agent_index = current.get("agent_index")
-    fields = {"attempts": attempts, "restarted": True, "session_id": None, "phase": "captured"}
-    if advance_agent and agent_index is not None:
-        fields["agent_index"] = agent_index + 1
-    run.writer.update_piece_check(run.series, current["id"], **fields)
-    return _pending(run, "The checker restarts once")
+    sid = record.get("session")
+    if not sid or not runtime.session_eligible_for_back(sid):
+        problem = f"The checker session {sid or 'none'} ended or closed without a committed piece-check verdict"
+        run.writer.mark_stage_failed(
+            run.series, stage_kind="piece_check", stage_key=record["id"],
+            attempt_num=attempt, detail=problem,
+        )
+        return _stop(run, runtime, "check_due", problem, note="checker gone")
+
+    back_body = (
+        f"BACK from the relay\nNo committed piece-check verdict is recorded for {record['id']}.\n"
+        f"Commit the typed verdict with:\n{_submission_command(state, record['id'])}\n"
+        f"The menu: {' | '.join(CHECK_MENU)}. The committed row is the verdict; no line of this note is parsed."
+    )
+    sent_mid = runtime.send_stage_back(
+        run=run,
+        series=state["series"],
+        program=state["program"],
+        stage_kind="piece_check",
+        stage_key=record["id"],
+        stage_name=stage,
+        attempt_num=attempt,
+        session_id=sid,
+        socket=record.get("socket"),
+        body=back_body,
+        reason="verdict not submitted",
+    )
+    return _waiting(run, "Sent one keyed BACK steer for committed piece-check verdict",
+                    check_id=record["id"], session=sid, back_message_id=sent_mid)
 
 
 def _committed_verdict(record) -> dict | None:
-    """The checker's committed verdict row, never a line of its note."""
+    """The checker's committed verdict row (``relay_piece_checks.verdict``), never a note line."""
     value = record.get("verdict")
     if isinstance(value, dict):
         verdict, reason = value.get("verdict"), value.get("reason")
@@ -907,42 +861,20 @@ def _submission_command(state, check_id: str) -> str:
             "--verdict 'accept' --note-file /absolute/findings.txt --json")
 
 
+# @beacon[
+#   id=oc-relay@_land_check,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Resolves a ring-passed piece check strictly from its committed relay_piece_checks.verdict row with zero socket reads, landing-marker heuristics, or follow-up loops.,
+# ]
 def _land_check(run, runtime, state, current) -> dict:
-    import oc_relay as R
-    from oc_landing import read_landing
+    """Apply a committed piece-check verdict directly; missing verdict escalates without reading sockets."""
     record = _record(run.read(), current["id"])
     verdict = _committed_verdict(record)
     if verdict is None:
-        _, note = runtime.read(record["socket"])
-        has_report = read_landing(note).state != "none"
-        if not has_report and not record.get("followup_sent"):
-            return _record_failure(run, state, record, "no_report",
-                                   "The checker landed no report", advance_agent=False, runtime=runtime)
-        if record.get("followup_sent"):
-            problem = "The checker submitted no committed piece-check verdict after one follow-up"
-            run.writer.update_piece_check(run.series, record["id"], problem=problem, phase="escalated")
-            return _stop(run, runtime, "check_due", problem, note="verdict not submitted")
-        message = (f"BACK from the relay\nNo committed piece-check verdict is recorded for "
-                   f"{record['id']}.\nCommit the typed verdict with:\n"
-                   f"{_submission_command(state, record['id'])}\n"
-                   f"The menu: {' | '.join(CHECK_MENU)}. The committed row is the verdict; no line of this "
-                   f"note is parsed.")
-        section = f"## Relay · PIECE CHECK submission follow-up\n\n{message}"
-        if section not in note:
-            runtime.append(record["socket"], section)
-        leg_like = {"session": record["session"], "socket": record["socket"],
-                    "header": {"role": "piece checker"}}
-        result = runtime.resume_leg(leg_like, message, lambda scope: None, lambda observation: None,
-                                    state["options"]["stall_minutes"])
-        if result.get("guard_refused") or result.get("code") not in (0, 2):
-            problem = f"The checker follow-up was refused: {result.get('text', '')}"
-            run.writer.update_piece_check(run.series, record["id"], problem=problem, phase="escalated")
-            return _stop(run, runtime, "check_due", problem, note="follow-up refused")
-        submitted = _committed_verdict(_record(run.read(), record["id"])) is not None
-        fields = {"followup_sent": True,
-                  "phase": "followup" if result.get("code") == 2 else "resolved" if submitted else "landed"}
-        run.writer.update_piece_check(run.series, record["id"], **fields)
-        return _pending(run, "One follow-up asked for the committed verdict")
+        problem = "The checker landed with no committed relay_piece_checks.verdict row"
+        run.writer.update_piece_check(run.series, record["id"], problem=problem, phase="escalated")
+        return _stop(run, runtime, "check_due", problem, note="verdict missing")
     findings = record.get("findings") or ""
     run.writer.update_piece_check(run.series, record["id"], verdict_line=verdict["line"],
                                   findings_text=findings)
@@ -958,12 +890,9 @@ def _settle_phase(run, check_id: str) -> None:
 
 
 def _resolve_verdict(run, runtime, current, verdict) -> dict:
-    import oc_relay as R
     if not verdict:
         return _stop(run, runtime, "check_due",
                      "A resolved check carries no committed verdict row", note="missing verdict")
-    # A checker that committed before its wait ended leaves the phase at resolved;
-    # writing its one rendered line here keeps every later stop detail legible.
     if verdict.get("line") and not current.get("line"):
         run.writer.update_piece_check(run.series, current["id"], verdict_line=verdict["line"])
         current = _record(run.read(), current["id"])
@@ -976,25 +905,24 @@ def _resolve_verdict(run, runtime, current, verdict) -> dict:
         run.writer.update_piece_check(run.series, current["id"], application_ap=application,
                                       action="release", phase="applied")
         _settle_phase(run, current["id"])
-        _observe(run)
         return _pending(run, f"{piece} accepted under {ruling}")
     if verdict["verdict"] == "repair: cheap" and current["number"] == 1:
-        # The reopen itself is the phase end's guarded transition, which also runs
-        # before any later stop of this landing (_finish_phase).
         application = _capture_application(run, runtime, state, current, "reopen",
                                            f"{piece} re-opened for repair under {ruling}; its check "
                                            f"{current['socket']} is kept in Re-opened")
         run.writer.update_piece_check(run.series, current["id"], application_ap=application,
                                       action="reopen", phase="applied")
         _settle_phase(run, current["id"])
-        _observe(run)
         return _pending(run, f"{piece} re-opened for repair under {ruling}")
     run.writer.update_piece_check(run.series, current["id"], problem=verdict["verdict"], phase="escalated")
     return _stop(run, runtime, "check_due", note=verdict["verdict"])
 
 
 def _capture_application(run, runtime, state, current, action, outcome) -> str:
+    """Capture the piece-check application once by stored handle (zero title scans)."""
     import oc_relay as R
+    if current.get("application"):
+        return current["application"]
     title = f"Piece check application · {state['series']} · {current['piece']} · {current['number']}"
     block = {"piece_check_application": {
         "series": state["series"], "piece": current["piece"], "check": current["id"],
@@ -1006,12 +934,6 @@ def _capture_application(run, runtime, state, current, action, outcome) -> str:
         "reason": (current.get("verdict") or {}).get("reason"), "line": current.get("line"),
         "action": action, "outcome": outcome}}
     note = "```yaml\n" + yaml.safe_dump(block, sort_keys=False, allow_unicode=True) + "```\n"
-    for child in runtime.children(state["series"]):
-        if title in child["name"]:
-            _, existing = runtime.read(child["uuid"])
-            R.require(existing.strip() == note.strip(),
-                      f"Another piece check application exists under {title}")
-            return child["uuid"]
     handle = runtime.capture(state["series"], title, note)
     _, readback = runtime.read(handle)
     R.require(readback.strip() == note.strip(), "The application capture could not be read back")
@@ -1022,20 +944,11 @@ def _capture_application(run, runtime, state, current, action, outcome) -> str:
 #   id=oc-relay@_finish_phase,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Ends or stops the check phase through typed resume admission and owner-witness CAS, retaining its stop intent for recovery before the owner publishes the terminal outcome; refused or cancelled reopens remain explicitly not applied.,
+#   comment=Ends or stops the check phase through typed resume admission under series CAS without legacy owner_pid witnesses or returns.jsonl projection.,
 # ]
 def _finish_phase(run, runtime, state) -> dict:
-    """The phase's end. The landing's applied cheap reopens go through the guarded resume
-    transition: prepare_resume_inputs on a local view carrying the held outcome, then
-    oc_relay.commit_resume, which commits the admitted plan, phase completion and stop
-    intent under the expected series version and the owner witness, then reconciles
-    leg re-entry metadata. With no stop the owner continues; with a journaled stop the series stops for
-    the Conductor afterwards, the reopens already in Re-opened, and the detail lists every
-    check of the landing. A reopen the transition refuses, or one a cancelled stop leaves,
-    is recorded as not applied and its application says so: no application claims a
-    reopen the state does not hold."""
+    """End or stop the piece-check phase through typed resume admission under series CAS."""
     import oc_relay as R
-    _observe(run)
     state = run.read()
     checks = state.get("piece_checks") or []
     phase = state.get("piece_check_phase") or {}
@@ -1048,7 +961,6 @@ def _finish_phase(run, runtime, state) -> dict:
     if stop:
         reopens = _unapplied_reopens(state)
         if reopens and stop["landing_stop"] != "held":
-            # A cancelled series takes no transition past its landing.
             _not_applied(run, runtime, reopens,
                          f"the series stopped ({stop['reason']}) before the reopen transition")
             reopens = []
@@ -1074,8 +986,6 @@ def _finish_phase(run, runtime, state) -> dict:
                               acceptance_changed=[], audit_deferred=False)
     admission_state = state
     if (state.get("outcome") or {}).get("landing_stop") != "held":
-        # Admission only needs the held outcome in the view it reads; no terminal outcome
-        # is persisted for it.
         admission_state = {**state, "outcome": {"code": 3, "reason": "check_due",
                                                  "detail": detail, "landing_stop": "held"}}
     try:
@@ -1088,16 +998,12 @@ def _finish_phase(run, runtime, state) -> dict:
                              f"The mechanical reopen was refused: {exc}")
     phase_outcome = None
     if stop:
-        # A stop keeps its held intent through the same atomic transition, so an owner
-        # lost before finish() still leaves the stop for the Conductor's ruled resume,
-        # never a silent continuation.
         phase_outcome = {"code": 3, "reason": stop["reason"],
                          "detail": _stop_outcome(state, stop)["detail"],
                          "landing_stop": stop["landing_stop"], "note": stop["note"]}
     try:
         R.commit_resume(run, args, admitted, expected_version=state["revision"],
-                        require_owner_pid=os.getpid(), finish_piece_check_phase=True,
-                        phase_outcome=phase_outcome)
+                        finish_piece_check_phase=True, phase_outcome=phase_outcome)
     except R.RelayConflict:
         return {"state": "pending", "checks": run.read().get("piece_checks", []),
                 "reason": "The state moved during the check transition"}

@@ -237,7 +237,6 @@ def _expand(text: str) -> str:
     import published_source
     for token, relative in (
         ("{{OC_SEAT}}", "scripts/oc_seat.sh"),
-        ("{{OC_SELF_RESUME}}", "scripts/oc_self_resume.sh"),
         ("{{OC_SH}}", "scripts/oc.sh"),
     ):
         if token in text:

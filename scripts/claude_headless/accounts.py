@@ -1,96 +1,133 @@
-"""Native Claude login folders; secret-free selection, shared stores, no token swapping.
+"""Native Claude login folders and F1 single-store login selection/admission (Design §3.7 & §3.8).
 
-An explicit default-only action or guarded restart commits selection. The default is deliberately
-CLAUDE_CONFIG_DIR *unset*, not ~/.claude (native .claude.json moves when set).
+Rebuilt for Destination 2 F1:
+- Selection lives strictly in `engine.sqlite3` (`login_selection`, Store module `"login"`), never in a JSON
+  selector file or selector lock.
+- Identity is strictly `email_identity(email)` (`sha256(email.casefold())`) from `claude auth status --json`;
+  billing scope is strictly `<account.uuid>/<organization.uuid>` from `GET /api/oauth/profile` read on the
+  exact same stored token bytes sent to `GET /api/oauth/usage`.
+- All four legacy reconstruction branches, annual credentials, `.credentials.json` mtime checks,
+  `login_health` windows, `known_login_expiry`, `recovery_peer`, and the legacy JSON selector file are deleted.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import contextlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
-import sqlite3
 import subprocess
 import tempfile
 import time
+from typing import Any
+import urllib.error
+import urllib.request
 
-# These contain authentication/account policy, identifiers, or account-bound caches.
-# `.oauth_refresh.lock` is the CLI's lock directory guarding one folder's own token refresh
-# (its .credentials.json): per-login state, often left behind empty, never a shared store.
-# Backup artifacts stay local too: they are snapshots, not active shared stores.
-# The safety net's tripwire sentinel (oc_tripwire.SENTINEL_NAME) is one file per folder,
-# watched where it lies: never linked, moved or replaced.
-# All other existing children are shared, including future user-authored stores.
-PRIVATE = {'.credentials.json', '.claude.json', 'backups', 'cache', 'telemetry',
-           'statsig', 'remote-settings.json', 'policy-limits.json',
-           'policy-limits.json.stamp.json', '.oauth_refresh.lock', '.oauth_refresh.lock.owner',
-           'OC-SENTINEL-DO-NOT-DELETE'}
-RELINKABLE = {'.last-cleanup', '.last-update-result.json'}  # disposable installation housekeeping
-PROJECT_KEYS = {'allowedTools', 'hasTrustDialogAccepted', 'mcpServers', 'mcpContextUris',
-                'enabledMcpjsonServers', 'disabledMcpjsonServers',
-                'hasClaudeMdExternalIncludesApproved', 'hasClaudeMdExternalIncludesWarningShown'}
-PREFERENCE_KEYS = {'hasCompletedOnboarding', 'lastOnboardingVersion', 'installMethod',
-                   'autoUpdates', 'autoUpdatesProtectedForNative', 'theme', 'verbose',
-                   'preferredNotifChannel', 'mcpServers'}
-LOGIN_RUNBOOK = 'https://workflowy.com/#/a1b2c3d4e5f6'  # [ap:MKM0TW]
-SIGN_IN_WINDOW = timedelta(days=3)    # Claude 2.1.325 text gives this window, JSON gives its upper bound.
-LOGIN_LEAD = timedelta(days=3)  # Warning lead, separate from the eligibility cutoff.
-STORED_OAUTH = 'stored_oauth'
-ANNUAL_OAUTH = 'annual_oauth'
-ANNUAL_AUTH_FAILED = 'annual_authentication_failed'
-EXPIRY_BASES = {STORED_OAUTH: ('native_time_limit', 'login_ended_time_limit', 'credential_cleared'),
-                ANNUAL_OAUTH: ('annual_credential_expired', ANNUAL_AUTH_FAILED)}
+from engine.login import schema as login_schema
+from engine.state import StateRefused
+
+PRIVATE = {
+    ".credentials.json",
+    ".claude.json",
+    "backups",
+    "cache",
+    "telemetry",
+    "statsig",
+    "remote-settings.json",
+    "policy-limits.json",
+    "policy-limits.json.stamp.json",
+    ".oauth_refresh.lock",
+    ".oauth_refresh.lock.owner",
+    "OC-SENTINEL-DO-NOT-DELETE",
+}
+RELINKABLE = {".last-cleanup", ".last-update-result.json"}
+PROJECT_KEYS = {
+    "allowedTools",
+    "hasTrustDialogAccepted",
+    "mcpServers",
+    "mcpContextUris",
+    "enabledMcpjsonServers",
+    "disabledMcpjsonServers",
+    "hasClaudeMdExternalIncludesApproved",
+    "hasClaudeMdExternalIncludesWarningShown",
+}
+PREFERENCE_KEYS = {
+    "hasCompletedOnboarding",
+    "lastOnboardingVersion",
+    "installMethod",
+    "autoUpdates",
+    "autoUpdatesProtectedForNative",
+    "theme",
+    "verbose",
+    "preferredNotifChannel",
+    "mcpServers",
+}
+LOGIN_RUNBOOK = "https://workflowy.com/#/a1b2c3d4e5f6"  # [ap:MKM0TW]
+STORED_OAUTH = "stored_oauth"
+DEFAULT_CONFIG_DIR_TOKEN = "default"
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20"
 
 
-def registry_path():
-    return Path.home() / '.config/opencode-companion/claude-accounts.json'
+def registry_path() -> Path:
+    return Path.home() / ".config/opencode-companion/claude-accounts.json"
 
 
-def selector_path():
-    return Path.home() / '.local/state/opencode-companion/claude-account.json'
-
-
-def valid_label(value):
+def valid_label(value: Any) -> bool:
     """Account names are nonempty lowercase letters, digits and hyphens, never paths."""
-    return isinstance(value, str) and re.fullmatch(r'[a-z0-9-]+', value) is not None
+    return isinstance(value, str) and re.fullmatch(r"[a-z0-9-]+", value) is not None
 
 
-def _read(path, default=None):
+def email_identity(email: str) -> str:
+    """§3.7 email comparator: lowercase hex SHA-256 of UTF-8 bytes after `str.casefold()`."""
+    if not isinstance(email, str) or not email.strip():
+        raise ValueError("email must be a non-empty string")
+    return hashlib.sha256(email.casefold().encode("utf-8")).hexdigest()
+
+
+def parse_scope(profile: Mapping[str, Any]) -> str:
+    """Extract exact `<account.uuid>/<organization.uuid>` from a provider profile payload (zero trimming/casefold)."""
+    if not isinstance(profile, Mapping):
+        raise ValueError("profile answer must be a JSON object")
+    acct = profile.get("account")
+    org = profile.get("organization")
+    acct_uuid = acct.get("uuid") if isinstance(acct, Mapping) else None
+    org_uuid = org.get("uuid") if isinstance(org, Mapping) else None
+    if not isinstance(acct_uuid, str) or not acct_uuid or "/" in acct_uuid:
+        raise ValueError("profile answer missing valid account.uuid")
+    if not isinstance(org_uuid, str) or not org_uuid or "/" in org_uuid:
+        raise ValueError("profile answer missing valid organization.uuid")
+    return f"{acct_uuid}/{org_uuid}"
+
+
+def _now_iso(now: float | None = None) -> str:
+    ts = time.time() if now is None else float(now)
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_utc(value: Any) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp strictly; return None if absent or unparsable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
     try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return {} if default is None else default
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.year <= 1:
+        return None
+    return dt.astimezone(timezone.utc)
 
 
-def _write(path, data):
-    """Private atomic replacement, with file AND directory durability and exact readback.
-
-    A raised error after replace is deliberately not a claim that the old value remains.
-    The transition driver reconciles the persisted selector even when this function raises.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(data, stream, indent=2)
-            stream.write('\n')
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        _sync_parent(path)
-        if _read(path) != data:
-            raise OSError('atomic account record readback differs from the intended value')
-    finally:
-        temporary.unlink(missing_ok=True)
+def _format_iso_utc(dt: datetime | None) -> str | None:
+    return dt.isoformat().replace("+00:00", "Z") if dt is not None else None
 
 
-def _sync_parent(path):
+def _sync_parent(path: Path) -> None:
     fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -98,675 +135,1243 @@ def _sync_parent(path):
         os.close(fd)
 
 
-def selector_snapshot():
-    """Exact selector presence/value and independently resolved native folder identity.
-
-    Missing is meaningful only as a recorded old input; malformed/unreadable is an error,
-    never an implicit default or old-account recovery decision.
-    """
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """Atomic JSON replacement with file and directory fsync."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    temporary = Path(name)
     try:
-        value = json.loads(selector_path().read_text(encoding='utf-8'))
-        present = True
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        _sync_parent(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_registry(path: str | Path | None = None, *, allow_missing: bool = False) -> dict[str, Any]:
+    """Read the enrollment registry fail-closed (never silently returning `{}` on unreadable/malformed JSON)."""
+    target = registry_path() if path is None else Path(path)
+    try:
+        raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
-        value, present = {}, False
-    if (not isinstance(value, dict) or type(value.get('epoch', 0)) is not int
-            or value.get('epoch', 0) < 0 or not isinstance(value.get('config_dir'), (str, type(None)))):
-        raise ValueError('malformed Claude account selector')
-    account = _folder_identity(value.get('config_dir'), _read(registry_path()))
-    return {'present': present, 'value': value,
-            'account': {**{k: account.get(k) for k in ('label', 'config_dir', 'identity')},
-                        'epoch': value.get('epoch', 0)}}
+        if allow_missing:
+            return {"emails": {}, "directories": [], "scopes": {}, "folders": {}}
+        raise FileNotFoundError(f"Claude enrollment registry missing: {target}") from None
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Claude enrollment registry {target} must be a JSON object")
+    emails = data.get("emails")
+    if not isinstance(emails, dict):
+        raise ValueError(f"Claude enrollment registry {target} missing 'emails' object")
+    directories = data.get("directories", [])
+    if not isinstance(directories, list) or not all(isinstance(d, str) and d for d in directories):
+        raise ValueError(f"Claude enrollment registry {target} has invalid 'directories' list")
+    scopes = data.get("scopes", {})
+    if not isinstance(scopes, dict):
+        raise ValueError(f"Claude enrollment registry {target} has invalid 'scopes' object")
+    folders = data.get("folders", {})
+    if not isinstance(folders, dict):
+        raise ValueError(f"Claude enrollment registry {target} has invalid 'folders' object")
+    return {
+        "emails": dict(emails),
+        "directories": list(directories),
+        "scopes": dict(scopes),
+        "folders": dict(folders),
+    }
 
 
-def same_account(left, right):
-    return all(left.get(k) == right.get(k) for k in ('config_dir', 'identity', 'epoch'))
+def enrolled_entries(registry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return enrolled accounts in enrollment order from a validated registry."""
+    emails = registry.get("emails") or {}
+    scopes = registry.get("scopes") or {}
+    folders = registry.get("folders") or {}
+    out: list[dict[str, Any]] = []
+    for label, email in emails.items():
+        if not valid_label(label) or not isinstance(email, str) or not email.strip():
+            raise ValueError(f"invalid enrolled entry {label!r}: {email!r}")
+        raw_folder = folders.get(label)
+        config_dir = DEFAULT_CONFIG_DIR_TOKEN if raw_folder in (None, "", DEFAULT_CONFIG_DIR_TOKEN) else str(raw_folder)
+        out.append(
+            {
+                "label": label,
+                "email": email,
+                "identity": email_identity(email),
+                "config_dir": config_dir,
+                "scope": scopes.get(label),
+            }
+        )
+    return out
 
 
-def selection_truth(old, destination, operation_id, target_epoch):
-    """Classify actual persisted/native truth, never the writer's exception position."""
-    actual = selector_snapshot()
-    if (actual['present'] == old['present'] and actual['value'] == old['value']
-            and same_account(actual['account'], old['account'])):
-        return 'old', actual
-    value = actual['value']
-    if (destination is not None and actual['present'] and value.get('operation_id') == operation_id
-            and value.get('epoch') == target_epoch
-            and all(value.get(k) == destination.get(k) for k in ('label', 'config_dir', 'identity'))
-            and same_account(actual['account'], {**destination, 'epoch': target_epoch})):
-        return 'destination', actual
-    return 'other', actual
+def is_default_config_dir(config_dir: Any) -> bool:
+    return config_dir is None or config_dir == DEFAULT_CONFIG_DIR_TOKEN
 
 
-def credentials_path(account=None):
-    account = selected_account() if account is None else account
-    return Path(account.get('config_dir') or (Path.home() / '.claude')) / '.credentials.json'
+def credentials_path(account: Mapping[str, Any]) -> Path:
+    """Return `.credentials.json` for an explicit admitted account mapping (never falling back to any selector)."""
+    if not isinstance(account, Mapping):
+        raise ValueError("credentials_path requires an explicit account mapping")
+    cfg = account.get("config_dir")
+    base = Path.home() / ".claude" if is_default_config_dir(cfg) else Path(str(cfg))
+    return base / ".credentials.json"
 
 
-def account_environment(env, account):
-    """Apply the deliberate selection only AFTER launch sanitization."""
-    env = dict(env)
-    env.pop('CLAUDE_CONFIG_DIR', None)
-    if account.get('config_dir'):
-        env['CLAUDE_CONFIG_DIR'] = str(account['config_dir'])
-    return env
+def account_environment(env: Mapping[str, str], account: Mapping[str, Any]) -> dict[str, str]:
+    """Apply the deliberate login folder AFTER launch sanitization (`default`/None leaves CLAUDE_CONFIG_DIR unset)."""
+    out = dict(env)
+    out.pop("CLAUDE_CONFIG_DIR", None)
+    cfg = account.get("config_dir")
+    if not is_default_config_dir(cfg):
+        out["CLAUDE_CONFIG_DIR"] = str(cfg)
+    return out
 
 
-def _folder_identity(config_dir, registry):
-    state = Path(config_dir) / '.claude.json' if config_dir else Path.home() / '.claude.json'
-    native = _read(state).get('oauthAccount') or {}
-    email = str(native.get('emailAddress') or '').casefold()
-    key = native.get('accountUuid') or email
-    credential = Path(config_dir or Path.home() / '.claude') / '.credentials.json'
-    try:
-        login_at = credential.stat().st_mtime
-    except FileNotFoundError:
-        login_at = 0
-    # No token or token hash enters records. Unknown native identity stays folder-specific.
-    identity = hashlib.sha256(str(key or ('folder:' + str(credential.parent))).encode()).hexdigest()[:24]
-    label = next((label for label, expected in registry.get('emails', {}).items()
-                  if email and email == expected.casefold()), 'default' if config_dir is None else 'unmapped')
-    return {'label': label, 'config_dir': str(config_dir) if config_dir else None,
-            'identity': identity, 'email': email or None, 'login_at': login_at}
-
-
-def _launch_folder_identity(directory, registry, retained):
-    """Resolve routing from native local metadata, or an already authorized folder with no native email."""
-    try:
-        row = _folder_identity(directory, registry)
-    except (OSError, ValueError, TypeError, AttributeError):
-        # Missing/unreadable identity isn't a different native identity. Never infer
-        # the canonical account from other labels or follow an unregistered path.
-        row = {'label': 'default' if directory is None else 'unmapped', 'config_dir': directory,
-               'identity': None, 'email': None, 'login_at': 0}
-    if row['email'] or (directory is not None and directory not in registry.get('directories', ())):
-        return row
-    labels = registry.get('emails', {})
-    label = retained.get('label')
-    if retained.get('config_dir') == directory and label in labels:
-        return {**row, 'label': label, 'identity': retained.get('identity') or row['identity']}
-    if directory is not None:
-        label = next((name for name in labels if valid_label(name)
-                      and Path(directory) == Path.home() / ('.claude-' + name)), None)
-        if label:
-            return {**row, 'label': label}
-    return row
-
-
-# @beacon[
-#   id=opc@claude_account_labels,
-#   slice_labels=opc-basic,opc-claude-seats,
-#   kind=ast,
-#   comment=The enrolled label vocabulary comes from the existing email registry plus the default login's actual email mapping; an unlabelled default stays default rather than being guessed from another label.,
-# ]
-def account_labels(registry=None):
-    """Registry labels plus the native default login, without changing either record."""
-    registry = _read(registry_path()) if registry is None else registry
-    default = _folder_identity(None, registry)['label']
-    return list(dict.fromkeys([default, *registry.get('emails', {})]))
-
-
-# @beacon[
-#   id=opc@selected_claude_account,
-#   slice_labels=opc-basic,opc-claude-seats,
-#   kind=ast,
-#   comment=Read the secret-free selector. Ordinary callers use native folder identity; launch can retain an authorized label when monthly metadata is absent. An unset config directory still means the canonical native folder.,
-# ]
-def selected_account(*, for_launch=False):
-    registry, selector = _read(registry_path()), _read(selector_path())
-    directory = selector.get('config_dir')
-    account = (_launch_folder_identity(directory, registry, selector) if for_launch
-               else _folder_identity(directory, registry))
-    return {**account, 'epoch': selector.get('epoch', 0)}
-
-
-def max_plan(name):
-    """auth status / initialize subscriptionType names an enrolled Max/Ultra plan, via the shared provider table."""
+def max_plan(name: Any) -> bool:
+    """Whether auth status / initialize subscriptionType names an enrolled Max/Ultra plan."""
     from allocator_providers import is_claude_max_plan
+
     return is_claude_max_plan(name)
 
 
-def is_api_key_auth(auth):
-    """Whether auth status facts carry an API key (API billing), via the shared provider table."""
+def is_api_key_auth(auth: Any) -> bool:
+    """Whether auth status facts carry an API key (API billing)."""
     from allocator_providers import is_claude_api_key_auth
+
     return is_claude_api_key_auth(auth)
-
-
-def _expiry(value, *, millis=False):
-    try:
-        if millis and type(value) in (int, float) and value > 0:
-            return datetime.fromtimestamp(value / 1000, timezone.utc)
-        if isinstance(value, str):
-            date = datetime.fromisoformat(value.replace('Z', '+00:00'))
-            if date.tzinfo is not None:
-                return date.astimezone(timezone.utc) if date.year > 1 else None
-    except (ValueError, OverflowError, OSError):
-        pass
-    return None
-
-
-def _iso(date):
-    return date.isoformat().replace('+00:00', 'Z') if date is not None else None
-
-
-# @beacon[
-#   id=opc@claude_observe_login,
-#   slice_labels=opc-claude-seats,opc-claude-restart,
-#   kind=ast,
-#   comment=Observe the exact folder identity and refresh grant end without exporting tokens or hashing them. A precise grant end survives access refresh; without it only the unchanged file version binds. Missing and torn reads prove nothing; the annual lane has a separate revision owner.,
-# ]
-def observe_login(account, mode):
-    """Return (binding, expiry basis, grant end) without retaining the native credential document."""
-    if mode != STORED_OAUTH or 'config_dir' not in account:
-        return None, None, None
-    path = credentials_path(account)
-    try:
-        def version(stat):
-            return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-
-        with path.open('rb') as stream:
-            before = version(os.fstat(stream.fileno()))
-            oauth = json.load(stream).get('claudeAiOauth')
-        if not isinstance(oauth, dict) or before != version(path.stat()):
-            return None, None, None
-        date = _expiry(oauth.get('refreshTokenExpiresAt'), millis=True)
-        cleared = (oauth.get('accessToken') == oauth.get('refreshToken') == ''
-                   and type(oauth.get('expiresAt')) in (int, float) and oauth['expiresAt'] == 0)
-        basis = ('login_ended_time_limit' if oauth.get('loginEnded') == 'time_limit' else
-                 'credential_cleared' if cleared else None)
-        binding = None
-        if account.get('identity') and valid_label(account.get('label')):
-            if not same_login_folder(account):
-                return None, None, None
-            if before != version(path.stat()):
-                return None, None, None
-            if date or basis or oauth.get('accessToken') or oauth.get('refreshToken'):
-                revision = ('grant:' + _iso(date) if date else
-                            'file:' + hashlib.sha256(json.dumps(before).encode()).hexdigest())
-                binding = {**{k: account[k] for k in ('label', 'identity', 'config_dir')},
-                           'mode': mode, 'revision': revision}
-        return binding, basis, date
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None, None, None
-
-
-def same_login_folder(account):
-    current = _folder_identity(account['config_dir'], _read(registry_path()))
-    return all(current[k] == account[k] for k in ('label', 'identity', 'config_dir'))
-
-
-def login_expiry_key(binding):
-    """One key per grant; an annual revision stays retired across native folder or identity changes."""
-    if binding.get('mode') == ANNUAL_OAUTH:
-        binding = {key: binding[key] for key in ('mode', 'label', 'revision')}
-    return 'login-expiry:' + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
-
-
-def known_login_expiry(binding, *, db=None, root=None):
-    """Read the committed grant fact, including pre-revision-key annual failures; never contact the host."""
-    if not binding:
-        return None
-    key = login_expiry_key(binding)
-    sql = 'SELECT value FROM meta WHERE key=?'
-    try:
-        def read(con):
-            row = con.execute(sql, (key,)).fetchone()
-            if row or binding.get('mode') != ANNUAL_OAUTH:
-                return row
-            # Before annual keys were revision-scoped, the hash also included native
-            # folder/identity evidence. Recover its exact binding from the existing
-            # recovery journal, then require the matching committed meta fact.
-            legacy = con.execute("""SELECT json_extract(body, '$.expiry.binding') FROM recoveries
-                WHERE json_extract(body, '$.expiry.binding.mode')=?
-                  AND json_extract(body, '$.expiry.binding.label')=?
-                  AND json_extract(body, '$.expiry.binding.revision')=?""",
-                (ANNUAL_OAUTH, binding['label'], binding['revision']))
-            for (raw,) in legacy:
-                old_key = 'login-expiry:' + hashlib.sha256(
-                    json.dumps(json.loads(raw), sort_keys=True).encode()).hexdigest()
-                row = con.execute(sql, (old_key,)).fetchone()
-                if row and row[0] == ANNUAL_AUTH_FAILED:
-                    return row
-            return None
-
-        if db is None:
-            path = (Path(root) if root is not None else selector_path().parent / 'claude-headless') / 'host.sqlite3'
-            with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as con:
-                row = read(con)
-        else:
-            row = read(db)
-        return row[0] if row and row[0] in EXPIRY_BASES.get(binding['mode'], ()) else None
-    except (OSError, sqlite3.Error, ValueError):
-        return None
-
-
-# @beacon[
-#   id=opc@claude_login_health,
-#   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
-#   kind=ast,
-#   comment=Projects native sign-in state and its early and late edges. Warns three days before the unchanged earliest cutoff. A native clear or retained expiry applies only to its matching stored login. Unknown expiry stays nonblocking.,
-# ]
-def login_health(account, auth, *, now=None, expiry_lookup=known_login_expiry):
-    """Secret-free sign-in state with a three-day warning lead; an unreadable deadline is not a sign-out."""
-    date = _expiry(auth.get('loginExpiresAt'))
-    logged_in = auth.get('loggedIn')
-    logged_in = logged_in if type(logged_in) is bool else None
-    method = auth.get('authMethod')
-    method = method if method in ('claude.ai', 'none', 'api_key', 'oauth_token', 'api_key_helper', 'third_party') else None
-    binding, native_end, grant = (observe_login(account, STORED_OAUTH) if method in (None, 'claude.ai', 'none')
-                                  else (None, None, None))
-    date = date or grant
-    if native_end == 'credential_cleared' or (native_end and logged_in is not True):
-        logged_in = False
-    retained = expiry_lookup(binding) if binding else None
-    now = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
-    start = date - SIGN_IN_WINDOW if date is not None else None
-    earliest, latest = _iso(start), _iso(date)
-    window = f'earliest cutoff {earliest}, ends by {latest}' if earliest else 'deadline unknown'
-    if logged_in is False:
-        state, usable, detail = 'signed_out', False, f'signed out; renew now ({window})'
-    elif retained or native_end:
-        state, usable, detail = 'expired', False, f'native sign-in ended; renew now ({window})'
-    elif start is None:
-        state, usable, detail = 'unknown', None, 'sign-in deadline unknown'
-    elif now >= date:
-        state, usable, detail = 'expired', False, f'sign-in cutoff has passed ({window}); renew now'
-    elif now >= start:
-        state, usable, detail = 'end_window', False, f'inside the sign-in end window ({window}); renew now'
-    elif now >= start - LOGIN_LEAD:
-        state, usable, detail = 'expiring', True if logged_in else None, f'renew before {earliest} (ends by {latest})'
-    elif logged_in is None:
-        state, usable, detail = 'unknown', None, f'sign-in state unknown ({window})'
-    else:
-        state, usable, detail = 'ready', True, f'sign-in ends between {earliest} and {latest}'
-    label = account.get('label') or 'default'
-    message = f'Claude {label}: {detail}'
-    warning = None if state == 'ready' else f'{message}. Steps: {LOGIN_RUNBOOK}'
-    return {'label': label, 'logged_in': logged_in, 'auth_method': method, 'state': state, 'usable_for_new_work': usable,
-            'window_start_at': earliest, 'expires_at': latest, 'message': message, 'warning': warning,
-            'runbook_url': LOGIN_RUNBOOK, **({'expiry_basis': retained or native_end} if retained or native_end else {})}
 
 
 # @beacon[
 #   id=opc@native_claude_auth_status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Read native auth status in exactly one folder, returning only known account fields and a parsed sign-in end. Unset the default directory variable and never relay CLI diagnostics.,
+#   comment=Read native claude auth status --json in one explicit folder (default unsets CLAUDE_CONFIG_DIR) with zero timeout cap, returning whitelisted fields including verbatim ISO-8601 loginExpiresAt or None.,
 # ]
-def auth_status(config_dir=None):
-    """Native status; return a whitelist only, never raw CLI diagnostics or credentials."""
+def auth_status(config_dir: str | None = None, *, runner: Callable[..., Any] | None = None) -> dict[str, Any]:
+    """Read `claude auth status --json` for one folder; returns whitelisted fields including verbatim loginExpiresAt."""
     from .launch import CLI, sanitize_environment
-    env = account_environment(sanitize_environment(dict(os.environ))[0], {'config_dir': config_dir})
-    result = subprocess.run([CLI, 'auth', 'status', '--json'], env=env,
-                            capture_output=True, text=True, timeout=30)
+
+    env = account_environment(sanitize_environment(dict(os.environ))[0], {"config_dir": config_dir})
+    run = subprocess.run if runner is None else runner
+    result = run([CLI, "auth", "status", "--json"], env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ValueError(f"native auth status exited {result.returncode}; run claude auth status in the terminal")
     try:
         raw = json.loads(result.stdout)
-        answer = {key: raw.get(key) for key in ('loggedIn', 'authMethod', 'apiProvider',
-                                               'email', 'accountId', 'subscriptionType')}
+        if not isinstance(raw, dict):
+            raise TypeError("not a dict")
+        answer = {
+            key: raw.get(key)
+            for key in ("loggedIn", "authMethod", "apiProvider", "email", "accountId", "subscriptionType")
+        }
     except (ValueError, TypeError, AttributeError):
-        raise ValueError('native auth status unavailable; run claude auth status in the terminal') from None
-    answer['loginExpiresAt'] = _iso(_expiry(raw.get('loginExpiresAt')))
+        raise ValueError("native auth status returned invalid JSON; run claude auth status in the terminal") from None
+    answer["loginExpiresAt"] = _format_iso_utc(parse_iso_utc(raw.get("loginExpiresAt")))
     return answer
+
+
+def validate_engine_auth(status: Mapping[str, Any], *, expected_identity: str | None = None) -> tuple[bool, str | None, str | None]:
+    """Verify §3.7 item 2(a) engine auth report fields. Returns (ok, identity, failure_reason)."""
+    if not isinstance(status, Mapping):
+        return False, None, "engine auth report is not an object"
+    if status.get("loggedIn") is not True:
+        return False, None, "logged_out"
+    if status.get("authMethod") != "claude.ai":
+        return False, None, f"unsupported_auth_method:{status.get('authMethod')!r}"
+    if status.get("apiProvider") != "firstParty":
+        return False, None, f"unsupported_api_provider:{status.get('apiProvider')!r}"
+    if not max_plan(status.get("subscriptionType")):
+        return False, None, f"not_max:{status.get('subscriptionType')!r}"
+    email = status.get("email")
+    if not isinstance(email, str) or not email.strip():
+        return False, None, "the login folder reports no account"
+    ident = email_identity(email)
+    if expected_identity is not None and ident != expected_identity:
+        return False, ident, "wrong_account"
+    return True, ident, None
+
+
+def read_stored_token(config_dir: str | None) -> str:
+    """Read a folder's stored OAuth accessToken ONCE into memory without renewing, copying, or logging it."""
+    path = credentials_path({"config_dir": config_dir})
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    oauth = raw.get("claudeAiOauth") if isinstance(raw, dict) else None
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError(f"{path}: missing claudeAiOauth.accessToken")
+    return token
+
+
+def _http_get_json(url: str, headers: Mapping[str, str]) -> tuple[int, Any]:
+    """Perform one uncached HTTPS GET returning (status, parsed_json_or_None)."""
+    req = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            body = resp.read()
+            status = int(resp.status)
+    except urllib.error.HTTPError as err:
+        body = err.read()
+        status = int(err.code)
+    if not body:
+        return status, None
+    try:
+        return status, json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return status, None
+
+
+def _oauth_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "anthropic-beta": ANTHROPIC_OAUTH_BETA,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "claude-code/2.1",
+    }
+
+
+def read_provider_profile(
+    config_dir: str | None,
+    *,
+    token: str | None = None,
+    fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read `GET /api/oauth/profile` once with the folder's stored token bytes (never storing or returning token)."""
+    getter = _http_get_json if fetch is None else fetch
+    try:
+        tok = read_stored_token(config_dir) if token is None else token
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "auth_refused": False, "status_code": None, "error": f"credential_unreadable: {exc}"}
+    try:
+        status_code, payload = getter(CLAUDE_PROFILE_URL, _oauth_headers(tok))
+    except Exception as exc:
+        return {"ok": False, "auth_refused": False, "status_code": None, "error": f"profile_fetch_error: {type(exc).__name__}"}
+    if status_code in (401, 403):
+        return {"ok": False, "auth_refused": True, "status_code": status_code, "error": f"profile HTTP {status_code}"}
+    if status_code != 200 or not isinstance(payload, dict):
+        return {"ok": False, "auth_refused": False, "status_code": status_code, "error": f"profile HTTP {status_code}"}
+    try:
+        scope = parse_scope(payload)
+    except ValueError as exc:
+        return {"ok": False, "auth_refused": False, "status_code": status_code, "error": str(exc), "profile": payload}
+    acct = payload.get("account") if isinstance(payload.get("account"), Mapping) else {}
+    email = acct.get("email") if isinstance(acct.get("email"), str) and acct.get("email").strip() else None
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "status_code": status_code,
+        "scope": scope,
+        "email": email,
+        "identity": email_identity(email) if email else None,
+        "profile": payload,
+    }
+
+
+# @beacon[
+#   id=opc@read_bound_usage_and_profile,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Read a login folder's stored OAuth token ONCE into memory and send those exact same bytes to both GET /api/oauth/profile and GET /api/oauth/usage without caching, renewal, or token retention (Design §3.7 item 2).,
+# ]
+def read_bound_usage_and_profile(
+    config_dir: str | None,
+    *,
+    fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read stored token once into memory and fetch BOTH `/api/oauth/profile` and `/api/oauth/usage` with it."""
+    getter = _http_get_json if fetch is None else fetch
+    try:
+        tok = read_stored_token(config_dir)
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "auth_refused": False,
+            "profile_ok": False,
+            "usage_ok": False,
+            "scope": None,
+            "profile_email": None,
+            "profile_identity": None,
+            "usage": None,
+            "profile_error": f"credential_unreadable: {exc}",
+            "usage_error": f"credential_unreadable: {exc}",
+        }
+
+    headers = _oauth_headers(tok)
+    # 1. Profile read on exact same token bytes
+    prof = read_provider_profile(config_dir, token=tok, fetch=getter)
+    # 2. Usage read on exact same token bytes
+    usage_status: int | None = None
+    usage_payload: Any = None
+    usage_error: str | None = None
+    usage_auth_refused = False
+    try:
+        usage_status, usage_payload = getter(CLAUDE_USAGE_URL, headers)
+        if usage_status in (401, 403):
+            usage_auth_refused = True
+            usage_error = f"usage HTTP {usage_status}"
+        elif usage_status != 200 or not isinstance(usage_payload, dict):
+            usage_error = f"usage HTTP {usage_status}"
+    except Exception as exc:
+        usage_error = f"usage_fetch_error: {type(exc).__name__}"
+
+    auth_refused = bool(prof.get("auth_refused") or usage_auth_refused)
+    return {
+        "ok": bool(prof.get("ok") and usage_error is None),
+        "auth_refused": auth_refused,
+        "profile_ok": bool(prof.get("ok")),
+        "usage_ok": usage_error is None,
+        "profile_status": prof.get("status_code"),
+        "usage_status": usage_status,
+        "scope": prof.get("scope"),
+        "profile_email": prof.get("email"),
+        "profile_identity": prof.get("identity"),
+        "profile": prof.get("profile"),
+        "usage": usage_payload if usage_error is None else None,
+        "profile_error": None if prof.get("ok") else prof.get("error"),
+        "usage_error": usage_error,
+    }
+
+
+def _extract_utilization(value: Any) -> float | None:
+    """Normalize a provider utilization field (either 0..100 percent or 0..1 fraction) into [0.0, 1.0+]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return fval / 100.0 if fval > 1.0 else fval
+
+
+def parse_usage_metrics(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Parse `/api/oauth/usage` into normalized seven-day utilization, max window utilization, and extra_usage."""
+    if not isinstance(usage, Mapping):
+        return None
+
+    seven_day_util: float | None = None
+    window_utils: list[float] = []
+
+    # Shape A: {"seven_day": {"utilization": ...}, "five_hour": {"utilization": ...}, ...}
+    sd = usage.get("seven_day")
+    if isinstance(sd, Mapping) and "utilization" in sd:
+        u = _extract_utilization(sd.get("utilization"))
+        if u is None:
+            return None
+        seven_day_util = u
+        window_utils.append(u)
+    for key, block in usage.items():
+        if key in ("extra_usage", "spend", "cedar_ember", "limits", "weekly_scoped_shares", "seven_day"):
+            continue
+        if isinstance(block, Mapping) and "utilization" in block and block.get("utilization") is not None:
+            u = _extract_utilization(block.get("utilization"))
+            if u is None:
+                return None
+            window_utils.append(u)
+
+    # Shape B: {"limits": [{"kind": "weekly_all"|"five_hour"|..., "percent": ...}]}
+    limits = usage.get("limits")
+    if isinstance(limits, list):
+        for lim in limits:
+            if not isinstance(lim, Mapping):
+                continue
+            pct = lim.get("percent")
+            if pct is None:
+                continue
+            if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(float(pct)) or float(pct) < 0:
+                return None
+            u = float(pct) / 100.0
+            window_utils.append(u)
+            if lim.get("kind") == "weekly_all":
+                seven_day_util = u
+
+    if seven_day_util is None:
+        return None
+
+    raw_extra = usage.get("extra_usage")
+    extra_block = raw_extra if isinstance(raw_extra, Mapping) else {}
+    is_enabled = extra_block.get("is_enabled") is True
+    disabled_reason = extra_block.get("disabled_reason")
+    user_disabled = extra_block.get("user_disabled") is True
+    spend_limit_reached = extra_block.get("spend_limit_reached") is True
+    monthly_limit = extra_block.get("monthly_limit")
+    used_credits = extra_block.get("used_credits")
+    if monthly_limit is not None and (isinstance(monthly_limit, bool) or not isinstance(monthly_limit, (int, float))):
+        monthly_limit = None
+    if used_credits is not None and (isinstance(used_credits, bool) or not isinstance(used_credits, (int, float))):
+        used_credits = None
+
+    extra_room = (
+        is_enabled
+        and not disabled_reason
+        and not user_disabled
+        and not spend_limit_reached
+        and (monthly_limit is None or (used_credits is not None and float(used_credits) < float(monthly_limit)))
+    )
+
+    return {
+        "seven_day_utilization": seven_day_util,
+        "max_window_utilization": max(window_utils) if window_utils else seven_day_util,
+        "extra_usage_room": extra_room,
+        "extra_usage": {
+            "is_enabled": is_enabled,
+            "disabled_reason": disabled_reason,
+            "user_disabled": user_disabled,
+            "spend_limit_reached": spend_limit_reached,
+            "monthly_limit": monthly_limit,
+            "used_credits": used_credits,
+        },
+    }
+
+
+# @beacon[
+#   id=opc@evaluate_claude_admission,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Pure §3.7 D5 admission evaluator over preflight facts: enforces annual refusal, account/scope mismatch refusal on every act (follow-up included), bound-only quota evaluation (subscription_room vs extra_usage_room), held-row subscription-room-only precedence, and follow-up warning vs exhaustion refusal.,
+# ]
+def evaluate_admission_result(
+    preflight: Mapping[str, Any],
+    *,
+    seven_day_limit: float,
+    follow_up: bool = False,
+    held_row: bool = False,
+) -> dict[str, Any]:
+    """Evaluate §3.7 *The rule* on bound preflight facts. Returns `{admitted, code, reason, warning, ...}`."""
+    if not isinstance(preflight, Mapping):
+        return {
+            "admitted": False,
+            "code": "login_not_admitted",
+            "reason": "missing F1 preflight facts",
+            "warning": None,
+            "subscription_room": None,
+            "extra_usage_room": None,
+        }
+
+    if preflight.get("annual") is True:
+        return {
+            "admitted": False,
+            "code": "annual_login_refused",
+            "reason": "an annual credential admits no Claude start",
+            "warning": None,
+            "subscription_room": False,
+            "extra_usage_room": False,
+        }
+
+    # Check admitted login identity & scope presence
+    label = preflight.get("label") or preflight.get("login_label") or "unknown"
+    admitted_identity = preflight.get("login") if preflight.get("login") is not None else preflight.get("identity")
+    admitted_dir = preflight.get("login_dir") if preflight.get("login_dir") is not None else preflight.get("config_dir")
+    admitted_scope = preflight.get("login_scope") if preflight.get("login_scope") is not None else preflight.get("scope")
+    if not admitted_identity or not admitted_dir or not admitted_scope:
+        return {
+            "admitted": False,
+            "code": "login_not_admitted",
+            "reason": f"Claude start for {label!r} lacks admitted login identity, config_dir, or scope",
+            "warning": None,
+            "subscription_room": None,
+            "extra_usage_room": None,
+        }
+
+    # Failure Kind 1: run's account is unknown or another (refuses EVERY act, follow-up included!).
+    if preflight.get("engine_auth_error"):
+        return {
+            "admitted": False,
+            "code": "account_unknown_or_mismatch",
+            "reason": f"login {label}: {preflight['engine_auth_error']}",
+            "warning": None,
+            "subscription_room": None,
+            "extra_usage_room": None,
+        }
+    engine_auth = preflight.get("engine_auth")
+    if isinstance(engine_auth, Mapping):
+        ok, _, fail_reason = validate_engine_auth(engine_auth, expected_identity=str(admitted_identity))
+        if not ok:
+            return {
+                "admitted": False,
+                "code": "account_unknown_or_mismatch",
+                "reason": f"login {label}: engine auth check failed ({fail_reason})",
+                "warning": None,
+                "subscription_room": None,
+                "extra_usage_room": None,
+            }
+
+    observed_scope = preflight.get("observed_scope")
+    if observed_scope is None and isinstance(preflight.get("bound"), Mapping):
+        observed_scope = preflight["bound"].get("scope")
+    if observed_scope is not None and observed_scope != admitted_scope:
+        return {
+            "admitted": False,
+            "code": "scope_mismatch",
+            "reason": (
+                f"the quota answer's sign-in holds another account or organization: "
+                f"observed {observed_scope!r} != admitted {admitted_scope!r}"
+            ),
+            "warning": None,
+            "subscription_room": False,
+            "extra_usage_room": False,
+            "details": {"observed_scope": observed_scope, "admitted_scope": admitted_scope},
+        }
+
+    # Failure Kind 2: quota not known (profile failed/missing scope OR usage failed/incomplete).
+    bound = preflight.get("bound") if isinstance(preflight.get("bound"), Mapping) else None
+    profile_ok = bool(preflight.get("profile_ok", bound.get("profile_ok") if bound else observed_scope == admitted_scope))
+    usage_payload = preflight.get("usage") if "usage" in preflight else (bound.get("usage") if bound else None)
+    auth_refused = bool(preflight.get("auth_refused", bound.get("auth_refused") if bound else False))
+    if auth_refused:
+        return {
+            "admitted": False,
+            "code": "provider_auth_refused",
+            "reason": f"login {label}: provider refused sign-in (HTTP 401/403)",
+            "warning": None,
+            "subscription_room": False,
+            "extra_usage_room": False,
+        }
+
+    metrics = parse_usage_metrics(usage_payload) if (profile_ok and observed_scope == admitted_scope) else None
+    if not profile_ok or observed_scope != admitted_scope or metrics is None:
+        if follow_up and not held_row:
+            return {
+                "admitted": True,
+                "code": "ok_with_warning",
+                "reason": "follow-up admitted with quota not known",
+                "warning": f"login {label}: quota is not known (unbound or unreadable provider answer); follow-up admitted",
+                "subscription_room": None,
+                "extra_usage_room": None,
+            }
+        return {
+            "admitted": False,
+            "code": "quota_not_known",
+            "reason": f"login {label}: quota is not known (profile or usage read failed or incomplete)",
+            "warning": None,
+            "subscription_room": None,
+            "extra_usage_room": None,
+        }
+
+    # Failure Kind 3: bound complete usage evaluated under D5.
+    sd_util = metrics["seven_day_utilization"]
+    max_util = metrics["max_window_utilization"]
+    sub_room = (sd_util < seven_day_limit) and (max_util < 1.0)
+    extra_room = bool(metrics["extra_usage_room"])
+
+    # Held cast row (e.g. RESEARCH.explain) takes precedence over follow-up rule: subscription room ONLY.
+    if held_row:
+        if sub_room:
+            return {
+                "admitted": True,
+                "code": "ok",
+                "reason": "subscription room available for held row",
+                "warning": None,
+                "subscription_room": True,
+                "extra_usage_room": extra_room,
+                "seven_day_utilization": sd_util,
+            }
+        return {
+            "admitted": False,
+            "code": "quota_exhausted",
+            "reason": (
+                f"login {label}: held row requires subscription room "
+                f"(seven_day={sd_util:.1%}, limit={seven_day_limit:.0%}, max_window={max_util:.1%})"
+            ),
+            "warning": None,
+            "subscription_room": False,
+            "extra_usage_room": extra_room,
+            "details": {"label": label, "seven_day_utilization": sd_util, "limit": seven_day_limit},
+        }
+
+    # Ordinary follow-up: warns on weekly quota; refuses ONLY on established exhaustion (neither sub nor extra).
+    if follow_up:
+        if sub_room:
+            return {
+                "admitted": True,
+                "code": "ok",
+                "reason": "subscription room available",
+                "warning": None,
+                "subscription_room": True,
+                "extra_usage_room": extra_room,
+                "seven_day_utilization": sd_util,
+            }
+        if extra_room:
+            return {
+                "admitted": True,
+                "code": "ok_with_warning",
+                "reason": "follow-up admitted on extra usage",
+                "warning": f"login {label}: seven_day={sd_util:.1%} >= {seven_day_limit:.0%}; follow-up admitted on extra usage",
+                "subscription_room": False,
+                "extra_usage_room": True,
+                "seven_day_utilization": sd_util,
+            }
+        return {
+            "admitted": False,
+            "code": "quota_exhausted",
+            "reason": (
+                f"login {label}: established exhaustion on follow-up "
+                f"(seven_day={sd_util:.1%}, extra_usage unavailable)"
+            ),
+            "warning": None,
+            "subscription_room": False,
+            "extra_usage_room": False,
+            "details": {"label": label, "seven_day_utilization": sd_util, "limit": seven_day_limit},
+        }
+
+    # New seat: subscription room OR extra usage room.
+    if sub_room or extra_room:
+        return {
+            "admitted": True,
+            "code": "ok",
+            "reason": "subscription room available" if sub_room else "extra usage room available",
+            "warning": None,
+            "subscription_room": sub_room,
+            "extra_usage_room": extra_room,
+            "seven_day_utilization": sd_util,
+        }
+    return {
+        "admitted": False,
+        "code": "quota_exhausted",
+        "reason": (
+            f"login {label}: no subscription room (seven_day={sd_util:.1%}, limit={seven_day_limit:.0%}) "
+            "and extra usage unavailable"
+        ),
+        "warning": None,
+        "subscription_room": False,
+        "extra_usage_room": False,
+        "details": {"label": label, "seven_day_utilization": sd_util, "limit": seven_day_limit},
+    }
+
+
+def _read_login_preflight_candidate(
+    *,
+    label: str,
+    config_dir: Any,
+    identity: str,
+    scope: str,
+    role: str,
+    read_auth: Callable[[str | None], dict[str, Any]],
+    read_bound: Callable[[str | None], dict[str, Any]],
+    config_path: str | os.PathLike[str] | None,
+) -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
+    """Read engine auth + single-token bound profile/usage once for one candidate login folder."""
+    dir_arg = None if is_default_config_dir(config_dir) else str(config_dir)
+    login_dir = DEFAULT_CONFIG_DIR_TOKEN if is_default_config_dir(config_dir) else str(config_dir)
+
+    engine_auth: dict[str, Any] | None = None
+    engine_auth_error: str | None = None
+    auth_ok = False
+    auth_fail_reason: str | None = None
+    try:
+        raw_auth = read_auth(dir_arg)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        engine_auth_error = str(exc) or type(exc).__name__
+        auth_fail_reason = engine_auth_error
+    else:
+        auth_ok, _, auth_fail_reason = validate_engine_auth(raw_auth, expected_identity=identity)
+        if isinstance(raw_auth, Mapping):
+            engine_auth = dict(raw_auth)
+        else:
+            engine_auth_error = auth_fail_reason or "engine auth report is not an object"
+
+    bound: dict[str, Any] | None = None
+    if auth_ok:
+        try:
+            raw_bound = read_bound(dir_arg)
+            bound = dict(raw_bound) if isinstance(raw_bound, Mapping) else None
+        except (OSError, ValueError) as exc:
+            err_msg = str(exc) or type(exc).__name__
+            bound = {
+                "ok": False,
+                "auth_refused": False,
+                "profile_ok": False,
+                "usage_ok": False,
+                "scope": None,
+                "usage": None,
+                "profile_error": err_msg,
+                "usage_error": err_msg,
+            }
+
+    observed_scope = bound.get("scope") if isinstance(bound, Mapping) else None
+    profile_ok = bool(bound.get("profile_ok")) if isinstance(bound, Mapping) else False
+    usage_payload = bound.get("usage") if isinstance(bound, Mapping) else None
+    auth_refused = bool(bound.get("auth_refused")) if isinstance(bound, Mapping) else False
+
+    preflight: dict[str, Any] = {
+        "label": label,
+        "login": identity,
+        "login_dir": login_dir,
+        "login_scope": scope,
+        "engine_auth": engine_auth,
+        "engine_auth_error": engine_auth_error,
+        "bound": bound,
+        "observed_scope": observed_scope,
+        "profile_ok": profile_ok,
+        "usage": usage_payload,
+        "auth_refused": auth_refused,
+    }
+    if config_path is not None:
+        preflight["config_path"] = str(config_path)
+
+    if role in ("manager", "Manager", "manager_sub"):
+        if engine_auth_error is not None:
+            preflight["account_mismatch"] = f"login {label}: {engine_auth_error}"
+        elif not auth_ok:
+            preflight["account_mismatch"] = f"login {label}: engine auth check failed ({auth_fail_reason})"
+        if observed_scope is not None and observed_scope != scope:
+            preflight["scope_mismatch"] = (
+                f"the quota answer's sign-in holds another account or organization: "
+                f"observed {observed_scope!r} != admitted {scope!r}"
+            )
+
+    account: dict[str, Any] = {
+        "label": label,
+        "config_dir": login_dir,
+        "identity": identity,
+        "scope": scope,
+    }
+    return preflight, account, auth_ok, auth_fail_reason
+
+
+# @beacon[
+#   id=opc@prepare_claude_preflight,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Single host-side F1 preflight builder for Claude launch/fork/resume strictly outside SQLite: reads Room.login_selection() once, runs claude auth status + one-read bound profile/usage (at most 2 reads on fork fallback, reusing when selected==parent), enforces §3.7 fork subscription-room affinity (one-path model normalization via native_model_arg with explicit parent_login_not_kept when refused or mismatched), sets Manager account/scope mismatch flags, and returns (preflight, account, parent_login_not_kept).,
+# ]
+def prepare_claude_preflight(
+    engine_store: Any,
+    *,
+    mode: str,
+    role: str,
+    canonical_model: str,
+    base_session: Mapping[str, Any] | None = None,
+    expect_login: str | None = None,
+    is_fork_session: bool = False,
+    auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    bound_usage_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Compute F1 bound-login & quota preflight once for a Claude host start act strictly outside SQLite."""
+    if mode not in ("launch", "fork", "resume"):
+        raise ValueError(f"unsupported Claude preflight mode: {mode!r}")
+
+    from engine.room import Room
+
+    read_auth = auth_status if auth_reader is None else auth_reader
+    read_bound = read_bound_usage_and_profile if bound_usage_reader is None else bound_usage_reader
+
+    sel_ans = Room(engine_store).login_selection()
+    raw_sel = sel_ans.get("data") if sel_ans.get("ok") else None
+    selected: Mapping[str, Any] | None = raw_sel if isinstance(raw_sel, Mapping) else None
+
+    use_affinity = (mode == "fork") or (mode == "resume" and is_fork_session and expect_login is None)
+    if not use_affinity:
+        if selected is None:
+            raise StateRefused("no_claude_login_selected", "no Claude login is selected")
+        sel_label = str(selected["label"])
+        sel_dir = (
+            DEFAULT_CONFIG_DIR_TOKEN
+            if is_default_config_dir(selected.get("config_dir"))
+            else str(selected["config_dir"])
+        )
+        sel_identity = str(selected["identity"])
+        sel_scope = str(selected["scope"])
+        preflight, account, _, _ = _read_login_preflight_candidate(
+            label=sel_label,
+            config_dir=sel_dir,
+            identity=sel_identity,
+            scope=sel_scope,
+            role=role,
+            read_auth=read_auth,
+            read_bound=read_bound,
+            config_path=config_path,
+        )
+        return preflight, account, None
+
+    # Fork / fork-resume affinity (§3.7 item 2(a)): keep parent login ONLY on subscription room.
+    parent_pre: dict[str, Any] | None = None
+    parent_account: dict[str, Any] | None = None
+    parent_login: str | None = None
+    parent_login_dir: str | None = None
+    parent_login_scope: str | None = None
+    not_kept_why: str | None = None
+
+    raw_p_login = base_session.get("login") if isinstance(base_session, Mapping) else None
+    raw_p_dir = base_session.get("login_dir") if isinstance(base_session, Mapping) else None
+    raw_p_scope = base_session.get("login_scope") if isinstance(base_session, Mapping) else None
+    raw_p_model = base_session.get("model") if isinstance(base_session, Mapping) else None
+
+    if (
+        not isinstance(raw_p_login, str)
+        or not raw_p_login.strip()
+        or not isinstance(raw_p_dir, str)
+        or not raw_p_dir.strip()
+        or not isinstance(raw_p_scope, str)
+        or not raw_p_scope.strip()
+    ):
+        not_kept_why = "parent has no recorded login or scope"
+    elif not isinstance(raw_p_model, str) or not raw_p_model.strip():
+        not_kept_why = "parent has no confirmed model"
+    else:
+        import oc_backend
+        from . import controls
+
+        req_bare = oc_backend.native_model_arg("claude", canonical_model) if canonical_model else ""
+        try:
+            parent_bare = oc_backend.native_model_arg("claude", raw_p_model)
+        except oc_backend.SeatError as exc:
+            not_kept_why = f"parent model not known: {exc}"
+        else:
+            if controls.compare_model(req_bare, parent_bare) != "match":
+                not_kept_why = "different model"
+
+    if not_kept_why is None:
+        assert isinstance(raw_p_login, str) and isinstance(raw_p_dir, str) and isinstance(raw_p_scope, str)
+        parent_login = raw_p_login.strip()
+        parent_login_dir = (
+            DEFAULT_CONFIG_DIR_TOKEN if is_default_config_dir(raw_p_dir) else str(raw_p_dir)
+        )
+        parent_login_scope = raw_p_scope.strip()
+        sel_matches_parent = (
+            selected is not None
+            and str(selected["identity"]) == parent_login
+            and (
+                DEFAULT_CONFIG_DIR_TOKEN
+                if is_default_config_dir(selected.get("config_dir"))
+                else str(selected["config_dir"])
+            )
+            == parent_login_dir
+            and str(selected["scope"]) == parent_login_scope
+        )
+        parent_label = str(selected["label"]) if (sel_matches_parent and selected is not None) else "parent"
+        parent_pre, parent_account, p_auth_ok, p_auth_fail = _read_login_preflight_candidate(
+            label=parent_label,
+            config_dir=parent_login_dir,
+            identity=parent_login,
+            scope=parent_login_scope,
+            role=role,
+            read_auth=read_auth,
+            read_bound=read_bound,
+            config_path=config_path,
+        )
+        if parent_pre.get("engine_auth_error") is not None or not p_auth_ok:
+            fail_detail = parent_pre.get("engine_auth_error") or p_auth_fail or "unknown"
+            not_kept_why = f"parent login folder auth failed ({fail_detail})"
+        elif (
+            parent_pre.get("auth_refused")
+            or not parent_pre.get("profile_ok")
+            or parent_pre.get("observed_scope") != parent_login_scope
+        ):
+            not_kept_why = "parent profile scope mismatch or read failed"
+        else:
+            metrics = parse_usage_metrics(parent_pre.get("usage"))
+            if metrics is None:
+                not_kept_why = "parent quota read failed"
+            else:
+                from engine.login import fillers as login_fillers
+
+                seven_day_limit = login_fillers.read_config_fraction(
+                    "claude_quota_seven_day",
+                    config_path=config_path,
+                )
+                if (
+                    metrics["seven_day_utilization"] < seven_day_limit
+                    and metrics["max_window_utilization"] < 1.0
+                ):
+                    return parent_pre, parent_account, None
+                not_kept_why = "parent login has no subscription room"
+
+    if selected is None:
+        raise StateRefused(
+            "no_claude_login_selected",
+            f"no Claude login is selected (and parent login not kept: {not_kept_why})",
+        )
+    parent_login_not_kept = f"parent login not kept: {not_kept_why}"
+    sel_label = str(selected["label"])
+    sel_dir = (
+        DEFAULT_CONFIG_DIR_TOKEN
+        if is_default_config_dir(selected.get("config_dir"))
+        else str(selected["config_dir"])
+    )
+    sel_identity = str(selected["identity"])
+    sel_scope = str(selected["scope"])
+
+    if (
+        parent_pre is not None
+        and parent_account is not None
+        and sel_identity == parent_login
+        and sel_dir == parent_login_dir
+        and sel_scope == parent_login_scope
+    ):
+        reused_pre = dict(parent_pre)
+        reused_pre["label"] = sel_label
+        reused_account = dict(parent_account)
+        reused_account["label"] = sel_label
+        return reused_pre, reused_account, parent_login_not_kept
+
+    sel_pre, sel_account, _, _ = _read_login_preflight_candidate(
+        label=sel_label,
+        config_dir=sel_dir,
+        identity=sel_identity,
+        scope=sel_scope,
+        role=role,
+        read_auth=read_auth,
+        read_bound=read_bound,
+        config_path=config_path,
+    )
+    return sel_pre, sel_account, parent_login_not_kept
 
 
 # @beacon[
 #   id=opc@resolve_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Resolve the same enrolled folders with the default first. Stored OAuth callers verify native monthly Max auth; annual launch resolves registered routing without a working monthly auth probe and checks its own native route later.,
+#   comment=Resolve one enrolled Claude login label strictly from the enrollment registry, fresh claude auth status --json (verifying loggedIn/claude.ai/firstParty/Max/email), and bound GET /api/oauth/profile verifying account.email and enrolled scope (zero for_launch or reconstruction branches).,
 # ]
-def resolve_account(label, *, for_launch=False):
+def resolve_account(
+    label: str,
+    *,
+    registry_file: str | Path | None = None,
+    auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify an enrolled label's folder via fresh engine auth + bound provider profile (Design §3.8)."""
     if not valid_label(label):
-        raise ValueError('account label must contain only lowercase letters, digits or hyphens')
-    registry = _read(registry_path())
-    if for_launch and label in registry.get('emails', {}):
-        selector = _read(selector_path())
-        for directory in dict.fromkeys([None, *registry.get('directories', [])]):
-            row = _launch_folder_identity(directory, registry, selector)
-            if row['label'] == label:
-                return {**row, 'epoch': selector.get('epoch', 0)}
-        raise ValueError(f'No enrolled native folder resolves to Claude {label}.')
-    expected = registry.get('emails', {}).get(label)
-    default = _folder_identity(None, registry)
-    if not expected and label == default['label']:
-        expected = default['email']
-    if not expected:
-        raise ValueError(f'{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL')
+        raise ValueError("account label must contain only lowercase letters, digits or hyphens")
+    registry = read_registry(registry_file)
+    emails = registry["emails"]
+    if label not in emails:
+        raise ValueError(f"{label} is not enrolled; run oc.sh claude_accounts enroll {label} --email EMAIL")
+    expected_email = emails[label]
+    expected_identity = email_identity(expected_email)
+    enrolled_scope = registry["scopes"].get(label)
+    read_auth = auth_status if auth_reader is None else auth_reader
+    read_profile = read_provider_profile if profile_reader is None else profile_reader
+
+    candidates: list[str | None] = []
+    recorded_folder = registry["folders"].get(label)
+    if recorded_folder is not None:
+        candidates.append(None if is_default_config_dir(recorded_folder) else str(recorded_folder))
+    for d in [None, *registry["directories"]]:
+        if d not in candidates:
+            candidates.append(d)
+
     unreadable = False
-    for directory in [None, *registry.get('directories', [])]:
+    for directory in candidates:
         try:
-            status = auth_status(directory)
+            st = read_auth(directory)
         except (OSError, ValueError, subprocess.SubprocessError):
             unreadable = True
             continue
-        if (status.get('loggedIn') and str(status.get('email') or '').casefold() == expected.casefold()
-                and status.get('authMethod') == 'claude.ai' and max_plan(status.get('subscriptionType'))):
-            return {**_folder_identity(directory, registry), 'label': label,
-                    'epoch': _read(selector_path()).get('epoch', 0), 'email': status['email']}
+        ok, ident, _ = validate_engine_auth(st, expected_identity=expected_identity)
+        if not ok or ident is None:
+            continue
+        prof = read_profile(directory)
+        if not prof.get("ok"):
+            raise ValueError(f"Claude account {label}: provider profile read failed ({prof.get('error')})")
+        if prof.get("identity") != ident:
+            raise ValueError(
+                f"Claude account {label}: provider profile email does not match engine report"
+            )
+        scope = prof["scope"]
+        if enrolled_scope is not None and scope != enrolled_scope:
+            raise ValueError(
+                f"Claude account {label}: folder scope {scope!r} does not match enrolled scope {enrolled_scope!r}"
+            )
+        return {
+            "label": label,
+            "config_dir": DEFAULT_CONFIG_DIR_TOKEN if directory is None else str(directory),
+            "identity": ident,
+            "scope": scope,
+        }
+
     if unreadable:
-        raise ValueError(f'Claude account {label} sign-in is unknown; check claude_accounts status')
+        raise ValueError(f"Claude account {label} sign-in is unknown; check claude_accounts status")
     from .errors import NATIVE_LOGIN_MISSING, coded
-    raise coded(ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status'),
-                NATIVE_LOGIN_MISSING)
+
+    raise coded(
+        ValueError(f"no enrolled native Max login currently holds {label}; check claude_accounts status"),
+        NATIVE_LOGIN_MISSING,
+    )
 
 
 # @beacon[
 #   id=opc@commit_claude_selection,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Sole durable selector writer for default-only choice or stopped-host maintenance: compare previous/native truth, fsync replace/parent/readback, retain a monotonic revision and reconcile same-operation restart commits without another epoch.,
+#   comment=Sole F1 login_selection writer inside Store.write('login'): re-verifies fixed target against registry, engine auth status, and provider profile (refusing by name if the folder no longer holds the exact target), then runs one CAS returning unchanged, committed, or raising selection_moved (the selection moved).,
 # ]
-def commit_selection(account, *, expected_previous=None, operation_id=None, target_epoch=None, selection_kind=None):
-    """Sole selector writer: compare old truth; same-operation target is sync/readback, not replace.
+def commit_selection(
+    target: Mapping[str, Any],
+    expected_version: int,
+    *,
+    store: Any,
+    registry_file: str | Path | None = None,
+    auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Commit `target = {label, config_dir, identity, scope}` into `login_selection` via `Store.write('login')`."""
+    if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
+        raise ValueError(f"expected_version must be a non-negative integer, got {expected_version!r}")
+    for field in ("label", "config_dir", "identity", "scope"):
+        val = target.get(field)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"selection target missing {field!r}")
+    label = target["label"]
+    config_dir = target["config_dir"]
+    identity_val = target["identity"]
+    scope_val = target["scope"]
 
-    Restart callers hold the exclusive transition lock after old-host exit; default-only
-    callers hold its shared side plus the brief selector lock. A failed write
-    (including after replacement) must still be resolved through ``selection_truth``.
-    """
-    actual = selector_snapshot()
-    selector = actual['value']
-    if operation_id and selector.get('operation_id') == operation_id:
-        if (selector.get('epoch') != target_epoch or any(
-                selector.get(k) != account.get(k) for k in ('label', 'config_dir', 'identity'))
-                or not same_account(actual['account'], {**account, 'epoch': target_epoch})):
-            raise ValueError('operation stamp exists with a different selector identity')
-        # Complete interrupted durability confirmation without another replacement/epoch.
-        fd = os.open(selector_path(), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        _sync_parent(selector_path())
-        if selector_snapshot() != actual:
-            raise OSError('selector changed during durability readback')
-        return {**account, **selector}
-    if expected_previous is not None and actual != expected_previous:
-        raise ValueError('selector/native identity changed from the recorded previous selection')
-    value = {key: account.get(key) for key in ('label', 'config_dir', 'identity')}
-    epoch = int(selector.get('epoch', 0)) + 1
-    if target_epoch is not None and target_epoch != epoch:
-        raise ValueError('target selector epoch differs from the recorded next epoch')
-    value.update(epoch=epoch, selected_at=time.time())
-    if selection_kind:
-        value['selection_kind'] = selection_kind
-    if operation_id:
-        value['operation_id'] = operation_id
-    _write(selector_path(), value)
-    return {**account, **value}
+    # Fixed-target preflight (§3.8): verify folder still holds this EXACT target before opening SQLite write tx.
+    registry = read_registry(registry_file)
+    if label not in registry["emails"]:
+        raise StateRefused("not_enrolled", f"label {label!r} is not in the enrollment registry")
+    enrolled_scope = registry["scopes"].get(label)
+    if enrolled_scope is not None and scope_val != enrolled_scope:
+        raise StateRefused(
+            "scope_mismatch",
+            f"target scope {scope_val!r} does not match enrolled scope {enrolled_scope!r}",
+        )
+    read_auth = auth_status if auth_reader is None else auth_reader
+    read_profile = read_provider_profile if profile_reader is None else profile_reader
+    folder_arg = None if is_default_config_dir(config_dir) else config_dir
+    try:
+        st = read_auth(folder_arg)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise StateRefused("auth_status_unreadable", f"cannot verify target folder {config_dir!r}: {exc}") from None
+    ok, observed_ident, fail_reason = validate_engine_auth(st)
+    if not ok or observed_ident is None:
+        raise StateRefused("folder_target_mismatch", f"the folder no longer holds the target (auth: {fail_reason})")
+    if observed_ident != identity_val:
+        raise StateRefused(
+            "folder_target_mismatch",
+            f"the folder no longer holds the target: field 'identity' differs ({observed_ident} != {identity_val})",
+        )
+    prof = read_profile(folder_arg)
+    if not prof.get("ok"):
+        raise StateRefused(
+            "profile_unreadable",
+            f"cannot verify target folder profile ({prof.get('error')})",
+        )
+    if prof.get("identity") != observed_ident:
+        raise StateRefused(
+            "folder_target_mismatch",
+            "the folder no longer holds the target: profile account.email differs from engine report",
+        )
+    if prof.get("scope") != scope_val:
+        raise StateRefused(
+            "folder_target_mismatch",
+            f"the folder no longer holds the target: field 'scope' differs ({prof.get('scope')!r} != {scope_val!r})",
+        )
+
+    login_schema.ensure(store)
+    selected_at = _now_iso(now)
+
+    with store.write("login") as tx:
+        row = tx.execute(
+            "SELECT engine, label, config_dir, identity, scope, version, selected_at "
+            "FROM login_selection WHERE engine = 'claude'"
+        ).fetchone()
+        if row is not None and (
+            row["label"] == label
+            and row["config_dir"] == config_dir
+            and row["identity"] == identity_val
+            and row["scope"] == scope_val
+        ):
+            return {
+                "outcome": "unchanged",
+                "changed": False,
+                "version": int(row["version"]),
+                "selection": dict(row),
+            }
+        current_version = 0 if row is None else int(row["version"])
+        if current_version != expected_version:
+            raise StateRefused(
+                "selection_moved",
+                f"the selection moved: currently {row['label']!r} at version {current_version} "
+                f"(expected version {expected_version})",
+                details={"label": row["label"], "version": current_version, "expected_version": expected_version},
+            )
+        new_version = current_version + 1
+        tx.execute(
+            """INSERT INTO login_selection (
+                   engine, label, config_dir, identity, scope, version, selected_at
+               ) VALUES ('claude', ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(engine) DO UPDATE SET
+                   label = excluded.label,
+                   config_dir = excluded.config_dir,
+                   identity = excluded.identity,
+                   scope = excluded.scope,
+                   version = excluded.version,
+                   selected_at = excluded.selected_at""",
+            (label, config_dir, identity_val, scope_val, new_version, selected_at),
+        )
+        saved = dict(
+            tx.execute(
+                "SELECT engine, label, config_dir, identity, scope, version, selected_at "
+                "FROM login_selection WHERE engine = 'claude'"
+            ).fetchone()
+        )
+    return {
+        "outcome": "committed",
+        "changed": True,
+        "version": new_version,
+        "selection": saved,
+    }
 
 
-def private_store_name(name):
+def record_signin(
+    label: str,
+    *,
+    store: Any,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record an interactive sign-in timestamp in `login_signins` inside `Store.write('login')` (§3.8)."""
+    if not valid_label(label):
+        raise ValueError("account label must contain only lowercase letters, digits or hyphens")
+    login_schema.ensure(store)
+    signed_in_at = _now_iso(now)
+    with store.write("login") as tx:
+        tx.execute(
+            """INSERT INTO login_signins (label, signed_in_at)
+               VALUES (?, ?)
+               ON CONFLICT(label) DO UPDATE SET
+                   signed_in_at = excluded.signed_in_at""",
+            (label, signed_in_at),
+        )
+    return {"label": label, "signed_in_at": signed_in_at}
+
+
+def private_store_name(name: str) -> bool:
     """Account state and local snapshots are not active shared stores."""
-    return (name in PRIVATE or name.startswith(('.credentials.', '.claude.json.', 'policy-limits.', 'remote-settings.'))
-            or name.endswith('~') or re.search(r'\.(?:bak|backup)(?:[.\-]|$)', name) is not None)
+    return (
+        name in PRIVATE
+        or name.startswith((".credentials.", ".claude.json.", "policy-limits.", "remote-settings."))
+        or name.endswith("~")
+        or re.search(r"\.(?:bak|backup)(?:[.\-]|$)", name) is not None
+    )
+
+
+def _read_optional_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected JSON object")
+    return data
 
 
 # @beacon[
 #   id=opc@claude_account_shared_directory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Link active non-account stores to canonical ~/.claude; keep backups and native account state private. Default-only upkeep disables preference mirroring entirely so live .claude.json writers are untouched; stopped maintenance/enrollment may mirror the explicit whitelist.,
+#   comment=Link active non-account stores to canonical ~/.claude while keeping account credentials and private caches local; mirror_preferences=False leaves live .claude.json writers untouched.,
 # ]
-def prepare_shared_directory(directory, *, home=None, check_only=False, mirror_preferences=True):
+def prepare_shared_directory(
+    directory: str | Path,
+    *,
+    home: str | Path | None = None,
+    check_only: bool = False,
+    mirror_preferences: bool = True,
+) -> dict[str, Any]:
     """Prepare shared links; mirror_preferences=False never reads or rewrites private config."""
-    home = Path.home() if home is None else Path(home)
-    source, directory = home / '.claude', Path(directory)
-    if directory.resolve() == source.resolve():
-        raise ValueError('the default directory must remain unset, never prepared as an extra login')
-    shared, private = [], []
-    # Preflight all conflicts before making a link. Never hide or replace an existing history.
+    home_p = Path.home() if home is None else Path(home)
+    source, target_dir = home_p / ".claude", Path(directory)
+    if target_dir.resolve() == source.resolve():
+        raise ValueError("the default directory must remain unset, never prepared as an extra login")
+    shared: list[str] = []
+    private: list[str] = []
     entries = list(source.iterdir()) if source.exists() else []
     for entry in entries:
         name = entry.name
         if private_store_name(name):
             private.append(name)
             continue
-        target = directory / name
+        target = target_dir / name
         if target.is_symlink() and target.resolve() == entry.resolve():
             shared.append(name)
             continue
         if (target.exists() or target.is_symlink()) and not (name in RELINKABLE and not target.is_dir()):
-            raise ValueError(f'{target}: existing store is not the canonical link; preserve/migrate it first')
+            raise ValueError(f"{target}: existing store is not the canonical link; preserve/migrate it first")
         shared.append(name)
-    # Mixed cache: release notes are installation data, model catalog is account-bound.
-    changelog = source / 'cache/changelog.md'
+    changelog = source / "cache/changelog.md"
+    cache = target_dir / "cache"
     if changelog.exists():
-        cache = directory / 'cache'
         if (cache.exists() or cache.is_symlink()) and not cache.is_dir():
-            raise ValueError(f'{cache}: cache must be a directory')
-        target = cache / 'changelog.md'
+            raise ValueError(f"{cache}: cache must be a directory")
+        target = cache / "changelog.md"
         if target.is_dir():
-            raise ValueError(f'{target}: changelog must be a file')
+            raise ValueError(f"{target}: changelog must be a file")
+    destination: dict[str, Any] = {}
     if mirror_preferences:
-        original = _read(home / '.claude.json')
-        destination = _read(directory / '.claude.json')
+        original = _read_optional_json(home_p / ".claude.json")
+        destination = _read_optional_json(target_dir / ".claude.json")
         for key in PREFERENCE_KEYS:
             if key in original:
                 destination[key] = original[key]
-        projects = destination.setdefault('projects', {})
-        for cwd, values in original.get('projects', {}).items():
+        projects = destination.setdefault("projects", {})
+        for cwd, values in original.get("projects", {}).items():
             own = projects.setdefault(cwd, {})
             for key in PROJECT_KEYS:
                 if key in values:
                     own[key] = values[key]
                 else:
                     own.pop(key, None)
-    result = {'shared': sorted([*shared, *(['cache/changelog.md'] if changelog.exists() else [])]),
-              'private': sorted(private), 'project_preferences':
-                  'mirrored from default' if mirror_preferences else 'unchanged (live account state)'}
+    result = {
+        "shared": sorted([*shared, *(["cache/changelog.md"] if changelog.exists() else [])]),
+        "private": sorted(private),
+        "project_preferences": "mirrored from default" if mirror_preferences else "unchanged (live account state)",
+    }
     if check_only:
         return result
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     for name in shared:
-        target = directory / name
-        if name in RELINKABLE and (target.exists() or target.is_symlink()) and not (
-                target.is_symlink() and target.resolve() == (source / name).resolve()):
+        target = target_dir / name
+        if (
+            name in RELINKABLE
+            and (target.exists() or target.is_symlink())
+            and not (target.is_symlink() and target.resolve() == (source / name).resolve())
+        ):
             target.unlink()
         if not target.is_symlink():
             target.symlink_to(source / name, target_is_directory=(source / name).is_dir())
     if changelog.exists():
         cache.mkdir(exist_ok=True)
-        target = cache / 'changelog.md'
+        target = cache / "changelog.md"
         if not target.is_symlink() or target.resolve() != changelog.resolve():
-            target.unlink(missing_ok=True)  # disposable release-note cache, never user history/config
+            target.unlink(missing_ok=True)
             target.symlink_to(changelog)
     if mirror_preferences:
-        _write(directory / '.claude.json', destination)
+        _write_json_atomic(target_dir / ".claude.json", destination)
     return result
 
 
 @contextlib.contextmanager
-def selector_lock(*, root=None):
-    """Brief serialization of selection capture/commit only, never auth, spawn or live turns."""
+def transition_lock(*, root: str | Path | None = None, shared: bool = False):
+    """Host lifecycle exclusion (`account-transition.lock`): shared during host use_account, exclusive during restart."""
     import fcntl
-    root = Path(root) if root is not None else Path.home() / '.local/state/opencode-companion/claude-headless'
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(root / 'account-selector.lock', os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
 
-
-def capture_selection(*, root=None, for_launch=False):
-    """One immutable admission snapshot; compatible with the separate full-restart gate."""
-    with transition_lock(root=root, shared=True), selector_lock(root=root):
-        return selected_account(for_launch=for_launch) if for_launch else selected_account()
-
-
-# @beacon[
-#   id=opc@fork_login_room,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=Parent affinity uses the shared local weekly reading for this exact Claude identity. Below 90 percent with current evidence admits affinity; unknown room takes the default without a network read.,
-# ]
-def fork_login_room(account, *, now=None):
-    """Return (has room, reason) from the offline usage ledger, never a live meter call."""
-    now = time.time() if now is None else now
-    reading, reason = _weekly_reading(account, now)
-    if reading is None:
-        return False, reason
-    age, percent = reading
-    if percent >= 90:
-        return False, f'weekly usage is {percent:g}% (parent affinity needs below 90%)'
-    return True, f'weekly usage is {percent:g}%, reading {age / 60:.0f} min old'
-
-
-def conductor_fork_room(account, *, now=None):
-    """(keep the base's login, reason) for a Conductor's self-fork (contract [ap:CCKOJZ] §9.2, ruling R4 as
-    clarified, R15): the warm cache is the point, so unknown or stale weekly room alone keeps the base's usable
-    login; only a current, identity-matched reading at or above 90% moves it to the default (fork_login_room's
-    measured rule, never a refusal). Offline ledger reads only."""
-    now = time.time() if now is None else now
-    reading, unknown = _weekly_reading(account, now)
-    if reading is None:
-        return True, f"{unknown}: a Conductor fork keeps its base's login (only a current reading at or above 90% moves it)"
-    return fork_login_room(account, now=now)
-
-
-def _weekly_reading(account, now):
-    """The current identity-matched weekly reading shared by fork affinity and expiry recovery."""
-    try:
-        from usage_db_quota import default_db
-        with contextlib.closing(sqlite3.connect(default_db().resolve().as_uri() + '?mode=ro', uri=True,
-                                               timeout=0.1)) as db:
-            row = db.execute(
-                "SELECT observed_at, used_percent, resets_at, age_seconds, raw FROM quota_readings "
-                "WHERE provider='claude' AND account=? AND window='weekly' "
-                "ORDER BY observed_at DESC, sampled_at DESC, id DESC LIMIT 1", (account['label'],)).fetchone()
-        if row is None:
-            return None, 'weekly room is unknown (no recorded reading)'
-        observed, percent, reset, reported_age, raw = row
-        payload = json.loads(raw or '{}')
-        identity = (payload.get('account') or {}).get('identity')
-        if not account.get('identity') or identity != account['identity']:
-            return None, 'weekly room is unknown (reading belongs to another or unknown login identity)'
-        if (any(type(value) not in (int, float) or not math.isfinite(value) for value in (observed, percent, reset))
-                or percent < 0):
-            return None, 'weekly room is unknown (incomplete recorded reading)'
-        age = max(now - observed, reported_age or 0)
-        if observed > now or age > 7200 or reset <= now:
-            return None, 'weekly room is unknown (recorded reading is stale or its window ended)'
-        return (age, percent), None
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ImportError):
-        return None, 'weekly room is unknown (recorded meter unavailable)'
-
-
-# @beacon[
-#   id=opc@capture_fork_account,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The shared parent-login and credential-route decision for every native fork and a resumed fork's own record. Match identity across relabels and keep the same-model monthly or annual route with fresh weekly room below 90%; retain the existing Conductor exception for unknown room (R15). Otherwise use the captured new-work default without changing selection.,
-# ]
-def capture_fork_account(record, model, *, login='parent', root=None, for_launch=False):
-    """One fork-only account decision; explicit labels retain ordinary quota admission.
-
-    A kept parent login is recognised by its identity: a label renamed since the parent's launch
-    (``default`` → ``personal`` on enrollment) still matches, provided the new label is enrolled.
-    The decision also carries ``route``, the parent generation's own credential mode, which the
-    launch uses instead of the label's usual route: Claude Code renders one login's monthly sign-in
-    and its annual token as different request bytes, so a fork on the other route reads none of the
-    parent's prompt cache. A parent without a recorded route keeps the label's usual route. A monthly
-    sign-in the launch would refuse (inside its end window, or ended) is not kept: a cold fork on the
-    default beats a refused one. ``record`` is the actual base record (Host.fork_base), or a resumed fork's own: a
-    ``conductor`` one keeps its login on unknown or stale weekly room (conductor_fork_room), a Manager's
-    needs fresh room (fork_login_room); a resume's own record keeps the Manager rule."""
-    from .controls import compare_model
-    default = capture_selection(root=root, for_launch=for_launch)
-    decision = {'requested': login, 'source': 'default', 'reason': 'explicit default'}
-    account = default
-    if login not in ('parent', 'default'):
-        account = resolve_account(login, for_launch=for_launch)
-        decision.update(source='explicit', reason='explicit override')
-    elif login == 'parent':
-        effective = (record.get('actual_model') or (record.get('controls_effective') or {}).get('model')
-                     or record.get('requested_model'))
-        if compare_model(model, effective) != 'match':
-            decision['reason'] = 'model differs or is unknown; no same-model cache benefit'
-        else:
-            previous = record.get('account') or {}
-            route = (record.get('credential_binding') or {}).get('mode')
-            route = route if route in (STORED_OAUTH, ANNUAL_OAUTH) else None
-            try:
-                registry = _read(registry_path())
-                labels = registry.get('emails', {})
-                annual = for_launch and (route == ANNUAL_OAUTH or (route is None and previous.get('label') in labels))
-                directory = previous.get('config_dir')
-                current = (_launch_folder_identity(directory, registry, previous) if annual
-                           else _folder_identity(directory, registry))
-                relabelled = current['label'] != previous.get('label')
-                if (not previous.get('identity') or current['identity'] != previous['identity']
-                        or (relabelled and current['label'] not in labels)
-                        or (not annual and not current['login_at'])):
-                    raise ValueError('recorded login changed or is not logged in')
-                if route == STORED_OAUTH and login_health(
-                        current, {'loggedIn': True, 'authMethod': 'claude.ai'},
-                        expiry_lookup=lambda binding: known_login_expiry(binding, root=root),
-                )['usable_for_new_work'] is False:
-                    # The launch would refuse this sign-in; a cold fork on the default beats no fork.
-                    decision['reason'] = ("the parent's monthly sign-in is ending or ended, so the fork cannot "
-                                          'keep its route (another route starts cold)')
-                else:
-                    room, reason = (conductor_fork_room(current) if record.get('role') == 'conductor'
-                                    else fork_login_room(current))
-                    decision['reason'] = reason
-                    if room:
-                        account = {**current, 'epoch': previous.get('epoch')}
-                        decision['source'] = 'parent'
-                        if route:
-                            decision['route'] = route
-                        if relabelled:
-                            decision['relabelled_from'] = previous.get('label')
-            except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                decision['reason'] = 'recorded login is unavailable or its identity changed'
-    decision['label'] = account.get('label')
-    return account, decision
-
-
-# @beacon[
-#   id=opc@use_claude_account_for_new_work,
-#   slice_labels=opc-basic,opc-claude-seats,
-#   kind=ast,
-#   comment=Atomically choose an enrolled login for future native generations under a brief selector lock; shared links only, no private config rewrite, live-process settlement, restart receipt, credential copying or inference.,
-# ]
-def use_for_new_work(account, *, root=None):
-    """Commit a default, not a migration: admitted launches and live owners retain their login.
-
-    The caller resolves the enrolled native login before entry. Auth/preflight/spawn never
-    holds selector_lock; the shared maintenance gate coexists with ordinary launches.
-    """
-    with transition_lock(root=root, shared=True):
-        with selector_lock(root=root):
-            if account.get('config_dir'):
-                prepare_shared_directory(account['config_dir'], mirror_preferences=False)
-            previous = selector_snapshot()
-            if all(previous['account'].get(key) == account.get(key) for key in ('config_dir', 'identity')):
-                return {'changed': False, 'account': selected_account()}
-            selected = commit_selection(account, expected_previous=previous, selection_kind='default_only')
-            return {'changed': True, 'account': selected}
-
-
-@contextlib.contextmanager
-def transition_lock(*, root=None, shared=False):
-    """One POSIX transition; a new launch refuses briefly instead of racing the stop."""
-    import fcntl
-    root = Path(root) if root is not None else Path.home() / '.local/state/opencode-companion/claude-headless'
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(root / 'account-transition.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    lock_root = Path(root) if root is not None else Path.home() / ".local/state/opencode-companion/claude-headless"
+    lock_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock_root / "account-transition.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
             from .errors import TRANSITION_IN_PROGRESS, coded
-            raise coded(RuntimeError('Claude account/host transition in progress; retry after it settles'),
-                        TRANSITION_IN_PROGRESS) from None
+
+            raise coded(
+                RuntimeError("Claude account/host transition in progress; retry after it settles"),
+                TRANSITION_IN_PROGRESS,
+            ) from None
         yield
     finally:
         os.close(fd)
 
 
 @contextlib.asynccontextmanager
-async def launch_gate(root):
+async def launch_gate(root: str | Path):
     with transition_lock(root=root, shared=True):
         yield
 
@@ -775,155 +1380,83 @@ async def launch_gate(root):
 #   id=opc@claude_account_enroll,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Enroll any lowercase account label through one native browser login into its linked extra folder, or label the matching default; verify the approved Max email and preserve every existing email mapping and the active selector without inferring an other account.,
+#   comment=Enroll a Claude Max account label into the enrollment registry, verifying engine auth status and bound provider profile (account.email match) and recording its admitted account.uuid/organization.uuid scope and folder.,
 # ]
-def enroll(label, email):
+def enroll(
+    label: str,
+    email: str,
+    *,
+    registry_file: str | Path | None = None,
+    auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    login_runner: Callable[..., int] | None = None,
+    home: str | Path | None = None,
+) -> dict[str, Any]:
+    """Enroll a Claude Max label and record its admitted billing scope from `GET /api/oauth/profile` (§3.8)."""
     if not valid_label(label):
-        raise ValueError('account label must contain only lowercase letters, digits or hyphens')
-    email = email.casefold()
-    registry = _read(registry_path())
-    default = auth_status()
-    default_email = str(default.get('email') or '').casefold()
-    if not default.get('loggedIn') or not default_email:
-        raise ValueError('identify/sign into the existing default account first')
-    if default_email == email:
-        registry.setdefault('emails', {})[label] = email
-        _write(registry_path(), registry)
-        return {'label': label, 'config_dir': None, 'auth': default}
-    directory = Path.home() / ('.claude-' + label)
-    links = prepare_shared_directory(directory)
+        raise ValueError("account label must contain only lowercase letters, digits or hyphens")
+    email_norm = email.casefold()
+    expected_identity = email_identity(email_norm)
+    reg_target = registry_path() if registry_file is None else Path(registry_file)
+    registry = read_registry(reg_target, allow_missing=True)
+    read_auth = auth_status if auth_reader is None else auth_reader
+    read_profile = read_provider_profile if profile_reader is None else profile_reader
+    home_p = Path.home() if home is None else Path(home)
+
+    default_auth = read_auth(None)
+    default_ok, default_ident, _ = validate_engine_auth(default_auth)
+    if not default_ok or default_ident is None:
+        raise ValueError("identify/sign into the existing default Max account first")
+
+    if default_ident == expected_identity:
+        prof = read_profile(None)
+        if not prof.get("ok"):
+            raise ValueError(f"cannot enroll {label}: provider profile read failed ({prof.get('error')})")
+        if prof.get("identity") != expected_identity:
+            raise ValueError(f"cannot enroll {label}: profile email does not match engine report")
+        scope = prof["scope"]
+        registry["emails"][label] = email_norm
+        registry["scopes"][label] = scope
+        registry["folders"][label] = DEFAULT_CONFIG_DIR_TOKEN
+        _write_json_atomic(reg_target, registry)
+        return {
+            "label": label,
+            "config_dir": DEFAULT_CONFIG_DIR_TOKEN,
+            "identity": expected_identity,
+            "scope": scope,
+            "auth": default_auth,
+        }
+
+    directory = home_p / (".claude-" + label)
+    links = prepare_shared_directory(directory, home=home_p)
     from .launch import CLI, sanitize_environment
-    env = account_environment(sanitize_environment(dict(os.environ))[0], {'config_dir': str(directory)})
-    # Inherit the operator's terminal for the native link/code flow, never capture a secret.
-    code = subprocess.call([CLI, 'auth', 'login', '--claudeai', '--email', email], env=env)
+
+    env = account_environment(sanitize_environment(dict(os.environ))[0], {"config_dir": str(directory)})
+    run_login = subprocess.call if login_runner is None else login_runner
+    code = run_login([CLI, "auth", "login", "--claudeai", "--email", email_norm], env=env)
     if code:
-        raise ValueError(f'native login exited {code}; selector unchanged')
-    actual = auth_status(str(directory))
-    if str(actual.get('email') or '').casefold() != email or not max_plan(actual.get('subscriptionType')):
-        raise ValueError('the approved login is not the requested Max email; registry/selector unchanged')
-    links = prepare_shared_directory(directory)  # native login keeps its own identity; restore canonical preferences
-    registry.setdefault('emails', {})[label] = email
-    registry['directories'] = list(dict.fromkeys([*registry.get('directories', []), str(directory)]))
-    _write(registry_path(), registry)
-    return {'label': label, 'config_dir': str(directory), 'auth': actual, **links}
-
-
-# @beacon[
-#   id=opc@claude_login_rows,
-#   slice_labels=opc-basic,opc-claude-seats,opc-allocator-agent,
-#   kind=ast,
-#   comment=Reads each enrolled native folder once with the default variable unset; joins native identity and matching expiry evidence to each label without changing selection or renewing quota.,
-# ]
-def login_rows(registry=None, *, now=None, expiry_lookup=known_login_expiry):
-    registry = _read(registry_path()) if registry is None else registry
-    emails = registry.get('emails', {})
-    rows = []
-    unresolved = set()
-    for directory in dict.fromkeys([None, *registry.get('directories', [])]):
-        try:
-            auth = auth_status(directory)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            auth = {'loggedIn': None}
-        try:
-            row = _folder_identity(directory, registry)
-        except (OSError, ValueError, TypeError, AttributeError):
-            row = {'config_dir': directory, 'identity': None, 'login_at': None, 'email': None}
-        email = str(auth.get('email') or row.get('email') or '').casefold()
-        row['label'] = next((k for k, v in emails.items() if v.casefold() == email),
-                            'default' if directory is None else 'unmapped')
-        if directory is not None and not email and auth.get('loggedIn') is not True:
-            # The registry listed this folder, and enroll() names extra folders this way.
-            # This is not permission to guess which email once occupied the canonical folder.
-            row['label'] = next((k for k in emails if valid_label(k)
-                                 and Path(directory) == Path.home() / ('.claude-' + k)), 'unmapped')
-        if directory is not None and row['label'] not in emails:
-            if auth.get('loggedIn') is None:
-                unresolved.add(directory)
-            continue  # an unregistered email in an old extra folder is not a selectable account label
-        if not any(prior['label'] == row['label'] for prior in rows):
-            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now, expiry_lookup=expiry_lookup)})
-        if auth.get('loggedIn') is None and not email:
-            unresolved.add(directory)
-    for label, email in emails.items():
-        if not any(row['label'] == label for row in rows):
-            row = {'label': label, 'email': email}
-            auth = {'loggedIn': None if unresolved else False}
-            rows.append({**row, 'auth': auth, 'login': login_health(row, auth, now=now, expiry_lookup=expiry_lookup)})
-    return rows
-
-
-# @beacon[
-#   id=opc@claude_expiry_recovery_peer,
-#   slice_labels=opc-claude-seats,opc-claude-restart,
-#   kind=ast,
-#   comment=Choose one verified stored Max route for an exact login recovery. Annual auth failure prefers the same registered account, then a peer. Stored expiry still requires a different login. Current quota evidence ranks usable candidates and never initiates recovery.,
-# ]
-def recovery_peer(failed, records, *, now, expiry_lookup=known_login_expiry):
-    from oc_backend import quota_snapshot
-    from .supervision import usage_lockout
-
-    registry = _read(registry_path())
-    epoch = _read(selector_path()).get('epoch', 0)
-    annual_failure = failed.get('mode') == ANNUAL_OAUTH
-    peers = []
-    for row in login_rows(registry, now=now, expiry_lookup=expiry_lookup):
-        auth, login = row['auth'], row['login']
-        same_label = row['label'] == failed['label']
-        if (not row.get('identity')
-                or auth.get('loggedIn') is not True or auth.get('authMethod') != 'claude.ai'
-                or auth.get('apiProvider') != 'firstParty' or not max_plan(auth.get('subscriptionType'))
-                or login['usable_for_new_work'] is False):
-            continue
-        if annual_failure:
-            email = registry.get('emails', {}).get(row['label'])
-            if (not email or str(auth.get('email') or '').casefold() != email.casefold()
-                    or (not same_label and row.get('config_dir') == failed['config_dir'])):
-                continue
-        elif any(row.get(k) == failed[k] for k in ('label', 'config_dir', 'identity')):
-            continue
-        account = {**{k: row[k] for k in ('label', 'config_dir', 'identity', 'login_at')}, 'epoch': epoch}
-        if annual_failure:
-            account['email'] = email.casefold()  # Private comparator for the host's chosen stored preflight.
-        reading, _ = _weekly_reading(account, now)
-        age, percent = reading if reading else (math.inf, None)
-        frames = [r for r in records if (r.get('last_rate_limit_account') or {}).get('identity') == row['identity']]
-        snap = quota_snapshot(frames, now, login_at=account['login_at'], account=account)
-        if snap['known']:
-            fact = next((r['last_rate_limit_info'] for r in frames if r.get('execution_id') == snap['source']), {})
-            lockout = usage_lockout(fact, now)
-            if lockout and lockout['resets_at'] is not None:
-                continue
-            at, week = snap['as_of'], snap['windows'].get('seven_day') or {}
-            value, reset = week.get('utilization'), week.get('resets_at')
-            if (type(at) in (int, float) and 0 <= now - at <= min(age, 7200)
-                    and type(value) in (int, float) and math.isfinite(value) and value >= 0
-                    and type(reset) in (int, float) and reset > now):
-                percent = 100 * value
-        if percent is None or percent < 100:
-            peers.append((not (annual_failure and same_label),
-                          math.inf if percent is None else percent, row['label'], account))
-    return min(peers)[3] if peers else None
-
-
-def status():
-    return {'active': selected_account(), 'accounts': login_rows()}
-
-
-# @beacon[
-#   id=opc@claude_login_statuses,
-#   slice_labels=opc-claude-seats,opc-claude-restart,
-#   kind=ast,
-#   comment=Read the existing public monthly health rows. The host deadline observer also requests separate annual warnings for the same named rows; quota and eligibility callers keep the monthly projection.,
-# ]
-def login_statuses(*, now=None, include_annual=False):
-    """Warning observations contain neither folder paths nor credential material."""
-    try:
-        rows = login_rows(now=now)
-    except (OSError, ValueError, TypeError, AttributeError):
-        return [login_health({'label': 'accounts'}, {}, now=now)]
-    logins = [row['login'] for row in rows]
-    if include_annual:
-        from .login_warnings import annual_warning
-
-        logins.extend(annual_warning(row['label'], now=now) for row in rows if valid_label(row['label']))
-    return logins
+        raise ValueError(f"native login exited {code}; registry unchanged")
+    actual = read_auth(str(directory))
+    ok, actual_ident, fail_reason = validate_engine_auth(actual, expected_identity=expected_identity)
+    if not ok or actual_ident is None:
+        raise ValueError(f"the approved login is not the requested Max email ({fail_reason}); registry unchanged")
+    prof = read_profile(str(directory))
+    if not prof.get("ok"):
+        raise ValueError(f"cannot enroll {label}: provider profile read failed ({prof.get('error')}); registry unchanged")
+    if prof.get("identity") != expected_identity:
+        raise ValueError(f"cannot enroll {label}: provider profile email does not match engine report; registry unchanged")
+    scope = prof["scope"]
+    links = prepare_shared_directory(directory, home=home_p)
+    registry["emails"][label] = email_norm
+    registry["scopes"][label] = scope
+    registry["folders"][label] = str(directory)
+    registry["directories"] = list(dict.fromkeys([*registry.get("directories", []), str(directory)]))
+    _write_json_atomic(reg_target, registry)
+    return {
+        "label": label,
+        "config_dir": str(directory),
+        "identity": expected_identity,
+        "scope": scope,
+        "auth": actual,
+        **links,
+    }

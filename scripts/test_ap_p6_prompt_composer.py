@@ -35,12 +35,10 @@ ALL_14_PROFILES = frozenset({
     "opencode_conductor",
     "opencode_manager",
     "opencode_manager_gpt",
-    "opencode_manager_quick",
     "claude_quick_worker",
     "claude_cast_worker",
     "claude_conductor",
     "claude_manager",
-    "claude_manager_quick",
     "agy_quick_worker",
     "agy_conductor",
     "agy_manager",
@@ -574,22 +572,21 @@ def test_at_ap11_all_14_profiles_zero_drift_zero_leak_and_claude_manager_quick_k
         for heading, phrase in WORKER_ONLY_SIGNATURES:
             assert heading not in text and phrase not in text, f"{cond_prof} leaked worker-only {heading!r}"
 
-    # claude_manager_quick: keep_default on all 6 slots (preserves PREAMBLE §5 prohibition against primary context_status)
-    mq = pc.compose("claude_manager_quick", strict=True)
-    assert "do NOT call it or claim its reading is yours" in mq["text"]
-    assert not LEAKED_MARKER_RE.search(mq["text"])
+    # manager-quick profiles retired at C7 ([ap:U2PV19])
+    assert "opencode_manager_quick" not in declared_profiles
+    assert "claude_manager_quick" not in declared_profiles
 
 
 def test_at_ap11_opencode_rendered_agents_zero_leaked_markers():
-    """AT-AP11 (AP-P7 seam): all 117 opencode_server.rendered_agent_bytes() payloads carry ZERO
-    leaked @slot/@end/opencode-only/worker-only markers (green once AP-P7 cuts over all 4 OpenCode
+    """AT-AP11 (AP-P7 seam): all 116 opencode_server.rendered_agent_bytes() payloads carry ZERO
+    leaked @slot/@end/opencode-only/worker-only markers (green once AP-P7 cuts over all 3 OpenCode
     templates to prompt_profile)."""
     _import_prompt_composer()
     _ensure_paths(SCRIPTS)
     import opencode_server as s
 
     rendered = s.rendered_agent_bytes()
-    assert len(rendered) == 117
+    assert len(rendered) == 116
     for fname, raw in rendered.items():
         text = raw.decode("utf-8")
         assert not LEAKED_MARKER_RE.search(text), f"rendered OpenCode agent {fname} leaked marker!"

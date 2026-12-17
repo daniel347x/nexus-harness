@@ -1,18 +1,78 @@
-"""The allocator's sole SQLite writer and strictly read-only row readers."""
-from .models import (ActuationRecord, AllocatorReport, ArtifactRecord, Cap, ConstraintRef, ConstraintRefKind,
-                     DirectiveRecord, DirectiveSeat, HoldRecord, LadderRecord, LadderRung, Lookback, NoticeRecord,
-                     PriceCell, PriceRun, QueueEntry, SpikeRecord, VariableRef, VariableRefKind, cap_limit_amount,
-                     format_lookback, parse_cap, parse_lookback)
-from .schema import (ALLOC_CORE_TABLES, ALLOC_TABLES, ensure, missing_tables, present, present_core,
-                     present_extended)
-from .store import (Allocator, ConductorRetiredError, ConflictError, CoverageError, UNSET, canonical_program,
-                    import_legacy, preview_policy, read_look, read_policy)
-from .migrate import import_w6
+"""The allocator's sole SQLite writer and strictly read-only row readers (step 4)."""
+from .fillers import (
+    AFTER_REFUSAL_TYPED_ERROR_TYPES,
+    build_f3_fillers,
+    evaluate_openrouter_admission,
+    read_openrouter_preflight,
+    validate_after_refusal_error,
+)
+from .models import (
+    Cap,
+    DirectiveRecord,
+    DirectiveSeat,
+    HoldRecord,
+    LadderRecord,
+    LadderRung,
+    Lookback,
+    QueueEntry,
+    SpikeRecord,
+    cap_limit_amount,
+    format_lookback,
+    parse_cap,
+    parse_lookback,
+)
+from .schema import (
+    ALLOC_CORE_TABLES,
+    ALLOC_TABLES,
+    ensure,
+    missing_tables,
+    present,
+    present_core,
+    present_extended,
+)
+from .store import (
+    Allocator,
+    ConductorRetiredError,
+    ConflictError,
+    CoverageError,
+    PruneResult,
+    UNSET,
+    canonical_program,
+    read_policy,
+)
 
-__all__ = ["ALLOC_CORE_TABLES", "ALLOC_TABLES", "ActuationRecord", "Allocator", "AllocatorReport",
-           "ArtifactRecord", "Cap", "ConductorRetiredError", "ConflictError", "ConstraintRef",
-           "ConstraintRefKind", "CoverageError", "DirectiveRecord", "DirectiveSeat", "HoldRecord", "LadderRecord",
-           "LadderRung", "Lookback", "NoticeRecord", "PriceCell", "PriceRun", "QueueEntry", "SpikeRecord", "UNSET",
-           "VariableRef", "VariableRefKind", "canonical_program", "cap_limit_amount", "ensure", "format_lookback",
-           "import_legacy", "import_w6", "missing_tables", "parse_cap", "parse_lookback", "present", "present_core",
-           "present_extended", "preview_policy", "read_look", "read_policy"]
+__all__ = [
+    "AFTER_REFUSAL_TYPED_ERROR_TYPES",
+    "ALLOC_CORE_TABLES",
+    "ALLOC_TABLES",
+    "Allocator",
+    "Cap",
+    "ConductorRetiredError",
+    "ConflictError",
+    "CoverageError",
+    "DirectiveRecord",
+    "DirectiveSeat",
+    "HoldRecord",
+    "LadderRecord",
+    "LadderRung",
+    "Lookback",
+    "PruneResult",
+    "QueueEntry",
+    "SpikeRecord",
+    "UNSET",
+    "build_f3_fillers",
+    "canonical_program",
+    "cap_limit_amount",
+    "ensure",
+    "evaluate_openrouter_admission",
+    "format_lookback",
+    "missing_tables",
+    "parse_cap",
+    "parse_lookback",
+    "present",
+    "present_core",
+    "present_extended",
+    "read_openrouter_preflight",
+    "read_policy",
+    "validate_after_refusal_error",
+]

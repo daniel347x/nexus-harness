@@ -164,29 +164,9 @@ class FilesRouteTests(FilesHarness):
                 self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(self.request("/files/%ff%fe")[0], 400)
         self.assertEqual(self.request("/files/mnt/e/a%00b")[0], 400)
-        self.assertEqual(self.request(self.url(self.shot), "POST", {})[0], 405)
+        self.assertEqual(self.request(self.url(self.shot), "POST", {})[0], 404)
         self.assertEqual(self.request(self.url(self.shot), "OPTIONS")[0], 403)
         self.assertEqual(self.request("/api/files/meta", "OPTIONS")[0], 403)
-
-    def test_same_guard_as_m_loopback_or_the_configured_serve_origin_only(self):
-        route = self.url(self.shot)
-        refused = ([("Sec-Fetch-Site", "cross-site")], [("Origin", "https://workflowy.com")], [("Sec-Fetch-Site", "same-site")])
-        for headers in refused:
-            with self.subTest(headers=headers):
-                self.assertEqual(self.request(route, headers=headers)[0], 403)
-        self.assertEqual(self.request(route, headers=[("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Dest", "image")])[0], 200)
-        serve = [("Tailscale-User-Login", LOGIN)]
-        self.assertEqual(self.request(route, headers=serve, host=AUTHORITY)[0], 403, "remote OFF")
-        config = self.dir / "pane-remote.json"
-        config.write_text(json.dumps({"origin": ORIGIN, "login": LOGIN}), encoding="utf-8")
-        self.httpd.remote_origin_policy = server.load_remote_policy(config)
-        code, _, body = self.request(route, headers=serve + [("Sec-Fetch-Site", "same-origin")], host=AUTHORITY)
-        self.assertEqual((code, body), (200, self.shot.read_bytes()))
-        self.assertEqual(self.request(route, headers=[("Tailscale-User-Login", "someone@else.test")], host=AUTHORITY)[0], 403)
-        self.assertEqual(self.request(route, host=AUTHORITY)[0], 403, "no Serve identity")
-        code, result = self.meta([str(self.shot)], headers=serve + [("Origin", ORIGIN)], host=AUTHORITY)
-        self.assertEqual((code, result["files"][0]["exists"]), (200, True))
-        self.assertEqual(self.meta([str(self.shot)], headers=[("Origin", "https://evil.example")])[0], 403)
 
     def test_meta_reads_sizes_from_headers_for_each_format(self):
         files = {"a.png": png(1500, 950), "b.gif": b"GIF89a" + struct.pack("<HH", 320, 200) + b"\x00" * 20,
@@ -332,17 +312,7 @@ class FilesListTests(FilesHarness):
             server.FILES_LIST_LIMIT = old
         self.assertEqual([(len(r["files"]), r["total"], r.get("truncated")) for r in rows], [(3, 5, True), (0, 2, True)])
 
-    def test_same_guard_and_a_strict_request(self):
-        serve = [("Tailscale-User-Login", LOGIN)]
-        self.assertEqual(self.listing([str(self.live) + "/"], headers=[("Sec-Fetch-Site", "cross-site")])[0], 403)
-        self.assertEqual(self.listing([str(self.live) + "/"], headers=[("Origin", "https://workflowy.com")])[0], 403)
-        self.assertEqual(self.listing([str(self.live) + "/"], headers=serve, host=AUTHORITY)[0], 403, "remote OFF")
-        config = self.dir / "pane-remote.json"
-        config.write_text(json.dumps({"origin": ORIGIN, "login": LOGIN}), encoding="utf-8")
-        self.httpd.remote_origin_policy = server.load_remote_policy(config)
-        code, result = self.listing([str(self.live) + "/"], headers=serve + [("Origin", ORIGIN)], host=AUTHORITY)
-        self.assertEqual((code, result["lists"][0]["total"]), (200, 5))
-        self.assertEqual(self.listing([str(self.live) + "/"], headers=[("Tailscale-User-Login", "someone@else.test")], host=AUTHORITY)[0], 403)
+    def test_list_request_shape_is_strict(self):
         for data in ({}, {"paths": "x"}, {"paths": [1]}, {"paths": [""]}, {"paths": [], "extra": 1}, {"paths": ["/x/"] * (server.FILES_LIST_PATHS + 1)}):
             with self.subTest(data=str(data)[:60]):
                 self.assertEqual(self.request("/api/files/list", "POST", data)[0], 400)

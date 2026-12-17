@@ -1,35 +1,49 @@
 """test_context_profiles.py — the context_status profile table (plugins/context-status.ts, Manager-Session-150).
 
-Every model the cast uses gets its own row (never the fallback); Conductors target 70%, primary/worker pairs retain
-60% / 65% (GPT 65% / 70%), and Grok keeps 90% in its already-cut window; no row carries a token price line (the plan's
-872K is a config limit, not a number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads the same
-table.
+Every model declared in config/agents.toml gets its own exact-ids non-fallback row; Conductors target 70% (90% on
+Grok and Neon), primary/worker pairs retain 60% / 65% (GPT 65% / 70%, Grok 90% / 90% in its 500K window, Neon 90% /
+95% in its 498,303 planning reference window); no row carries a token price line; Opus 5 and Opus 5.5 are told apart;
+strict G7 lookup (`oc_claude.load_strict_context_profile` / `evaluate_context_guard`) resolves Neon and Sonnet 5.5
+without regex or fallback.
 """
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import oc_claude  # noqa: E402
 from oc_common import context_profile, context_profiles, context_role, profile_target  # noqa: E402
 
-AGENTS = HERE.parent / "agents" / "agent"
+AGENTS_TOML = HERE.parent / "config" / "agents.toml"
 
 
 def cast_model_ids() -> set[str]:
-    ids = set()
-    for f in AGENTS.glob("*.md"):
-        m = re.search(r"^model:\s*(\S+)", f.read_text(encoding="utf-8"), re.M)
-        if m:
-            ref = m.group(1).split("#")[0]           # provider/…/model#variant → drop the level
-            ids.add(ref.split("/", 1)[1] if ref.count("/") == 1 else ref.split("/", 1)[1])
-    return ids
+    """Return every canonical model id declared in config/agents.toml (with any #variant stripped)."""
+    data = tomllib.loads(AGENTS_TOML.read_text(encoding="utf-8"))
+    agents = data.get("agents") or {}
+    return {
+        str(entry["model"]).split("#", 1)[0].strip()
+        for entry in agents.values()
+        if isinstance(entry, dict) and isinstance(entry.get("model"), str) and entry["model"].strip()
+    }
+
+
+def _model_lookup_forms(canonical_model: str) -> tuple[str, ...]:
+    """Canonical full id, post-first-slash modelID, and bare slug (deduplicated in order)."""
+    forms = [canonical_model]
+    if "/" in canonical_model:
+        after_provider = canonical_model.split("/", 1)[1]
+        if after_provider not in forms:
+            forms.append(after_provider)
+        bare = canonical_model.rsplit("/", 1)[-1]
+        if bare not in forms:
+            forms.append(bare)
+    return tuple(forms)
 
 
 class ContextProfiles(unittest.TestCase):
@@ -53,14 +67,120 @@ class ContextProfiles(unittest.TestCase):
                 self.assertTrue(0 < r["handoff"] <= 1 and 0 < r["land_by"] <= 1, r["name"])
 
     def test_every_cast_model_has_its_own_row(self):
-        ids = cast_model_ids()
-        self.assertTrue(ids)
+        models = cast_model_ids()
+        self.assertTrue(models, "config/agents.toml must declare CAST models")
         rows = context_profiles()
-        exact_ids = {item.lower() for r in rows if not r.get("fallback") for item in (r.get("ids") or ())}
-        for mid in sorted(ids):
-            with self.subTest(model=mid):
-                self.assertFalse(context_profile(mid).get("fallback"), f"{mid} falls into the fallback row")
-                self.assertIn(mid.lower(), exact_ids, f"{mid} should match an explicit exact id, not only regex")
+        seen_ids: dict[str, str] = {}
+        for row in rows:
+            if row.get("fallback"):
+                continue
+            for item in row.get("ids") or ():
+                key = str(item).strip().casefold()
+                self.assertNotIn(
+                    key,
+                    seen_ids,
+                    f"duplicate exact id {item!r} in {row['name']!r} and {seen_ids.get(key)!r}",
+                )
+                seen_ids[key] = row["name"]
+
+        for canonical in sorted(models):
+            for mid in _model_lookup_forms(canonical):
+                with self.subTest(canonical=canonical, model=mid):
+                    self.assertIn(
+                        mid.casefold(),
+                        seen_ids,
+                        f"{mid} (from {canonical}) must match an explicit exact id, not only regex",
+                    )
+                    prof = context_profile(mid)
+                    self.assertFalse(prof.get("fallback"), f"{mid} falls into the fallback row")
+                    strict = oc_claude.load_strict_context_profile(mid)
+                    self.assertIsNotNone(strict, f"{mid} returned None from load_strict_context_profile")
+                    self.assertFalse(strict.get("fallback"), f"{mid} matched fallback in load_strict_context_profile")
+
+    def test_strict_g7_resolves_neon_and_sonnet_without_fallback(self):
+        for neon_id in ("gemini-4-neon", "antigravity/gemini-4-neon"):
+            prof = oc_claude.load_strict_context_profile(neon_id)
+            self.assertIsNotNone(prof, neon_id)
+            self.assertFalse(prof.get("fallback"), neon_id)
+            self.assertEqual(prof["window"], 498303)
+            self.assertEqual((prof["conductor"], prof["handoff"], prof["land_by"]), (0.9, 0.9, 0.95))
+
+        for sonnet_id in (
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
+            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5.5",
+        ):
+            prof = oc_claude.load_strict_context_profile(sonnet_id)
+            self.assertIsNotNone(prof, sonnet_id)
+            self.assertFalse(prof.get("fallback"), sonnet_id)
+            self.assertEqual((prof["conductor"], prof["handoff"], prof["land_by"]), (0.7, 0.6, 0.65))
+
+        neon_warn = oc_claude.evaluate_context_guard(
+            {
+                "model": "antigravity/gemini-4-neon",
+                "role": "worker",
+                "context_tokens": 455_000,
+                "context_window": 1_048_576,
+                "context_at": 1797354000.0,
+                "context_target": None,
+            }
+        )
+        self.assertEqual(neon_warn["state"], "warn")
+        self.assertEqual(neon_warn["effective_window"], 498303)
+        self.assertEqual((neon_warn["handoff"], neon_warn["land_by"]), (0.9, 0.95))
+
+        neon_refuse = oc_claude.evaluate_context_guard(
+            {
+                "model": "antigravity/gemini-4-neon",
+                "role": "worker",
+                "context_tokens": 475_000,
+                "context_window": 1_048_576,
+                "context_at": 1797354000.0,
+                "context_target": None,
+            }
+        )
+        self.assertEqual(neon_refuse["state"], "refuse")
+        self.assertEqual(neon_refuse["effective_window"], 498303)
+        self.assertEqual(neon_refuse["crossed_line"], 0.95)
+
+        neon_conductor_refuse = oc_claude.evaluate_context_guard(
+            {
+                "model": "antigravity/gemini-4-neon",
+                "role": "conductor",
+                "context_tokens": 455_000,
+                "context_window": 1_048_576,
+                "context_at": 1797354000.0,
+                "context_target": None,
+            }
+        )
+        self.assertEqual(neon_conductor_refuse["state"], "refuse")
+        self.assertEqual(neon_conductor_refuse["effective_window"], 498303)
+        self.assertEqual(neon_conductor_refuse["crossed_line"], 0.9)
+
+        sonnet_warn = oc_claude.evaluate_context_guard(
+            {
+                "model": "anthropic/claude-sonnet-5-5",
+                "role": "worker",
+                "context_tokens": 620_000,
+                "context_window": 1_000_000,
+                "context_at": 1797354000.0,
+                "context_target": None,
+            }
+        )
+        self.assertEqual(sonnet_warn["state"], "warn")
+
+        sonnet_refuse = oc_claude.evaluate_context_guard(
+            {
+                "model": "anthropic/claude-sonnet-5-5",
+                "role": "worker",
+                "context_tokens": 660_000,
+                "context_window": 1_000_000,
+                "context_at": 1797354000.0,
+                "context_target": None,
+            }
+        )
+        self.assertEqual(sonnet_refuse["state"], "refuse")
 
     def test_each_model_uses_its_advisory_target_pair(self):
         for r in context_profiles():
@@ -69,6 +189,8 @@ class ContextProfiles(unittest.TestCase):
                     self.assertNotIn(key, r, "no model-specific token line: targets are shares of the real window")
                 if r["match"] == "grok-4":
                     self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.9, 500000))
+                elif r["match"] == "gemini-4-neon":
+                    self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.95, 498303))
                 elif r["match"].startswith("gpt-"):
                     self.assertEqual((r["handoff"], r["land_by"]), (0.65, 0.70))
                 else:
@@ -114,45 +236,6 @@ class ContextProfiles(unittest.TestCase):
 
     def test_unknown_model_gets_the_fallback(self):
         self.assertTrue(context_profile("some-new-model-9").get("fallback"))
-
-    def test_oc_seat_resume_uses_the_table_and_the_stamped_target(self):
-        import oc_seat
-        real = oc_seat.catalog_window
-        try:
-            oc_seat.catalog_window = lambda provider, model: 872000 if "gpt" in model else 0   # no live server in tests
-            _, win, lb = oc_seat.seat_context([], "gpt-6.1-sol", provider_id="openai")
-            self.assertEqual(win, 872000)
-            self.assertAlmostEqual(lb, 0.70)
-            _, win, lb = oc_seat.seat_context([], "claude-opus-5-5", target=0.40)
-            self.assertEqual((win, lb), (1_000_000, 0.40))
-            _, win, lb = oc_seat.seat_context([], "grok-4.7", land_by=0.5)
-            self.assertEqual((win, lb), (500000, 0.5))
-            for role, expected in (("conductor", 0.70), ("primary", 0.60), ("worker", 0.65)):
-                self.assertEqual(oc_seat.seat_context([], "claude-opus-5-5", role=role)[2], expected)
-            self.assertEqual(oc_seat.seat_context([], "claude-opus-5-5", role="conductor", target=0.60)[2], 0.60)
-            self.assertEqual(oc_seat.seat_context([], "grok-4.7", role="conductor")[1:], (500000, 0.90))
-        finally:
-            oc_seat.catalog_window = real
-
-    def test_resume_check_uses_the_sessions_role_and_preserves_its_stamp(self):
-        import oc_seat
-        messages = [{"type": "assistant", "time": {"completed": 1}, "tokens": {"input": 660000}}]
-        for kind, target, expected in [
-            ("conductor", None, 0), ("seat", None, 3), ("primary", None, 3),
-            ("conductor", .60, 3), ("conductor", .75, 0),
-        ]:
-            session = {"model": {"providerID": "mock", "id": "claude-opus-5-5"},
-                       "metadata": {"kind": kind, "context_target": target}}
-            args = SimpleNamespace(sid="ses_fixture", row=None, model=None, variant=None, window=None,
-                                   land_by=None, check_only=True, force=False, extend=False)
-            with patch.object(oc_seat, "checked_row", side_effect=lambda row, **kw: row), \
-                 patch.object(oc_seat, "resolve_sid", side_effect=lambda sid: sid), \
-                 patch.object(oc_seat, "oc_request", return_value=(200, session)), \
-                 patch.object(oc_seat, "oc_status", return_value=(True, {})), \
-                 patch.object(oc_seat, "oc_messages", return_value=messages), \
-                 patch.object(oc_seat, "catalog_window", return_value=1_000_000):
-                self.assertEqual(oc_seat.cmd_resume(args), expected)
-
 
 if __name__ == "__main__":
     unittest.main()

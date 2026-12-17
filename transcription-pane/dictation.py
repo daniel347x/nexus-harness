@@ -13,7 +13,9 @@ restart. Keyterms are billed by ElevenLabs and bias recognition toward those wor
 Use a short list of terms relevant to the current dictation; omit it or set it to [] for unprompted transcription.
 The batch API takes keyterms but no free-text chat history. Every
 recording is written under ~/.local/state/opencode-companion/dictation/ before ElevenLabs is called, with its outcome
-beside it, so a failed transcription loses nothing; the newest KEEP recordings stay.
+beside it, so a failed transcription loses nothing; at each write the newest KEEP recordings stay, decided by the
+recording's own recorded write time (never a file's mtime), and a recording whose time is not recorded is listed and
+never dropped.
 
 Scribe scores every word it writes (`words[].logprob`, the log of the probability it gave that word, 0 = certain). The
 words it doubted come back beside the text (`doubted`, see doubted_spans) and the phone hands them to ✨ Refine as likely
@@ -32,6 +34,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".config" / "opencode-companion" / "dictation.json"
@@ -178,9 +181,16 @@ def doubted_spans(answer: dict, threshold: float | None) -> list[dict]:
         return []
 
 
+# @beacon[
+#   id=opc-pane@dictation.elevenlabs,
+#   slice_labels=opc-pane,opc-app-surface,
+#   kind=ast,
+#   comment=Sends one Scribe transcription request and returns its recorded words or a named provider failure, with no App timeout, sleep or retry.,
+# ]
 def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.urlopen) -> dict:
     """Send one Scribe batch request with configured keyterms and raw 16 kHz mono PCM where possible.
 
+    The provider's response or transport failure ends the call; the App imposes no wall-clock cutoff.
     Other audio goes as the WAV itself. Word timestamps are asked for: each word comes with its logprob, and the doubted
     ones go back beside the text (doubted_spans). Failures come back as DictationError in plain words, without the key.
     """
@@ -201,7 +211,7 @@ def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.
     request = urllib.request.Request(ELEVENLABS_URL, data=body, method="POST", headers={
         "xi-api-key": settings["api_key"], "Content-Type": ctype, "Accept": "application/json"})
     try:
-        with opener(request, timeout=min(300, 30 + wav["seconds"])) as response:
+        with opener(request) as response:
             answer = json.loads(response.read() or b"null")
     except urllib.error.HTTPError as error:
         try:
@@ -251,23 +261,64 @@ def _threshold(settings: dict) -> float | None:
     return float(value)
 
 
-def _prune(state_dir: Path, keep: int | None = None):
+def _recorded_at(path: Path) -> float | None:
+    """The moment one recording's outcome file recorded when it was written, or None when its time is not recorded.
+
+    The time is read from the recording's own outcome file (`at`, the write-time stamp the recorder stamped into
+    both names), never from the file's mtime: a copy, a restore or an rsync moves a file's time and would make an
+    old recording look new."""
+    try:
+        raw = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return None
+    at = raw.get("at") if isinstance(raw, dict) else None
+    if not isinstance(at, str):
+        return None
+    try:
+        return datetime.strptime(at, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _prune(state_dir: Path, keep: int | None = None) -> dict:
+    """Keep the newest KEEP recordings by the time each recorded when it was written, never by file time.
+
+    A recording whose outcome file is missing, unreadable or carries no readable recorded time is never deleted:
+    it is listed in `unrecorded`, because its age is not known and a prune must not guess. Same-second recordings
+    keep their run order (the recorder's own stamp carries the write moment, the name orders one moment's runs).
+    A file that cannot be removed is named in `failed` with its error, never dropped silently."""
     keep = KEEP if keep is None else keep
     with _prune_lock:
-        recordings = sorted(state_dir.glob("*.wav"))
-        for old in recordings[:-keep] if len(recordings) > keep else []:
-            for path in (old, old.with_suffix(".json")):
+        recorded, unrecorded = [], []
+        for path in sorted(state_dir.glob("*.wav")):
+            at = _recorded_at(path)
+            if at is None:
+                unrecorded.append(path.name)
+            else:
+                recorded.append((at, path.name, path))
+        recorded.sort(key=lambda row: (row[0], row[1]))
+        removed, failed = [], []
+        overflow = len(recorded) - keep
+        for _, name, path in (recorded[:overflow] if overflow > 0 else ()):
+            for target in (path, path.with_suffix(".json")):
                 try:
-                    path.unlink()
-                except OSError:
-                    pass
+                    target.unlink()
+                    removed.append(target.name)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    failed.append({"name": target.name, "error": error.strerror or str(error)})
+        return {"kept": [name for _, name, _ in recorded[len(recorded) - keep:]] if keep else [],
+                "removed": removed, "unrecorded": unrecorded, "failed": failed}
 
 
 # @beacon[
 #   id=opc-pane@dictation.transcribe,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, word timestamps, optional keyterms from dictation.json). Returns the text and, beside it, the words Scribe doubted (doubted: spans below doubt_logprob, for ✨ Refine; [] when none or unreadable). Write the outcome beside the audio, with the page recorder's own trace when it sent one (pageTrace: where its chunks went and why; Leg 3, so nobody asks Dan for diagnostics), and keep the newest KEEP recordings. DictationError carries the saved recording's id, not the key.,
+#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, word timestamps, optional keyterms from dictation.json). Returns the text and, beside it, the words Scribe doubted (doubted: spans below doubt_logprob, for ✨ Refine; [] when none or unreadable). Write the outcome beside the audio, with the page recorder's own trace when it sent one (pageTrace: where its chunks went and why; Leg 3, so nobody asks Dan for diagnostics), then prune to the newest KEEP recordings by their own recorded write times, reporting kept/removed/unrecorded/failed. DictationError carries the saved recording's id, not the key.,
 # ]
 def transcribe(data: bytes, *, config_path: Path | None = None, state_dir: Path | None = None,
                opener=urllib.request.urlopen, clock=time.time, trace: dict | None = None) -> dict:
@@ -290,19 +341,23 @@ def transcribe(data: bytes, *, config_path: Path | None = None, state_dir: Path 
         saved = None  # nowhere to keep it: transcribe anyway, the page still holds the recording
     started = time.monotonic()
     outcome = {"provider": "elevenlabs", "audioSeconds": round(wav["seconds"], 2)}
+    failure = None
     try:
         outcome.update(elevenlabs(data, wav, settings, opener=opener), status="ok")
-        return {**outcome, "seconds": round(time.monotonic() - started, 2), "saved": saved}
     except DictationError as error:
         error.saved = saved
         outcome.update(status=error.status, error=str(error))
-        raise
-    finally:
-        if saved is not None:
-            try:
-                (state_dir / (saved + ".json")).write_text(json.dumps(
-                    {**outcome, "seconds": round(time.monotonic() - started, 2), "at": stamp,
-                     **({"pageTrace": trace} if isinstance(trace, dict) else {})}, ensure_ascii=False), encoding="utf-8")
-                _prune(state_dir)
-            except OSError:
-                pass
+        failure = error
+    seconds = round(time.monotonic() - started, 2)
+    prune = None
+    if saved is not None:
+        try:
+            (state_dir / (saved + ".json")).write_text(json.dumps(
+                {**outcome, "seconds": seconds, "at": stamp,
+                 **({"pageTrace": trace} if isinstance(trace, dict) else {})}, ensure_ascii=False), encoding="utf-8")
+            prune = _prune(state_dir)  # write time: each recording's own recorded moment decides, never its mtime
+        except OSError:
+            pass
+    if failure is not None:
+        raise failure
+    return {**outcome, "seconds": seconds, "saved": saved, **({"prune": prune} if prune is not None else {})}

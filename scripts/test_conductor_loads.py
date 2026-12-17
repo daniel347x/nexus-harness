@@ -1,5 +1,4 @@
 """P1 canonical inventory fixtures; exact text is selected, not model summarized."""
-import asyncio
 from copy import deepcopy
 import hashlib
 from pathlib import Path
@@ -239,18 +238,18 @@ def test_replay_inventory_and_exact_selectors():
     a37 = selected({"wake": "check_failed: audit_partial", "target_kind": "relay"}, manifest)
     assert {"[ap:BQP053]", "[ap:4OHHH0]", "[ap:H7FOFB]", "[ap:N4EQ7F]", "[ap:PNMOTT]",
             "scripts/oc_relay.py"} <= handles(a37)
-    assert sources["relay_parser"]["select"]["symbols"] == ["heading_rows", "findings_complete", "run_audit_pair"]
+    assert sources["relay_parser"]["select"]["symbols"] == ["run_audit_pair"]
     root = Path(__file__).resolve().parents[1]
     parser_bytes = (root / "scripts" / "oc_relay.py").read_bytes()
     consumed_commit = subprocess.check_output(["git","rev-parse","HEAD"], cwd=root, text=True).strip()
     actual_symbols = resolve_selector(sources["relay_parser"], {
         "text":parser_bytes.decode("utf-8"), "identity":"scripts/oc_relay.py",
         "revision_or_modified":consumed_commit, "commit":consumed_commit})
-    assert len(actual_symbols) == 3
+    assert len(actual_symbols) == 1
     assert all(span["commit"] == consumed_commit and span["blob"] and span["source_digest"]
                for span in actual_symbols)
     assert all(name in span["text"] for name, span in zip(
-        ["heading_rows","findings_complete","run_audit_pair"], actual_symbols))
+        ["run_audit_pair"], actual_symbols))
     actual_delivery = select_chunk({"wake":"check_failed: audit_partial", "sources":{
         "scripts/oc_relay.py":{"text":parser_bytes.decode("utf-8"), "identity":"scripts/oc_relay.py",
                               "revision_or_modified":consumed_commit, "commit":consumed_commit}}}, manifest, [])["delivery"]
@@ -643,154 +642,82 @@ def test_minimal_startup_and_lane2_backstop(monkeypatch, tmp_path, capsys):
     assert {"every_act", "unknown_act", "audit_return"} <= set(unknown["matched_rules"])
     assert {"[ap:GPD1Z1]", "[ap:6CKACG]", "[ap:72KKU5]"} <= handles(unknown["selectors"])
 
-    # off and an unknown act use the same lane-2 command; it reads Workflowy and the checkout and writes nothing
+    # off and an unknown act use the same lane-2 command; it reads Workflowy and the checkout from explicit inputs
+    import json
     import oc_conductor_loads as cli
     wf = _PointRead(docs)
     monkeypatch.setattr(cli, "CLIENT", lambda: wf)
     monkeypatch.setattr(cli, "CACHE_DIR", tmp_path / "startup-cache")
 
-    async def pointers(program, client, *, base=None):
-        assert program == "[ap:PROG]" and client is wf
-        return deepcopy(POINTERS)
-    monkeypatch.setattr(conductor_loads, "program_pointers", pointers)
     context_file = tmp_path / "act.json"
-    context_file.write_text('{"wake": "return", "retained": []}', encoding="utf-8")
+    context_file.write_text(json.dumps({**POINTERS, "wake": "return", "retained": []}), encoding="utf-8")
     assert cli.main(["chunk", "[ap:PROG]", "--context-file", str(context_file)]) == 0
     off_text = capsys.readouterr().out
     assert "Missing specialization: the act is unknown" in off_text and "Focused backstop:" in off_text
     assert "act-marker-[ap:6CKACG]" in off_text and "Matched rules: every_act, unknown_act" in off_text
     assert all(read[:2] == ("anchor", "point.read") and read[3] == 0 for read in wf.reads)   # whole-note reads only
-    context_file.write_text('{"act": "CONSOLIDATE"}', encoding="utf-8")
+    context_file.write_text(json.dumps({**POINTERS, "act": "CONSOLIDATE"}), encoding="utf-8")
     assert cli.main(["chunk", "[ap:PROG]", "--context-file", str(context_file), "--json"]) == 0
-    known = __import__("json").loads(capsys.readouterr().out)
+    known = json.loads(capsys.readouterr().out)
     assert not known["missing_specialization"] and "consolidate" in known["matched_rules"]
     assert any(s["source"] == "[ap:VL689Q]" and s["selector"] == {"kind": "note"} for s in known["delivery"])
-    assert cli.main(["summary", "[ap:PROG]", "--json"]) == 0
-    summary = __import__("json").loads(capsys.readouterr().out)
+
+    pointers_file = tmp_path / "pointers.json"
+    pointers_file.write_text(json.dumps(POINTERS), encoding="utf-8")
+    assert cli.main(["summary", "[ap:PROG]", "--context-file", str(pointers_file), "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)
     assert summary["profile"] == "non_relay" and summary["inventory"]["witnesses"]
+    assert "recorded" not in summary
     assert [e["source"] for e in summary["inventory"]["entries"]] == CORE + FIXTURES
-    with pytest.raises(SystemExit) as bad:
-        cli.main(["chunk", "[ap:PROG]", "--context-file", "relative.json"])
-    assert bad.value.code == 2
+
+    # summary without --context-file still prints core standing material + generated card without scraping any store
+    wf_bare = _PointRead({**docs, "[ap:PROG]": doc("Bare program root.\n", "[ap:PROG]", 100)})
+    monkeypatch.setattr(cli, "CLIENT", lambda: wf_bare)
+    assert cli.main(["summary", "[ap:PROG]", "--init-model-page", "[ap:P7G3HA]", "--json"]) == 0
+    bare_summary = json.loads(capsys.readouterr().out)
+    assert bare_summary["profile"] == "non_relay" and "recorded" not in bare_summary
+    assert [e["source"] for e in bare_summary["inventory"]["entries"]] == CORE + ["[ap:PROG]"]
+    assert "generated card" in bare_summary["text"].lower() or bare_summary["inventory"].get("card")
+
+    for bad_argv in (
+        ["chunk", "[ap:PROG]", "--context-file", "relative.json"],
+        ["summary", "[ap:PROG]", "--context-file", "relative.json"],
+    ):
+        with pytest.raises(SystemExit) as bad:
+            cli.main(bad_argv)
+        assert bad.value.code == 2
     capsys.readouterr()
     assert called == []
 
 
-# ---------------------------------------------------------------- W4-D P5: the live pointer adapter reads O(1)
+# ---------------------------------------------------------------- U2-P12: retired adapters and Switchboard recording
 
-def test_program_pointers_use_the_light_context(monkeypatch):
-    """The startup pointer adapter reads U1's O(1) ``_light_context``; the retired whole-tree ``_context`` is never
-    called, and the returned pointer dict keeps every key ``startup_material`` binds."""
-    from types import SimpleNamespace
+def test_loads_and_cli_retired_plumbing_is_gone():
+    """U2-P12: program_pointers, tenure helpers, --record/--base, STORE, and forbidden imports are all deleted."""
+    import ast
+    import oc_conductor_loads as cli
 
-    async def light(program, runtime):
-        assert program == "[ap:PROG]" and runtime.engine_authority is True
-        return {"program": program, "root": {"name": "A program root", "note": ""},
-                "state": {"handle": "[ap:STATE]",
-                          "value": {"stage_configuration": "[ap:POLICY]", "last_decision": ["[ap:DECIDED]"]}},
-                "policy": {"decision": ["[ap:ACCEPTED]"], "purpose": ["[ap:PURPOSE]"]},
-                "registry": [{"briefs": ["[ap:BRIEF1]"]}], "tree": {}, "root_children": []}
+    for name in ("program_pointers", "_tenure_session_ids", "_tenure_priority"):
+        assert not hasattr(conductor_loads, name), f"retired symbol {name} still present in conductor_loads"
+    assert not hasattr(cli, "STORE"), "retired STORE handle still present in oc_conductor_loads"
 
-    async def retired(*_args, **_kwargs):
-        raise AssertionError("program_pointers used the retired whole-tree context")
+    for retired_argv in (
+        ["summary", "[ap:PROG]", "--record"],
+        ["summary", "[ap:PROG]", "--base", "cc-1"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(retired_argv)
+        assert exc.value.code == 2
 
-    import conductor_bookkeeping
-    monkeypatch.setattr(conductor_bookkeeping, "_light_context", light)
-    monkeypatch.setattr(conductor_bookkeeping, "_context", retired)
-    monkeypatch.setattr(conductor_bookkeeping, "BookkeepingRuntime", lambda wf: SimpleNamespace(wf=wf))
-
-    pointers = asyncio.run(conductor_loads.program_pointers("[ap:PROG]", object()))
-    assert pointers == {
-        "program": "[ap:PROG]", "program_root": "[ap:PROG]",
-        "policy_source": "[ap:POLICY]", "state_source": "[ap:STATE]",
-        "policy": {"decision": ["[ap:ACCEPTED]"], "purpose": ["[ap:PURPOSE]"]},
-        "semantic_state": {"stage_configuration": "[ap:POLICY]", "last_decision": ["[ap:DECIDED]"]},
-        "registry_row": {"briefs": ["[ap:BRIEF1]"]},
-        "purpose_sources": ["[ap:PURPOSE]"],
-        "decision_inputs": {"last_decision": ["[ap:DECIDED]"], "policy": ["[ap:ACCEPTED]"]},
-    }
-
-
-# ---------------------------------------------------------------- U3 P3's half of the packet row ([ap:1AJIEE] §6.4)
-
-from test_switchboard_conductor_forks import env, fork_rows, land, qualify, run_child  # noqa: E402,F401
-
-
-def test_packet_has_current_semantics_and_previous_job(env, monkeypatch):
-    """P3's half: two sequential fork pages while the base sleeps, the second on another thread. The second
-    packet carries the whole current baton (its timed steer and measurement dependency as semantic witnesses, by
-    its version witness), the first fork's pending decision, the return and the actual previous instruction; the
-    packet read takes nothing from the base's queue. P4 adds residency (unchanged standing bodies not re-sent)."""
-    from engine.switchboard import digest
-    _, first_return = qualify(env, "ses_t1")
-    first, = fork_rows(env)
-    run_child(env, first["id"])
-    land(env, first["id"], "[ap:THREADA]", decided="Thread A: accept the parser leg and keep the audit owed.")
-    run_child(env, first["id"])
-    env.notes["[ap:STATE]"] = ("```yaml\nconductor_state:\n  next_step: Collect thread B.\n"
-                               "  memory: {timed_steer: 'Manager: run the audit after 14:30 UTC',"
-                               " measurement: 'T2 depends on the leg-3 receipt'}\n```\n")
-    _, second_return = qualify(env, "ses_t2", at=1_900_000_000.0 + 300)
-    second = fork_rows(env)[-1]
-    run_child(env, second["id"])
-    packet = env.native.launched[-1]["packet"]
-    assert "Collect thread B." in packet and "run the audit after 14:30 UTC" in packet
-    assert "T2 depends on the leg-3 receipt" in packet
-    assert "Thread A: accept the parser leg" in packet and "[ap:THREADA]" in packet   # another thread's decision
-    assert "Build the parser, then stop." in packet                                   # the actual previous job
-    assert "The leg of ses_t2 landed." in packet and second_return in packet
-    witness = __import__("hashlib").sha256(env.notes["[ap:STATE]"].encode()).hexdigest()
-    assert witness in packet                                                          # the baton's version witness
-    assert [q["source_key"] for q in digest.queued(env.store, "[ap:PROG]")] == [f"fork:{first['id']}:delta"]
-    assert env.adapter.sent == []                                                     # the base slept throughout
-
-    # P4's half: two more fork pages on a base whose startup inventory is recorded (§6.7 residency, the
-    # whole-current-baton rule); between them the baton and one standing page change while the base sleeps
-    from engine.switchboard import return_actions
-    run_child(env, second["id"])
-    land(env, second["id"], "[ap:THREADB]", decided="Thread B: hold the audit until 14:30 UTC.")
-    run_child(env, second["id"])
-    env.policy["fork_batch"] = 9                          # the base keeps sleeping: no fork_batch wake in this half
-    manifest = load_manifest()
-    docs = program_sources(manifest)
-
-    def material(program, act):
-        current = {**docs, "[ap:STATE]": doc(env.notes["[ap:STATE]"], "[ap:STATE]", 100 + len(env.notes["[ap:STATE]"]))}
-        recorded = {k: v for k, v in deepcopy(POINTERS).items() if k != "init_model_page"}   # U1 records no model page
-        return {**recorded, **act, "sources": current}
-    monkeypatch.setattr(env.F, "MATERIAL", material)
-    startup = startup_material(material("[ap:PROG]", {"init_model_page": "[ap:P7G3HA]"}), manifest)["inventory"]
-    monkeypatch.setattr(env.F, "BASE_INVENTORY", lambda program, base: startup if base == "cc-conductor" else None)
-    qualify(env, "ses_t3", at=1_900_000_000.0 + 600)
-    third = fork_rows(env)[-1]
-    run_child(env, third["id"])
-    packet = env.native.launched[-1]["packet"]
-    assert "Unchanged since your inherited whole copy" in packet and startup["baton"]["source_digest"] in packet
-    assert "Collect thread B." not in packet                                           # identified, not duplicated
-    assert "core-marker" not in packet and "fixture-marker" not in packet             # standing bodies stay inherited
-    assert "The generated card is inherited unchanged" in packet
-    assert "withdrawn:" not in packet and "new: " not in packet   # the base's own INIT model page, reused
-    assert "Thread B: hold the audit" in packet and "Build the parser, then stop." in packet
-    land(env, third["id"], "[ap:THREADC]", decided="Thread C: accept.")
-    run_child(env, third["id"])
-
-    # the base sleeps on; the baton and the policy page change; the next fork's base still lacks both
-    env.notes["[ap:STATE]"] = "```yaml\nconductor_state:\n  next_step: Collect thread D.\n```\n"
-    docs["[ap:POLICY]"] = doc("Policy, second version: tests are owed before the audit.\n", "[ap:POLICY]", 101)
-    monkeypatch.setattr(env.F, "BASE_INVENTORY", None)    # production's default: carried from this base's actions
-    qualify(env, "ses_t4", at=1_900_000_000.0 + 900)
-    fourth = fork_rows(env)[-1]
-    run_child(env, fourth["id"])
-    packet = env.native.launched[-1]["packet"]
-    assert "One complete current replacement" in packet and "Collect thread D." in packet
-    assert startup["baton"]["source_digest"] in packet                                # the prior witness, named
-    assert "changed: [ap:POLICY]" in packet and "Policy, second version" in packet     # its complete replacement
-    assert "core-marker" not in packet and "fixture-marker" not in packet
-    assert "Thread C: accept." in packet                                               # every pending decision
-    evidence = [return_actions._row(env.store, r["id"], by_id=True)["evidence"] for r in (third, fourth)]
-    assert evidence[0]["base_inventory"] == evidence[1]["base_inventory"] == startup   # a fork's reads never update it
-    assert evidence[1]["packet_witness"]["baton"] == "replaced"
-    assert evidence[1]["packet_witness"]["standing"]["changed"]
-    keys = [q["source_key"] for q in digest.queued(env.store, "[ap:PROG]")]
-    assert keys == [f"fork:{r['id']}:delta" for r in (first, second, third)]          # read, never taken
-    assert env.adapter.sent == []
+    forbidden = {"conductor_bookkeeping", "engine.switchboard", "conductor_forks", "oc_seat", "engine.store"}
+    for rel in ("conductor_loads.py", "oc_conductor_loads.py"):
+        tree = ast.parse((Path(__file__).resolve().parent / rel).read_text(encoding="utf-8"))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imported.add(node.module)
+                imported.update(alias.name for alias in node.names)
+        assert not (imported & forbidden), f"{rel} still imports retired module(s): {sorted(imported & forbidden)}"

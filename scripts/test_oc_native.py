@@ -28,7 +28,7 @@ HOST_PID = 4242
 @pytest.fixture(autouse=True)
 def _no_host_binaries(tmp_path, monkeypatch):
     """No test hashes a real installed binary or writes the real state folder."""
-    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(oc_native, 'DEFAULT_STATE_ROOT', tmp_path / 'state')
     monkeypatch.setattr(oc_native, 'BINARY_PATHS', {})
 
 
@@ -43,7 +43,7 @@ def inject(monkeypatch, *, environ=None, manager=MANAGER, health=None, pid=HOST_
     else:
         monkeypatch.setattr(oc_native, '_read_manager', lambda: dict(manager))
     monkeypatch.setattr(oc_native, '_service_pids',
-                        lambda host_health: {service: pid} if pid else {})
+                        lambda host_health, *, unread=None: {service: pid} if pid else {})
     held = environ or {}
 
     def read_environ(pid_):
@@ -53,27 +53,28 @@ def inject(monkeypatch, *, environ=None, manager=MANAGER, health=None, pid=HOST_
 
     monkeypatch.setattr(oc_native, '_read_proc_environ', read_environ)
     if health is None:
-        health = {'host_pid': HOST_PID}  # no native_surface key: the host cannot serve its register until V2a
+        health = {'host_pid': HOST_PID, 'process_witness': {'pid': HOST_PID, 'pid_start': 1, 'boot_id': 'b'}}
     return oc_native.reading(host_health=health, now=1765195260.0)
 
 
-def test_the_reading_has_exactly_the_locked_six_keys():
-    value = oc_native.reading(host_health={'native_surface': {'inventory': 'x'}}, now=1234.0)
+def test_the_reading_has_exactly_the_locked_six_keys(monkeypatch):
+    monkeypatch.setattr(oc_native, '_read_manager', lambda: dict(MANAGER))
+    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health, *, unread=None: {})
+    value = oc_native.reading(host_health={'host_pid': HOST_PID}, now=1234.0)
     assert set(value) == {'schema', 'at', 'inventory', 'items', 'unread', 'runtimes'}
     assert value['schema'] == 1 and value['at'] == 1234.0 and value['runtimes'] == {}
     assert isinstance(value['items'], list) and isinstance(value['unread'], list)
 
 
 def test_a_service_holding_only_accounted_names_has_no_item(monkeypatch):
-    accounted = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'CLAUDE_HOST_READER_QUERIES': '1',
-                 'PWD': '/', 'SHLVL': '1', '_': '/usr/bin/python3'}
+    accounted = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'PWD': '/', 'SHLVL': '1', '_': '/usr/bin/python3'}
     value = inject(monkeypatch, environ=accounted)
     assert value['items'] == []
-    assert value['unread'] == ['host:native_surface']  # until V2a serves health.native_surface
+    assert value['unread'] == []
 
 
 def test_a_service_item_counts_its_unaccounted_and_runtime_names(monkeypatch):
-    held = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'CLAUDE_HOST_READER_QUERIES': '1',
+    held = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm',
             'HOSTTYPE': 'x86_64', 'NAME': 'box', 'CLAUDE_CODE_FUTURE': 'x', 'AI_AGENT': 'a', 'FOO': 'f'}
     value = inject(monkeypatch, environ=held)
     assert [item['key'] for item in value['items']] == ['service:claude-host']
@@ -112,9 +113,9 @@ def test_a_name_declared_only_for_another_service_is_unaccounted(monkeypatch, se
 
 
 def test_a_service_own_declared_runtime_name_is_accounted_and_never_an_agent_name(monkeypatch):
-    """The positive control: `CLAUDE_HOST_READER_QUERIES` is claude-host's own declared name, so it is no item."""
-    value = inject(monkeypatch, environ={'HOME': '/h', 'PATH': '/usr/bin', 'CLAUDE_HOST_READER_QUERIES': '1'},
-                   service='claude-host')
+    """The positive control: `OPENCODE_PTY_HANDOFF` is opencode's own declared name, so it is no item."""
+    value = inject(monkeypatch, environ={'HOME': '/h', 'PATH': '/usr/bin', 'OPENCODE_PTY_HANDOFF': '1'},
+                   service='opencode')
     assert value['items'] == []
 
 
@@ -148,90 +149,20 @@ def test_an_unreadable_host_is_unread_not_absent(monkeypatch):
     monkeypatch.setattr(oc_native, '_load_inventory', lambda: native_surface)
     monkeypatch.setattr(oc_native, '_read_manager', lambda: dict(MANAGER))
     monkeypatch.setattr(oc_native, '_fetch_host_health', broken)
-    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health: {})
+    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health, *, unread=None: {})
     value = oc_native.reading(now=1.0)
     assert value['unread'] == ['host']
 
 
-def test_a_host_without_its_register_is_unread_until_v2a(monkeypatch):
-    value = inject(monkeypatch, environ={}, health={'host_pid': HOST_PID})
-    assert 'host:native_surface' in value['unread']
-
-
-def host_health(*, unknown=(), overflow=0, inventory=None):
-    return {'host_pid': HOST_PID, 'native_surface': {
-        'inventory': native_surface.revision() if inventory is None else inventory,
-        'unknown': list(unknown), 'overflow': {'count': overflow}}}
-
-
-def test_the_host_register_opens_items_the_inventory_lacks(monkeypatch):
-    """P5 §7.1: a key in health.native_surface.unknown is one unknown item, its source the host."""
-    item = next(i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[{
-        'key': 'claude/frame_type/future', 'runtime': 'claude', 'surface': 'frame_type', 'name': 'future',
-        'effect': 'holds_settlement', 'first_at': 1.0, 'last_at': 2.0, 'count': 3,
-        'first_session': 'cc-1', 'versions': ['2.1.340']}]))['items'] if i['kind'] == 'unknown')
-    assert item['key'] == 'unknown:claude/frame_type/future' and item['source'] == 'host'
-    assert item['effect'] == 'holds_settlement' and item['count'] == 3 and item['versions'] == ['2.1.340']
-    assert item['first_at'] == 1.0 and 'future' in item['say']
-
-
-
-def test_the_hosts_item_wins_over_a_verdict_sighting_of_the_same_key(monkeypatch, tmp_path):
-    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
-        'state': 'items', 'version': '9.9.9', 'at': '2026-12-08T00:00:00Z',
-        'items': [{'surface': 'frame_type', 'name': 'future', 'change': 'new', 'check': 'session_lists'}]})
-    items = [i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[{
-        'key': 'claude/frame_type/future', 'runtime': 'claude', 'surface': 'frame_type', 'name': 'future',
-        'effect': 'holds_settlement', 'first_at': 1.0, 'last_at': 1.0, 'count': 1,
-        'first_session': 'cc-1', 'versions': []}]))['items'] if i['key'] == 'unknown:claude/frame_type/future']
-    assert len(items) == 1 and items[0]['source'] == 'host'
-
-
-def test_a_reviewed_blocking_name_waits_for_the_hosts_next_restart(monkeypatch):
-    known = {'key': 'claude/system_subtype/status', 'runtime': 'claude', 'surface': 'system_subtype',
-             'name': 'status', 'effect': 'refuses_collection', 'first_at': 1.0, 'last_at': 2.0, 'count': 1,
-             'first_session': 'cc-1', 'versions': []}
-    waited = next(i for i in inject(monkeypatch, environ={},
-                                    health=host_health(unknown=[known], inventory='000000000000'))['items']
-                  if i['kind'] == 'unknown')
-    assert "reviewed; takes effect at the host's next warm restart" in waited['say']
-    # The same name and effect at the host's own revision: nothing waits, so nothing is open.
-    assert [i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[known]))['items']
-            if i['kind'] == 'unknown'] == []
-    # A non-blocking effect on a name the inventory knows, at a stale revision: nothing waits on a restart.
-    recorded = {**known, 'effect': 'recorded'}
-    assert [i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[recorded],
-                                                                        inventory='000000000000'))['items']
-            if i['kind'] == 'unknown'] == []
-
-
-def test_an_overflowed_host_register_is_one_overflow_item(monkeypatch):
-    item = next(i for i in inject(monkeypatch, environ={}, health=host_health(overflow=2))['items']
-                if i['kind'] == 'overflow')
-    assert item['key'] == 'overflow:host' and item['count'] == 2 and 'restart' in item['say']
-    assert [i for i in inject(monkeypatch, environ={}, health=host_health(overflow=0))['items']
-            if i['kind'] == 'overflow'] == []
-
-
-def test_a_host_item_carries_no_environment_value(monkeypatch):
-    """NP8: names only, never a value, even when the host's own record were to carry one."""
-    marker = 'planted-value-4f19'
-    item = next(i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[{
-        'key': 'claude/env/FUTURE_X', 'runtime': 'claude', 'surface': 'env', 'name': 'FUTURE_X',
-        'effect': 'dropped', 'first_at': 1.0, 'last_at': 1.0, 'count': 1, 'first_session': 'cc-1',
-        'versions': [], 'value': marker}]))['items'] if i['kind'] == 'unknown')
-    assert marker not in json.dumps(item)
-
-
 def test_an_unreadable_manager_judges_no_service(monkeypatch):
     value = inject(monkeypatch, environ={'FOO': 'f'}, manager=None)
-    assert value['unread'] == ['host:native_surface', 'manager']
+    assert value['unread'] == ['manager']
     assert value['items'] == []
 
 
 def test_an_unreadable_proc_entry_names_its_service(monkeypatch):
     value = inject(monkeypatch, environ=PermissionError('denied'))
-    assert value['unread'] == ['host:native_surface', 'service:claude-host']
+    assert value['unread'] == ['service:claude-host']
     assert value['items'] == []
 
 
@@ -240,7 +171,7 @@ def test_an_inventory_that_does_not_load_is_one_inventory_item_and_skips_service
         raise native_surface.InventoryError('native_surface.toml: bad')
     monkeypatch.setattr(oc_native, '_load_inventory', broken)
     monkeypatch.setattr(oc_native, '_read_manager', lambda: dict(MANAGER))
-    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health: {'claude-host': HOST_PID})
+    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health, *, unread=None: {'claude-host': HOST_PID})
     value = oc_native.reading(host_health={}, now=2.0)
     assert value['inventory'] is None
     assert [item['kind'] for item in value['items']] == ['inventory']
@@ -259,7 +190,7 @@ def test_another_inventory_failure_is_re_raised(monkeypatch):
 def test_items_and_unread_are_sorted_and_deduplicated(monkeypatch):
     monkeypatch.setattr(oc_native, '_load_inventory', lambda: native_surface)
     monkeypatch.setattr(oc_native, '_read_manager', lambda: dict(MANAGER))
-    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health: {'opencode': 7, 'claude-host': 9})
+    monkeypatch.setattr(oc_native, '_service_pids', lambda host_health, *, unread=None: {'opencode': 7, 'claude-host': 9})
     monkeypatch.setattr(oc_native, '_read_proc_environ', lambda pid: {'FOO': 'f'})
     value = oc_native.reading(host_health={}, now=3.0)
     assert [item['key'] for item in value['items']] == ['service:claude-host', 'service:opencode']
@@ -275,7 +206,7 @@ def test_a_service_started_on_the_built_environment_has_no_item(monkeypatch):
     try:
         monkeypatch.setattr(oc_native, '_load_inventory', lambda: native_surface)
         monkeypatch.setattr(oc_native, '_read_manager', service_env._read_manager_env)
-        monkeypatch.setattr(oc_native, '_service_pids', lambda host_health: {service: process.pid})
+        monkeypatch.setattr(oc_native, '_service_pids', lambda host_health, *, unread=None: {service: process.pid})
         value = oc_native.reading(host_health={}, now=4.0)
         assert [item for item in value['items'] if item['kind'] == 'service'] == [], value['items']
     finally:
@@ -399,42 +330,15 @@ def test_runtimes_name_each_installed_binary_and_its_verdict(monkeypatch, tmp_pa
     assert [item for item in value['items'] if item['kind'] == 'check'] == []
 
 
-def test_the_check_item_judges_unchecked_running_failed_to_run_and_inconclusive(monkeypatch, tmp_path):
+def test_the_check_item_judges_unchecked_and_inconclusive(monkeypatch, tmp_path):
     binary = pin_artifact(monkeypatch, tmp_path, 'claude')
     sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
-    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: False)
-    monkeypatch.setattr(oc_native, '_check_started', lambda runtime, sha: False)
     item = next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')
     assert item['key'] == 'check:claude' and item['state'] == 'unchecked' and item['sha12'] == sha12
-    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: True)
-    assert next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')['state'] == 'running'
-    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: False)
-    monkeypatch.setattr(oc_native, '_check_started', lambda runtime, sha: True)
-    assert next(i for i in inject(monkeypatch, environ={})['items']
-                if i['kind'] == 'check')['state'] == 'failed_to_run'
     pin_artifact(monkeypatch, tmp_path, 'claude', verdict={'state': 'inconclusive', 'version': '9.9.9',
                                                           'at': '2026-12-08T00:00:00Z'})
     item = next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')
     assert item['state'] == 'inconclusive'
-
-
-def test_row_memory_reads_the_locked_engine_check_schema(monkeypatch, tmp_path):
-    binary = pin_artifact(monkeypatch, tmp_path, 'claude')
-    sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
-    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: False)
-    engine = tmp_path / 'xdg/opencode-companion/engine'
-    engine.mkdir(parents=True)
-
-    def memory(payload):
-        (engine / 'engine-check.json').write_text(json.dumps(payload) if not isinstance(payload, str) else payload)
-        return next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')['state']
-
-    assert memory({'native-surface': {'check_started': {'claude': {'sha12': sha12, 'at': '2026-12-08T00:00:00Z'}}}}) \
-        == 'failed_to_run'
-    assert memory({'native-surface': {'check_started': {'claude': {sha12: '2026-12-08T00:00:00Z'}}}}) \
-        == 'failed_to_run'
-    assert memory({'native-surface': {'check_started': {'claude': {'sha12': '0' * 12}}}}) == 'unchecked'
-    assert memory('{not json') == 'unchecked'
 
 
 def test_verdict_unknown_names_open_until_the_inventory_knows_them(monkeypatch, tmp_path):
@@ -495,26 +399,20 @@ def test_review_writes_a_packet_and_prints_the_fixed_prompt(monkeypatch, tmp_pat
     assert oc_native.main(['review', 'nope']) == 1
 
 
-def test_artifact_record_hashes_only_when_the_fingerprint_changes(monkeypatch, tmp_path):
+def test_artifact_record_hashes_directly_without_cache(monkeypatch, tmp_path):
     binary = pin_artifact(monkeypatch, tmp_path, 'claude')
-    calls = []
-    real = oc_native._sha256
-    monkeypatch.setattr(oc_native, '_sha256', lambda path: (calls.append(path), real(path))[1])
     first = oc_native.artifact_record('claude')
-    assert len(calls) == 1 and first['sha12'] == first['sha256'][:12]
-    second = oc_native.artifact_record('claude')
-    assert len(calls) == 1 and second == first
+    assert first['sha12'] == first['sha256'][:12]
+    assert not (oc_native._state_root() / 'artifacts.json').exists()
     binary.write_bytes(b'#!/bin/sh\ndifferent bytes\n')
-    third = oc_native.artifact_record('claude')
-    assert len(calls) == 2 and third['sha256'] != first['sha256']
+    second = oc_native.artifact_record('claude')
+    assert second['sha256'] != first['sha256']
 
 
-def test_unread_names_a_broken_artifacts_cache_and_a_broken_verdict(monkeypatch, tmp_path):
+def test_unread_names_a_broken_verdict(monkeypatch, tmp_path):
     binary = pin_artifact(monkeypatch, tmp_path, 'claude')
     state = oc_native._state_root()
     state.mkdir(parents=True, exist_ok=True)
-    (state / 'artifacts.json').write_text('{nope')
-    assert 'artifacts' in inject(monkeypatch, environ={})['unread']
     sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
     (state / f'check-claude-{sha12}.json').write_text('{nope')
     assert 'verdict:claude' in inject(monkeypatch, environ={})['unread']
@@ -536,8 +434,7 @@ def test_a_clean_machine_turns_green_with_an_installed_opencode_binary(monkeypat
     pin_artifact(monkeypatch, tmp_path, 'antigravity', verdict={'state': 'clean', 'version': '1.5.25',
                                                                 'at': '2026-12-08T00:00:00Z'})
     opencode = pin_artifact(monkeypatch, tmp_path, 'opencode')
-    value = inject(monkeypatch, environ={},
-                   health={'host_pid': HOST_PID, 'native_surface': {'inventory': '3f9a1c0b7e21'}})
+    value = inject(monkeypatch, environ={}, health={'host_pid': HOST_PID})
     assert value['items'] == []
     assert value['unread'] == []
     sha12 = hashlib.sha256(opencode.read_bytes()).hexdigest()[:12]
@@ -552,7 +449,7 @@ def test_an_opencode_source_tree_verdict_is_read_by_its_newest_file_and_is_no_it
     state = oc_native._state_root()
     write_opencode_verdict(state, tmp_path / 'packages', sha256='0' * 64, state='clean', version='candidate',
                            at='2026-12-08T00:00:00Z')
-    assert oc_native.installed_verdict('opencode')['state'] == 'clean'
+    assert oc_native.runtime_verdict('opencode')['state'] == 'clean'
     value = inject(monkeypatch, environ={})
     assert [item for item in value['items'] if item['kind'] == 'check'] == []
     assert value['runtimes']['opencode']['verdict'] == 'clean'
@@ -574,7 +471,7 @@ def test_an_opencode_tree_digest_verdict_surfaces_its_unknown_and_reviews_from_s
                                     'coverage': '1 assigned shell env name',
                                     'found': [{'surface': 'env', 'name': 'OPENCODE_PTY_FIXTURE',
                                                'change': 'new'}]}])
-    verdict = oc_native.installed_verdict('opencode')
+    verdict = oc_native.runtime_verdict('opencode')
     assert verdict['state'] == 'items' and verdict['binary']['path'] == str(packages)
     value = inject(monkeypatch, environ={})
     assert [item['key'] for item in value['items'] if item['kind'] == 'unknown'] == \

@@ -61,10 +61,18 @@
     return { viewIdOf, roleFactsOf, describe, createConversationSelection };
   }
 
-  const CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const HOST_EXEC_ID = /^(?:cc|agy)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const OPENCODE_ID = /^ses_[A-Za-z0-9]{8,64}$/;
-  const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|antigravity:agy-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|opencode:ses_[A-Za-z0-9]{8,64})$/;
+  const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|antigravity:[a-z]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|opencode:ses_[A-Za-z0-9]{8,64})$/;
+  // Same-snapshot V2 module list: loaded once from /src/companion/<commit>/v2/ when the page carries the
+  // companion commit meta, else directly from /v2/. Module global checked before loading its script.
+  const V2_SCRIPTS = Object.freeze([
+    ['markdown.js', 'v2RenderMarkdown'],
+    ['v2-marks-client.js', 'opcV2Marks'],
+    ['v2-programs-pane.js', 'opcV2Programs'],
+    ['v2-conversation-core.js', 'opcV2Conversation'],
+    ['v2-rounds-pane.js', 'opcV2Rounds'],
+  ]);
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
   // The page's column dividers (sideDivider): Programs from the left, and Rounds/View measured from the right.
   const COLUMNS = Object.freeze({
@@ -74,7 +82,9 @@
   });
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
-  const CARDS_HOLD_SECONDS = 25, CARDS_TIMEOUT_MS = 35000, V2_HOST_AUTHORITY_TTL_MS = 30000;
+  // Visibility-gated UI display-refresh cadence for the selected target's Room session read (the same 3 s cadence
+  // the direct-mounted V2 panes use); it is a display refresh only, never a state clock or retry loop.
+  const TARGET_DISPLAY_REFRESH_MS = 3000;
 
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
@@ -85,7 +95,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,opc-v2,opc-v2-programs,
   //   kind=ast,
-  //   comment=Excised desktop V2 direct-mount shell adapter (Programs, Conversation, unified Rounds+Starred) with on-demand /api/claude/target?executionId= & /api/opencode/manager Send/Refine target handoff, synchronous opcCurrentManager.open pending-target bridge, composer-only single-session /api/cards watch for app.js applyClaudeCard, View/Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, restored #quota-bar/#standing-agents/#sessions-notice seams, and zero V1 sidebar/inventory/marks/list polling.,
+  //   comment=Desktop V2 direct-mount shell adapter (Programs, Conversation, unified Rounds+Starred) reading each selected session and Manager target fresh from Room (GET /api/v2/sessions/<exact id>, cache no-store): same-snapshot V2 module loading, Desktop Send/Refine target handoff that ends solely by its own ACK, transport error or newer selection, visibility-gated periodic UI display refresh of the selected target's Room session, pure local tool unhold, dynamic model catalog population from opcAppMetadata, View/Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, restored #quota-bar/#standing-agents/#sessions-notice seams, visible read errors, and zero V1 sidebar/inventory/marks/list polling or retired target-authority calls.,
   // ]
   function createClaudeHistory(doc = document, { reader, clock: timers } = doc.currentScript?.conversationDependencies || {}) {
     const hostClock = timers || globalThis, Date = hostClock.Date || globalThis.Date;
@@ -94,23 +104,17 @@
     const fetch = reader ? reader.fetch.bind(reader) : (...args) => globalThis.fetch(...args);
     const setTimeout = timers ? timers.setTimeout?.bind(timers) : (...args) => globalThis.setTimeout(...args),
       clearTimeout = timers ? timers.clearTimeout?.bind(timers) : (...args) => globalThis.clearTimeout(...args),
-      setInterval = timers ? timers.setInterval?.bind(timers) : (...args) => globalThis.setInterval(...args),
-      clearInterval = timers ? timers.clearInterval?.bind(timers) : (...args) => globalThis.clearInterval(...args);
+      setInterval = timers ? timers.setInterval?.bind(timers) : (...args) => globalThis.setInterval(...args);
     const $ = name => doc.getElementById(name), clientId = id();
     const v2Direct = !!$('v2-programs-host') || !!$('v2-conv-host') || !!$('v2-rounds-host');
-    let v2MarksClient = null, v2ProgramsCtrl = null, v2ConvCtrl = null, v2RoundsCtrl = null, v2BootTimer = null;
-    const v2HostAuthority = new Map();
-    const v2HostAuthorityInFlight = new Map();
-    const v2HostAuthorityLatest = new Map();
-    let v2HostAuthoritySeq = 0;
-    const replyWarming = new Set();
+    let v2MarksClient = null, v2ProgramsCtrl = null, v2ConvCtrl = null, v2RoundsCtrl = null;
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
 
     const state = {
       session: null, scope: null, leaf: null, target: null, generation: 0,
       held: storedHeld(), callTurns: new Map(),
-      targetAction: null, targetSequence: 0, channel: null, blocked: false,
+      targetAction: null, targetSequence: 0, targetRoomId: null, channel: null, blocked: false,
       viewOnly: null, viewOn: false,
       v2SelectedId: null, v2PendingJump: null,
       noticeTimer: null,
@@ -118,6 +122,7 @@
       programsPaneShown: !doc.documentElement?.classList?.contains('hide-sidebar') && !view?.frameElement?.closest?.('[hidden]'),
     };
     let lastTargetIntentOk = false;
+    let targetDisplayBusy = false;
 
     const selection = selLib.createConversationSelection({
       present: presentSelection,
@@ -129,6 +134,16 @@
       if (!n) return;
       n.textContent = text;
       n.dataset.error = String(error);
+      if (name === 'target-status') n.hidden = !text;
+    }
+    function reportSessionError(text) {
+      const msg = String(text || 'session read failed');
+      notice(msg, true);
+      try { v2ConvCtrl?.setStatus?.(msg); } catch (_) { /* conversation pane not mounted yet */ }
+      message('target-status', msg, true);
+    }
+    function reportManagersError(err) {
+      reportSessionError('Managers read failed (/api/v2/managers): ' + (err?.message || String(err)));
     }
     function storedHeld() {
       try {
@@ -162,34 +177,26 @@
       } catch (_) { return clock(seconds); }
     }
     async function pageTransport(url, options = {}, responseLimit = DEFAULT_LIMITS.pageBytes) {
-      let timedOut = false;
-      const ctrl = new AbortController(), abort = () => ctrl.abort(), { budgetMs = 12000, ...fetchOptions } = options;
-      options.signal?.addEventListener('abort', abort, { once: true });
-      if (options.signal?.aborted) ctrl.abort();
-      const timer = setTimeout(() => { timedOut = true; abort(); }, budgetMs);
-      try {
-        const response = await fetch(url, { ...fetchOptions, signal: ctrl.signal, cache: 'no-store' });
-        let text = '';
-        if (response.body?.getReader) {
-          const rdr = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true }); let total = 0;
-          try {
-            while (true) {
-              const part = await rdr.read(); if (part.done) break; total += part.value.byteLength;
-              if (total > responseLimit) throw new Error('history response limit; not cropped');
-              text += decoder.decode(part.value, { stream: true });
-            }
-            text += decoder.decode();
-          } catch (e) { await rdr.cancel().catch(() => {}); throw e; }
-        } else {
-          text = await response.text();
-          if (bytes(text) > responseLimit) throw new Error('history response limit; not cropped');
+      const response = await fetch(url, { ...options, cache: 'no-store' });
+      let text = '';
+      if (response.body?.getReader) {
+        const rdr = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true }); let total = 0;
+        try {
+          while (true) {
+            const part = await rdr.read(); if (part.done) break; total += part.value.byteLength;
+            if (total > responseLimit) throw new Error('history response limit; not cropped');
+            text += decoder.decode(part.value, { stream: true });
+          }
+          text += decoder.decode();
+        } catch (e) {
+          try { await rdr.cancel(); } catch (_) { /* the stream is already closed by the failed read */ }
+          throw e;
         }
-        if (ctrl.signal.aborted) throw Object.assign(new Error('history request cancelled'), { name: 'AbortError' });
-        return { ok: response.ok, status: response.status, text: () => text };
-      } catch (e) {
-        if (timedOut) throw Object.assign(new Error('the App did not answer in ' + budgetMs / 1000 + ' s'), { name: 'AbortError' });
-        throw e;
-      } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
+      } else {
+        text = await response.text();
+        if (bytes(text) > responseLimit) throw new Error('history response limit; not cropped');
+      }
+      return { ok: response.ok, status: response.status, text: () => text };
     }
     function classifyTransport(httpStatus, body) {
       const http = Number.isInteger(httpStatus) ? httpStatus : 0;
@@ -208,35 +215,56 @@
       const response = await pageTransport(url, options, responseLimit), data = JSON.parse(await response.text());
       if (!response.ok) {
         const classified = classifyTransport(response.status, data && typeof data === 'object' ? data : null);
-        const e = new Error(data.error || ('HTTP ' + response.status));
+        const e = new Error((data && (data.error || data.message)) || ('HTTP ' + response.status));
         e.code = classified.httpStatus; e.status = classified.serverStatus;
         e.httpStatus = classified.httpStatus; e.serverStatus = classified.serverStatus; e.outcome = classified.outcome;
         throw e;
       }
       return data;
     }
-
-    function isOpenCode(row) { return row?.backend === 'opencode'; }
-    function isAntigravity(row) {
-      return !!row && (row.backend === 'antigravity' || (typeof row.executionId === 'string' && row.executionId.startsWith('agy-')) || (typeof row.key === 'string' && row.key.startsWith('antigravity:')));
+    async function readRoomSession(sid) {
+      if (typeof sid !== 'string' || !sid) throw new Error('an exact Room session id is required');
+      const data = await json('/api/v2/sessions/' + encodeURIComponent(sid), { method: 'GET' });
+      if (!data || data.ok !== true || !data.session || typeof data.session !== 'object') throw new Error('session read malformed for ' + sid);
+      if (data.session.id !== sid) throw new Error('session read identity mismatch for ' + sid);
+      return data;
     }
+
+    // The engine is the explicit recorded field (Room session/manager rows carry engine or runtime; internal rows
+    // carry backend/engine). Never guessed from an id prefix.
+    function engineOf(row) {
+      const raw = typeof row?.engine === 'string' ? row.engine : typeof row?.backend === 'string' ? row.backend : typeof row?.runtime === 'string' ? row.runtime : null;
+      if (raw === null) return null;
+      const e = raw.toLowerCase();
+      if (e === 'neon') return 'antigravity';
+      return e === 'opencode' || e === 'claude' || e === 'antigravity' ? e : null;
+    }
+    function isOpenCode(row) { return engineOf(row) === 'opencode'; }
+    function isAntigravity(row) { return engineOf(row) === 'antigravity'; }
     function hostBackend(row) { return isAntigravity(row) ? 'antigravity' : 'claude'; }
-    function archived(row) { return row?.storeRef === 'history'; }
+    function archived(row) { return row?.storeRef === 'history' || row?.backend === 'history' || row?.copy === 'historical' || row?.archived === true; }
+    function isManagerMeta(meta) {
+      const r = String(meta?.role || '').toLowerCase();
+      const k = String(meta?.kind || '').toLowerCase();
+      return !!meta && (meta.is_manager === true || r === 'manager' || r === 'manager_sub' || k === 'manager');
+    }
+    function managerSendable(m) { return !!m && m.state !== 'ended' && m.state !== 'closed'; }
     function openCodeManagerClaim(row) {
-      return !!row && !archived(row) && (row.manager === true || String(row.role || '').toLowerCase() === 'manager' || String(row.kind || '').toLowerCase() === 'manager');
+      return !!row && !archived(row) && (row.manager === true || row.is_manager === true || String(row.role || '').toLowerCase() === 'manager' || String(row.role || '').toLowerCase() === 'manager_sub' || String(row.kind || '').toLowerCase() === 'manager');
     }
     function openCodeManagerTarget(row) {
       return isOpenCode(row) && !row.managerIdentityChanged && row.target?.backend === 'opencode' &&
-        row.target.sessionId === row.id && /^[a-f0-9]{64}$/.test(row.target.witness || '') &&
-        row.capabilities?.send === true ? row.target : null;
+        row.target.sessionId === row.id && row.capabilities?.send === true ? row.target : null;
     }
     function role(row) {
-      return row?.parentUuid && row.role === 'subagent' ? 'subagent' :
-        row?.source !== 'host' ? 'history' :
-        ['manager', 'conductor', 'worker', 'helper', 'base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown';
+      if (row?.parentUuid && row.role === 'subagent') return 'subagent';
+      if (row?.source !== 'host') return 'history';
+      const r = String(row.role || '').toLowerCase();
+      if (r === 'manager' || r === 'manager_sub' || row.is_manager === true) return 'manager';
+      return ['conductor', 'worker', 'helper', 'base'].includes(r) ? r : 'unknown';
     }
     function ended(row) {
-      return !isOpenCode(row) && (row?.lifecycle === 'ended' || row?.lifecycle === 'sleeping' ||
+      return !isOpenCode(row) && (row?.lifecycle === 'ended' || row?.lifecycle === 'sleeping' || row?.state === 'closed' ||
         ['exited', 'exited_draining', 'launch_failed', 'setup_failed', 'setup failed', 'stopped', 'collected'].includes(row?.state));
     }
     function goneRow(row) { return !isOpenCode(row) && (row?.gone === true || row?.cardPhase === 'gone' || row?.phase === 'gone'); }
@@ -246,10 +274,10 @@
     }
     function identityOf(row) {
       if (!row) return null;
-      if (row.backend === 'history') return 'history:' + row.key;
+      if (archived(row)) return 'history:' + row.key;
       if (isOpenCode(row)) return 'opencode:' + row.id;
-      if (role(row) === 'subagent') return typeof row.agentId === 'string' ? 'sub:' + row.parentUuid + ':' + row.agentId : 'ref:' + row.sessionRef;
-      return row.source === 'host' && typeof row.executionId === 'string' ? 'host:' + row.executionId : 'native:' + row.source + ':' + row.uuid;
+      if (role(row) === 'subagent') return typeof row.agentId === 'string' ? 'sub:' + (row.parentUuid || row.parent) + ':' + row.agentId : 'ref:' + row.sessionRef;
+      return row.source === 'host' && typeof row.executionId === 'string' ? 'host:' + row.executionId : 'native:' + row.source + ':' + (row.native_id || row.uuid || row.id);
     }
     function sessionName(row) { return row?.title || row?.sessionLabel || row?.id || row?.executionId || row?.uuid || ''; }
 
@@ -264,150 +292,82 @@
     }
     if (globalThis.opcNoteEditor?.configure) globalThis.opcNoteEditor.configure({ notify: (text, error) => notice(text, error) });
 
-    // ---- On-demand :9911 Send/Refine authority for V2 Claude/Neon Managers (control_lock only, zero list walk)
-    function invalidateV2HostAuthority(sid) {
-      if (!sid) return;
-      v2HostAuthority.delete(sid);
-      v2HostAuthorityLatest.set(sid, ++v2HostAuthoritySeq);
-    }
+    // ---- Fresh Room reads and Send/Refine target handoff (no browser authority cache)
     function refreshReplyDestination() {
-      try { parentEditor?.opcReply?.refreshDestination?.(); } catch (_) {}
-    }
-    function isHostAuthorityGenStale(cached, mgrEntry) {
-      return !!cached && Number.isSafeInteger(mgrEntry?.generation) &&
-        (!Number.isSafeInteger(cached.generation) || cached.generation < mgrEntry.generation);
-    }
-    function warmForReply(sid, minGeneration = null) {
-      if (!sid || replyWarming.has(sid)) return;
-      replyWarming.add(sid);
-      void ensureV2HostAuthority(sid, { force: Number.isSafeInteger(minGeneration) }).then(row => {
-        replyWarming.delete(sid);
-        if (row && ref(row.targetRef) &&
-            (!Number.isSafeInteger(minGeneration) || (Number.isSafeInteger(row.generation) && row.generation >= minGeneration))) {
-          refreshReplyDestination();
-        }
-      }, () => {
-        replyWarming.delete(sid);
-      });
-    }
-    function isHostAuthorityFresh(cached, mgrEntry = null) {
-      if (!cached || !ref(cached.targetRef)) return false;
-      if ((Date.now() - (cached._fetchedAt || 0)) >= V2_HOST_AUTHORITY_TTL_MS) return false;
-      if (isHostAuthorityGenStale(cached, mgrEntry)) return false;
-      return true;
-    }
-    async function ensureV2HostAuthority(executionId, { force = false } = {}) {
-      const sid = typeof executionId === 'string' ? executionId.trim() : '';
-      if (!HOST_EXEC_ID.test(sid)) return null;
-      if (!force && v2HostAuthority.has(sid)) {
-        const cached = v2HostAuthority.get(sid);
-        if (isHostAuthorityFresh(cached)) return cached;
-      }
-      if (!force && v2HostAuthorityInFlight.has(sid)) return v2HostAuthorityInFlight.get(sid);
-      const reqSeq = ++v2HostAuthoritySeq;
-      v2HostAuthorityLatest.set(sid, reqSeq);
-      const run = (async () => {
-        try {
-          const data = await json('/api/claude/target?' + new URLSearchParams({ executionId: sid }));
-          if (!data || !ref(data.targetRef) || !ref(data.sessionRef) || !ref(data.scopeRef)) {
-            if (v2HostAuthorityLatest.get(sid) === reqSeq) v2HostAuthority.delete(sid);
-            return null;
-          }
-          const info = data.targetInfo && typeof data.targetInfo === 'object' ? data.targetInfo : {};
-          const backend = data.backend === 'antigravity' || sid.startsWith('agy-') ? 'antigravity' : 'claude';
-          const isArchivedHost = info.archived === true;
-          const row = {
-            backend,
-            source: 'host',
-            executionId: data.executionId || sid,
-            generation: data.generation ?? null,
-            uuid: info.uuid || sid.slice(sid.indexOf('-') + 1),
-            parentUuid: null,
-            agentId: null,
-            role: info.role || 'Manager',
-            title: info.title || data.executionId || sid,
-            lifecycle: info.lifecycle || (isArchivedHost ? 'sleeping' : 'live'),
-            capabilities: info.capabilities || { nativeInput: !isArchivedHost, controls: backend !== 'antigravity', reconnect: isArchivedHost },
-            targetRef: data.targetRef,
-            sessionRef: data.sessionRef,
-            scopes: [{ label: 'main', scopeRef: data.scopeRef }],
-            _fetchedAt: Date.now(),
-          };
-          if (v2HostAuthorityLatest.get(sid) === reqSeq) v2HostAuthority.set(sid, row);
-          return row;
-        } catch (_) {
-          if (force && v2HostAuthorityLatest.get(sid) === reqSeq) v2HostAuthority.delete(sid);
-          return null;
-        } finally {
-          if (v2HostAuthorityInFlight.get(sid) === run) v2HostAuthorityInFlight.delete(sid);
-        }
-      })();
-      v2HostAuthorityInFlight.set(sid, run);
-      return run;
+      try { parentEditor?.opcReply?.refreshDestination?.(); } catch (_) { /* optional parent Reply pane */ }
     }
     function v2ManagerNamesOf(m) {
       return [m?.display_name, m?.manager_session, m?.tenure_title, m?.title].filter(Boolean);
     }
-    function syncV2HostAuthorityWithManagers() {
-      const mgrs = v2MarksClient?.getManagers?.() || [];
-      const byId = new Map();
-      for (const m of mgrs) if (m?.id) byId.set(m.id, m);
-      for (const [sid, cached] of v2HostAuthority.entries()) {
-        const m = byId.get(sid);
-        if (!m) continue;
-        if ((m.state === 'ended' && cached.lifecycle === 'live') || isHostAuthorityGenStale(cached, m)) {
-          invalidateV2HostAuthority(sid);
-        }
+    // Room session meta (GET /api/v2/sessions/<sid>) -> the shell's session object. Engine is the explicit recorded
+    // runtime and targetRef is the exact Room session id; anything Room does not carry stays null (never guessed).
+    function sessionFromRoom(meta, { managerClaim = null, readOnly = false, copy = null } = {}) {
+      if (!meta || typeof meta !== 'object') return null;
+      const eng = engineOf(meta), sid = typeof meta.id === 'string' ? meta.id : '';
+      if (!sid) return null;
+      const isArchived = copy === 'historical' || meta.copy === 'historical' || meta.archived === true;
+      if (eng === 'opencode') {
+        const given = { ...meta, id: sid, engine: 'opencode', ...(isArchived ? { copy: 'historical', archived: true } : {}) };
+        if (typeof managerClaim === 'string') given.managerClaim = managerClaim;
+        else if (readOnly || isArchived) given.managerClaim = null;
+        const session = openCodeSession(given);
+        if (given.managerClaim === null) session.managerClaim = null;
+        return session;
       }
-    }
-    function prefetchTopV2Manager() {
-      syncV2HostAuthorityWithManagers();
-      const mgrs = v2MarksClient?.getManagers?.() || [];
-      const top = mgrs.find(m => m.is_primary) || mgrs[0] || null;
-      if (top && top.state !== 'ended' && HOST_EXEC_ID.test(top.id || '')) {
-        const cached = v2HostAuthority.get(top.id);
-        if (!isHostAuthorityFresh(cached, top)) {
-          void ensureV2HostAuthority(top.id, { force: !!cached }).then(row => {
-            if (row && ref(row.targetRef)) refreshReplyDestination();
-          });
-        }
+      if (eng === 'claude' || eng === 'antigravity') {
+        const closed = meta.state === 'closed' || meta.close_requested_at != null;
+        const processGone = meta.process === 'gone';
+        const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
+        const isMgr = isManagerMeta(meta);
+        const canTarget = !readOnly && !isArchived && isMgr;
+        return {
+          backend: eng, engine: eng, source: 'host', id: sid, executionId: sid,
+          uuid: typeof meta.native_id === 'string' && meta.native_id ? meta.native_id : null,
+          native_id: typeof meta.native_id === 'string' && meta.native_id ? meta.native_id : null,
+          parentUuid: null, agentId: null,
+          role: typeof meta.role === 'string' ? meta.role : null,
+          kind: typeof meta.kind === 'string' ? meta.kind : null,
+          is_manager: isMgr,
+          title: meta.display_name || meta.title || meta.label || sid,
+          sessionLabel: typeof meta.title === 'string' ? meta.title : (typeof meta.label === 'string' ? meta.label : null),
+          lifecycle,
+          state: typeof meta.state === 'string' ? meta.state : null,
+          generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
+          process: meta.process ?? null, shows: meta.shows ?? null, turn: meta.turn ?? null, turn_live: meta.turn_live === true,
+          archived: isArchived,
+          copy: isArchived ? 'historical' : 'live',
+          capabilities: {
+            nativeInput: canTarget && !closed && !processGone,
+            controls: canTarget && eng === 'claude' && !closed,
+            reconnect: canTarget && !closed && processGone,
+          },
+          scopes: [{ label: 'main', scopeRef: 'main' }],
+          targetRef: canTarget ? sid : null,
+          sessionRef: sid,
+          managerClaim: null,
+          roomMeta: meta,
+        };
       }
+      return null;
     }
 
     // @beacon[
     //   id=opc-pane@currentManager,
     //   slice_labels=opc-pane,opc-v2,
     //   kind=ast,
-    //   comment=Read-only lookup for the older-Manager banner and desktop Reply backed by V2/Room managers (v2MarksClient.getManagers()) plus on-demand cached /api/claude/target authority. Warms host authority in the background when absent and calls parentEditor.opcReply.refreshDestination() when a Reply warm lookup resolves; never walks V1 session lists.,
+    //   comment=Read-only lookup for the older-Manager banner and desktop Reply over the fresh Room manager list already read by v2MarksClient.getManagers() (each row carries its explicit recorded runtime/id); no authority cache and no session-list walk.,
     // ]
     function currentManager(target, forReply = false) {
       const mgrs = v2MarksClient?.getManagers?.() || [];
       const top = mgrs.find(m => m.is_primary) || mgrs[0] || null;
       if (!top) return null;
-      const topIsHost = HOST_EXEC_ID.test(top.id || '');
-      if (!forReply && topIsHost && top.state !== 'ended' && !isHostAuthorityFresh(v2HostAuthority.get(top.id), top)) {
-        void ensureV2HostAuthority(top.id, { force: v2HostAuthority.has(top.id) });
-      }
       const match = mgrs.find(m => m.id === target?.sessionId || m.id === target?.executionId) || null;
       if (forReply) {
         const toChoice = m => {
-          if (!m || m.state === 'ended') return null;
-          if (OPENCODE_ID.test(m.id || '')) {
-            return { session: 'opencode:' + m.id, names: v2ManagerNamesOf(m), row: { backend: 'opencode', id: m.id, title: v2ManagerNamesOf(m)[0] || m.id } };
-          }
-          if (HOST_EXEC_ID.test(m.id || '')) {
-            const auth = v2HostAuthority.get(m.id);
-            const genStale = isHostAuthorityGenStale(auth, m);
-            if (!auth || !ref(auth.targetRef) || genStale) {
-              if (genStale) invalidateV2HostAuthority(m.id);
-              warmForReply(m.id, genStale ? m.generation : null);
-              return null;
-            }
-            if (!isHostAuthorityFresh(auth, m) && !v2HostAuthorityInFlight.has(m.id)) {
-              void ensureV2HostAuthority(m.id, { force: true });
-            }
-            return { session: hostBackend(auth) + ':' + auth.executionId, names: v2ManagerNamesOf(m), row: auth };
-          }
+          if (!managerSendable(m)) return null;
+          const eng = engineOf(m);
+          if (eng === 'opencode') return { session: 'opencode:' + m.id, names: v2ManagerNamesOf(m), row: { backend: 'opencode', engine: 'opencode', id: m.id, title: v2ManagerNamesOf(m)[0] || m.id } };
+          if (eng === 'claude' || eng === 'antigravity') return { session: eng + ':' + m.id, names: v2ManagerNamesOf(m), row: m };
           return null;
         };
         const here = toChoice(match), current = toChoice(top);
@@ -415,43 +375,44 @@
       }
       return {
         id: top.id,
-        backend: top.runtime || v2SessionBackend(top.id),
+        backend: engineOf(top),
         names: v2ManagerNamesOf(top),
-        sendable: top.state !== 'ended',
+        sendable: managerSendable(top),
         targetNames: match ? v2ManagerNamesOf(match) : null,
       };
     }
 
-    // Synchronous handoff for app.js:1354-1356 (moveToCurrentManager): sets pendingTarget synchronously via
-    // browse -> selection.chooseManager -> chooseTarget -> opcTargetIntent before returning true, or returns false
-    // cleanly so app.js keeps its error path and user draft untouched.
+    // Deliberate handoff to the current Manager (app.js moveToCurrentManager): an OpenCode Manager hands off
+    // synchronously from the fresh Room manager list row (its validateOpenCodeManager and app.js's accept read
+    // GET /api/v2/sessions/<sid> fresh); a Claude/Neon Manager returns a Promise<boolean> awaiting one fresh
+    // GET /api/v2/sessions/<sid> Room read (no cached authority and no retired target route).
     function openCurrentManager(id) {
       const mgrs = v2MarksClient?.getManagers?.() || [];
       const top = mgrs.find(m => m.is_primary) || mgrs[0] || null;
-      if (!top || top.id !== id || top.state === 'ended') return false;
-      if (OPENCODE_ID.test(id)) {
-        lastTargetIntentOk = false;
+      if (!top || top.id !== id || !managerSendable(top)) return false;
+      lastTargetIntentOk = false;
+      const eng = engineOf(top);
+      if (eng === 'opencode') {
         showPane('conversation');
         syncV2Selection(id);
-        const session = openCodeSession({ id, title: v2ManagerNamesOf(top)[0] || id, role: 'manager', manager: true });
+        const session = openCodeSession({ id, engine: 'opencode', title: v2ManagerNamesOf(top)[0] || id, role: 'manager', manager: true, is_manager: true });
         void browse(session);
         return parentEditor ? lastTargetIntentOk : true;
       }
-      if (HOST_EXEC_ID.test(id)) {
-        const auth = v2HostAuthority.get(id);
-        const genStale = isHostAuthorityGenStale(auth, top);
-        if (!auth || !ref(auth.targetRef) || !autoTargets(auth) || genStale) {
-          if (genStale) invalidateV2HostAuthority(id);
-          void ensureV2HostAuthority(id, { force: true });
-          return false;
-        }
-        lastTargetIntentOk = false;
+      if (eng !== 'claude' && eng !== 'antigravity') return false;
+      return (async () => {
+        let room;
+        try { room = await readRoomSession(id); }
+        catch (e) { reportSessionError('Cannot open ' + id + ': ' + (e.message || e)); return false; }
+        const meta = room.session;
+        if (engineOf(meta) !== eng) { reportSessionError('Cannot open ' + id + ': recorded engine changed'); return false; }
+        const row = sessionFromRoom(meta, { copy: room.copy });
+        if (!row || !autoTargets(row)) return false;
         showPane('conversation');
         syncV2Selection(id);
-        void browse(auth);
+        await browse(row);
         return parentEditor ? lastTargetIntentOk : true;
-      }
-      return false;
+      })();
     }
 
     // ---- View, reveal, and pane visibility
@@ -473,12 +434,17 @@
     function conversationKey(session = state.session) {
       if (!session) return null;
       if (archived(session)) return HISTORY_KEY.test(session.key || '') ? session.key : null;
-      if (isOpenCode(session) && OPENCODE_ID.test(session.id || '')) return 'opencode:' + session.id;
-      const uuid = role(session) === 'subagent' ? session.parentUuid : session.uuid;
-      if (!CLAUDE_UUID.test(uuid || '')) return null;
-      if (isAntigravity(session)) return 'antigravity:agy-' + uuid;
-      if (role(session) === 'subagent') return /^[A-Za-z0-9_-]+$/.test(session.agentId || '') ? 'claude:cc-' + uuid + '/agent-' + session.agentId : null;
-      return 'claude:cc-' + uuid;
+      const eng = engineOf(session);
+      if (eng === 'opencode') return OPENCODE_ID.test(session.id || '') ? 'opencode:' + session.id : null;
+      const sid = typeof session.id === 'string' ? session.id : (typeof session.executionId === 'string' ? session.executionId : null);
+      if (!sid || !HOST_EXEC_ID.test(sid)) return null;
+      if (role(session) === 'subagent') {
+        const prefix = eng === 'antigravity' ? 'antigravity:' : 'claude:';
+        return /^[A-Za-z0-9_-]+$/.test(session.agentId || '') ? prefix + sid + '/agent-' + session.agentId : null;
+      }
+      if (eng === 'antigravity') return 'antigravity:' + sid;
+      if (eng === 'claude') return 'claude:' + sid;
+      return null;
     }
     // @beacon[
     //   id=opc-pane@bindingIdentity,
@@ -574,10 +540,21 @@
     //   kind=ast,
     //   comment=One read-only Show adapter for View and Find the writer: resolves the session id and delegates directly to v2ConvCtrl.jumpToTurn({ sessionId, subject, seq }) (or queues v2PendingJump until V2 mounts) without changing Send targets or drafts.,
     // ]
+    function exactSessionIdOfDescriptor(d) {
+      if (!d || typeof d !== 'object') return null;
+      for (const key of ['sessionId', 'session_id', 'id', 'executionId']) {
+        const value = d[key];
+        if (typeof value === 'string' && (OPENCODE_ID.test(value) || HOST_EXEC_ID.test(value))) return value;
+      }
+      if (typeof d.key === 'string' && HISTORY_KEY.test(d.key)) {
+        const fromKey = d.key.slice(d.key.indexOf(':') + 1);
+        if (OPENCODE_ID.test(fromKey) || HOST_EXEC_ID.test(fromKey)) return fromKey;
+      }
+      return null;
+    }
     async function showTurn(turn) {
       if (!v2Direct) return false;
-      const d = turn?.session?.descriptor;
-      const sid = d ? (d.backend === 'opencode' ? d.id : (d.backend === 'antigravity' || String(d.executionId || '').startsWith('agy-')) ? (d.executionId || (d.uuid ? 'agy-' + d.uuid : null)) : (d.uuid ? 'cc-' + d.uuid : null)) : null;
+      const sid = exactSessionIdOfDescriptor(turn?.session?.descriptor);
       if (!sid) return false;
       if (doc.documentElement?.classList?.contains('hide-conversation')) revealPane('conversation');
       void selectFromV2(sid, { readOnly: true });
@@ -607,7 +584,8 @@
       return state.target;
     }
     function reset() {
-      clearTimeout(state.targetAction?.timer); state.targetAction = null;
+      state.targetAction = null;
+      state.targetRoomId = null;
       state.generation++; state.blocked = false;
       state.leaf = null; state.target = null;
     }
@@ -622,7 +600,7 @@
       const intended = isOpenCode(target.session) ? { backend: 'opencode', sessionId: target.session.id } :
         ref(target.session.targetRef) ? { backend: hostBackend(target.session), targetRef: target.session.targetRef } : null;
       if (intended && Number.isSafeInteger(selectionRevision)) {
-        clearTimeout(state.targetAction?.timer); state.targetAction = null;
+        state.targetAction = null;
         lastTargetIntentOk = targetIntent(selectionRevision, intended);
       } else {
         lastTargetIntentOk = false;
@@ -677,7 +655,7 @@
       state.session = session;
       state.scope = scope || session.scopes?.find(x => x.label === 'main') || session.scopes?.[0] || null;
       if (ref(session.targetRef)) state.target = session.targetRef;
-      leaveHeld();
+      unhold();
       syncV2Selection();
       state.leaf = leaf;
       const managerCheck = isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session, state.generation, { autoTarget: !viewOnly, intent }) : null;
@@ -689,17 +667,19 @@
     //   id=opc-pane@openCodeSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Builds the viewer's OpenCode session object from a bare ses_ id or row descriptor: one main scope, zero Claude identity fields, and managerClaim marked only for claimed root Managers or bare ids awaiting GET /api/opencode/manager validation.,
+    //   comment=Builds the viewer's OpenCode session object from an exact Room ses_ id or Room-derived row descriptor: explicit opencode engine, one main scope, zero Claude identity fields, and managerClaim from the caller or the row's recorded Manager facts (validated by a fresh GET /api/v2/sessions/<sid> read).,
     // ]
     function openCodeSession(rowOrId) {
       const given = rowOrId && typeof rowOrId === 'object' ? rowOrId : null, sid = given ? given.id : rowOrId;
       if (typeof sid !== 'string' || !OPENCODE_ID.test(sid)) throw new Error('not an OpenCode session id: ' + String(sid).slice(0, 80));
       const fact = key => typeof given?.[key] === 'string' && given[key] ? given[key] : null;
-      const claimed = openCodeManagerClaim(given), claim = claimed ? 'row' : typeof rowOrId === 'string' ? 'id' : given?.managerClaim || null;
+      const claimed = openCodeManagerClaim(given);
+      const claim = typeof given?.managerClaim === 'string' || given?.managerClaim === null ? given.managerClaim
+        : claimed ? 'row' : typeof rowOrId === 'string' ? 'id' : null;
       return {
-        backend: 'opencode', source: 'opencode', id: sid, sessionRef: sid, scopes: [{ label: 'main', scopeRef: 'main' }],
+        backend: 'opencode', engine: 'opencode', source: 'opencode', id: sid, sessionRef: sid, scopes: [{ label: 'main', scopeRef: 'main' }],
         capabilities: { history: false, nativeInput: false, controls: false, subagents: false, reconnect: false },
-        title: fact('title') || sid, agent: fact('agent'), model: fact('model'), directory: fact('directory'), parentId: fact('parentId'),
+        title: fact('display_name') || fact('title') || sid, agent: fact('agent'), model: fact('model'), directory: fact('directory'), parentId: fact('parentId') || fact('parent'),
         busy: typeof given?.busy === 'boolean' ? given.busy : null,
         program: /^[A-Z0-9]{6}$/.test(given?.program || '') ? given.program : null,
         role: typeof given?.role === 'string' && given.role ? given.role : null,
@@ -708,31 +688,29 @@
         ocRole: typeof given?.ocRole === 'string' ? given.ocRole : null,
       };
     }
-    function openCodeManagerData(data, sid) {
-      return !!data && data.schemaVersion === 1 && data.backend === 'opencode' && data.sessionId === sid &&
-        data.target?.backend === 'opencode' && data.target.sessionId === sid && /^[a-f0-9]{64}$/.test(data.target.witness || '') &&
-        data.capabilities?.send === true;
+    function openCodeManagerData(room, sid) {
+      const meta = room?.session;
+      return !!meta && room.ok === true && engineOf(meta) === 'opencode' && meta.id === sid;
     }
-    function revokeOpenCodeManager(session, msg) {
-      session.managerIdentityChanged = true; session.target = null;
-      session.capabilities = { ...session.capabilities, send: false, control: false, context: false };
-      session.managerError = String(msg || 'OpenCode Manager authority changed').slice(0, 200);
-    }
-    function applyOpenCodeManager(session, data, { autoTarget = false } = {}) {
-      const prior = session.manager, changed = !!session.managerIdentityChanged || (!!prior?.target && prior.target.witness !== data.target.witness);
-      session.managerIdentityChanged = changed; session.target = changed ? null : data.target;
-      session.manager = { ...data, context: data.context && typeof data.context === 'object' ? data.context : null };
+    function applyOpenCodeManager(session, meta, { autoTarget = false } = {}) {
+      const managerRow = isManagerMeta(meta);
+      const open = managerRow && meta.state !== 'closed' && meta.close_requested_at == null;
+      session.manager = { ...meta };
+      session.target = open ? { backend: 'opencode', sessionId: session.id } : null;
       session.capabilities = {
         ...session.capabilities,
-        send: data.capabilities?.send === true,
-        control: data.capabilities?.control === true,
-        context: data.capabilities?.context === true,
+        send: open,
+        control: open,
+        context: false,
       };
-      session.ocRole = 'manager'; session.managerError = null; session.managerReadError = null; session.managerReadAt = Date.now();
-      if (typeof data.title === 'string' && data.title) session.title = data.title;
-      for (const key of ['agent', 'directory']) if (typeof data[key] === 'string' && data[key]) session[key] = data[key];
-      if (Number.isFinite(data.createdAt)) session.createdAt = data.createdAt;
-      if (typeof data.busy === 'boolean' || data.busy === null) session.busy = data.busy ?? null;
+      session.ocRole = managerRow ? 'manager' : session.ocRole;
+      session.managerError = null; session.managerReadError = null; session.managerReadAt = Date.now();
+      if (typeof meta.display_name === 'string' && meta.display_name) session.title = meta.display_name;
+      else if (typeof meta.title === 'string' && meta.title) session.title = meta.title;
+      if (typeof meta.model === 'string' && meta.model) session.model = meta.model;
+      if (typeof meta.agent === 'string' && meta.agent) session.agent = meta.agent;
+      if (typeof meta.directory === 'string' && meta.directory) session.directory = meta.directory;
+      if (Number.isFinite(meta.created_at)) session.createdAt = meta.created_at;
       if (autoTarget && parentEditor && !state.targetAction && openCodeManagerTarget(session)) useTarget(session.target, true);
       return true;
     }
@@ -740,23 +718,31 @@
     //   id=opc-pane@validateOpenCodeManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=GET-only validation of an OpenCode Manager by its full sid: only the current selection intent and mounted session may adopt the witness or reach the parent editor handoff; a deliberate choice that finds no Manager withdraws through opcTargetIntent with its own selectionRevision.,
+    //   comment=Fresh Room-session validation of an OpenCode Manager by its exact Room id (GET /api/v2/sessions/<sid>, cache no-store): only the current selection intent and mounted session may adopt the recorded Manager facts or reach the parent editor handoff; a deliberate choice that finds no Manager withdraws through opcTargetIntent with its own selectionRevision and reports the read error visibly.,
     // ]
     async function validateOpenCodeManager(session, generation, { autoTarget = true, intent = null } = {}) {
       try {
-        const data = await json('/api/opencode/manager?' + new URLSearchParams({ id: session.id }));
+        const room = await readRoomSession(session.id);
         if (generation !== state.generation || state.session !== session || (intent && !selection.current(intent))) return false;
-        if (!openCodeManagerData(data, session.id)) throw new Error('OpenCode Manager response schema/identity mismatch');
-        const applied = applyOpenCodeManager(session, data, { autoTarget });
+        if (!openCodeManagerData(room, session.id)) throw new Error('OpenCode session identity mismatch');
+        const meta = room.session;
+        if (!isManagerMeta(meta)) {
+          session.managerError = 'not a Manager session';
+          session.target = null;
+          session.capabilities = { ...session.capabilities, send: false, control: false, context: false };
+          if (autoTarget && intent && selection.current(intent)) targetIntent(selection.snapshot().selectionRevision, null);
+          return false;
+        }
+        const applied = applyOpenCodeManager(session, meta, { autoTarget });
         if (autoTarget && intent && selection.current(intent) && !openCodeManagerTarget(session))
           targetIntent(selection.snapshot().selectionRevision, null);
         return applied;
       } catch (e) {
         if (generation === state.generation && state.session === session && (!intent || selection.current(intent))) {
           session.managerError = String(e.message || e).slice(0, 200);
-          const authority = e.code === 409 && (e.status === 'not-manager' || e.status === 'identity');
-          if (authority && session.manager) revokeOpenCodeManager(session, e.message);
+          session.managerReadError = session.managerError;
           if (autoTarget && intent && selection.current(intent)) targetIntent(selection.snapshot().selectionRevision, null);
+          reportSessionError('OpenCode Manager read failed: ' + (e.message || e));
         }
         return false;
       }
@@ -788,30 +774,32 @@
     }
 
     // @beacon[
-    //   id=opc-pane@leaveHeld,
+    //   id=opc-pane@unhold,
     //   slice_labels=opc-pane,opc-codenomad-tools,
     //   kind=ast,
-    //   comment=Desktop tool-pane auto-clear: once a different conversation shows, compare-and-clears any held tool mailbox selection belonging to the previous conversation without touching a newer click or restart.,
+    //   comment=Pure local tool unhold: once a different conversation shows, clears this tab's stored held-call record for the previous conversation and, when a parent tool inspector exposes a local unhold, releases its held call; zero network requests.,
     // ]
-    function leaveHeld() {
+    function unhold() {
       if (!state.session) return;
-      const here = identityOf(state.session), own = state.held, gone = [];
-      if (own && own.conversation !== here) { gone.push(own); holdIn(null); }
-      let pane = null; try { pane = doc.defaultView?.parent?.opcToolInspector?.held?.() || null; } catch (_) { pane = null; }
-      const foreign = pane && !(own && own.epoch === pane.epoch && own.revision === pane.revision);
-      if (foreign && (pane.backend === 'opencode' ? 'opencode:' + pane.sessionId !== here : isOpenCode(state.session) || state.session.backend === 'history')) gone.push(pane);
-      for (const { epoch, revision } of gone)
-        void json('/api/tool-selection/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ epoch, revision }) }).catch(() => {});
+      const here = identityOf(state.session), own = state.held;
+      if (own && own.conversation !== here) holdIn(null);
+      let pane = null;
+      try { pane = doc.defaultView?.parent?.opcToolInspector || globalThis.opcToolInspector || null; } catch (_) { pane = null; }
+      if (!pane) return;
+      const held = typeof pane.held === 'function' ? pane.held() : null;
+      const heldId = held && typeof held.sessionId === 'string' ? held.sessionId : null;
+      if (!heldId) return;
+      const heldConversation = held.backend === 'opencode' ? 'opencode:' + heldId : 'host:' + heldId;
+      if (heldConversation !== here && typeof pane.unhold === 'function') pane.unhold();
     }
 
-    function finishTarget(text, error) { clearTimeout(state.targetAction?.timer); state.targetAction = null; message('target-status', text, error); }
+    function finishTarget(text, error) { state.targetAction = null; message('target-status', text, error); }
     function targetIntent(selectionRevision, target) {
       try { return parentEditor?.opcTargetIntent?.({ clientId, selectionRevision, target }) === true; } catch (_) { return false; }
     }
     function postTarget(a) {
       if (!a.live()) return;
       a.sent = true;
-      a.timer = setTimeout(() => finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.', true), 13000);
       const payload = a.backend === 'opencode' ?
         { schemaVersion: 1, type: 'target', clientId, editorId: a.editorId, actionId: a.id, actionRevision: a.sequence, targetRevision: a.targetRevision, backend: 'opencode', sessionId: a.target.sessionId, ...(a.automatic ? { automatic: true } : {}) } :
         { schemaVersion: 1, type: 'target', clientId, editorId: a.editorId, actionId: a.id, actionRevision: a.sequence, targetRevision: a.targetRevision, targetRef: a.target, ...(a.backend === 'antigravity' ? { backend: 'antigravity' } : {}), ...(a.automatic ? { automatic: true } : {}) };
@@ -827,19 +815,17 @@
         a.editors.add(m.editorId);
         if (direct && !a.sent) { a.editorId = m.editorId; a.targetRevision = m.targetRevision; postTarget(a); }
       } else if (direct && a.sent && m.type === 'ack' && m.editorId === a.editorId && m.actionId === a.id && m.actionRevision === a.sequence && typeof m.applied === 'boolean') {
-        if (!m.applied && a.backend !== 'opencode') {
-          invalidateV2HostAuthority(a.executionId || state.session?.executionId);
-        }
-        if (m.pending === true && a.automatic && !m.applied) { clearTimeout(a.timer); message('target-status', m.reason || 'Connecting · checking the selected Manager again'); return; }
+        if (m.pending === true && a.automatic && !m.applied) { message('target-status', m.reason || 'Connecting · checking the selected Manager again'); return; }
         finishTarget((m.applied ? (String(m.reason).startsWith('Ready:') ? '' : 'Ready: ') : 'Target not applied: ') + (m.reason || 'explicit parent editor ACK') +
           (a.editors.size > 1 ? ' · another pane tab is open; ' + (m.applied ? 'target applied here only' : 'no other tab was targeted') : ''), !m.applied);
+        void refreshTargetDisplay();
       }
     }
     // @beacon[
     //   id=opc-pane@useClaudeTarget,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs without carrying target authority. Posts the target on the first direct presence under a 13 s ACK timeout, keeping Claude/Neon targetRef and OpenCode full-id witnesses strictly separated.,
+    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs without carrying target authority. Posts the target on the first direct presence; the handoff ends solely by its own ACK, a transport error, or a newer selection (no timer), keeping Claude/Neon targetRef and OpenCode full ids strictly separated.,
     // ]
     function useTarget(target = selectionTarget(), automatic = false, forSession = state.session) {
       if (!automatic) state.viewOnly = null;
@@ -848,105 +834,63 @@
       const destination = oc ? manager : target;
       if (!destination || (state.blocked && !automatic)) return;
       if (!parentEditor) { message('target-status', 'Target not applied: standalone sessions is read-only. Use the sessions panel inside the pane you want to target.', true); return; }
-      clearTimeout(state.targetAction?.timer);
       const action = { id: id(), sequence: ++state.targetSequence, backend: oc ? 'opencode' : hostBackend(forSession), target: destination, identity: identityOf(forSession), executionId: oc ? null : (forSession?.executionId || null), automatic, editorId: null, editors: new Set(), sent: false };
       state.targetAction = action;
+      state.targetRoomId = oc ? destination.sessionId : (forSession?.id || forSession?.executionId || null);
       const live = () => state.targetAction === action && (action.backend === 'opencode' ?
-        isOpenCode(state.session) && openCodeManagerTarget(state.session)?.sessionId === action.target.sessionId &&
-          openCodeManagerTarget(state.session)?.witness === action.target.witness :
+        isOpenCode(state.session) && openCodeManagerTarget(state.session)?.sessionId === action.target.sessionId :
         !isOpenCode(state.session) && identityOf(state.session) === action.identity);
       action.live = live;
       message('target-status', automatic ? 'Connecting to ' + (forSession?.title || forSession?.id || forSession?.uuid) + ' · checking Send target' : 'Waiting for this parent editor; target not yet applied');
       const hello = { schemaVersion: 1, type: 'hello', clientId, requestId: action.id };
       parentEditor.postMessage(hello, origin);
       try { state.channel?.postMessage(hello); } catch (_) { /* optional duplicate discovery only */ }
+      void refreshTargetDisplay();
     }
 
-    // ---- Composer-only single-session /api/cards hold (P3 W2.3, Option A)
-    // Starts ONLY when app.js calls watchComposer(executionId, listener) with a non-null id; strictly one
-    // parked GET /api/cards?ids=<id>&since=V&hold=25 at a time (no interval, no second timer); stops cleanly on
-    // watchComposer(null), pagehide, unload, or stopComposerWatch().
-    const composerWatch = { id: null, listener: null, version: null, seededId: null, last: null, gen: 0, abort: null, timer: null };
-    function stopComposerWatch(clearTarget = false) {
-      composerWatch.gen++;
-      clearTimeout(composerWatch.timer); composerWatch.timer = null;
-      const prev = composerWatch.abort; composerWatch.abort = null; prev?.abort();
-      if (clearTarget) {
-        composerWatch.id = null; composerWatch.listener = null;
-        composerWatch.seededId = null; composerWatch.last = null;
-      }
+    // ---- Visibility-gated UI display refresh of the selected target's Room session (Desk D-628)
+    // While the page is visible and a target is selected, reads GET /api/v2/sessions/<exact id> (cache no-store)
+    // directly from Room on the same 3 s UI display-refresh cadence the V2 panes use, on visibilitychange -> visible,
+    // on target change and after any press/ACK. No long-poll hold, no cursor/since parameter and no backoff loop; a
+    // failed read is shown in the target status line.
+    function cardStateFromRoom(meta) {
+      const closed = meta.state === 'closed' || meta.close_requested_at != null;
+      const lifecycle = closed ? 'ended' : meta.process === 'gone' ? 'sleeping' : meta.state === 'open' ? 'live' : null;
+      return {
+        generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
+        role: typeof meta.role === 'string' ? meta.role : null,
+        gone: false,
+        lifecycle,
+        state: typeof meta.shows === 'string' ? meta.shows : null,
+        liveState: { process: meta.process ?? null, turn: meta.turn ?? null, shows: meta.shows ?? null, context_tokens: meta.context?.occupancy_tokens ?? null, context_window: meta.context?.window_tokens ?? null, context_at: meta.context?.measured_at ?? null },
+      };
     }
-    async function composerCardsLoop(gen, sid) {
-      let backoff = 1000;
-      while (composerWatch.gen === gen && composerWatch.id === sid && typeof composerWatch.listener === 'function') {
-        if (doc.hidden || view?.frameElement?.closest?.('[hidden]')) return;
-        const useSince = typeof composerWatch.version === 'string' && !!composerWatch.version && composerWatch.seededId === sid;
-        const params = new URLSearchParams({ ids: sid });
-        if (useSince) { params.set('since', composerWatch.version); params.set('hold', String(CARDS_HOLD_SECONDS)); }
-        const ctrl = new AbortController();
-        composerWatch.abort = ctrl;
-        const timeout = setTimeout(() => ctrl.abort(), CARDS_TIMEOUT_MS);
-        try {
-          const response = await fetch('/api/cards?' + params, { signal: ctrl.signal, cache: 'no-store', headers: { 'X-Pane-Tab': PANE_TAB_ID } });
-          const raw = await response.text();
-          if (composerWatch.gen !== gen || composerWatch.id !== sid) return;
-          if (response.ok) {
-            backoff = 1000;
-            composerWatch.seededId = sid;
-            const data = JSON.parse(raw);
-            if (data && typeof data === 'object') {
-              if (typeof data.version === 'string' && data.version) composerWatch.version = data.version;
-              const card = data.cards && typeof data.cards === 'object' ? data.cards[sid] : undefined;
-              const cardState = data.states && typeof data.states === 'object' ? (data.states[sid] || null) : null;
-              if (card !== undefined) {
-                composerWatch.last = { id: sid, card, state: cardState };
-                if (typeof composerWatch.listener === 'function') {
-                  try { composerWatch.listener(card, cardState, data); } catch (_) { /* listener error never kills watch */ }
-                }
-              }
-            }
-            continue;
-          }
-          await new Promise(resolve => { composerWatch.timer = setTimeout(resolve, backoff); });
-          backoff = Math.min(backoff * 2, 5000);
-        } catch (e) {
-          if (composerWatch.gen !== gen || composerWatch.id !== sid) return;
-          if (e?.name === 'AbortError' && ctrl.signal.aborted && composerWatch.abort !== ctrl) return;
-          await new Promise(resolve => { composerWatch.timer = setTimeout(resolve, backoff); });
-          backoff = Math.min(backoff * 2, 5000);
-        } finally {
-          clearTimeout(timeout);
-          if (composerWatch.abort === ctrl) composerWatch.abort = null;
+    function deliverTargetSession(room) {
+      const meta = room.session, host = parentEditor;
+      if (!host || !meta) return;
+      if (typeof host.opcApplyTargetSession === 'function') { host.opcApplyTargetSession(room); return; }
+      if (typeof host.applyClaudeCard === 'function') host.applyClaudeCard({ ...meta }, cardStateFromRoom(meta), room);
+    }
+    async function refreshTargetDisplay() {
+      const sid = state.targetRoomId;
+      if (!sid || doc.hidden || targetDisplayBusy) return;
+      targetDisplayBusy = true;
+      try {
+        if (parentEditor && typeof parentEditor.refreshRoomState === 'function') {
+          // The host composer's own visibility-gated display refresh: it reads GET /api/v2/sessions/<sid>
+          // (cache no-store) and /api/v2/managers from Room and repaints its target card (renderTarget).
+          const res = await parentEditor.refreshRoomState(sid);
+          if (state.targetRoomId !== sid) return;
+          if (res && res.ok === false) message('target-status', 'Target session read failed: ' + ((res.errors && res.errors.join(' · ')) || 'unknown error'), true);
+          else { const node = $('target-status'); if (node && /^Target session read failed/.test(node.textContent || '')) message('target-status', '', false); }
+          return;
         }
-      }
-    }
-    function startComposerWatch() {
-      if (!composerWatch.id || typeof composerWatch.listener !== 'function') return;
-      if (doc.hidden || view?.frameElement?.closest?.('[hidden]')) return;
-      const sid = composerWatch.id;
-      stopComposerWatch(false);
-      void composerCardsLoop(composerWatch.gen, sid);
-    }
-    // @beacon[
-    //   id=opc-pane@watchComposer,
-    //   slice_labels=opc-pane,opc-v2,
-    //   kind=ast,
-    //   comment=Composer-only single-session /api/cards hold for desktop app.js applyClaudeCard: starts strictly when app.js registers a non-null executionId, compares composerWatch.id === nextId so fresh listener closures never abort/re-park a same-id hold, holds at most one parked /api/cards?ids=<id>&since=V&hold=25 request at a time, and stops cleanly on watchComposer(null), pagehide, or unload.,
-    // ]
-    function watchComposer(executionId, listener) {
-      const nextId = typeof executionId === 'string' && executionId ? executionId : null;
-      const nextListener = typeof listener === 'function' ? listener : null;
-      if (!nextId || !nextListener) { stopComposerWatch(true); return; }
-      const same = composerWatch.id === nextId;
-      composerWatch.id = nextId;
-      composerWatch.listener = nextListener;
-      if (composerWatch.last?.id === nextId) {
-        try { nextListener(composerWatch.last.card, composerWatch.last.state, { version: composerWatch.version, reset: false }); } catch (_) {}
-      } else {
-        composerWatch.last = null;
-        composerWatch.seededId = null;
-      }
-      if (!same || (!composerWatch.abort && !composerWatch.timer)) startComposerWatch();
+        const room = await readRoomSession(sid);
+        if (state.targetRoomId !== sid) return;
+        deliverTargetSession(room);
+      } catch (e) {
+        if (state.targetRoomId === sid) message('target-status', 'Target session read failed: ' + (e.message || e), true);
+      } finally { targetDisplayBusy = false; }
     }
 
     // ---- Desktop column dividers
@@ -986,26 +930,96 @@
       });
     }
 
+    // ---- Launch model suggestions from the one App metadata payload (GET /api/app/metadata -> models)
+    function modelCatalogSlice() {
+      const meta = globalThis.opcAppMetadata;
+      if (!meta || typeof meta.get !== 'function') throw new Error('opcAppMetadata is unavailable');
+      const payload = meta.get();
+      const models = payload && typeof payload === 'object' ? payload.models : null;
+      if (!models || typeof models !== 'object') throw new Error('GET /api/app/metadata carries no models catalog');
+      return models;
+    }
+    function neonModelLabel(label) {
+      const text = String(label || '').trim();
+      if (!text) return '';
+      return /confirmed at setup/i.test(text) ? text : text + ' (confirmed at setup)';
+    }
+    function populateLaunchModels(runtime) {
+      const listEl = $('claude-new-models'), noteEl = $('claude-new-models-note'), modelEl = $('claude-new-model'), effortEl = $('claude-new-effort');
+      const showNote = (text, error = false) => { if (!noteEl) return; noteEl.textContent = text; noteEl.dataset.error = String(error); };
+      if (listEl && typeof listEl.replaceChildren === 'function') listEl.replaceChildren();
+      let catalog;
+      try { catalog = modelCatalogSlice(); }
+      catch (e) {
+        if (modelEl?.dataset) modelEl.dataset.runtime = runtime;
+        showNote('models not known', true);
+        notice('models not known: the model catalog (/api/app/metadata) did not answer — ' + (e.message || String(e)), true);
+        return;
+      }
+      if (runtime === 'opencode') { showNote(''); return; }
+      const addOption = (value, label) => {
+        if (!value || !listEl) return;
+        const option = doc.createElement('option');
+        option.value = value;
+        option.textContent = label || value;
+        listEl.append(option);
+      };
+      const setDefaults = block => {
+        if (modelEl && !modelEl.dataset?.chosen && modelEl.dataset?.runtime !== runtime && typeof block?.launch_default?.model === 'string' && block.launch_default.model) modelEl.value = block.launch_default.model;
+        if (modelEl?.dataset) modelEl.dataset.runtime = runtime;
+        if (effortEl && !effortEl.dataset?.chosen && effortEl.dataset?.runtime !== runtime && typeof block?.launch_default?.effort === 'string' && block.launch_default.effort) effortEl.value = block.launch_default.effort;
+        if (effortEl?.dataset) effortEl.dataset.runtime = runtime;
+      };
+      if (runtime === 'antigravity') {
+        const block = catalog.antigravity;
+        const models = block && typeof block === 'object' ? block.models : null;
+        if (!models || typeof models !== 'object' || !Object.keys(models).length) { showNote('models not known', true); return; }
+        for (const [modelId, spec] of Object.entries(models)) {
+          const label = spec && typeof spec.label === 'string' && spec.label ? spec.label : modelId;
+          addOption(modelId, neonModelLabel(label));
+        }
+        setDefaults(block);
+        showNote('Neon models: confirmed at setup');
+        return;
+      }
+      const block = catalog.claude_max;
+      if (!block || typeof block !== 'object') { showNote('models not known', true); return; }
+      const suggestions = Array.isArray(block.launch_suggestions) ? block.launch_suggestions : [];
+      for (const suggestion of suggestions) {
+        if (typeof suggestion === 'string') addOption(suggestion, suggestion);
+        else if (suggestion && typeof suggestion.id === 'string' && suggestion.id) addOption(suggestion.id, typeof suggestion.label === 'string' && suggestion.label ? suggestion.label : suggestion.id);
+      }
+      setDefaults(block);
+      showNote(suggestions.length ? '' : 'models not known', !suggestions.length);
+    }
+    function wireModelCatalog() {
+      const select = $('manager-new-runtime');
+      const current = () => (select?.value || 'claude');
+      populateLaunchModels(current());
+      if (select?.addEventListener) select.addEventListener('change', () => {
+        const runtime = current();
+        populateLaunchModels(runtime);
+        queueMicrotask(() => { if (current() === runtime) populateLaunchModels(runtime); });
+      });
+    }
+
     // ---- Wire page lifecycle, dividers, editor messages, and V2 direct mounts
     // @beacon[
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,opc-v2,opc-v2-programs,
     //   kind=ast,
-    //   comment=Connects the desktop split dividers, page lifecycle visibility/composer-watch boundaries, parent editor message bridge, and wireV2Direct direct-mounted V2 Programs, Conversation, and Rounds controllers with zero V1 sidebar DOM or capture listeners.,
+    //   comment=Connects the desktop split dividers, page visibility boundaries (programs visibility and target display refresh when visible), parent editor message bridge, dynamic model catalog suggestions, and wireV2Direct direct-mounted V2 Programs, Conversation, and Rounds controllers with zero V1 sidebar DOM or capture listeners.,
     // ]
     function wire() {
       programsShown();
       doc.addEventListener?.('visibilitychange', () => {
         programsShown();
-        if (doc.hidden) stopComposerWatch(false);
-        else if (composerWatch.id && composerWatch.listener && !composerWatch.abort && !composerWatch.timer) startComposerWatch();
+        if (!doc.hidden) void refreshTargetDisplay();
       });
-      view?.addEventListener?.('pagehide', () => { state.programsPageHidden = true; programsShown(); stopComposerWatch(false); });
-      view?.addEventListener?.('beforeunload', () => stopComposerWatch(false));
-      view?.addEventListener?.('unload', () => stopComposerWatch(false));
+      view?.addEventListener?.('pagehide', () => { state.programsPageHidden = true; programsShown(); });
       view?.addEventListener?.('pageshow', () => {
         state.programsPageHidden = false; programsShown();
-        if (composerWatch.id && composerWatch.listener && !composerWatch.abort && !composerWatch.timer) startComposerWatch();
+        if (!doc.hidden) void refreshTargetDisplay();
       });
       sideDivider(); sideDivider(COLUMNS.view); sideDivider(COLUMNS.rounds);
       if ($('pane-view')) $('pane-view').onclick = () => { if (!viewShown()) return void showPane('view'); doc.documentElement.classList.remove('view-on'); viewChanged(); };
@@ -1013,17 +1027,21 @@
       view?.addEventListener?.('message', targetMessage);
       view?.addEventListener?.('message', event => {
         if (event.source === parentEditor && event.origin === origin && event.data?.schemaVersion === 1 && event.data?.type === 'host-launch') {
-          void v2MarksClient?.fetchManagers?.(true)?.catch?.(() => {});
+          const pending = v2MarksClient?.fetchManagers?.(true);
+          if (pending && typeof pending.then === 'function') pending.then(() => refreshReplyDestination(), err => reportManagersError(err));
           v2ProgramsCtrl?.refresh?.(true);
         }
       });
       view?.addEventListener?.('message', event => {
-        if (event.source === parentEditor && event.origin === origin && event.data?.schemaVersion === 1 &&
-          event.data?.type === 'browse-session' && typeof event.data.uuid === 'string') {
+        if (event.source === parentEditor && event.origin === origin && event.data?.schemaVersion === 1 && event.data?.type === 'browse-session') {
+          let sid = typeof event.data.sessionId === 'string' ? event.data.sessionId : (typeof event.data.id === 'string' ? event.data.id : null);
+          if (!sid && typeof event.data.uuid === 'string') {
+            const matches = (v2MarksClient?.getManagers?.() || []).filter(m => (m.native_id === event.data.uuid || m.nativeId === event.data.uuid || m.uuid === event.data.uuid) && typeof m.id === 'string');
+            if (matches.length === 1) sid = matches[0].id;
+          }
+          if (!sid) { reportSessionError('browse-session requires the exact Room session id (sessionId)'); return; }
           showPane('conversation');
-          const uid = event.data.uuid;
-          const mgr = (v2MarksClient?.getManagers?.() || []).find(m => m.id === 'agy-' + uid || m.id === 'cc-' + uid);
-          void selectFromV2(mgr ? mgr.id : 'cc-' + uid, { forceTarget: true, fallbackAgyUuid: mgr ? null : uid });
+          void selectFromV2(sid, { forceTarget: true });
         }
       });
       view?.addEventListener?.('message', event => {
@@ -1033,23 +1051,20 @@
           void selectFromV2(event.data.sessionId, { forceTarget: true });
         }
       });
+      wireModelCatalog();
       wireV2Direct();
+      setInterval(() => { if (!doc.hidden && state.targetRoomId) void refreshTargetDisplay(); }, TARGET_DISPLAY_REFRESH_MS);
     }
 
     // ---- Direct-mounted V2 Programs, Conversation, and Rounds
     function v2CanonicalId(session) {
       if (!session) return null;
-      if (session.backend === 'history' && typeof session.key === 'string') {
+      if (archived(session) && typeof session.key === 'string') {
         const idx = session.key.indexOf(':');
         return idx >= 0 ? session.key.slice(idx + 1) : session.key;
       }
-      if (isOpenCode(session) && typeof session.id === 'string') return session.id;
-      if (isAntigravity(session)) {
-        if (typeof session.executionId === 'string' && session.executionId.startsWith('agy-')) return session.executionId;
-        if (typeof session.uuid === 'string' && session.uuid) return 'agy-' + session.uuid;
-      }
-      if (typeof session.executionId === 'string' && /^(cc-|agy-)/.test(session.executionId)) return session.executionId;
-      if (typeof session.uuid === 'string' && session.uuid) return 'cc-' + session.uuid;
+      if (typeof session.id === 'string' && session.id) return session.id;
+      if (typeof session.executionId === 'string' && session.executionId) return session.executionId;
       return null;
     }
     function syncV2Selection(explicitId = null) {
@@ -1059,12 +1074,6 @@
       if (v2ProgramsCtrl) v2ProgramsCtrl.setActiveSession(sid);
       if (v2ConvCtrl) v2ConvCtrl.setSession(sid);
       if (v2RoundsCtrl) v2RoundsCtrl.setSession(sid);
-    }
-    function v2SessionBackend(sid) {
-      if (typeof sid !== 'string') return 'claude';
-      if (sid.startsWith('ses_')) return 'opencode';
-      if (sid.startsWith('agy-')) return 'antigravity';
-      return 'claude';
     }
     function isKnownNonManager(sid) {
       const programs = v2ProgramsCtrl?.getState?.()?.programs;
@@ -1080,66 +1089,68 @@
       selection.begin('view');
       state.target = null;
       state.leaf = null;
+      state.targetRoomId = null;
       state.generation++;
       state.session = session;
       state.scope = session.scopes?.[0] || null;
-      leaveHeld();
+      unhold();
     }
-    async function selectFromV2(rawId, { forceReload = false, readOnly = false, forceTarget = false, fallbackAgyUuid = null } = {}) {
+    async function selectFromV2(rawId, { forceReload = false, readOnly = false, forceTarget = false } = {}) {
       if (typeof rawId !== 'string' || !rawId.trim()) return;
       const sid = rawId.trim();
       syncV2Selection(sid);
       showPane('conversation');
+      let room;
+      try { room = await readRoomSession(sid); }
+      catch (e) { reportSessionError('Cannot read session ' + sid + ': ' + (e.message || e)); return; }
+      const meta = room.session, engine = engineOf(meta);
       if (readOnly) {
-        const backend = v2SessionBackend(sid);
-        setReadOnlySession(backend === 'opencode'
-          ? { backend: 'opencode', source: 'opencode', id: sid, sessionRef: sid, scopes: [{ label: 'main', scopeRef: 'main' }] }
-          : { backend, source: 'host', executionId: sid, uuid: sid.replace(/^(?:cc-|agy-)/i, ''), role: 'worker', scopes: [{ label: 'main', scopeRef: 'main' }] });
+        const session = sessionFromRoom(meta, { readOnly: true });
+        if (!session) { reportSessionError('Session ' + sid + ' has no recorded engine'); return; }
+        setReadOnlySession(session);
         return;
       }
       const mgrList = () => v2MarksClient?.getManagers?.() || [];
       let mgrEntry = mgrList().find(m => m.id === sid) || null;
       if (!mgrEntry && !forceTarget && !isKnownNonManager(sid) && !mgrList().length && v2MarksClient?.fetchManagers) {
         const lookupIntent = selection.begin('view');
-        try { await v2MarksClient.fetchManagers(false); } catch (_) {}
+        try { await v2MarksClient.fetchManagers(false); }
+        catch (e) { reportManagersError(e); return; }
         if (!selection.current(lookupIntent)) return;
         mgrEntry = mgrList().find(m => m.id === sid) || null;
       }
-      if (OPENCODE_ID.test(sid)) {
+      if (engine === 'opencode') {
         if (!forceTarget && !mgrEntry) {
-          setReadOnlySession(openCodeSession({ id: sid, managerClaim: null }));
+          setReadOnlySession(sessionFromRoom(meta, { readOnly: true, managerClaim: null }));
           return;
         }
         const intent = selection.begin('manager');
         if (forceReload && state.session && isOpenCode(state.session) && state.session.id === sid) {
           await browse(state.session, null, null, { intent, reload: true });
         } else {
-          await openOpenCode(mgrEntry ? { id: sid, title: v2ManagerNamesOf(mgrEntry)[0] || sid, role: 'manager', manager: true } : sid, { intent });
+          const claim = mgrEntry ? 'row' : (forceTarget ? 'id' : null);
+          const session = sessionFromRoom(meta, { managerClaim: claim });
+          if (!session) { reportSessionError('Session ' + sid + ' could not be opened'); return; }
+          await browse(session, null, null, { intent });
         }
         return;
       }
-      const canonicalHostId = HOST_EXEC_ID.test(sid) ? sid : (CLAUDE_UUID.test(sid) ? 'cc-' + sid : null);
-      if (canonicalHostId) {
-        if (!forceTarget && !mgrEntry) {
-          const backend = v2SessionBackend(canonicalHostId);
-          setReadOnlySession({ backend, source: 'host', executionId: canonicalHostId, uuid: canonicalHostId.slice(canonicalHostId.indexOf('-') + 1), role: 'worker', scopes: [{ label: 'main', scopeRef: 'main' }] });
+      if (engine === 'claude' || engine === 'antigravity') {
+        if (!forceTarget && !mgrEntry && !isManagerMeta(meta)) {
+          setReadOnlySession(sessionFromRoom(meta, { readOnly: true, copy: room.copy }));
+          return;
+        }
+        const row = sessionFromRoom(meta, { copy: room.copy });
+        if (!row) { reportSessionError('Session ' + sid + ' has no recorded host engine'); return; }
+        if (!autoTargets(row)) {
+          setReadOnlySession(sessionFromRoom(meta, { readOnly: true, copy: room.copy }));
           return;
         }
         const intent = selection.begin('manager');
-        const cached = v2HostAuthority.get(canonicalHostId) || null;
-        const staleCache = !isHostAuthorityFresh(cached, mgrEntry) || state.session?.executionId === canonicalHostId;
-        const forceFetch = forceReload || forceTarget || staleCache;
-        let row = await ensureV2HostAuthority(canonicalHostId, { force: forceFetch });
-        if (!row && fallbackAgyUuid && CLAUDE_UUID.test(fallbackAgyUuid) && selection.current(intent)) {
-          row = await ensureV2HostAuthority('agy-' + fallbackAgyUuid, { force: forceFetch });
-          if (!selection.current(intent)) return;
-          if (row) syncV2Selection('agy-' + fallbackAgyUuid);
-        }
-        if (!selection.current(intent)) return;
-        if (row) {
-          await browse(row, null, null, { intent, reload: forceReload || state.session?.sessionRef === row.sessionRef });
-        }
+        await browse(row, null, null, { intent, reload: forceReload || state.session?.sessionRef === row.sessionRef });
+        return;
       }
+      reportSessionError('Session ' + sid + ' has no recorded engine');
     }
     function desktopV2EditNote(item) {
       const editor = noteEditor();
@@ -1215,10 +1226,12 @@
       const textBody = String(turnOrItem.text || turnOrItem.excerpt || '').trim();
       if (!textBody) return false;
       const sid = turnOrItem.session_id || state.v2SelectedId || '';
-      const backend = v2SessionBackend(sid);
-      const convId = backend === 'opencode' ? sid : sid.replace(/^(?:cc-|agy-)/, '');
-      const msgId = (typeof turnOrItem.subject === 'string' && turnOrItem.subject.includes('@')) ? turnOrItem.subject.split('@').slice(1).join('@') : String(turnOrItem.seq ?? '');
       const curSid = v2CanonicalId(state.session);
+      const selected = !!state.session && curSid === sid;
+      const backend = selected ? engineOf(state.session) : (engineOf({ engine: turnOrItem.runtime, backend: turnOrItem.engine }) || null);
+      if (!backend) { notice('Read Aloud: session engine not known for ' + (sid || 'this turn'), true); return false; }
+      const convId = backend === 'opencode' ? sid : (selected ? (state.session.uuid || state.session.native_id || sid) : (turnOrItem.native_session_id || sid));
+      const msgId = (typeof turnOrItem.subject === 'string' && turnOrItem.subject.includes('@')) ? turnOrItem.subject.split('@').slice(1).join('@') : String(turnOrItem.seq ?? '');
       const sameHostManager = !!state.session && !isOpenCode(state.session) && !archived(state.session)
         && state.session.source === 'host' && role(state.session) === 'manager'
         && ref(state.target) && state.session.targetRef === state.target
@@ -1246,7 +1259,8 @@
       const insp = parentEditor?.opcToolInspector;
       if (!insp || typeof insp.showV2Tool !== 'function' || !v2MarksClient || !sessionId || !tool?.id) return false;
       const sessionTitle = state.session ? sessionName(state.session) : sessionId;
-      const runtime = v2SessionBackend(sessionId);
+      const runtime = state.session && state.session.id === sessionId ? engineOf(state.session) : (turn?.runtime || turn?.engine || null);
+      if (!runtime) { notice('Tool inspection: session engine not known for ' + sessionId, true); return false; }
       insp.showV2Tool({
         sessionId,
         sessionTitle,
@@ -1258,11 +1272,38 @@
       return true;
     }
 
+    function v2ScriptBase() {
+      const meta = doc.querySelector?.('meta[name="opc-companion-commit"]');
+      const raw = meta ? (typeof meta.getAttribute === 'function' ? meta.getAttribute('content') : meta.content) : '';
+      const commit = typeof raw === 'string' ? raw.trim() : '';
+      return /^[0-9a-f]{40}$/.test(commit) ? '/src/companion/' + commit + '/v2/' : '/v2/';
+    }
+    function v2ModulesReady(needPrograms) {
+      return !!(globalThis.opcV2Marks && globalThis.opcV2Conversation && globalThis.opcV2Rounds && (!needPrograms || globalThis.opcV2Programs));
+    }
+    function loadV2ScriptsDirect() {
+      const base = v2ScriptBase();
+      let chain = Promise.resolve();
+      for (const [file, globalName] of V2_SCRIPTS) {
+        chain = chain.then(() => {
+          if (globalThis[globalName]) return null;
+          return new Promise((resolve, reject) => {
+            const s = doc.createElement('script');
+            s.src = base + file;
+            s.onload = () => resolve();
+            s.onerror = () => reject(new Error('Failed to load ' + s.src));
+            (doc.head || doc.body || doc.documentElement).append(s);
+          });
+        });
+      }
+      return chain;
+    }
+
     // @beacon[
     //   id=opc-v2@wireV2Direct,
     //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-programs,opc-v2-conversation,opc-v2-rounds,
     //   kind=ast,
-    //   comment=Direct-mounts shared V2 Programs, Conversation, and unified Rounds+Starred modules into desktop #v2-programs-host, #v2-conv-host, and #v2-rounds-host (zero iframes, zero V1/V2 toggle) sharing one opcV2Marks client, wires desktop callbacks (onInspectTool, onEditNote -> opcNoteEditor, onReply -> reply.js, onReadAloud -> read-aloud.js, onOpenView/onOpenProgram/onOpenReport -> View, onSelectSession -> Dictation target sync, onNewSession -> V1 dialog overlay), prefetches on-demand /api/claude/target authority for the primary Manager, and handles :9912-down HTTP 503 bootstrap recovery via /api/v2/health retry + dynamic asset injection.,
+    //   comment=Direct-mounts shared V2 Programs, Conversation, and unified Rounds+Starred modules into desktop #v2-programs-host, #v2-conv-host, and #v2-rounds-host (zero iframes, zero V1/V2 toggle) sharing one opcV2Marks client; loads every V2 module once directly from the same-snapshot /src/companion/<commit>/v2/ base when the companion commit meta is present (else /v2/), showing a visible error if a script fails and never retrying on a timer; wires desktop callbacks (onInspectTool, onEditNote -> opcNoteEditor, onReply -> reply.js, onReadAloud -> read-aloud.js, onOpenView/onOpenProgram/onOpenReport -> View, onSelectSession -> Dictation target sync, onNewSession -> V1 dialog overlay) and reports a failed /api/v2/managers read visibly.,
     // ]
     function wireV2Direct() {
       const programsHost = $('v2-programs-host'), convHost = $('v2-conv-host'), roundsHostEl = $('v2-rounds-host');
@@ -1270,29 +1311,13 @@
       const programsPaneVisible = () => !parentEditor || !doc.documentElement?.classList?.contains('hide-sidebar');
 
       const showBootUnavailable = msg => {
-        const textMsg = msg || 'Manager App V2 unavailable (restarting?) — retrying…';
+        const textMsg = msg || 'Manager App V2 is unavailable: its scripts could not be loaded';
         for (const host of [programsHost, convHost, roundsHostEl]) {
           if (!host) continue;
           let box = host.querySelector('.v2-boot-unavail');
           if (!box) { box = doc.createElement('div'); box.className = 'v2-boot-unavail'; box.setAttribute('role', 'status'); host.replaceChildren(box); }
           box.textContent = textMsg;
         }
-      };
-      const loadScriptSequential = src => new Promise((resolve, reject) => {
-        const s = doc.createElement('script');
-        s.src = src;
-        s.onload = () => resolve();
-        s.onerror = () => reject(new Error('Failed to load ' + src));
-        (doc.head || doc.body || doc.documentElement).append(s);
-      });
-      const ensureV2Stylesheet = () => {
-        const href = '/v2/v2-widgets.css';
-        const existing = [...doc.querySelectorAll('link[rel="stylesheet"]')].find(l => (l.getAttribute('href') || '').split('?')[0] === href);
-        if (existing) existing.remove();
-        const link = doc.createElement('link');
-        link.rel = 'stylesheet';
-        link.href = href + '?r=' + Date.now();
-        (doc.head || doc.documentElement).append(link);
       };
       const openNewDialog = kind => {
         const btn = $(kind==='sub'?'history-new-sub':'history-new-manager');
@@ -1301,16 +1326,12 @@
       };
 
       const mountDirectModules = () => {
-        if (!v2Direct || !globalThis.opcV2Marks || !globalThis.opcV2Conversation || !globalThis.opcV2Rounds) return false;
-        if (programsHost && !globalThis.opcV2Programs) return false;
-        if (v2BootTimer) { clearInterval(v2BootTimer); v2BootTimer = null; }
+        if (!v2Direct || !v2ModulesReady(!!programsHost)) return false;
         if (!v2MarksClient) {
           v2MarksClient = globalThis.opcV2Marks.createMarksClient({ doc });
           v2MarksClient.subscribe?.(ev => {
-            if (ev?.type === 'managers') {
-              prefetchTopV2Manager();
-              refreshReplyDestination();
-            }
+            if (ev?.type === 'managers') refreshReplyDestination();
+            else if (ev?.type === 'managers_error') reportSessionError(ev.message || 'Managers refresh failed');
           });
         }
         if (programsHost && !v2ProgramsCtrl && globalThis.opcV2Programs) {
@@ -1334,7 +1355,8 @@
               onOpenView: (handle, orig) => openView(handle, orig || { from: 'programs' }),
             },
           });
-          void v2MarksClient.fetchManagers(true).then(() => prefetchTopV2Manager()).catch(() => {});
+          const managersRead = v2MarksClient.fetchManagers(true);
+          managersRead.then(() => refreshReplyDestination(), err => reportManagersError(err));
         }
         if (convHost && !v2ConvCtrl) {
           convHost.replaceChildren();
@@ -1382,29 +1404,10 @@
         return true;
       };
 
-      if (v2Direct) {
-        if (!mountDirectModules()) {
-          showBootUnavailable();
-          let loadingAssets = false;
-          v2BootTimer = setInterval(async () => {
-            if (loadingAssets || doc.hidden) return;
-            try {
-              const resp = await fetch('/api/v2/health', { cache: 'no-store' });
-              if (!resp.ok) return;
-              loadingAssets = true;
-              ensureV2Stylesheet();
-              const bust = '?r=' + Date.now();
-              for (const path of ['/v2/markdown.js', '/v2/v2-marks-client.js', '/v2/v2-programs-pane.js', '/v2/v2-conversation-core.js', '/v2/v2-rounds-pane.js']) {
-                await loadScriptSequential(path + bust);
-              }
-              mountDirectModules();
-            } catch (_) {
-              showBootUnavailable();
-            } finally {
-              loadingAssets = false;
-            }
-          }, 3000);
-        }
+      if (v2Direct && !mountDirectModules()) {
+        loadV2ScriptsDirect().then(() => {
+          if (!mountDirectModules()) showBootUnavailable('Manager App V2 unavailable: required V2 modules did not load from ' + v2ScriptBase());
+        }).catch(err => showBootUnavailable('Manager App V2 scripts failed to load: ' + (err.message || err)));
       }
     }
 
@@ -1419,7 +1422,7 @@
       setSideWidth, identityOf, openOpenCode, openCodeSession,
       revealInList, originOf, openInView, callTurn, callStar, showPane, openView, showTurn, viewChanged, roundsHost,
       programsShown, conversationKey, currentManager, openCurrentManager,
-      watchComposer, stopComposerWatch, ensureV2HostAuthority, selectFromV2,
+      selectFromV2, refreshTargetDisplay,
       v2Direct: () => ({ marks: v2MarksClient, programs: v2ProgramsCtrl, conv: v2ConvCtrl, rounds: v2RoundsCtrl }),
       desktopV2ManagerNames,
       openRunning: key => {
@@ -1461,7 +1464,7 @@
       changed: () => { history.viewChanged(); history.roundsHost(); },
       turnOf: callRef => history.callTurn(callRef),
       starOf: callRef => history.callStar(callRef),
-      watchComposer: (execId, listener) => history.watchComposer(execId, listener),
+      refreshTarget: () => history.refreshTargetDisplay(),
     });
   }
 })();

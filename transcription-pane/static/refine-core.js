@@ -245,16 +245,14 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude Refine sends the assembled system and user text through /api/note-writer on the login selected for new work, with the chosen model effort and output allowance; no browser Claude key or API fallback. Routers keep their existing bodies and billing. Completed text checks cancellation caller deadlines measured cache counts and the existing bounded caller retry retain their owners.,
+  //   comment=Claude Refine sends the assembled system and user text through /api/note-writer on the login selected for new work, with the chosen model effort and output allowance; no browser Claude key or API fallback. Routers keep their existing bodies and billing. Completed text checks Dan's Cancel measured cache counts and the bounded caller retry stay with their owners; no timer ends a request.,
   // ]
   async function callOnce(options, dependencies = {}) {
     const { provider: p, model, apiKey, system, user, anthropicUser,
       thinking: lvl = models()?.claude_max.note_writer.default.effort ?? null, routerCache = false,
       outputTokens = refineOutputPolicy(p, model)?.defaultTokens ?? null,
-      controller: ctrl = new AbortController(), signal, deadline, now = () => Date.now(),
-      fetch: transport = dependencies.transport || ((...args) => globalThis.fetch(...args)),
-      setInterval: startInterval = (...args) => globalThis.setInterval(...args),
-      clearInterval: stopInterval = (...args) => globalThis.clearInterval(...args) } = options;
+      controller: ctrl = new AbortController(), signal,
+      fetch: transport = dependencies.transport || ((...args) => globalThis.fetch(...args)) } = options;
     if (!isTransportProvider(p) || typeof model !== 'string' || !model.trim() ||
         typeof lvl !== 'string' || !lvl.trim()) {
       const error = new Error('GET /api/app/metadata unavailable or selection incomplete; select a provider, model and thinking. Retry the model catalog.');
@@ -266,11 +264,6 @@
     if (signal && signal !== ctrl.signal) {
       if (signal.aborted) cancel(); else signal.addEventListener('abort', cancel, { once: true });
     }
-    const timer = deadline ? startInterval(() => {
-      if (ctrl.signal.aborted) return stopInterval(timer);
-      const end = deadline();
-      if (end && now() >= end) { ctrl.reason_ = 'timeout'; ctrl.abort(); stopInterval(timer); }
-    }, 500) : null;
     try {
       if (p === 'openrouter' || p === 'deepinfra') {
         // Through OpenRouter a Claude model caches only at Anthropic's own breakpoints, sent in content parts (DeepInfra
@@ -316,12 +309,12 @@
         cache: { read: j.usage?.cache_read_input_tokens ?? null, write: j.usage?.cache_creation_input_tokens ?? null } };
     } catch (err) {
       if (err && err.name === 'AbortError') {
-        const e = new Error(ctrl.reason_ === 'user' ? 'Refine canceled.' : 'Refine timed out.');
+        // Only an abort reaches here: Dan's Cancel, or the caller stopping its own controller. No timer ends a call.
+        const e = new Error(ctrl.reason_ === 'user' ? 'Refine canceled.' : 'Refine stopped.');
         e.userCanceled = ctrl.reason_ === 'user'; e.wasAbort = ctrl.reason_ !== 'user'; throw e;
       }
       throw err;
     } finally {
-      if (timer !== null) stopInterval(timer);
       if (signal && signal !== ctrl.signal) signal.removeEventListener('abort', cancel);
     }
   }
@@ -330,7 +323,7 @@
   //   id=opc-pane@retryRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The existing bounded network and HTTP transient backoff wraps subscription and router requests alike. Semantic failure cancellation retry bounds and caller deadlines stay unchanged; never escalate output switch models or fall back to an API route.,
+  //   comment=The one bounded retry policy around every Refine transport: 500/1000/2000/4000/8000 ms after HTTP 429 or 5xx, at most two extra tries for a network failure, and Dan's Cancel aborts at once. Never retried: a cancellation, an owner abort, an incomplete selection or a completed answer; nothing is narrowed by provider.,
   // ]
   async function callWithRetry(options) {
     const delays = [500, 1000, 2000, 4000, 8000];

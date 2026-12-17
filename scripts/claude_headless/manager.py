@@ -65,7 +65,7 @@ def publish_manager_prompt(text: str, path: Path | None = None) -> str:
 #   id=opc@compose_manager_prompt,
 #   slice_labels=opc-basic,opc-manager,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Composes the native Manager prompt through the declarative claude_manager profile (manager.md's slots, the Claude native runtime overlay and the context binding) with startup-pinned MANAGER_PATH or an explicit source; empty doctrine raises ValueError, live slot drift stays loud and non-blocking, strict raises PromptSlotError, and the quick-doctrine preflight still runs before a launch.,
+#   comment=Composes the native Manager prompt through the declarative claude_manager profile (manager.md's slots, the Claude native runtime overlay and the context binding) with startup-pinned MANAGER_PATH or an explicit source; empty doctrine raises ValueError, live slot drift stays loud and non-blocking, and strict raises PromptSlotError (manager-quick retired at C7).,
 # ]
 def compose_manager_prompt(*, strict: bool = False, source: Path | None = None) -> dict:
     """Compose the body-only native Manager prompt; doctrine drift warns loudly, never refuses.
@@ -74,14 +74,13 @@ def compose_manager_prompt(*, strict: bool = False, source: Path | None = None) 
     doctrine's declared slots are replaced with their Claude-native fragments, the native runtime
     section and the shared native context overlay are appended.
 
-    Returns the composition record plus ``source_path``, ``source_sha256`` and ``manager_quick``:
-    the composed system prompt as text, the doctrine file's path and byte SHA-256, the manifest's
+    Returns the composition record plus ``source_path`` and ``source_sha256``:
+    the composed system prompt as text, the doctrine file's path and byte SHA-256, and the manifest's
     ``kind`` / ``profile`` / ``runtime`` / ``doctrine_source`` / ``sources`` / ``slots_applied`` /
-    ``overrides`` / ``prompt_sha256`` / ``bytes`` / ``warnings`` / ``drifted`` / ``drift``, and the
-    quick-agent preflight provenance. Raises ``ValueError`` for an empty doctrine (strict mode also
-    raises :class:`prompt_composer.PromptSlotError` on a slot fault or ``PromptCompositionError`` on residual
-    OpenCode-only text); it never writes, launches or infers anything. The quick-doctrine preflight runs before a
-    launch is composed, so a missing or invalid quick doctrine still refuses before host contact.
+    ``overrides`` / ``prompt_sha256`` / ``bytes`` / ``warnings`` / ``drifted`` / ``drift``.
+    Raises ``ValueError`` for an empty doctrine (strict mode also raises
+    :class:`prompt_composer.PromptSlotError` on a slot fault or ``PromptCompositionError`` on residual
+    OpenCode-only text); it never writes, launches or infers anything.
     """
     path = Path(source) if source is not None else MANAGER_PATH
     raw_bytes = path.read_bytes()
@@ -90,15 +89,10 @@ def compose_manager_prompt(*, strict: bool = False, source: Path | None = None) 
         raise ValueError(f'the Manager source is empty: {path}')
     composed = prompt_composer.compose(
         'claude_manager', strict=strict, source_overrides={'manager': path})
-    # Restart's mandatory composition preflight catches a missing/invalid quick doctrine
-    # BEFORE contacting or closing the host. The actual launch regenerates its snapshot.
-    from .quick_agent import manager_quick_definition
-    _, quick_provenance = manager_quick_definition()
     return {
         **composed,
         "source_path": str(path),
         "source_sha256": hashlib.sha256(raw_bytes).hexdigest(),
-        "manager_quick": quick_provenance,
     }
 
 

@@ -1,7 +1,9 @@
 """Canonical relay artifact files and exact, read-only value retrieval.
 
-Publication callers hold the relay's existing series lock while staging an
-artifact. There is no additional lock, retry, size ceiling or retention service.
+Artifact writes fail closed on any lock or I/O error: canonical bytes are fsynced to
+a sibling temporary file, atomically replaced onto the target path, and the parent
+directory is fsynced. A retained identical file is adopted; conflicting bytes raise
+RuntimeError; any OSError propagates explicitly without swallowing.
 """
 from __future__ import annotations
 
@@ -30,11 +32,20 @@ def select_value(value, json_path):
     return value
 
 
-def write_artifact(path: Path, payload: dict) -> dict:
-    """Stage canonical bytes beside the destination, then atomically rename them.
+def _fsync_dir(directory: Path) -> None:
+    """Fsync a directory descriptor so an atomic rename is durable; fails closed on OSError."""
+    dir_fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
-    The caller serializes publication with the existing series lock. A retained
-    identical file is adopted; a different body is never replaced.
+
+def write_artifact(path: Path, payload: dict) -> dict:
+    """Stage canonical bytes beside the destination, fsync file and parent dir, and atomically rename.
+
+    A retained identical file is adopted; a different body is never replaced.
+    Every I/O or lock error propagates explicitly (fail closed).
     """
     path = path.expanduser().resolve()
     raw = canonical_json(payload) + b"\n"
@@ -50,6 +61,7 @@ def write_artifact(path: Path, payload: dict) -> dict:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
+            _fsync_dir(path.parent)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
@@ -68,7 +80,7 @@ def file_locator(handle: str, key, artifact: dict, payload: dict, json_path: lis
 #   id=relay-file-records@read_locator,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Reads exactly the selected artifact value without writing or starting anything; returns available bytes even on a size or digest mismatch and reports a missing file or path explicitly.,
+#   comment=Reads exactly the selected artifact value without writing or starting anything; returns available bytes even on a size or digest mismatch and reports a missing file, unreadable file, or missing path explicitly.,
 # ]
 def read_locator(locator: dict) -> tuple[bytes | None, str | None]:
     """Read and verify one value; a mismatch reports, never suppresses available output.

@@ -15,18 +15,19 @@ from backup import engine, vault
 from test_backup_engine import _make_engine_fixture, _ports
 
 
-def test_git_command_budget_covers_live_pack_and_keeps_explicit_override(tmp_path, monkeypatch):
+def test_git_read_runs_without_per_command_timeout(tmp_path, monkeypatch):
+    """WO-4: _git_read delegates to _run_capture without any independent command_timeout budget."""
     cat, *_ = _make_engine_fixture(tmp_path, with_git=True)
-    budgets = []
+    calls = []
 
-    def capture(argv, env, cwd, timeout):
-        budgets.append(timeout)
+    def capture(argv, env, cwd):
+        calls.append((list(argv), Path(cwd)))
         return 0, b"captured\n", b""
 
     monkeypatch.setattr(engine, "_run_capture", capture)
     assert engine._git_read(cat, {}, tmp_path, "pack-objects", "--all", "pack") == b"captured\n"
-    engine._git_read(cat, {"command_timeout": 42}, tmp_path, "status")
-    assert budgets == [600, 42]
+    assert engine._git_read(cat, {}, tmp_path, "status") == b"captured\n"
+    assert [argv[-1] for argv, _ in calls] == ["pack", "status"]
 
 
 def _git(repo: Path, *args: str, gitdir: Path | None = None) -> str:

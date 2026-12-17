@@ -3,11 +3,11 @@
 
 So that "is it the machine?" is a lookup, not an investigation, without the instrument becoming a load. A system
 timer (oc-vitals.timer, at :30 past every minute) runs ``--sample``: it reads /proc and a few cheap, fixed answers
-(the Claude host's ``health``, OpenCode's ``/api/info`` and active list, the Workflowy daemon's control snapshot and
-one tiny ``node.read``, the daemon's Windows CPU and memory through ``tasklist``) and appends one JSON line to
-``~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`` (UTC day; closed days gzipped, 120 days kept; WSL
-backup group A). It never lists sessions through the Claude host. Every source has a short timeout; a slow or failed
-source writes null and its reason (``missing``) instead of delaying or failing the sample.
+(the Claude host's ``health``, OpenCode's ``/api/info``, Room's open OpenCode sessions, the Workflowy daemon's control
+snapshot and one tiny ``node.read``, the daemon's Windows CPU and memory through ``tasklist``) and appends one JSON line
+to ``~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`` (UTC day; closed days gzipped, 120 days kept; WSL
+backup group A). It never lists sessions through the Claude host. A failed source writes null and its reason
+(``missing``); hung scheduled runs are bounded solely by the unit's systemd ``TimeoutStartSec=``.
 
 Reading (New York time unless --utc):
   oc.sh vitals                 the last hour: min/p50/max summary, slow/failed minutes (with why), and last 5
@@ -39,26 +39,23 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from claude_headless.host import SOCKET_PATH as HOST_SOCKET
+import oc_tripwire
 from published_source import identity_from_file
+import workflowy_endpoint as wf_endpoint
 
 STARTED = time.time()
 SCHEMA = 1
 HERE = Path(__file__).resolve().parent
 PROC = Path("/proc")
-LOG_DIR = Path(os.environ.get("OC_VITALS_DIR") or Path.home() / ".local/state/opencode-companion/vitals")
+LOG_DIR = Path.home() / ".local/state/opencode-companion/vitals"
 RETAIN_DAYS = 120
 UNIT = "oc-vitals"
 UNIT_DIR = Path("/etc/systemd/system")
 SLOT_SECOND = 30   # keep in sync with OnCalendar in scripts/systemd/oc-vitals.timer
-# claude_headless.host.SOCKET_PATH, not imported: importing host.py costs about 0.3 s of CPU, every minute.
-HOST_SOCKET = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")
 # The Slice Catalog's #opc-basic entry: a permanent 10-byte node, read live once a minute as the Workflowy stopwatch.
 WORKFLOWY_PROBE_NODE = "bf17da7f-a5b7-4f35-87b0-304c5fe0fdb4"
 TASKLIST = "/mnt/c/Windows/System32/tasklist.exe"
-LOCAL_WAIT = 3.0        # seconds: the host socket, OpenCode, the daemon's control route
-WORKFLOWY_WAIT = 10.0   # seconds: the MCP handshake and one node.read together (normal: about 1.2 s)
-TASKLIST_WAIT = 5.0
-OVERALL_WAIT = 12.0     # a source still running then is recorded as a timeout and left behind
 MB = 1 << 20
 NY = "America/New_York"
 
@@ -224,15 +221,11 @@ def open_files(pid, proc=PROC):
         return None
 
 
-# ============================================================================= the probes (each bounded, never raises)
+# ============================================================================= the probes (never raises in run_probes)
 
-def _exact(sock, length, deadline):
+def _exact(sock, length):
     buffer = bytearray()
     while len(buffer) < length:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"no answer within {LOCAL_WAIT:g} s")
-        sock.settimeout(remaining)
         chunk = sock.recv(min(1 << 20, length - len(buffer)))
         if not chunk:
             raise ConnectionError("the host closed the connection")
@@ -240,20 +233,18 @@ def _exact(sock, length, deadline):
     return bytes(buffer)
 
 
-def host_health(path=HOST_SOCKET, wait=LOCAL_WAIT):
+def host_health(path=HOST_SOCKET):
     """One ``health`` call on the host's socket in its own frame (claude_headless.wire: 8-byte length, JSON): the
     answer, its size, and the round trip in ms. The host answers it on its core loop in about 3 ms."""
     started = time.monotonic()
-    deadline = started + wait
     request = json.dumps({"method": "health", "params": {}, "caller": "oc_vitals"}).encode("utf-8")  # P1 §5.1
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(wait)
         sock.connect(str(path))
         sock.sendall(struct.pack("!Q", len(request)) + request)
-        length = struct.unpack("!Q", _exact(sock, 8, deadline))[0]
+        length = struct.unpack("!Q", _exact(sock, 8))[0]
         if length > 64 * MB:
             raise ValueError("oversize health answer")
-        body = _exact(sock, length, deadline)
+        body = _exact(sock, length)
     elapsed = (time.monotonic() - started) * 1000
     reply = json.loads(body)
     if not isinstance(reply, dict) or reply.get("ok") is not True or not isinstance(reply.get("result"), dict):
@@ -261,60 +252,46 @@ def host_health(path=HOST_SOCKET, wait=LOCAL_WAIT):
     return reply["result"], len(body), elapsed
 
 
-def opencode_probe(wait=LOCAL_WAIT):
-    """OpenCode's fixed-cost answer (``/api/info``, ms and its pid) and its busy sessions (``/api/session/active``)."""
+def opencode_probe():
+    """OpenCode's fixed-cost answer (``/api/info``, ms and its pid); active count comes from Room."""
     from oc_client import oc_raw
     started = time.monotonic()
-    status, info = oc_raw("GET", "/api/info", timeout=wait)
+    status, info = oc_raw("GET", "/api/info")
     answer = (time.monotonic() - started) * 1000
     if status >= 400:
         raise RuntimeError(f"/api/info answered HTTP {status}")
     info = info.get("data", info) if isinstance(info, dict) else {}
-    status, active = oc_raw("GET", "/api/session/active", timeout=wait)
-    active = active.get("data", active) if isinstance(active, dict) else active
-    count = len(active) if status < 400 and isinstance(active, (dict, list)) else None
-    return {"answer_ms": answer, "pid": info.get("pid") if type(info.get("pid")) is int else None, "active": count,
-            "active_error": None if count is not None else f"/api/session/active answered HTTP {status}"}
+    return {"answer_ms": answer, "pid": info.get("pid") if type(info.get("pid")) is int else None}
 
 
-def workflowy_endpoint():
-    """The daemon's MCP URL and bearer token, found the way oc_view's _mcp_url and _token find them (environment, then
-    OpenCode's MCP config and the broker_token file). Not imported from there: oc_view and oc_common are thousands of
-    lines that every new published snapshot recompiles, about 0.3 s of CPU in a minute when origin/main moves."""
-    token = os.environ.get("WORKFLOWY_BROKER_TOKEN", "").strip() or None
-    if token is None:
-        import glob
-        explicit = os.environ.get("WORKFLOWY_BROKER_TOKEN_FILE")
-        for path in [explicit] if explicit else [os.path.expanduser("~/.local/share/workflowy-mcp/broker_token"),
-                                                 *sorted(glob.glob("/mnt/c/Users/*/AppData/Local/workflowy-mcp/broker_token"))]:
-            if path and os.path.exists(path):
-                with open(path, encoding="utf-8") as stream:
-                    token = stream.read().strip()
-                break
-    url = os.environ.get("WORKFLOWY_MCP_URL")
-    if not url:
-        host = os.environ.get("WORKFLOWY_MCP_HTTP_DIAL_HOST")
-        if not host:
-            from urllib.parse import urlparse
-            try:
-                with open(os.path.expanduser("~/.config/opencode/opencode.json"), encoding="utf-8") as stream:
-                    servers = json.load(stream).get("mcp", {}).get("servers", {})
-                host = urlparse(servers.get("workflowy", {}).get("url", "")).hostname
-            except (OSError, ValueError, AttributeError):
-                host = None
-        url = (f"http://{host or '127.0.0.1'}:{os.environ.get('WORKFLOWY_MCP_HTTP_PORT', '8766')}"
-               f"{os.environ.get('WORKFLOWY_MCP_HTTP_PATH', '/mcp')}")
-    return url, token
+def opencode_active_probe(room=None):
+    """Active OpenCode session count from Room.open_sessions(engine='opencode', live=False)."""
+    from engine.room import Room
+    owned = room is None
+    active_room = Room.open() if owned else room
+    try:
+        ans = active_room.open_sessions(engine="opencode", live=False)
+        if not isinstance(ans, dict) or ans.get("ok") is not True:
+            err = ans.get("error") if isinstance(ans, dict) else None
+            msg = err.get("message") if isinstance(err, dict) else str(err or ans)
+            raise RuntimeError(f"Room.open_sessions(engine='opencode') failed: {msg}")
+        items = ans.get("items")
+        if not isinstance(items, list):
+            raise RuntimeError("Room.open_sessions(engine='opencode') returned no items list")
+        return len(items)
+    finally:
+        if owned and hasattr(active_room, "close"):
+            active_room.close()
 
 
-def daemon_control(wait=LOCAL_WAIT):
+def daemon_control(config_path=None, endpoint=None):
     """The Workflowy daemon's read-only control snapshot (the engine check's probe): ms, pid and its work counters."""
     from urllib.request import Request, urlopen
-    url, token = workflowy_endpoint()
+    url, token = endpoint() if endpoint is not None else wf_endpoint.endpoint(config_path)
     request = Request(url.rstrip("/") + "/_nexus/drain",
                       headers={"Accept": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})})
     started = time.monotonic()
-    with urlopen(request, timeout=wait) as response:
+    with urlopen(request) as response:
         snapshot = json.load(response)
     elapsed = (time.monotonic() - started) * 1000
     if not isinstance(snapshot, dict) or type(snapshot.get("pid")) is not int:
@@ -323,10 +300,10 @@ def daemon_control(wait=LOCAL_WAIT):
             **{key: snapshot.get(key) for key in ("active_work", "active_operations", "active_background")}}
 
 
-def windows_process(pid, wait=TASKLIST_WAIT, run=subprocess.run):
+def windows_process(pid, run=subprocess.run):
     """One Windows process's CPU seconds (1 s resolution) and working set, from ``tasklist /v`` filtered to its pid
     (about 80 ms of Windows CPU)."""
-    done = run([TASKLIST, "/fi", f"PID eq {pid}", "/fo", "csv", "/nh", "/v"], capture_output=True, timeout=wait)
+    done = run([TASKLIST, "/fi", f"PID eq {pid}", "/fo", "csv", "/nh", "/v"], capture_output=True)
     text = done.stdout.decode("utf-8", "replace").strip()
     match = re.match(r'"[^"]*","(\d+)","[^"]*","\d+","([\d,.]+) K","[^"]*","[^"]*","(\d+):(\d\d):(\d\d)"', text)
     if done.returncode != 0 or not match or int(match.group(1)) != pid:
@@ -336,28 +313,20 @@ def windows_process(pid, wait=TASKLIST_WAIT, run=subprocess.run):
             "ws_mb": int(re.sub(r"[,.]", "", match.group(2))) / 1024}
 
 
-def workflowy_read(node=WORKFLOWY_PROBE_NODE, wait=WORKFLOWY_WAIT, endpoint=workflowy_endpoint):
+def workflowy_read(node=WORKFLOWY_PROBE_NODE, endpoint=None, config_path=None):
     """One MCP session, one attempt, no retry (a stopwatch must not retry): the handshake, then one tiny live
-    ``node.read`` (ms each), then the session closed. The same Streamable-HTTP framing as oc_common.WorkflowyHTTP,
-    without its recovery machinery or its import cost; every socket wait is bounded by ``wait``."""
+    ``node.read`` (ms each), then the session closed. Reads its endpoint through scripts/workflowy_endpoint.py."""
     import http.client
     from urllib.parse import urlsplit
-    url, token = endpoint()
+    url, token = endpoint() if endpoint is not None else wf_endpoint.endpoint(config_path)
     parts = urlsplit(url)
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                **({"Authorization": f"Bearer {token}"} if token else {})}
-    deadline = time.monotonic() + wait
     connection = (http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection)(
-        parts.hostname, parts.port, timeout=wait)
+        parts.hostname, parts.port)
 
     def post(body):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"no answer within {wait:g} s")
-        connection.timeout = remaining
-        if connection.sock is not None:
-            connection.sock.settimeout(remaining)
         connection.request("POST", path, json.dumps(body).encode("utf-8"), headers)
         response = connection.getresponse()
         if response.getheader("Mcp-Session-Id"):
@@ -392,13 +361,10 @@ def workflowy_read(node=WORKFLOWY_PROBE_NODE, wait=WORKFLOWY_WAIT, endpoint=work
                        "params": {"name": "node", "arguments": {"verb": "read",
                                                                 "params": {"node_handle": node, "max_lines": 5}}}})
         read = time.monotonic()
+        if "Mcp-Session-Id" in headers:
+            connection.request("DELETE", path, headers=headers)
+            connection.getresponse().read()
     finally:
-        try:
-            if "Mcp-Session-Id" in headers and deadline > time.monotonic():
-                connection.request("DELETE", path, headers=headers)
-                connection.getresponse().read()
-        except Exception:  # noqa: BLE001 — closing the session is best effort; the reading stands
-            pass
         connection.close()
     text = " ".join(item.get("text", "") for item in result.get("content") or [] if isinstance(item, dict))
     if result.get("isError") or "[name:" not in text[:200]:
@@ -410,14 +376,11 @@ def _why(error):
     """A failure in a few words for the record: the exception's kind and message, credentials never quoted."""
     text = " ".join(str(error).split())
     text = re.sub(r"(?i)(bearer|basic|token|password)\S*\s*\S+", r"\1 …", text)
-    if isinstance(error, (TimeoutError, socket.timeout)) or "timed out" in text.lower():
-        return f"timeout ({type(error).__name__})"
     return f"{type(error).__name__}: {text}"[:160]
 
 
-def run_probes(jobs, overall=OVERALL_WAIT):
-    """Run each named probe in its own thread at once; return {name: (result, None) | (None, reason)}. A probe still
-    running after ``overall`` seconds is left behind as a timeout (its thread is a daemon thread)."""
+def run_probes(jobs):
+    """Run each named probe in its own thread at once and join all threads; return {name: (result, None) | (None, reason)}."""
     results = {}
 
     def work(name, probe):
@@ -426,13 +389,12 @@ def run_probes(jobs, overall=OVERALL_WAIT):
         except BaseException as error:  # noqa: BLE001 — every failure is a reading, never a crash
             results[name] = (None, _why(error))
 
-    threads = [threading.Thread(target=work, args=item, daemon=True) for item in jobs.items()]
+    threads = [threading.Thread(target=work, args=item) for item in jobs.items()]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + overall
     for thread in threads:
-        thread.join(max(0.0, deadline - time.monotonic()))
-    return {name: results.get(name, (None, f"timeout (still running after {overall:g} s)")) for name in jobs}
+        thread.join()
+    return {name: results[name] for name in jobs}
 
 
 # ============================================================================= the record
@@ -590,8 +552,8 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
 
     # ---- the Claude host's own answer: busy fraction and slow steps over the interval, from its cumulative counters
     host_fields = ("answer_ms", "pid", "loop_lag_max_ms", "busy_pct", "stalls", "stall_s", "worst_step_ms",
-                   "busy_pct_since_start", "uptime_s", "wal_mb", "rows_behind_sets", "reader_queued", "health_kb",
-                   "slow_steps", "observer", "reader_fenced", "lifecycle")
+                   "busy_pct_since_start", "uptime_s", "wal_mb", "reader_queued", "health_kb",
+                   "slow_steps", "observer", "reader_fenced")
     predates = "host predates this count (next warm restart)"
     held = running = None
     if host_answer:
@@ -644,7 +606,6 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
         rec.put("claude_host.uptime_s", _round(counters["uptime_s"], 0), "the host keeps no verb counters")
         wal = load_part.get("wal_bytes")
         rec.put("claude_host.wal_mb", round(wal / MB) if type(wal) is int else None, "the host could not stat its WAL")
-        rec.put("claude_host.rows_behind_sets", load_part.get("rows_behind_sets"), "not in this host's health")
         rec.put("claude_host.reader_queued", reader.get("queued"), "this host has no Reader")
         rec.put("claude_host.health_kb", round(size / 1024))
         # P1 §8 / R8 / P2 §8 24 h evidence from the same single read-only health answer (zero extra RPCs or scans).
@@ -684,17 +645,6 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
             })
         else:
             rec.put("claude_host.reader_fenced", None, "host predates reader.fenced")
-        lifecycle = health.get("lifecycle")
-        if isinstance(lifecycle, dict):
-            past_grace = lifecycle.get("past_grace") if isinstance(lifecycle.get("past_grace"), dict) else {}
-            rec.put("claude_host.lifecycle", {
-                "past_grace_count": past_grace.get("count"),
-                "past_grace_without_item": past_grace.get("without_item"),
-                "close_stuck": lifecycle.get("close_stuck"),
-                "closes_in_flight": lifecycle.get("closes_in_flight"),
-            })
-        else:
-            rec.put("claude_host.lifecycle", None, "host predates lifecycle health")
         held, running = load_part.get("sessions_held"), load_part.get("sessions_running")
     else:
         rec.nulls("claude_host", host_fields, host_why)
@@ -739,8 +689,8 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
             if parts["claude_host"] else None, "the Claude host is not running here")
     rec.put("sessions.claude_host_held", held, predates)
     rec.put("sessions.claude_host_running", running, predates)
-    rec.put("sessions.opencode_active", answer and answer["active"],
-            (answer or {}).get("active_error") or opencode_why)
+    oc_active, oc_active_why = (probes or {}).get("opencode_active", (None, "not probed"))
+    rec.put("sessions.opencode_active", oc_active, oc_active_why)
     rec.put("sessions.agy_processes", kinds["agy"]["n"])
 
     # ---- the sampler itself (its process; the bash launcher before it is not included)
@@ -819,9 +769,9 @@ def published_commit():
 #   id=oc-vitals@sample,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): five bounded probes in four parallel threads (host health over its socket, OpenCode info and active, daemon control snapshot then tasklist, one single-attempt MCP node.read), then /proc, deltas against the previous sample's counters, and P1/R8/P2 host health sub-records (slow_steps by operation/caller, observer, reader_fenced, lifecycle) from that same health answer, one JSON line appended. Never lists sessions or runs host scans; a slow or failed source becomes null plus its reason; never alarms or acts.,
+#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): parallel probes (host health over claude_headless.host.SOCKET_PATH, OpenCode /api/info, Room.open_sessions(engine='opencode'), daemon control snapshot then tasklist, and one single-attempt MCP node.read via workflowy_endpoint), then /proc, deltas, and host health sub-records (slow_steps, observer, reader_fenced), one JSON line appended; zero per-probe timeouts (bounded by systemd TimeoutStartSec=).,
 # ]
-def sample(folder=None, slot=None, proc=PROC):
+def sample(folder=None, slot=None, proc=PROC, *, room=None, config_path=None):
     """Take one sample and append it; one sampler at a time (a second exits at once)."""
     folder = folder or LOG_DIR
     folder.mkdir(parents=True, exist_ok=True)
@@ -834,15 +784,20 @@ def sample(folder=None, slot=None, proc=PROC):
         state = read_state(folder)
 
         def windows():   # the control snapshot names the daemon's pid, then tasklist reads that process
-            control = daemon_control()
+            control = daemon_control(config_path=config_path)
             try:
                 return control, windows_process(control["pid"]), None
             except BaseException as error:  # noqa: BLE001 — a reading, never a crash
                 return control, None, _why(error)
 
         # The probes first, in parallel; /proc after them, so no stopwatch shares the interpreter with the scan.
-        found = run_probes({"host": host_health, "opencode": opencode_probe, "windows": windows,
-                            "workflowy": workflowy_read})
+        found = run_probes({
+            "host": host_health,
+            "opencode": opencode_probe,
+            "opencode_active": lambda: opencode_active_probe(room=room),
+            "windows": windows,
+            "workflowy": lambda: workflowy_read(config_path=config_path),
+        })
         both, why = found.pop("windows")
         control, win, win_why = both if both else (None, None, why)
         found["daemon"] = (control, None if control else why)
@@ -1125,11 +1080,38 @@ def _num(value):
 
 # ============================================================================= the system timer
 
+def _resolve_vitals_manager(*, registry_path=None):
+    row = oc_tripwire.check_timer_registry_for_enable(
+        f"{UNIT}.timer",
+        timer_path=HERE / "systemd" / f"{UNIT}.timer",
+        registry_path=registry_path,
+    )
+    return row["manager"]
+
+
+def _vitals_unit_dir(manager, *, unit_dir=None):
+    if unit_dir is not None:
+        return Path(unit_dir)
+    if manager == "system":
+        return UNIT_DIR
+    if manager == "user":
+        return Path.home() / ".config" / "systemd" / "user"
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
 def sudo(*command, input_text=None):
     """One non-interactive sudo call (Dan's passwordless rule); a refusal names the command and stops."""
-    done = subprocess.run(["sudo", "-n", *command], input=input_text, capture_output=True, text=True, timeout=120)
+    done = subprocess.run(["sudo", "-n", *command], input=input_text, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout or '').strip()[:300]}")
+    return done.stdout
+
+
+def _user_run(*command, input_text=None):
+    """Run one user-owned command without sudo; a refusal names the command and stops."""
+    done = subprocess.run(list(command), input=input_text, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"{' '.join(command)}: {(done.stderr or done.stdout or '').strip()[:300]}")
     return done.stdout
 
 
@@ -1143,8 +1125,9 @@ def render_units(user, home):
             for name in (f"{UNIT}.service", f"{UNIT}.timer")}
 
 
-def _systemctl(*args):
-    done = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=30)
+def _systemctl(*args, manager="system"):
+    prefix = ["systemctl"] if manager == "system" else ["systemctl", "--user"]
+    done = subprocess.run([*prefix, *args], capture_output=True, text=True)
     return (done.stdout.strip() or done.stderr.strip()).splitlines()[0] if (done.stdout or done.stderr) else ""
 
 
@@ -1152,43 +1135,63 @@ def _systemctl(*args):
 #   id=oc-vitals@install,
 #   slice_labels=opc-engine,opc-runtime-code,
 #   kind=ast,
-#   comment=oc.sh vitals --install: writes /etc/systemd/system/oc-vitals.{service,timer} bound to the canonical stable_entry oc.sh path (each tick runs published origin/main), rewriting only changed unit text through sudo -n, then daemon-reload and enable --now; run as the user; safe to rerun.,
+#   comment=X-12 oc.sh vitals --install: validates oc-vitals.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, rewrites only changed unit text, and runs daemon-reload and enable --now.,
 # ]
-def install(unit_dir=UNIT_DIR, run=sudo, out=print):
-    if os.geteuid() == 0:
+def install(unit_dir=None, run=None, out=print, *, registry_path=None):
+    manager = _resolve_vitals_manager(registry_path=registry_path)
+    target_dir = _vitals_unit_dir(manager, unit_dir=unit_dir)
+    if manager == "system" and os.geteuid() == 0:
         raise RuntimeError("run --install as the user the sampler runs as (it uses sudo -n itself), not as root")
+    exec_run = run if run is not None else (sudo if manager == "system" else _user_run)
+    sc_flags = () if manager == "system" else ("--user",)
+    if manager == "user" and run is None:
+        target_dir.mkdir(parents=True, exist_ok=True)
     import pwd
     user, home = pwd.getpwuid(os.getuid()).pw_name, str(Path.home())
     for name, content in render_units(user, home).items():
-        target = unit_dir / name
-        current = target.read_text(encoding="utf-8") if target.exists() else None
+        target = target_dir / name
+        current = target.read_text(encoding="utf-8") if target.exists() and not target.is_symlink() else None
         if current != content:
-            run("tee", str(target), input_text=content)
-            run("chmod", "0644", str(target))
+            exec_run("tee", str(target), input_text=content)
+            exec_run("chmod", "0644", str(target))
             out(f"installed {target}")
-    run("systemctl", "daemon-reload")
-    run("systemctl", "enable", "--now", f"{UNIT}.timer")
+    timer_target = target_dir / f"{UNIT}.timer"
+    if timer_target.exists():
+        oc_tripwire.check_timer_registry_for_enable(
+            f"{UNIT}.timer",
+            manager=manager,
+            timer_path=timer_target,
+            registry_path=registry_path,
+        )
+    exec_run("systemctl", *sc_flags, "daemon-reload")
+    exec_run("systemctl", *sc_flags, "enable", "--now", f"{UNIT}.timer")
     out(f"{UNIT}.timer enabled and started: one record a minute at :{SLOT_SECOND:02d} into {LOG_DIR}")
     return 0
 
 
-def uninstall(unit_dir=UNIT_DIR, run=sudo, out=print):
-    if (unit_dir / f"{UNIT}.timer").exists():
-        run("systemctl", "disable", "--now", f"{UNIT}.timer")
+def uninstall(unit_dir=None, run=None, out=print, *, registry_path=None):
+    manager = _resolve_vitals_manager(registry_path=registry_path)
+    target_dir = _vitals_unit_dir(manager, unit_dir=unit_dir)
+    exec_run = run if run is not None else (sudo if manager == "system" else _user_run)
+    sc_flags = () if manager == "system" else ("--user",)
+    if (target_dir / f"{UNIT}.timer").exists():
+        exec_run("systemctl", *sc_flags, "disable", "--now", f"{UNIT}.timer")
     for name in (f"{UNIT}.timer", f"{UNIT}.service"):
-        if (unit_dir / name).exists():
-            run("rm", "-f", str(unit_dir / name))
-            out(f"removed {unit_dir / name}")
-    run("systemctl", "daemon-reload")
+        if (target_dir / name).exists():
+            exec_run("rm", "-f", str(target_dir / name))
+            out(f"removed {target_dir / name}")
+    exec_run("systemctl", *sc_flags, "daemon-reload")
     out(f"the log stays in {LOG_DIR} (delete it by hand if it is no longer wanted)")
     return 0
 
 
-def status(unit_dir=UNIT_DIR, out=print):
+def status(unit_dir=None, out=print, *, registry_path=None):
     """The timer's state and the newest record's age and gaps; exit 1 when it is not installed and sampling."""
-    installed = (unit_dir / f"{UNIT}.timer").exists()
-    enabled = _systemctl("is-enabled", f"{UNIT}.timer") if installed else "not installed"
-    active = _systemctl("is-active", f"{UNIT}.timer") if installed else "inactive"
+    manager = _resolve_vitals_manager(registry_path=registry_path)
+    target_dir = _vitals_unit_dir(manager, unit_dir=unit_dir)
+    installed = (target_dir / f"{UNIT}.timer").exists()
+    enabled = _systemctl("is-enabled", f"{UNIT}.timer", manager=manager) if installed else "not installed"
+    active = _systemctl("is-active", f"{UNIT}.timer", manager=manager) if installed else "inactive"
     out(f"timer {UNIT}.timer: installed {'yes' if installed else 'no'} · enabled {enabled} · active {active}")
     now = time.time()
     records = load(now - 3600, now)
@@ -1242,11 +1245,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    code = main()
-    if "--sample" in sys.argv[1:]:
-        # The record is written. A probe left behind past its timeout must not hold the process open (asyncio's
-        # worker threads are joined at exit), so the sampler ends here, every minute, whatever is still waiting.
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(code)
-    sys.exit(code)
+    sys.exit(main())

@@ -17,8 +17,8 @@ test('opcRefineTotal.add puts a window\'s cost on the total and repaints the lin
   vm.runInContext('opcRefineTotal.add(0.25)', f.ctx);
   assert.equal(f.storage.get('refine_total_cost'), '1.75');
   assert.equal(f.el('cost-info').textContent, 'total: $1.75', 'no main-box call yet: the total alone');
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   f.box.value = 'raw words';
   await f.api.refine();
   const line = f.el('cost-info').textContent, total = parseFloat(f.storage.get('refine_total_cost'));

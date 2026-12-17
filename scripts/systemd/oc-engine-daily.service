@@ -1,21 +1,29 @@
 [Unit]
-Description=The engine's daily pass (opencode-companion oc.sh engine daily): one frontier-model look over the background jobs
+Description=The engine's daily pass (opencode-companion oc.sh engine daily): act-5 bounded one-shot system review
 Documentation=file:@REPO@/docs/REFERENCE.md
 After=local-fs.target network-online.target
 Wants=network-online.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
 
 [Service]
-# Starts ONE fresh Claude seat through the Desk's launcher (memory.seats.start_seat; its doctrine
-# agents/memory/engine-daily.md) and returns at once: the seat works on in the Claude host. It looks at what should be
-# running, its documentation, the scripts, their files and databases, and the sentinels; it may fix documentation, never
-# a script, and tells the inbox when something is really wrong. It starts nothing while the previous pass still works
-# or the tripwire's halt stands. A seat that cannot start fails the unit: the engine check tells the primary.
+# Destination 2 daily pass (U4-P10 duty 4, Design §5.1 act 5 / §3.15.5):
+# - Starts one daily session as kernel-attested job:oc-engine-daily (parent=NULL, started_by_job='job:oc-engine-daily').
+# - Per-run deadline measured 2026-12-15 from `journalctl -u oc-engine-daily.service --output=json`
+#   (coverage 2026-12-11..2026-12-15): 4 healthy runs (5.201s, 4.463s, 5.811s, 3.739s) + 1 failed (0.702s);
+#   longest healthy run 5.811s (invocation 74f3db0aff2b40ad9b020f14c41afe64);
+#   max(3600, ceil(2 * 5.811)) = 3600s, replacing prior shorter 10min limit.
+# - Authority: [ap:ERSQ0A] (Manager-Session-417 M-6065/M-6069 reading for listed timer jobs; Desk D-481
+#   TimeoutStopSec=3600 bounding ExecStopPost=); bounded one-shot session 1h no-data-loss cutoff under
+#   Dan's third approved timeout [ap:MGS0KW] (Manager-Session-419 reading item 2, not Dan's verbatim words).
 Type=oneshot
 User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/bin/bash "@OC_SH@" engine daily
-TimeoutStartSec=10min
+ExecStart=/bin/bash "@OC_SH@" engine daily --direct
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 ProtectSystem=full

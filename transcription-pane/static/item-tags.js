@@ -559,7 +559,7 @@
       cancelHover(); panel.sticky = true; attrOf(node, 'data-sticky', 'true');
     };
     for (const type of ['pointerdown', 'click', 'focusin', 'keydown']) node.addEventListener(type, pin, true);
-    node.addEventListener('pointerenter', cancelHover);
+    node.addEventListener('pointerenter', () => cancelHover());
     node.addEventListener('pointerleave', event => { if (panel?.hover && !panel.sticky) leaveHover(event.relatedTarget); });
     node.addEventListener('toggle', event => {
       if (event.newState !== 'open' && !node.matches(':popover-open')) {

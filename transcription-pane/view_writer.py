@@ -1,18 +1,32 @@
 """Request-local, read-only attribution for View's 'Find the conversation that wrote this'.
 
-Seat records, not socket names, decide ownership. No store, background work or
-conversation-engine state is introduced; a selection returns an existing showTurn input.
+A node's ancestry is read structurally (F2's every-level reply: each level's own AP-ID or UUID, nearest first) and every
+identity in it is decided by the one engine truth, at the request:
+
+  * a session's socket, when Room.open_sessions(socket=H) lists sessions there;
+  * a program, when H is one of Room's program rows: its owner is the lead seat's holder, Room.seat("program:<P>");
+  * a Manager, when the primary seat's holder, Room.seat("role:primary"), records that socket.
+
+Each candidate's engine comes from Room.session(S).engine, its title and start from that same row, and its writing
+evidence from the one OpenCode reader (opencode_records.read_conversation, projected onto the App's rows). No hub, no
+name or marker heuristic, no prefix guess, no second inventory. A selection returns an existing showTurn input.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime
 import json
 import re
+import sys
+from pathlib import Path
 
 import item_keys
-import pane_room
 from claude_reader import ReaderError
+from engine.room import Room
+from engine.store import Store, StoreError
+import opencode_records
 from item_stars import locate_item
+from opencode_conversation import Message, build_rows
 
 UUID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 AP = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
@@ -20,8 +34,11 @@ MANAGER = re.compile(r'(?<![\w-])Manager-Session-(\d+)(?:-([a-z]))?(?![\w-])')
 MATCH_LIMIT = 50
 
 
-def ancestor_nodes(markdown):
-    """Read F2 identities from leading AP-IDs and Manager Dock marker suffixes, not title mentions."""
+def ancestors(markdown):
+    """The node's structural ancestry from F2's every-level reply: itself first, then nearest parent first.
+
+    Each level is one heading and the backticked UUID line under it; a level's identity is its own AP-ID when the
+    heading carries one, else that UUID. No title, marker or tag decides anything here."""
     if not isinstance(markdown, str):
         raise ValueError('Workflowy ancestors did not return Markdown')
     nodes, pending = [], None
@@ -31,11 +48,7 @@ def ancestor_nodes(markdown):
             pending = heading[1]
         elif pending and (uuid := re.fullmatch(r'`(' + UUID + r')`', line.strip())):
             ap = AP.match(pending)
-            # F2's right-side marker run follows the heading's title/tags/metrics.
-            markers = re.search(r'(?:\s(?:⚓|⭐|Ⓛ|✓|🗺️|📄))+\s*$', pending)
-            manager_dock = bool(markers and '⚓' in markers[0].split() and MANAGER.match(pending))
-            nodes.append({'uuid': uuid[1].lower(), 'handle': ap[0] if ap else uuid[1].lower(),
-                          'name': pending, 'manager_dock': manager_dock})
+            nodes.append({'uuid': uuid[1].lower(), 'handle': ap[0] if ap else uuid[1].lower(), 'name': pending})
             pending = None
         elif line.strip():
             pending = None
@@ -51,14 +64,6 @@ def _seconds(value):
         return datetime.datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
     except (ValueError, TypeError, OverflowError):
         return 0
-
-
-def _backend_of(sid: str) -> str:
-    if sid.startswith('cc-'):
-        return 'claude'
-    if sid.startswith('agy-'):
-        return 'antigravity'
-    return 'opencode'
 
 
 def _aliases(node):
@@ -117,217 +122,152 @@ def writing_call(messages, node, created=0):
     return sorted(reversed(found), key=lambda c: c['writtenAt'], reverse=True)
 
 
-class WriterSources:
-    """Adapters to existing owners; all inventories/indexes here die with this request.
+class RoomWriterSources:
+    """Stateless adapters onto Room, the one OpenCode reader and the History archive.
 
-    The Claude host is asked narrowly, never for its whole inventory: one session by its exact id,
-    and the Managers by role (v1 ``list`` selectors, answered from the host's indexes)."""
+    Every read opens its own read-only Room (or uses the one a caller injects) and keeps no owner state: no cached
+    session row, copy, title or verdict survives a call, and the instance may live as long as its caller likes."""
 
-    def __init__(self, claude=None, archive=None, *, hub=None):
+    def __init__(self, claude=None, archive=None, *, room=None):
         self.claude, self.archive = claude, archive
-        from app_room_hub import get_hub
-        self.hub = hub or get_hub()
-        self._sessions = None
-        self._records = {}
-        self._managers = None
-        self._indexes = {}
-        self._copies = {}
+        self._room_source = room
         self.warnings = []
 
-    def sessions(self):
-        if self._sessions is None:
-            from oc_client import oc_sessions
-            try:
-                self._sessions = oc_sessions()
-            except (OSError, RuntimeError, ValueError):
-                self._sessions = []
-                self.warnings.append('OpenCode inventory unavailable')
-        return self._sessions
-
-    def seats(self, node):
-        items = self.hub.view_root_context(node['handle'])['sessions']
-        rows = {}
-        for item in items:
-            if item.get('socket') != node['handle']:
-                continue
-            sid = item['id']
-            row = {'id': sid, 'backend': item.get('backend') or _backend_of(sid),
-                   'created': _seconds(item.get('created')), 'title': item.get('title') or sid}
-            if (item.get('end_reason') in ('trimmed', 'forgotten', 'archived')
-                    or (item.get('state') in ('closed', 'ended') and self.history_copy(row) is not None)):
-                row['archived'] = True
-            rows[sid] = row
-        return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
-
-    def host_record(self, sid):
-        """One Claude session's summary by its exact id, any age; {} when the host holds none."""
-        if sid not in self._records:
-            records = self.claude._inventory_call('list', execution_ids=[sid], summary=True) if self.claude else []
-            # An older host may ignore the selector and answer more: the exact id still decides.
-            self._records[sid] = next((s for s in records if s.get('execution_id') == sid), {})
-        return self._records[sid]
-
-    def host_managers(self):
-        """The Claude Managers' summaries at any age, as the host narrows by role (an older host ignores
-        ``role`` and answers more, so managers keeps its own role test)."""
-        if self._managers is None:
-            self._managers = (self.claude._inventory_call('list', role='Manager', all_records=True, summary=True)
-                              if self.claude else [])
-        return self._managers
+    @contextmanager
+    def _room(self):
+        if self._room_source is not None:
+            yield self._room_source() if callable(self._room_source) else self._room_source
+            return
+        with Store.reader() as store:
+            yield Room.over(store)
 
     @staticmethod
-    def _claude_candidate(sid, record):
-        return {'backend': 'claude', 'id': sid, 'title': (record.get('labels') or {}).get('title') or record.get('label') or sid,
-                'created': _seconds(record.get('first_launched_at') or record.get('created_at')),
-                **({'archived': True} if record.get('archived') else {})}
+    def _room_call(room, method, *args, **kwargs):
+        """Invoke one declared Room read method, never an open-ended attribute lookup."""
+        readers = {
+            'open_sessions': lambda: room.open_sessions(*args, **kwargs),
+            'program': lambda: room.program(*args, **kwargs),
+            'seat': lambda: room.seat(*args, **kwargs),
+            'session': lambda: room.session(*args, **kwargs),
+        }
+        try:
+            reader = readers[method]
+        except KeyError:
+            raise ValueError(f'unknown Room read {method!r}') from None
+        return reader()
 
-    def candidate(self, backend, sid):
-        data = self.hub.session_lookup(sid)
-        res = {'ok': True, 'coverage': {'store': 'ok'}, 'data': data}
-        if (isinstance(res, dict) and res.get('ok')
-                and (res.get('coverage') or {}).get('store') != 'silent'
-                and isinstance(res.get('data'), dict)
-                and isinstance(res['data'].get('id'), str)):
-            data = res['data']
-            resolved_backend = data.get('backend') or backend or _backend_of(sid)
-            title = data.get('title') or ''
-            created = _seconds(data.get('created'))
-            cand = {'backend': resolved_backend, 'id': sid, 'title': title or sid, 'created': created}
-            if resolved_backend == 'opencode' and (not title or not created):
-                record = next((s for s in self.sessions() if s.get('id') == sid), {})
-                if record:
-                    if not title:
-                        cand['title'] = record.get('title') or sid
-                    if not created:
-                        cand['created'] = _seconds((record.get('time') or {}).get('created'))
-            elif resolved_backend == 'claude' and self.claude and (not title or not created):
+    def _read(self, method, *args, room=None, **kwargs):
+        """One Room read's data or envelope; a typed refusal is raised by name, never answered as 'nothing found'."""
+        if room is None:
+            with self._room() as opened:
                 try:
-                    record = self.host_record(sid)
-                except (OSError, RuntimeError, ValueError, ReaderError):
-                    record = {}
-                if record:
-                    if not title:
-                        cand['title'] = (record.get('labels') or {}).get('title') or record.get('label') or sid
-                    if not created:
-                        cand['created'] = _seconds(record.get('first_launched_at') or record.get('created_at'))
-                    if record.get('archived'):
-                        cand['archived'] = True
-            if (data.get('end_reason') in ('trimmed', 'forgotten', 'archived')
-                    or (data.get('state') in ('closed', 'ended')
-                        and self.history_copy(cand) is not None)):
-                cand['archived'] = True
-            return cand
-        if backend == 'opencode':
-            record = next((s for s in self.sessions() if s.get('id') == sid), {})
-            candidate = {'backend': backend, 'id': sid, 'title': record.get('title') or sid,
-                         'created': _seconds((record.get('time') or {}).get('created'))}
-            if not record and (copy := self.history_copy(candidate)):
-                candidate.update(title=copy.get('title') or sid, created=copy.get('createdAt') or copy.get('created') or 0, archived=True)
-            return candidate
-        if backend == 'antigravity':
-            cand = {'backend': 'antigravity', 'id': sid, 'title': sid, 'created': 0}
-            if copy := self.history_copy(cand):
-                cand.update(title=copy.get('title') or sid,
-                            created=_seconds(copy.get('createdAt') or copy.get('created')),
-                            archived=True)
-            return cand
-        record = self.host_record(sid)
-        candidate = self._claude_candidate(sid, record)
-        if not record and (copy := self.history_copy(candidate)):
-            candidate.update(title=copy.get('title') or sid, created=copy.get('createdAt') or 0, archived=True)
-        return candidate
+                    answer = self._room_call(opened, method, *args, **kwargs)
+                except (StoreError, OSError) as error:
+                    raise RuntimeError(f'the Engine Room store is unavailable ({type(error).__name__}: {error})') from None
+        else:
+            try:
+                answer = self._room_call(room, method, *args, **kwargs)
+            except (StoreError, OSError) as error:
+                raise RuntimeError(f'the Engine Room store is unavailable ({type(error).__name__}: {error})') from None
+        if not isinstance(answer, dict) or not answer.get('ok'):
+            raise RuntimeError(((answer or {}).get('message') or 'the Engine Room refused the read')
+                               + f" [{(answer or {}).get('code') or 'room_error'}]")
+        return answer['data'] if 'data' in answer else answer
+
+    def _read_optional(self, method, *args, **kwargs):
+        """One Room read's data, or None for Room's own not_found; every other refusal is raised by name."""
+        try:
+            return self._read(method, *args, **kwargs)
+        except RuntimeError as error:
+            if str(error).endswith('[not_found]'):
+                return None
+            raise
+
+    def sessions_for_socket(self, handle):
+        """The sessions Room records under one socket, newest start first."""
+        items = self._read('open_sessions', socket=handle).get('items') or []
+        return [self.candidate(row['id'], row) for row in items]
+
+    def program_owner(self, handle):
+        """A program's lead seat holder from Room.seat('program:<P>'), or None."""
+        holder = (self._read('seat', f'program:{handle}') or {}).get('holder')
+        return self.candidate(holder) if holder else None
+
+    def primary_manager(self):
+        """The primary seat's holder from Room.seat('role:primary'), or None."""
+        holder = (self._read('seat', 'role:primary') or {}).get('holder')
+        return self.candidate(holder) if holder else None
+
+    def program_handles(self, handles):
+        """The handles among these that Room records as program roots, in one snapshot."""
+        found = set()
+        with self._room() as room:
+            for handle in handles:
+                if self._read_optional('program', handle, live=False, room=room) is not None:
+                    found.add(handle)
+        return found
+
+    def session(self, sid):
+        """One recorded session row from Room, or None when Room has no row for it."""
+        return self._read_optional('session', sid, live=False)
+
+    def candidate(self, sid, row=None):
+        """One candidate from its recorded session row: engine, title, start and socket from Room alone."""
+        row = row if isinstance(row, dict) else self.session(sid)
+        if row is None:
+            raise RuntimeError(f'the Engine Room has no row for session {sid}')
+        cand = {'backend': row.get('engine'), 'id': sid, 'socket': row.get('socket'),
+                'title': row.get('label') or row.get('id') or sid, 'created': _seconds(row.get('started_at'))}
+        native_id = row.get('engine_session_id')
+        if isinstance(native_id, str) and native_id.strip():
+            cand['engine_session_id'] = native_id.strip()
+        if cand['backend'] not in ('claude', 'opencode', 'antigravity'):
+            raise RuntimeError(f"session {sid} has no recorded engine ({cand['backend']!r})")
+        if self.history_copy(cand) is not None:
+            cand['archived'] = True
+        return cand
 
     def history_copy(self, candidate):
-        """An exact recorded session's existing History row, not an archive-wide ownership search."""
+        """An exact recorded session's existing History row, read per call: no archive-wide ownership search, no memo."""
         key = candidate['backend'] + ':' + candidate['id']
-        if key not in self._copies:
-            self._copies[key] = None
-            if self.archive:
-                try:
-                    page = self.archive.sessions(keys=[key])
-                    self._copies[key] = next(
-                        (r for r in page.get('claude', []) + page.get('opencode', []) + page.get('antigravity', [])
-                         if (r.get('archived') or {}).get('key') == key),
-                        None,
-                    )
-                except (OSError, RuntimeError, ValueError, ReaderError):
-                    self.warnings.append('History copy unavailable for ' + candidate['id'])
-        return self._copies[key]
+        if not self.archive:
+            return None
+        try:
+            page = self.archive.sessions(keys=[key])
+        except (OSError, RuntimeError, ValueError, ReaderError):
+            self.warnings.append('History copy unavailable for ' + candidate['id'])
+            return None
+        return next(
+            (r for r in page.get('claude', []) + page.get('opencode', []) + page.get('antigravity', [])
+             if (r.get('archived') or {}).get('key') == key),
+            None,
+        )
 
-    # @beacon[
-    #   id=opc-pane@WriterSources.managers,
-    #   slice_labels=opc-pane,opc-view,opc-room-api,
-    #   kind=ast,
-    #   comment=Find the exact Manager-Session number and optional letter in AppRoomHub's immutable session map; inspect at most 500 matching Manager rows, with no request-thread engine reader or host-inventory fallback. An unavailable Hub propagates explicitly.,
-    # ]
-    def managers(self, name):
-        matches = []
-        token = MANAGER.search(name)
-        wanted = (int(token[1]), token[2]) if token else None
-
-        def same(title):
-            m = MANAGER.search(title or '')
-            return m and (int(m[1]), m[2]) == wanted
-
-        items = [row for row in self.hub.require_ready().sessions_by_id.values()
-                 if row.get('kind') == 'manager' and same(row.get('title'))][:500]
-        for item in items:
-            if same(item.get('title')):
-                sid = item['id']
-                matches.append(self.candidate(item.get('backend') or _backend_of(sid), sid))
-        matches.sort(key=lambda r: r['created'], reverse=True)
-        return list({c['id']: c for c in matches}.values())
-
-    def index(self, candidate):
-        sid = candidate['id']
-        if sid not in self._indexes:
-            from opencode_conversation import OpenCodeConversation
-            # One existing reader projection, fresh on this click; never a new persistent index.
-            self._indexes[sid] = OpenCodeConversation()._refresh(sid)
-        return self._indexes[sid]
+    def conversation(self, sid):
+        """(messages, rows, epoch) for one OpenCode conversation, read whole through its one reader at this request."""
+        data = opencode_records.read_conversation(sid)
+        messages = data.get('messages') or []
+        sources = [Message(message, json.dumps(message, ensure_ascii=False)) for message in messages]
+        rows = build_rows(sid, sources)
+        return messages, rows, 'oc_' + str(data.get('last_message_id') or 'empty')
 
     def writing(self, candidate, node):
+        """One live OpenCode conversation's proved writes to this node; other engines attribute none."""
         if candidate['backend'] != 'opencode' or candidate.get('archived'):
             return []  # host associations are not assumed; History only stores tool previews
-        from opencode_programs import Unavailable
-
-        items, ans = self.hub.view_turns(candidate['id'], maximum=500)
-
-        err = ans.get('error') if isinstance(ans, dict) and isinstance(ans.get('error'), dict) else None
-        if err and err.get('code') == 'copy_unavailable':
-            msg = err.get('message') or 'copy unavailable'
-            self.warnings.append(f'copy_unavailable: {msg}')
-            raise RuntimeError(f'copy_unavailable: {msg}')
-        if pane_room.drain_ok(ans):
-            messages = [
-                {
-                    'id': it['message_id'],
-                    'sessionID': candidate['id'],
-                    'type': it['role'],
-                    'time': {'created': int(round((it.get('ts') or 0) * 1000))},
-                    'content': list(it.get('tools') or ()),
-                }
-                for it in items
-            ]
-            writes = writing_call(messages, node, candidate.get('created') or 0)
-            try:
-                idx = self.index(candidate)
-            except (OSError, Unavailable, ReaderError, ValueError, RuntimeError):
-                idx = None
-            if idx is not None:
-                facts = {c['star']['key']: c for r in idx.rows for c in r.get('calls', []) if c.get('star')}
-                for write in writes:
-                    call = facts.get(write['key'], {})
-                    write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
-                    if call.get('time') is not None:
-                        write['writtenAt'] = call['time']
-            return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
-        code = (err.get('code') if err else None) or (
-            'unknown_coverage' if isinstance(ans, dict) and ans.get('ok') else 'room_error'
-        )
-        msg = (err.get('message') if err else None) or 'Room turns unavailable'
-        self.warnings.append(f'{code}: {msg}')
-        raise RuntimeError(f'{code}: {msg}')
+        try:
+            messages, rows, _epoch = self.conversation(candidate['id'])
+        except (opencode_records.OpenCodeReadError, OSError, ValueError) as error:
+            self.warnings.append(f'copy_unavailable: {error}')
+            raise RuntimeError(f'copy_unavailable: {error}') from None
+        writes = writing_call(messages, node, candidate.get('created') or 0)
+        facts = {c['star']['key']: c for r in rows for c in r.get('calls', []) if c.get('star')}
+        for write in writes:
+            call = facts.get(write['key'], {})
+            write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
+            if call.get('time') is not None:
+                write['writtenAt'] = call['time']
+        return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
 
     def turn(self, candidate, write):
         sid, backend, title = candidate['id'], candidate['backend'], candidate['title']
@@ -342,41 +282,37 @@ class WriterSources:
             page = self.archive.events(key)
             rows = page.get('events') or []
         elif backend == 'opencode':
-            index = self.index(candidate)
+            _messages, rows, epoch = self.conversation(sid)
             descriptor = {'backend': backend, 'id': sid, 'identity': 'opencode:' + sid}
-            rows, epoch = index.rows, index.epoch
             if write:
-                # locate_item remains the only key -> position rule. These are this
-                # reader's freshly projected rows, not an archived/saved seq.
-                located = locate_item(write['key'], backend, [sid],
-                                      lambda *_: {'events': rows, 'fileEpoch': epoch, 'hasMore': False})
+                # locate_item remains the only key -> position rule. These are this reader's
+                # freshly projected rows, not an archived/saved seq.
+                def read_page(_backend, _address, start=None, *, cursor=None, file_epoch=None):
+                    if file_epoch is not None and file_epoch != epoch:
+                        raise ReaderError(409, 'stale-epoch', 'the conversation changed; find the writer again')
+                    position = 0 if start is None else int(start)
+                    return {'events': rows[position:], 'fileEpoch': epoch, 'hasMore': False, 'status': 'complete'}
+
+                located = locate_item(write['key'], backend, [sid], read_page)
                 if located['seq'] is not None:
                     return {'session': {'kind': 'viewer', 'title': title, 'descriptor': descriptor},
                             'seq': located['seq'], 'key': write['key'], 'call': write['call'],
                             'kind': 'tool', 'readOnly': True}, 'writing-call'
-        elif backend == 'antigravity':
-            refs = self.claude.live_address(sid[4:], backend='antigravity') if self.claude else None
+        elif backend in ('antigravity', 'claude'):
+            refs = self.claude.live_address(sid) if self.claude else None
             if not refs:
-                raise ValueError('Antigravity conversation is not available live')
-            descriptor = {'backend': 'antigravity', 'identity': 'host:' + sid, 'source': 'host',
-                          'executionId': sid, 'uuid': sid[4:], 'sessionRef': refs[0], 'scopeRef': refs[1],
-                          'scopeLabel': 'main'}
+                label = 'Antigravity' if backend == 'antigravity' else 'Claude'
+                raise ValueError(f'{label} conversation is not available live')
+            native_uuid = candidate.get('engine_session_id')
+            if not isinstance(native_uuid, str) or not native_uuid.strip():
+                native_uuid = None
+            descriptor = {'backend': backend, 'identity': 'host:' + sid, 'source': 'host',
+                          'executionId': sid, 'uuid': native_uuid,
+                          'sessionRef': refs[0], 'scopeRef': refs[1], 'scopeLabel': 'main'}
             page = self.claude.events(sessionRef=refs[0], scopeRef=refs[1])
             rows, epoch = page.get('events') or [], page.get('fileEpoch')
         else:
-            record = next((r for r in self.claude._inventory_call('list', execution_ids=[sid], summary=True)
-                           if r.get('execution_id') == sid), None) if self.claude else None
-            if not record or (record.get('archived') or {}).get('by') == 'forget':
-                raise ValueError('Claude conversation is not available live')
-            gen = record.get('generation')
-            # Mint through the facade's existing handle authority, exactly as its inventory does.
-            session = self.claude._ref('session', (sid, gen))
-            scope = self.claude._ref('scope', (sid, gen, 'main'))
-            descriptor = {'backend': 'claude', 'identity': 'host:' + sid, 'source': 'host',
-                          'executionId': sid, 'uuid': record.get('native_uuid') or sid[3:],
-                          'sessionRef': session, 'scopeRef': scope, 'scopeLabel': 'main'}
-            page = self.claude.events(sessionRef=session, scopeRef=scope)
-            rows, epoch = page.get('events') or [], page.get('fileEpoch')
+            raise ValueError(f'Unsupported conversation backend: {backend!r}')
         # End-of-turn receipts have positions but are folded away by both presenters.
         last = max((r for r in rows if type(r.get('seq')) is int and r.get('kind') != 'result'), key=lambda r: r['seq'], default=None)
         return {'session': {'kind': 'viewer', 'title': title, 'descriptor': descriptor},
@@ -388,70 +324,44 @@ class WriterSources:
 #   id=opc-pane@resolve_writer,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=Read-only View writer lookup through AppRoomHub's bounded socket/program tenure context and stored turns, then structural Manager Dock; no request-thread engine opens, root-YAML fallback or native cold fallback. Keeps optional native byte enrichment, explicit copy errors, read-only live descriptors and exact History copies.,
+#   comment=Read-only View writer lookup: the node's structural ancestry checked against Room's own facts at the request (a socket by open_sessions(socket=H), a program by Room.program plus Room.seat('program:<P>')'s holder, the primary Manager by Room.seat('role:primary')), each candidate's engine, title and start from its recorded session row, and its writing calls from the one OpenCode reader. No hub, no marker or title heuristic, no prefix guess, no second inventory; keeps explicit copy errors, read-only live descriptors and exact History copies.,
 # ]
 def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=None):
     """List recorded owners and cheap writing evidence; open only one candidate or an explicit selection."""
-    sources = sources or WriterSources()
+    sources = sources or RoomWriterSources()
     answer = {'schemaVersion': 1, 'handle': handle, 'found': False, 'via': None, 'owner': None,
               'candidates': [], 'chosen': None, 'turn': None, 'ambiguous': False, 'warnings': [],
-              'sources': 'Workflowy ancestry and recorded seats or Conductors or Managers; live OpenCode and Claude host records; '
-                         'History copies of recorded session ids. No archive-wide transcript search. '
-                         'Archived nodes depend on the daemon returning their ancestry.',
+              'sources': 'Workflowy ancestry, then the Engine Room\'s recorded sessions, seats, programs and the one '
+                         'OpenCode reader; History copies of recorded session ids. No title, marker or prefix rule, '
+                         'and no archive-wide transcript search. Archived nodes depend on the daemon returning their ancestry.',
               'omittedCandidates': 0, 'omittedCalls': 0}
-    nodes = ancestor_nodes(client.call('node', 'ancestors', {'node_handle': handle, 'uuids': 'every-level'}))
+    nodes = ancestors(client.call('node', 'ancestors', {'node_handle': handle, 'uuids': 'every-level'}))
     target, candidates, rule = nodes[0], [], 'newest seat on nearest recorded socket'
-    for node in nodes:
-        candidates = sources.seats(node)
+    ap = [node for node in nodes if node['handle'].startswith('[ap:')]  # Room keys a socket and a program by its AP-ID
+    for node in ap:
+        candidates = sources.sessions_for_socket(node['handle'])
         if candidates:
             answer.update(via='socket', owner=node)
             break
     if not candidates:
-        for node in nodes:
-            if not re.search(r'(?:^|\s)#prog-root(?:\s|$)', node['name']):
+        programs = sources.program_handles([node['handle'] for node in ap])
+        for node in ap:
+            if node['handle'] not in programs:
                 continue
-            tenure_rows, conductor_sids = [], []
-            from app_room_hub import get_hub
-            context = getattr(sources, 'hub', None) or get_hub()
-            context = context.view_root_context(node['handle'], max_sessions=500, max_tenures=500)
-            for tenure in context['tenures']:
-                sid = tenure.get('session')
-                if isinstance(sid, str) and sid.startswith(('cc-', 'ses_', 'agy-')):
-                    tenure_rows.append((sid, tenure.get('started_at')))
-            if not tenure_rows:
-                conductor_sids = [it['id'] for it in context['sessions']
-                                  if it.get('kind') == 'conductor' or it.get('role') == 'conductor']
-                holder = (context.get('program') or {}).get('holder') or {}
-                if holder.get('session') and holder['session'] not in conductor_sids:
-                    conductor_sids.append(holder['session'])
-            for sid, since in tenure_rows:
-                cand = dict(sources.candidate(_backend_of(sid), sid))
-                if not cand.get('created') and since:
-                    cand['created'] = _seconds(since)
-                candidates.append(cand)
-            if not candidates:
-                for sid in conductor_sids:
-                    candidates.append(sources.candidate(_backend_of(sid), sid))
-            if candidates:
-                candidates.sort(key=lambda r: r['created'], reverse=True)
+            owner = sources.program_owner(node['handle'])
+            if owner is not None:
+                candidates = [owner]
                 answer.update(via='program', owner=node)
-                header = client.call('anchor', 'point.read', {'node_handle': target['uuid'], 'size_only': True})
-                created = re.search(r'^created\s+(\d+(?:\.\d+)?)', header, re.M) if isinstance(header, str) else None
-                eligible = [c for c in candidates if c['created'] and created and c['created'] <= float(created[1])]
-                if eligible:
-                    candidates = sorted(eligible, key=lambda r: r['created'], reverse=True) + [c for c in candidates if c not in eligible]
-                    rule = 'newest Conductor created by the AP creation time'
-                else:
-                    rule = 'newest registered Conductor; creation-time attribution unavailable'
+                rule = "the program's lead seat holder"
                 break
     if not candidates:
-        for node in nodes:
-            if node['manager_dock']:
-                candidates = sources.managers(node['name'])
-                if candidates:
-                    answer.update(via='manager', owner=node)
-                    rule = 'newest genuine Manager with this exact Manager-Session number'
-                    break
+        primary = sources.primary_manager()
+        socket = (primary or {}).get('socket')
+        owner = next((node for node in nodes if socket and node['handle'] == socket), None)
+        if primary is not None and owner is not None:
+            candidates = [primary]
+            answer.update(via='manager', owner=owner)
+            rule = 'the primary Manager whose recorded socket is this ancestry'
     if not candidates:
         return {**answer, 'message': 'No writing conversation found for ' + handle + '.', 'warnings': sources.warnings}
     # Preserve candidate order and deduplicate registry bindings before the display cap.
@@ -489,8 +399,8 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
         budget -= len(candidate['calls'])
         answer['omittedCalls'] += len(calls) - len(candidate['calls'])
     chosen = next((c for c in candidates if c['id'] == candidate_id), None) if candidate_id else candidates[0]
-    # A program's tenure chain names one owning Conductor by rule (the newest the AP predates), so its
-    # historical candidates never require a pick; a socket or Manager list still does.
+    # A program's lead seat names one owning session by rule, so its single candidate never requires a pick;
+    # a socket or Manager list still does.
     ambiguous = total > 1 and answer['via'] != 'program'
     answer.update(found=True, candidates=candidates, chosen=chosen, ambiguous=ambiguous, rule=rule,
                   omittedCandidates=total - len(candidates), warnings=sources.warnings)

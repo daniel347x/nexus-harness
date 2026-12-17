@@ -13,8 +13,9 @@ env_prefixes = ["OPENCODE"]
 [runtime.harness]                      # what the harness itself sets for one session
 env_prefixes = ["CC_CONTEXT_", "AGY_CONTEXT_", "OC_MEMORY_"]
 
-[path]                                 # declared WSL-only PATH tails appended after the manager's PATH (§3.2 source 3;
-                                       # Desk-456 DR-20261208-127; Docker excluded). Existing directories only.
+[path]                                 # declared base POSIX PATH and WSL-only PATH tails (§3.2 source 3;
+                                       # Desk-456 DR-20261208-127; Docker excluded). Existing directories only for tails.
+base_posix_path = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
 wsl_system_tail = [
   "/usr/lib/wsl/lib",
   "/mnt/c/WINDOWS/system32",
@@ -29,16 +30,8 @@ windows_user_tail = ["AppData/Local/Microsoft/WindowsApps"]  # resolved at build
 starter = [
   "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
   "WSL2_GUI_APPS_ENABLED",
-  "OC_CLAUDE_HOST_SOCKET", "OC_NEON_LOGIN_PATH",
-  "CLAUDE_HOST_READER_QUERIES", "CLAUDE_HOST_READER_DOOR", "CLAUDE_HOST_READER_TRACE",
 ]
 own = []
-[service.claude-host.why]
-OC_CLAUDE_HOST_SOCKET = "a scratch host's socket (P2 section 7); never set for the live host"
-OC_NEON_LOGIN_PATH = "a scratch host's or a test's Neon login path; never set live"
-CLAUDE_HOST_READER_QUERIES = "a scratch host's Reader knob; never set live"
-CLAUDE_HOST_READER_DOOR = "a scratch host's Reader knob; never set live"
-CLAUDE_HOST_READER_TRACE = "a scratch host's Reader knob; never set live"
 
 [service.opencode]
 starter = [
@@ -56,13 +49,8 @@ no_proxy = "as NO_PROXY"
 starter = [
   "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
   "WSL2_GUI_APPS_ENABLED",
-  "OC_PROXY_READY_FILE", "OC_PROXY_PORT", "OC_PROXY_UPSTREAM", "OC_STREAM_NATIVE_ROOT", "XDG_STATE_HOME",
 ]
 own = []
-[service.payload-proxy.why]
-OC_PROXY_READY_FILE = "the launch's exact-readiness witness file, written by the starting shell"
-OC_PROXY_UPSTREAM = "an operator's override of the default upstream"
-OC_STREAM_NATIVE_ROOT = "the stream observation store's root for a scratch or relocated state folder"
 
 [service.manager-app]
 starter = [
@@ -114,7 +102,7 @@ BASH_MAX_TIMEOUT_MS = { status = "session" }
 # [ap:FG2T2V]). 98 are session names — including eleven without a CLAUDE prefix (BUN_OPTIONS and ten plain OS names),
 # dropped from services and children like the rest unless a service's own declaration or start supplies the name.
 # SHELL is `consumed` instead: launch.command_memory_environment reads it to pick bash vs zsh for the memory-cap shim,
-# and all four services keep it from the systemd user manager (and MANAGER_BASE) without listing it in `starter`.
+# and all four services keep it from the systemd user manager without listing it in `starter`.
 BUN_OPTIONS = { status = "session" }
 CLAUDE_CHROME_TAB_GROUP_KEY = { status = "session" }
 CLAUDE_CODE_ATTACHMENTS_IN_USER_DATA = { status = "session" }
@@ -206,7 +194,7 @@ CLAUDE_RELAUNCH_SESSION_ADD_DIRS = { status = "session" }
 GIT_CONFIG_PARAMETERS = { status = "session" }
 GIT_CONFIG_SYSTEM = { status = "session" }
 NO_PROXY = { status = "session" }
-SHELL = { status = "consumed", version = "2.1.337", consumer = "claude_headless/launch.py::command_memory_environment", why = "POSIX user-manager shell read by command_memory_environment to choose bash vs zsh for the memory-cap shim; kept from the systemd user manager (and MANAGER_BASE) for all four services and children rather than stripped as a Claude session name" }
+SHELL = { status = "consumed", version = "2.1.337", consumer = "claude_headless/launch.py::command_memory_environment", why = "POSIX user-manager shell read by command_memory_environment to choose bash vs zsh for the memory-cap shim; kept from the systemd user manager for all four services and children rather than stripped as a Claude session name" }
 SHLVL = { status = "session" }
 TEMP = { status = "session" }
 TMP = { status = "session" }
@@ -417,7 +405,6 @@ get_settings = { status = "consumed" }
 interrupt = { status = "consumed" }
 mcp_reconnect = { status = "consumed" }
 mcp_status = { status = "consumed" }
-set_model = { status = "consumed" }
 stop_task = { status = "consumed" }
 
 # The launch flags each runtime's launches pass; `hidden` marks a flag the binary keeps out of its own --help text.

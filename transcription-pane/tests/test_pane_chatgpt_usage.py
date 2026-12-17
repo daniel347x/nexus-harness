@@ -1,6 +1,10 @@
-"""Offline GPT binding caches and fixed usage route. All native/provider IO is injected."""
-import scratch_settings
-import copy
+"""Offline ChatGPT usage seam and Claude account-switch route proofs on server.py.
+
+All provider/account I/O is injected; zero live stores, sockets, or network calls.
+"""
+from __future__ import annotations
+
+import scratch_settings  # noqa: F401
 import http.client
 import json
 from pathlib import Path
@@ -11,247 +15,177 @@ import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import server
-import chatgpt_accounts as ca
+PANE_DIR = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = PANE_DIR.parent / "scripts"
+for _p in (str(PANE_DIR), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import app_metadata  # noqa: E402
+import chatgpt_accounts as ca  # noqa: E402
+import oc_usage  # noqa: E402
+import server  # noqa: E402
 
 
-class GptUsageTests(unittest.TestCase):
+class AppMetadataRolesTests(unittest.TestCase):
+    def _copy_config(self, dest: Path, *, omit: str | None = None) -> None:
+        for name in ("models.json", "allocator-providers.json", "seat_roles.toml", "actors.toml",
+                     "standing_roles.toml", "workflowy_pointers.toml", "native_surface.toml"):
+            if name != omit:
+                (dest / name).write_bytes((app_metadata.REPO / "config" / name).read_bytes())
+
+    def test_build_metadata_projects_roles_from_seat_roles_and_actors_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            self._copy_config(cfg)
+            payload = app_metadata.build_metadata(config_dir=cfg, commit="a" * 40)
+        roles = payload["stamp_rows"]["roles"]
+        self.assertTrue(all(set(row) == {"seat_role_id", "display_label"} for row in roles))
+        by_id = {row["seat_role_id"]: row["display_label"] for row in roles}
+        self.assertEqual(by_id["manager"], "Manager")
+        self.assertEqual(by_id["conductor"], "Conductor")
+        self.assertEqual(by_id["worker"], "Worker")
+        self.assertEqual(by_id["dan"], "Dan")
+        self.assertEqual(by_id["desk"], "Desk")
+        self.assertIn("helper", by_id)
+        self.assertIsNone(by_id["helper"])
+
+        for missing in ("seat_roles.toml", "actors.toml"):
+            with self.subTest(missing=missing):
+                with tempfile.TemporaryDirectory() as td:
+                    cfg = Path(td)
+                    self._copy_config(cfg, omit=missing)
+                    with self.assertRaises(app_metadata.MetadataUnavailableError) as caught:
+                        app_metadata.build_metadata(config_dir=cfg, commit="a" * 40)
+                    self.assertEqual(Path(caught.exception.source).name, missing)
+
+
+class ChatGptUsageSeamTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
-        self.registry = {'quota-a': ca.Account('quota-a', self.home / 'a', 'cred_a'),
-                         'quota-b': ca.Account('quota-b', self.home / 'b', 'cred_b')}
-        self.active, self.now, self.jobs, self.reads = 'cred_a', 1000.0, [], []
 
-    def native(self):
-        return {'available': True, 'accounts': [{'id': 'cred_a', 'label': 'Saved A'}, {'id': 'cred_b', 'label': 'Another ☀'}],
-                'active': {'known': True, 'credential_id': self.active, 'credential_label': 'Native ' + self.active, 'detail': 'fixture'}}
+    def test_chatgpt_usage_calls_oc_usage_without_force_refresh(self):
+        registry = {
+            "quota-a": ca.Account("quota-a", self.home / "a", "cred_a"),
+            "quota-b": ca.Account("quota-b", self.home / "b", "cred_b"),
+        }
+        seen = []
 
-    def reading(self, label, **extra):
-        a = self.registry[label]
-        return {'chatgpt': {'ok': True, 'account': ca.account_stamp(a), 'account_key': 'PRIVATE-ID',
-                            'cache_tag': a.cache_tag, 'token_expires_at': 123, 'access_token': 'SECRET',
-                            'observed_at': self.now - 27, 'age_seconds': 27, 'plan': 'pro',
-                            'windows': [{'label': 'weekly', 'percent': 12 if label == 'quota-a' else 85,
-                                         'resets_at': self.now + 10000, 'token': 'SECRET'}],
-                            'models': {'Astra': {'available': True, 'access_token': 'SECRET'}},
-                            'reset_credits': [{'expires_at': self.now + 4000, 'token': 'SECRET'}], **extra}}
+        # Strict single-arg signature fails loudly with TypeError if force_refresh is passed.
+        def strict_usage(label):
+            seen.append(label)
+            return {"ok": True, "label": label, "windows": [{"label": "weekly", "percent": 42}]}
 
-    def cache(self, **fields):
-        def run(label):
-            self.reads.append(label)
-            return self.reading(label)
-        return server.UsageReadings(
-            run=lambda: self.fail('no Claude/default read'), run_account=lambda label: self.fail('no Claude read'),
-            account_reader=lambda: {}, label_reader=lambda label: {},
-            chatgpt_registry_reader=lambda: self.registry, chatgpt_native_reader=self.native,
-            run_chatgpt_account=fields.pop('run_chatgpt_account', run),
-            clock=lambda: self.now, start=fields.pop('start', self.jobs.append), **fields)
+        with patch.object(ca, "load_registry", return_value=registry), \
+                patch.object(oc_usage, "chatgpt_account_usage", side_effect=strict_usage):
+            got = server.chatgpt_usage("cred_b")
+        self.assertEqual(seen, ["quota-b"])
+        self.assertEqual(got, {"ok": True, "label": "quota-b", "windows": [{"label": "weekly", "percent": 42}]})
 
-    def test_named_cache_singleflight_independent_bindings_and_true_provider_age(self):
-        cache = self.cache()
-        self.assertTrue(cache.chatgpt_snapshot('cred_b')['refreshing'])
-        cache.chatgpt_snapshot('cred_b', force=True)
-        self.assertEqual(len(self.jobs), 1)
-        self.jobs.pop()()
-        b = cache.chatgpt_snapshot('cred_b')
-        self.assertEqual(b['chatgpt']['windows'][0]['percent'], 85)
-        self.assertEqual(b['ageSeconds'], 27)
-        self.now += 8
-        self.assertEqual(cache.chatgpt_snapshot('cred_b')['ageSeconds'], 35)
-        cache.chatgpt_snapshot('cred_a')
-        self.jobs.pop()()
-        self.assertEqual(cache.chatgpt_snapshot('cred_a')['chatgpt']['windows'][0]['percent'], 12)
-        self.assertEqual(self.reads, ['quota-b', 'quota-a'])
+    def test_chatgpt_usage_refuses_unrecorded_and_ambiguous_credentials(self):
+        with patch.object(ca, "load_registry", return_value=None):
+            with self.assertRaises(server.ReaderError) as caught:
+                server.chatgpt_usage("cred_missing")
+            self.assertEqual((caught.exception.code, caught.exception.status), (404, "credential_not_recorded"))
 
-    def test_active_and_named_gpt_view_share_the_binding_cache_and_active_projection_is_fresh(self):
-        cache = self.cache(start=lambda work: work())
-        body = cache.chatgpt_snapshot()
-        self.assertTrue(body['chatgpt']['account']['active'])
-        self.assertEqual(self.reads, ['quota-a'])
-        cache.chatgpt_snapshot('cred_a')
-        self.active = 'cred_b'
-        self.assertFalse(cache.chatgpt_snapshot('cred_a')['chatgpt']['account']['active'])
-        b = cache.chatgpt_snapshot()
-        self.assertEqual((b['credentialId'], b['chatgpt']['account']['label']), ('cred_b', 'quota-b'))
-        self.assertEqual(self.reads, ['quota-a', 'quota-b'])
-
-    def test_queued_old_binding_is_not_read_after_remap(self):
-        cache = self.cache()
-        cache.chatgpt_snapshot('cred_b')
-        self.registry['quota-b'] = ca.Account('quota-b', self.home / 'new-b', 'cred_b')
-        self.jobs.pop()()
-        self.assertEqual(self.reads, [])
-        fresh = cache.chatgpt_snapshot('cred_b')
-        self.assertIsNone(fresh['chatgpt'])
-        self.jobs.pop()()
-        self.assertTrue(cache.chatgpt_snapshot('cred_b')['chatgpt']['ok'])
-
-    def test_inflight_remap_drops_answer_and_old_good_reading(self):
-        def run(label):
-            result = self.reading(label)
-            self.registry[label] = ca.Account(label, self.home / 'rebound', 'cred_b')
-            return result
-        cache = self.cache(run_chatgpt_account=run)
-        cache.chatgpt_snapshot('cred_b')
-        self.jobs.pop()()
-        body = cache.chatgpt_snapshot('cred_b')
-        self.assertIsNone(body['chatgpt'])
-        self.assertTrue(body['refreshing'])
-
-    def test_active_change_during_read_never_publishes_old_quota_as_new_active(self):
-        def run(label):
-            result = self.reading(label)
-            self.active = 'cred_b'
-            return result
-        cache = self.cache(run_chatgpt_account=run, start=lambda work: work())
-        body = cache.chatgpt_snapshot()
-        self.assertFalse(body['chatgpt']['ok'])
-        self.assertNotIn('windows', body['chatgpt'])
-        self.assertIn('changed', body['chatgpt']['error'])
-        named = cache.chatgpt_snapshot('cred_a')
-        self.assertEqual(named['chatgpt']['windows'][0]['percent'], 12)
-        self.assertFalse(named['chatgpt']['account']['active'])
-
-    def test_foreign_marker_home_id_and_private_cache_tag_never_publish(self):
-        for wrong in ('id', 'home', 'label', 'tag'):
-            with self.subTest(wrong=wrong):
-                def run(label):
-                    r = self.reading(label)
-                    if wrong == 'id': r['chatgpt']['account']['opencode_credential_id'] = 'cred_a'
-                    if wrong == 'home': r['chatgpt']['account']['codex_home'] = '/wrong/private'
-                    if wrong == 'label': r['chatgpt']['account']['label'] = 'quota-a'
-                    if wrong == 'tag': r['chatgpt']['cache_tag'] = 'wrong-tag'
-                    return r
-                cache = self.cache(run_chatgpt_account=run, start=lambda work: work())
-                body = cache.chatgpt_snapshot('cred_b')
-                self.assertIsNone(body['chatgpt'])
-                self.assertIn('another binding', body['error'])
-
-    def test_projection_drops_all_private_paths_keys_tokens_nested_extras(self):
-        cache = self.cache(start=lambda work: work())
-        body = cache.chatgpt_snapshot('cred_b')
-        wire = json.dumps(body)
-        for private in (str(self.home), 'codex_home', 'cache_tag', 'PRIVATE-ID', 'SECRET', 'access_token', 'token_expires_at'):
-            self.assertNotIn(private, wire)
-        self.assertIn('operator-configured', body['chatgpt']['account']['binding'])
-
-    def test_projection_preserves_typed_window_kind_and_scope(self):
-        projected = server.ChatGptUsage.public_reading({
-            'ok': True,
-            'windows': [
-                {'label': 'weekly', 'kind': 'weekly', 'scope': 'account', 'percent': 41, 'resets_at': 1792400000, 'token': 'SECRET'},
-                {'label': 'Astra weekly', 'kind': 'weekly', 'scope': 'model', 'percent': 12, 'resets_at': 1792400000, 'model': 'Astra'},
-            ],
-        })
-        self.assertEqual(projected['windows'], [
-            {'label': 'weekly', 'kind': 'weekly', 'scope': 'account', 'percent': 41, 'resets_at': 1792400000},
-            {'label': 'Astra weekly', 'kind': 'weekly', 'scope': 'model', 'percent': 12, 'resets_at': 1792400000},
-        ])
-
-    def test_exception_path_is_not_in_browser_error(self):
-        def run(label):
-            raise RuntimeError('could not read /home/private/.codex/auth.json')
-        body = self.cache(run_chatgpt_account=run, start=lambda work: work()).chatgpt_snapshot('cred_b')
-        self.assertIn('[local path]', body['error'])
-        self.assertNotIn('/home/private', body['error'])
-
-    def test_missing_mapping_never_borrows_legacy_or_another_login(self):
-        self.registry = None
-        cache = self.cache(start=lambda work: work(), run_chatgpt=lambda: self.fail('named read cannot borrow legacy'))
-        body = cache.chatgpt_snapshot('cred_b')
-        self.assertEqual(body['quotaState'], 'unmapped')
-        self.assertFalse(body['chatgpt']['ok'])
-        self.assertEqual(self.reads, [])
-        self.registry = {'quota-a': ca.Account('quota-a', self.home / 'a', 'cred_a')}
-        self.assertEqual(cache.chatgpt_snapshot('cred_b')['quotaState'], 'unmapped')
-
-    def test_invalid_registry_keeps_quota_unknown_and_never_runs_script(self):
-        cache = self.cache(start=lambda work: work())
-        def invalid():
-            raise ca.RegistryError('invalid private mapping at /home/private/registry.json')
-        cache.gpt_registry = invalid
-        body = cache.chatgpt_snapshot('cred_b')
-        self.assertEqual(body['quotaState'], 'invalid')
-        self.assertFalse(body['chatgpt']['ok'])
-        self.assertNotIn('/home/private', json.dumps(body))
-        self.assertEqual(self.reads, [])
-
-    def test_legacy_default_is_separate_unverified_and_invalidated_on_active_change(self):
-        self.registry = None
-        reads = []
-        def legacy():
-            reads.append(self.active)
-            return {'chatgpt': {'ok': True, 'windows': [], 'account': ca.account_stamp(binding='UNVERIFIED')}}
-        cache = self.cache(run_chatgpt=legacy, start=lambda work: work())
-        first = cache.chatgpt_snapshot()
-        self.assertEqual(first['quotaState'], 'unverified')
-        self.assertIn('UNVERIFIED', first['chatgpt']['account']['binding'])
-        self.active = 'cred_b'
-        cache.chatgpt_snapshot()
-        self.assertEqual(reads, ['cred_a', 'cred_b'])
-
-    def test_backoff_and_force_minimum_are_per_gpt_binding(self):
-        def limited(label):
-            return self.reading(label, ok=False, stale=True, age_seconds=700, retry_at=1600, rate_limited=True)
-        cache = self.cache(run_chatgpt_account=limited)
-        cache.chatgpt_snapshot('cred_b')
-        self.jobs.pop()()
-        for delay in (1, 30, 60):
-            self.now += delay
-            body = cache.chatgpt_snapshot('cred_b', force=True)
-            self.assertEqual(body['retryAt'], 1600)
-            self.assertEqual(self.jobs, [])
-        cache.chatgpt_snapshot('cred_a', force=True)
-        self.assertEqual(len(self.jobs), 1, 'one account backoff cannot block another')
-        self.now = 1601
-        cache.chatgpt_snapshot('cred_b', force=True)
-        self.assertEqual(len(self.jobs), 2)
-
-    def test_named_command_is_provider_chatgpt_with_exact_quota_label_no_refresh_codex(self):
-        cache = self.cache(start=lambda work: work())
-        cache.run_gpt_account = None
-        with patch.object(server, '_usage_script', return_value=self.reading('quota-b')) as run:
-            cache.chatgpt_snapshot('cred_b', force=True)
-        self.assertEqual(run.call_args.args, ('--provider', 'chatgpt', '--account', 'quota-b'))
-
-    def test_removed_native_entry_is_not_a_quota_target(self):
-        cache = self.cache(start=lambda work: work())
-        with self.assertRaises(server.ReaderError):
-            cache.chatgpt_snapshot('not-a-saved-id')
-        self.assertEqual(self.reads, [])
+        ambiguous = {
+            "quota-a": ca.Account("quota-a", self.home / "a", "cred_dup"),
+            "quota-b": ca.Account("quota-b", self.home / "b", "cred_dup"),
+        }
+        with patch.object(ca, "load_registry", return_value=ambiguous):
+            with self.assertRaises(server.ReaderError) as caught:
+                server.chatgpt_usage("cred_dup")
+            self.assertEqual((caught.exception.code, caught.exception.status), (409, "credential_ambiguous"))
 
 
-class GptUsageRouteTests(unittest.TestCase):
-    def test_fixed_query_guard_and_force_only_reach_injected_gpt_facade(self):
-        calls = []
-        class Usage:
-            def chatgpt_snapshot(self, **args):
-                calls.append(args)
-                return {'schemaVersion': 1, 'backend': 'chatgpt-usage', 'credentialId': args['credential_id']}
-        httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        httpd.usage_readings = Usage()
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
+class AccountAndUsageRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.usage_calls = []
+        self.switch_calls = []
+
+        class FakeAccounts:
+            def __init__(self, sink):
+                self.sink = sink
+
+            def switch(self, account, operation_id):
+                self.sink.append((account, operation_id))
+                return {"schemaVersion": 1, "backend": "claude-accounts", "operation": {"id": operation_id, "account": account}}, 200
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.httpd.chatgpt_usage = lambda cid: self.usage_calls.append(cid) or {
+            "schemaVersion": 1, "backend": "chatgpt-usage", "credentialId": cid, "ok": True,
+        }
+        self.httpd.claude_accounts = FakeAccounts(self.switch_calls)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+
+    def _stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+
+    def _request(self, method, target, *, body=None, headers=None):
+        conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
         try:
-            def request(query, origin=None, method='GET'):
-                c = http.client.HTTPConnection(*httpd.server_address, timeout=3)
-                c.request(method, '/api/chatgpt/usage' + query, headers={'Origin': origin} if origin else {})
-                r = c.getresponse(); data = json.loads(r.read()); c.close()
-                return r.status, data
-            self.assertEqual(request('?credentialId=cred_b&refresh=1')[0], 200)
-            self.assertEqual(calls, [{'credential_id': 'cred_b', 'force': True}])
-            for q in ('', '?account=work', '?credentialId=cred_b&refresh=0', '?credentialId=cred_b&credentialId=cred_a',
-                      '?credentialId=cred_b&provider=claude'):
-                self.assertEqual(request(q)[0], 400)
-            self.assertEqual(request('?credentialId=cred_a', origin='https://foreign.invalid')[0], 403)
-            self.assertEqual(request('?credentialId=cred_a', method='POST')[0], 405)
-            self.assertEqual(len(calls), 1)
+            hdrs = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, target, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, json.loads(raw.decode("utf-8")) if raw else None
         finally:
-            httpd.shutdown(); httpd.server_close(); thread.join()
+            conn.close()
+
+    def test_chatgpt_usage_route_query_and_method_guards(self):
+        code, body = self._request("GET", "/api/chatgpt/usage?credentialId=cred_b&refresh=1")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["credentialId"], "cred_b")
+        code2, _ = self._request("GET", "/api/chatgpt/usage?credentialId=cred_a")
+        self.assertEqual(code2, 200)
+        self.assertEqual(self.usage_calls, ["cred_b", "cred_a"])
+
+        for bad_q in ("", "?account=work", "?credentialId=cred_b&refresh=0",
+                      "?credentialId=cred_b&credentialId=cred_a", "?credentialId=cred_b&provider=claude"):
+            status, _ = self._request("GET", "/api/chatgpt/usage" + bad_q)
+            self.assertEqual(status, 400, bad_q)
+
+        status_post, _ = self._request("POST", "/api/chatgpt/usage?credentialId=cred_a", body={})
+        self.assertEqual(status_post, 404)
+        self.assertEqual(self.usage_calls, ["cred_b", "cred_a"])
+
+    def test_claude_account_switch_cancel_cut_and_switch_intact(self):
+        self.assertNotIn("/api/claude/account-switch/cancel", server.CLASS_A)
+        self.assertIn("/api/claude/account-switch", server.CLASS_A)
+
+        cancel_payload = {"schemaVersion": 1, "backend": "claude", "operationId": "op-000001"}
+        # Cut route returns 404 on POST (even with Dan door) and GET.
+        with patch.object(server.Handler, "_request_door", return_value="cloudflare_access:dan@example.test"):
+            post_code, post_body = self._request("POST", "/api/claude/account-switch/cancel", body=cancel_payload)
+            get_code, get_body = self._request("GET", "/api/claude/account-switch/cancel")
+        self.assertEqual(post_code, 404)
+        self.assertEqual(post_body["status"], "not_found")
+        self.assertEqual(get_code, 404)
+        self.assertEqual(get_body["status"], "not_found")
+
+        # Retained /api/claude/account-switch still enforces Dan door and forwards to accounts.switch.
+        switch_payload = {"schemaVersion": 1, "backend": "claude", "account": "work", "operationId": "op-000002"}
+        loopback_code, loopback_body = self._request("POST", "/api/claude/account-switch", body=switch_payload)
+        self.assertEqual(loopback_code, 403)
+        self.assertEqual(loopback_body["status"], "dan_door_required")
+        self.assertEqual(self.switch_calls, [])
+
+        with patch.object(server.Handler, "_request_door", return_value="cloudflare_access:dan@example.test"):
+            ok_code, ok_body = self._request("POST", "/api/claude/account-switch", body=switch_payload)
+        self.assertEqual(ok_code, 200)
+        self.assertEqual(self.switch_calls, [("work", "op-000002")])
+        self.assertEqual(ok_body["operation"], {"id": "op-000002", "account": "work"})
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

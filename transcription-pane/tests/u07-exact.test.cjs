@@ -981,14 +981,20 @@ test('foreign-line control: a failed holder hand-off removes nothing', () => {
   assert.equal(storage.getItem(ack.key), ack.value);
 });
 
-test('foreign-line control: a still-open tab re-saves the draft it is showing', () => {
+test('foreign-line control: a still-open idle tab respects a durable deletion made elsewhere', () => {
   const storage = memory();
   const { x, id } = twiceForeign(storage);
   const y = open(storage, 'tab-y');
   y.load('');
   y.remove(id, { release: () => true });
   x.sync({ key: 'pane_drafts_v1:x' });
-  assert.equal(x.get(id) && x.get(id).text, 'refined R2');
+  // Sync never rewrites a removed durable draft back: no deleted words return to memory, storage or another tab.
+  assert.notEqual(x.get(id)?.text, 'refined R2');
+  assert.equal(x.list().some(item => item.text === 'refined R2' || item.text === 'refined R1\n\n---\n\nmore dictation'), false);
+  assert.equal(holds(storage, 'refined R2') || holds(storage, 'refined R1\n\n---\n\nmore dictation'), false);
+  const z = open(storage, 'tab-z');
+  z.load('');
+  assert.equal(chips(z).length, 0);
 });
 
 test('foreign-line control: the writing tab on another draft does not bring the deleted line back', () => {

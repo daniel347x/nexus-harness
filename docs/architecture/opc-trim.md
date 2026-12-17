@@ -1,135 +1,70 @@
-# Trimming a conversation out of the live stores
+# History, the permanent archive, F2 purge state machine, and restore
 
-**Beacon tags:** `opc-history`, `opc-stores`, and the focused `opc-trim`.
-`scripts/history_trim.py` owns the policy, executor, originals, restore and three
-private adapters. `oc_history.py` owns capture, the archive, verification,
-read-only original decoding and CLI dispatch. Neighbours:
-[opc-host-store.md](opc-host-store.md), [opc-neon-host.md](opc-neon-host.md), and
-[opc-delete-guard.md](opc-delete-guard.md).
+**Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
+**Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/history_trim.py`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied).
 
-**The archive format:** `history/archive.sqlite3` runs at schema v3 / turn format v4 (`SCHEMA_VERSION = 3`,
-`ARCHIVE_VERSION = 4`): a closed lowercase `sessions.role`, a decomposed `(backend, native_uuid, is_subagent,
-agent_id)` identity via H19 `session_ids`, typed `(manager_ordinal, manager_sub_ordinal)` via H19
-`manager_session_ids`, and persisted offset-addressed `session_turns(author_kind, segments_json)` that duplicates no
-prose. `open_archive` runs the v2→v3 migration metadata-only, never decompressing `bodies` (`oc.sh history migrate`);
-`readonly=True` raises `ArchiveMigrationRequired` on an unmigrated v2; `oc.sh history backfill-turns` populates
-`session_turns` for historical V1–V3 rows.
-
-**Scope:** the History half of locked P4 rev 2.9. The host's native lane and
-managed-delete guard are a separate build. Nothing in the History module deletes
-a file under `~/.gemini`, launches `agy`, restarts a host, or writes the native
-search index. Its native requests start only when the host advertises
-`forget_native`.
-
-## The trim path
+## 1. F2 purge state machine and 5-level Neon lock order (`§3.9`)
 
 ```mermaid
 flowchart TD
-    Timer["oc-history-sweep.timer, daily<br/>oc.sh history sweep"]
-    Hand["oc.sh history prune --key K [--now]<br/>oc.sh sessions --prune"]
-    Sweep["oc_history.sweep<br/>archive and export, then history_trim.run<br/>trim_enabled and no tripwire halt"]
-    Core["history_trim.py<br/>run, plan, trim_one, restore<br/>one R1 to R7 policy, no runtime branches<br/>plan reads lowercase archived sessions.role, typed is_subagent/agent_id"]
-    Adapters["Private ClaudeTrim, OpenCodeTrim, NeonTrim<br/>inventory, live, ended, activity, socket, labels, bytes,<br/>can_trim, can_forget, original_members, forget, observe, restore"]
-    Locks["history_session_locks over the removal closure<br/>fresh plan for the key"]
-    Orig["Full original published atomically and read back<br/>Neon includes annotations and native-index.json"]
-    Gate["verified again for every removed key"]
-    Forget["adapter.forget<br/>runtime mechanism and witness"]
-    Observe["adapter.observe<br/>acceptance is not completion"]
-    Stamp["_mark_pruned, export_archive (v3/v4 period images<br/>with session_turns beside sessions and facts),<br/>pack finished program bookkeeping; rebuild restores v1-v4 parity"]
-    Pending["Pending: observe on the next run<br/>one-key door waits up to 90 seconds"]
-    Unnamed["NeonTrim.unnamed, after forget_native is advertised<br/>500 directory names, 30 quiet days, 20 unnamed conversations;<br/>50 forgotten leftovers and 50 aside ids"]
-    Timer --> Sweep --> Core
-    Hand --> Core
-    Core --- Adapters
-    Core --> Locks --> Orig --> Gate --> Forget --> Observe
-    Observe -->|"complete"| Stamp
-    Observe -->|"not yet"| Pending
-    Sweep --> Unnamed --> Orig
+    C0["close_requested_at (close, seal, handoff, own stop)<br/>in one (state, purge) tx via core X6"] --> P0["purges: pending"]
+    X12["load / fork pre-effect tx via core X12<br/>refuses deleting; writes purge_uses: active"] -. "fact 8 holds until ended or reboot" .-> PL
+    P0 --> PL{"step 3 planning predicate (rowed only)<br/>facts 1-5, fact 7 store half, fact 8<br/>selects pending & withdrawn;<br/>skips plan_returned, deleting & same-run withdrawals"}
+    PL -- "P empty, H non-empty" --> PH["Mail.send content-keyed purge-held:<hash><br/>to role:inbox (dedupes unchanged H)"]
+    PL -- "P non-empty" --> PN["ONE (purge, state) tx: planned (plan_count + 1)<br/>+ Mail.send purge-plan:<hash> (P and H) to role:inbox"]
+    PN --> N2{"step 2 (later run, rowed):<br/>plan_notice_key state?"}
+    N2 -- "waiting / passing / not known" --> PN
+    N2 -- "returned" --> PR["plan_returned (sticky; no auto re-plan)<br/>explicit --replan -> pending | --apply"]
+    N2 -- "passed" --> EN{"engine?<br/>(carried / unobserved-drain / null-run_scope<br/>Claude or Neon requires later boot_id)"}
+    FO["explicit oc.sh history purge --key --apply on foreign:*<br/>OpenCode: live HTTP API<br/>Claude & Neon: plain delete (Dan [ap:HAOAN5])"] --> EN
+    EX["explicit oc.sh history purge --key --apply (rowed)"] --> EN
+
+    EN -- "Claude & OpenCode<br/>(rowed & foreign:opencode:*)" --> AR["history_lock -> engine key-closure history_session_locks<br/>publish .tar.gz + fsync + SHA-256 readback<br/>check live in-use across target & siblings"]
+    EN -- "Antigravity / Neon<br/>(purge-only; no .tar.gz, no restore)" --> NG["5-level total lock order:<br/>history_lock -> cohort+closure history_session_locks<br/>(incl. antigravity-native:C) -> F_OFD_SETLK(C.db)<br/>[final purge capture ONLY; ordinary live capture uses<br/>history_capture_lock + session/native locks, ZERO F_OFD_SETLK]<br/>cohort history_captures via oc_history + agy_records -> archive.sqlite3<br/>(sibling run_dir-only checks S purged + C capture + readback;<br/>compact-month holds bodies until ALL owners purged)"]
+    EN -- "foreign:claude:* / foreign:antigravity:*" --> FD["unowned/unmarked check + live in-use check<br/>-> deleting (members_json) -> plain unlink -> purged"]
+
+    AR --> IU{"all facts 1-9, sibling drain,<br/>& live in-use hold?"}
+    NG --> IU
+    IU -- "no / failed capture / not known" --> WD["withdrawn (why)<br/>(later run may re-plan rowed)"]
+    IU -- "yes" --> TB["BEGIN IMMEDIATE: re-read facts 1-9 + stale-manifest check<br/>-> deleting (members_json; archive_path NULL on Neon)<br/>X12 refuses marks, rings, seating, reopen, load, fork"]
+    TB -- "stale manifest (sibling already purged C)" --> WD
+    TB --> LR{"last read before first delete"}
+    LR -- "changed" --> WD
+    LR -- "same" --> DL["delete exact members<br/>(OpenCode: DELETE leaves first;<br/>Neon: run_dir, brain, annotations, .db last)"]
+    DL --> EQ{"zero members remain<br/>(and archive verifies on Claude/OpenCode)?"}
+    EQ -- "yes" --> PU["purged"]
+    EQ -- "crash or mismatch" --> TB2["stays deleting: step 1 (rowed) / --apply (foreign)<br/>finishes under locks from archive manifest or members_json"]
+    PU -- "archived Claude & OpenCode ONLY<br/>(Neon refuses antigravity_not_archived)" --> RS["restore -> restored<br/>(never auto-purged again)"]
+    WD -- "later run (rowed)" --> PL
 ```
 
-The public module interface is four functions. No caller imports an adapter.
-Inventory and removal are behind that interface, rather than separate runtime
-branches inside the planner and executor. The archive's read-only original
-reader remains available to conversation and telemetry readers.
-
-The policy is unchanged: a sealed program waits seven days after its seal and
-Keep-rule activation, and Keep, its program star, `#oc-persist` and anything live
-hold it. Unsealed and freestanding conversations retain their structural,
-activity, star, program-reference and live-wait holds. `--now` removes only age.
-Every removed conversation still needs the verified compact copy, exported
-backup, full original read back, and current owner evidence.
-
-Maintenance admits one executor without excluding captures. Per-session locks
-cover its whole removal closure, from the fresh plan through completion stamping.
-A changed or enlarged closure stays live. Native writers take no History lock;
-the runtime's own effect-time checks retain their existing boundary.
-
-## What each runtime reads, removes and restores
-
-| | Claude Code | OpenCode | Neon |
-|---|---|---|---|
-| Inventory | Selected host rows, or remembered changes | Native session list and activity status | Indexed stored selections and History's incremental feed |
-| Ended | Owner proved gone | Native status idle | Current `card/1` closed with proof |
-| Original | Transcript, subagents, run folder, host record | Session info and every message | Every run generation, native own files, annotations, export rows and cut, native index snapshot |
-| Removal | Host `forget` with the History decider | Last-moment update-time re-read, then native DELETE | Host `forget`; when `forget_native` is advertised, carries the original's cut and native file witness |
-| Completion | Archived state without pending forget | Native DELETE returned | Forgotten card without pending forget |
-| Restore | Files without replacement, then host reinstate | Import parents first and compare | On the new host, first reinstate page, files governed by `prior`, id-bound later pages and commit |
-| Native-only conversation | Not applicable | Not applicable | Fresh native original, `forget_native`, then check its end; `restore_native` for restore |
-
-A native witness is `{conversation, files: [{path, size, sha256}],
-original: {name, sha256}}`. History reads index rows by id with an ordinary
-read-only SQLite connection, including the committed WAL state: summary,
-parents, chunks, and the metadata-cache entry. The title annotation is an own
-file. BLOB columns, including the native protobuf `raw_summary`, are represented
-as `{"$bytes":"<base64>"}` without decoding their content. The jetbox file is not
-read, and neither cache is rewritten.
-
-## The host owns native removal and restore exclusion
+## 2. History capture, sweep (`J2` X-12 gated), `archive.sqlite3`, and serialized restore
 
 ```mermaid
-sequenceDiagram
-    participant H as History
-    participant S as Host
-    participant F as Native files and index
-    H->>S: export_original pages under one cut
-    H->>F: read own files and committed index rows
-    H->>H: publish original, read back, verify again
-    H->>S: forget with cut and native witness, once capability is advertised
-    S-->>H: accepted or typed refusal
-    Note over S,F: Host half owns native removal, parking and later index pruning
-    H->>S: card by id
-    S-->>H: forgotten, with pending until the host finishes
-    H->>H: stamp pruned only after completion
+flowchart TD
+    CapTimer["oc-history-capture.{service,timer} (15m, pause-class system unit)<br/>scripts/history_capture_units.py gated via X-12 oc_tripwire.check_timer_registry_for_enable (J2)<br/>oc.sh history capture · literal TimeoutStartSec >= 1 h (Dan [ap:ERSQ0A]) · ExecStopPost="]
+    SwpTimer["oc-history-sweep.{service,timer} (daily, pause-class system unit)<br/>scripts/history_capture_units.py gated via X-12 check_timer_registry_for_enable (J2)<br/>oc.sh history sweep · literal TimeoutStartSec >= 4 h (Dan [ap:ERSQ0A]) · ExecStopPost="]
+    DevWork["Development roots & snapshots (§3.9.10)<br/>oc.sh worktree add -> dev_roots<br/>oc.sh sessions -> snapshots · neon_gate"]
+    Sources["Conversation byte discovery ONLY<br/>Claude: Room transcript_path + ~/.claude/projects/*/*.jsonl (claude_records.py)<br/>OpenCode: GET /api/session + messages (opencode_records.py)<br/>Antigravity: Room/F2 source via pure Unit 9 agy_records.py"]
+    RoomAttr["Room (I-4 / I-15)<br/>Claude parent: Room.session('cc-'+uuid) · subagent: Room.session('cc-'+parent)<br/>OpenCode: Room.session_chain(ids) · normalize_role(None) ALWAYS None<br/>Room.marks(kind='name')"]
+    Archive["oc_history.py (SOLE writer) -> archive.sqlite3 + fail-closed ExportIndex<br/>Claude, OpenCode & Neon reduced bodies (post-C7 classifier-free)<br/>usage_db_turns witness · Neon reduced-History capture fact · OS flock"]
+    DryPlan["history_trim.plan (oc.sh history prune --dry-run)<br/>Reads Room.trim_facts(S) ONLY<br/>bare None / not recorded ALWAYS holds"]
+    Restore["history_trim.restore (non-blocking OS flock, zero sleep-poll)<br/>dispatches on stored backend column:<br/>claude: host-record.json + no-replace os.link<br/>opencode: parent-first GET 404 -> oc_import_session + settled-prefix compare<br/>antigravity: pre-cutover antigravity-agy-*.tar.gz files-only os.link read-only until aged out;<br/>post-C7 (no .tar.gz) refuses antigravity_not_archived"]
+
+    CapTimer --> Sources
+    SwpTimer --> Sources
+    Sources --> RoomAttr --> Archive
+    SwpTimer --> Archive
+    DryPlan -. "verified() only<br/>(never attribution cols)" .-> Archive
+    Restore --> Archive
+    DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
 
-Before `forget_native` is advertised, execution forget retains its existing
-rows-and-run-folder mechanism and takes no native witness. Unnamed scanning and
-native-only removal requests do not run. After advertisement, the one host
-record owns removal and restore for each native id.
+## 3. Store tables and retired paths (`2a578068a`)
 
-Restore sends its first page before writing a file, with the native witness.
-The returned restore id is carried by every later page and the commit.
-`prior: removed` permits new native files from archive bytes, staged under
-`antigravity-restoring/<restore id>/` and published by no-replace links.
-`released` and `none` permit comparisons only. A mismatch is `conflict`.
-History compares bytes; the host checks listed file presence at commit.
-The host owns rollback after an interrupted restore. History never opens or
-links a parked file, and never restores an index row.
+- **F2 tables in `engine.sqlite3`:** `purge` module (`purges`, `purge_uses`, `history_captures`), plus companion modules `dev_roots` (`dev_roots`), `snapshots` (`snapshots`), and `neon_gate` (`neon_gate`).
+- **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
+- **Deleted mechanisms (`[ap:HAOAN5]`, `[ap:TNKX15]`, Unit 7 LOCK):** foreign-file quarantine folder and undo moves, host-assisted Neon native restore and `host.sqlite3` tombstones, 30-day file-time unnamed Neon sweeps, `history_host_prune.py`, `history_restore_proof.py`, `session_times` mtime/epoch-0 fallbacks, regex turn classifiers, and `history_trim.py` adapter class hierarchy (`ClaudeTrim`/`OpenCodeTrim`/`NeonTrim`).
 
-## Incremental inventories and bounded sweeps
-
-| Reader | State and bound |
-|---|---|
-| `Sources.antigravity_list()` | `{store, version}` in History `meta`; at most 50 pages of 200 cards, each committed with its cursor before the next read |
-| Stored role or program selection | Indexed host selection, paged |
-| Unnamed native sweep | At most 500 selected directory names in lexical order from a wrapping cursor; at most 20 removals after 30 quiet days |
-| Forgotten leftovers | At most 50; fresh original, immediate only if nothing was written since forget, otherwise 30 quiet days |
-| Index-only orphans | Host-published ids, archived from current index rows before a removal request |
-| Aside files | At most 50 host-published ids; originals by parked folder, free names, never replaced |
-
-A changed feed store identity resets the cursor and catches up across runs.
-The status says `inventory: catching up`, and the planner sees only inventoried
-executions. Directory changes skipped mid-page are met on the next lap.
-Pending native requests are checked at the run's end and again next run.
-The native lane's files, index cursors, boot-time reclaim and guard are the host
-half's responsibility, not a second engine in History.
+- **Desk D-744 (`[ap:S17HOI]`) unreadable per-PID `/proc/<pid>` rule:** during dev-root (`oc.sh worktree remove`, `oc.sh dev_artifacts clean`) and Claude purge `/proc` passes, any positive readable `cwd`, `cmdline`, `fd`, or `~/.claude/sessions/<pid>.json` match still holds, and an unreadable `/proc` root still holds fail-closed; unreadable per-PID `/proc/<pid>` entries (`EACCES` / non-dumpable boot daemons) are counted honestly as `proc_unreadable: N` and do not hold (*Tolerated:* a non-dumpable process sitting inside a dev root or holding an unreadable entry is not seen).

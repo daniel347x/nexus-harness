@@ -47,7 +47,9 @@ test('immediate manual Refine then equal-text RA&S records each completion with 
   assert.equal(f.sends.length, 1);
   assert.ok(completion, 'a second successful operation is not lost as an identical polling notice');
   assert.equal(completion.text, prior.text, 'the two completion texts really are byte-identical');
-  assert.ok(next.some(row => row.text.startsWith('Sending.') && row.text.includes('Reminder: you are currently set to max')));
-  assert.ok(next.indexOf(completion) < next.findIndex(row => row.text.startsWith('Sending.')));
+  const refiningIndex = next.findIndex(row => row.text.startsWith('Refining…'));
+  assert.ok(refiningIndex >= 0, JSON.stringify(next));
+  assert.ok(next[refiningIndex].text.includes('Reminder: you are currently set to max'));
+  assert.ok(next.indexOf(completion) > refiningIndex, 'the Refined completion follows its Refining notice');
   assert.ok(next.every(row => row.failed === false));
 });

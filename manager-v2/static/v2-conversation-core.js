@@ -1,5 +1,5 @@
 /* Manager App v2 direct-mount shared conversation core.
- * Mounts directly into desktop sessions.html, standalone :9912 index.html, and (in Track 2) phone /m #m-messages.
+ * Mounts directly into desktop sessions.html, /v2/ index.html, and phone /m #m-messages.
  * Uses keyed in-place DOM patching (never replacing unchanged turns or destroying active selections / open details).
  */
 (() => {
@@ -43,7 +43,7 @@
       return;
     }
     if (deskEntries.length > 0) {
-      // Standalone :9912 Desk-stamped turn presentation when message-markdown.js is not loaded.
+      // Pure Desk-stamped turn presentation when message-markdown.js is not loaded.
       const frag = doc.createDocumentFragment();
       const sender = /\bDesk-\d+\b/.exec(text)?.[0] || 'The Desk';
       const batch = /\bbatch (B\d+)\b/.exec(text)?.[1];
@@ -229,8 +229,9 @@
     if (s.roleEl.textContent !== roleText) s.roleEl.textContent = roleText;
 
     if (turn.model) {
+      const modelLabel = M.formatModelLabel(turn.model, ctx.engine?.() || turn.engine || turn.runtime);
       s.modelEl.hidden = false;
-      if (s.modelEl.textContent !== turn.model) s.modelEl.textContent = turn.model;
+      if (s.modelEl.textContent !== modelLabel) s.modelEl.textContent = modelLabel;
     } else {
       s.modelEl.hidden = true;
     }
@@ -315,7 +316,7 @@
           replyBtn.title = 'Reply to this turn';
           replyBtn.onclick = e => {
             e.stopPropagation();
-            ctx.onReply(el._v2TurnData || turn, { sessionId: sid });
+            ctx.onReply(el._v2TurnData || turn, { sessionId: sid, archived: ctx.isHistoricalCopy?.() === true });
           };
           s.marksWrap.append(replyBtn);
         }
@@ -435,7 +436,7 @@
   //   id=opc-v2@mountV2Conversation,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 conversation controller: mounts scoped .v2-conv-mount into any host element, incrementally polls /api/v2/sessions/<id>/turns with keyed in-place DOM patching (patchTurnNode, reset_epoch convergence, programmaticScroll-guarded follow, beforePatch/afterPatch hooks, idempotent setSession + pollSeq), D1 Manager-only read dots and Mark all read with 10 s Undo, Room-backed Recent Managers dropdown, inline turn notes forwarding the API-supplied core item_key, shell callbacks, opc-glare scroll re-pinning, and calm HTTP 503 resilience.,
+  //   comment=Direct-mount shared V2 conversation controller: per-engine read positions (Claude last_uuid, Neon last_step_index, OpenCode whole read with no saved position, 409 position_unknown whole reload), keyed in-place item replacement by subject, explicit historical copy badge and Reply archived flag, Neon confirmed-at-setup model label, loud marks and managers read error reporting, and HTTP 503 resilience.,
   // ]
   function mountV2Conversation(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Conversation requires a host element');
@@ -458,9 +459,16 @@
     const state = {
       selectedId: null,
       selectedSession: null,
+      engine: null,
+      copy: null,
+      readPosition: null,
+      reloadingAfter409: false,
       rev: 0,
       resetEpoch: null,
       lastSeq: -1,
+      turnsByKey: new Map(),
+      turnDataByKey: new Map(),
+      nodesByKey: new Map(),
       turnsBySeq: new Map(),
       turnDataBySeq: new Map(),
       nodesBySeq: new Map(),
@@ -564,8 +572,12 @@
     const stateChip = doc.createElement('span');
     stateChip.className = 'v2-meta-chip';
     stateChip.hidden = true;
+    const copyChip = doc.createElement('span');
+    copyChip.className = 'v2-meta-chip v2-copy-historical';
+    copyChip.textContent = 'historical copy';
+    copyChip.hidden = true;
 
-    titleRow.append(rtBadge, titleEl, renameForm, sessMarksWrap, ctxChip, progChip, stateChip);
+    titleRow.append(rtBadge, titleEl, renameForm, sessMarksWrap, ctxChip, progChip, stateChip, copyChip);
 
     if (showNewButtons) {
       const newBtns = doc.createElement('div');
@@ -789,7 +801,7 @@
     }
 
     function paintSessionMarksHeader() {
-      const canMark = !!(state.selectedId && !state.selectedId.startsWith('agy-native:'));
+      const canMark = !!(state.selectedId && state.selectedSession?.can_mark !== false);
       sessMarksWrap.hidden = !canMark;
       const sm = state.selectedId ? marksClient.getSessionMarks(state.selectedId) : { starred: false, pinned: false, name: null, tags: [] };
       if (state.selectedId) {
@@ -995,6 +1007,7 @@
       const winTok = (typeof ctx.window_tokens === 'number' && Number.isFinite(ctx.window_tokens) && ctx.window_tokens > 0) ? ctx.window_tokens : NaN;
       const cap = Number.isFinite(planRef) ? planRef : (Number.isFinite(winTok) ? winTok : 0);
       const measuredLabel = M.fmtMeasuredAt(ctx.measured_at);
+      const modelText = ctx.model ? M.formatModelLabel(ctx.model, state.engine || state.selectedSession?.engine || state.selectedSession?.runtime) : null;
       if (ctx.state === 'measured' && Number.isFinite(used)) {
         ctxChip.hidden = false;
         if (cap > 0) {
@@ -1008,14 +1021,14 @@
             `Context left: ${left.toLocaleString()} tokens (${leftPct}%)`,
             Number.isFinite(planRef) && Number.isFinite(winTok) && winTok !== planRef
               ? `Planning ref: ${planRef.toLocaleString()} (reported window: ${winTok.toLocaleString()})` : null,
-            ctx.model ? `Model: ${ctx.model}` : null,
+            modelText ? `Model: ${modelText}` : null,
             measuredLabel ? `Measured: ${measuredLabel}` : null,
             ctx.source ? `Source: ${ctx.source}` : null,
           ].filter(Boolean).join('\n');
         } else {
           ctxChip.textContent = `${M.fmtTok(used)} used`;
           ctxChip.dataset.level = 'ok';
-          ctxChip.title = [`Context used: ${used.toLocaleString()} tokens`, ctx.model ? `Model: ${ctx.model}` : null, measuredLabel ? `Measured: ${measuredLabel}` : null].filter(Boolean).join('\n');
+          ctxChip.title = [`Context used: ${used.toLocaleString()} tokens`, modelText ? `Model: ${modelText}` : null, measuredLabel ? `Measured: ${measuredLabel}` : null].filter(Boolean).join('\n');
         }
         return;
       }
@@ -1023,7 +1036,7 @@
         ctxChip.hidden = false;
         ctxChip.textContent = 'ctx ?';
         ctxChip.removeAttribute('data-level');
-        ctxChip.title = [`Context unknown: ${ctx.reason}`, ctx.model ? `Model: ${ctx.model}` : null, measuredLabel ? `Measured: ${measuredLabel}` : null].filter(Boolean).join('\n');
+        ctxChip.title = [`Context unknown: ${ctx.reason}`, modelText ? `Model: ${modelText}` : null, measuredLabel ? `Measured: ${measuredLabel}` : null].filter(Boolean).join('\n');
         return;
       }
       ctxChip.hidden = true;
@@ -1031,16 +1044,21 @@
       ctxChip.removeAttribute('data-level');
     }
 
-    function paintHeader(sess, turnCount, ctx) {
+    function paintHeader(sess, turnCount, ctx, copyKind) {
       if (!sess) return;
       state.selectedSession = sess;
+      const eng = sess.engine || sess.runtime || 'claude';
+      state.engine = eng;
+      if (copyKind) state.copy = copyKind;
+      else if (sess.copy) state.copy = sess.copy;
       rtBadge.hidden = false;
-      rtBadge.className = 'v2-badge v2-badge-' + (sess.runtime || 'claude');
-      rtBadge.textContent = sess.runtime === 'antigravity' ? 'Neon' : sess.runtime === 'opencode' ? 'OpenCode' : 'Claude';
+      rtBadge.className = 'v2-badge v2-badge-' + eng;
+      rtBadge.textContent = eng === 'antigravity' ? 'Neon' : eng === 'opencode' ? 'OpenCode' : 'Claude';
       progChip.hidden = !sess.program;
       progChip.textContent = sess.program || '';
       stateChip.hidden = !sess.state;
       stateChip.textContent = sess.state || '';
+      copyChip.hidden = state.copy !== 'historical';
       countsEl.textContent = `${turnCount} turns`;
       paintContext(ctx !== undefined ? ctx : sess.context);
       paintSessionMarksHeader();
@@ -1067,11 +1085,13 @@
       for (const m of list) {
         const opt = doc.createElement('option');
         opt.value = m.id;
+        const eng = m.engine || m.runtime || 'claude';
         const parts = [
           m.is_primary ? '★ ' + (m.display_name || m.id) : (m.display_name || m.id),
           m.is_primary ? 'primary' : null,
           m.turn_live ? '● live' : m.state,
-          m.runtime && m.runtime !== 'claude' ? m.runtime : null,
+          eng && eng !== 'claude' ? (eng === 'antigravity' ? 'Neon' : eng) : null,
+          m.model && eng === 'antigravity' ? M.formatModelLabel(m.model, 'antigravity') : null,
         ].filter(Boolean);
         opt.textContent = parts.join(' · ');
         if (m.id === state.selectedId) opt.selected = true;
@@ -1080,12 +1100,16 @@
       mgrSelect.replaceChildren(frag);
     }
 
-    async function refreshManagers(force = false) {
+    async function refreshManagers() {
       if (!showManagersDropdown || state.destroyed) return;
       try {
-        await marksClient.fetchManagers(force);
+        await marksClient.fetchManagers();
         paintManagersDropdown();
-      } catch (_) {}
+      } catch (err) {
+        if (!state.destroyed) {
+          setStatus('Managers read failed (list may be stale): ' + (err?.message || String(err)));
+        }
+      }
     }
 
     function performJump({ sessionId, subject, seq } = {}) {
@@ -1126,6 +1150,8 @@
 
     const patchCtx = {
       doc,
+      engine: () => state.engine || state.selectedSession?.engine || state.selectedSession?.runtime || null,
+      isHistoricalCopy: () => state.copy === 'historical',
       isMarkableTurn,
       isProseRound,
       isTurnRead,
@@ -1159,29 +1185,61 @@
       state.convBusy = true;
       state.activePollSid = sid;
       try {
-        const qs = new URLSearchParams({
-          after_seq: String(state.lastSeq),
-          rev: String(state.rev),
-          limit: '500',
-        });
-        if (state.resetEpoch !== null) {
-          qs.set('reset_epoch', String(state.resetEpoch));
+        const qs = new URLSearchParams({ limit: '500' });
+        if (state.engine === 'opencode') {
+          // OpenCode views keep no saved position: always read whole conversation.
+          qs.set('rev', String(state.rev));
+        } else if (state.engine === 'claude' && state.readPosition) {
+          qs.set('position', String(state.readPosition));
+          qs.set('rev', String(state.rev));
+        } else if (state.engine === 'antigravity' && state.readPosition !== null && state.readPosition !== undefined) {
+          qs.set('position', String(state.readPosition));
+          qs.set('rev', String(state.rev));
+        } else {
+          qs.set('after_seq', String(state.lastSeq));
+          qs.set('rev', String(state.rev));
+          if (state.resetEpoch !== null) {
+            qs.set('reset_epoch', String(state.resetEpoch));
+          }
         }
         const shouldRefreshMarks = force || (state.marksTick % 2 === 0);
         state.marksTick += 1;
-        const marksPromise = shouldRefreshMarks ? marksClient.fetchSessionMarks(sid).catch(() => null) : Promise.resolve(null);
+        let marksError = null;
+        const marksPromise = shouldRefreshMarks
+          ? marksClient.fetchSessionMarks(sid).catch(err => { marksError = err; return null; })
+          : Promise.resolve(null);
         const data = await marksClient.fetchJson(`/api/v2/sessions/${encodeURIComponent(sid)}/turns?${qs}`);
         if (state.destroyed || sid !== state.selectedId || mySeq !== state.pollSeq) return;
+        state.reloadingAfter409 = false;
         setStatus('');
+        const respEngine = data.engine || data.session?.engine || data.session?.runtime || state.engine;
+        state.engine = respEngine;
+        const respCopy = data.copy || data.session?.copy || state.copy || 'live';
+        state.copy = respCopy;
+        if (respEngine === 'opencode') {
+          state.readPosition = null;
+        } else if (data.position && typeof data.position === 'object') {
+          if (respEngine === 'claude' && data.position.last_uuid) state.readPosition = data.position.last_uuid;
+          else if (respEngine === 'antigravity' && data.position.last_step_index !== undefined && data.position.last_step_index !== null) {
+            state.readPosition = data.position.last_step_index;
+          }
+        } else if (respEngine === 'claude' && data.last_uuid) {
+          state.readPosition = data.last_uuid;
+        } else if (respEngine === 'antigravity' && data.last_step_index !== undefined && data.last_step_index !== null) {
+          state.readPosition = data.last_step_index;
+        } else if (data.position !== undefined && data.position !== null) {
+          state.readPosition = data.position;
+        }
         if (Object.prototype.hasOwnProperty.call(data, 'context')) {
           paintContext(data.context);
         }
         const respEpoch = typeof data.reset_epoch === 'number' ? data.reset_epoch : 0;
         const didReset = Boolean(data.reset) || (state.resetEpoch !== null && respEpoch !== state.resetEpoch);
+        const isWholeReplace = didReset || respEngine === 'opencode' || data.whole === true;
         state.resetEpoch = respEpoch;
-        if (data.changed || didReset) {
+        if (data.changed !== false) {
           state.rev = Number(data.rev || 0);
-          paintHeader(data.session, Number(data.turn_count || 0), Object.prototype.hasOwnProperty.call(data, 'context') ? data.context : data.session?.context);
+          paintHeader(data.session, Number(data.turn_count || (data.turns ? data.turns.length : 0)), Object.prototype.hasOwnProperty.call(data, 'context') ? data.context : data.session?.context, respCopy);
           let mutated = false;
           let beforeCalled = false;
           const callBefore = () => {
@@ -1190,31 +1248,74 @@
               try { callbacks.beforePatch?.({ viewport, turnsList, sessionId: sid }); } catch (_) {}
             }
           };
-          if (didReset) {
-            callBefore();
-            mutated = true;
+          const incoming = data.turns || [];
+          if (isWholeReplace) {
+            const incomingKeys = new Set();
+            let prevNode = null;
+            for (const turn of incoming) {
+              const key = turn.subject || `seq:${turn.seq}`;
+              incomingKeys.add(key);
+              const sig = JSON.stringify(turn);
+              const existing = state.nodesByKey.get(key) || null;
+              if (!existing || state.turnsByKey.get(key) !== sig) {
+                callBefore();
+                mutated = true;
+                state.turnsByKey.set(key, sig);
+                const node = patchTurnNode(existing, sid, turn, patchCtx);
+                state.nodesByKey.set(key, node);
+              }
+              state.turnDataByKey.set(key, turn);
+              const node = state.nodesByKey.get(key);
+              const expectedNext = prevNode ? prevNode.nextSibling : turnsList.firstChild;
+              if (node !== expectedNext) {
+                callBefore();
+                mutated = true;
+                turnsList.insertBefore(node, expectedNext);
+              }
+              prevNode = node;
+            }
+            for (const [k, node] of [...state.nodesByKey.entries()]) {
+              if (!incomingKeys.has(k)) {
+                callBefore();
+                mutated = true;
+                node.remove();
+                state.nodesByKey.delete(k);
+                state.turnsByKey.delete(k);
+                state.turnDataByKey.delete(k);
+              }
+            }
             state.turnsBySeq.clear();
             state.turnDataBySeq.clear();
             state.nodesBySeq.clear();
             state.lastSeq = -1;
-            turnsList.replaceChildren();
-          }
-          const incoming = data.turns || [];
-          for (const turn of incoming) {
-            state.turnDataBySeq.set(turn.seq, turn);
-            const prevSig = state.turnsBySeq.get(turn.seq);
-            const sig = JSON.stringify(turn);
-            if (prevSig === sig) continue;
-            callBefore();
-            mutated = true;
-            state.turnsBySeq.set(turn.seq, sig);
-            const existing = state.nodesBySeq.get(turn.seq) || null;
-            const node = patchTurnNode(existing, sid, turn, patchCtx);
-            if (!existing) {
-              turnsList.append(node);
-              state.nodesBySeq.set(turn.seq, node);
+            for (const turn of incoming) {
+              const key = turn.subject || `seq:${turn.seq}`;
+              state.turnDataBySeq.set(turn.seq, turn);
+              state.turnsBySeq.set(turn.seq, state.turnsByKey.get(key));
+              state.nodesBySeq.set(turn.seq, state.nodesByKey.get(key));
+              if (typeof turn.seq === 'number' && turn.seq > state.lastSeq) state.lastSeq = turn.seq;
             }
-            if (turn.seq > state.lastSeq) state.lastSeq = turn.seq;
+          } else {
+            for (const turn of incoming) {
+              const key = turn.subject || `seq:${turn.seq}`;
+              state.turnDataByKey.set(key, turn);
+              state.turnDataBySeq.set(turn.seq, turn);
+              const prevSig = state.turnsByKey.get(key);
+              const sig = JSON.stringify(turn);
+              if (prevSig === sig) continue;
+              callBefore();
+              mutated = true;
+              state.turnsByKey.set(key, sig);
+              state.turnsBySeq.set(turn.seq, sig);
+              const existing = state.nodesByKey.get(key) || state.nodesBySeq.get(turn.seq) || null;
+              const node = patchTurnNode(existing, sid, turn, patchCtx);
+              if (!existing) {
+                turnsList.append(node);
+              }
+              state.nodesByKey.set(key, node);
+              state.nodesBySeq.set(turn.seq, node);
+              if (typeof turn.seq === 'number' && turn.seq > state.lastSeq) state.lastSeq = turn.seq;
+            }
           }
           if (state.pendingJump && state.pendingJump.sessionId === sid) {
             performJump(state.pendingJump);
@@ -1233,7 +1334,7 @@
               });
             } catch (_) {}
           }
-          if (data.has_more) {
+          if (data.has_more && respEngine !== 'opencode') {
             if (mySeq === state.pollSeq) {
               state.convBusy = false;
               state.activePollSid = null;
@@ -1243,10 +1344,26 @@
           }
         }
         await marksPromise;
+        if (marksError && !state.destroyed && sid === state.selectedId) {
+          setStatus('Marks read failed (displayed marks may be stale): ' + (marksError?.message || String(marksError)));
+        }
       } catch (err) {
         if (state.destroyed || sid !== state.selectedId || mySeq !== state.pollSeq) return;
-        if (err && err.unavailable) {
-          // Runtime 503 resilience: preserve rendered turns, show calm banner, auto-retry on next 3 s tick.
+        if (err && err.status === 409 && (err.data?.error === 'position_unknown' || /position_unknown/.test(err.message || ''))) {
+          state.readPosition = null;
+          state.lastSeq = -1;
+          state.resetEpoch = null;
+          if (!state.reloadingAfter409) {
+            state.reloadingAfter409 = true;
+            if (mySeq === state.pollSeq) {
+              state.convBusy = false;
+              state.activePollSid = null;
+            }
+            void poll(true);
+            return;
+          }
+          setStatus('Conversation position reset failed: position_unknown');
+        } else if (err && err.unavailable) {
           setStatus(M.UNAVAIL_MSG, { unavailable: true });
         } else if (err && err.status === 404) {
           setStatus(`Session ${sid} not found in live stores or archive.`);
@@ -1283,15 +1400,23 @@
       clearUndoOffer();
       state.selectedId = canonical;
       state.selectedSession = null;
+      state.engine = null;
+      state.copy = null;
+      state.readPosition = null;
+      state.reloadingAfter409 = false;
       state.rev = 0;
       state.resetEpoch = null;
       state.lastSeq = -1;
       state.pollSeq += 1;
       state.convBusy = false;
       state.activePollSid = null;
+      state.turnsByKey.clear();
+      state.turnDataByKey.clear();
+      state.nodesByKey.clear();
       state.turnsBySeq.clear();
       state.turnDataBySeq.clear();
       state.nodesBySeq.clear();
+      copyChip.hidden = true;
       state.sessionMarksLoadedFor = null;
       closeRename();
       marksClient.closeTagPopover();
@@ -1465,6 +1590,8 @@
         else if (statusBar.dataset.level === 'unavailable') setStatus('');
       } else if (ev.type === 'managers') {
         paintManagersDropdown();
+      } else if (ev.type === 'managers_error') {
+        setStatus(ev.message || 'Managers refresh failed.');
       } else if (ev.type === 'session_marks' && ev.sessionId === state.selectedId) {
         paintSessionMarksHeader();
         paintAllTurnMarks();

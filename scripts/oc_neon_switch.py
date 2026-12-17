@@ -1,175 +1,329 @@
 #!/usr/bin/env python3
-"""The Neon account switch's one command: quiet, check, drain and the start gate (P2 §4.8.2).
+"""The Neon account switch command: display quiet/check reads via Room and I-3 attested drain/gate.
 
-Stdlib plus local host modules only; runs even when the host, venvs or Workflowy are down.
-Never executes ``agy`` directly (N10): every ``agy`` process is owned by the host's spawn section.
+Rebuilt for Destination 2 Unit 3 checkpoint 3f (U3-P12 / U3-P13):
+- Caller identity comes strictly from I-3 `engine.identity.session_identity` (zero fallback).
+- `quiet` and `check` read ONLY operator-named `--session S` or explicit `--program-seats`
+  (`Room.seat_holders(prefix="program:")`, labelled "program seat holders only"), showing
+  `Room.session(S)`'s display `turn` and Antigravity's fixed `NEON_LOGIN_PATH` at the act.
+- Decides nothing from display `turn` or prompt-open state, performs zero `/proc` enumeration,
+  carries no unapproved client timeouts, and never executes `agy` directly.
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 import json
 import os
 from pathlib import Path
 import sys
-import time
+from typing import Any
 
 for _stream in (sys.stdout, sys.stderr):
-    try:
-        _stream.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
-        pass
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
 
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from claude_headless import antigravity, census, client as host_client, errors as host_errors  # noqa: E402
-from claude_headless.host import SOCKET_PATH  # noqa: E402
-from session_card import decider as make_decider  # noqa: E402
-
-HOST_QUIET_TIMEOUT_S = 10.0
-HOST_HEALTH_TIMEOUT_S = 2.0
+from claude_headless import errors as host_errors  # noqa: E402
+from engine import identity  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import StateRefused  # noqa: E402
+from engine.store import Store, StoreError  # noqa: E402
 
 
 def _socket_path(explicit: str | None) -> str:
-    return explicit or os.environ.get("OC_CLAUDE_HOST_SOCKET") or str(SOCKET_PATH)
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise ValueError("socket path must be a non-empty string")
+        return explicit.strip()
+    from claude_headless.host import SOCKET_PATH
+
+    return str(SOCKET_PATH)
 
 
-def _caller_binding(env=None) -> tuple[str | None, str | None]:
-    """Return ``(caller_id, private_binding)`` when invoked from a live Neon or Claude session."""
-    env = os.environ if env is None else env
-    agy = env.get("AGY_CONTEXT_EXECUTION_ID")
-    cc = env.get("CC_CONTEXT_EXECUTION_ID")
-    oc = env.get("OPENCODE_SESSION_ID")
-    if agy and not cc and not oc:
-        return agy, env.get("AGY_CONTEXT_BINDING") or None
-    if cc and not agy and not oc:
-        return cc, env.get("CC_CONTEXT_BINDING") or None
-    if agy and (cc or oc):
-        try:
-            import oc_doorbell
-            nearest = oc_doorbell.nearest_runtime(env)
-        except Exception:  # noqa: BLE001
-            nearest = "antigravity"
-        if nearest == "antigravity":
-            return agy, env.get("AGY_CONTEXT_BINDING") or None
-        if nearest == "opencode" and oc:
-            return oc, None
-        if cc:
-            return cc, env.get("CC_CONTEXT_BINDING") or None
-    if oc:
-        return oc, None
-    return None, None
+def _caller_binding(env: Mapping[str, Any] | None = None) -> tuple[str, str | None]:
+    """Resolve `(caller_id, private_binding)` strictly through I-3 `session_identity`."""
+    check_env = os.environ if env is None else env
+    sid = identity.session_identity(check_env)
+    cc_id = check_env.get("CC_CONTEXT_EXECUTION_ID")
+    if isinstance(cc_id, str) and cc_id.strip():
+        binding = check_env.get("CC_CONTEXT_BINDING")
+        return sid, binding if isinstance(binding, str) and binding else None
+    agy_id = check_env.get("AGY_CONTEXT_EXECUTION_ID")
+    if isinstance(agy_id, str) and agy_id.strip():
+        binding = check_env.get("AGY_CONTEXT_BINDING")
+        return sid, binding if isinstance(binding, str) and binding else None
+    return sid, None
 
 
-def _resolve_decider_args(args, env=None) -> tuple[dict | None, str | None]:
-    """Build ``(decider, binding)`` for operator switch verbs (drain, gate close, gate open)."""
-    kind = getattr(args, "decider_kind", None)
-    ref = getattr(args, "decider_ref", None)
-    if kind is not None:
-        return make_decider(kind, ref), None
-    caller_id, binding = _caller_binding(env)
-    if binding:
-        return None, binding
-    if caller_id:
-        return make_decider("session", ref or caller_id), None
-    return make_decider("dan", ref or os.environ.get("USER") or "operator"), None
+def _caller_attestation(env: Mapping[str, Any] | None = None) -> tuple[str, dict[str, str]]:
+    """Resolve `(caller_id, caller_env)` carrying strictly I-3 session identity env vars."""
+    check_env = os.environ if env is None else env
+    sid = identity.session_identity(check_env)
+    cc_id = check_env.get("CC_CONTEXT_EXECUTION_ID")
+    agy_id = check_env.get("AGY_CONTEXT_EXECUTION_ID")
+    oc_id = check_env.get("OPENCODE_SESSION_ID")
+    if isinstance(cc_id, str) and cc_id.strip():
+        keys: tuple[str, ...] = ("CC_CONTEXT_EXECUTION_ID", "CC_CONTEXT_GENERATION", "CC_CONTEXT_BINDING")
+    elif isinstance(agy_id, str) and agy_id.strip():
+        keys = ("AGY_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING")
+    elif isinstance(oc_id, str) and oc_id.strip():
+        keys = ("OPENCODE_SESSION_ID",)
+    else:
+        keys = ()
+    caller_env: dict[str, str] = {}
+    for key in keys:
+        val = check_env.get(key)
+        if isinstance(val, str) and val != "":
+            caller_env[key] = val
+    return sid, caller_env
 
 
-def _emit(payload: dict, *, as_json: bool, render) -> None:
+def _validate_session_names(sessions: Sequence[str]) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in sessions:
+        if not isinstance(raw, str) or not raw.strip() or any(ch.isspace() for ch in raw):
+            raise ValueError(f"session id must be a non-empty string without whitespace, got {raw!r}")
+        if raw not in seen:
+            seen.add(raw)
+            ordered.append(raw)
+    return ordered
+
+
+def _project_session_display(data: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": data["id"],
+        "engine": data["engine"],
+        "process": data["process"],
+        "turn": data["turn"],
+        "shows": data["shows"],
+        "seat": data["seat"],
+        "program": data["program"],
+        "close_requested_at": data["close_requested_at"],
+        "error": None,
+    }
+
+
+def _read_sessions(room: Room, *, sessions: Sequence[str], program_seats: bool) -> dict[str, Any]:
+    """Read display facts strictly for operator-named sessions and/or `program:` seat holders."""
+    named = _validate_session_names(sessions)
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for sid in named:
+        seen.add(sid)
+        ans = room.session(sid, live=True)
+        if ans.get("ok"):
+            entries.append(_project_session_display(ans["data"]))
+        else:
+            err = ans.get("error") or {}
+            code = err.get("code") or ans.get("code")
+            if code == "not_found":
+                entries.append(
+                    {
+                        "id": sid,
+                        "engine": None,
+                        "process": "not known",
+                        "turn": None,
+                        "shows": None,
+                        "seat": None,
+                        "program": None,
+                        "close_requested_at": None,
+                        "error": {"code": "not_found", "message": err.get("message") or f"session not found: {sid}"},
+                    }
+                )
+            else:
+                raise StateRefused(code or "unknown_coverage", err.get("message") or f"Room.session({sid!r}) failed")
+
+    non_neon_program_seats: int | None = None
+    if program_seats:
+        holders_ans = room.seat_holders(prefix="program:")
+        if not holders_ans.get("ok"):
+            err = holders_ans.get("error") or {}
+            raise StateRefused(
+                err.get("code") or holders_ans.get("code") or "unknown_coverage",
+                err.get("message") or "Room.seat_holders(prefix='program:') failed",
+            )
+        non_neon_count = 0
+        for holder in holders_ans["items"]:
+            if holder.get("engine") != "antigravity":
+                non_neon_count += 1
+                continue
+            hid = holder["holder"]
+            if hid in seen:
+                continue
+            seen.add(hid)
+            ans = room.session(hid, live=True)
+            if ans.get("ok"):
+                entries.append(_project_session_display(ans["data"]))
+            else:
+                err = ans.get("error") or {}
+                code = err.get("code") or ans.get("code")
+                if code == "not_found":
+                    entries.append(
+                        {
+                            "id": hid,
+                            "engine": "antigravity",
+                            "process": "not known",
+                            "turn": None,
+                            "shows": None,
+                            "seat": holder.get("seat"),
+                            "program": holder.get("program"),
+                            "close_requested_at": holder.get("close_requested_at"),
+                            "error": {"code": "not_found", "message": err.get("message") or f"session not found: {hid}"},
+                        }
+                    )
+                else:
+                    raise StateRefused(code or "unknown_coverage", err.get("message") or f"Room.session({hid!r}) failed")
+        non_neon_program_seats = non_neon_count
+
+    if program_seats and named:
+        scope = "named sessions and program seat holders only"
+    elif program_seats:
+        scope = "program seat holders only"
+    else:
+        scope = "named sessions only"
+
+    return {
+        "scope": scope,
+        "sessions": entries,
+        "non_neon_program_seats": non_neon_program_seats,
+    }
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool, render) -> None:
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(render(payload))
 
 
-# @beacon[
-#   id=opc@oc_neon_switch._format_quiet,
-#   slice_labels=opc-session-lifecycle,
-#   kind=ast,
-#   comment=Prints the machine quiet reading including every explicitly exempted host-user manager or sd-pam PID.,
-# ]
-def _format_quiet(result: dict) -> str:
-    """Show quiet evidence and name every login-holder fd exemption."""
-    verdict = result.get("verdict")
-    source = result.get("source", "local")
-    lines = [f"quiet: {verdict} (source: {source})"]
-    if result.get("reason"):
-        lines.append(f"reason: {result['reason']}")
-    procs = result.get("processes") or []
-    holders = result.get("token_holders") or []
-    lines.append(f"agy_processes: {len(procs)} · token_holders: {len(holders)} · fd_unread: {result.get('fd_unread', 0)}")
-    for proc in procs:
-        parent = proc.get("parent") or {}
-        parent_str = f"{parent.get('pid')}:{parent.get('comm')}" if parent.get("pid") is not None else "unknown"
-        acct = (proc.get("account") or {}).get("label") if isinstance(proc.get("account"), dict) else None
-        lines.append(
-            f"  pid={proc.get('pid')} user={proc.get('user')} owner={proc.get('owner')} "
-            f"known={proc.get('known')} session={proc.get('session')} gen={proc.get('generation')} "
-            f"account={acct} parent={parent_str}"
-        )
-    for holder in holders:
-        lines.append(f"  holder pid={holder.get('pid')} comm={holder.get('comm')} user={holder.get('user')}")
-    for exempt in result.get("login_fd_exemptions") or []:
-        lines.append(
-            f"  login fd exemption: pid={exempt.get('pid')} comm={exempt.get('comm')} "
-            f"user={exempt.get('user')} parent={exempt.get('parent_pid')} reason={exempt.get('reason')}"
-        )
-    not_inspected = result.get("not_inspected") or {}
-    if not_inspected:
-        summary = ", ".join(f"{user}={count}" for user, count in sorted(not_inspected.items()))
-        lines.append(f"not_inspected (other users' fd tables): {summary}")
-    login_file = result.get("login_file") or {}
-    if login_file.get("exists") is False:
-        lines.append(f"login_file: missing ({login_file.get('path')})")
-    elif login_file.get("changed_during_scan"):
-        lines.append(f"login_file: changed during scan ({login_file.get('path')})")
-    gate = result.get("gate")
-    if isinstance(gate, dict):
-        g_acct = (gate.get("account") or {}).get("label") if isinstance(gate.get("account"), dict) else None
-        lines.append(
-            f"gate: {gate.get('state')} (epoch={gate.get('epoch')}, account={g_acct}, reason={gate.get('reason')})"
-        )
-    login_acct = result.get("login_account")
-    if isinstance(login_acct, dict):
-        lines.append(f"login_account: {login_acct.get('label')} ({login_acct.get('identity') or 'unknown'})")
-    stale = result.get("stale")
-    if isinstance(stale, list) and stale:
-        ids = ", ".join(str(row.get("execution_id")) for row in stale[:8])
-        more = f" (+{len(stale) - 8} more)" if len(stale) > 8 else ""
-        lines.append(f"stale_host_records: {len(stale)} ({ids}{more})")
+def _error_payload(code: str, message: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": message, "extra": extra or {}}}
+
+
+def _format_error(payload: dict[str, Any]) -> str:
+    err = payload.get("error") or {}
+    code = err.get("code") or "error"
+    msg = err.get("message") or ""
+    extra = err.get("extra") or {}
+    lines = [f"error ({code}): {msg}"]
+    if code == host_errors.VALIDATION_REQUIRED:
+        error_info = extra.get("error_info") if isinstance(extra.get("error_info"), dict) else {}
+        url = error_info.get("validation_url") or extra.get("validation_url")
+        if url:
+            lines.append(f"validation_url: {url}")
+        next_step = extra.get("next_step")
+        if next_step and next_step != msg:
+            lines.append(f"next_step: {next_step}")
     return "\n".join(lines)
 
 
-def _cmd_quiet(args) -> int:
-    socket_path = _socket_path(args.socket)
-    timeout = float(args.timeout)
-    result = None
-    if timeout > 0:
-        try:
-            cli = host_client.Client(socket_path)
-            deadline = time.monotonic() + timeout
-            health = cli.request("health", connect_wait=False, deadline=deadline, neon_quiet=True)
-            if isinstance(health, dict) and isinstance(health.get("neon_quiet"), dict):
-                result = dict(health["neon_quiet"])
-                result["source"] = "host"
-        except (host_client.HostNotSent, host_client.HostError, OSError, TimeoutError):
-            result = None
-    if result is None:
-        result = census.agy_processes()
-        result["source"] = "local"
-        # Read login account AFTER process scan so it is never part of the yes claim (§4.8.2 (a)).
-        acct = antigravity.login_account()
-        result["login_account"] = {"identity": acct.get("identity"), "label": acct.get("label", "neon:unknown")}
-    _emit(result, as_json=args.json, render=_format_quiet)
-    if result.get("verdict") == "yes" and result.get("quiet") is True:
-        return 0
-    if result.get("verdict") == "no":
+def _format_session_lines(sessions: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for row in sessions:
+        err = row.get("error")
+        if isinstance(err, dict):
+            lines.append(f"  {row.get('id')} · error={err.get('code')}: {err.get('message')}")
+            continue
+        lines.append(
+            f"  {row.get('id')} · engine={row.get('engine')} · process={row.get('process')} · "
+            f"turn={row.get('turn') or 'not known'} · shows={row.get('shows') or 'not known'} · "
+            f"seat={row.get('seat') or '-'} · program={row.get('program') or '-'}"
+        )
+    return lines
+
+
+# @beacon[
+#   id=opc@oc_neon_switch._format_quiet,
+#   slice_labels=opc-neon-host,opc-session-lifecycle,opc-runtime-compat,
+#   kind=ast,
+#   comment=Format display-only Room session facts and the real Neon login identity/status/reason; no invented account label or turn-based decision.,
+# ]
+def _format_quiet(result: dict[str, Any]) -> str:
+    """Render Room display facts and the current Neon login identity, status, and reason."""
+    sessions = result.get("sessions") or []
+    lines = [
+        f"scope: {result.get('scope')}",
+        f"sessions: {len(sessions)}",
+    ]
+    non_neon = result.get("non_neon_program_seats")
+    if isinstance(non_neon, int):
+        lines.append(f"non_neon_program_seats: {non_neon}")
+    lines.extend(_format_session_lines(sessions))
+    login_acct = result.get("login_account")
+    if isinstance(login_acct, dict):
+        tail = f" ({login_acct.get('identity') or 'unknown'})"
+        if login_acct.get("reason"):
+            tail += f" [{login_acct['reason']}]"
+        lines.append(f"login_account: {login_acct.get('status')}{tail}")
+    return "\n".join(lines)
+
+
+def _cmd_quiet(args, *, store: Store | None = None, login_path: str | os.PathLike[str] | None = None) -> int:
+    sessions = list(args.session or ())
+    program_seats = bool(args.program_seats)
+    if not sessions and not program_seats:
+        _emit(
+            _error_payload(
+                "invalid_argument",
+                "pass --session S or --program-seats; oc.sh neon_switch quiet never enumerates arbitrary sessions",
+            ),
+            as_json=args.json,
+            render=_format_error,
+        )
+        return 2
+
+    owned = store is None
+    active_store: Store | None = None
+    try:
+        _validate_session_names(sessions)
+        active_store = Store.reader() if owned else store
+        assert active_store is not None
+        room = Room.over(active_store)
+        info = _read_sessions(room, sessions=sessions, program_seats=program_seats)
+    except ValueError as exc:
+        _emit(_error_payload("invalid_argument", str(exc)), as_json=args.json, render=_format_error)
+        return 2
+    except StateRefused as exc:
+        _emit(_error_payload(exc.code, exc.message), as_json=args.json, render=_format_error)
         return 1
-    return 2
+    except StoreError as exc:
+        _emit(_error_payload("unknown_coverage", str(exc)), as_json=args.json, render=_format_error)
+        return 1
+    finally:
+        if owned and active_store is not None:
+            active_store.close()
+
+    from claude_headless import antigravity
+
+    acct = antigravity.login_account(login_path=login_path)
+    login_summary: dict[str, Any] = {
+        "identity": acct.get("identity"),
+        "status": acct.get("status"),
+        "reason": acct.get("reason"),
+    }
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "scope": info["scope"],
+        "sessions": info["sessions"],
+        "non_neon_program_seats": info["non_neon_program_seats"],
+        "login_account": login_summary,
+        "prompt_refusal": False,
+    }
+    _emit(result, as_json=args.json, render=_format_quiet)
+    return 0
 
 
-def _format_check(result: dict) -> str:
+def _format_check(result: dict[str, Any]) -> str:
     status = "ok" if result.get("ok") else "failed"
     acct = result.get("account") or {}
     binary = result.get("binary") or {}
@@ -187,62 +341,73 @@ def _format_check(result: dict) -> str:
         lines.append(f"reason: {result['reason']}")
     if result.get("fix"):
         lines.append(f"fix: {result['fix']}")
+    if "scope" in result:
+        sessions = result.get("sessions") or []
+        lines.append(f"scope: {result['scope']} · sessions: {len(sessions)}")
+        if isinstance(result.get("non_neon_program_seats"), int):
+            lines.append(f"non_neon_program_seats: {result['non_neon_program_seats']}")
+        lines.extend(_format_session_lines(sessions))
     return "\n".join(lines)
 
 
-def _cmd_check(args) -> int:
-    agy_version = args.agy_version
-    if not agy_version:
+def _cmd_check(args, *, store: Store | None = None, login_path: str | os.PathLike[str] | None = None) -> int:
+    sessions = list(args.session or ())
+    program_seats = bool(args.program_seats)
+    eff_login_path = login_path if login_path is not None else args.login_path
+    if eff_login_path is not None and (not isinstance(eff_login_path, (str, os.PathLike)) or not str(eff_login_path).strip()):
+        _emit(_error_payload("invalid_argument", "login_path must be a non-empty path"), as_json=args.json, render=_format_error)
+        return 2
+    if args.binary_path is not None and (not isinstance(args.binary_path, str) or not args.binary_path.strip()):
+        _emit(_error_payload("invalid_argument", "binary_path must be a non-empty path"), as_json=args.json, render=_format_error)
+        return 2
+
+    session_info: dict[str, Any] | None = None
+    if sessions or program_seats:
+        owned = store is None
+        active_store: Store | None = None
         try:
-            cli = host_client.Client(_socket_path(args.socket))
-            health = cli.request("health", connect_wait=False, deadline=time.monotonic() + HOST_HEALTH_TIMEOUT_S)
-            lc = ((health.get("lifecycle") or {}).get("neon") or {}).get("login_check") if isinstance(health, dict) else None
-            if isinstance(lc, dict) and isinstance(lc.get("agy_version"), str):
-                agy_version = lc["agy_version"]
-        except (host_client.HostNotSent, host_client.HostError, OSError, TimeoutError):
-            agy_version = None
-    result = antigravity.check_login_structure(agy_version=agy_version, binary_path=args.binary_path)
+            _validate_session_names(sessions)
+            active_store = Store.reader() if owned else store
+            assert active_store is not None
+            room = Room.over(active_store)
+            session_info = _read_sessions(room, sessions=sessions, program_seats=program_seats)
+        except ValueError as exc:
+            _emit(_error_payload("invalid_argument", str(exc)), as_json=args.json, render=_format_error)
+            return 2
+        except StateRefused as exc:
+            _emit(_error_payload(exc.code, exc.message), as_json=args.json, render=_format_error)
+            return 1
+        except StoreError as exc:
+            _emit(_error_payload("unknown_coverage", str(exc)), as_json=args.json, render=_format_error)
+            return 1
+        finally:
+            if owned and active_store is not None:
+                active_store.close()
+
+    from claude_headless import antigravity
+
+    result = antigravity.check_login_structure(
+        login_path=eff_login_path,
+        agy_version=args.agy_version,
+        binary_path=args.binary_path,
+    )
+    if session_info is not None:
+        result = {
+            **result,
+            "scope": session_info["scope"],
+            "sessions": session_info["sessions"],
+            "non_neon_program_seats": session_info["non_neon_program_seats"],
+            "prompt_refusal": False,
+        }
     _emit(result, as_json=args.json, render=_format_check)
     return 0 if result.get("ok") else 1
 
 
-def _error_payload(code: str, message: str, extra: dict | None = None) -> dict:
-    return {"ok": False, "error": {"code": code, "message": message, "extra": extra or {}}}
-
-
-def _format_error(payload: dict) -> str:
-    err = payload.get("error") or {}
-    code = err.get("code") or "error"
-    msg = err.get("message") or ""
-    extra = err.get("extra") or {}
-    lines = [f"error ({code}): {msg}"]
-    if code == host_errors.VALIDATION_REQUIRED:
-        error_info = extra.get("error_info") if isinstance(extra.get("error_info"), dict) else {}
-        url = error_info.get("validation_url") or extra.get("validation_url")
-        if url:
-            lines.append(f"validation_url: {url}")
-        next_step = extra.get("next_step")
-        if next_step and next_step != msg:
-            lines.append(f"next_step: {next_step}")
-    elif code == host_errors.NOT_QUIET:
-        quiet = extra.get("quiet") if isinstance(extra.get("quiet"), dict) else {}
-        procs = quiet.get("processes") or []
-        holders = quiet.get("token_holders") or []
-        if procs or holders or quiet.get("reason"):
-            lines.append(f"quiet: verdict={quiet.get('verdict')} reason={quiet.get('reason')} "
-                         f"processes={len(procs)} token_holders={len(holders)}")
-    elif code == host_errors.ACCOUNT_NOT_EXPECTED:
-        exp = (extra.get("expected") or {}).get("label") if isinstance(extra.get("expected"), dict) else None
-        act = (extra.get("actual") or {}).get("label") if isinstance(extra.get("actual"), dict) else None
-        lines.append(f"expected={exp} actual={act}")
-    return "\n".join(lines)
-
-
-def _check_advertised(cli: host_client.Client, capability: str) -> dict | None:
-    """Verify the running host advertises ``capability``; return a ``not_advertised`` payload if not."""
-    health = cli.request("health", connect_wait=False, deadline=time.monotonic() + HOST_QUIET_TIMEOUT_S)
-    ops = set((health.get("antigravity_operations") or ())) if isinstance(health, dict) else set()
-    impl = set((health.get("implemented") or ())) if isinstance(health, dict) else set()
+def _check_advertised(cli: Any, capability: str) -> dict[str, Any] | None:
+    """Verify the running host advertises `capability`; return a `not_advertised` payload if not."""
+    health = cli.request("health", connect_wait=False)
+    ops = set(health.get("antigravity_operations") or ()) if isinstance(health, dict) else set()
+    impl = set(health.get("implemented") or ()) if isinstance(health, dict) else set()
     if capability not in ops and capability not in impl:
         return _error_payload(
             "not_advertised",
@@ -252,7 +417,7 @@ def _check_advertised(cli: host_client.Client, capability: str) -> dict | None:
     return None
 
 
-def _format_drain(result: dict) -> str:
+def _format_drain(result: dict[str, Any]) -> str:
     gate = result.get("gate") or {}
     closed = result.get("closed") or []
     not_settled = result.get("not_settled") or []
@@ -263,7 +428,7 @@ def _format_drain(result: dict) -> str:
     for row in closed:
         lines.append(
             f"  closed {row.get('execution_id')} gen={row.get('generation')} "
-            f"done={row.get('closed')} timed_out={row.get('timed_out')}"
+            f"done={row.get('closed')}"
         )
     for row in not_settled:
         lines.append(
@@ -272,17 +437,44 @@ def _format_drain(result: dict) -> str:
     return "\n".join(lines)
 
 
-def _cmd_drain(args) -> int:
-    cli = host_client.Client(_socket_path(args.socket))
+def _cmd_drain(args, *, env: Mapping[str, Any] | None = None) -> int:
+    raw_sessions = list(args.session or ())
+    if not raw_sessions:
+        _emit(
+            _error_payload(
+                "invalid_argument",
+                "pass at least one --session S; oc.sh neon_switch drain closes only explicitly named sessions",
+            ),
+            as_json=args.json,
+            render=_format_error,
+        )
+        return 2
+    try:
+        sessions = _validate_session_names(raw_sessions)
+        socket_path = _socket_path(args.socket)
+    except ValueError as exc:
+        _emit(_error_payload("invalid_argument", str(exc)), as_json=args.json, render=_format_error)
+        return 2
+
+    try:
+        caller_id, binding = _caller_binding(env)
+    except identity.IdentityRefused as exc:
+        _emit(_error_payload(exc.code, exc.message), as_json=args.json, render=_format_error)
+        return 1
+
+    from claude_headless import client as host_client
+
+    cli = host_client.Client(socket_path)
     try:
         unadv = _check_advertised(cli, "drain")
         if unadv is not None:
             _emit(unadv, as_json=args.json, render=_format_error)
             return 1
-        decider_obj, binding = _resolve_decider_args(args)
-        params = {"runtime": "neon", "timeout": float(args.timeout)}
-        if decider_obj is not None:
-            params["decider"] = decider_obj
+        params: dict[str, Any] = {
+            "runtime": "neon",
+            "sessions": sessions,
+            "caller": caller_id,
+        }
         if binding is not None:
             params["binding"] = binding
         result = cli.request("drain", connect_wait=False, **params)
@@ -290,8 +482,11 @@ def _cmd_drain(args) -> int:
         _emit(_error_payload("host_unavailable", f"host unavailable: {exc}"), as_json=args.json, render=_format_error)
         return 2
     except host_client.HostError as exc:
-        _emit(_error_payload(exc.code, exc.error.get("message") or str(exc), exc.extra),
-              as_json=args.json, render=_format_error)
+        _emit(
+            _error_payload(exc.code, exc.error.get("message") or str(exc), exc.extra),
+            as_json=args.json,
+            render=_format_error,
+        )
         return 1
     except (ValueError, OSError) as exc:
         _emit(_error_payload("invalid_request", str(exc)), as_json=args.json, render=_format_error)
@@ -300,52 +495,67 @@ def _cmd_drain(args) -> int:
     return 0
 
 
-def _format_gate(result: dict) -> str:
-    gate = result.get("gate") or {}
-    acct = gate.get("account") if isinstance(gate.get("account"), dict) else {}
-    login = result.get("login_account") if isinstance(result.get("login_account"), dict) else {}
-    dec = gate.get("decider") if isinstance(gate.get("decider"), dict) else {}
-    lines = [
-        f"gate: {gate.get('state')} (epoch={gate.get('epoch')})",
-        f"gate_account: {acct.get('label') or 'none'} ({acct.get('identity') or 'none'})",
-        f"reason: {gate.get('reason')} · decider: {dec.get('kind')}:{dec.get('ref')}",
-        f"login_account: {login.get('label') or 'unknown'} ({login.get('identity') or 'unknown'})",
-    ]
-    quota = result.get("quota")
-    if isinstance(quota, dict):
-        wins = ", ".join(
-            f"{w.get('id')}={w.get('remaining'):.1f}% rem"
-            for w in (quota.get("windows") or ())
-            if isinstance(w, dict) and isinstance(w.get("remaining"), (int, float))
-        )
-        lines.append(f"quota_verified: {wins or 'ok'}")
-    return "\n".join(lines)
+def _format_gate(result: dict[str, Any]) -> str:
+    gate = result.get("gate")
+    if not isinstance(gate, Mapping):
+        return "gate: not recorded"
+    return "\n".join(
+        [
+            f"gate: {gate.get('state')} (version={gate.get('version')})",
+            f"set_at: {gate.get('set_at') or 'not recorded'} · set_by: {gate.get('set_by') or 'not recorded'}",
+        ]
+    )
 
 
-def _cmd_gate(args) -> int:
-    cli = host_client.Client(_socket_path(args.socket))
+def _cmd_gate(args, *, env: Mapping[str, Any] | None = None) -> int:
     action = args.gate_action
+    try:
+        socket_path = _socket_path(args.socket)
+    except ValueError as exc:
+        _emit(_error_payload("invalid_argument", str(exc)), as_json=args.json, render=_format_error)
+        return 2
+
+    expected_version = getattr(args, "expected_version", None)
+    if expected_version is not None and (
+        isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0
+    ):
+        _emit(
+            _error_payload("invalid_argument", f"--expected-version must be a non-negative integer, got {expected_version!r}"),
+            as_json=args.json,
+            render=_format_error,
+        )
+        return 2
+
+    params: dict[str, Any] = {"operation": "neon_gate", "action": action}
+    if action in ("close", "open"):
+        try:
+            caller_id, caller_env = _caller_attestation(env)
+        except identity.IdentityRefused as exc:
+            _emit(_error_payload(exc.code, exc.message), as_json=args.json, render=_format_error)
+            return 1
+        params["caller"] = caller_id
+        params["env"] = caller_env
+        if expected_version is not None:
+            params["expected_version"] = expected_version
+
+    from claude_headless import client as host_client
+
+    cli = host_client.Client(socket_path)
     try:
         unadv = _check_advertised(cli, "neon_gate")
         if unadv is not None:
             _emit(unadv, as_json=args.json, render=_format_error)
             return 1
-        params = {"operation": "neon_gate", "action": action}
-        if action in ("close", "open"):
-            decider_obj, binding = _resolve_decider_args(args)
-            if decider_obj is not None:
-                params["decider"] = decider_obj
-            if binding is not None:
-                params["binding"] = binding
-        if action == "open":
-            params["account"] = args.account
         result = cli.request("antigravity", connect_wait=False, **params)
     except host_client.HostNotSent as exc:
         _emit(_error_payload("host_unavailable", f"host unavailable: {exc}"), as_json=args.json, render=_format_error)
         return 2
     except host_client.HostError as exc:
-        _emit(_error_payload(exc.code, exc.error.get("message") or str(exc), exc.extra),
-              as_json=args.json, render=_format_error)
+        _emit(
+            _error_payload(exc.code, exc.error.get("message") or str(exc), exc.extra),
+            as_json=args.json,
+            render=_format_error,
+        )
         return 1
     except (ValueError, OSError) as exc:
         _emit(_error_payload("invalid_request", str(exc)), as_json=args.json, render=_format_error)
@@ -357,68 +567,86 @@ def _cmd_gate(args) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="oc.sh neon_switch",
-        description="Neon account switch control: quiet reading, login/binary check, drain and start gate.",
+        description="Neon account switch control: Room quiet/check display reads, I-3 attested drain, and start gate.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_quiet = sub.add_parser("quiet", help="Answer yes or no whether every Neon process and login holder is gone.")
+    p_quiet = sub.add_parser(
+        "quiet",
+        help="Show Room display turn and fixed NEON_LOGIN_PATH for named --session S or --program-seats only.",
+    )
+    p_quiet.add_argument("--session", action="append", default=[], help="Explicit session id to inspect (repeatable).")
+    p_quiet.add_argument(
+        "--program-seats",
+        action="store_true",
+        help="Read program: seat holders only via Room.seat_holders(prefix='program:').",
+    )
     p_quiet.add_argument("--json", action="store_true", help="Emit structured JSON.")
-    p_quiet.add_argument("--socket", default=None, help="Host socket path override.")
-    p_quiet.add_argument("--timeout", type=float, default=HOST_QUIET_TIMEOUT_S,
-                         help="Seconds to wait for host health before local /proc fallback (default 10).")
-    p_quiet.set_defaults(func=_cmd_quiet)
 
-    p_check = sub.add_parser("check", help="Check login JSON structure, enrollment and agy binary program name.")
+    p_check = sub.add_parser(
+        "check",
+        help="Check login JSON structure, enrollment, agy binary name, and optional Room display reads.",
+    )
     p_check.add_argument("--json", action="store_true", help="Emit structured JSON.")
     p_check.add_argument("--agy-version", default=None, help="Record the agy version being checked.")
     p_check.add_argument("--binary-path", default=None, help="Override agy binary path to inspect (tests).")
-    p_check.add_argument("--socket", default=None, help="Host socket path override.")
-    p_check.set_defaults(func=_cmd_check)
+    p_check.add_argument("--login-path", default=None, help="Override Neon login path to inspect (tests).")
+    p_check.add_argument("--session", action="append", default=[], help="Optional explicit session id to inspect.")
+    p_check.add_argument(
+        "--program-seats",
+        action="store_true",
+        help="Optional read of program: seat holders only via Room.seat_holders(prefix='program:').",
+    )
 
-    p_drain = sub.add_parser("drain", help="Close start gate, save outgoing quota, close settled Neon sessions.")
-    p_drain.add_argument("--decider-kind", default=None, help="Typed decider kind (default: live binding or dan).")
-    p_drain.add_argument("--decider-ref", default=None, help="Typed decider reference.")
-    p_drain.add_argument("--timeout", type=float, default=30.0, help="Per-session close wait bound in seconds.")
+    p_drain = sub.add_parser("drain", help="Drain explicitly named Neon sessions under I-3 caller identity.")
+    p_drain.add_argument("--session", action="append", default=[], help="Explicit Neon session id to drain (repeatable).")
     p_drain.add_argument("--socket", default=None, help="Host socket path override.")
     p_drain.add_argument("--json", action="store_true", help="Emit structured JSON.")
-    p_drain.set_defaults(func=_cmd_drain)
 
-    p_gate = sub.add_parser("gate", help="Inspect or change the durable Neon start gate.")
+    p_gate = sub.add_parser("gate", help="Inspect or change the Neon start gate under I-3 caller identity.")
     gate_sub = p_gate.add_subparsers(dest="gate_action", required=True)
 
-    p_gstatus = gate_sub.add_parser("status", help="Show the start gate record and last-read login account.")
+    p_gstatus = gate_sub.add_parser("status", help="Show the Neon start gate state.")
     p_gstatus.add_argument("--socket", default=None, help="Host socket path override.")
     p_gstatus.add_argument("--json", action="store_true", help="Emit structured JSON.")
-    p_gstatus.set_defaults(func=_cmd_gate)
 
-    p_gclose = gate_sub.add_parser("close", help="Close the Neon start gate durably.")
-    p_gclose.add_argument("--decider-kind", default=None, help="Typed decider kind.")
-    p_gclose.add_argument("--decider-ref", default=None, help="Typed decider reference.")
+    p_gclose = gate_sub.add_parser("close", help="Close the Neon start gate under I-3 caller identity.")
+    p_gclose.add_argument("--expected-version", type=int, default=None, help="Optional compare-and-set expected version (0 for first row).")
     p_gclose.add_argument("--socket", default=None, help="Host socket path override.")
     p_gclose.add_argument("--json", action="store_true", help="Emit structured JSON.")
-    p_gclose.set_defaults(func=_cmd_gate)
 
-    p_gopen = gate_sub.add_parser("open", help="Open the Neon start gate for the named enrolled account.")
-    p_gopen.add_argument("--account", required=True, help="Enrolled Neon account label (neon:<label>).")
-    p_gopen.add_argument("--decider-kind", default=None, help="Typed decider kind.")
-    p_gopen.add_argument("--decider-ref", default=None, help="Typed decider reference.")
+    p_gopen = gate_sub.add_parser("open", help="Open the Neon start gate under I-3 caller identity.")
+    p_gopen.add_argument("--expected-version", type=int, default=None, help="Optional compare-and-set expected version (0 for first row).")
     p_gopen.add_argument("--socket", default=None, help="Host socket path override.")
     p_gopen.add_argument("--json", action="store_true", help="Emit structured JSON.")
-    p_gopen.set_defaults(func=_cmd_gate)
 
     return parser
 
 
 # @beacon[
 #   id=opc@oc_neon_switch.main,
-#   slice_labels=opc-session-lifecycle,opc-runtime-compat,
+#   slice_labels=opc-neon-host,opc-session-lifecycle,opc-runtime-compat,
 #   kind=ast,
-#   comment=The Neon account switch's one command: quiet (yes or no, from the machine), check (the login file's key names, the enrolled account and the agy binary's program name: the one look taken after an Antigravity update), drain, and the start gate.,
+#   comment=Neon account switch CLI on Room + I-3: quiet/check read only operator-named --session S or explicit --program-seats (Room.seat_holders(prefix='program:')) plus fixed NEON_LOGIN_PATH with zero /proc scans or prompt-open refusals; drain attests caller via I-3; gate status/open/close forwards full I-3 attestation env and optional --expected-version CAS to host neon_gate and formats §3.11 {state, version, set_at, set_by}.,
 # ]
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    store: Store | None = None,
+    env: Mapping[str, Any] | None = None,
+    login_path: str | os.PathLike[str] | None = None,
+) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    if args.command == "quiet":
+        return _cmd_quiet(args, store=store, login_path=login_path)
+    if args.command == "check":
+        return _cmd_check(args, store=store, login_path=login_path)
+    if args.command == "drain":
+        return _cmd_drain(args, env=env)
+    if args.command == "gate":
+        return _cmd_gate(args, env=env)
+    raise ValueError(f"unknown command: {args.command!r}")
 
 
 if __name__ == "__main__":

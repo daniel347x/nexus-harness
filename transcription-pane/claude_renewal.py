@@ -1,63 +1,65 @@
-"""Private browser handoff to the native monthly and annual Claude adapters."""
-from datetime import datetime, timezone
+"""Monthly Claude login renewal through Unit 3's one browser sign-in flow.
+
+The pane never infers a login's health here. ``Room.login_watch_health()`` and ``Room.login_signins()``
+own the recorded login rows and ``claude_headless.accounts.commit_selection`` owns the selector; this
+module only drives one monthly renewal at Dan's press, through Unit 3's
+``claude_headless.login_flow.renew_login``. An attempt exists in RAM only while its browser handoff is
+open (link shown, one code to paste, then closed), and account status never consults it — a lost App
+restart loses only an unfinished handoff, never a recorded fact.
+
+Annual enrollment is deleted by Dan's ruling ``[ap:Q4HQ4X]``: a request naming it is refused by name,
+and no annual field is projected anywhere.
+"""
+from __future__ import annotations
+
 from queue import SimpleQueue
 import re
+import sys
 import threading
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from claude_headless import annual_enrollment
-from claude_headless.accounts import LOGIN_RUNBOOK, _iso, valid_label
-from claude_headless.login_flow import renew_login
-from claude_headless.login_warnings import WARNING_STATES, annual_warning_at
 from claude_reader import ReaderError
 
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 
-def _date(value):
-    """Only a timezone-bearing timestamp, normalized to UTC, crosses the wire."""
-    if not isinstance(value, str):
+from claude_headless.accounts import valid_label  # noqa: E402
+from claude_headless.login_flow import renew_login  # noqa: E402
+
+
+def _failure(error):
+    """One failed renewal's own words: our ValueError prose, otherwise only the error's name.
+
+    Native processes may put private diagnostics in an exception message, so only the class name of an
+    unexpected error crosses the wire; a ValueError is raised by our own flow with prose meant for Dan.
+    """
+    if isinstance(error, ValueError):
+        return str(error)[:300]
+    return type(error).__name__
+
+
+def _authorization_link(value):
+    """The adapter supplies the provider link; a diagnostic or private path isn't a link."""
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 for c in value):
         return None
     try:
-        date = datetime.fromisoformat(value.replace('Z', '+00:00'))
-        return date.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z') if date.tzinfo else None
-    except (ValueError, OverflowError):
-        return None
-
-
-def public_login(value, label, *, verified=False):
-    """The native sign-in window, never the free-form message, auth payload or folder."""
-    if not isinstance(value, dict) or value.get('label') != label:
-        value = {}
-    state = value.get('state')
-    early = _date(value.get('window_start_at'))
-    final = _date(value.get('expires_at'))
-    if state == 'ready' and not (early and final and early <= final):
-        state = 'unknown'
-    return {'state': state if state in ('ready', *WARNING_STATES) else 'unknown',
-            'window_start_at': early, 'expires_at': final, 'runbook_url': LOGIN_RUNBOOK,
-            'verified': verified and value.get('logged_in') is True and value.get('auth_method') == 'claude.ai'}
-
-
-def _annual_fields(value):
-    revision = value.get('revision')
-    return {'deadline': _date(value.get('deadline')),
-            'revision': revision if isinstance(revision, str) and re.fullmatch(r'[0-9a-f]{32}', revision) else None}
-
-
-def public_annual(value, label):
-    """Project named annual metadata, retained revocation and the estimated warning threshold."""
-    if not isinstance(value, dict) or value.get('label') != label:
-        value = {}
-    phase = value.get('phase')
-    reading = {'phase': phase if phase in ('stored', 'expired', 'revoked', 'not_enrolled') else 'unknown',
-               **_annual_fields(value), 'minted_at': _date(value.get('minted_at'))}
-    warn_at = _iso(annual_warning_at(reading))
-    if phase in ('stored', 'expired') and warn_at is None:
-        reading['phase'] = 'unknown'
-    return {**reading, 'warn_at': warn_at}
+        url = urlsplit(value)
+        if url.scheme == 'https' and url.hostname and url.username is None and url.password is None:
+            return value
+    except ValueError:
+        pass
+    return None
 
 
 class _MonthlyFlow:
-    """Bridge one blocking PTY callback to separate start, paste and close requests."""
+    """Bridge one blocking native callback to separate start, paste and close requests.
+
+    The native renewal blocks inside its own process until the browser paste arrives; this object is the
+    live handoff's own handle, not a store and not a daemon: it holds the three queue edges the request
+    handlers talk to and nothing survives past the attempt's close or completion.
+    """
 
     def __init__(self, label, renew):
         self.first = SimpleQueue()
@@ -75,11 +77,11 @@ class _MonthlyFlow:
             return self.input.get()  # Take the one transient input out of the queue.
 
         try:
-            login = public_login(renew(label, request_code), label, verified=True)
-            outcome = {'label': label, 'phase': 'verified', 'login': login} if login['verified'] and waiting else None
-        except Exception:
-            outcome = None  # Native exceptions may contain private details. Never forward them.
-        (self.finished if waiting else self.first).put(outcome or {'label': label, 'phase': 'failed'})
+            renew(label, request_code)  # Unit 3 verifies the finished login and raises its own error by name
+            outcome = {'label': label, 'phase': 'verified'}
+        except Exception as error:  # noqa: BLE001 - a failed flow answers its own error by name, never a silent None
+            outcome = {'label': label, 'phase': 'failed', 'error': _failure(error)}
+        (self.finished if waiting else self.first).put(outcome)
 
     def result(self):
         return self.first.get()
@@ -90,44 +92,36 @@ class _MonthlyFlow:
         return self.finished.get()
 
     def close(self):
-        self.input.put(None)  # The unchanged callback adapter closes its own PTY.
+        self.input.put(None)  # The unchanged callback adapter closes its own native flow.
 
 
 class _Attempt:
-    def __init__(self, label, mode):
-        self.label, self.mode = label, mode
+    def __init__(self, label):
+        self.label = label
         self.flow = None
         self.phase = 'starting'
 
 
-def _authorization_link(value):
-    """The adapter supplies the provider link; a diagnostic or private path isn't a link."""
-    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 for c in value):
-        return None
-    try:
-        url = urlsplit(value)
-        if url.scheme == 'https' and url.hostname and url.username is None and url.password is None:
-            return value
-    except ValueError:
-        pass
-    return None
-
-
 # @beacon[
 #   id=opc-pane@LoginRenewals,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-provider-billing,opc-manager,
 #   kind=ast,
-#   comment=Bind each private browser attempt to one label and native monthly callback or annual enrollment flow. Return the link before the human acts and consume one POST paste without the account status lock. Annual stored is local capture only.,
+#   comment=In-RAM browser handoff for one monthly Claude renewal at a time (lost on App restart; account status never consults it): binds each flowId to one label and Unit 3's login_flow.renew_login, returning the authorization link before human action and consuming one POST paste without holding any account status read. Annual enrollment is gone (Dan [ap:Q4HQ4X]).,
 # ]
 class LoginRenewals:
-    """Only active attempt objects live here; account status reads never consult this map."""
+    """Only an open attempt lives here; account status reads never consult this map."""
 
-    def __init__(self, *, monthly=renew_login, annual_start=annual_enrollment.start):
+    def __init__(self, *, monthly=renew_login):
         self.monthly = monthly
-        self.annual_start = annual_start
         self._attempts = {}
         self._lock = threading.Lock()
 
+    # @beacon[
+    #   id=opc-pane@LoginRenewals.request,
+    #   slice_labels=opc-pane,opc-manager,opc-provider-billing,
+    #   kind=ast,
+    #   comment=Validate schemaVersion=1 monthly Claude renewal JSON (action start/paste/close, mode monthly, flowId) and dispatch to the in-RAM _attempts: start one monthly native flow for the authorization link, consume one pasted code, or close a handoff. An annual request refuses by name (retired per [ap:Q4HQ4X]).,
+    # ]
     def request(self, args):
         """Validate the existing guarded JSON transport, then dispatch one explicit action."""
         action = args.get('action') if isinstance(args, dict) else None
@@ -135,85 +129,104 @@ class LoginRenewals:
         if (action not in ('start', 'paste', 'close') or
                 set(args) != (fields | {'code'} if action == 'paste' else fields) or
                 type(args['schemaVersion']) is not int or args['schemaVersion'] != 1 or
-                args['backend'] != 'claude' or args['mode'] not in ('monthly', 'annual') or
-                not valid_label(args['account']) or not isinstance(args['flowId'], str) or
+                args['backend'] != 'claude' or not isinstance(args.get('mode'), str) or
+                not valid_label(args.get('account')) or not isinstance(args.get('flowId'), str) or
                 not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', args['flowId'])):
             raise ReaderError(400, 'schema', 'invalid Claude renewal request')
-        label, mode, key = args['account'], args['mode'], args['flowId']
+        if args['mode'] != 'monthly':
+            raise ReaderError(400, 'schema', 'annual enrollment is retired; only monthly Claude renewal exists')
+        label, key = args['account'], args['flowId']
         if action == 'start':
-            result = self._start(key, label, mode)
+            result = self._start(key, label)
         elif action == 'paste':
             code = args.pop('code')
             if not isinstance(code, str) or not code.strip():
                 raise ReaderError(400, 'schema', 'paste the code from the authorization page')
-            result = self._paste(key, label, mode, code)
+            result = self._paste(key, label, code)
         else:
-            result = self._close(key, label, mode)
-        return {'schemaVersion': 1, 'backend': 'claude-renewal', 'label': label, 'mode': mode, 'flowId': key, **result}
+            result = self._close(key, label)
+        return {'schemaVersion': 1, 'backend': 'claude-renewal', 'label': label, 'mode': 'monthly',
+                'flowId': key, **result}
 
-    def _start(self, key, label, mode):
-        attempt = _Attempt(label, mode)
+    def _start(self, key, label):
+        attempt = _Attempt(label)
         with self._lock:
             if key in self._attempts:
                 raise ReaderError(409, 'identity', 'this renewal attempt is already open')
             self._attempts[key] = attempt
         flow = None
         try:
-            flow = self.annual_start(label) if mode == 'annual' else _MonthlyFlow(label, self.monthly)
+            flow = _MonthlyFlow(label, self.monthly)
             snapshot = flow.result()
             link = (_authorization_link(snapshot.get('authorization_url'))
                     if snapshot.get('label') == label and snapshot.get('phase') == 'awaiting_code' else None)
-        except Exception:
-            link = None
+        except Exception as error:  # noqa: BLE001 - a handoff that could not start answers by name
+            self._discard(key, attempt)
+            close_error = self._release(flow)
+            return {'phase': 'failed', 'error': _failure(error),
+                    **({'closeError': close_error} if close_error else {})}
         with self._lock:
             current = self._attempts.get(key) is attempt
             if current and link:
                 attempt.flow, attempt.phase = flow, 'awaiting_code'
-                return {'phase': 'awaiting_code', 'authorization_url': link,
-                        **({'deadline': None, 'revision': None} if mode == 'annual' else {})}
+                return {'phase': 'awaiting_code', 'authorization_url': link}
             if current:
                 del self._attempts[key]
-        self._release(flow)
-        return {'phase': 'failed' if current else 'cancelled'}
+        close_error = self._release(flow)
+        answer = {'phase': 'failed' if current else 'cancelled'}
+        if not link and current:
+            answer['error'] = snapshot.get('error') or 'the renewal did not offer an authorization link'
+        if close_error:
+            answer['closeError'] = close_error
+        return answer
 
-    def _paste(self, key, label, mode, code):
+    def _paste(self, key, label, code):
         with self._lock:
             attempt = self._attempts.get(key)
-            if (attempt is None or (attempt.label, attempt.mode) != (label, mode) or
-                    attempt.phase != 'awaiting_code'):
+            if (attempt is None or attempt.label != label or attempt.phase != 'awaiting_code'):
                 raise ReaderError(409, 'not-waiting', 'this renewal is no longer waiting for a code')
             attempt.phase = 'completing'
         try:
             snapshot = attempt.flow.paste(code)
-            if snapshot.get('label') == label:
-                if mode == 'monthly' and snapshot.get('phase') == 'verified':
-                    return {'phase': 'verified', 'login': snapshot['login']}
-                if mode == 'annual' and snapshot.get('phase') == 'stored':
-                    return {'phase': 'stored', **_annual_fields(snapshot)}
-        except Exception:
-            pass  # No native output or submitted input in the failure reply.
+            if snapshot.get('label') == label and snapshot.get('phase') == 'verified':
+                outcome = {'phase': 'verified'}
+            else:
+                outcome = {'phase': 'failed', 'error': snapshot.get('error') or 'the renewal was not verified'}
+        except Exception as error:  # noqa: BLE001 - no native output or submitted input in the failure reply
+            outcome = {'phase': 'failed', 'error': _failure(error)}
+            close_error = self._release(attempt.flow)
+            if close_error:
+                outcome['closeError'] = close_error
         finally:
             with self._lock:
-                del self._attempts[key]
-        return {'phase': 'failed'}
+                self._attempts.pop(key, None)
+        return outcome
 
-    def _close(self, key, label, mode):
+    def _close(self, key, label):
         with self._lock:
             attempt = self._attempts.get(key)
             if attempt is None:
                 return {'phase': 'cancelled'}
-            if (attempt.label, attempt.mode) != (label, mode):
-                raise ReaderError(409, 'identity', 'this renewal belongs to another login or mode')
+            if attempt.label != label:
+                raise ReaderError(409, 'identity', 'this renewal belongs to another login')
             if attempt.phase == 'completing':
                 return {'phase': 'completing'}  # Closing the surface never interrupts a submitted renewal.
             del self._attempts[key]
-        self._release(attempt.flow)
-        return {'phase': 'cancelled'}
+        close_error = self._release(attempt.flow)
+        return {'phase': 'cancelled', **({'closeError': close_error} if close_error else {})}
+
+    def _discard(self, key, attempt):
+        with self._lock:
+            if self._attempts.get(key) is attempt:
+                del self._attempts[key]
 
     @staticmethod
     def _release(flow):
-        if flow is not None:
-            try:
-                flow.close()
-            except Exception:
-                pass  # A process may have just exited. Do not disclose its diagnostics.
+        """Close the native handoff; a failure is named by the caller, never silently dropped."""
+        if flow is None:
+            return None
+        try:
+            flow.close()
+        except Exception as error:  # noqa: BLE001 - the failure is returned by name, not swallowed
+            return type(error).__name__
+        return None

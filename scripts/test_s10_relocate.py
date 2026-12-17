@@ -29,10 +29,49 @@ import oc_backup as ob
 import oc_export as E
 import oc_export_relocate as R
 import phone_links_server as PLS
-from engine.seats import watch as seat_watch
+from engine import identity
+from engine.room import Room
 from engine.store import Store
 from memory import config as mem_config
 from oc_export_git import Busy, GitError, Repo
+
+
+def _setup_attested_export_actor(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    actor_id: str = "job:oc-export",
+    unit: str = "oc-export.service",
+    acts: tuple[str, ...] = ("own_failure", "notice"),
+) -> None:
+    """Configure tmp_path ownership/cgroup fixtures for an attested system job without editing repo config/field_ownership.toml."""
+    acts_toml = ", ".join(json.dumps(a) for a in acts)
+    cfg = tmp_path / "field_ownership.toml"
+    cfg.write_text(
+        "message_key_families = []\n\n"
+        "[[extension_fillers]]\n"
+        'piece = "F4"\n'
+        'factory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\n'
+        "store_modules = []\n\n"
+        "[[non_session_actors]]\n"
+        f'id = {json.dumps(actor_id)}\n'
+        'kind = "job"\n'
+        f'unit = {json.dumps(unit)}\n'
+        f"acts = [{acts_toml}]\n",
+        encoding="utf-8",
+    )
+    cg = tmp_path / "cgroup"
+    cg.write_text(f"0::/system.slice/{unit}\n", encoding="utf-8")
+    ns = tmp_path / "ns_cgroup"
+    if not ns.exists() and not ns.is_symlink():
+        os.symlink(identity.INIT_CGROUP_NS, ns)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+    for var in identity.SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    import engine.msg.store  # noqa: F401
 
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +101,10 @@ class FakeSystemd:
         self.timer_active = True
         self.events.append("start_timer")
 
+    def stop_service(self) -> None:
+        self.service_is_active = False
+        self.events.append("stop_service")
+
     def service_active(self) -> bool:
         return self.service_is_active
 
@@ -84,10 +127,18 @@ def _setup_scratch(tmp_path: Path, monkeypatch) -> dict:
     mem_state = tmp_path / "memory-state"
     mem_state.mkdir()
 
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
-    monkeypatch.setenv("OC_EXPORT_STATUS", str(status_file))
-    monkeypatch.setenv("OC_EXPORT_RELOCATE_LOCK", str(relocate_lock))
-    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(mem_state))
+    monkeypatch.setattr(E, "DEFAULT_SETTINGS_PATH", settings_file)
+    monkeypatch.setattr(E, "DEFAULT_STATUS_PATH", status_file)
+    monkeypatch.setattr(R, "relocate_lock_path", lambda: relocate_lock)
+    monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo, **_kw: mem_state)
+
+    from engine.operations import ensure as ops_ensure
+    from engine.state import schema as state_schema
+    from engine.store import Store, default_path as engine_default_path
+
+    with Store.open(engine_default_path(), create=True) as _init_store:
+        state_schema.ensure(_init_store)
+        ops_ensure(_init_store)
 
     repo_e = Repo(e_path)
     repo_e.init()
@@ -141,11 +192,11 @@ def _write_pending_request(mem_state: Path, req_id: str, rel: str, body: str) ->
     return path
 
 
-def _drain_pending_request(repo_path: Path, mem_state: Path, req_path: Path, *, wait_s: float = 5.0) -> str:
+def _drain_pending_request(repo_path: Path, mem_state: Path, req_path: Path) -> str:
     """Minimal S10.2-faithful request drain using Repo.foreground() and atomic move to requests/done/."""
     req = json.loads(req_path.read_text(encoding="utf-8"))
     r = Repo(repo_path)
-    with r.foreground(wait_s=wait_s):
+    with r.foreground():
         r.write(req["payload"]["rel"], req["payload"]["body"].encode("utf-8"))
         r.add([req["payload"]["rel"]])
         sha = r.commit(f"memory · {req['id']}\n\nRequest: {req['id']}\n")
@@ -166,14 +217,15 @@ def test_s10_5_dry_run_apply_cursor_carry_ff_and_e_commit_fence(tmp_path, monkey
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path = env["e_path"], env["l_path"]
     head_before = R.read_head(e_path)
-    intake_calls: list[tuple[str, list]] = []
+    notices: list[dict] = []
+
+    def fake_send(**kwargs):
+        notices.append(kwargs)
+        return ({"id": len(notices), "key": kwargs["key"]}, True)
 
     # Dry run via CLI parser & relocate() mutates nothing.
     assert E.main(["relocate", "--to", str(l_path), "--json"]) == 0
-    dry = R.relocate(
-        to_path=l_path, apply=False, systemd=env["systemd"],
-        intake=lambda v, p: (intake_calls.append((v, p)), True)[1],
-    )
+    dry = R.relocate(to_path=l_path, apply=False, systemd=env["systemd"], send_notice=fake_send)
     assert dry["dry_run"] is True and dry["class"] == 3 and dry["action"] == "relocate"
     assert not l_path.exists()
     assert not R.is_fenced(e_path)
@@ -182,10 +234,7 @@ def test_s10_5_dry_run_apply_cursor_carry_ff_and_e_commit_fence(tmp_path, monkey
     assert env["systemd"].events == []
 
     # Apply executes 5-step handoff cleanly.
-    res = R.relocate(
-        to_path=l_path, apply=True, systemd=env["systemd"],
-        intake=lambda v, p: (intake_calls.append((v, p)), True)[1],
-    )
+    res = R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], send_notice=fake_send)
     assert res["applied"] is True and res["action"] == "relocated" and res["class"] == 3
     assert env["systemd"].events == ["stop_timer", "restart_phone_links", "start_timer"]
     assert R.read_head(l_path) == head_before
@@ -220,20 +269,27 @@ def test_s10_5_dry_run_apply_cursor_carry_ff_and_e_commit_fence(tmp_path, monkey
     c2 = _commit_file(l_path, "programs/2026/12/07--AAA111--demo/CARD.md", b"card v2\n", "AAA111 · update\n")
     assert R.read_head(e_path) == head_before
     with Repo(l_path).foreground():
-        vs = E.publish_view(Repo(l_path), cfg, intake=lambda v, p: (intake_calls.append((v, p)), True)[1])
+        vs = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused, send_notice=fake_send)
     assert vs is not None
     assert vs["view_head"] == c2 and vs["view_behind_s"] == 0.0 and vs["view_blocked"] is None
     assert R.read_head(e_path) == c2
     assert (e_path / "programs/2026/12/07--AAA111--demo/CARD.md").read_text(encoding="utf-8") == "card v2\n"
-    assert intake_calls == []
+    assert notices == []
 
     # Verify cmd_run end-of-run hook runs publish_view and populates view_* in export/status.json.
+    # (oc_export.py:1933-1942 still forwards legacy intake/state_path until checkpoint 9c updates oc_export.py.)
     c3 = _commit_file(l_path, "programs/2026/12/07--AAA111--demo/CARD.md", b"card v3\n", "AAA111 · update 3\n")
 
-    async def noop_with_source(repo, settings, body, *, journal=True):
+    async def noop_with_source(repo, settings, body, **_kw):
         return []
 
     monkeypatch.setattr(E, "with_source", noop_with_source)
+    monkeypatch.setattr(
+        E, "publish_view",
+        lambda repo, settings=None, **_kw: R.publish_view(
+            repo, settings.view_repository, paused=bool(settings.view_paused), send_notice=fake_send,
+        ),
+    )
     assert E.cmd_run(SimpleNamespace(sweep=False)) == 0
     assert R.read_head(e_path) == c3
     st = json.loads(env["status_file"].read_text(encoding="utf-8"))
@@ -245,73 +301,80 @@ def test_s10_5_dry_run_apply_cursor_carry_ff_and_e_commit_fence(tmp_path, monkey
 def test_s10_5_dirty_clone_stops_ff_export_status_names_it_and_nexus_view_raises_once_and_clears(
     tmp_path, monkeypatch, capsys,
 ):
+    _setup_attested_export_actor(tmp_path, monkeypatch)
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path = env["e_path"], env["l_path"]
-    R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], intake=lambda v, p: True)
+    from engine.state import schema as state_schema
 
-    # Real engine Store + watch queue intake so payload shape is verified end-to-end!
-    watch_store = Store.open(tmp_path / "engine.sqlite3")
-    intake_log: list[tuple[str, list]] = []
+    mail_store = Store.open(tmp_path / "engine.sqlite3", create=True)
+    state_schema.ensure(mail_store)
+    try:
+        R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], store=mail_store)
+        cfg = E.load_settings()
 
-    def real_intake(verb: str, payload: list) -> bool:
-        intake_log.append((verb, payload))
-        if verb == "raise":
-            for item in payload:
-                seat_watch.raise_item(watch_store, item, source="census")
-        else:
-            for key in payload:
-                seat_watch.clear_item(watch_store, key, at=time.time())
-        return True
+        # Hand-edit README.md on E: (outside artifact folders).
+        orig_readme = (e_path / "README.md").read_bytes()
+        hand_edited = orig_readme + b"\nHand edit by Dan.\n"
+        (e_path / "README.md").write_bytes(hand_edited)
 
-    # Hand-edit README.md on E: (outside artifact folders).
-    orig_readme = (e_path / "README.md").read_bytes()
-    hand_edited = orig_readme + b"\nHand edit by Dan.\n"
-    (e_path / "README.md").write_bytes(hand_edited)
+        # Upstream changes a DIFFERENT file: fast-forward still succeeds, hand edit untouched!
+        c_other = _commit_file(l_path, "other.md", b"unrelated\n", "unrelated change\n")
+        vs_ok = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused, store=mail_store)
+        assert vs_ok["view_head"] == c_other and vs_ok["view_blocked"] is None
+        assert (e_path / "README.md").read_bytes() == hand_edited
+        assert Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"] == []
+        assert not (Repo(l_path).state_dir() / "view-state.json").exists()
 
-    # Upstream changes a DIFFERENT file: fast-forward still succeeds, hand edit untouched!
-    c_other = _commit_file(l_path, "other.md", b"unrelated\n", "unrelated change\n")
-    vs_ok = E.publish_view(Repo(l_path), E.load_settings(), intake=real_intake)
-    assert vs_ok["view_head"] == c_other and vs_ok["view_blocked"] is None
-    assert (e_path / "README.md").read_bytes() == hand_edited
-    assert intake_log == []
+        # Now upstream changes README.md (same file): fast-forward stops, E: file unchanged, act-2 notice sent ONCE!
+        c_clash = _commit_file(l_path, "README.md", orig_readme + b"\nUpstream edit.\n", "readme change\n")
+        vs_blk1 = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused,
+                                 now=time.time() + 1000, store=mail_store)
+        assert vs_blk1["view_head"] == c_other
+        assert vs_blk1["view_blocked"] is not None
+        assert vs_blk1["view_blocked"]["files"] == ["README.md"]
+        assert (e_path / "README.md").read_bytes() == hand_edited
+        assert not (Repo(l_path).state_dir() / "view-state.json").exists()
+        msgs1 = Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"]
+        assert len(msgs1) == 1
+        assert msgs1[0]["key"].startswith("nexus:view:blocked:")
+        payload1 = json.loads(msgs1[0]["body"])
+        assert payload1["action"] == "raise" and payload1["key"] == R.VIEW_ITEM_KEY
+        assert "README.md" in payload1["detail"]["files"]
 
-    # Now upstream changes README.md (same file): fast-forward stops, E: file unchanged, nexus:view raised ONCE!
-    c_clash = _commit_file(l_path, "README.md", orig_readme + b"\nUpstream edit.\n", "readme change\n")
-    vs_blk1 = E.publish_view(Repo(l_path), E.load_settings(), now=time.time() + 1000, intake=real_intake)
-    assert vs_blk1["view_head"] == c_other  # stayed at old HEAD!
-    assert vs_blk1["view_blocked"] is not None
-    assert vs_blk1["view_blocked"]["files"] == ["README.md"]
-    assert (e_path / "README.md").read_bytes() == hand_edited  # untouched!
-    assert len(intake_log) == 1 and intake_log[0][0] == "raise"
-    assert intake_log[0][1][0]["key"] == R.VIEW_ITEM_KEY
-    assert "README.md" in intake_log[0][1][0]["detail"]["files"]
-    assert len(seat_watch.indexed(watch_store, subject="nexus:view")) == 1
+        # Second blocked publication does NOT send a duplicate notice (read from core messages, zero view-state.json)!
+        vs_blk2 = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused,
+                                 now=time.time() + 1060, store=mail_store)
+        assert vs_blk2["view_blocked"]["files"] == ["README.md"]
+        msgs2 = Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"]
+        assert len(msgs2) == 1
 
-    # Second blocked publication does NOT raise a duplicate item!
-    vs_blk2 = E.publish_view(Repo(l_path), E.load_settings(), now=time.time() + 1060, intake=real_intake)
-    assert vs_blk2["view_blocked"]["files"] == ["README.md"]
-    assert len(intake_log) == 1
+        # Write status record & verify `oc.sh export status` names README.md (text & --json).
+        E.write_status(Repo(l_path), ok=True, run_s=0.1, view_status=vs_blk2)
+        monkeypatch.setattr(E, "timer_state", lambda: {"installed": True, "enabled": "enabled", "active": "active"})
+        capsys.readouterr()
+        assert E.cmd_status(SimpleNamespace(json=False)) == 0
+        txt = capsys.readouterr().out
+        assert "README.md" in txt and "view publication blocked" in txt
+        assert E.cmd_status(SimpleNamespace(json=True)) == 0
+        js = json.loads(capsys.readouterr().out)
+        assert js["view"]["view_blocked"]["files"] == ["README.md"]
 
-    # Write status record & verify `oc.sh export status` names README.md (text & --json).
-    E.write_status(Repo(l_path), ok=True, run_s=0.1, view_status=vs_blk2)
-    monkeypatch.setattr(E, "timer_state", lambda: {"installed": True, "enabled": "enabled", "active": "active"})
-    monkeypatch.setattr(E, "journal_folder", lambda: tmp_path / "no-journal")
-    capsys.readouterr()
-    assert E.cmd_status(SimpleNamespace(json=False)) == 0
-    txt = capsys.readouterr().out
-    assert "README.md" in txt and "view publication blocked" in txt
-    assert E.cmd_status(SimpleNamespace(json=True)) == 0
-    js = json.loads(capsys.readouterr().out)
-    assert js["view"]["view_blocked"]["files"] == ["README.md"]
+        # Operator restores README.md on E: -> publication resumes and sends ONE clear notice!
+        (e_path / "README.md").write_bytes(orig_readme)
+        vs_resumed = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused, store=mail_store)
+        assert vs_resumed["view_head"] == c_clash and vs_resumed["view_behind_s"] == 0.0
+        assert vs_resumed["view_blocked"] is None
+        msgs3 = Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"]
+        assert len(msgs3) == 2
+        assert msgs3[1]["key"].startswith("nexus:view:cleared:")
+        assert json.loads(msgs3[1]["body"])["action"] == "clear"
 
-    # Operator restores README.md on E: -> publication resumes and clears nexus:view!
-    (e_path / "README.md").write_bytes(orig_readme)
-    vs_resumed = E.publish_view(Repo(l_path), E.load_settings(), intake=real_intake)
-    assert vs_resumed["view_head"] == c_clash and vs_resumed["view_behind_s"] == 0.0
-    assert vs_resumed["view_blocked"] is None
-    assert len(intake_log) == 2 and intake_log[1][0] == "clear"
-    assert seat_watch.indexed(watch_store, subject="nexus:view") == []
-    watch_store.close()
+        # Subsequent healthy tick sends NO additional clear notice.
+        R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused, store=mail_store)
+        msgs4 = Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"]
+        assert len(msgs4) == 2
+    finally:
+        mail_store.close()
 
 
 # ============================================================================= 3. Phone-links & path consumers
@@ -320,7 +383,8 @@ def test_s10_5_report_landed_in_linux_served_at_once_by_phone_links_and_memory_c
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path = env["e_path"], env["l_path"]
     # Relocate with publication paused so E: does NOT get the subsequent report commit!
-    R.relocate(to_path=l_path, apply=True, pause_view=True, systemd=env["systemd"], intake=lambda v, p: True)
+    R.relocate(to_path=l_path, apply=True, pause_view=True, systemd=env["systemd"],
+               send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
 
     # Verify memory.config resolves nexus_data from export.json -> Linux path.
     user_mem = tmp_path / "user-memory.json"
@@ -328,15 +392,42 @@ def test_s10_5_report_landed_in_linux_served_at_once_by_phone_links_and_memory_c
     cfg_mem = mem_config.load(user_path=user_mem)
     assert Path(cfg_mem["nexus_data"]).resolve() == l_path.resolve()
 
-    # Land HTML report directly into Linux copy via Exporter.commit_artifact.
+    # Land HTML report directly into Linux copy via Exporter.commit_artifact (with valid root & unit manifests).
+    import oc_export_manifest as M
+
     settings = E.load_settings()
     assert settings.repository == l_path
-    report_dir = l_path / "programs/2026/12/07--AAA111--demo/artifacts/RPT901"
+    repo_l = Repo(l_path)
+    unit_folder = "programs/2026/12/07--AAA111--demo"
+    unit_manifest = {
+        "schema": M.UNIT_SCHEMA,
+        "unit_kind": "program",
+        "program_profile": "full",
+        "layout_mode": "chapters",
+        "folder": unit_folder,
+        "unit_core": "AAA111",
+        "unit_id": "[ap:AAA111]",
+        "node_uuid": "00000001-0000-4000-8000-000000000001",
+        "card_path": f"{unit_folder}/CARD.md",
+        "title": "demo",
+        "created_day_ny": "2026-12-07",
+        "updated_at": "2026-12-07T00:00:00Z",
+        "records": [],
+        "docks": [],
+        "artifacts": [],
+    }
+    index_manifest = M.upsert_index_entry(M.empty_index_manifest("2026-12-07T00:00:00Z"), unit_manifest)
+    with repo_l.foreground():
+        M.atomic_write_manifest(repo_l, f"{unit_folder}/manifest.json", unit_manifest)
+        M.atomic_write_manifest(repo_l, "manifest.json", index_manifest)
+        repo_l.add([f"{unit_folder}/manifest.json", "manifest.json"])
+        repo_l.commit("AAA111 · seed manifests\n")
+
+    report_dir = l_path / f"{unit_folder}/artifacts/RPT901"
     report_dir.mkdir(parents=True)
     html_body = "<!doctype html><title>Linux Report</title><p>[ap:RPT901]</p>"
     (report_dir / "index.html").write_text(html_body, encoding="utf-8")
-    repo_l = Repo(l_path)
-    ex = E.Exporter(repo_l, None, settings, journal=None, log=lambda *a: None)
+    ex = E.Exporter(repo_l, None, settings, log=lambda *a: None)
     with repo_l.foreground():
         sha = ex.commit_artifact(report_dir, title="Linux Report", reason="oc.sh html land")
     assert sha is not None
@@ -365,12 +456,22 @@ def test_s10_5_report_landed_in_linux_served_at_once_by_phone_links_and_memory_c
 def test_s10_5_backup_verify_passes_group_k_on_relocated_e_clone(tmp_path, monkeypatch):
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path, e_parent = env["e_path"], env["l_path"], env["e_parent"]
-    R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], intake=lambda v, p: True)
+    R.relocate(to_path=l_path, apply=True, systemd=env["systemd"],
+               send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
     _commit_file(l_path, "programs/2026/12/07--AAA111--demo/note.md", b"hello clone\n", "AAA111 · note\n")
-    vs = E.publish_view(Repo(l_path), E.load_settings(), intake=lambda v, p: True)
+    cfg = E.load_settings()
+    vs = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused,
+                        send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
     assert vs["view_blocked"] is None and R.read_head(e_path) == R.read_head(l_path)
 
     # Run genuine oc_backup daily K snapshot + verify_backup on the relocated, fenced E: clone.
+    _setup_attested_export_actor(
+        tmp_path,
+        monkeypatch,
+        actor_id="job:wsl-backup-daily",
+        unit="wsl-backup-daily.service",
+        acts=("own_failure", "notice", "backup_deadline"),
+    )
     t0 = datetime(2026, 12, 7, 10, 15, tzinfo=timezone.utc)
     monkeypatch.setattr(ob, "utc_now", lambda: t0)
     monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 12, 7, 5, 20).astimezone())
@@ -429,38 +530,47 @@ def test_s10_5_refuses_intent_dirty_artifacts_unlanded_reports_and_allow_dirty_v
         R.relocate(to_path=l_path, apply=True, systemd=env["systemd"])
 
     # Put back an untracked artifact file and proceed with --allow-dirty-view!
-    art_file.parent.mkdir(parents=True)
-    art_file.write_text("<title>pre-move</title>", encoding="utf-8")
-    intake_log: list[tuple[str, list]] = []
-    res = R.relocate(
-        to_path=l_path, apply=True, allow_dirty_view=True, systemd=env["systemd"],
-        intake=lambda v, p: (intake_log.append((v, p)), True)[1],
-    )
-    assert res["applied"] is True and res["view_paused"] is True
-    assert E.load_settings().view_paused is True
-    # Dirty E: files are untouched and reported via nexus:view + export/status.json!
-    assert art_file.read_text(encoding="utf-8") == "<title>pre-move</title>"
-    assert empty_rpt.is_dir()
-    assert len(intake_log) == 1 and intake_log[0][0] == "raise"
-    status_rec = json.loads(env["status_file"].read_text(encoding="utf-8"))
-    assert status_rec["view_blocked"]["paused"] is True
-    assert any("RPT101/draft.html" in f for f in status_rec["late_e_artifacts"])
+    _setup_attested_export_actor(tmp_path, monkeypatch)
+    from engine.state import schema as state_schema
 
-    # Commit on Linux while paused: publish_view does NOT fast-forward E: and does NOT touch E: files!
-    c_new = _commit_file(l_path, "programs/2026/12/07--AAA111--demo/CARD.md", b"card v2\n", "AAA111 · v2\n")
-    vs_paused = E.publish_view(Repo(l_path), E.load_settings(), intake=lambda v, p: (intake_log.append((v, p)), True)[1])
-    assert vs_paused["view_paused"] is True and R.read_head(e_path) != c_new
-    assert art_file.read_text(encoding="utf-8") == "<title>pre-move</title>"
+    mail_store = Store.open(tmp_path / "engine.sqlite3", create=True)
+    state_schema.ensure(mail_store)
+    try:
+        art_file.parent.mkdir(parents=True)
+        art_file.write_text("<title>pre-move</title>", encoding="utf-8")
+        res = R.relocate(
+            to_path=l_path, apply=True, allow_dirty_view=True, systemd=env["systemd"], store=mail_store,
+        )
+        assert res["applied"] is True and res["view_paused"] is True
+        assert E.load_settings().view_paused is True
+        # Dirty E: files are untouched and reported via act-2 Mail notice + export/status.json!
+        assert art_file.read_text(encoding="utf-8") == "<title>pre-move</title>"
+        assert empty_rpt.is_dir()
+        msgs = Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"]
+        assert len(msgs) == 1 and json.loads(msgs[0]["body"])["action"] == "raise"
+        status_rec = json.loads(env["status_file"].read_text(encoding="utf-8"))
+        assert status_rec["view_blocked"]["paused"] is True
+        assert any("RPT101/draft.html" in f for f in status_rec["late_e_artifacts"])
 
-    # Operator cleans E: artifacts and unpauses -> publication resumes, fast-forwards, clears nexus:view!
-    art_file.unlink()
-    art_file.parent.rmdir()
-    empty_rpt.rmdir()
-    unp = R.set_view_paused(False, intake=lambda v, p: (intake_log.append((v, p)), True)[1])
-    assert unp["view_paused"] is False
-    assert R.read_head(e_path) == c_new
-    assert unp["view_status"]["view_blocked"] is None
-    assert intake_log[-1][0] == "clear"
+        # Commit on Linux while paused: publish_view does NOT fast-forward E: and does NOT touch E: files!
+        c_new = _commit_file(l_path, "programs/2026/12/07--AAA111--demo/CARD.md", b"card v2\n", "AAA111 · v2\n")
+        cfg = E.load_settings()
+        vs_paused = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused, store=mail_store)
+        assert vs_paused["view_paused"] is True and R.read_head(e_path) != c_new
+        assert art_file.read_text(encoding="utf-8") == "<title>pre-move</title>"
+
+        # Operator cleans E: artifacts and unpauses -> publication resumes, fast-forwards, sends clear notice!
+        art_file.unlink()
+        art_file.parent.rmdir()
+        empty_rpt.rmdir()
+        unp = R.set_view_paused(False, store=mail_store)
+        assert unp["view_paused"] is False
+        assert R.read_head(e_path) == c_new
+        assert unp["view_status"]["view_blocked"] is None
+        msgs_after = Room.over(mail_store).messages(to="role:inbox", sender="job:oc-export", kind="notice", state="waiting")["items"]
+        assert len(msgs_after) == 2 and json.loads(msgs_after[-1]["body"])["action"] == "clear"
+    finally:
+        mail_store.close()
 
 
 # ============================================================================= 6. Late write to E: artifact after move
@@ -469,7 +579,8 @@ def test_s10_5_late_write_to_e_artifact_untouched_and_raises_nexus_view(tmp_path
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path = env["e_path"], env["l_path"]
     _commit_file(e_path, "programs/2026/12/07--AAA111--demo/artifacts/RPT201/index.html", b"v1\n", "AAA111 · rpt\n")
-    R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], intake=lambda v, p: True)
+    R.relocate(to_path=l_path, apply=True, systemd=env["systemd"],
+               send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
 
     # Late write to E: artifact (both modified tracked and new untracked).
     tracked_art = e_path / "programs/2026/12/07--AAA111--demo/artifacts/RPT201/index.html"
@@ -480,8 +591,12 @@ def test_s10_5_late_write_to_e_artifact_untouched_and_raises_nexus_view(tmp_path
 
     # Upstream Linux advances.
     c_new = _commit_file(l_path, "programs/2026/12/07--AAA111--demo/CARD.md", b"v2\n", "AAA111 · v2\n")
-    intake_log: list[tuple[str, list]] = []
-    vs = E.publish_view(Repo(l_path), E.load_settings(), intake=lambda v, p: (intake_log.append((v, p)), True)[1])
+    sent_log: list[dict] = []
+    cfg = E.load_settings()
+    vs = R.publish_view(
+        Repo(l_path), cfg.view_repository, paused=cfg.view_paused,
+        send_notice=lambda **kw: (sent_log.append(kw), ({"id": len(sent_log), "key": kw["key"]}, True))[1],
+    )
 
     assert vs["view_blocked"] is not None and vs["view_blocked"]["reason"] == "late_e_artifacts"
     assert R.read_head(e_path) != c_new
@@ -490,8 +605,10 @@ def test_s10_5_late_write_to_e_artifact_untouched_and_raises_nexus_view(tmp_path
     assert late_art.read_bytes() == b"late untracked writer\n"
     assert any("RPT201/index.html" in f for f in vs["late_e_artifacts"])
     assert any("RPT202/late.html" in f for f in vs["late_e_artifacts"])
-    assert len(intake_log) == 1 and intake_log[0][0] == "raise"
-    assert any("RPT202/late.html" in f for f in intake_log[0][1][0]["detail"]["files"])
+    assert len(sent_log) == 1
+    body = json.loads(sent_log[0]["body"])
+    assert body["action"] == "raise"
+    assert any("RPT202/late.html" in f for f in body["detail"]["files"])
 
 
 # ============================================================================= 7. Paused unverified I_old holder clean abort
@@ -518,7 +635,7 @@ from pathlib import Path
 from oc_export_git import Repo
 r = Repo(Path({str(e_path)!r}))
 print('STARTING', flush=True)
-with r.foreground(wait_s=15.0):
+with r.foreground():
     r.write('memory/redirected.md', b'landed on E after abort\\n')
     r.add(['memory/redirected.md'])
     sha = r.commit('memory · after abort\\n\\nRequest: req-abort-1\\n')
@@ -539,7 +656,7 @@ with r.foreground(wait_s=15.0):
         with pytest.raises(R.RelocateAborted) as exc_info:
             R.relocate(
                 to_path=l_path, apply=True, systemd=env["systemd"],
-                holder_wait_s=0.4, hooks={"after_step3": spawn_concurrent_s10_2_writer},
+                hooks={"after_step3": spawn_concurrent_s10_2_writer},
             )
         assert str(holder.pid) in str(exc_info.value)
         assert any(h["pid"] == holder.pid for h in exc_info.value.holders)
@@ -639,13 +756,13 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
         with pytest.raises(SimulatedCrash):
             R.relocate(
                 to_path=l_path, apply=True, systemd=env["systemd"],
-                holder_wait_s=0.25, hooks={hook_key: crash_now},
+                hooks={hook_key: crash_now},
             )
 
         if phase == "i_after_4a_fence":
             assert R.is_fenced(l_path) is True and not R._is_regular_file(l_path / ".git" / "nexus-export")
             with pytest.raises(GitError):
-                _drain_pending_request(l_path, mem_state, req_path, wait_s=2.0)
+                _drain_pending_request(l_path, mem_state, req_path)
             assert R.is_fenced(e_path) is True
             code_e, _, _ = R._git(e_path, "commit", "--allow-empty", "-m", "e blocked", check=False)
             assert code_e != 0
@@ -656,12 +773,12 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
                 with Repo(e_path).bulk():
                     pass
             with pytest.raises(Busy, match="double-RETIRED"):
-                _drain_pending_request(e_path, mem_state, req_path, wait_s=2.0)
+                _drain_pending_request(e_path, mem_state, req_path)
         else:
             assert (e_path / ".git" / "nexus-export").is_dir() and R.is_fenced(e_path) is True
             assert R._read_retired(l_path / ".git" / "nexus-export") == e_path
             with pytest.raises(GitError):
-                _drain_pending_request(l_path, mem_state, req_path, wait_s=2.0)
+                _drain_pending_request(l_path, mem_state, req_path)
 
         assert R.read_head(l_path) == head_before
         assert R.read_head(e_path) == head_before
@@ -669,13 +786,13 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
 
         state = R.classify_state(e_path, l_path, E.load_settings().repository)
         assert state.relocate_class == 2
-        recovery = R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.25)
+        recovery = R.relocate(to_path=l_path, apply=True, systemd=env["systemd"])
         assert recovery["class"] == 2 and recovery["action"] == "completed_interrupted_abort"
         assert R.is_fenced(e_path) is False and R.local_gpg_program(e_path) is None
         assert R.is_fenced(l_path) is True and R._read_retired(l_path / ".git" / "nexus-export") == e_path
         assert E.load_settings().repository == e_path
 
-        sha = _drain_pending_request(l_path, mem_state, req_path, wait_s=5.0)
+        sha = _drain_pending_request(l_path, mem_state, req_path)
         assert R.read_head(e_path) == sha and R.read_head(l_path) == head_before
         assert Repo(e_path).show(f"memory/{phase}.md") == f"body {phase}\n"
         assert not req_path.exists()
@@ -708,13 +825,13 @@ def test_s10_5_class1_crash_preserves_c_linux_and_unsets_stray_gpg_program(tmp_p
             hooks = {"abort_4a_before_gpgsign": lambda: (_ for _ in ()).throw(SimulatedCrash("before_gpgsign"))}
 
         with pytest.raises(SimulatedCrash):
-            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.2, hooks=hooks)
+            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], hooks=hooks)
 
         if crash_mode == "after_4a_gpg_program_before_gpgsign":
             assert R.local_gpg_program(l_path) == "/bin/false"
             assert R.is_fenced(l_path) is False
 
-        c_linux = _drain_pending_request(e_path, mem_state, req_path, wait_s=5.0)
+        c_linux = _drain_pending_request(e_path, mem_state, req_path)
         assert R.read_head(l_path) == c_linux
         assert (mem_state / "requests" / "done" / req_path.name).is_file()
 
@@ -725,7 +842,8 @@ def test_s10_5_class1_crash_preserves_c_linux_and_unsets_stray_gpg_program(tmp_p
 
         state = R.classify_state(e_path, l_path, E.load_settings().repository)
         assert state.relocate_class == 1
-        res = R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.2, intake=lambda v, p: True)
+        res = R.relocate(to_path=l_path, apply=True, systemd=env["systemd"],
+                         send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
         assert res["class"] == 1 and res["action"] == "completed_class1"
         assert R.read_head(l_path) == c_linux
         assert R.local_gpg_program(l_path) is None and R.is_fenced(l_path) is False
@@ -752,19 +870,21 @@ def test_s10_5_class1_with_remaining_paused_holder_finishes_step5_paused(tmp_pat
     try:
         with pytest.raises(SimulatedCrash):
             R.relocate(
-                to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.2,
+                to_path=l_path, apply=True, systemd=env["systemd"],
                 hooks={"after_step3": lambda **kw: (_ for _ in ()).throw(SimulatedCrash("step3"))},
             )
-        intake_log: list[tuple[str, list]] = []
+        sent_log: list[dict] = []
         res = R.relocate(
-            to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.2,
-            intake=lambda v, p: (intake_log.append((v, p)), True)[1],
+            to_path=l_path, apply=True, systemd=env["systemd"],
+            send_notice=lambda **kw: (sent_log.append(kw), ({"id": len(sent_log), "key": kw["key"]}, True))[1],
         )
         assert res["class"] == 1 and res["view_paused"] is True
         assert any(h["pid"] == holder.pid for h in res["remaining_holders"])
         assert E.load_settings().repository == l_path and E.load_settings().view_paused is True
-        assert len(intake_log) == 1 and intake_log[0][0] == "raise"
-        assert holder.pid in intake_log[0][1][0]["detail"]["blocking_pids"]
+        assert len(sent_log) == 1
+        body = json.loads(sent_log[0]["body"])
+        assert body["action"] == "raise"
+        assert holder.pid in body["detail"]["blocking_pids"]
     finally:
         holder.kill()
         holder.wait(timeout=5)
@@ -825,27 +945,29 @@ def test_s10_5_concurrent_relocate_lock_fails_immediately(tmp_path, monkeypatch)
 # ============================================================================= 15. Unpaused pre-S10 LOCK_NB vs S10.2 waiting/
 
 def test_s10_5_unpaused_pre_s10_lock_nb_and_s10_2_waiting_mark_holders_succeed(tmp_path, monkeypatch):
-    # 15a. Unpaused pre-S10 LOCK_NB caller hits Busy, closes I_old, fails closed on retry -> relocate succeeds!
+    # 15a. Pre-S10 LOCK_NB caller hits Busy, closes I_old before step 4's single scan, fails closed on retry -> relocate succeeds!
     env_a = _setup_scratch(tmp_path / "case-a", monkeypatch)
     e_a, l_a = env_a["e_path"], env_a["l_path"]
     wlock_a = Repo(e_a).writer_lock_path
     wlock_a.parent.mkdir(parents=True, exist_ok=True)
     wlock_a.touch()
     legacy_wlock_a = e_a / ".git" / "nexus-export" / "writer.lock"
-    pre_s10 = _spawn_helper_python(f"""
-import fcntl, time
+    run_env = {**os.environ, "PYTHONPATH": str(HERE)}
+    pre_s10 = subprocess.Popen(
+        [sys.executable, "-u", "-c", f"""
+import fcntl, sys
 from pathlib import Path
 from oc_export_git import Repo
 f = open({str(wlock_a)!r}, 'a')
 print('OPENED', flush=True)
-time.sleep(0.25)
+sys.stdin.readline()
 try:
     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     print('UNEXPECTED_LOCK', flush=True)
 except BlockingIOError:
     f.close()
     print('BUSY_CLOSED', flush=True)
-time.sleep(0.5)
+sys.stdin.readline()
 try:
     open({str(legacy_wlock_a)!r}, 'a')
     print('RETRY_LEGACY_OPENED', flush=True)
@@ -856,12 +978,26 @@ try:
     print('RETRY_LOCK_OPENED', flush=True)
 except OSError as e:
     print(f'RETRY_FAILED {{type(e).__name__}}', flush=True)
-""")
+"""],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=run_env,
+    )
     assert pre_s10.stdout.readline().strip() == "OPENED"
-    res_a = R.relocate(to_path=l_a, apply=True, systemd=env_a["systemd"], holder_wait_s=5.0, intake=lambda v, p: True)
+
+    def close_pre_s10_before_scan(**_kw):
+        pre_s10.stdin.write("go\n")
+        pre_s10.stdin.flush()
+        assert pre_s10.stdout.readline().strip() == "BUSY_CLOSED"
+
+    res_a = R.relocate(
+        to_path=l_a, apply=True, systemd=env_a["systemd"],
+        hooks={"after_step2": close_pre_s10_before_scan},
+        send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True),
+    )
+    pre_s10.stdin.write("retry\n")
+    pre_s10.stdin.flush()
     out_a, err_a = pre_s10.communicate(timeout=10)
     assert res_a["applied"] is True and res_a["action"] == "relocated"
-    assert "BUSY_CLOSED" in out_a and "RETRY_LEGACY_FAILED" in out_a and "RETRY_FAILED" in out_a, (out_a, err_a)
+    assert "RETRY_LEGACY_FAILED" in out_a and "RETRY_FAILED" in out_a, (out_a, err_a)
 
     # 15b. S10.2 Repo.foreground() holder with waiting/<pid>-<start_time> mark does NOT block relocation,
     # wakes at step 5, detects RETIRED/inode mismatch, and commits on Linux!
@@ -875,7 +1011,7 @@ from pathlib import Path
 from oc_export_git import Repo
 r = Repo(Path({str(e_path)!r}))
 print('STARTING', flush=True)
-with r.foreground(wait_s=15.0):
+with r.foreground():
     r.write('memory/fg-during-move.md', b'committed on linux after step 5\\n')
     r.add(['memory/fg-during-move.md'])
     sha = r.commit('memory · fg during move\\n\\nRequest: req-fg-move\\n')
@@ -894,8 +1030,9 @@ with r.foreground(wait_s=15.0):
 
     try:
         res_b = R.relocate(
-            to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=1.0,
-            hooks={"after_step2": spawn_s10_2_before_step3}, intake=lambda v, p: True,
+            to_path=l_b, apply=True, systemd=env_b["systemd"],
+            hooks={"after_step2": spawn_s10_2_before_step3},
+            send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True),
         )
         assert res_b["applied"] is True and res_b["action"] == "relocated"
         out_b, err_b = s10_2_box[0].communicate(timeout=15)
@@ -924,7 +1061,7 @@ def test_s10_5_class3_completed_abort_rerun_after_e_advances_and_step3_isadir_ra
     assert holder.stdout.readline().strip() == "HELD"
     try:
         with pytest.raises(R.RelocateAborted):
-            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.2)
+            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"])
     finally:
         holder.kill()
         holder.wait(timeout=5)
@@ -944,8 +1081,9 @@ def test_s10_5_class3_completed_abort_rerun_after_e_advances_and_step3_isadir_ra
             assert R.is_fenced(e_path) is True
 
     res = R.relocate(
-        to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.5,
-        hooks={"step3_before_replace": recreate_race_dir}, intake=lambda v, p: True,
+        to_path=l_path, apply=True, systemd=env["systemd"],
+        hooks={"step3_before_replace": recreate_race_dir},
+        send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True),
     )
     assert raced["done"] is True
     assert res["applied"] is True and res["action"] == "relocated" and res["class"] == 3
@@ -983,10 +1121,18 @@ def _setup_drvfs_scratch(tmp_path: Path, monkeypatch) -> tuple[Path, dict]:
     mem_state = tmp_path / "memory-state"
     mem_state.mkdir(parents=True, exist_ok=True)
 
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
-    monkeypatch.setenv("OC_EXPORT_STATUS", str(status_file))
-    monkeypatch.setenv("OC_EXPORT_RELOCATE_LOCK", str(relocate_lock))
-    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(mem_state))
+    monkeypatch.setattr(E, "DEFAULT_SETTINGS_PATH", settings_file)
+    monkeypatch.setattr(E, "DEFAULT_STATUS_PATH", status_file)
+    monkeypatch.setattr(R, "relocate_lock_path", lambda: relocate_lock)
+    monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo, **_kw: mem_state)
+
+    from engine.operations import ensure as ops_ensure
+    from engine.state import schema as state_schema
+    from engine.store import Store, default_path as engine_default_path
+
+    with Store.open(engine_default_path(), create=True) as _init_store:
+        state_schema.ensure(_init_store)
+        ops_ensure(_init_store)
 
     repo_e = Repo(e_path)
     repo_e.init()
@@ -1026,7 +1172,7 @@ def test_s10_5_real_drvfs_class3_apply_and_publish_view(tmp_path, monkeypatch):
         head_before = R.read_head(e_path)
         res = R.relocate(
             to_path=l_path, apply=True, systemd=env["systemd"],
-            intake=lambda v, p: True,
+            send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True),
         )
         assert res["applied"] is True and res["action"] == "relocated" and res["class"] == 3
         assert env["systemd"].events == ["stop_timer", "restart_phone_links", "start_timer"]
@@ -1043,20 +1189,21 @@ def test_s10_5_real_drvfs_class3_apply_and_publish_view(tmp_path, monkeypatch):
 
         # S10.2 writers targeting E: (foreground, bulk, run_lock) follow RETIRED to Linux cleanly.
         redirected = Repo(e_path)
-        with redirected.foreground(wait_s=5.0):
+        with redirected.foreground():
             assert redirected.path == l_path
             redirected.write("programs/2026/12/07--AAA111--demo/CARD.md", b"drvfs card v2\n")
             redirected.add(["programs/2026/12/07--AAA111--demo/CARD.md"])
             c2 = redirected.commit("AAA111 · update via redirect\n\nRequest: req-drvfs-1\n")
         redirected_bulk = Repo(e_path)
-        with redirected_bulk.bulk(wait_s=5.0):
+        with redirected_bulk.bulk():
             assert redirected_bulk.path == l_path
         redirected_run = Repo(e_path)
         with redirected_run.run_lock(wait=False):
             assert redirected_run.path == l_path
 
         # Post-move publish_view fast-forwards real drvfs E: clone cleanly.
-        vs = E.publish_view(Repo(l_path), cfg, intake=lambda v, p: True)
+        vs = R.publish_view(Repo(l_path), cfg.view_repository, paused=cfg.view_paused,
+                            send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
         assert vs is not None and vs["view_blocked"] is None and vs["view_head"] == c2
         assert R.read_head(e_path) == c2
         assert (e_path / "programs/2026/12/07--AAA111--demo/CARD.md").read_text(encoding="utf-8") == "drvfs card v2\n"
@@ -1091,7 +1238,7 @@ def test_s10_5_pre_retired_step3_failure_unwinds_fence_and_timer(tmp_path, monke
             expected_exc = OSError
 
         with pytest.raises(expected_exc):
-            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.3, hooks=hooks)
+            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], hooks=hooks)
 
         # E: MUST NOT be stranded fenced or with oc-export.timer stopped!
         assert R.is_fenced(e_path) is False
@@ -1154,7 +1301,7 @@ def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tm
         )
         assert holder_a.stdout.readline().strip() == "HELD"
         with pytest.raises(R.RelocateAborted) as exc_a:
-            R.relocate(to_path=l_a, apply=True, systemd=env_a["systemd"], holder_wait_s=0.3)
+            R.relocate(to_path=l_a, apply=True, systemd=env_a["systemd"])
         assert str(holder_a.pid) in str(exc_a.value)
         assert R.is_fenced(e_a) is False and R.local_gpg_program(e_a) is None
         assert (e_a / ".git" / "nexus-export").is_dir() and not R._is_regular_file(e_a / ".git" / "nexus-export")
@@ -1181,11 +1328,11 @@ def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tm
         assert holder_b.stdout.readline().strip() == "HELD"
         with pytest.raises(SimulatedCrash):
             R.relocate(
-                to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=0.2,
+                to_path=l_b, apply=True, systemd=env_b["systemd"],
                 hooks={"after_4a_retired": lambda **kw: (_ for _ in ()).throw(SimulatedCrash("4a"))},
             )
         assert R.classify_state(e_b, l_b, E.load_settings().repository).relocate_class == 2
-        rec_b = R.relocate(to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=0.2)
+        rec_b = R.relocate(to_path=l_b, apply=True, systemd=env_b["systemd"])
         assert rec_b["class"] == 2 and rec_b["action"] == "completed_interrupted_abort"
         assert R.is_fenced(e_b) is False and (e_b / ".git" / "nexus-export").is_dir()
 
@@ -1204,8 +1351,9 @@ def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tm
                 (nx / "writer.lock").touch()
 
         res_c = R.relocate(
-            to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=0.3,
-            hooks={"step3_before_replace": recreate_race_drvfs}, intake=lambda v, p: True,
+            to_path=l_b, apply=True, systemd=env_b["systemd"],
+            hooks={"step3_before_replace": recreate_race_drvfs},
+            send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True),
         )
         assert raced["done"] is True
         assert res_c["applied"] is True and res_c["class"] == 3
@@ -1223,11 +1371,12 @@ def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tm
         e_d, l_d = env_d["e_path"], env_d["l_path"]
         with pytest.raises(SimulatedCrash):
             R.relocate(
-                to_path=l_d, apply=True, systemd=env_d["systemd"], holder_wait_s=0.2,
+                to_path=l_d, apply=True, systemd=env_d["systemd"],
                 hooks={"after_step3": lambda **kw: (_ for _ in ()).throw(SimulatedCrash("step3"))},
             )
         assert R.classify_state(e_d, l_d, E.load_settings().repository).relocate_class == 1
-        res_d = R.relocate(to_path=l_d, apply=True, systemd=env_d["systemd"], holder_wait_s=0.2, intake=lambda v, p: True)
+        res_d = R.relocate(to_path=l_d, apply=True, systemd=env_d["systemd"],
+                           send_notice=lambda **kw: ({"id": 1, "key": kw["key"]}, True))
         assert res_d["class"] == 1 and res_d["action"] == "completed_class1"
         assert E.load_settings().repository == l_d and R.is_fenced(e_d) is True
     finally:
@@ -1245,7 +1394,7 @@ def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tm
         )
         assert holder_e.stdout.readline().strip() == "HELD"
         with pytest.raises(R.RelocateAborted) as exc_e:
-            R.relocate(to_path=l_e, apply=True, systemd=env_e["systemd"], holder_wait_s=0.3)
+            R.relocate(to_path=l_e, apply=True, systemd=env_e["systemd"])
         assert str(holder_e.pid) in str(exc_e.value)
         # Pre-RETIRED unwind left E: unfenced, timer active, clone cleaned up, and E:/.git/nexus-export/ intact!
         assert R.is_fenced(e_e) is False and R.local_gpg_program(e_e) is None
@@ -1260,3 +1409,85 @@ def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tm
         assert not drvfs_e.exists()
 
 
+def test_relocate_nonblocking_flock_sync_service_stop_and_loud_mail_errors(tmp_path):
+    # 1. _open_flock is strictly non-blocking and fails lock_busy by name.
+    lock_file = tmp_path / "writer.lock"
+    h1 = R._open_flock(lock_file)
+    try:
+        with pytest.raises(Busy, match="lock_busy:"):
+            R._open_flock(lock_file)
+    finally:
+        h1.close()
+
+    # 2. _ensure_service_inactive stops synchronously without sleeping and raises immediately if still active.
+    sd_ok = FakeSystemd(service_is_active=True)
+    R._ensure_service_inactive(sd_ok)
+    assert sd_ok.events == ["stop_service"] and sd_ok.service_active() is False
+
+    class StuckSystemd(FakeSystemd):
+        def stop_service(self) -> None:
+            self.events.append("stop_service")  # stays active!
+
+    sd_stuck = StuckSystemd(service_is_active=True)
+    with pytest.raises(R.RelocateError, match="still active after synchronous stop"):
+        R._ensure_service_inactive(sd_stuck)
+
+    # 3. sync_view_item propagates Mail failure loudly (no return False swallow, no view-state.json).
+    def fail_notice(**_kwargs):
+        raise RuntimeError("mail refused")
+
+    with pytest.raises(RuntimeError, match="mail refused"):
+        R.sync_view_item(
+            Repo(tmp_path / "linux"),
+            view_path=tmp_path / "view",
+            blocked={"reason": "merge_blocked", "files": ["README.md"], "error": "blocked"},
+            now=1_800_000_000.0,
+            send_notice=fail_notice,
+        )
+    assert not (tmp_path / "linux/.git/nexus-export/view-state.json").exists()
+
+
+
+
+def test_s10_5_relocate_and_view_pause_preserve_settings_docks(tmp_path, monkeypatch):
+    """Conductor -046 3-site Settings grant: relocate and pause/unpause view preserve Settings.docks."""
+    _setup_attested_export_actor(tmp_path, monkeypatch)
+    env = _setup_scratch(tmp_path, monkeypatch)
+    docks = [{"core": "DKKEEP", "root_id": "11111111-2222-4333-8444-555555555555"}]
+    E.save_settings(E.Settings(repository=env["e_path"], configured=True, docks=docks), env["settings_file"])
+    mail_store = Store.open(tmp_path / "engine.sqlite3", create=True)
+    from engine.state import schema as state_schema
+    state_schema.ensure(mail_store)
+    try:
+        R.relocate(to_path=env["l_path"], apply=True, systemd=env["systemd"], store=mail_store)
+        assert E.load_settings(env["settings_file"]).docks == docks
+        R.set_view_paused(True, settings_file=env["settings_file"], status_file=env["status_file"], store=mail_store)
+        assert E.load_settings(env["settings_file"]).docks == docks
+        R.set_view_paused(False, settings_file=env["settings_file"], status_file=env["status_file"], store=mail_store)
+        assert E.load_settings(env["settings_file"]).docks == docks
+    finally:
+        mail_store.close()
+
+
+def test_s10_5_relocate_recognises_live_wait_mark_via_single_oc_export_git_reader(tmp_path):
+    """Conductor -046 grant [ap:DJZSFC]: live waiter written by _acquire_wait_mark is recognised by relocate's reader."""
+    import oc_export_git as G
+
+    waiting_dir = tmp_path / "waiting"
+    pid = os.getpid()
+    start_s = G.proc_start_time(pid)
+    assert start_s is not None
+
+    mark = G._acquire_wait_mark(waiting_dir)
+    try:
+        assert "~" in mark.name
+        assert R._read_verified_waiters([waiting_dir]) == {(pid, start_s)}
+    finally:
+        G._release_wait_mark(mark)
+
+    # No compatibility branch for bootless legacy marks or wrong boot_id.
+    legacy = waiting_dir / f"{pid}-{start_s}"
+    legacy.write_text(f"{pid} {start_s}\n", encoding="ascii")
+    wrong_boot = waiting_dir / f"{pid}-{start_s}~wrong-boot-id"
+    wrong_boot.write_text(f"{pid} {start_s} wrong-boot-id\n", encoding="ascii")
+    assert R._read_verified_waiters([waiting_dir]) == set()

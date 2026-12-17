@@ -102,8 +102,7 @@ def _make_multi_tier_env(tmp_path: Path):
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2},
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
-        "stale_minutes": {"15m": 45, "1h": 150, "daily": 1560, "verify": 11520},
-        "busy_fail_minutes": {"default": 40, "1h": 40, "daily": 60},
+        "backup_due_s": {"15m": 2700, "1h": 9000, "daily": 93600, "verify": 691200},
         "stage_reserve_bytes": 1024 * 1024,
         "gzip_workers": 2,
         "groups": {
@@ -138,35 +137,43 @@ def _make_multi_tier_env(tmp_path: Path):
     return cat, home, local_root, state_dir, dec_dir
 
 
+def _no_due_ports(sd, dt: datetime) -> engine.BackupPorts:
+    return engine.BackupPorts(
+        sd,
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        _FixedClock(dt),
+        due_ring_port=lambda *_a, **_kw: [],
+    )
+
+
 def test_unrelated_tier_publish_never_masks_stale_15m_or_advances_last_success(tmp_path):
     cat, home, local_root, _state, dec_dir = _make_multi_tier_env(tmp_path)
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
     sd = _FakeSystemd()
-    ports0 = engine.BackupPorts(sd, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t0))
 
     # Daily (also refreshes 15m groups) + 1h at T0 -> ok.
-    assert engine.run_tier(cat, "daily", ports0)[0] == 0
-    assert engine.run_tier(cat, "1h", engine.BackupPorts(sd, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t0 + timedelta(minutes=5))))[0] == 0
+    assert engine.run_tier(cat, "daily", _no_due_ports(sd, t0))[0] == 0
+    assert engine.run_tier(cat, "1h", _no_due_ports(sd, t0 + timedelta(minutes=5)))[0] == 0
 
     h0 = json.loads((local_root / "receipts" / "health.json").read_text(encoding="utf-8"))
     assert h0["state"] == "ok"
     assert h0["schema"] == "backup-health/2"
-    assert h0["tiers"]["15m"]["stale"] is False
+    assert "stale" not in h0["tiers"]["15m"]
     assert not (local_root / "receipts" / "last-success.json").exists()
 
     # Now 65 minutes pass WITHOUT any 15m run, and an hourly 1h run publishes at T0+65m!
     t_late = t0 + timedelta(minutes=65)
-    ports_late = engine.BackupPorts(sd, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t_late))
-    code, _ = engine.run_tier(cat, "1h", ports_late)
+    code, _ = engine.run_tier(cat, "1h", _no_due_ports(sd, t_late))
     assert code == 0
 
-    # 1h publish MUST preserve 15m's last_good_at, mark 15m stale, keep health.json state=='red',
-    # AND MUST NOT write the retired last-success.json shim!
+    # 1h publish MUST preserve 15m's recorded last_good_at without advancing it, emit zero clock 'stale' flags,
+    # keep state=='ok' (never red by elapsed age), AND MUST NOT write the retired last-success.json shim!
     h_late = json.loads((local_root / "receipts" / "health.json").read_text(encoding="utf-8"))
     assert h_late["tiers"]["15m"]["last_good_at"] == h0["tiers"]["15m"]["last_good_at"]
-    assert h_late["tiers"]["15m"]["stale"] is True
-    assert h_late["tiers"]["1h"]["stale"] is False
-    assert h_late["state"] == "red"
+    assert "stale" not in h_late["tiers"]["15m"]
+    assert "stale" not in h_late["tiers"]["1h"]
+    assert h_late["state"] == "ok"
     assert h_late["schema"] == "backup-health/2"
     assert not (local_root / "receipts" / "last-success.json").exists()
 
@@ -199,9 +206,8 @@ def test_alarms_v2_migration_per_domain_ack_and_no_alarm_json_writer(tmp_path):
     cat, _home, local_root, _state, dec_dir = _make_multi_tier_env(tmp_path)
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
     sd = _FakeSystemd()
-    ports = engine.BackupPorts(sd, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t0))
-    engine.run_tier(cat, "daily", ports)
-    engine.run_tier(cat, "1h", engine.BackupPorts(sd, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t0 + timedelta(minutes=2))))
+    assert engine.run_tier(cat, "daily", _no_due_ports(sd, t0))[0] == 0
+    assert engine.run_tier(cat, "1h", _no_due_ports(sd, t0 + timedelta(minutes=2)))[0] == 0
 
     # Drop legacy ALARM.json for ladder + latch a v2 alarm on nodes -> one-time migration renames ALARM.json and writes alarms.json!
     legacy = local_root / "receipts" / "ALARM.json"
@@ -241,8 +247,8 @@ def test_degraded_revelation_from_run_1_ignore_exit_and_unit_failure(tmp_path):
     cat, home, local_root, _state, dec_dir = _make_multi_tier_env(tmp_path)
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
     sd_ok = _FakeSystemd()
-    engine.run_tier(cat, "daily", engine.BackupPorts(sd_ok, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t0)))
-    engine.run_tier(cat, "1h", engine.BackupPorts(sd_ok, vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(t0 + timedelta(minutes=1))))
+    assert engine.run_tier(cat, "daily", _no_due_ports(sd_ok, t0))[0] == 0
+    assert engine.run_tier(cat, "1h", _no_due_ports(sd_ok, t0 + timedelta(minutes=1)))[0] == 0
 
     bad_path = str(home / ".config" / "opencode" / "flaky.sqlite3")
     notice = ItemNotice(
@@ -295,3 +301,33 @@ def test_degraded_revelation_from_run_1_ignore_exit_and_unit_failure(tmp_path):
 
     # render_unaccounted sanity check.
     assert "no unaccounted entries" in render_unaccounted([])
+
+
+def test_health_subprocesses_carry_no_unapproved_timeout(monkeypatch):
+    """WO-4: DefaultSystemdPort.unit_states and _tool_commit invoke subprocess.run without timeout=."""
+    import subprocess
+    from backup import health
+
+    seen: list[dict] = []
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(argv, **kwargs):
+        seen.append({"argv": list(argv), "kwargs": dict(kwargs)})
+        done = _Done()
+        if kwargs.get("text"):
+            done.stdout = "abc1234\n"  # type: ignore[assignment]
+            done.stderr = ""  # type: ignore[assignment]
+        return done
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    port = health.DefaultSystemdPort()
+    port.unit_states(["wsl-backup-15m.service"])
+    commit = health._tool_commit()
+    assert commit == "abc1234"
+    assert len(seen) == 2
+    for call in seen:
+        assert "timeout" not in call["kwargs"]

@@ -13,12 +13,11 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import sys
 
 ROOTS_CONFIG = Path(__file__).resolve().parents[2] / 'config' / 'claude-headless-root-search.json'
-ROOTS_ENV = 'ROOT_SEARCH_GUARD_ROOTS'
 """The setting: extra root folders (each with every ancestor), `{"extra_roots": [...]}` in ROOTS_CONFIG beside
-the host's other settings, or the environment variable (os.pathsep-separated; set, even empty, it wins). Empty
-by default (docs/root-search-guard.md)."""
+the host's other tracked settings. Empty by default."""
 REPOSITORY_PROBES = 3  # a folder of repositories: one of its first three non-hidden subfolders holds .git
 NOT_LISTED = {'tmp', 'node_modules', '__pycache__'}
 LISTED_MAX = 20
@@ -941,7 +940,7 @@ def shell_start(tool_name, tool_input, cwd, shell_cwd, env):
 #   id=opc@root_search.judge,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The root-search guard: refuses a Bash/Grep/Glob (or OpenCode shell/grep/glob) call that walks a whole tree from a repository root or above, or searches a folder above repositories (configured roots, $HOME, a folder of repositories; docs/root-search-guard.md); Glob counts as ignore-aware only when the session's settings make it honour .gitignore; chained shell is split quote-aware and walked tracking cd from the known starting folder; any doubt allows.,
+#   comment=Refuses only a judged root search across Bash/Grep/Glob and OpenCode equivalents. Syntactic doubt allows silently; a tracked-config or runtime failure emits one loud notice and allows the call without fallback roots or retry.,
 # ]
 def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None, glob_honours_gitignore=False):
     """A Refusal when this call is a root search (docs/root-search-guard.md), else None.
@@ -951,7 +950,7 @@ def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None, glob_honours_git
     Bash command starts in, when known (None: unknown, so a relative operand before an absolute
     ``cd`` is never judged). ``glob_honours_gitignore``: the session's settings make Claude Code's Glob
     honour .gitignore (CLAUDE_CODE_GLOB_NO_IGNORE=false); otherwise Glob walks ignored folders and is a
-    whole-tree walk. Never raises: any doubt or error allows the call."""
+    whole-tree walk. Syntactic doubt allows silently; config/runtime errors are reported once and allow the call."""
     try:
         env = env or default_env()
         if not isinstance(tool_input, dict):
@@ -978,7 +977,9 @@ def judge(tool_name, tool_input, cwd, env=None, shell_cwd=None, glob_honours_git
         if refusal:
             refusal.message = message(refusal, env)
         return refusal
-    except Exception:
+    except Exception as error:
+        print(f'WARNING: root-search guard could not judge this tool call '
+              f'({type(error).__name__}: {error}). Allowing the call.', file=sys.stderr)
         return None
 
 
@@ -989,18 +990,16 @@ _ENV = None
 #   id=opc@root_search.configured_roots,
 #   slice_labels=opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=The root-search guard's one setting: extra root folders from ROOT_SEARCH_GUARD_ROOTS when set, else startup-pinned config/claude-headless-root-search.json, else none; read once per host process into the _ENV singleton to avoid I/O on the host asyncio loop.,
+#   comment=The single extra-roots reader: tracked config or an explicit test path, with unreadable or malformed data raised to judge for one visible report and allowance. No fallback root list; default_env caches only a successful read.,
 # ]
-def configured_roots(environ=os.environ, config=ROOTS_CONFIG):
-    """The setting's extra roots: the environment variable when set, else the config file, else none. An
-    unreadable or malformed file gives none (fewer roots only ever means fewer refusals)."""
-    if ROOTS_ENV in environ:
-        return [root for root in environ[ROOTS_ENV].split(os.pathsep) if root]
-    try:
-        roots = json.loads(Path(config).read_text(encoding='utf-8')).get('extra_roots')
-    except (OSError, ValueError, AttributeError):
-        return []
-    return [root for root in roots if isinstance(root, str)] if isinstance(roots, list) else []
+def configured_roots(config=None):
+    """Read tracked extra roots, or an explicit test config; raise instead of inventing roots."""
+    path = ROOTS_CONFIG if config is None else Path(config)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if (not isinstance(data, dict) or not isinstance(data.get('extra_roots'), list)
+            or not all(isinstance(root, str) for root in data['extra_roots'])):
+        raise ValueError(f'{path}: extra_roots must be a list of strings')
+    return data['extra_roots']
 
 
 def default_env():

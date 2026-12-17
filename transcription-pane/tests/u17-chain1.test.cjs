@@ -29,6 +29,7 @@ function documentStub(){
 }
 function context(fetch,doc){
   const box=vm.createContext({document:doc,console,URLSearchParams,TextEncoder,fetch,Promise,JSON,Object,Map,Set,Date,Number,String,Math,Array,encodeURIComponent,
+    opcAppMetadata:require('./_app_metadata_fixture.cjs').metadataApi(),
     setTimeout(){return 2;},clearTimeout(){},setInterval(){return 1;}});
   box.globalThis=box;
   box.window=box;
@@ -65,54 +66,6 @@ function loadSaved({failUncached=false}={}){
   history.state.cursor=0;
   return {doc,posts,saved,history};
 }
-
-test('W1a cold save keeps an existing saved note',async()=>{
-  const {doc,posts,saved,history}=loadSaved();
-  await settle();
-  assert.equal(saved.available,false);
-  assert.equal(saved.status(),'unavailable');
-  const item=doc.getElementById('g-menu-save');
-  assert.equal(item.hidden,false,'⋯ Save this view stays present');
-  assert.equal(doc.getElementById('g-menu-save-label').textContent,'Save this view');
-  const ok=await history.saved.save();
-  assert.equal(ok,true);
-  assert.equal(posts.length,1);
-  assert.equal(posts[0].set[VIEW].whole,true);
-  assert.equal(posts[0].set[VIEW].note,NOTE,'a whole write must not drop the saved note');
-});
-
-test('W1b cold card star does not replace an existing saved copy',async()=>{
-  const {posts,saved,history}=loadSaved();
-  await settle();
-  assert.equal(saved.available,false);
-  const ok=await history.saved.star(ROOT);
-  assert.equal(ok,true);
-  assert.equal(posts.length,0,'a card ★ on a root that is already saved does not replace it');
-  assert.equal(saved.get(VIEW).note,NOTE);
-});
-
-test('W1 saved panel says unavailable, not none',async()=>{
-  const {doc,saved,history}=loadSaved();
-  await settle();
-  assert.equal(saved.status(),'unavailable');
-  history.saved.show('saved');
-  doc.getElementById('g-roots-panel').hidden=false;
-  history.paint();
-  const line=doc.getElementById('g-roots-status').textContent;
-  assert.doesNotMatch(line,/No saved views yet/);
-  assert.match(line,/unavailable/);
-  for(const id of ['saved-open','menu-saved','empty-saved'])assert.equal(doc.getElementById('g-'+id).hidden,false,id+' stays present');
-});
-
-test('W1 a failed recovery read still saves, with no refusal',async()=>{
-  const {posts,history}=loadSaved({failUncached:true});
-  await settle();
-  const ok=await history.saved.save();
-  assert.equal(ok,true);
-  assert.equal(posts.length,1);
-  assert.equal(posts[0].set[VIEW].whole,true);
-  assert.equal(posts[0].set[VIEW].note,'');
-});
 
 test('W1c a failed first view-roots read is unavailable, then a later poll shows the list',async()=>{
   let release;const gate=new Promise(done=>{release=done;});

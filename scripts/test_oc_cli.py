@@ -65,52 +65,6 @@ program_interface:
 """
 
 
-class RegistryBlock(unittest.TestCase):
-    def test_locates_existing_list_and_row_indent(self):
-        to_replace, indent, existing = oc_launch._sessions_block(ROOT_NOTE)
-        self.assertTrue(to_replace.startswith("  sessions:"))
-        self.assertTrue(to_replace.rstrip().endswith('briefs: ["[ap:SBDNUT]"]'))
-        self.assertEqual(indent, "    ")
-        self.assertIn("- number: 1", existing)
-        self.assertEqual(ROOT_NOTE.count(to_replace), 1)   # the note_search must be unique
-
-    def test_empty_list(self):
-        to_replace, indent, existing = oc_launch._sessions_block(EMPTY_NOTE)
-        self.assertEqual(to_replace, "  sessions: []")
-        self.assertEqual(indent, "    ")
-        self.assertEqual(existing, "")
-
-    def test_row_is_canonical_shape_in_order(self):
-        row = oc_launch.compose_row(2, "resume", False, "[ap:BECYMO]", ["[ap:X]", "[ap:Y]"], "    ")
-        keys = [ln.strip().split(":")[0].lstrip("- ") for ln in row.splitlines()]
-        self.assertEqual(keys, ["number", "opencode_session_id", "entry_action", "human_present",
-                                "authority", "state", "report", "briefs"])
-        self.assertIn("state: registered", row)
-        self.assertIn('briefs: ["[ap:X]", "[ap:Y]"]', row)
-        self.assertIn("opencode_session_id: null", row)
-
-    def test_appended_note_parses_with_two_rows(self):
-        to_replace, indent, _ = oc_launch._sessions_block(ROOT_NOTE)
-        row = oc_launch.compose_row(2, "resume", True, "[ap:BECYMO]", ["[ap:SBDNUT]"], indent)
-        note = ROOT_NOTE.replace(to_replace, to_replace + "\n" + row.rstrip("\n"))
-        _, rows = oc_common.registry_from_note(note)
-        self.assertEqual([r["number"] for r in rows], [1, 2])
-        self.assertEqual(rows[1]["state"], "registered")
-        self.assertIsNone(rows[1]["opencode_session_id"])
-        self.assertTrue(rows[1]["human_present"])
-        # the bind search string targets OUR row only
-        bind = f"- number: 2\n{indent}  opencode_session_id: null"
-        self.assertEqual(note.count(bind), 1)
-
-    def test_empty_note_gains_first_row(self):
-        to_replace, indent, existing = oc_launch._sessions_block(EMPTY_NOTE)
-        row = oc_launch.compose_row(1, "seeded", False, "[ap:A]", [], indent)
-        note = EMPTY_NOTE.replace(to_replace, "  sessions:\n" + row.rstrip("\n"))
-        _, rows = oc_common.registry_from_note(note)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["briefs"], [])
-
-
 class Ignition(unittest.TestCase):
     def test_seeded_one_brief(self):
         s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"])
@@ -125,34 +79,6 @@ class Ignition(unittest.TestCase):
         s = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
         self.assertTrue(s.endswith("human_present: false."))
 
-    def test_claude_model_stamps_family_and_harness(self):
-        s = oc_launch.compose_ignition("[ap:PROG]", True, 2, False, [],
-                                       "anthropic/claude-opus-5-5", "xhigh")
-        self.assertTrue(s.endswith(
-            " Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code."))
-        self.assertIn("Resuming from [ap:PROG]. Registry session number 002. human_present: false.", s)
-
-    def test_gpt_model_stamps_family_and_opencode(self):
-        s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"],
-                                       "openai/gpt-6.1-sol", "xhigh")
-        self.assertEqual(
-            s,
-            "You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. "
-            "Seeded program at [ap:PROG]. Registry session number 001. human_present: false. "
-            "Brief: [ap:X]. Your model: GPT (openai/gpt-6.1-sol, xhigh); harness: OpenCode.")
-
-    def test_unknown_model_stamps_nothing(self):
-        plain = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
-        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], "acme/not-a-model", "high"), plain)
-        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], "", "high"), plain)
-        self.assertEqual(oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [], None, None), plain)
-
-    def test_no_variant_omits_the_level(self):
-        s = oc_launch.compose_ignition("[ap:PROG]", True, 12, False, [], "openai/gpt-6.1-sol", None)
-        self.assertTrue(s.endswith(" Your model: GPT (openai/gpt-6.1-sol); harness: OpenCode."))
-        self.assertNotIn(", );", s)
-
-
 class Steer(unittest.TestCase):
     def test_single_line(self):
         self.assertEqual(oc_steer.compose("Do X.", True, "028"), "Dan rules: Do X. (relayed by Manager-Session-028)")
@@ -161,85 +87,6 @@ class Steer(unittest.TestCase):
         s = oc_steer.compose("a\nb", False, "029")
         self.assertTrue(s.startswith("Dan writes: a\nb"))
         self.assertTrue(s.endswith("\n\n(relayed by Manager-Session-029)"))
-
-
-class PreflightJobSeed(unittest.TestCase):
-    """The real preflight run with offline server, Workflowy and prior-session boundaries."""
-
-    def report(self, *, authority=None, registry_authority="Dan said go.", policy="  working_directory: /code\n"):
-        resolved = []
-        root = ROOT_NOTE.replace('authority: "[ap:BECYMO]"', f"authority: {json.dumps(registry_authority)}")
-        root = root.replace('briefs: ["[ap:SBDNUT]"]', "briefs: []")
-        sc = "```yaml\npolicy:\n" + policy + "```\n"
-
-        class WF:
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def call(self, family, verb, params):
-                assert (family, verb) == ("system", "broker.status")
-                return '{"success": true, "endpoints": []}'
-            async def read_note(self, handle):
-                return ("root", root) if handle == "[ap:PROG01]" else ("policy", sc)
-
-        async def resolve(wf, handle):
-            resolved.append(handle)
-            return (handle != "[ap:MISSING]", "offline fixture")
-
-        async def prior(*args, **kwargs):
-            pass
-
-        def request(method, path, **kwargs):
-            assert method == "GET"
-            return (200, {"version": "fixture", "pid": 1}) if path == "/api/info" else (
-                200, [{"name": "workflowy", "status": {"status": "connected"}}])
-
-        args = argparse.Namespace(
-            program="[ap:PROG01]", model="openai/gpt-6.1-sol", variant="high", tabs=None, no_workflowy=False,
-            no_estates=True, estates=None, no_worker_clauses=True, worker_clauses=None, no_conductor_clauses=True,
-            conductor_clauses=None, no_attachments=True, attachments=None, no_seats=True, no_probe_modes=True,
-            brief=[], authority=authority)
-        out = io.StringIO()
-        with patch.object(oc_preflight, "Workflowy", WF), patch.object(oc_preflight, "resolve_handle", resolve), \
-             patch.object(oc_preflight, "oc_request", request), patch.object(oc_preflight, "oc_sessions", return_value=[]), \
-             patch.object(oc_preflight, "oc_status", return_value=(True, {})), \
-             patch.object(oc_preflight, "prior_session", prior), contextlib.redirect_stdout(out):
-            code = asyncio.run(oc_preflight.run(args))
-        return code, out.getvalue(), resolved
-
-    def test_authority_words_from_flags_or_registry_are_notes_never_resolved(self):
-        for authority in ("Dan, Manager-Session-335: go.", 'Dan said "use [ap:AUTH01] as context".'):
-            for cli in (False, True):
-                with self.subTest(authority=authority, cli=cli):
-                    code, out, resolved = self.report(authority=authority if cli else None, registry_authority=authority)
-                    self.assertEqual(code, 0, out)
-                    self.assertIn("authority is quoted words, not a handle: not resolved", out)
-                    self.assertEqual(resolved, ["[ap:AGWJPZ]"])
-
-    def test_authority_handles_from_flags_or_registry_are_still_resolved(self):
-        for authority in ("[ap:AUTH01]", "a1b2c3d4", "a1b2c3d4-1234-1234-1234-123456789abc"):
-            for cli in (False, True):
-                with self.subTest(authority=authority, cli=cli):
-                    code, out, resolved = self.report(authority=authority if cli else None, registry_authority=authority)
-                    self.assertEqual(code, 0, out)
-                    self.assertEqual(resolved, ["[ap:AGWJPZ]", authority])
-                    self.assertNotIn("not a handle", out)
-        code, out, resolved = self.report(authority="[ap:MISSING]")
-        self.assertEqual(code, 1)
-        self.assertIn("❌ authority [ap:MISSING] resolves", out)
-
-    def test_code_policy_with_tests_absent_gets_one_note_not_a_failure(self):
-        code, out, _ = self.report()
-        self.assertEqual(code, 0, out)
-        self.assertEqual(out.count("tests absent: a code program needs tests; prose work writes tests: null"), 1)
-
-    def test_explicit_tests_null_and_policies_without_a_directory_get_no_tests_note(self):
-        for policy in ("  working_directory: /code\n  tests: null\n",
-                       "  working_directory: /code\n  tests: {protocol: '[ap:TEST01]'}\n",
-                       "  profile: minimal\n", "  working_directory: null\n"):
-            with self.subTest(policy=policy):
-                code, out, _ = self.report(policy=policy)
-                self.assertEqual(code, 0, out)
-                self.assertNotIn("tests absent:", out)
 
 
 class Preflight(unittest.TestCase):
@@ -595,52 +442,7 @@ class Common(unittest.TestCase):
                                                     "[ap:NAME01]"), "word-with-en–dash—inside")
         self.assertEqual(oc_common.program_short_name("[ap:NAME01] 🧰 #prog-root", "[ap:NAME01]"), "NAME01")
 
-    def test_conductor_now(self):
-        from engine.meta import rules
-        rows = rules.tenures([{"number": 1, "opencode_session_id": "a"}, {"number": 2, "opencode_session_id": "b"},
-                              {"number": 3, "opencode_session_id": None}])
-        self.assertEqual(rules.conductor_now(rows, lambda s: s in ("a", "b"))[0]["number"], 2)
-        self.assertIsNone(rules.conductor_now(rows, lambda s: s == "a")[0])   # never an older row (R9 amended)
-        self.assertIsNone(rules.conductor_now(rows, lambda s: False)[0])
-
-    def test_pick_workers(self):
-        sessions = [
-            {"id": "c", "time": {"updated": 1}},
-            {"id": "w1", "parentID": "c", "time": {"updated": 10}},
-            {"id": "w2", "parentID": "c", "time": {"updated": 20}},
-            {"id": "w3", "parentID": "c", "time": {"updated": 30}},
-        ]
-        status = {"w1": "busy"}
-        self.assertEqual([w["id"] for w in oc_common.pick_workers("c", sessions, "current", status)], ["w1"])   # busy beats newest
-        self.assertEqual([w["id"] for w in oc_common.pick_workers("c", sessions, "current", {})], ["w3"])
-        self.assertEqual([w["id"] for w in oc_common.pick_workers("c", sessions, "2", {})], ["w3", "w2"])
-        self.assertEqual(len(oc_common.pick_workers("c", sessions, "all", {})), 3)
-
-    def test_resolve_sid_prefix(self):
-        sessions = [{"id": "ses_abc123"}, {"id": "ses_abd999"}]
-        self.assertEqual(oc_common.resolve_sid_prefix("ses_abc123", sessions)["id"], "ses_abc123")
-        with self.assertRaises(SystemExit):
-            oc_common.resolve_sid_prefix("ses_abc", sessions)
-        with self.assertRaises(SystemExit):
-            oc_common.resolve_sid_prefix("ses_ab", sessions)
-        with self.assertRaises(SystemExit):
-            oc_common.resolve_sid_prefix("ses_zzz", sessions)
-
-
 class Peek(unittest.TestCase):
-    def test_part_kinds_and_first_words(self):
-        pieces = [{"type": "reasoning", "text": "  thinking  hard\n"},
-                  {"type": "tool", "name": "shell",
-                   "state": {"input": {"command": "ls"}, "content": [{"type": "text", "text": "x"}]}},
-                  {"type": "text", "text": "Hello   world"}]
-        self.assertEqual(oc_peek.part_kinds(pieces), ["thinking", "tool:shell", "text"])
-        self.assertEqual(oc_peek.first_words(pieces), "Hello world")
-        self.assertEqual(oc_peek.tool_io(pieces[1]), ("?", '{\n "command": "ls"\n}', "x"))
-        # every non-assistant message is one piece: a user message's text, an idle marker's outcome
-        self.assertEqual(oc_peek.part_kinds(oc_peek.items({"type": "user", "text": "go"})), ["text"])
-        idle = {"id": "msg_1", "type": "idle", "time": {"created": 1}, "outcome": "succeeded"}
-        self.assertEqual(oc_peek.items(idle), [{"type": "idle", "text": '{"outcome": "succeeded"}'}])
-
     def test_parse_since(self):
         self.assertEqual(oc_peek.parse_since("10m"), 600)
         self.assertEqual(oc_peek.parse_since("2h"), 7200)
@@ -708,100 +510,10 @@ class ManagerSessionStamp(unittest.TestCase):
         return verdict, eff, buf.getvalue(), saved
 
     # the sub-session guard (Manager-Session-086-a)
-    def test_guard_refuses_config_stamp_while_a_sub_session_is_live(self):
-        for caller in (None, True):   # not known, or a Manager conversation: still refused
-            with self.assertRaises(SystemExit) as cm:
-                self._run("086", oc_common.CONFIG_SOURCE, 86, live_subs=["086-a"], caller_manager=caller)
-            msg = str(cm.exception.code)
-            self.assertIn("--session 086\n", msg + "\n")
-            self.assertIn("re-run with --session 086-a", msg)
-
-    def test_guard_lets_a_non_manager_caller_through(self):
-        # a Conductor stopping its own worker while 260-a is open (Manager-Session-260): no refusal, nothing printed
-        verdict, eff, out, _ = self._run("086", oc_common.CONFIG_SOURCE, 86, live_subs=["086-a"], caller_manager=False)
-        self.assertEqual((verdict, eff, out), ("ok", "086", ""))
-
-    def test_caller_is_manager_reads_the_caller_from_its_own_session_id(self):
-        import asyncio
-        import oc_doorbell
-        import oc_managers
-        convs = {"cc-mgr": {"id": "cc-mgr", "numbers": ["086"]}}
-        orig_read, orig_rt = oc_managers.read_conversations, oc_doorbell.nearest_runtime
-        oc_doorbell.nearest_runtime = lambda env: "claude"
-        try:
-            oc_managers.read_conversations = lambda: (convs, {"claude": True, "opencode": True}, [])
-            self.assertIs(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-mgr"})), True)
-            self.assertIs(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-conductor"})), False)
-            self.assertIsNone(asyncio.run(oc_common.caller_is_manager({})))   # no session id: not known
-            oc_managers.read_conversations = lambda: (convs, {"claude": False, "opencode": True}, [])
-            self.assertIsNone(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-conductor"})))
-
-            def broken():
-                raise OSError("host down")
-            oc_managers.read_conversations = broken
-            self.assertIsNone(asyncio.run(oc_common.caller_is_manager({"CC_CONTEXT_EXECUTION_ID": "cc-conductor"})))
-        finally:
-            oc_managers.read_conversations, oc_doorbell.nearest_runtime = orig_read, orig_rt
-
-    def test_guard_lets_explicit_session_through(self):
-        for sid in ("086", "086-a"):
-            verdict, eff, _, _ = self._run(sid, "--session", 86, live_subs=["086-a"])
-            self.assertEqual((verdict, eff), ("ok", sid))
-
-    def test_guard_silent_when_no_sub_session_is_live(self):
-        verdict, eff, out, _ = self._run("086", oc_common.CONFIG_SOURCE, 86)
-        self.assertEqual((verdict, eff, out), ("ok", "086", ""))
-
-    def test_live_page_ids(self):
-        rows = [{"name": "[ap:Y4S0SM] 🟢 Sub-session 086-a · Residue + Board"},
-                {"name": "🔚 Sub-session 085-b · Residue + Board"},
-                {"name": "🟢 Sub-session 084-c · x", "completed": True},
-                {"name": "something else"}]
-        self.assertEqual(oc_common.live_page_ids(rows), ["086-a"])
-
     def test_newest_index_ignores_non_session_rows(self):
         self.assertEqual(oc_common.newest_session_index(self.ROOT_NAMES), 55)
         self.assertIsNone(oc_common.newest_session_index(["ARCHIVES", "[ap:X] 📌 RESIDUE"]))
         self.assertEqual(oc_common.newest_session_index(["[ap:ABC123] Manager-Session-101"]), 101)
-
-    def test_match_passes_silently(self):
-        verdict, eff, out, _ = self._run("055", oc_common.CONFIG_SOURCE, 55)
-        self.assertEqual((verdict, eff, out), ("ok", "055", ""))
-
-    def test_stale_config_is_synced_not_refused(self):
-        verdict, eff, out, saved = self._run("054", oc_common.CONFIG_SOURCE, 55,
-                                             config={"manager_session": "054", "other": 1})
-        self.assertEqual((verdict, eff), ("stale", "055"))
-        self.assertEqual(saved, {"manager_session": "055", "other": 1})   # rewritten; other keys kept
-        self.assertIn("054", out)
-        self.assertIn("acting as Manager-Session-055", out)
-        self.assertNotIn("REFUSED", out)
-
-    def test_config_ahead_of_newest_dock_is_synced_down(self):
-        verdict, eff, _, saved = self._run("058", oc_common.CONFIG_SOURCE, 55, config={"manager_session": "058"})
-        self.assertEqual((verdict, eff, saved["manager_session"]), ("stale", "055", "055"))
-
-    def test_explicit_override_warns_and_writes_nothing(self):
-        verdict, eff, out, saved = self._run("053", "--session", 55)
-        self.assertEqual((verdict, eff), ("override", "053"))
-        self.assertIn("explicit --session", out)
-        self.assertNotIn("manager_session", saved)
-
-    def test_no_session_docks_is_unchecked(self):
-        verdict, eff, out, _ = self._run("054", oc_common.CONFIG_SOURCE, None)
-        self.assertEqual((verdict, eff), ("unchecked", "054"))
-        self.assertIn("not checked", out)
-
-    def test_unreachable_daemon_is_unchecked_not_fatal(self):
-        verdict, eff, out, _ = self._run("054", oc_common.CONFIG_SOURCE, RuntimeError("connection refused"))
-        self.assertEqual((verdict, eff), ("unchecked", "054"))
-        self.assertIn("unreadable", out)
-
-    def test_steer_reports_the_source(self):
-        import argparse
-        ns = argparse.Namespace(session="55", remember=False)
-        self.assertEqual(oc_steer.manager_session_and_source(ns), ("055", "--session"))
-
 
 class SeatBaseIdentity(unittest.TestCase):
     """oc_seat.py (Manager-Sessions 066–069): a seat base is a HANDLE the conductor holds, hashed from the exact snapshot
@@ -820,27 +532,6 @@ class SeatBaseIdentity(unittest.TestCase):
             p = patch.object(oc_seat, name, side_effect=fake, create=True)
             p.start()
             self.addCleanup(p.stop)
-
-    def test_fork_refuses_while_another_seat_on_the_socket_is_busy(self):
-        """Manager-Session-110 ([ap:V0616D]): a second seat on a busy socket races the first in one worktree."""
-        S = self.S
-        ns = argparse.Namespace(base="sb-h", socket="[ap:TASK01]", parent_seat=None, title=None, no_wait=True,
-                                timeout=1, force=False)
-        busy = [{"id": "ses_first", "title": "[ap:P]-002 ▸ seat · [ap:TASK01]"}]
-        with patch.object(S, "busy_seats_on_socket", return_value=(True, busy)), \
-             patch.object(S, "fork_session") as fork:
-            with self.assertRaises(SystemExit) as e:
-                S.cmd_fork(ns)
-        fork.assert_not_called()
-        self.assertIn("ses_first", str(e.exception))
-
-    def test_handle_is_the_hash_of_the_snapshot_and_agent(self):
-        h = self.S.base_id("snapshot text", "opus55", "m")
-        self.assertTrue(h.startswith("sb-"))
-        self.assertEqual(h, self.S.base_id("snapshot text", "opus55", "m"))
-        self.assertNotEqual(h, self.S.base_id("snapshot text.", "opus55", "m"))      # any byte of the snapshot
-        self.assertNotEqual(h, self.S.base_id("snapshot text", "fable51", "m"))
-        self.assertNotEqual(h, self.S.base_id("snapshot text", "opus55", "m2"))
 
     def test_manifest_map_first_skyview_named_retired_lines_loud(self):
         import oc_pack as P
@@ -884,210 +575,10 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertEqual(wf.calls, [("beacon", "snippet", {"source_handle": "foo"})])
         self.assertTrue(out[0][2].startswith("[snippet: E:\\r\\a.py | lines 1-2"))
 
-    def test_a_seat_base_requires_a_map(self):
-        with self.assertRaisesRegex(SystemExit, "SNAPSHOT MAP"):
-            self.S.canon_manifest({"maps": [], "skyview": None, "items": [("symbol", "foo", "")]}, "manifest [ap:M]")
-        maps, sky, note, lines = self.S.canon_manifest(
-            {"maps": ["[ap:map001]"], "skyview": "[ap:sky001]", "skyview_note": "n", "items": [("symbol", "foo", "")]}, "m")
-        self.assertEqual((maps, sky, note, lines), (["[ap:MAP001]"], "[ap:SKY001]", "n", [("symbol foo", "")]))
-        with self.assertRaisesRegex(SystemExit, "more than once"):
-            self.S.canon_manifest({"maps": ["[ap:M00001]", "[ap:m00001]"], "items": []}, "m")
-
-    def test_json_forms_key_and_tag_order(self):
-        x = self.S.canon_item("estate", '{"root": "[ap:r00t01]", "tags": ["b", "a"]}')
-        y = self.S.canon_item("estate", '{"tags": ["a", "b"], "root": "[ap:R00T01]"}')
-        self.assertEqual(x, y)
-        self.assertEqual(self.S.canon_item("ap", "3E2CEA40-DE8C-4AE8-BB91-6FAF9FED61B9"),
-                         "ap 3e2cea40-de8c-4ae8-bb91-6faf9fed61b9")
-        self.assertNotEqual(self.S.canon_item("dock", "[ap:X1]"), self.S.canon_item("dock", "[ap:X1] descend"))
-
-    def test_076_flags_survive_canonicalization(self):
-        # Manager-Session-107: the canonical line is what gets rendered, so `headings` / `subtree` must survive it
-        # (an estate JSON form + headings used to crash json.loads; ap/dock flags used to be dropped silently).
-        c = self.S.canon_item
-        self.assertEqual(c("estate", '{"tags": ["b", "a"], "root": "[ap:r00t01]"} headings'),
-                         'estate {"root":"[ap:R00T01]","tags":["a","b"]} headings')
-        self.assertEqual(c("estate", "[ap:e00001] headings"), "estate [ap:E00001] headings")
-        self.assertNotEqual(c("estate", "[ap:E00001]"), c("estate", "[ap:E00001] headings"))
-        self.assertEqual(c("ap", "[ap:p00001] headings subtree"), "ap [ap:P00001] subtree headings")
-        self.assertEqual(c("ap", "[ap:p00001] SUBTREE"), "ap [ap:P00001] subtree")
-        self.assertEqual(c("dock", "[ap:d00001] headings descend"), "dock [ap:D00001] descend headings")
-        with self.assertRaises(ValueError):
-            c("dock", "[ap:D00001] sideways")
-        for line in ('estate {"dock":"[ap:D00001]"} headings', "ap [ap:P00001] subtree headings",
-                     "dock [ap:D00001] descend headings"):
-            k, a = self.S.split_item(line)
-            self.assertEqual(c(k, a), line)                     # idempotent: canonical in, canonical out
-
-    def test_unknown_kind_is_loud(self):
-        with self.assertRaises(ValueError):
-            self.S.canon_item("tab", "Load GLIMPSE")
-
-    def test_opening_line_names_no_clause_and_points_at_the_map(self):
-        t = self.S.seat_base_opening("lead")
-        self.assertIn("SNAPSHOT MAP", t)
-        self.assertIn("LEAD SEATS", t)
-        self.assertNotIn("[ap:", t)
-        self.assertIn("HELPER SEATS", self.S.seat_base_opening("helper"))
-
-    def test_the_one_fork_message_is_the_ordinary_worker_prompt(self):
-        p = self.S.seat_prompt(sid="ses_x", base="sb-1", role="lead", program="[ap:P]", socket="[ap:SOCK01]")
-        self.assertIn("LEAD SEAT", p)
-        self.assertTrue(p.endswith("Read [ap:6EKDRI], then read [ap:SOCK01] and follow it exactly."))
-        h = self.S.seat_prompt(sid="ses_h", base="sb-2", role="helper", program="[ap:P]", socket="[ap:H1]")
-        self.assertIn("HELPER", h)
-        self.assertTrue(h.endswith("Read [ap:6EKDRI], then read [ap:H1] and follow it exactly."))
-        self.assertEqual(re.findall(r"\[ap:([A-Z0-9]{6})\]", h.replace("[ap:P]", "")), ["6EKDRI"] + [])  # no other clause
-        from engine.meta.rules import session_socket        # the viewers read typed metadata only, never prompt prose
-        self.assertEqual(session_socket({}, p), (None, False))
-        self.assertEqual(session_socket({"metadata": {"socket": "[ap:SOCK01]"}}, p), ("[ap:SOCK01]", False))
-
-    def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
-        root = Path(self.S.__file__).resolve().parent
-        # oc_ask.py is the question tool now (`oc.sh ask`), not the removed seat-base ask: it is scanned, not absent.
-        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_pack.py", "oc_ask.py"):
-            text = (root / name).read_text(encoding="utf-8")
-            for handle in ("1ZGEO8", "FQBBE9", "GAU75C", "FUQ5BQ", "KL9T98", "GLAT7W", "H7FOFB"):
-                self.assertNotIn(handle, text, f"{name} names worker clause {handle}: the conductor chooses those")
-            self.assertNotIn("init-clauses", text, f"{name} still passes worker clauses on the command line")
-            self.assertIsNone(re.search(r"\blease|keeper|keepalive|KEEP_EVERY|IDLE_S|ensure_warm|TTL_BELIEF|warm_state|last_hit_at",
-                                        text), f"{name} still carries lease/keep-warm machinery")
-            self.assertIsNone(re.search(r"\b(load|save)_registry\b|\brecord_hit\b|\breg_lock\b|seatbase-", text),
-                              f"{name} still carries registry machinery")
-        # oc_registry now owns the program's Conductor rows, not the removed seat-base registry.
-        self.assertIn("Conductor registry", (root / "oc_registry.py").read_text(encoding="utf-8"))
-        for gone in ("oc_ask.sh", "oc_pack.sh", "oc_seatbases.py"):
-            self.assertFalse((root / gone).exists(), f"{gone} was removed")
-
     def _map_in(self, tmp):
         S = self.S
         return (patch.object(S, "PKG_DIR", Path(tmp)), patch.object(S, "MAP", Path(tmp) / "seatbases.json"),
                 patch.object(S, "MAP_LOCK", Path(tmp) / "seatbases.lock"))
-
-    def test_the_map_is_a_flat_handle_to_session_map_and_a_bad_file_is_loud(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
-            for cm in self._map_in(tmp):
-                st.enter_context(cm)
-            self.assertEqual(self.S.read_map(), {})
-            self.S.write_map({"sb-1": "ses_1"})
-            self.assertEqual(self.S.read_map(), {"sb-1": "ses_1"})
-            (Path(tmp) / "seatbases.json").write_text('{"sb-1": {"sid": "ses_1"}}', encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "flat"):
-                self.S.read_map()
-
-    def test_create_parks_once_reuses_a_live_base_and_every_input_changes_the_handle(self):
-        import tempfile
-        S = self.S
-
-        async def fake_render(items, wf=None):
-            return [(k, a, f"body of {a}", n) for k, a, n in [(it + ("",))[:3] for it in items]]
-
-        parked = []
-
-        def fake_warm(text, agent, model, **kw):
-            parked.append(kw["metadata"])
-            return f"ses_{len(parked)}", {}
-
-        alive = {"yes": True}
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
-            for cm in self._map_in(tmp):
-                st.enter_context(cm)
-            st.enter_context(patch.object(S, "render_items", fake_render))
-            st.enter_context(patch.object(S, "warm", fake_warm))
-            st.enter_context(patch.object(S, "session_of", lambda sid: {"id": sid} if sid and alive["yes"] else None))
-            st.enter_context(patch.object(S, "manager_session", lambda: "068"))
-            base = dict(program="[ap:P]", agent="opus55", model="p/m", role="lead", maps=["[ap:MAP001]"],
-                        skyview="[ap:SKY001]", skyview_note="", lines=[("ap [ap:R00001]", "the design")],
-                        label="x", conductor=None)
-            h1, sid1, new1 = S.create_base(**base)
-            h2, sid2, new2 = S.create_base(**base)
-            self.assertEqual((h2, sid2, new1, new2), (h1, sid1, True, False))   # byte-identical + alive: reused
-            self.assertEqual(len(parked), 1)
-            self.assertEqual(S.read_map(), {h1: sid1})                           # handle → session id, nothing else
-            self.assertEqual((parked[0]["kind"], parked[0]["role"], parked[0]["maps"], parked[0]["skyview"],
-                              parked[0]["seat_base"]), ("warm", "lead", "[ap:MAP001]", "[ap:SKY001]", h1))
-            alive["yes"] = False                                                  # its parked session is gone:
-            h3, sid3, new3 = S.create_base(**base)                                # parked again, same handle
-            self.assertEqual((h3, new3, len(parked)), (h1, True, 2))
-            self.assertEqual(S.read_map(), {h1: sid3})
-            alive["yes"] = True
-            variants = [dict(maps=["[ap:MAP002]"]), dict(skyview=None), dict(skyview_note="read me"),
-                        dict(lines=[("ap [ap:R00001]", "another note")]), dict(label="y"), dict(role="helper"),
-                        dict(agent="fable51"), dict(model="p/m2"), dict(variant="max")]
-            handles = {h1}
-            for v in variants:
-                h, _, new = S.create_base(**{**base, **v})
-                self.assertTrue(new)
-                self.assertNotIn(h, handles, f"changing {v} did not change the handle")
-                handles.add(h)
-            self.assertEqual(len(S.read_map()), 1 + len(variants))
-
-    def test_fork_refuses_unknown_or_gone_handles_and_never_forks(self):
-        import tempfile
-        S = self.S
-        ns = argparse.Namespace(base="sb-gone", socket="[ap:S]", parent_seat=None, title=None, no_wait=True, timeout=1)
-        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
-            for cm in self._map_in(tmp):
-                st.enter_context(cm)
-            fork = st.enter_context(patch.object(S, "fork_session"))
-            st.enter_context(patch.object(S, "session_of", lambda sid: None))
-            with self.assertRaisesRegex(SystemExit, "Create a new one"):
-                S.cmd_fork(ns)                                   # not in the map
-            S.write_map({"sb-gone": "ses_gone"})
-            with self.assertRaisesRegex(SystemExit, "Create a new one"):
-                S.cmd_fork(ns)                                   # in the map, parked session gone
-        fork.assert_not_called()
-
-    def test_fork_stamps_the_seat_and_sends_one_message_naming_the_socket(self):
-        import time as _t
-        S = self.S
-        parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
-                  "metadata": {"kind": "warm", "role": "helper", "agent": "ds41-flash", "model": "p/m",
-                               "program": "[ap:P]", "maps": "[ap:MAP001]"}}
-        ns = argparse.Namespace(base="sb-h", socket="[ap:TASK01]", parent_seat="ses_lead", title=None, no_wait=True,
-                                timeout=1)
-        with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
-             patch.object(S, "manager_session", return_value="068"), \
-             patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send") as send, patch.object(S, "set_model") as setm:
-            self.assertEqual(S.cmd_fork(ns), 0)
-        meta = fork.call_args.kwargs["metadata"]
-        self.assertEqual((meta["kind"], meta["seat_base"], meta["warm_sid"], meta["socket"], meta["parent_seat"]),
-                         ("helper", "sb-h", "ses_w", "[ap:TASK01]", "ses_lead"))
-        self.assertEqual(fork.call_args.args[0], "ses_w")
-        sid, prompt = send.call_args.args
-        self.assertEqual(sid, "ses_f")
-        self.assertTrue(prompt.endswith("Read [ap:6EKDRI], then read [ap:TASK01] and follow it exactly."))
-        setm.assert_not_called()                                     # the fork runs on the base's model as copied
-
-    def test_thinking_level_rides_the_base_into_every_fork(self):
-        """Manager-Session-089-a: the level is part of the base's model, which every fork copies; --variant switches that
-        one fork's model."""
-        import time as _t
-        S = self.S
-        parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
-                  "metadata": {"kind": "warm", "role": "lead", "agent": "sol61", "model": "openai/gpt-6.1-sol",
-                               "variant": "max", "program": "[ap:P]", "maps": "[ap:MAP001]"}}
-        for override, expect in ((None, "max"), ("xhigh", "xhigh")):
-            ns = argparse.Namespace(base="sb-v", socket="[ap:TASK01]", parent_seat=None, title=None, no_wait=True,
-                                    timeout=1, variant=override)
-            with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
-                 patch.object(S, "manager_session", return_value="089-a"), \
-                 patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send") as send, patch.object(S, "set_model") as setm:
-                self.assertEqual(S.cmd_fork(ns), 0)
-            self.assertEqual(fork.call_args.kwargs["metadata"]["variant"], expect)
-            if override:
-                setm.assert_called_once_with("ses_f", {"providerID": "openai", "id": "gpt-6.1-sol", "variant": override})
-            else:
-                setm.assert_not_called()
-            self.assertEqual(send.call_args.args[0], "ses_f")
-
-    def test_base_handle_unchanged_without_variant_and_distinct_with_one(self):
-        S = self.S
-        plain = S.base_id("snap", "sol61", "openai/gpt-6.1-sol")
-        self.assertEqual(plain, S.base_id("snap", "sol61", "openai/gpt-6.1-sol", None))
-        self.assertNotEqual(plain, S.base_id("snap", "sol61", "openai/gpt-6.1-sol", "max"))
-
 
 class SessionsView(unittest.TestCase):
     """oc_sessions.py ([ap:HXRRRB]): the title grammar and the unattributed name grouping."""
@@ -1097,12 +588,6 @@ class SessionsView(unittest.TestCase):
         # L5 removed title-based Conductor/seat classification; typed metadata and registry rows govern.
         self.assertFalse(hasattr(S, "CONDUCTOR_TITLE_RE"))
         self.assertFalse(hasattr(S, "SEAT_TITLE_RE"))
-
-    def test_helper_result_is_the_result_section(self):
-        import oc_sessions as S
-        note = "```yaml\ndispatch:\n  role: HELPER\n```\n\n## Task\n\nWrite a joke.\n\n## Result\n\nDone. A joke.\n"
-        self.assertEqual(S.helper_result(note), "Done. A joke.")
-        self.assertEqual(S.helper_result("no sections"), "no sections")
 
     def test_prefix_key(self):
         import oc_sessions as S
@@ -1116,142 +601,7 @@ class SessionsView(unittest.TestCase):
         import oc_sessions as S
         self.assertEqual(S._clean_title("COMPARATOR A vs B (@astra subagent)"), "COMPARATOR A vs B")
 
-    def test_a_workers_socket_is_metas_one_rule_with_the_seat_prompts_own_sentence_first(self):
-        # M2 + L5: the snapshot's own socket_of is gone; rules.session_socket reads typed metadata only, never prompt prose.
-        import oc_sessions as S
-        from engine.meta.rules import session_socket
-        self.assertFalse(hasattr(S, "socket_of"))
-        for prompt in ("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.",
-                       "Read [ap:PAGE01] first, by itself, and finish it before anything else. "
-                       "Then: Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.",
-                       "Read [ap:6EKDRI], then read [ap:VHJ5V1] · entry U2 and follow it exactly",
-                       "You are a HELPER … It holds these snapshot init clauses in full: "
-                       "[ap:INIT01]. Read [ap:PAGE01] first.\n\nNow read [ap:TASK01] and follow it exactly."):
-            self.assertEqual(session_socket({}, prompt), (None, False))
-        uuid = "83987e2a-66ec-4faa-98af-a9efdb990939"
-        self.assertEqual(session_socket({}, f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."),
-                         (None, False))
-        self.assertEqual(session_socket({"metadata": {"socket": uuid}}, "then read [ap:VHJ5V1]"),
-                         (uuid, False))
-        self.assertEqual(session_socket({"metadata": {"socket": "[ap:STAMP1]"}}, "then read [ap:VHJ5V1]"),
-                         ("[ap:STAMP1]", False))                           # typed metadata stamp only
-
-    def test_workers_note_toc_and_seat_paths(self):
-        import oc_sessions as S
-        p = S.Program("PROGRM")
-        mk = lambda sid, title, kind, t: S.Node({"id": sid, "title": title, "agent": "opus55", "cost": 0.5,  # noqa: E731
-                                                "time": {"created": t, "updated": t}}, kind)
-        w = mk("ses_worker0001", "RECON (@ds41 subagent)", "worker", 1); w.socket = "SOCKW1"
-        s1 = mk("ses_seatsock01", "[ap:PROGRM]-001 ▸ seat · audit", "seat", 2); s1.socket = "SOCKS1"
-        s2 = mk("ses_seatansw01", "[ap:PROGRM]-001 ▸ seat · question", "seat", 3); s2.direct = "[ap:ANSWR1]"
-        s3 = mk("ses_seatold001", "ask · exportimport", "seat", 4)
-        p.socket_index = {"SOCKW1": [{"uuid": "u-w", "ap": "HUMW01", "name": "🗣️ For the human · recon"}],
-                          "SOCKS1": [{"uuid": "u-s", "ap": "HUMS01", "name": "🗣️ For the human · audit"}]}
-        p.texts = {"u-w": "# Recon\nbody W", "u-s": "body S", "[ap:ANSWR1]": "the answer"}
-        p.names = {"[ap:ANSWR1]": "🎯 question"}
-        note, console = S.workers_note(p, "🧾 Workers & seats · -001", [w, s1, s2, s3], {}, 6000)
-        self.assertIn("## Contents", note)
-        self.assertLess(note.index("## Contents"), note.index("## 1 ·"))            # TOC comes first
-        self.assertEqual(sum(1 for l in note.splitlines() if l.startswith("| ") and l[2].isdigit()), 4)  # one row each
-        self.assertIn("body W", note); self.assertIn("### Recon", note)              # report shown, headings demoted
-        self.assertIn("body S", note)                                                 # seat via stamped socket
-        self.assertIn("the answer", note); self.assertIn("🎯 question", note)        # seat via stamped answer
-        self.assertIn("created before seats were stamped", note)                      # the unstamped seat says so
-        self.assertEqual([c.split()[1] for c in console], ["🗣️", "🗣️", "🗣️", "—"])
-
-    def test_index_human_reports_maps_every_ancestor_socket(self):
-        import oc_sessions as S
-        u = lambda n: f"{n:08x}-0000-0000-0000-000000000000"  # noqa: E731
-        md = "\n".join([
-            f"# [{u(1)}] [ap:PROGRM] 📦 Program #prog-root ▸2",
-            f"## [{u(2)}] [ap:DOCKAA] 📁 Spec-set audit #wfy-ns--local ▸1",
-            f"### [{u(3)}] [ap:VERDCT] ⚖️ AMEND #prog-verdict--expand ▸1",
-            f"#### [{u(4)}] [ap:HUMAN1] 🗣️ For the human · audit #prog-human ▸0",
-            f"## [{u(5)}] Candidate 1 of 6 ▸1",
-            f"### [{u(6)}] [ap:HUMAN2] 🗣️ For the human · candidate 1 #prog-human ▸0",
-        ])
-        idx = S.index_human_reports(md)
-        self.assertEqual([r["ap"] for r in idx["DOCKAA"]], ["HUMAN1"])     # a socket two levels above its report
-        self.assertEqual([r["ap"] for r in idx["VERDCT"]], ["HUMAN1"])
-        self.assertEqual([r["ap"] for r in idx[u(5)]], ["HUMAN2"])        # a UUID-only socket (fan-out candidate)
-        self.assertNotIn("PROGRM", idx)                                     # the program root is never a socket
-        self.assertEqual(idx["DOCKAA"][0]["name"], "🗣️ For the human · audit")
-
-    def test_a_socket_tagged_prog_human_is_its_own_report(self):
-        # Manager-Session-078: a human-bound RECON socket carries #prog-human itself and has no 🗣️ child
-        import oc_sessions as S
-        u = lambda n: f"{n:08x}-0000-0000-0000-000000000000"  # noqa: E731
-        md = "\n".join([
-            f"# [{u(1)}] [ap:PROGRM] 📦 Program #prog-root #prog-human ▸1",
-            f"## [{u(2)}] 📁 Working notes #wfy-ns--local ▸1",
-            f"### [{u(3)}] [ap:RECONS] 🔎 RECON · Tag census #prog-recon #prog-human ▸2",
-            f"#### [{u(4)}] 🔧 Helper · H01 ▸0",
-        ])
-        idx = S.index_human_reports(md)
-        self.assertEqual([r["ap"] for r in idx["RECONS"]], ["RECONS"])      # the socket is its own report
-        self.assertEqual([r["ap"] for r in idx[u(3)]], ["RECONS"])
-        self.assertNotIn("PROGRM", idx)                                     # never the program root, even if tagged
-
-    def test_a_socket_without_a_human_child_shows_its_own_note(self):
-        # Manager-Session-078: a spec's readable opening lives in its own body; show the socket, not a false ✗
-        import oc_sessions as S
-        p = S.Program("PROGRM")
-        p.socket_index, p.names = {}, {"[ap:SPECAA]": "UnitSpec · U01 · rev 1"}
-        p.texts = {"[ap:SPECAA]": "# UnitSpec\n\nPlain opening for the human.",
-                   "[ap:BROKEN]": "*(could not read this report: gone)*"}
-        self.assertEqual(S.socket_fallback_text(p, "SPECAA"), "# UnitSpec\n\nPlain opening for the human.")
-        self.assertEqual(S.socket_fallback_text(p, "BROKEN"), "")           # a failed read is still ✗
-        self.assertEqual(S.socket_fallback_text(p, "NOPEAA"), "")
-        self.assertEqual(S.socket_fallback_text(p, None), "")
-        seat = lambda sid, sock: S.Node({"id": sid, "title": "seat", "cost": 1.0, "agent": "opus55",  # noqa: E731
-                                         "time": {"created": 1, "updated": 1}}, "seat")
-        a, b = seat("ses_a", "SPECAA"), seat("ses_b", "BROKEN")
-        a.socket, b.socket = "SPECAA", "BROKEN"
-        note, console = S.workers_note(p, "🧾 Workers & seats", [a, b], {}, 6000)
-        self.assertEqual([c.split()[1] for c in console], ["📄", "✗"])
-        self.assertIn("Plain opening for the human.", note)
-        self.assertIn("the socket itself is shown", note)
-
     # --- Manager-Session-056: recent sealed programs in full, older ones collapsed; --prune
-
-    def test_resume_measures_the_seats_context_from_its_last_completed_turn(self):
-        # Manager-Session-078: `oc_seat resume` checks the seat's context before a follow-up
-        import oc_seat as S
-        turn = lambda i, r, w, o, done=True: {"type": "assistant", "time": {"created": 1, **({"completed": 2} if done else {})},  # noqa: E731
-                                              "tokens": {"input": i, "output": o, "reasoning": 0, "cache": {"read": r, "write": w}}}
-        msgs = [{"type": "user", "text": "go"}, turn(10, 100_000, 5_000, 2_000), turn(20, 300_000, 1_000, 3_000),
-                turn(99, 999_999, 0, 0, done=False)]                      # an unfinished turn is ignored
-        self.assertEqual(S.seat_context(msgs, "claude-opus-5-5"), (304_020, 1_000_000, 0.65))
-        self.assertEqual(S.seat_context(msgs, "grok-4.7")[1:], (500_000, 0.90))    # grok's profile
-        self.assertEqual(S.seat_context(msgs, "x", window=400_000, land_by=0.5)[1:], (400_000, 0.5))
-        self.assertEqual(S.seat_context([], "x")[0], 0)
-        p = S.follow_up_prompt("ses_abc", "[ap:SOCKET]")
-        self.assertIn("[ap:BQP053]", p); self.assertIn("[ap:SOCKET]", p); self.assertIn("context_status", p)
-        self.assertIn("a new flat leg or the same interrupted piece", p)
-
-    def test_recent_shows_n_live_programs_plus_busy_and_collapses_the_rest(self):
-        # Manager-Session-078: `--recent N` in program mode
-        import oc_sessions as S
-        day = 86400_000
-        progs = []
-        for i, core in enumerate(["LIVEAA", "LIVEBB", "LIVECC", "LIVEDD", "LIVEEE"]):
-            p = self._sealed_prog(S, core, 0, (10 - i) * day)
-            p.sealed = False
-            progs.append(p)
-        busy = {progs[4].conductors[1].sid: "busy"}                 # the OLDEST one is busy: never hidden
-        trees = S.forest(progs, [], busy, False, recent_live=2, show={"LIVEDD"})
-        names = [t["name"] for t in trees]
-        full = [n for n in names if "[ap:LIVE" in n]
-        self.assertEqual(len(full), 4)                                 # 2 most recent + busy + --show'n
-        self.assertTrue(any("[ap:LIVEAA]" in n for n in full) and any("[ap:LIVEBB]" in n for n in full))
-        self.assertTrue(any("[ap:LIVEEE]" in n for n in full) and any("[ap:LIVEDD]" in n for n in full))
-        hidden = [t for t in trees if t["name"].startswith("⏸️ Older idle programs")]
-        self.assertEqual(len(hidden), 1)
-        self.assertIn("[ap:LIVECC]", hidden[0]["note"])
-        self.assertNotIn("[ap:LIVEAA]", hidden[0]["note"])
-        everything = S.forest(progs, [], busy, False)                  # default 0: every live program in full
-        self.assertFalse(any(t["name"].startswith("⏸️") for t in everything))
-        self.assertEqual(sum(1 for t in everything if "[ap:LIVE" in t["name"]), 5)
 
     @staticmethod
     def _sealed_prog(S, core, sealed_at_ms, last_ms, n_workers=1):
@@ -1266,17 +616,6 @@ class SessionsView(unittest.TestCase):
         p.conductors[1] = c
         return p
 
-    def test_split_sealed_newest_seal_first(self):
-        import oc_sessions as S
-        day = 86400_000
-        ps = [self._sealed_prog(S, f"P0000{i}", i * day, i * day) for i in range(1, 6)]
-        shown, collapsed = S.split_sealed(ps, 3)
-        self.assertEqual([p.core for p in shown], ["P00005", "P00004", "P00003"])
-        self.assertEqual([p.core for p in collapsed], ["P00002", "P00001"])
-        self.assertEqual(S.split_sealed(ps, 0)[0], [])
-        unknown = self._sealed_prog(S, "PUNKNW", 0, 10 * day)           # no seal node: falls back to last activity
-        self.assertEqual(S.split_sealed(ps + [unknown], 1)[0][0].core, "PUNKNW")
-
     def test_forest_recent_sealed_in_full_rest_in_one_table(self):
         import oc_sessions as S
         day = 86400_000
@@ -1287,42 +626,6 @@ class SessionsView(unittest.TestCase):
         self.assertIn("**Total · 2 programs**", out[3]["note"])
         self.assertIn("$3.00", out[3]["name"])                            # 2 × ($1.00 conductor + $0.50 worker)
         self.assertEqual(len(S.forest(ps, [], {}, sealed_detail=True)), 5)  # --sealed-detail: all in full
-
-    def test_parse_age(self):
-        import oc_sessions as S
-        p = self._sealed_prog(S, "PTOT01", 1, 1, n_workers=2)               # $1.00 + 2 × $0.50
-        self.assertAlmostEqual(S.total_tracked([p], [{"id": "x", "cost": 0.25}, {"id": "y"}]), 2.25)
-        self.assertEqual(S.parse_age("7d"), 7 * 86400)
-        self.assertEqual(S.parse_age("7"), 7 * 86400)
-        self.assertEqual(S.parse_age("36h"), 36 * 3600)
-        self.assertEqual(S.parse_age("2w"), 14 * 86400)
-        with self.assertRaises(Exception):
-            S.parse_age("soon")
-
-    def test_prune_plan_guards(self):
-        import oc_sessions as S
-        self.assertFalse(hasattr(S, 'prune_plan'))  # the second eligibility rule is retired, not wrapped beside it
-        with patch('history_trim.run', return_value={'deleted': ['opencode:one'], 'failures': []}) as execute:
-            self.assertEqual(S.run_prune(36 * 3600, True), (1, 0))
-        execute.assert_called_once_with(older_than_days=1.5, dry_run=True)
-
-    def test_persisted_never_pruned_and_tag_detected(self):
-        import oc_sessions as S
-        # Actual R6 eligibility is covered on the shared archive fixtures in test_oc_history.
-        self.assertTrue(S.PERSIST_RE.search("[ap:Y3DWY2] 🧰 PROGRAM: Manager CLI #prog-root #oc-persist"))
-        self.assertTrue(S.PERSIST_RE.search("x #oc-persist #curated--suppress"))
-        self.assertFalse(S.PERSIST_RE.search("x #oc-persist--old"))
-
-    def test_show_and_persisted_pick_sealed(self):
-        import oc_sessions as S
-        day = 86400_000
-        ps = [self._sealed_prog(S, f"P0000{i}", i * day, i * day) for i in range(1, 7)]
-        ps[0].persisted = True                                             # P00001, the oldest
-        shown, collapsed = S.pick_sealed(ps, 3)
-        self.assertEqual(len(shown), 3)
-        shown, collapsed = S.pick_sealed(ps, 3, show={"P00002"}, show_persisted=True)
-        self.assertEqual([p.core for p in shown], ["P00006", "P00005", "P00004", "P00002", "P00001"])
-        self.assertEqual([p.core for p in collapsed], ["P00003"])
 
     def test_resolve_handles(self):
         import oc_sessions as S
@@ -1339,62 +642,6 @@ class SessionsView(unittest.TestCase):
     def test_unattributed_plan(self):
         import oc_sessions as S
         self.assertFalse(hasattr(S, 'unattributed_plan'))
-
-    def test_prune_cli_delegates_before_snapshot_reads_and_keep_unattributed_is_noop(self):
-        import oc_sessions as S
-        for extra in ([], ['--keep-unattributed']):
-            with self.subTest(extra=extra), patch.object(sys, 'argv', ['sessions', '--prune', '--dry-run', *extra]), \
-                    patch.object(S, 'run_prune', return_value=(0, 0)) as execute, \
-                    patch.object(S, 'oc_sessions', side_effect=AssertionError('snapshot read before trim')):
-                self.assertEqual(S.main(), 0)
-                execute.assert_called_once_with(None, True, programs=None)
-
-    def test_prune_cli_older_than_and_program_scope(self):
-        import oc_sessions as S
-        with patch.object(sys, 'argv', ['sessions', '--prune', '--older-than', '36h', '--program', '[ap:ABC123]']), \
-                patch.object(S, 'run_prune', return_value=(0, 0)) as execute, \
-                patch.object(S, 'oc_sessions', side_effect=AssertionError('snapshot read before trim')):
-            self.assertEqual(S.main(), 0)
-            execute.assert_called_once_with(36 * 3600, False, programs=['[ap:ABC123]'])
-
-    def test_delete_plan_guards(self):
-        import oc_sessions as S
-        live = self._sealed_prog(S, "PLIVE1", 0, 5, n_workers=1); live.sealed = False
-        pers = self._sealed_prog(S, "PPERS1", 1, 5); pers.persisted = True
-        mk = lambda sid, parent=None: {"id": sid, "title": sid, "cost": 0.25, "time": {},  # noqa: E731
-                                      **({"parentID": parent} if parent else {})}
-        sessions = [mk("ses_PLIVE1_c"), mk("ses_PLIVE1_w0", "ses_PLIVE1_c"), mk("ses_PPERS1_c"),
-                    mk("ses_PPERS1_w0", "ses_PPERS1_c"), mk("ses_junkparent"), mk("ses_junkchild1", "ses_junkparent"),
-                    mk("ses_busy00001"), mk("ses_twin_aaaa"), mk("ses_twin_bbbb")]
-        states = {**{s["id"]: "idle" for s in sessions}, "ses_busy00001": "busy"}      # Meta's readings
-        plans, refused = S.delete_plan(
-            ["ses_junkparent", "ses_PLIVE1_w0", "ses_PLIVE1_c", "ses_PPERS1_c", "ses_busy00001", "ses_twin",
-             "ses_", "ses_nothere"], sessions, [live, pers], states)
-        self.assertEqual([(sid, order) for sid, order, _ in plans],
-                         [("ses_junkparent", ["ses_junkchild1", "ses_junkparent"]),     # children first
-                          ("ses_PLIVE1_w0", ["ses_PLIVE1_w0"])])                      # a live program's worker is fine
-        self.assertIn("+ 1 child session", plans[0][2])
-        why = dict(refused)
-        self.assertIn("conductor of live program", why["ses_PLIVE1_c"])
-        self.assertIn("persisted", why["ses_PPERS1_c"])
-        self.assertIn("busy", why["ses_busy00001"])
-        self.assertIn("no session", why["ses_twin"])
-        self.assertIn("too short", why["ses_"])
-        self.assertIn("no session", why["ses_nothere"])
-        plans, refused = S.delete_plan(["ses_PLIVE1_c", "ses_PPERS1_c"], sessions, [live, pers], states, force=True)
-        self.assertEqual([len(o) for _, o, _ in plans], [2, 2])                          # --force: conductor + its worker
-        self.assertEqual(refused, [])
-        # Meta's reading, never idle by default: a child that owns a running shell (waiting), or a session Meta did not
-        # read (UNKNOWN), refuses its delete; an ended one is deletable
-        waiting = {**states, "ses_junkchild1": "waiting"}
-        unread = {k: v for k, v in states.items() if k != "ses_junkparent"}
-        for held in (waiting, unread):
-            plans, refused = S.delete_plan(["ses_junkparent"], sessions, [live, pers], held)
-            self.assertEqual(plans, [])
-            self.assertIn("busy, waiting or UNKNOWN", dict(refused)["ses_junkparent"])
-        plans, _ = S.delete_plan(["ses_junkparent"], sessions, [live, pers], {**states, "ses_junkchild1": "ended"})
-        self.assertEqual([sid for sid, _, _ in plans], ["ses_junkparent"])
-
 
 class ReadNoteGuardOptOut(unittest.TestCase):
     """read_note_text passes the read-guard opt-out and falls back plain on a pre-guard daemon (G1-2a)."""

@@ -37,7 +37,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; exact journal snapshots and independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete hands protected words to recovery and verifies captured physical removal before settling its own memory-only tuples, so a refused physical removal keeps the visible draft persistable and a replacement blank cannot flush deleted words back. Identical copies use the same draft id, never similar words as identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
+  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete hands protected words to recovery and verifies captured physical removal before settling its own memory-only tuples, so a refused physical removal keeps the visible draft persistable and a replacement blank cannot flush deleted words back. Identical copies use the same draft id, never similar words as identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms),
@@ -205,7 +205,6 @@
     }
     function held(entry) {
       if (!entry?.witness) return false;
-      if (journalHeld(entry.witness)) return true;
       const id = entry.record?.key;
       const d = drafts.get(id);
       // The one empty draft is not recoverable words, so retirement would drop it. Keep it while it is in the map;
@@ -287,26 +286,11 @@
       retirePast(d);
       return d;
     }
-    // Send owns its exact snapshot independently of later edits. A record still naming these bytes keeps them,
-    // including an old or unreadable journal. This is a read, never a journal repair, release or collection.
-    function journalHeld(witness) {
-      try {
-        for (let i = 0; i < storage.length; i++) {
-          const key = storage.key(i);
-          if (!key || !/^(pane_m_v1:send:|pane_claude_send_v1|pane_(m_v1:manager|manager_v1):opencode:)/.test(key)) continue;
-          const raw = storage.getItem(key);
-          let record; try { record = JSON.parse(raw); } catch (_) { if (raw?.includes(witness.key)) return true; continue; }
-          const held = record?.witness?.draftWitness || record?.frozen?.draftWitness || record?.draftWitness;
-          if (held?.key === witness.key && held.value === witness.value) return true;
-        }
-      } catch (_) { return true; }
-      return false;
-    }
     // @beacon[
     //   id=opc-pane@retireMainDraftHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Retires only superseded revisions of this main draft's own line after its current tuple is verified. Old unbounded histories first hand their longest original to the existing recovery holder. Foreign lines and exact Send snapshots stay; notes and Reply keep their existing retention.,
+    //   comment=Retires only superseded revisions of this main draft's own line after its current tuple is verified. Old unbounded histories first hand their longest original to the existing recovery holder. Foreign lines stay; notes and Reply keep their existing retention.,
     // ]
     function retirePast(d) {
       if (!d.witness || d.owner !== ownerId() || !d.recordId) return;
@@ -323,8 +307,7 @@
         }
         d.historyReady = true;
       }
-      for (const entry of older) if (!journalHeld(entry.witness))
-        edits().clear(entry.record.id, entry.witness, { released: true });
+      for (const entry of older) edits().clear(entry.record.id, entry.witness, { released: true });
     }
     function persist(d) { return publish(d); }
     function persistIndex() { write(INDEX, JSON.stringify({ schemaVersion: 1, order, active, deleted })); }

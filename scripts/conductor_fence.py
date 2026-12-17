@@ -1,31 +1,22 @@
-"""One Conductor-authority fence for the CLIs and all three runtimes (W1-F2 C22).
+"""One Conductor-authority fence for the CLIs and all three runtimes on I-3 + Room.seat.
 
-The retired-Conductor rule lives here once. `Room.holds` is the only authority: an answered read with
-`data.ok is True` allows the write, a definitive `data.ok is False` refuses it with the Room's own
-canonical reason, and an unreadable engine answers unknown and refuses too. Nothing falls back to
-Workflowy YAML, a state file or a cached verdict, and no read here needs the network.
-
-A caller that is not a Conductor is never blocked: the CLI helper reads its own identity first and
-returns at once, and each runtime decides eligibility from the birth metadata it already holds, so a
-Manager, Desk, worker, helper or ordinary operator command pays nothing beyond that one index read.
-If that identity read cannot open the store and no Conductor birth is already known, the CLI remains
-unclassified and passes through. Known Conductors never gain permission from an unreadable hold.
-Their own bound program governs the fence, including when they create a new, as yet untenured root.
-The closed mutating Workflowy verb set below is the same set in all three runtimes; read-only verbs and
-read-only tool families are always allowed.
+`engine.identity.session_identity` + `Room.seat("program:<handle>")` are the sole authority:
+an answered read with `status == 'held'`, `holder == session`, and `close_requested_at is None`
+allows the write; any other holder, empty seat, close request, or unreadable Room/store refuses
+fail-closed by name. Zero exception swallows, zero Workflowy YAML or cached verdicts.
 """
 from __future__ import annotations
 
 import json
-import sqlite3
 import sys
-from typing import Callable
+from typing import Any, Callable, Mapping
 
+from engine import identity
+from engine.identity import IdentityRefused
 from engine.room import Room
-from engine.store import StoreError
 
 
-# The closed mutating Workflowy MCP verbs (spec [ap:HGZ5DZ] §6.3): everything else stays readable.
+# The closed mutating Workflowy MCP verbs: everything else stays readable.
 MUTATING_VERBS: dict[str, frozenset[str]] = {
     "node": frozenset({"edit", "update_emoji", "prepend_emoji", "append_emoji", "append_note",
                        "prepend_note", "etch", "move", "complete", "uncomplete", "delete", "freeze",
@@ -36,17 +27,18 @@ MUTATING_VERBS: dict[str, frozenset[str]] = {
     "tag": frozenset({"add", "remove", "rename", "batch", "purge.apply"}),
 }
 NATIVE_PREFIXES = ("mcp__workflowy__", "mcp_workflowy_", "workflowy_")
+_CONDUCTOR_ROLES = frozenset({"conductor", "conductor_fork"})
 
 
 class ConductorHoldUnknown(RuntimeError):
-    """The hold answer is unreadable: never a retirement, never a pass for a mutating wait caller."""
+    """The hold answer is unreadable: never a retirement, never a pass for a mutating caller."""
 
     def __init__(self, program: str, why: str):
         self.program, self.why = program, why
         super().__init__(f"holder authority unknown for {program}: {why}")
 
 
-def _object(value) -> dict | None:
+def _object(value: Any) -> dict | None:
     """A JSON object as given, or its JSON text decoded; anything else is no object."""
     if isinstance(value, dict):
         return value
@@ -59,7 +51,7 @@ def _object(value) -> dict | None:
     return None
 
 
-def program_handle(program) -> str:
+def program_handle(program: Any) -> str:
     """The exact `[ap:CORE]` this fence governs, from `[ap:CORE]` or `program:[ap:CORE]`."""
     text = str(program or "").strip()
     if text.lower().startswith("program:"):
@@ -69,7 +61,7 @@ def program_handle(program) -> str:
     return text
 
 
-def _verb(payload) -> str | None:
+def _verb(payload: Any) -> str | None:
     fields = _object(payload)
     verb = fields.get("verb") if fields else None
     return verb.strip() if isinstance(verb, str) and verb.strip() else None
@@ -81,7 +73,7 @@ def _verb(payload) -> str | None:
 #   kind=ast,
 #   comment=Reads one native Workflowy tool call (OpenCode workflowy_*, Claude mcp__workflowy__*, Neon mcp_workflowy_* or lazy call_mcp_tool) as its family and verb, answering a mutating call only from the one closed verb set the three runtimes share; read-only verbs and families are never a hit.,
 # ]
-def mutating_call(tool_name, payload) -> tuple[str, str] | None:
+def mutating_call(tool_name: Any, payload: Any) -> tuple[str, str] | None:
     """(family, verb) when this call is one the retired-Conductor guard stops, else None."""
     name = tool_name if isinstance(tool_name, str) else ""
     family, args = None, payload
@@ -103,17 +95,13 @@ def mutating_call(tool_name, payload) -> tuple[str, str] | None:
     return None
 
 
-def conductor_program(labels, role=None, program=None) -> str | None:
-    """The bound program of a Conductor birth (a conductor or its fork), or None for every other session.
-
-    The frozen birth rule is `session_card.lifetime_class`; the registry's `conductor_fork` kind is the
-    same Conductor class even on metadata written before that rule knew the kind. A title never decides."""
-    from session_card import lifetime_class
-
-    labels = labels if isinstance(labels, dict) else {}
-    if lifetime_class(labels, role) != "conductor" and labels.get("kind") != "conductor_fork":
+def conductor_program(labels: Any, role: str | None = None, program: str | None = None) -> str | None:
+    """The bound program of a Conductor birth (`conductor` or `conductor_fork`), or None for every other session."""
+    labels_map = labels if isinstance(labels, dict) else {}
+    effective_role = role or labels_map.get("role")
+    if effective_role not in _CONDUCTOR_ROLES and labels_map.get("kind") != "conductor_fork":
         return None
-    text = str(program or labels.get("program") or "").strip()
+    text = str(program or labels_map.get("program") or "").strip()
     return text or None
 
 
@@ -121,135 +109,209 @@ def _unverifiable(program: str, why: str) -> str:
     return f"Cannot verify Conductor hold for {program}: {why}; refusing write."
 
 
-def _close(room) -> None:
+def _close(room: Any) -> None:
     try:
         room.store.close()
     except Exception:  # a reader's close never changes the answer already read
         pass
 
 
-def _hold_answer(program: str, session: str, role: str = "conductor") -> tuple[dict | None, str | None]:
-    """One index-only `Room.holds` read for `program:‹handle›`, the reader closed: (answer, failure text)."""
-    room = None
+def _seat_answer(program: str, *, room: Room | None = None) -> tuple[dict | None, str | None]:
+    """One `Room.seat("program:<handle>")` read: (answer, failure_text)."""
+    opened = None
     try:
-        room = Room.open()
-        return room.holds(f"program:{program}", session=session, role=role, index_only=True), None
-    except Exception as error:  # any unreadable hold is unknown, never permission
-        return None, str(error) or type(error).__name__
+        target_room = room
+        if target_room is None:
+            opened = Room.open()
+            target_room = opened
+        return target_room.seat(f"program:{program}"), None
+    except Exception as error:  # noqa: BLE001 — fail closed on every Room/store error, never swallow
+        return None, f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
     finally:
-        if room is not None:
-            _close(room)
+        if opened is not None:
+            _close(opened)
+
+
+def _session_answer(session_id: str, *, room: Room | None = None) -> tuple[dict | None, str | None]:
+    """One `Room.session(session_id, live=False)` read: (answer, failure_text)."""
+    opened = None
+    try:
+        target_room = room
+        if target_room is None:
+            opened = Room.open()
+            target_room = opened
+        return target_room.session(session_id, live=False), None
+    except Exception as error:  # noqa: BLE001 — fail closed on every Room/store error, never swallow
+        return None, f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    finally:
+        if opened is not None:
+            _close(opened)
 
 
 # @beacon[
 #   id=conductor-fence@room_hold_refusal,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=One Room.holds answer as a refusal: None only when the envelope and data.ok are both True, the Room's canonical data.refusal for a definitive retirement, and the stated cannot-verify text for an unreadable engine, so no caller can read unknown as permission.,
+#   comment=One Room.seat answer as a refusal: None only when ok is True, status is held, holder equals session, and close_requested_at is None; refuses non-holder, empty seat, close_requested, or any unreadable Room/store error by name.,
 # ]
-def room_hold_refusal(program, session: str, *, role: str = "conductor") -> str | None:
-    """None when this session may mutate the program; otherwise the canonical refusal to print."""
+def room_hold_refusal(
+    program: Any,
+    session: str,
+    *,
+    role: str = "conductor",
+    room: Room | None = None,
+) -> str | None:
+    """None when `session` actively holds `program:<handle>`; otherwise the canonical refusal."""
+    _ = role  # retained for signature compatibility; authority is Room.seat('program:<handle>')
     handle = program_handle(program)
-    answer, failure = _hold_answer(handle, session, role)
+    answer, failure = _seat_answer(handle, room=room)
     if failure is not None or answer is None:
-        return _unverifiable(handle, failure or "the hold answer is unreadable")
+        return _unverifiable(handle, failure or "Room.seat answer is unreadable")
+    if answer.get("ok") is not True:
+        err = answer.get("error") or {}
+        why = f"{err.get('code') or 'room_error'}: {err.get('message') or 'unreadable seat answer'}"
+        return _unverifiable(handle, why)
     data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
-    if answer.get("ok") is True and data.get("ok") is True:
+    status = data.get("status")
+    holder = data.get("holder")
+    if status == "held" and holder == session and data.get("close_requested_at") is None:
         return None
-    if data.get("ok") is False:
-        refusal = data.get("refusal")
-        return refusal.strip() if isinstance(refusal, str) and refusal.strip() else _unverifiable(
-            handle, "the holder authority is unreadable")
-    why = (answer.get("error") or {}).get("message") or data.get("refusal") or "the holder authority is unreadable"
-    return _unverifiable(handle, why)
+    if status == "held" and holder == session and data.get("close_requested_at") is not None:
+        return f"Conductor {session} for {handle} has close_requested_at set; refusing write."
+    if status == "held":
+        return f"Conductor {session} no longer holds program:{handle} (current holder: {holder}); refusing write."
+    if status == "no_holder":
+        return f"program:{handle} has no active holder (caller {session}); refusing write."
+    return _unverifiable(handle, f"unexpected Room.seat status {status!r}")
 
 
-def conductor_hold_refusal(program=None, *, session: str | None = None, role: str = "conductor",
-                           caller: dict | None = None) -> str | None:
-    """Fence the caller's bound program, not a possibly brand-new target.
+def conductor_hold_refusal(
+    program: Any = None,
+    *,
+    session: str | None = None,
+    role: str = "conductor",
+    caller: dict | None = None,
+    environ: Mapping[str, Any] | None = None,
+    room: Room | None = None,
+) -> str | None:
+    """Fence the caller's bound program via I-3 (`session_identity`) + `Room.seat`, with zero exception swallow.
 
-    ``caller`` is an already known Room identity or Conductor birth context, not a second reader.
-    Its session identity is read from ``session`` or the identity's own ``session``/``id``/
-    ``execution_id``/``conversation`` key (``caller_identity()`` uses the last).
-    Without it, only Room.me/session establishes eligibility. Failure to identify a caller does not
-    lock out operators or other roles; failure to verify an identified Conductor always refuses.
+    Non-session operator calls (`IdentityRefused('no_session_identity')`) pass through when `session` and `caller`
+    are omitted. Multiple/malformed session identities, unreadable Room/store errors, or retired Conductor holds
+    all refuse loudly by name.
     """
     data = caller
+    caller_sid = session
     if data is None:
-        room = None
-        try:
-            room = Room.open()
-            answer = (room.session(session, index_only=True) if session is not None
-                      else room.me(index_only=True))
-            data = answer.get("data")
-        except (OSError, RuntimeError, ValueError, sqlite3.Error, StoreError):
-            return None  # No known birth identity: preserve unclassified non-Conductor pass-through.
-        finally:
-            if room is not None:
-                _close(room)
+        if caller_sid is None:
+            try:
+                caller_sid = identity.session_identity(environ)
+            except IdentityRefused as err:
+                if err.code == "no_identity":
+                    return None
+                return f"Cannot verify caller identity ({err.code}): {err.message}; refusing write."
+        ans, failure = _session_answer(caller_sid, room=room)
+        if failure is not None or ans is None:
+            target = program_handle(program) if program else caller_sid
+            return _unverifiable(target, failure or "Room.session answer is unreadable")
+        if ans.get("ok") is not True:
+            err = ans.get("error") or {}
+            code = err.get("code") or "room_error"
+            msg = err.get("message") or "unreadable session answer"
+            target = program_handle(program) if program else caller_sid
+            return _unverifiable(target, f"{code}: {msg}")
+        data = ans.get("data")
+
     data = data if isinstance(data, dict) else {}
     labels = data.get("labels") if isinstance(data.get("labels"), dict) else data
     caller_program = conductor_program(labels, data.get("role"), data.get("program"))
-    if caller_program is None and ({data.get("role"), data.get("lifetime_class"), data.get("kind")}
-                                   & {"conductor", "conductor_fork"}):
+    if caller_program is None and data.get("role") in _CONDUCTOR_ROLES:
         caller_program = data.get("program")
     if caller_program is None:
         return None
-    # Every identity spelling the CLIs hand this fence: Room rows use `session`, and
-    # `oc_managers.caller_identity()` (the `oc.sh steer` caller) names it `conversation`.
-    caller_sid = (session or data.get("session") or data.get("id") or data.get("execution_id")
-                  or data.get("conversation"))
-    if not isinstance(caller_sid, str) or not caller_sid:
+    resolved_sid = caller_sid or data.get("id") or data.get("session")
+    if not isinstance(resolved_sid, str) or not resolved_sid:
         return _unverifiable(caller_program, "the known Conductor has no session identity")
-    return room_hold_refusal(caller_program, caller_sid, role=role)
+    return room_hold_refusal(caller_program, resolved_sid, role=role, room=room)
 
 
 # @beacon[
 #   id=conductor-fence@require_conductor_hold,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=Fence known Conductors and their forks against their own bound program through index-only Room.holds before mutations, including new-root launches and successor binds. False or unreadable holds exit 5; an unidentified CLI caller remains unclassified rather than locking out Managers workers or operators.,
+#   comment=Fence Conductors and their forks against their own bound program via I-3 session_identity and Room.seat before mutations; retired holds, identity conflicts, and Room/store errors exit 5 with zero swallow.,
 # ]
-def require_conductor_hold(program=None, *, session: str | None = None, role: str = "conductor",
-                           caller: dict | None = None) -> None:
-    """Return for non-Conductors or an active holder; an identified Conductor's false/unknown hold exits 5."""
-    refusal = conductor_hold_refusal(program, session=session, role=role, caller=caller)
+def require_conductor_hold(
+    program: Any = None,
+    *,
+    session: str | None = None,
+    role: str = "conductor",
+    caller: dict | None = None,
+    environ: Mapping[str, Any] | None = None,
+    room: Room | None = None,
+) -> None:
+    """Return for non-Conductors or an active holder; any refusal or Room/store error exits 5."""
+    refusal = conductor_hold_refusal(
+        program,
+        session=session,
+        role=role,
+        caller=caller,
+        environ=environ,
+        room=room,
+    )
     if refusal is None:
         return
     print(refusal, file=sys.stderr)
     raise SystemExit(5)
 
 
-def workflowy_refusal(record, session: str, tool_name, payload) -> str | None:
-    """The runtime-side check for one host session record and one Workflowy call, or None to allow it."""
+def workflowy_refusal(
+    record: Any,
+    session: str,
+    tool_name: Any,
+    payload: Any,
+    *,
+    room: Room | None = None,
+) -> str | None:
+    """The runtime-side check for one session record and one Workflowy call, or None to allow it."""
     if mutating_call(tool_name, payload) is None:
         return None
-    labels = record.get("labels") if isinstance(record, dict) and isinstance(record.get("labels"), dict) else {}
-    program = conductor_program(labels, (record or {}).get("role") if isinstance(record, dict) else None,
-                                (record or {}).get("program") if isinstance(record, dict) else None)
-    if program is None:
+    rec = record if isinstance(record, dict) else {}
+    labels = rec.get("labels") if isinstance(rec.get("labels"), dict) else {}
+    prog = conductor_program(labels, rec.get("role"), rec.get("program"))
+    if prog is None:
         return None
-    return room_hold_refusal(program, session)
+    return room_hold_refusal(prog, session, room=room)
 
 
 # @beacon[
 #   id=conductor-fence@conductor_wait_superseded,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=The poll-lap callback a Conductor wait arms: True only for a definitive data.ok False (a successor holds the program), False while it still holds it, and a named ConductorHoldUnknown when the answer is unreadable so no wait is ever ended on a fabricated handover.,
+#   comment=Room.seat-backed superseded callback: returns False while caller holds program:<handle> with close_requested_at None, True when another holder holds it or seat is empty/closed, and raises ConductorHoldUnknown on any Room/store error.,
 # ]
-def conductor_wait_superseded(program, caller_sid: str,
-                              *, role: str = "conductor") -> Callable[[], bool]:
-    """(`superseded`) for one Conductor wait: True hands the wait over; unknown raises."""
+def conductor_wait_superseded(
+    program: Any,
+    caller_sid: str,
+    *,
+    role: str = "conductor",
+    room: Room | None = None,
+) -> Callable[[], bool]:
+    """Check whether a Conductor seat has moved on; any Room/store error raises ConductorHoldUnknown."""
+    _ = role
     handle = program_handle(program)
 
     def superseded() -> bool:
-        answer, failure = _hold_answer(handle, caller_sid, role)
-        data = answer.get("data") if answer is not None and isinstance(answer.get("data"), dict) else {}
-        if failure is None and answer is not None and answer.get("ok") is True and data.get("ok") is not None:
-            return data.get("ok") is False
-        why = (failure or ((answer or {}).get("error") or {}).get("message") or data.get("refusal")
-               or "the holder authority is unreadable")
-        raise ConductorHoldUnknown(handle, why)
+        answer, failure = _seat_answer(handle, room=room)
+        if failure is not None or answer is None or answer.get("ok") is not True:
+            err = (answer or {}).get("error") or {}
+            why = failure or f"{err.get('code') or 'room_error'}: {err.get('message') or 'unreadable seat answer'}"
+            raise ConductorHoldUnknown(handle, why)
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+        if data.get("status") == "held" and data.get("holder") == caller_sid and data.get("close_requested_at") is None:
+            return False
+        if data.get("status") in ("held", "no_holder"):
+            return True
+        raise ConductorHoldUnknown(handle, f"unexpected Room.seat status {data.get('status')!r}")
 
     return superseded

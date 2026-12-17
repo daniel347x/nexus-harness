@@ -56,6 +56,18 @@ def known_provider_ids(source: str | Path | None = None) -> set[str]:
     return known
 
 
+def _validate_opencode_base(data: dict, source: Path) -> str:
+    raw = data.get("opencode_base")
+    if not isinstance(raw, str) or not raw.strip():
+        raise InvalidTransportRoutesConfig(f"{source}: opencode_base: must be a non-empty origin URL")
+    parts = urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+        raise InvalidTransportRoutesConfig(
+            f"{source}: opencode_base: must be an http(s) origin URL without query or fragment, got {raw!r}"
+        )
+    return raw.rstrip("/")
+
+
 def _validate(data, source: Path) -> None:
     """Check the file's shape and names, never its policy: a value this module cannot read fails loudly."""
     def fail(where: str, detail: str):
@@ -65,6 +77,7 @@ def _validate(data, source: Path) -> None:
         fail("data", "must be an object")
     if data.get("schema") != SCHEMA:
         fail("schema", f"must be {SCHEMA!r}, not {data.get('schema')!r}")
+    _validate_opencode_base(data, source)
     if not isinstance(data.get("proxy_origin"), str) or not data["proxy_origin"]:
         fail("proxy_origin", "must be the proxy's origin URL")
     hosts = data.get("proxy_hosts")
@@ -152,6 +165,28 @@ def load_routes(path: str | Path | None = None) -> dict:
         raise InvalidTransportRoutesConfig(f"{source}: not JSON ({exc})") from None
     _validate(data, source)
     return data
+
+
+# @beacon[
+#   id=transport-routes@opencode_base,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-runtime-code,
+#   kind=ast,
+#   comment=Read and validate the OpenCode service origin URL (`opencode_base`) at the act from config/transport_routes.json with zero ambient env override or fallback.,
+# ]
+def opencode_base(*, path: str | Path | None = None) -> str:
+    """Read and validate the OpenCode service base URL at the act from config/transport_routes.json."""
+    source = Path(path) if path is not None else DATA_PATH
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise InvalidTransportRoutesConfig(f"{source}: no transport routes file") from None
+    except ValueError as exc:
+        raise InvalidTransportRoutesConfig(f"{source}: not JSON ({exc})") from None
+    if not isinstance(data, dict):
+        raise InvalidTransportRoutesConfig(f"{source}: data: must be an object")
+    if data.get("schema") != SCHEMA:
+        raise InvalidTransportRoutesConfig(f"{source}: schema: must be {SCHEMA!r}, not {data.get('schema')!r}")
+    return _validate_opencode_base(data, source)
 
 
 def _route_map(routes: dict) -> dict[str, dict]:

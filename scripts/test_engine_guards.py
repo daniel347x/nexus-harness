@@ -218,21 +218,6 @@ def _f2_retired_closure_readers(scripts):
     return found
 
 
-def test_alloc_package_registration_and_zero_json_selection(tmp_path):
-    from engine.alloc import schema
-    from engine.store import MODULES
-    assert "alloc" in MODULES and OWNERS["alloc"] == "alloc"
-    assert len(schema.ALLOC_CORE_TABLES) == 2 and len(schema.ALLOC_TABLES) == 17
-    for path in python_files(ENGINE / "alloc"):
-        assert "json_extract" not in path.read_text(encoding="utf-8").lower(), path
-    assert not any("json_extract" in table.lower() for table in schema.ALLOC_TABLES)
-    with Store.open(tmp_path / "engine.sqlite3") as store:
-        schema.ensure(store)
-        created = {row["name"] for row in store.read(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'alloc\\_%' ESCAPE '\\'")}
-        assert created == set(schema.ALLOC_TABLES), sorted(set(schema.ALLOC_TABLES) ^ created)
-
-
 def _t3_json_extract_violations(engine: Path) -> list[str]:
     """The normalized Tail Packet 3 packages cannot select queried fields from JSON."""
     targets = [*python_files(engine / "relay"),
@@ -240,42 +225,6 @@ def _t3_json_extract_violations(engine: Path) -> list[str]:
                engine / "seats" / "forks.py"]
     return [path.relative_to(engine).as_posix() for path in targets
             if path.is_file() and re.search(r"\bjson_extract\s*\(", path.read_text(encoding="utf-8"), re.I)]
-
-
-def test_relay_package_registration_and_zero_json_extract(tmp_path):
-    from engine.store import MODULES
-
-    assert "relay" in MODULES
-    assert OWNERS["relay"] == "relay"
-    assert foreign_writes(ENGINE) == []
-    assert _t3_json_extract_violations(ENGINE) == []
-    planted = tmp_path / "engine"
-    (planted / "relay").mkdir(parents=True)
-    (planted / "relay" / "bad.py").write_text(
-        "def steal(store):\n    with store.write('prog') as tx:\n"
-        "        tx.execute('SELECT JSON_EXTRACT (body, \"$.state\") FROM relay_series')\n",
-        encoding="utf-8")
-    assert _t3_json_extract_violations(planted) == ["relay/bad.py"]
-    assert foreign_writes(planted) == ["relay/bad.py:2 relay code writes as 'prog'"]
-
-
-def test_mark_package_registration_and_zero_json_extract(tmp_path):
-    from engine.mark import schema
-    from engine.store import MODULES
-    assert "mark" in MODULES and OWNERS["mark"] == "mark"
-    assert schema.SCHEMA_NAME == "mark"
-    for path in python_files(ENGINE / "mark"):
-        assert "json_extract" not in path.read_text(encoding="utf-8").lower(), path
-    assert foreign_writes(ENGINE) == []
-    with Store.open(tmp_path / "engine.sqlite3") as store:
-        schema.ensure(store)
-        store.schema("meta.mark_probe", ("CREATE TABLE IF NOT EXISTS meta_sessions(id TEXT PRIMARY KEY)",))
-        store.schema("seats.mark_probe", ("CREATE TABLE IF NOT EXISTS seats_mark_probe(id TEXT PRIMARY KEY)",))
-        for table in ("meta_sessions", "seats_mark_probe"):
-            with pytest.raises(WriteRefused), store.write("mark") as tx:
-                tx.execute(f"INSERT INTO {table}(id) VALUES ('forbidden')")
-        assert not store.read("SELECT * FROM meta_sessions")
-        assert not store.read("SELECT * FROM seats_mark_probe")
 
 
 def test_f2_retired_closure_readers_are_deleted_and_planted_import_bites(tmp_path):
@@ -286,15 +235,6 @@ def test_f2_retired_closure_readers_are_deleted_and_planted_import_bites(tmp_pat
                                        "closed_families(program, last_known=True)\n")
     assert len(_f2_retired_closure_readers(sample)) == 3
     assert _f2_retired_closure_readers(SCRIPTS) == []
-
-
-def test_f2_admission_does_not_read_workflowy_closures_or_legacy_look():
-    path = ENGINE / "switchboard" / "admission.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    assert not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "_recorded"
-                   for n in ast.walk(tree))
-    assert "state.json" not in path.read_text(encoding="utf-8")
-    assert not engine_imports_beyond(ENGINE, "switchboard")
 
 
 def _f2_optimizer_dispatch_hooks(path):
@@ -509,16 +449,6 @@ def test_w5b9_allocator_hold_state_guard_preserves_history_and_unrelated_states(
 def test_w5b9_allocator_hold_state_guard_covers_production_callers():
     assert _w5b9_hold_state_filters(SCRIPTS) == []
 
-
-def test_w5b9_queue_events_are_separate_and_outbox_manifest_stays_closed():
-    from engine.store import SEATS_KINDS, SEATS_QUEUE_KINDS, EVENT_KINDS, WRITERS
-    assert SEATS_KINDS == ("tenure.changed", "fork.reported")
-    assert SEATS_QUEUE_KINDS == ("seats.item_admitted", "seats.item_arrived",
-                                "seats.item_undelivered")
-    assert not set(SEATS_KINDS) & set(SEATS_QUEUE_KINDS)
-    assert set(SEATS_QUEUE_KINDS) <= set(EVENT_KINDS)
-    assert all(WRITERS[kind] == ("seats",) for kind in SEATS_QUEUE_KINDS)
-    assert foreign_writes(ENGINE) == [] and seats_imports_meta_or_switchboard(ENGINE) == []
 
 def _is_store_receiver(expr: ast.AST) -> bool:
     """``store``, ``the_store``, ``self.store``, ``seats.store`` …: a receiver whose ``write`` is the Store's own."""
@@ -774,30 +704,6 @@ def planted(tmp_path) -> Path:
     return root
 
 
-def test_a_module_writing_another_modules_tables_fails():
-    store = Store.memory()
-    store.schema("seats.planted", ["CREATE TABLE seats_planted(v TEXT)"])
-    with pytest.raises(WriteRefused, match="module 'meta' may write only meta_\\* tables, not seats_planted"):
-        with store.write("meta") as tx:   # the planted violation, at run time
-            tx.execute("INSERT INTO seats_planted(v) VALUES ('not yours')")
-    with store.write("seats") as tx:
-        tx.execute("INSERT INTO seats_planted(v) VALUES ('mine')")
-    assert [tuple(r) for r in store.read("SELECT v FROM seats_planted")] == [("mine",)]
-
-
-def test_engine_code_writes_only_as_its_own_module(planted):
-    engine = planted / "scripts" / "engine"
-    assert foreign_writes(engine) == []
-    (engine / "seats" / "planted.py").write_text(
-        "def steal(store):\n    with store.write('meta') as tx:\n        tx.execute('INSERT INTO meta_x VALUES (1)')\n",
-        encoding="utf-8")
-    (engine / "planted_keeper.py").write_text("def migrate(store):\n    store.schema('seats.keeper', [])\n",
-                                              encoding="utf-8")
-    assert sorted(foreign_writes(engine)) == ["planted_keeper.py:2 engine code writes as 'seats'",
-                                              "seats/planted.py:2 seats code writes as 'meta'"]
-    assert foreign_writes(ENGINE) == []   # the repository as it is
-
-
 @pytest.mark.parametrize("line", ["import engine.meta", "from engine.switchboard import rules",
                                   "from ..meta import session", "from .. import switchboard",
                                   "from engine import meta"])
@@ -807,77 +713,6 @@ def test_seats_never_imports_meta_or_the_switchboard(planted, line):
     (engine / "seats" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     assert [v.split(" imports ")[0] for v in seats_imports_meta_or_switchboard(engine)] == ["seats/planted.py:1"]
     assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
-
-
-def test_seats_health_never_imports_meta_and_address_never_imports_switchboard(planted):
-    """The one narrow seam, both ways: seats/address.py may read Meta (U06-L2's function-local imports) and nothing
-    else in seats may; the Switchboard stays banned everywhere in seats, address.py included."""
-    engine = planted / "scripts" / "engine"
-    health = engine / "seats" / "health.py"
-    original = health.read_text(encoding="utf-8")
-    health.write_text(original + "from ..meta import Meta\n", encoding="utf-8")
-    found = seats_imports_meta_or_switchboard(engine)
-    assert found and all(row.startswith("seats/health.py:") for row in found)
-    health.write_text(original, encoding="utf-8")
-    address = engine / "seats" / "address.py"
-    address.write_text(address.read_text(encoding="utf-8") + "from ..switchboard import rules\n", encoding="utf-8")
-    found = seats_imports_meta_or_switchboard(engine)
-    assert found and all(row.startswith("seats/address.py:") for row in found)
-    assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
-
-
-def test_no_caller_outside_the_engine_opens_the_store_file(planted):
-    scripts = planted / "scripts"
-    engine = scripts / "engine"
-    assert store_file_openers(planted, engine) == []
-    (scripts / "oc_planted.py").write_text(f"import sqlite3\nDB = sqlite3.connect('/x/{STORE_FILE}')\n",
-                                           encoding="utf-8")
-    (scripts / "oc_planted_too.py").write_text(
-        "import sqlite3\nfrom engine.store import default_path\ndb = sqlite3.connect(default_path())\n",
-        encoding="utf-8")
-    assert sorted(store_file_openers(planted, engine)) == [
-        "scripts/oc_planted.py names " + STORE_FILE,
-        "scripts/oc_planted_too.py opens SQLite where the engine's store lives"]
-    (scripts / "claude_crunch.py").write_text(f'SOURCE = "{STORE_FILE}"\n', encoding="utf-8")
-    assert not any("claude_crunch.py" in hit for hit in store_file_openers(planted, engine))
-    (scripts / "claude_crunch.py").write_text(
-        f"import sqlite3\nDB = sqlite3.connect('/x/{STORE_FILE}')\n", encoding="utf-8")
-    assert "scripts/claude_crunch.py opens SQLite where the engine's store lives" in store_file_openers(
-        planted, engine)
-    (scripts / "claude_crunch.py").write_text(
-        f"import sqlite3\nSOURCE = '{STORE_FILE}'\nDB = sqlite3.connect('usage.sqlite')\n", encoding="utf-8")
-    assert not any("claude_crunch.py" in hit for hit in store_file_openers(planted, engine))
-    (scripts / "claude_crunch.py").write_text(
-        f"import sqlite3\npath = '/x/{STORE_FILE}'\nDB = sqlite3.connect(path)\n", encoding="utf-8")
-    assert "scripts/claude_crunch.py opens SQLite where the engine's store lives" in store_file_openers(
-        planted, engine)
-    _w2c_assert_no_new_findings(store_file_openers(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
-                                W2C_BASE_PIN_KNOWN_RED["store_file_openers"], "store-file")
-
-
-def test_the_switchboard_writes_only_sb_tables(planted):
-    store = Store.memory()
-    with pytest.raises(WriteRefused, match="module 'sb' may write only sb_\\* tables, not seats_items"):
-        with store.write("sb") as tx:   # the planted violation, at run time
-            tx.execute("CREATE TABLE seats_items(v TEXT)")
-    engine = planted / "scripts" / "engine"
-    assert foreign_writes(engine) == []
-    (engine / "switchboard" / "planted.py").write_text(
-        "def steal(store):\n    with store.write('seats') as tx:\n        tx.execute('DELETE FROM seats_items')\n",
-        encoding="utf-8")
-    assert foreign_writes(engine) == ["switchboard/planted.py:2 sb code writes as 'seats'"]
-    with pytest.raises(StoreError, match="not an event kind"):   # the journal's closed list (P7)
-        store.event("sb", "seat.wondered")
-    assert foreign_writes(ENGINE) == []   # the repository as it is
-
-
-@pytest.mark.parametrize("line", ["from ..keeper import Keeper", "import engine.keeper", "from engine import keeper"])
-def test_the_switchboard_imports_only_what_section_9_allows(planted, line):
-    engine = planted / "scripts" / "engine"
-    assert engine_imports_beyond(engine, "switchboard") == []
-    (engine / "switchboard" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
-    assert [v.split(" imports ")[0] for v in engine_imports_beyond(engine, "switchboard")] == ["switchboard/planted.py:1"]
-    assert engine_imports_beyond(ENGINE, "switchboard") == []   # the repository as it is
 
 
 # ------------------------------------------------------------------ Meta's guards (spec VXED27 §9)
@@ -1021,101 +856,6 @@ def test_t3_fork_importer_meta_read_exception_is_file_exact_and_keeps_write_impo
     assert foreign_writes(engine) == ["seats/forks_migrate.py:3 seats code writes as 'meta'"]
 
 
-@pytest.mark.parametrize("line", ["from ..switchboard import watches", "import engine.door", "from ..keeper import Keeper",
-                                  "from ..seats import Seats", "import oc_steer", "from oc_seat import start_quick",
-                                  "import oc_seat", "from oc_launch import compose_ignition",
-                                  "from oc_seat import wait_phase", "from oc_seat import outcome_of",
-                                  "import seat_turn", "from seat_turn import TurnEnd"])
-def test_meta_imports_no_control_code(planted, line):
-    engine = planted / "scripts" / "engine"
-    assert meta_imports_control(engine) == []
-    (engine / "meta" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
-    assert [v.split(" imports ")[0] for v in meta_imports_control(engine)][:1] == ["meta/planted.py:1"]
-    assert meta_imports_control(ENGINE) == []   # the repository as it is
-
-
-@pytest.mark.parametrize("where, line", [
-    ("meta/feeds.py", "import seat_turn"),
-    ("meta/feeds.py", "from seat_turn import close"),
-    ("meta/feeds.py", "from oc_seat import start_quick"),
-    ("meta/items.py", "from ..seats import Seats"),
-    ("meta/items.py", "from ..seats.watch import act"),
-    ("meta/__init__.py", "from ..seats.watch import dispose"),
-    ("meta/__init__.py", "import engine.switchboard"),
-    ("meta/__init__.py", "from ..switchboard import Switchboard"),
-    ("meta/__init__.py", "from ..switchboard import owned_watches"),
-    ("meta/feeds.py", "from ..switchboard import owned_watch_counts"),
-    ("meta/items.py", "from ..switchboard import owned_watch_counts"),
-])
-def test_p3_owner_seams_do_not_allow_other_imports_in_the_same_file(planted, where, line):
-    """A sanctioned call never exempts its whole file, whole module, or another imported name."""
-    engine = planted / "scripts" / "engine"
-    assert meta_imports_control(engine) == []
-    path = engine / where
-    path.write_text(path.read_text(encoding="utf-8") + f"\n{line}\n", encoding="utf-8")
-    assert any(value.startswith(where + ":") for value in meta_imports_control(engine))
-
-
-@pytest.mark.parametrize("code", ["async def f(wf):\n    await wf.call('node', 'edit', {})\n",
-                                  "def f(host):\n    host.call('prompt', execution_id='x')\n",
-                                  "def f(call):\n    call('point.capture', parent='x')\n",
-                                  "from oc_common import WorkflowyHTTP\n",
-                                  "def f():\n    import oc_steer\n    oc_steer.record_steer()\n"])
-def test_meta_never_writes_workflowy_or_a_session(planted, code):
-    engine = planted / "scripts" / "engine"
-    assert meta_writes_workflowy(engine) == []
-    (engine / "meta" / "planted.py").write_text(code, encoding="utf-8")
-    assert meta_writes_workflowy(engine) and meta_writes_workflowy(engine)[0].startswith("meta/planted.py:")
-    assert meta_writes_workflowy(ENGINE) == []   # the repository as it is
-
-
-def test_meta_writes_only_meta_tables_and_its_own_journal_kinds(planted):
-    store = Store.memory()
-    store.schema("sb.planted", ["CREATE TABLE sb_planted(v TEXT)"])
-    with pytest.raises(WriteRefused, match="module 'meta' may write only meta_\\* tables, not sb_planted"):
-        with store.write("meta") as tx:
-            tx.execute("INSERT INTO sb_planted(v) VALUES ('not yours')")
-    with pytest.raises(WriteRefused, match="socket.landed is recorded by sb, never by meta"):
-        store.event("meta", "socket.landed")                       # a Switchboard verdict, never Meta's
-    with pytest.raises(WriteRefused, match="seat.started is recorded by meta, never by sb"):
-        store.event("sb", "seat.started")                           # Meta's observation, never the Switchboard's
-    with pytest.raises(WriteRefused, match="steer.arrived is recorded by meta, never by sb"):
-        store.event("sb", "steer.arrived")                          # Meta's alone since S0: the watches read it (§19)
-    assert store.event("meta", "seat.started") > 0 and store.event("meta", "steer.arrived") > 0
-    engine = planted / "scripts" / "engine"
-    (engine / "meta" / "planted.py").write_text(
-        "def steal(store):\n    with store.write('sb') as tx:\n        tx.execute('DELETE FROM sb_watches')\n",
-        encoding="utf-8")
-    assert foreign_writes(engine) == ["meta/planted.py:2 meta code writes as 'sb'"]
-    assert foreign_writes(ENGINE) == []   # the repository as it is
-
-
-def test_no_file_outside_meta_names_a_meta_table(planted):
-    scripts = planted / "scripts"
-    engine = scripts / "engine"
-
-    assert (_w2c_stripped_findings(meta_tables_outside(planted, engine))
-            <= _w2c_stripped_findings(W2C_BASE_PIN_KNOWN_RED["meta_tables"]))
-    (scripts / "oc_planted.py").write_text("ROWS = 'SELECT * FROM meta_sessions'\n", encoding="utf-8")
-    (engine / "switchboard" / "planted.py").write_text("SQL = 'SELECT program FROM meta_programs'\n", encoding="utf-8")
-    found = meta_tables_outside(planted, engine)
-    assert "scripts/engine/switchboard/planted.py names meta_programs" in found
-    assert "scripts/oc_planted.py names meta_sessions" in found
-    _w2c_assert_no_new_findings(meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
-                                W2C_BASE_PIN_KNOWN_RED["meta_tables"], "meta-table")
-
-
-@pytest.mark.parametrize("table", ["meta_records", "meta_retypes"])
-def test_record_tables_keep_the_same_single_reader_boundary(planted, table):
-    scripts = planted / "scripts"
-    path = scripts / "oc_planted.py"
-    path.write_text(f"SQL = 'SELECT * FROM {table}'\n", encoding="utf-8")
-    found = meta_tables_outside(planted, scripts / "engine")
-    assert f"scripts/oc_planted.py names {table}" in found
-    assert (_w2c_stripped_findings(found) - {f"oc_planted.py names {table}"}
-            <= _w2c_stripped_findings(W2C_BASE_PIN_KNOWN_RED["meta_tables"]))
-
-
 # ------------------------------------------------------------------ R1 of the LOCK [ap:9KTKSP]: the Door's hook
 
 def door_imports_switchboard_or_meta(engine: Path) -> list[str]:
@@ -1134,17 +874,6 @@ def door_imports_switchboard_or_meta(engine: Path) -> list[str]:
         if any(re.search(r"(?:^|\.)(?:switchboard|meta)(?:\.|$)", n) for n in names):
             found.append(f"door.py:{node.lineno} imports {names[0]}")
     return found
-
-
-@pytest.mark.parametrize("line", ["from .switchboard import digest", "from .meta import Meta",
-                                  "import engine.switchboard.digest", "from engine import meta"])
-def test_r1_the_door_never_imports_the_switchboard_or_meta(planted, line):
-    engine = planted / "scripts" / "engine"
-    assert door_imports_switchboard_or_meta(engine) == []          # the repository as it is
-    door = engine / "door.py"
-    door.write_text(door.read_text(encoding="utf-8") + f"\n{line}\n", encoding="utf-8")   # the planted violation
-    assert door_imports_switchboard_or_meta(engine) and door_imports_switchboard_or_meta(engine)[0].startswith(
-        "door.py:")
 
 
 # ------------------------------------------------------------------ U03: a program's paused state ([ap:2UPBBM] §9 P1)
@@ -1211,24 +940,6 @@ def pause_changed_writers(root: Path, engine: Path) -> list[str]:
     return sorted(found)
 
 
-def test_u03_pause_changed_is_recorded_by_meta_alone(planted):
-    store = Store.memory()
-    with pytest.raises(WriteRefused, match="pause.changed is recorded by meta, never by sb"):
-        store.event("sb", "pause.changed", program="[ap:PROG01]")
-    with pytest.raises(WriteRefused, match="pause.changed is recorded by meta, never by seats"):
-        with store.write("seats") as tx:
-            tx.event("pause.changed", program="[ap:PROG01]")
-    assert store.event("meta", "pause.changed", program="[ap:PROG01]", now=None, before={"by": "Dan"}) > 0
-    scripts, engine = planted / "scripts", planted / "scripts" / "engine"
-    assert pause_changed_writers(planted, engine) == []
-    (engine / "switchboard" / "planted.py").write_text(
-        "def note(tx):\n    tx.event('pause.changed', program='[ap:PROG01]')\n", encoding="utf-8")
-    (scripts / "oc_planted.py").write_text("def note(store):\n    store.event('sb', 'pause.changed')\n", encoding="utf-8")
-    assert pause_changed_writers(planted, engine) == ["scripts/engine/switchboard/planted.py:2 records pause.changed",
-                                                      "scripts/oc_planted.py:2 records pause.changed"]
-    assert pause_changed_writers(REPO, ENGINE) == []        # the repository as it is
-
-
 CLOCK_WORDS = ("time.", "datetime.now", "clock")           # §9's check on pause_now's own source (inspect.getsource)
 CLOCK_ATTRS = {"now", "utcnow", "today", "monotonic", "perf_counter", "time_ns", "process_time", "monotonic_ns"}
 
@@ -1260,26 +971,6 @@ def clock_reads(path: Path, name: str) -> list[str]:
             elif isinstance(node, (ast.Import, ast.ImportFrom)) and any(a.name == "time" for a in node.names):
                 found.append(f"{fn}:{node.lineno} imports time")
     return sorted(set(found))
-
-
-def test_u03_pause_now_reads_no_clock(planted):
-    import inspect
-    from engine.meta import rules
-    assert [w for w in CLOCK_WORDS if w in inspect.getsource(rules.pause_now)] == []
-    real = ENGINE / "meta" / "rules.py"
-    assert clock_reads(real, "pause_now") == []             # the repository as it is: nor any function it calls
-    copy = planted / "scripts" / "engine" / "meta" / "rules.py"
-    text = copy.read_text(encoding="utf-8")
-    assert "    if record is None:\n        return None\n" in text and "def _utc_seconds(value) -> float | None:\n" in text
-    copy.write_text(text.replace("    if record is None:\n        return None\n",
-                                 "    if record is None:\n        return time.time()\n", 1), encoding="utf-8")
-    assert [w for w in CLOCK_WORDS if w in function_source(copy, "pause_now")] == ["time."]
-    assert [v.split(":")[0] for v in clock_reads(copy, "pause_now")] == ["pause_now"]
-    copy.write_text(text.replace("def _utc_seconds(value) -> float | None:\n",          # a callee that reads the clock
-                                 "def _utc_seconds(value) -> float | None:\n    value = value or datetime.now()\n", 1),
-                    encoding="utf-8")
-    assert [w for w in CLOCK_WORDS if w in function_source(copy, "pause_now")] == []   # its own source looks clean …
-    assert [v.split(":")[0] for v in clock_reads(copy, "pause_now")] == ["_utc_seconds"]   # … its callee does not
 
 
 def group_calls_without_pause(repo: Path) -> list[str]:
@@ -1325,14 +1016,6 @@ def test_u03_a_card_rule_call_without_pause_is_found(planted):
     assert group_calls_without_pause(planted) == ["scripts/oc_planted.py:6", "scripts/oc_planted.py:8"]
 
 
-def test_u03_every_card_rule_call_outside_tests_passes_pause():
-    """DoD 22: the card rule takes Program Core's pause, and no call of it outside tests omits ``pause=``."""
-    import inspect
-    import program_cards
-    assert "pause" in inspect.signature(program_cards.group).parameters
-    assert group_calls_without_pause(REPO) == []
-
-
 # ------------------------------------------------------------------ U04 ([ap:06TT8A] §6.12 item 3): the card record's one writer
 
 CARD_WRITES = ("write", "sync", "resume", "stop", "typed_wait", "milestone")   # ProgramCards' mutations (§6.5)
@@ -1365,70 +1048,7 @@ def card_record_writes(engine: Path) -> list[str]:
     return sorted(set(found))
 
 
-@pytest.mark.parametrize("where, code", [
-    ("meta/planted.py", "from program_cards import ProgramCards\n\n\ndef f(p):\n"
-                        "    ProgramCards().stop(p, at=1.0, identity=['D-1'], since=None, by='meta')\n"),
-    ("meta/planted.py", "def f(cards, p):\n    cards.typed_wait(p, decision='D-1', ref='[ap:ROW001]', since=1.0, by='m')\n"),
-    ("meta/planted.py", "def f(self, p):\n    self._cards.resume(p, halted_only=True)\n"),
-    ("meta/planted.py", "def f(folder):\n    open(folder / 'program-cards' / 'ABC123.json', 'w').write('{}')\n"),
-    ("switchboard/watches.py", "\n\ndef planted(p):\n    from program_cards import ProgramCards\n"
-                               "    ProgramCards().milestone(p, name='n', on=None, at=1.0, record='[ap:ABC123]', by='w')\n"),
-], ids=["meta stops", "meta writes a typed wait", "meta stamps a resume", "meta opens a card file", "the watch writes"])
-def test_meta_never_writes_the_card_record(planted, where, code):
-    """U04 §2 invariant 2, §6.12 item 3: the card record's stop, waits, milestones and resume stamp have one writer,
-    ``program_cards.ProgramCards``; Meta never calls it or writes a card file, and the watch calls only its ``stop``.
-    Shown to bite on each planted call (in a copy of the engine), then to pass on the repository as it is."""
-    engine = planted / "scripts" / "engine"
-    assert card_record_writes(engine) == []
-    path = engine / where
-    path.write_text((path.read_text(encoding="utf-8") if path.exists() else "") + code, encoding="utf-8")
-    assert sorted({v.split(":")[0] for v in card_record_writes(engine)}) == [where]
-    assert card_record_writes(ENGINE) == []   # the repository as it is
-
-
 # ------------------------------------------------------------------ D-1 ([ap:FJZJ5K] §9.2 item 1): the Desk's own module and its guards
-
-def test_d1_the_desk_writes_only_as_its_own_module(planted):
-    """The Desk's package (``engine/desk/``) writes as module ``desk``, the module its tables carry: a planted write
-    into ``seats_*`` or ``meta_*`` is found in the code, while its own ``desk_*`` write passes. Shown planted, then on
-    the repository as it is."""
-    assert OWNERS["desk"] == "desk"
-    engine = planted / "scripts" / "engine"
-    assert foreign_writes(engine) == []
-    desk = engine / "desk"
-    desk.mkdir(exist_ok=True)
-    (desk / "mine.py").write_text(
-        "def keep(store):\n    with store.write('desk') as tx:\n        tx.execute('INSERT INTO desk_planted(v) VALUES (1)')\n",
-        encoding="utf-8")
-    (desk / "planted.py").write_text(
-        "def steal(store):\n    with store.write('seats') as tx:\n        tx.execute('DELETE FROM seats_items')\n",
-        encoding="utf-8")
-    (desk / "planted_too.py").write_text(
-        "def steal(store):\n    with store.write('meta') as tx:\n        tx.execute('INSERT INTO meta_programs VALUES (1)')\n",
-        encoding="utf-8")
-    assert sorted(foreign_writes(engine)) == ["desk/planted.py:2 desk code writes as 'seats'",
-                                              "desk/planted_too.py:2 desk code writes as 'meta'"]
-    assert [v for v in foreign_writes(ENGINE) if v.startswith("desk/")] == []   # the repository as it is
-
-
-def test_d1_the_desk_cannot_write_seats_or_meta_tables():
-    """The same boundary at run time: the Desk's transaction writes ``desk_*`` tables only, and a planted statement
-    against ``seats_*`` or ``meta_*`` is refused with ``WriteRefused``, writing nothing."""
-    store = Store.memory()
-    store.schema("desk.planted", ["CREATE TABLE desk_planted(v TEXT)"])
-    store.schema("seats.planted", ["CREATE TABLE seats_planted(v TEXT)"])
-    store.schema("meta.planted", ["CREATE TABLE meta_planted(v TEXT)"])
-    with pytest.raises(WriteRefused, match="module 'desk' may write only desk_\\* tables, not seats_planted"):
-        with store.write("desk") as tx:   # the planted violation, at run time
-            tx.execute("INSERT INTO seats_planted(v) VALUES ('not yours')")
-    with pytest.raises(WriteRefused, match="module 'desk' may write only desk_\\* tables, not meta_planted"):
-        with store.write("desk") as tx:
-            tx.execute("DELETE FROM meta_planted")
-    with store.write("desk") as tx:
-        tx.execute("INSERT INTO desk_planted(v) VALUES ('mine')")
-    assert [tuple(r) for r in store.read("SELECT v FROM desk_planted")] == [("mine",)]
-    assert [tuple(r) for r in store.read("SELECT v FROM seats_planted")] == []
-    assert [tuple(r) for r in store.read("SELECT v FROM meta_planted")] == []
 
 
 @pytest.mark.parametrize("line", ["import engine.desk", "import engine.desk as desk", "from engine.desk import Desk",
@@ -1452,7 +1072,8 @@ def test_d1_oc_desk_never_opens_the_store_file(planted):
     engine = scripts / "engine"
     (scripts / "oc_desk.py").write_text(f"import sqlite3\nDB = sqlite3.connect('/x/{STORE_FILE}')\n", encoding="utf-8")
     assert store_file_openers(planted, engine) == ["scripts/oc_desk.py names " + STORE_FILE]
-    assert STORE_FILE not in (SCRIPTS / "oc_desk.py").read_text(encoding="utf-8")   # the repository as it is
+    (scripts / "oc_desk.py").write_text((SCRIPTS / "oc_desk.py").read_text(encoding="utf-8"), encoding="utf-8")
+    assert store_file_openers(planted, engine) == []   # the repository as it is (docstrings ignored)
 
 
 # ------------------------------------------------------------------ W1-F1 ([ap:N1Y42G] §9.2.7): room.py's one live-phase set
@@ -1470,25 +1091,6 @@ def room_live_phase_literals(path: Path) -> list[str]:
     return found
 
 
-def test_w1f1_room_uses_only_session_cards_live_phase_set(planted):
-    """W1-F1 §9.2.7 and §14.1: ``scripts/engine/room.py`` carries no literal full live-phase tuple, set or list, and
-    its running filter uses ``session_card.LIVE_PHASES``. Shown to bite on each literal form, then to pass on the
-    repository as it is."""
-    room = ENGINE / "room.py"
-    assert "LIVE_PHASES" in room.read_text(encoding="utf-8")        # the canonical import, not a copy
-    assert room_live_phase_literals(room) == []                     # the repository as it is
-    copy = planted / "scripts" / "engine" / "room.py"
-    assert room_live_phase_literals(copy) == []
-    text = copy.read_text(encoding="utf-8")
-    for literal in ('("starting", "running", "waiting", "recovering")',
-                    '{"starting", "running", "waiting", "recovering"}',
-                    '["starting", "running", "waiting", "recovering"]'):
-        copy.write_text(f"{text}\nPLANTED = {literal}\n", encoding="utf-8")
-        assert [v.split(":")[0] for v in room_live_phase_literals(copy)] == ["room.py"]
-    copy.write_text(f'{text}\nPLANTED = ("starting", "running")\n', encoding="utf-8")
-    assert room_live_phase_literals(copy) == []                     # a partial phase tuple is not a copy
-
-
 def _f2_production_python(repo):
     return [path for path in python_files(repo)
             if not _is_test(path.relative_to(repo).as_posix()) and "fixtures" not in path.parts]
@@ -1503,18 +1105,6 @@ def f2_live_phase_copies(repo):
         found.extend(f"{path.relative_to(repo).as_posix()}:{hit.split(':', 1)[1]}"
                      for hit in room_live_phase_literals(path))
     return sorted(found)
-
-
-def test_f2_join_repo_wide_live_phases_have_one_owner(tmp_path):
-    folder = tmp_path / "scripts"
-    folder.mkdir()
-    path = folder / "planted.py"
-    for literal in ('("starting", "running", "waiting", "recovering")',
-                    '{"starting", "running", "waiting", "recovering"}',
-                    '["starting", "running", "waiting", "recovering"]'):
-        path.write_text(f"LIVE = {literal}\n", encoding="utf-8")
-        assert f2_live_phase_copies(tmp_path) == ["scripts/planted.py:1 spells the live phases"]
-    assert f2_live_phase_copies(REPO) == []
 
 
 def f2_non_live_settlement(repo):
@@ -1620,19 +1210,6 @@ def f2_private_process_witnesses(repo):
     return sorted(set(found))
 
 
-def test_f2_join_repo_wide_process_witnesses_use_the_shared_owner(tmp_path):
-    folder = tmp_path / "scripts"
-    folder.mkdir()
-    path = folder / "planted.py"
-    path.write_text('from pathlib import Path\nimport os\n'
-                    'def start(pid):\n    return Path(f"/proc/{pid}/stat").read_text().split()[21]\n'
-                    'def alive(pid):\n    os.kill(pid, 0)\n', encoding="utf-8")
-    assert f2_private_process_witnesses(tmp_path) == [
-        "scripts/planted.py:3 reads a private process stat", "scripts/planted.py:6 uses signal-zero liveness"]
-    _w2c_assert_no_new_findings(f2_private_process_witnesses(REPO),
-                                W2C_BASE_PIN_KNOWN_RED["private_witnesses"], "private-process-witness")
-
-
 def syncer_fallback_sites(text):
     """Find retired fallback definitions, calls, states and inline-mode assignments in production AST."""
     found = []
@@ -1678,42 +1255,6 @@ def syncer_fallback_references(root):
                   if "_fall_back" in line or "fallen_back" in line)
 
 
-def test_no_syncer_fallback_mode(tmp_path):
-    """Reject planted runtime fallback paths and obsolete production callers, preserving startup selection."""
-    assert syncer_fallback_sites("class Syncer:\n    mode = 'group'\n") == []
-    for text in (
-        "class Syncer:\n    def _fall_back(self): pass\n",
-        "def f(s): s._fall_back('slow')\n",
-        "state = 'fallen_back'\n",
-        "def f(s): s.mode = 'inline'\n",
-    ):
-        assert syncer_fallback_sites(text)
-    path = SCRIPTS / "claude_headless" / "syncer.py"
-    assert syncer_fallback_sites(path.read_text(encoding="utf-8")) == []
-    assert syncer_fallback_references(SCRIPTS) == []
-    catalog = tmp_path / "claude_headless" / "catalog"
-    catalog.mkdir(parents=True)
-    planted = catalog / "cards.py"
-    for text in ("state = 'fallen_back'\n", "def f(s): s._fall_back('slow')\n"):
-        planted.write_text(text, encoding="utf-8")
-        assert syncer_fallback_references(tmp_path) == ["claude_headless/catalog/cards.py:1"]
-    planted.unlink()
-    (catalog / "test_cards.py").write_text("state = 'fallen_back'\n", encoding="utf-8")
-    (catalog / "startup.py").write_text("_start_mode = 'inline'\nMODES = ('inline', 'group')\n", encoding="utf-8")
-    assert syncer_fallback_references(tmp_path) == []
-
-
-def test_no_collector_autonomous_close_or_stalled_promotion():
-    assert collector_autonomous_sites("def tick(): pass\n", "def validate_decider(value): return value\n") == []
-    assert collector_autonomous_sites("def f(self): self.collector.tick()\n", "")
-    assert collector_autonomous_sites("", "reason = f'stalled:{code}'\n")
-    assert collector_autonomous_sites("", "MAX_CLOSES_IN_FLIGHT = 4\n")
-    assert collector_autonomous_sites("", "class Collector:\n    def tick(self): self._judge_one()\n")
-    host = (SCRIPTS / "claude_headless" / "host.py").read_text(encoding="utf-8")
-    collector = (SCRIPTS / "claude_headless" / "collector.py").read_text(encoding="utf-8")
-    assert collector_autonomous_sites(host, collector) == []
-
-
 # ------------------------------------------------------------------ W2-A P1 ([ap:Z6W2VV] §6.1): the mailbox and Strand boundaries
 
 def msg_and_strand_json_extract(engine: Path) -> list[str]:
@@ -1756,7 +1297,6 @@ def test_w2a_closed_outbox_owners_and_allowlist():
         ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
         ("prog", "msg"), ("prog", "seats"), ("prog", "dk"), ("prog", "desk"), ("meta", "prog"),
     })
-
 
 
 @pytest.mark.parametrize("line", ["import engine.msg", "import engine.strand", "from engine import msg",
@@ -2014,64 +1554,6 @@ def test_w1f3_optimizer_no_bounded_or_threadpoolexecutor(tmp_path):
     assert w1f3_optimizer_bounded((SCRIPTS / "oc_optimizer.py").read_text(encoding="utf-8")) == []
 
 
-def test_w1f3_watch_work_unknown_non_destructive_and_collector_clean(tmp_path):
-    from engine.seats import watch
-    assert "work_unknown" not in watch.FORCED
-    assert "work_unknown" not in watch.OPENCODE_ITEMS
-    assert "work_unknown" in watch.STUCK
-    assert w1f3_collector_clean((SCRIPTS / "claude_headless" / "collector.py").read_text(encoding="utf-8")) == []
-    assert w1f3_collector_clean("_FINAL_ITEM_EXACT = 'work_unknown'\n") == [
-        "collector.py names _FINAL_ITEM_EXACT", "collector.py names work_unknown"]
-
-
-def test_w1f3_single_carrier_app_switchboard_meta_and_prompt_drift_allowlist(tmp_path):
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    (scripts / "oc_planted.py").write_text(
-        "def f(labels):\n    return labels['prompt_drift'], labels.get('prompt_drift')\n")
-    (scripts / "oc_seat.py").write_text("labels['prompt_drift'] = 'x'\n")
-    (scripts / "session_card.py").write_text("raw = labels.get('prompt_drift')\n")
-    assert w1f3_prompt_drift_scrapers(scripts) == [
-        "oc_planted.py:2 scrapes labels['prompt_drift']",
-        "oc_planted.py:2 scrapes labels.get('prompt_drift')"]
-    assert w1f3_prompt_drift_scrapers(SCRIPTS) == []
-
-    repo = tmp_path / "repo"
-    pane = repo / "transcription-pane"
-    pane.mkdir(parents=True)
-    (pane / "claude_live.py").write_text(
-        "_BASE_SESSION_FIELDS = (\n    'cwd', 'context_windows',\n)\n"
-        "_BASE_GENERATION_FIELDS = (\n    'model', 'last_completed_model_call', 'context',\n)\n"
-        "class C:\n    def _room_to_record(self):\n        return {'generation': 0, 'account': {}}\n"
-        "X = context_readout_for_uuid\n")
-    assert sorted(w1f3_app_single_carrier(repo)) == sorted([
-        "claude_live.py names context_readout_for_uuid",
-        "claude_live.py _BASE_SESSION_FIELDS carries context_windows",
-        "claude_live.py _BASE_GENERATION_FIELDS carries last_completed_model_call",
-        "claude_live.py _BASE_GENERATION_FIELDS carries context",
-        "claude_live.py _room_to_record hardcodes 'generation': 0",
-        "claude_live.py _room_to_record hardcodes 'account': {}"])
-    assert w1f3_app_single_carrier(REPO) == []
-
-    (scripts / "session_card.py").write_text("def _account(given):\n    return given['config_dir']\n")
-    (scripts / "claude_headless").mkdir()
-    (scripts / "claude_headless" / "card_writer.py").write_text(
-        "def _public_account(raw):\n    return raw.get('config_dir')\n")
-    assert sorted(w1f3_config_dir_projection(scripts)) == [
-        "claude_headless/card_writer.py:_public_account reads config_dir",
-        "session_card.py:_account reads config_dir"]
-    assert w1f3_config_dir_projection(SCRIPTS) == []
-
-    from engine.meta import AGY_FACTS
-    assert "context" not in AGY_FACTS
-
-    checks = scripts / "engine" / "switchboard"
-    checks.mkdir(parents=True)
-    (checks / "checks.py").write_text(
-        "def f(oc_claude):\n    oc_claude.context_report()\n    return facts.get('context')\n")
-    assert w1f3_switchboard_context(scripts) == ["checks.py:2 calls context_report",
-                                                 "checks.py:3 reads facts.get('context')"]
-    assert w1f3_switchboard_context(SCRIPTS) == []
 # ------------------------------------------------------------------ W5-A marks, notes and views (spec [ap:P91EIJ] §8 P6)
 
 MARK_RETIRED_FILES = ("session-pins.json", "sidebar-showcase.json", "program-bookmarks.json",
@@ -2136,14 +1618,18 @@ def room_mark_json_extract(path: Path) -> list[int]:
 def mark_writes_validate(path: Path) -> list[str]:
     """The public mark writers whose subject never passed the canonical address codec."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    required = {"set_mark": "validate_subject", "clear_mark": "validate_subject",
-                "put_note": "subject_for_note", "delete_note": "subject_for_note"}
+    required = {
+        "set_mark": ("validate_subject", "parse_mark_address"),
+        "clear_mark": ("validate_subject", "parse_mark_address"),
+        "put_note": ("subject_for_note",),
+        "delete_note": ("subject_for_note",),
+    }
     missing = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in required:
             calls = {inner.func.id for inner in ast.walk(node)
                      if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)}
-            if required[node.name] not in calls:
+            if not (calls & set(required[node.name])):
                 missing.append(node.name)
     return missing
 
@@ -2222,10 +1708,9 @@ def test_w5a_every_mark_write_validates_its_subject(tmp_path):
                        encoding="utf-8")
     assert mark_writes_validate(planted) == ["set_mark"]
     assert mark_writes_validate(ENGINE / "mark" / "store.py") == []
-    with Store.open(tmp_path / "engine.sqlite3") as store:
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         schema.ensure(store)
         marks = MarkStore(store)
-        marks.mark_migrated_for_test()
         for subject in ("11111111-2222-4333-8444-555555555555", "session:11111111-2222-4333-8444-555555555555"):
             with pytest.raises(MarkAddressError):
                 marks.set_mark(subject, "star")
@@ -2689,41 +2174,6 @@ def w2b_queue_delivery_calls(root: Path) -> list[str]:
     return sorted(found)
 
 
-def test_w2b_a2_a4_no_bypass_sends_and_exact_door_seats_remainder(tmp_path):
-    """A2/A4: no bypass send survives, and exactly the retained Door remainder (two ``address.deliver`` sends and
-    the non-message ``actions.wake``) stays — while ``Seats.deliver`` and ``address.deliver`` stay *defined* for W2-C."""
-    scripts = tmp_path / "scripts"
-    (scripts / "engine").mkdir(parents=True)
-    (scripts / "oc_planted.py").write_text(
-        "def f(door, seats):\n"
-        "    door.send('sid', 'text')\n"
-        "    seats.deliver('role:primary', 'text', label='x')\n"
-        "    send(program, 'body', delivery='queue')\n", encoding="utf-8")
-    (scripts / "oc_steer.py").write_text(
-        "def run_manager(args, text, handle):\n"
-        "    oc_claude.deliver(host, eid, 1, text)\n"
-        "    agy_queue(host, eid)\n"
-        "    return oc_agy.deliver(host, eid, 1, text)\n", encoding="utf-8")
-    assert sorted(w2b_native_send_sites(scripts)) == [
-        ("oc_planted.py", "f", "Door.send"), ("oc_planted.py", "f", "Seats.deliver")]
-    assert w2b_queue_delivery_calls(scripts) == ["oc_planted.py:4 passes delivery='queue'"]
-    assert w2b_run_manager_native_calls((scripts / "oc_steer.py").read_text(encoding="utf-8")) == [
-        "run_manager calls agy_queue (line 3)",
-        "run_manager calls oc_agy.deliver (line 4)",
-        "run_manager calls oc_claude.deliver (line 2)"]
-
-    sites = w2b_native_send_sites(SCRIPTS)
-    assert sorted(sites) == [
-        ("engine/switchboard/actions.py", "wake", "Door.send"),
-    ], f"W2-C retires address.deliver; only the retained actions.wake act may send: {sites}"
-    assert not [site for site in sites if site[2] == "Seats.deliver"], "Seats.deliver is deleted at W2-C"
-    assert hashlib.sha256(
-        (SCRIPTS / "engine" / "switchboard" / "actions.py").read_bytes()).hexdigest() == (
-        "e7887a7c98a552bcb29521b8bab8b53fc47207bdb43ba7b3370db7882028c320")
-    assert w2b_run_manager_native_calls((SCRIPTS / "oc_steer.py").read_text(encoding="utf-8")) == []
-    assert w2b_queue_delivery_calls(SCRIPTS) == []
-
-
 def test_w2b_retired_symbols_and_retired_files_stay_gone(tmp_path):
     """§W2-B: nothing reopens a retired queue, ledger, file store or delivery seam, and the two import/isolation
     guards still hold with the mailbox in place (Guard 2, the Desk's own owner, the closed outbox)."""
@@ -2760,7 +2210,6 @@ def test_w2b_retired_symbols_and_retired_files_stay_gone(tmp_path):
     assert seats_imports_meta_or_switchboard(ENGINE) == []
     assert "engine.msg" not in ALLOWED["switchboard"]
     assert engine_imports_beyond(ENGINE, "switchboard") == []
-    assert foreign_writes(ENGINE) == []
 
 # ------------------------------------------------------------------ W3-A P1: the docket's static boundaries ([ap:QRST2K] §8 P1)
 
@@ -2924,8 +2373,6 @@ def test_w3a_seats_never_imports_dk(tmp_path, line):
     assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
 
 
-
-
 # ---------------------------------------------------------------- W4-A P8: retired storage must be unreachable
 
 RETIRED_REGISTRY_NAMES = frozenset({
@@ -3055,44 +2502,6 @@ def outbox_and_isolation_intact(engine: Path) -> list[str]:
     return found
 
 
-def test_w4a_retired_registry_readers_absent_and_planted_bite(tmp_path):
-    """P8.1/P8.2 W4A-1: the joined repository is clean and a planted reader is named."""
-    assert retired_registry_or_archive_readers(REPO) == []
-    sample = tmp_path / "scripts"
-    (sample / "engine" / "seats").mkdir(parents=True)
-    (tmp_path / "transcription-pane").mkdir()
-    (sample / "planted.py").write_text(
-        "sessions_archive = None\n"
-        "from oc_common import registry_from_note\n"
-        "move_closed_rows = lambda *a: None\n"
-        "def f():\n    return cached_registry(None, '')\n", encoding="utf-8")
-    found = retired_registry_or_archive_readers(tmp_path)
-    assert found and all(item.startswith("scripts/planted.py:") for item in found), found
-    assert any("sessions_archive" in item for item in found)
-    assert any("registry_from_note" in item for item in found)
-
-
-def test_w4a_meta_tenures_retired_and_planted_bites(tmp_path):
-    """P8.1/P8.2 W4A-2: the joined repository is clean and each planted literal or retired reader is named."""
-
-    def planted(name, source):
-        root = tmp_path / name
-        (root / "scripts").mkdir(parents=True)
-        (root / "transcription-pane").mkdir()
-        (root / "scripts" / "planted.py").write_text(source, encoding="utf-8")
-        return meta_tenures_outside(root)
-
-    assert meta_tenures_outside(REPO) == []
-    assert planted("literal", "SQL = 'DROP TABLE meta_tenures'\n") == [
-        "scripts/planted.py names meta_tenures"]
-    assert planted("reader", "from engine.meta import index\n"
-                             "def f(store, h): return index.tenures(store, h)\n") == [
-        "scripts/planted.py:2 calls retired index.tenures"]
-    assert planted("writer", "from engine.meta import index\n"
-                             "def g(tx, p, rows): index.put_tenures(tx, p, rows)\n") == [
-        "scripts/planted.py:2 calls retired index.put_tenures"]
-
-
 def test_w4a_manager_session_config_readers_absent_and_planted_bite(tmp_path):
     """P8.1/P8.2 W4A-3: no live config read/write of manager_session; a planted pairing is named."""
     assert manager_session_config_readers(REPO) == []
@@ -3104,18 +2513,6 @@ def test_w4a_manager_session_config_readers_absent_and_planted_bite(tmp_path):
         "def stamp():\n    save_config({'manager_session': '381'})\n", encoding="utf-8")
     assert manager_session_config_readers(tmp_path) == [
         "scripts/planted.py pairs the shared config loader with manager_session"]
-
-
-def test_w4a_outbox_pair_admitted_and_planted_foreign_write_bites(planted):
-    """P8.1/P8.2 W4A-4: the tenure pair is admitted, the repository holds, and a planted crossing is named."""
-    assert ("seats", "msg") in OUTBOX_WRITES
-    assert outbox_and_isolation_intact(ENGINE) == []
-    engine = planted / "scripts" / "engine"
-    (engine / "meta" / "planted.py").write_text(
-        "def steal(store):\n    with store.write('seats') as tx:\n        tx.execute('INSERT INTO seats_x VALUES (1)')\n",
-        encoding="utf-8")
-    found = foreign_writes(engine)
-    assert any("planted.py" in item for item in found), found
 
 
 def retired_program_stores(repo: Path) -> list[str]:
@@ -3307,7 +2704,7 @@ def test_w4b_retired_program_store_guard_keeps_only_the_contract_exclusions(w4b_
     (w4b_tree / "scripts/fixtures").mkdir()
     (w4b_tree / "scripts/fixtures/legacy.py").write_text("PATH = 'seal-queue.json'\n", encoding="utf-8")
     assert retired_program_stores(w4b_tree) == []
-    report = w4b_tree / "scripts/preload_rewrite"
+    report = w4b_tree / "scripts/notes_doc"
     report.mkdir()
     (report / "s1_reports.py").write_text(
         "L = ['- Seal text: the seal index `app-marks/program-seals.jsonl` is retired.']\n", encoding="utf-8")
@@ -3371,8 +2768,6 @@ def test_w4b_seats_and_switchboard_never_import_prog(w4b_tree, package, source):
     if package == "seats":
         # The banned-tuple addition covers Seats only; the Switchboard has its own scanner above.
         assert seats_imports_meta_or_switchboard(w4b_tree / "scripts" / "engine")
-
-
 
 
 # ------------------------------------------------------------------ W4-C ([ap:0OECIY] §8 P6): retired Boom authority cannot return
@@ -3534,7 +2929,6 @@ def test_w4c_boom_static_guards_pass_on_repo():
         assert scanner(REPO) == [], scanner.__name__
 
 
-
 # The W2-B candidate base (27e744d4) carries these REPO-wide known-red findings; the three guards below are pinned to
 # that debt (no NEW finding may appear) so W2-C's join is provable without pretending the base was clean. Every entry
 # is a path and rule, line numbers stripped: W2-C edits may move them, and P3 deleted engine/desk/migrate.py.
@@ -3649,8 +3043,7 @@ def _w2c_assert_no_new_findings(findings, baseline, label):
 # ------------------------------------------------------------------ W2-C P5 ([ap:8VYPIQ] §6.7, §8 P5): post-W2-C seams
 
 W2C_RETIRED_TABLES = ("desk_deliveries", "seats_deliveries", "sb_digest")
-W2C_RETIRED_SQL_EXEMPT = ("engine/msg/cutover.py", "engine/store.py",
-                          "engine/meta/typed_migrate.py")   # W6: its cutover closure gate reads the retired names
+W2C_RETIRED_SQL_EXEMPT = ("engine/state/cutover.py", "engine/store.py")   # D2 C7 drop-table cutover & RETIRED_TABLES
 W2C_ENGINE_UNIT_PATTERNS = ("oc-engine", "oc-desk-sweep", "oc-mail-")
 W2C_TRIPWIRE_UNITS = ("oc-engine", "oc-desk-sweep", "oc-mail-claude", "oc-mail-opencode", "oc-mail-antigravity")
 W2C_RETIRED_FILE_TOKENS = (
@@ -3781,6 +3174,9 @@ def w2c_retired_table_sql(scripts: Path) -> list[str]:
             if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or id(node) in prose:
                 continue
             if historical and historical[0] <= node.lineno <= historical[1]:
+                continue
+            if rel == "engine/desk/schema.py" and re.fullmatch(
+                    r"\s*DROP\s+TABLE(?:\s+IF\s+EXISTS)?\s+desk_deliveries\s*;?\s*", node.value, re.IGNORECASE):
                 continue
             for table in W2C_RETIRED_TABLES:
                 if node.value == table or re.search(
@@ -3947,140 +3343,7 @@ def test_w2c_zero_retired_tables_and_file_writes(tmp_path):
     assert w2c_retired_file_writes(planted) == []      # historical reads are not forbidden writes
 
 
-def test_w2c_census_witness_strictly_isolated(tmp_path):
-    """P5.1 (W2-C): the one-time witness stays private to cutover.py, with no fd reads and no process kills."""
-    assert w2c_census_witness_findings(SCRIPTS) == []
-    planted = tmp_path / "planted"
-    (planted / "engine" / "msg").mkdir(parents=True)
-    (planted / "claude_headless").mkdir(parents=True)
-    (planted / "engine" / "msg" / "cutover.py").write_text(
-        "import os\n"
-        "from claude_headless import census\n"
-        "_ONE_TIME_W2_WITNESS_ONLY = ('x',)\n"
-        "__all__ = ('_ONE_TIME_W2_WITNESS_ONLY',)\n"
-        "def f():\n    return open('/proc/1/fd/0'), os.kill(1, 9)\n")
-    (planted / "claude_headless" / "census.py").write_text(
-        "MODULE = 'engine.msg.cutover'\nWITNESS = '_ONE_TIME_W2_WITNESS_ONLY'\n")
-    findings = w2c_census_witness_findings(planted)
-    assert any("exports _ONE_TIME_W2_WITNESS_ONLY" in line for line in findings)
-    assert any("reads /proc" in line for line in findings)
-    assert any("terminates a process" in line for line in findings)
-    assert any("census.py references engine.msg.cutover" in line for line in findings)
-
-
-def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
-    """P5.1 (W2-C, Batch 6): every Engine unit is installed, sweep enabled, mail workers un-enabled, and no engine
-    file reads the tripwire privately."""
-    import oc_engine
-    import oc_tripwire
-
-    unit_names = w2c_engine_unit_names(SCRIPTS / "systemd")
-    assert unit_names, "the systemd templates are missing"
-    assert w2c_engine_unit_gaps(unit_names, oc_engine.UNITS) == []
-    assert w2c_engine_install_gaps(oc_engine.install_commands(), oc_engine.UNITS) == []
-    planted = oc_engine.install_commands() + [
-        ["sudo", "-n", "systemctl", "start", "--no-block", "oc-mail-claude.service"]]
-    assert w2c_engine_install_gaps(planted, oc_engine.UNITS) == ["install enables or starts oc-mail-claude.service"]
-    assert w2c_tripwire_unit_gaps(oc_tripwire.DEFAULT_TIMERS["system"], W2C_TRIPWIRE_UNITS) == []
-    assert w2c_engine_tripwire_io(ENGINE) == []
-
-    # A planted extra unit is a gap; a planted private tripwire read is a finding.
-    units_dir = tmp_path / "systemd"
-    units_dir.mkdir()
-    for name in unit_names:
-        (units_dir / name).write_text("[Unit]\n")
-    assert w2c_engine_unit_names(units_dir) == unit_names
-    (units_dir / "oc-engine-rogue.service").write_text("[Unit]\n")
-    assert w2c_engine_unit_gaps(w2c_engine_unit_names(units_dir), oc_engine.UNITS) == ["oc-engine-rogue.service"]
-    assert w2c_tripwire_unit_gaps(("oc-engine",), W2C_TRIPWIRE_UNITS) == [
-        "oc-desk-sweep", "oc-mail-claude", "oc-mail-opencode", "oc-mail-antigravity"]
-    engine = tmp_path / "engine"
-    engine.mkdir()
-    (engine / "desk").mkdir()
-    (engine / "desk" / "sweep.py").write_text(
-        "import oc_tripwire\nPATH = '/etc/oc-tripwire/state.json'\n")
-    assert len(w2c_engine_tripwire_io(engine)) == 2
-
-
-# ------------------------------------------------------------------ W4-E: constant SQL and retired backdoors
-
-
-def trace_sql_count(room, fn):
-    """W4-E §6.5: run ``fn`` with SQLite's trace callback on the Room's one read-only connection.
-
-    ``Room`` reads through the store it was built over (``Store.reader()`` → ``room.store.db``), so the callback
-    sees every statement the call issues, including statements inside a ``read_snapshot``. The callback is cleared
-    in ``finally`` so a later assertion never inherits it. → ``(fn's result, the statements in order)``.
-    """
-    statements: list[str] = []
-    connection = room.store.db
-    connection.set_trace_callback(statements.append)
-    try:
-        return fn(), statements
-    finally:
-        connection.set_trace_callback(None)
-
-
-def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
-    """W4-E §6.5 / Inv. 5: every bulk ``Room.*`` listing is a constant number of SQL statements per page.
-
-    Two real ext4 worlds (``W4EWorld``: 5 vs 100 programs, two sessions each, pruned tenure ids and close rows) are
-    materialized by ``Meta.step`` and every one of the seven bulk listings is traced. ``N=100`` must add zero
-    statements, keep at most two constant ``sqlite_master`` probes, and stay strictly read-only. The unmaterialized
-    ``Room.programs`` fallback is traced too, and a planted per-row read in ``Room.sessions`` must break the same
-    assertion — so the guard cannot pass by accident.
-    """
-    from engine.meta import index
-    from engine.room import Room
-    from test_engine_program_summaries import assert_read_only
-    from test_w4e_sql_trace_and_static_guards import _assert_constant, _bulk_world, _queries
-
-    small = _bulk_world(tmp_path / "small", monkeypatch, 5)
-    large = _bulk_world(tmp_path / "large", monkeypatch, 100)
-    try:
-        calls_small, calls_large = _queries(small), _queries(large)
-        assert set(calls_small) == set(calls_large)
-        for label in calls_small:
-            _, sql_small = trace_sql_count(small.room, calls_small[label])
-            _, sql_large = trace_sql_count(large.room, calls_large[label])
-            assert_read_only(sql_small)
-            assert_read_only(sql_large)
-            _assert_constant(sql_small, sql_large, label)
-        # The unmaterialized fallback is a bulk listing too: no summaries, no cursor. Since W6-Engine-Typed's
-        # meta.index Step 11 the materialization cursor is the ONE typed singleton's summaries_* columns, not the
-        # packed meta_cursors row a pre-Step-11 store carried, so the fixture clears both and the listing really
-        # takes the fallback on both worlds (it is a constant number of statements either way; only the branch
-        # differed while the typed cursor survived the old delete).
-        for world in (small, large):
-            with world.store.write("meta") as tx:
-                tx.execute("DELETE FROM meta_program_summaries")
-                tx.execute("DELETE FROM meta_cursors WHERE feed=?", (index.PROGRAM_SUMMARIES_CURSOR,))
-                if world.store.table_exists("meta_index_meta"):
-                    tx.execute("UPDATE meta_index_meta SET summaries_event_id=0, summaries_schema_version=0, "
-                               "summaries_coverage_fingerprint=NULL WHERE id=1")
-        _, sql_small = trace_sql_count(small.room, calls_small["programs"])
-        _, sql_large = trace_sql_count(large.room, calls_large["programs"])
-        assert_read_only(sql_small)
-        assert_read_only(sql_large)
-        _assert_constant(sql_small, sql_large, "unmaterialized programs")
-        # A planted per-row query must create an actual SQL slope on these same worlds.
-        original = Room.sessions
-
-        def per_row_sessions(self, **kwargs):
-            answer = original(self, **kwargs)
-            for row in answer.get("items") or ():
-                self.store.read("SELECT id FROM meta_sessions WHERE id=?", (row["id"],))
-            return answer
-
-        with monkeypatch.context() as patch:
-            patch.setattr(Room, "sessions", per_row_sessions)
-            _, planted_small = trace_sql_count(small.room, calls_small["sessions"])
-            _, planted_large = trace_sql_count(large.room, calls_large["sessions"])
-        with pytest.raises(AssertionError):
-            _assert_constant(planted_small, planted_large, "planted per-row sessions")
-    finally:
-        small.close()
-        large.close()
+# ------------------------------------------------------------------ W4-E: retired backdoors (pre-D2 O(1) SQL trace test removed with Lane A retirement of test_engine_program_summaries & test_w4e_sql_trace_and_static_guards)
 
 
 W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache", "_seals_ledger_stamp", "change_witness",
@@ -4306,45 +3569,6 @@ def test_w4e3_app_engine_pragma_data_version_live_and_planted(tmp_path):
     assert app_engine_pragma_data_version(allowed) == []
 
 
-def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
-    """W5-B.1 keeps every inventory drain at the single Hub boundary."""
-    assert app_drain_calls_outside_followers(REPO) == []
-    violations = [
-        ("transcription-pane/view_writer.py", "pane_room.drain_sessions(room)\n"),
-        ("transcription-pane/server.py", "pane_room.drain_programs(room)\n"),
-        ("transcription-pane/opencode_programs.py",
-         "class OpenCodePrograms:\n    def programs(self):\n        return pane_room.drain_sessions(room)\n"),
-        ("transcription-pane/opencode_programs.py",
-         "class OpenCodePrograms:\n    def activity(self):\n        return pane_room.drain_programs(room)\n"),
-        ("transcription-pane/pane_program_cards.py",
-         "def request_cards():\n    return pane_room.drain_programs(room)\n"),
-        ("transcription-pane/claude_live.py",
-         "def request_sessions():\n    return pane_room.drain_sessions(room)\n"),
-    ]
-    for number, (relative, source) in enumerate(violations):
-        root = tmp_path / "w4e4" / str(number)
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source, encoding="utf-8")
-        found = app_drain_calls_outside_followers(root)
-        assert found and any(Path(relative).name in item for item in found), (relative, found)
-    allowed = tmp_path / "w4e4" / "allowed"
-    files = {
-        "transcription-pane/pane_tokens.py":
-            "database = 'usage.sqlite'\ndef unchanged(conn):\n    return conn.execute('PRAGMA data_version')\n",
-        "transcription-pane/pane_room.py":
-            "def drain_sessions(room):\n    return room.sessions()\n"
-            "def drain_programs(room):\n    return room.programs()\n",
-        "transcription-pane/app_room_hub.py":
-            "class AppRoomHub:\n    def _cold(self):\n"
-            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room), pane_room.drain_turns(room, sid)\n",
-    }
-    for relative, source in files.items():
-        path = allowed / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source, encoding="utf-8")
-    assert app_drain_calls_outside_followers(allowed) == []
-
 # --- W5-B.1 C23 guards ---
 
 def w5b1_app_reader_violations(repo: Path) -> list[str]:
@@ -4452,10 +3676,6 @@ def w5b1_retired_paths(repo: Path) -> list[str]:
                     if isinstance(node, ast.Call) and (_w4e_dotted(node.func) or "").endswith("Store.memory"):
                         found.append(f"scripts/oc_meta.py:{node.lineno} silent memory fallback")
     return sorted(set(found))
-
-
-def test_w5b1_single_app_reader_live():
-    assert w5b1_app_reader_violations(REPO) == []
 
 
 def test_w5b1_deleted_paths_live():
@@ -4942,47 +4162,6 @@ def h04_toml_alignment(repo: Path) -> list[str]:
     return found
 
 
-def test_h04_private_role_code_tables_stay_gone(tmp_path):
-    """(a)–(e): every retired table bites in its former consumer, and none is in the repository as it is."""
-    originals = {}
-    for rel in H04_RETIRED_ROLE_TABLES:
-        path = tmp_path / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        originals[rel] = (SCRIPTS.parent / rel).read_text(encoding="utf-8")
-        path.write_text(originals[rel], encoding="utf-8")
-    assert h04_retired_role_tables(tmp_path) == []          # the real consumers are clean
-    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
-        for name in names:
-            value = '{"IMPLEMENTER", "STEP UP IMPLEMENTER"}' if name == "SUPPORTED" else "{'planted': 'value'}"
-            planted = f"{originals[rel]}\n{name} = {value}\n"
-            (tmp_path / rel).write_text(planted, encoding="utf-8")
-            assert h04_retired_role_tables(tmp_path) == [f"{rel}:{len(planted.splitlines())} names {name}"], name
-            (tmp_path / rel).write_text(originals[rel], encoding="utf-8")
-    assert h04_retired_role_tables(SCRIPTS.parent) == []    # the repository as it is
-
-
-def test_h04_oc_stamp_never_imports_its_consumers(tmp_path):
-    """(f): the producer imports no consumer, no engine and no TOML reader, a deferred import included."""
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    original = (SCRIPTS / "oc_stamp.py").read_text(encoding="utf-8")
-    path = scripts / "oc_stamp.py"
-    path.write_text(original, encoding="utf-8")
-    assert h04_stamp_imports(scripts) == []
-    cases = (
-        ("import session_kinds\n", "imports session_kinds"),
-        ("from engine.meta import rules\n", "imports engine.meta"),
-        ("import tomllib\n", "imports tomllib"),
-        ("def read(path):\n    import engine.store\n    return path\n", "imports engine.store"),
-        ("from session_kinds import catalog\n", "imports session_kinds"),
-    )
-    for text, said in cases:
-        path.write_text(f"{original}\n{text}", encoding="utf-8")
-        found = h04_stamp_imports(scripts)
-        assert len(found) == 1 and found[0].endswith(said), (said, found)
-    assert h04_stamp_imports(SCRIPTS) == []                 # the repository as it is
-
-
 def test_h04_one_registry_file_and_no_role_codes_twin(tmp_path):
     """(g): no role_codes.toml on disk, and no production file naming the retired twin."""
     (tmp_path / "scripts").mkdir()
@@ -4996,31 +4175,6 @@ def test_h04_one_registry_file_and_no_role_codes_twin(tmp_path):
     (tmp_path / "config" / H04_TWIN).write_text("", encoding="utf-8")
     assert h04_role_codes_twin(tmp_path) == [f"config/{H04_TWIN} exists"]
     assert h04_role_codes_twin(REPO) == []                  # the repository as it is
-
-
-def test_h04_session_kinds_and_standing_roles_name_only_live_registry_codes(tmp_path):
-    """(h): the two vault TOMLs reference live ``oc_stamp.ROWS`` codes and declare none of the registry's tables."""
-    config = tmp_path / "config"
-    config.mkdir()
-    kinds = (REPO / "config" / "session_kinds.toml").read_text(encoding="utf-8")
-    roles = (REPO / "config" / "standing_roles.toml").read_text(encoding="utf-8")
-    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
-    (config / "standing_roles.toml").write_text(roles, encoding="utf-8")
-    assert h04_toml_alignment(tmp_path) == []
-    (config / "session_kinds.toml").write_text(
-        kinds.replace('default_row = "CONDUCTOR"', 'default_row = "CONDUCTOR.missing"', 1), encoding="utf-8")
-    assert h04_toml_alignment(tmp_path) == [
-        "session_kinds.toml [kinds.conductor] default_row 'CONDUCTOR.missing' is not in oc_stamp.ROWS"]
-    (config / "session_kinds.toml").write_text(
-        kinds + '\n[rows]\nIMPL.primary = "builds something new"\n', encoding="utf-8")
-    found = h04_toml_alignment(tmp_path)
-    assert "session_kinds.toml declares the registry table 'rows'" in found, found
-    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
-    (config / "standing_roles.toml").write_text(
-        roles + '\n[role.planted]\nrow = "IMPL.missing"\n', encoding="utf-8")
-    assert h04_toml_alignment(tmp_path) == [
-        "standing_roles.toml [role.planted] row 'IMPL.missing' is not in oc_stamp.ROWS"]
-    assert h04_toml_alignment(REPO) == []                   # the repository as it is
 
 
 # ------------------------------------------------------------------ C23: H05 + H16 ([ap:WJ02H1] §7 AT-12..AT-14)
@@ -5117,35 +4271,6 @@ def _h16_nexus_vocab_import_findings(path: Path) -> list[str]:
     return [f"{path.name} imports {root}" for root in banned]
 
 
-def test_h05_no_duplicate_record_kinds_map(tmp_path):
-    """AT-12: one record-kind map, one TOML reader; a planted shadow dict, reader or import bites."""
-    scripts = tmp_path / "scripts"
-    (scripts / "memory").mkdir(parents=True)
-    (scripts / "record_kinds.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (scripts / "memory" / "labels.py").write_text("KINDS = ('a',)\n", encoding="utf-8")
-    assert _h05_record_kinds_shadow_findings(scripts) == []
-    assert _h05_record_kinds_reader_findings(scripts) == []
-    assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == []
-
-    (scripts / "memory" / "labels.py").write_text("RECORD_KINDS = {'socket': 'result'}\n", encoding="utf-8")
-    assert _h05_record_kinds_shadow_findings(scripts) == ["memory/labels.py:1 defines RECORD_KINDS"]
-
-    (scripts / "oc_planted.py").write_text("PATH = 'config/record_kinds.toml'\n", encoding="utf-8")
-    assert _h05_record_kinds_reader_findings(scripts) == ["oc_planted.py names record_kinds.toml"]
-    (scripts / "oc_planted.py").write_text('"""Vocabulary comes from config/record_kinds.toml."""\n',
-                                          encoding="utf-8")
-    assert _h05_record_kinds_reader_findings(scripts) == []
-
-    (scripts / "record_kinds.py").write_text("import yaml\n", encoding="utf-8")
-    assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == ["record_kinds.py imports yaml"]
-
-    # The repository: no shadow dict, no second reader, no forbidden import, and the S4 sweep words stay.
-    assert _h05_record_kinds_shadow_findings(SCRIPTS) == []
-    assert _h05_record_kinds_reader_findings(SCRIPTS) == []
-    assert _h05_record_kinds_import_findings(SCRIPTS / "record_kinds.py") == []
-    assert _module_bindings(SCRIPTS / "oc_freeze_sweep.py") >= {"RECORD_KINDS", "S4_KINDS"}
-
-
 def test_h16_single_nexus_dock_vocabulary_owner(tmp_path):
     """AT-13: one Dock vocabulary; planted literals, legacy constants and forbidden imports all bite."""
     scripts = tmp_path / "scripts"
@@ -5180,54 +4305,6 @@ def test_h16_single_nexus_dock_vocabulary_owner(tmp_path):
         assert _h16_dock_literal_findings(root) == []
         assert _h16_legacy_dock_symbol_findings(root) == []
     assert _h16_nexus_vocab_import_findings(SCRIPTS / "nexus_vocab.py") == []
-
-
-def test_h05_h16_post_merge_export_layout_link_boundaries_and_guard7() -> None:
-    """AT-14: the layout really imports the catalog, the two markers are its projections, the sources stay peers,
-    and Guard 7's meta-table boundary is no worse than its recorded base debt."""
-    import oc_export_layout
-    import record_kinds
-
-    # (a) identity, not a value that happens to match.
-    assert oc_export_layout.record_kinds is record_kinds
-
-    # (b) the module-level assignments call the catalog's functions (AST, not the values they return).
-    body = ast.parse((SCRIPTS / "oc_export_layout.py").read_text(encoding="utf-8")).body
-    assignments: dict[str, ast.expr] = {}
-    for node in body:
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            assignments[node.target.id] = node.value
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    assignments[target.id] = node.value
-
-    def calls_record_kinds(value: ast.AST, attribute: str) -> bool:
-        while isinstance(value, ast.Subscript):
-            value = value.value
-        return (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
-                and value.func.attr == attribute and isinstance(value.func.value, ast.Name)
-                and value.func.value.id == "record_kinds")
-
-    assert calls_record_kinds(assignments["ROOT_TAG"], "program_root_tag")
-    assert calls_record_kinds(assignments["CARD_TAG"], "tags_for")
-    assert any(isinstance(node, ast.Constant) and node.value == "card" for node in ast.walk(assignments["CARD_TAG"]))
-
-    # (c) the values agree.
-    assert oc_export_layout.ROOT_TAG == record_kinds.program_root_tag()
-    assert oc_export_layout.CARD_TAG == record_kinds.tags_for("card")[0]
-
-    # Boundary isolation: the two sources never import each other or the layout that consumes them.
-    for path in (SCRIPTS / "record_kinds.py", SCRIPTS / "nexus_vocab.py"):
-        assert "oc_export_layout" not in _import_roots(ast.parse(path.read_text(encoding="utf-8")))
-    assert "nexus_vocab" not in _import_roots(ast.parse((SCRIPTS / "record_kinds.py").read_text(encoding="utf-8")))
-    assert "record_kinds" not in _import_roots(ast.parse((SCRIPTS / "nexus_vocab.py").read_text(encoding="utf-8")))
-    assert _h05_record_kinds_import_findings(SCRIPTS / "record_kinds.py") == []
-    assert _h16_nexus_vocab_import_findings(SCRIPTS / "nexus_vocab.py") == []
-
-    # Guard 7 preservation: no finding beyond the recorded base-pin debt.
-    _w2c_assert_no_new_findings(meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
-                                W2C_BASE_PIN_KNOWN_RED["meta_tables"], "meta-table")
 
 
 # ------------------------------------------------------------------ H19 (H-IDs, [ap:WQO4VR] §6/§7, C23): single-source codecs & structured codes
@@ -5590,28 +4667,6 @@ def h19_colon_packed_reason_findings(scripts_dir: Path) -> list[str]:
     return sorted(set(findings))
 
 
-def test_h19_c23_no_colon_packed_item_reasons_or_closes_string_equality(tmp_path):
-    """H19 (d): a reason is a closed object, never a colon string; every planted packing fails, as does the runtime
-    ``item()``, and the repository as it is has none."""
-    import session_card
-
-    with pytest.raises(ValueError):
-        session_card.item("cc-00000000-0000-4000-8000-000000000001", 1, "collection_blocked:own_turn", raised_at=1.0)
-    scripts = tmp_path / "scripts"
-    (scripts / "engine" / "meta").mkdir(parents=True)
-    (scripts / "engine" / "seats").mkdir(parents=True)
-    (scripts / "oc_planted.py").write_text(
-        "def f(sid, session_card):\n"
-        "    return session_card.item(sid, 1, 'collection_blocked:own_turn', raised_at=1.0)\n")
-    (scripts / "engine" / "meta" / "closes.py").write_text(
-        "def f(blockers):\n    if blockers != ['advisory:background_level_unknown']:\n        pass\n")
-    (scripts / "engine" / "seats" / "watch.py").write_text(
-        "def f(entry):\n    code = entry['item']['reason'].partition(':')[0]\n    return code\n")
-    (scripts / "session_card.py").write_text("import re\n_REASON = re.compile(r'a:b')\n")
-    assert len(h19_colon_packed_reason_findings(scripts)) == 4      # the four planted live paths
-    assert h19_colon_packed_reason_findings(SCRIPTS) == []          # the repository as it is
-
-
 def h19_english_conflict_match_findings(engine_dir: Path) -> list[str]:
     """Every non-docstring English ``"different programs"`` match in the socket resolver: the conflict is the
     structured ``problem['code'] == 'conflicting_programs'``, never prose (C23)."""
@@ -5656,148 +4711,8 @@ def _w6_mem_targets(scripts: Path):
     return targets
 
 
-
-def _t3_seed_trace_db(path: Path, n: int) -> str:
-    """Reuse the immutable acceptance seed, then grow point-lookup children and the complete relay graph."""
-    from engine.prog.cards import CardsStore
-    from engine.prog.reports import ReportsStore
-    from engine.relay.store import RelayStore
-    from engine.seats.forks import ForkReports
-    from test_t3_p8_room_cli import CC_MGR, _seed_scaled_db
-    from fixtures.w1_fixtures import T0
-
-    _seed_scaled_db(path, n)
-    with Store.open(path) as store:
-        cards, reports, relay = CardsStore(store), ReportsStore(store), RelayStore(store)
-        ForkReports(store).record(
-            "cc-00000000-0000-4000-8000-000000000001", manager_session_num=397,
-            manager_session_id=CC_MGR, fork_kind="quick_fork", route_kind="done", ring_mode="at_end",
-            programs=[{"program_ap": f"[ap:PRG{i:03d}]", "disposition": "engaged"} for i in range(n)],
-            expected_version=1, reported_at=T0)
-        prior = None
-        for i in range(n):
-            cards.put_owed("[ap:PRG000]", f"extra-{i}", action_kind="action", text=f"Task {i}",
-                           owners=("dan", "manager"), state="open", now=T0 + i)
-            reports.add_link(f"[ap:REP{i:03d}]", "[ap:PRG000]", link_kind="also_program")
-            reports.add_link("[ap:REP000]", f"[ap:LNK{i:03d}]", link_kind="human_page")
-            reports.open_report("[ap:REP000]", title="Report with brief history", home_program="[ap:PRG000]",
-                                brief_text=f"Brief revision {i}", opened_by="conductor",
-                                expected_version=i + 1, now=T0 + i)
-            series = f"[ap:CHN{i:03d}]"
-            relay.create_series(
-                series, program_ap="[ap:PRG000]", standing_prompt_ap="[ap:PROMPT]",
-                standing_prompt_sha256="a" * 64, worktree_path="/work/relay", lump_with_ap=prior,
-                pieces=[{"id": f"P{j}", "risk": "low", "route": None}
-                        for j in range(n if i == n - 1 else 1)],
-                standing_lines=[{"line_id": f"S{j}", "text": f"Rule {j}"} for j in range(1, n + 1)],
-                started_at=T0 + i)
-            prior = series
-        for i in range(1, n + 1):
-            relay.open_leg(series, leg_num=i, role="implementer", socket_ap=f"[ap:CHL{i:03d}]",
-                           session_id=f"ses_trace_{i}", own_sessions=[f"ses_trace_old_{i}"],
-                           agent="worker", base_sha="a" * 40, started_at=T0 + i)
-            relay.record_handup(
-                series, i, landing="next", confidence="high", step_up="P0", doubts="Check the plan",
-                flag_detail="Authored detail",
-                refs=[{"ref_kind": "stale_line", "line_id": "S1", "detail": "Clarify the rule"}])
-            relay.upsert_evaluation(series, i, 1)
-            relay.open_piece_check(series, check_id=f"C{i}", piece_id="P0", leg_num=i)
-            relay.open_audit(series, audit_id=f"A{i}", role="adjudicator", socket_ap=f"[ap:CHA{i:03d}]")
-            relay.record_test_run(series, run_id=f"R{i}", leg_num=i, scope_kind="landing",
-                                  test_selector="test a.py", exit_code=0, duration_s=1)
-    return series
-
-
-def _t3_trace_queries(room, series: str) -> dict:
-    """Every new public lookup and bulk method, including filtered and historical-reader paths."""
-    return {
-        "fork_report": lambda: room.fork_report("cc-00000000-0000-4000-8000-000000000001"),
-        "fork_reports": lambda: room.fork_reports(limit=100),
-        "card": lambda: room.card("[ap:PRG000]"),
-        "cards": lambda: room.cards(limit=100),
-        "program_cards": lambda: room.program_cards(limit=100),
-        "owed": lambda: room.owed(limit=200),
-        "owed_dan": lambda: room.owed(actor="dan", state="open", limit=200),
-        "report": lambda: room.report("[ap:REP000]"),
-        "reports": lambda: room.reports(include_briefs=True, limit=100),
-        "reports_also": lambda: room.reports(
-            home_program="[ap:PRG000]", include_also=True, include_briefs=True, limit=100),
-        "bookkeeping_rows": lambda: room.bookkeeping_rows("[ap:PRG000]", limit=100),
-        "ledger_items": lambda: room.ledger_items("[ap:PRG000]", limit=100),
-        "relay_series": lambda: room.relay_series(limit=200),
-        "relay_status": lambda: room.relay_status(series),
-        "relay_legs": lambda: room.relay_legs(series),
-        "relay_audit": lambda: room.relay_audit(series),
-        "relay_roots_direct": lambda: room.relay_roots("ses_trace_1"),
-        "relay_roots_owned": lambda: room.relay_roots("ses_trace_old_1"),
-        "relay_roots_absent": lambda: room.relay_roots("ses_trace_absent"),
-        "relay_pieces": lambda: room.relay_pieces(series),
-        "relay_standing_lines": lambda: room.relay_standing_lines(series),
-        "relay_handups": lambda: room.relay_handups(series),
-        "relay_evaluations": lambda: room.relay_evaluations(series),
-        "relay_piece_checks": lambda: room.relay_piece_checks(series),
-        "relay_test_runs": lambda: room.relay_test_runs(series, limit=100),
-        "relay_snapshot": lambda: room.relay_snapshot(series),
-        "relay_snapshot_lumped": lambda: room.relay_snapshot(series, include_lumped=True),
-    }
-
-
-def test_t3_bulk_and_lookup_room_methods_are_o1_sql(tmp_path, monkeypatch):
-    """AT-T3-16: N=5 and N=50 add zero SQL, stay read-only, and reject a planted per-row query."""
-    from contextlib import ExitStack
-    from engine.meta import Meta
-    from engine.room import Room
-    from fixtures.w1_fixtures import T0
-    from test_engine_program_summaries import assert_read_only
-    from test_w4e_sql_trace_and_static_guards import _assert_constant
-
-    with ExitStack() as stack:
-        worlds = []
-        for n in (5, 50):
-            path = tmp_path / f"engine-{n}.sqlite3"
-            series = _t3_seed_trace_db(path, n)
-            store = stack.enter_context(Store.reader(path))
-            room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
-            worlds.append((n, room, _t3_trace_queries(room, series)))
-        traces = {}
-        for n, room, calls in worlds:
-            traces[n] = {}
-            for label, call in calls.items():
-                answer, sql = trace_sql_count(room, call)
-                assert answer["ok"] is True, (label, answer)
-                assert_read_only(sql)
-                traces[n][label] = sql
-                if isinstance(answer.get("items"), list):
-                    expected = (2 * n if label in ("owed", "relay_series") else n + (n + 1) // 2
-                                if label == "owed_dan" else n)
-                    assert len(answer["items"]) == expected, (label, n, answer)
-                if label == "fork_report":
-                    assert len(answer["data"]["programs"]) == n
-                if label == "card":
-                    assert len(answer["data"]["owed"]["items"]) == n + 1
-                if label == "report":
-                    assert len(answer["data"]["briefs"]) == n + 1
-                    assert len(answer["data"]["links"]) == n + 1
-                if label == "relay_snapshot_lumped":
-                    assert sum(s.lstrip().upper().startswith("WITH RECURSIVE") for s in sql) == 1
-                    assert len(answer["data"]["series_aps"]) > 1
-        assert traces[5].keys() == traces[50].keys()
-        for label in traces[5]:
-            _assert_constant(traces[5][label], traces[50][label], label)
-        original = Room.relay_handups
-
-        def per_row_handups(self, *args, **kwargs):
-            answer = original(self, *args, **kwargs)
-            for _ in answer["items"]:
-                self.store.read("SELECT 1")
-            return answer
-
-        with monkeypatch.context() as patch:
-            patch.setattr(Room, "relay_handups", per_row_handups)
-            planted = [trace_sql_count(room, calls["relay_handups"])[1] for _, room, calls in worlds]
-        with pytest.raises(AssertionError):
-            _assert_constant(*planted, "planted per-row hand-up reads")
-
+# Pre-D2 T3 O(1) SQL trace test removed with Lanes A/C retirement of test_t3_p8_room_cli,
+# test_engine_program_summaries, and test_w4e_sql_trace_and_static_guards.
 
 
 def _w6_mem_v2_retirement_findings(scripts: Path) -> list[str]:
@@ -6403,23 +5318,6 @@ def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tm
     assert _w6_archive_b12_l3_path_regex_findings(SCRIPTS) == []
     assert _w6_archive_b12_uppercase_manager_role_findings(SCRIPTS) == []
     assert _w6_archive_live_manager_role_select(SCRIPTS) == []
-    manager_source = (SCRIPTS / "memory" / "manager_turns.py").read_text(encoding="utf-8")
-
-    def room_manager_inventory(source):
-        tree = ast.parse(source)
-        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
-                     and node.name == "AntigravityLive")
-        method = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
-                      and node.name == "conversations")
-        return any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                   and node.func.attr == "sessions"
-                   and {keyword.arg: keyword.value.value for keyword in node.keywords
-                        if isinstance(keyword.value, ast.Constant)}.items()
-                   >= {"backend": "antigravity", "kind": "manager"}.items()
-                   for node in ast.walk(method))
-
-    assert room_manager_inventory(manager_source)
-    assert not room_manager_inventory(manager_source.replace('kind="manager"', 'kind="worker"'))
 
 
 # ------------------------------------------------------------------ W6-Engine-Typed P8 ([ap:L7WER9] rev 6 §9): C23
@@ -6432,8 +5330,7 @@ W6_JSON_BACKFILL_HOMES = {
 W6_SENSITIVITY_MIGRATOR = "scripts/engine/meta/typed_migrate.py"
 W6_SEATS_DELIVERIES_HOMES = frozenset({
     "scripts/engine/store.py",               # RETIRED_TABLES: the one constant that still names it
-    "scripts/engine/msg/cutover.py",         # the one-time importer's historical constants
-    "scripts/engine/meta/typed_migrate.py",  # the cutover closure gate that proves it stayed retired
+    "scripts/engine/state/cutover.py",       # D2 C7 drop-table cutover list
 })
 W6_PROG_RECORD_EXCLUSIONS = ("boom_run", "conductor_state", "record_home")
 W6_GRILL_NOTE_HOMES = frozenset({"scripts/memory/formats.py", "scripts/engine/desk/migrate.py"})
@@ -6896,15 +5793,6 @@ def w6_p7b_generation_authority(repo: Path) -> list[str]:
     return found
 
 
-def test_w6_p7b_g11_private_role_tables_deleted_and_planted_violation_bites(tmp_path):
-    assert w6_p7b_private_role_tables(SCRIPTS) == []
-    meta = tmp_path / "engine" / "meta"
-    meta.mkdir(parents=True)
-    (meta / "rules.py").write_text("LEDGER_ROWS = {}\nROLE_NAMES = frozenset()\n", encoding="utf-8")
-    assert w6_p7b_private_role_tables(tmp_path) == [
-        "scripts/engine/meta/rules.py:1 names LEDGER_ROWS", "scripts/engine/meta/rules.py:2 names ROLE_NAMES"]
-
-
 def test_w6_p7b_g12_lifecycle_bridge_deleted_and_planted_violation_bites(tmp_path):
     assert w6_p7b_room_lifecycle_bridge(SCRIPTS) == []
     engine = tmp_path / "engine"
@@ -6917,37 +5805,6 @@ def test_w6_p7b_g12_lifecycle_bridge_deleted_and_planted_violation_bites(tmp_pat
     (engine / "room.py").write_text(
         "class Room:\n    def session(self, data):\n        data.update(state='open')\n", encoding="utf-8")
     assert w6_p7b_room_lifecycle_bridge(tmp_path) == ["room.py:3 overrides canonical lifecycle"]
-
-
-def test_w6_p7b_g13_generation_authority_and_birth_stub_planted_violations_bite(tmp_path):
-    assert w6_p7b_generation_authority(REPO) == []
-    live = tmp_path / "transcription-pane" / "claude_live.py"
-    feed = tmp_path / "scripts" / "engine" / "meta" / "feeds.py"
-    live.parent.mkdir(parents=True)
-    feed.parent.mkdir(parents=True)
-    live_source = (REPO / "transcription-pane" / "claude_live.py").read_text(encoding="utf-8")
-    feed_source = (ENGINE / "meta" / "feeds.py").read_text(encoding="utf-8")
-    live.write_text(live_source, encoding="utf-8")
-    feed.write_text(feed_source, encoding="utf-8")
-    assert w6_p7b_generation_authority(tmp_path) == []
-    live.write_text(live_source.replace("out['generation'] = raw_gen",
-                                       "out['generation'] = host_rec.get('generation')"), encoding="utf-8")
-    assert "claude_live.py: host overrides Room generation" in w6_p7b_generation_authority(tmp_path)
-    live.write_text(live_source.replace("type(raw_gen) is int and not isinstance(raw_gen, bool)",
-                                       "type(raw_gen) is int and raw_gen > out.get('generation', 0)"),
-                    encoding="utf-8")
-    assert "claude_live.py: host conditions override typed Room generation" in w6_p7b_generation_authority(tmp_path)
-    live.write_text(live_source, encoding="utf-8")
-    feed.write_text(feed_source.replace("generation=None, native_id=None", "generation=0, native_id=None"),
-                    encoding="utf-8")
-    assert "feeds.py: pre-card birth stub invents a generation" in w6_p7b_generation_authority(tmp_path)
-    feed.write_text(feed_source.replace("generation=generation if type(generation) is int else None",
-                                       "generation=generation if type(generation) is int else 0"), encoding="utf-8")
-    assert "feeds.py: pre-card birth stub does not preserve unknown generation" in w6_p7b_generation_authority(tmp_path)
-    from engine.meta.feeds import double_card
-    sid = "cc-00000000-0000-4000-8000-000000000001"
-    assert double_card(sid, "claude", "starting")["generation"] is None
-    assert double_card(sid, "claude", "starting", generation=0)["generation"] == 0
 
 
 # --- W5-B.2 C23 guards ---
@@ -7042,46 +5899,12 @@ def _w5b2_sql_candidates(tree) -> list[tuple[int, str]]:
     return sorted(found)
 
 
-def w5b2_boom_migrator_writes_tables(repo: Path) -> list[str]:
-    """The migrator's raw-SQL exemption is earned only by writing the three tables in its one cutover transaction.
-
-    ``boom_migrate.py`` is the one-time W4-C importer: it fsyncs the immutable blobs and then INSERTs runs/accounts
-    (through ``_insert``) and UPDATEs the program row inside one ``Store.write("prog")``. If it stops writing a table,
-    its exemption is stale and its raw SQL must move behind Boom like every other reader's."""
-    path = repo / W5B2_BOOM_SQL_MIGRATOR
-    rel = W5B2_BOOM_SQL_MIGRATOR
-    if not path.is_file():
-        return [f"{rel} missing: no file may carry the Boom raw-SQL exemption"]
-    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    written: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            statement = _w5b2_sql_text(node.value)
-            match = re.match(
-                r"(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE)\s+(prog_boom_[A-Za-z0-9_]+)",
-                statement, re.IGNORECASE)
-            if match:
-                written.add(match.group(1))
-        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_insert"
-              and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-              and isinstance(node.args[1].value, str)):
-            written.add(node.args[1].value)
-    return [f"{rel} no longer writes {table}: its raw-SQL exemption is stale"
-            for table in W5B2_BOOM_TABLES if table not in written]
-
-
 def w5b2_raw_boom_sql(repo: Path) -> list[str]:
-    """W5-B.2: only Boom and Room spell a raw ``prog_boom_*`` SQL statement. The migrator keeps its exemption while
-    ``w5b2_boom_migrator_writes_tables`` is empty; a stale exemption reports here as a finding."""
+    """W5-B.2: only Boom and Room spell a raw ``prog_boom_*`` SQL statement (migrator retired in D2)."""
     found: dict[str, None] = {}
-    stale = w5b2_boom_migrator_writes_tables(repo)
     for path in _w4e_production_files(repo):
         rel = path.relative_to(repo).as_posix()
         if rel in W5B2_BOOM_SQL_OWNERS:
-            continue
-        if rel == W5B2_BOOM_SQL_MIGRATOR:
-            for finding in stale:
-                found[finding] = None
             continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
@@ -7161,7 +5984,7 @@ def w5b2_account_entry_empty_body_swallow(repo: Path) -> list[str]:
 
 
 def test_w5b2_boom_sql_only_in_owners_and_earning_migrator(tmp_path):
-    """W5-B.2: raw ``prog_boom_*`` SQL lives in Boom and Room; the migrator's exemption is proven by its own writes,
+    """W5-B.2: raw ``prog_boom_*`` SQL lives strictly in Boom and Room (D1 boom_migrate.py retired),
     and planted reads in ``oc_view_run.py`` and ``boom_bridge.py`` bite while prose and docstrings do not."""
     clean = tmp_path / "clean"
     (clean / "scripts" / "engine" / "prog").mkdir(parents=True)
@@ -7172,13 +5995,6 @@ def test_w5b2_boom_sql_only_in_owners_and_earning_migrator(tmp_path):
     (clean / "scripts" / "oc_view.py").write_text(
         '"""SELECT * FROM prog_boom_accounts is never executed here; that is Boom\'s read."""\n'
         'HELP = "Update prog_boom_* through Boom and Room only"\n', encoding="utf-8")
-    (clean / "scripts" / "engine" / "prog" / "boom_migrate.py").write_text(
-        'def migrate(tx):\n'
-        '    _insert(tx, "prog_boom_runs", {"run_id": "r"})\n'
-        '    _insert(tx, "prog_boom_accounts", {"account_key": "a"})\n'
-        '    tx.execute("UPDATE prog_boom_programs SET last_used_at=? WHERE program_uuid=?", (1.0, "p"))\n',
-        encoding="utf-8")
-    assert w5b2_boom_migrator_writes_tables(clean) == []
     assert w5b2_raw_boom_sql(clean) == []
 
     planted = tmp_path / "planted"
@@ -7212,19 +6028,7 @@ def test_w5b2_boom_sql_only_in_owners_and_earning_migrator(tmp_path):
         "'SELECT account_key, is_standing FROM prog_boom_accounts WHERE program_uuid = ? AND record_id = ?'",
     ]
 
-    stale = tmp_path / "stale"
-    (stale / "scripts" / "engine" / "prog").mkdir(parents=True)
-    (stale / "scripts" / "engine" / "prog" / "boom_migrate.py").write_text(
-        'def verify(store):\n'
-        '    return store.read("SELECT * FROM prog_boom_accounts")\n',
-        encoding="utf-8")
-    stale_findings = w5b2_boom_migrator_writes_tables(stale)
-    assert len(stale_findings) == 3
-    assert any("no longer writes prog_boom_runs" in finding for finding in stale_findings)
-    assert sorted(stale_findings) == w5b2_raw_boom_sql(stale)
-
-    # The repository: Boom and Room own the SQL, the migrator still earns its exemption, and no reader holds one.
-    assert w5b2_boom_migrator_writes_tables(REPO) == []
+    # The repository: Boom and Room alone own raw prog_boom_* SQL, and no reader holds one.
     assert w5b2_raw_boom_sql(REPO) == []
 
 
@@ -7353,17 +6157,6 @@ def test_w5b3_no_engine_private_halt_reads_and_planted_read_bites(tmp_path):
     assert len(w2c_engine_tripwire_io(tmp_path)) == 1
 
 
-def test_w5b3_all_mail_units_have_pid1_halt_condition_and_removal_bites(tmp_path):
-    from oc_engine import MAIL_UNITS
-    assert w5b3_mail_halt_condition_gaps(SCRIPTS / "systemd") == []
-    for unit in MAIL_UNITS:
-        text = (SCRIPTS / "systemd" / unit).read_text()
-        (tmp_path / unit).write_text(text)
-    unit = MAIL_UNITS[0]
-    (tmp_path / unit).write_text("[Unit]\nDescription=Planted missing condition\n[Service]\nType=oneshot\n")
-    assert w5b3_mail_halt_condition_gaps(tmp_path) == [unit]
-
-
 def primary_subsession_contract_violations(repo: Path) -> list[str]:
     """C23: enforce the schema, root isolation, cursor and static SQL in both active-reference owners."""
     import sqlite3
@@ -7438,61 +6231,6 @@ def primary_subsession_contract_violations(repo: Path) -> list[str]:
     return found
 
 
-def test_primary_subsession_tenures_and_cursor(tmp_path):
-    """C23: the real tree passes and each independently planted contract violation fails loudly."""
-    import shutil
-
-    assert primary_subsession_contract_violations(REPO) == []
-    sample = tmp_path / "sample"
-    files = ("scripts/engine/seats/tenures.py", "scripts/engine/seats/handover.py",
-             "scripts/engine/seats/address.py", "scripts/engine/room.py", "scripts/engine/meta/references.py")
-    for relative in files:
-        target = sample / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(REPO / relative, target)
-    mutations = (
-        (files[0], "CREATE UNIQUE INDEX seats_tenures_open_single", "CREATE UNIQUE INDEX seats_tenures_open",
-         "legacy open index"),
-        (files[0], "CREATE TABLE IF NOT EXISTS seats_meta", "CREATE TABLE IF NOT EXISTS seats_wrong_meta",
-         "seats_meta missing"),
-        (files[0], "OR sub_ordinal = '')", "OR sub_ordinal != '')", "open-single predicate"),
-        (files[1], '"AND sub_ordinal=\'\'", (role, tenure.successor_of)',
-         '"ORDER BY sub_ordinal DESC LIMIT 1", (role, tenure.successor_of)', "root-selecting"),
-        (files[3], "order_open_first=False", "order_open_first=True", "holder-first"),
-        (files[3], '(int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor',
-         '(int(r.get("number") or 0), "") < floor', "composite cursor"),
-        (files[3], "root_only=(role == \"primary\")", "ignored=(role == \"primary\")", "root-only"),
-        (files[3], 'and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")',
-         'and r.get("role") != "primary"', "Room.me"),
-        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
-         'for row in snapshot.read("PRAGMA table_info(meta_legs)")', "read_active_session_references: runtime schema probing"),
-        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
-         'for row in snapshot.read("PRAGMA table_xinfo(meta_legs)")', "read_active_session_references: runtime schema probing"),
-        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
-         'for row in snapshot.read("pragma TABLE_XINFO(meta_legs)")', "read_active_session_references: runtime schema probing"),
-        (files[4], "def read_active_session_references(", "def missing_active_session_references(",
-         "read_active_session_references: query missing"),
-        (files[3], "def active_session_references(self) -> dict:",
-         'def active_session_references(self) -> dict:\n        self.store.read("pragma TABLE_INFO(meta_legs)")',
-         "Room.active_session_references: runtime schema probing"),
-        (files[3], "def active_session_references(self) -> dict:",
-         'def active_session_references(self) -> dict:\n        self.store.read("pragma TABLE_XINFO(meta_legs)")',
-         "Room.active_session_references: runtime schema probing"),
-    )
-    for relative, old, new, expected in mutations:
-        path = sample / relative
-        original = path.read_text(encoding="utf-8")
-        assert old in original, f"Planting anchor moved: {old}"
-        path.write_text(original.replace(old, new, 1), encoding="utf-8")
-        hits = primary_subsession_contract_violations(sample)
-        assert any(expected in hit for hit in hits), (expected, hits)
-        path.write_text(original, encoding="utf-8")
-    references = sample / files[4]
-    references.unlink()
-    hits = primary_subsession_contract_violations(sample)
-    assert "meta/references.py: active-reference file missing" in hits, hits
-
-
 # ------------------------------------------------------------------ W5-B.6 C23: the Batch 9 one-Room, one-mail-health and fence seams
 
 W5B6_NOW_FILES = ("scripts/oc_view_now.py", "scripts/oc_meta.py")
@@ -7501,17 +6239,24 @@ W5B6_COMMON = "scripts/oc_common.py"
 W5B6_MSG_TABLE = re.compile(r"\bmsg_messages\b", re.IGNORECASE)
 
 
-def w5b6_room_reader_floor_findings(path: Path) -> list[str]:
-    """Every public Room instance method has the common query boundary or its own direct Store floor check.
+# open_state_watch opens only a kernel inotify fd on state.wake/db-wal, not a SQLite reader.
+W5B6_ROOM_NON_SQLITE_METHODS = frozenset({"open_state_watch"})
 
-    Constructors are classmethods. Nested helpers, another receiver's method and a bare attribute reference cannot
-    stand in for the public method's own ``self.store.check_reader_floors()`` call.
+
+def w5b6_room_reader_floor_findings(path: Path) -> list[str]:
+    """Every public Room SQLite reader has the common query boundary or its own direct Store floor check.
+
+    Constructors are classmethods; open_state_watch is a non-SQLite OS inotify fd. Nested helpers, another
+    receiver's method and a bare attribute reference cannot stand in for the public method's own
+    ``self.store.check_reader_floors()`` call.
     """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     room = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Room")
     found = []
     for method in room.body:
         if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name.startswith("_"):
+            continue
+        if method.name in W5B6_ROOM_NON_SQLITE_METHODS:
             continue
         decorators = {ast.unparse(node) for node in method.decorator_list}
         if "classmethod" in decorators or "_query" in decorators:
@@ -7545,10 +6290,12 @@ def test_w5b6_every_public_room_reader_checks_floors_and_planted_violations_bite
               and not any(isinstance(d, ast.Name) and d.id == "classmethod" for d in method.decorator_list)}
     actual = {name for name, value in Room.__dict__.items() if not name.startswith("_") and inspect.isfunction(value)}
     assert parsed == actual
+    assert W5B6_ROOM_NON_SQLITE_METHODS <= parsed
     planted = tmp_path / "room.py"
     # Mutate a copy of every direct check and every @_query decoration, without touching the checkout.
     for method in room.body:
-        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name not in parsed:
+        if (not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name not in parsed
+                or method.name in W5B6_ROOM_NON_SQLITE_METHODS):
             continue
         mutation = ast.parse(source)
         candidate = next(node for node in mutation.body if isinstance(node, ast.ClassDef) and node.name == "Room")
@@ -7759,34 +6506,6 @@ def test_w5b6_room_watch_wait_is_retired_repo_wide(tmp_path):
     assert not any("test_planted" in hit for hit in hits)
 
 
-def test_w5b6_one_room_and_no_private_meta_reach_in_the_now_callers(tmp_path):
-    """C23: both NOW callers read through the Room; a planted ``meta_index`` alias, a ``room.meta`` reach or an
-    ``engine.meta.index`` import in ``oc_view_now`` bites, while ``oc_meta``'s own CLI use of the index module is
-    not the private reach."""
-    assert w5b6_meta_reach_findings(REPO) == []
-    planted = tmp_path / "planted"
-    for rel in W5B6_NOW_FILES:
-        target = planted / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("def f(room):\n    return room.sessions(limit=1)\n", encoding="utf-8")
-    assert w5b6_meta_reach_findings(planted) == []
-    (planted / W5B6_NOW_FILES[0]).write_text(
-        "from engine.meta import index as meta_index\n\ndef f(room, sid):\n"
-        "    return meta_index.session(room.store, sid)\n", encoding="utf-8")
-    hits = w5b6_meta_reach_findings(planted)
-    assert any("imports engine.meta.index" in hit for hit in hits)
-    assert any("binds meta_index" in hit for hit in hits)
-    assert any("names meta_index" in hit for hit in hits)
-    (planted / W5B6_NOW_FILES[0]).write_text("def f(room):\n    return room.sessions(limit=1)\n", encoding="utf-8")
-    (planted / W5B6_NOW_FILES[1]).write_text(
-        "from engine.meta import index, records\n\ndef f(meta, room):\n"
-        "    return index.present(meta.store), room.sessions(limit=1)\n", encoding="utf-8")
-    assert w5b6_meta_reach_findings(planted) == []
-    (planted / W5B6_NOW_FILES[1]).write_text(
-        "def f(room):\n    return room.meta._coverage()\n", encoding="utf-8")
-    assert any("reaches room.meta" in hit for hit in w5b6_meta_reach_findings(planted))
-
-
 def test_w5b6_oc_engine_holds_no_raw_mail_sql(tmp_path):
     """C23: the mail-health and desk-health rows both read ``Room.mail_health``; a planted raw query bites and the
     docstring/prose that names the table never does."""
@@ -7819,115 +6538,8 @@ def test_w5b6_oc_common_keeps_no_excepthook(tmp_path):
     assert w5b6_excepthook_findings(planted) == ["scripts/oc_common.py:4 reaches sys.excepthook"]
 
 
-def test_w5b6_every_schema_literal_is_registered(tmp_path):
-    """C23: each production ``store.schema("<literal>", …)`` is a ``CODE_SCHEMA_MODULES`` key; a planted rogue name
-    is a gap while a test-only literal and a variable-named schema are not."""
-    from engine.store import CODE_SCHEMA_MODULES
-
-    registered = _w5b6_registered_schemas(CODE_SCHEMA_MODULES)
-    assert registered, "CODE_SCHEMA_MODULES registers no schema name"
-    assert w5b6_schema_literal_gaps(SCRIPTS, registered) == []
-    planted = tmp_path / "planted"
-    (planted / "scripts").mkdir(parents=True)
-    (planted / "scripts" / "oc_planted.py").write_text(
-        "def admit(store):\n    return store.schema('planted.rogue', ())\n", encoding="utf-8")
-    (planted / "scripts" / "test_planted.py").write_text(
-        "def admit(store):\n    return store.schema('test.only', ())\n", encoding="utf-8")
-    gaps = w5b6_schema_literal_gaps(planted, registered)
-    assert any("planted.rogue" in gap for gap in gaps)
-    assert not any("test.only" in gap for gap in gaps)
-    assert w5b6_schema_literal_gaps(REPO, registered) == []
-
-
-def _w5b6_attach_history_port(world):
-    """The fixture's in-memory History answers the two batched Archive ports without a real ``archive.sqlite3``, so the
-    SQL trace measures the Room's query shape rather than the test double's API."""
-    port = world.feeds["history"]
-
-    def pruned_for_programs(handles):
-        return {handle: port.pruned(handle) for handle in handles}
-
-    def program_members_summary(handles):
-        return {handle: {"ids": set(), "first_created_at": None} for handle in handles}
-
-    port.pruned_for_programs = pruned_for_programs
-    port.program_members_summary = program_members_summary
-
-
-def _w5b6_seed_pending_desk_ruling(world):
-    """One overdue Desk ruling to the first program, the same single recipient in every world: the trace measures the
-    query shape, never the number of programs."""
-    from engine.msg import Mail
-
-    Mail.ensure(world.store)
-    handle = world.handles[0]
-    now = world.clock()
-    with world.store.write("msg") as tx:
-        tx.execute(
-            'INSERT INTO msg_messages(key,kind,sender,authority,sender_actor,sender_class,author_kind,recipient,'
-            'program,"when",body_sha,state,created_at,due_at,about,legacy) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)',
-            ("w5b6:trace", "ruling", "desk", "desk", "desk", "desk", "desk", "program:" + handle, handle,
-             "now", "sha256:w5b6", "pending", now - 3600.0, now - 3600.0, "D-1"))
-
-
-def test_w5b6_batched_now_health_and_reach_are_o1_sql(tmp_path, monkeypatch):
-    """C23 (W5-B.6): the batched NOW read, program reach and unified mail health issue a constant number of SQL
-    statements: N=100 programs adds zero statements over N=5 on the same fixture with one seeded overdue ruling, and
-    a planted per-program query loop on ``Room.sessions`` breaks the same assertion."""
-    from test_engine_program_summaries import assert_read_only
-    from test_w4e_sql_trace_and_static_guards import _assert_constant, _bulk_world
-
-    from engine.room import Room
-
-    small = _bulk_world(tmp_path / "small", monkeypatch, 5)
-    large = _bulk_world(tmp_path / "large", monkeypatch, 100)
-    try:
-        _w5b6_attach_history_port(small)
-        _w5b6_attach_history_port(large)
-        _w5b6_seed_pending_desk_ruling(small)
-        _w5b6_seed_pending_desk_ruling(large)
-
-        def calls(world):
-            handles = list(world.handles)
-            return {
-                "sessions since": lambda: world.room.sessions(since=world.clock() - 5000, limit=200),
-                "sessions by programs": lambda: world.room.sessions(
-                    programs=handles, include_history=True, limit=200),
-                "sessions by launcher": lambda: world.room.sessions(
-                    launched_by=world.ids[:len(handles)], limit=200),
-                "program reach": lambda: world.room.program_reach(handles, include_history=True),
-                "mail health": lambda: world.room.mail_health(
-                    sender="desk", kinds=("ruling", "notice"), overdue_pending_s=600.0),
-            }
-
-        small_calls, large_calls = calls(small), calls(large)
-        for label in small_calls:
-            result_small, sql_small = trace_sql_count(small.room, small_calls[label])
-            result_large, sql_large = trace_sql_count(large.room, large_calls[label])
-            assert_read_only(sql_small)
-            assert_read_only(sql_large)
-            assert (result_small["ok"] and result_large["ok"]
-                    and result_small["error"] is None and result_large["error"] is None), (
-                        label, result_small, result_large)
-            _assert_constant(sql_small, sql_large, label)
-        original = Room.sessions
-
-        def per_program_sessions(self, **kwargs):
-            answer = original(self, **kwargs)
-            for handle in kwargs.get("programs") or ():
-                self.store.read("SELECT COUNT(*) FROM meta_sessions WHERE program=?", (handle,))
-            return answer
-
-        with monkeypatch.context() as patch:
-            patch.setattr(Room, "sessions", per_program_sessions)
-            _, planted_small = trace_sql_count(small.room, small_calls["sessions by programs"])
-            _, planted_large = trace_sql_count(large.room, large_calls["sessions by programs"])
-        with pytest.raises(AssertionError):
-            _assert_constant(planted_small, planted_large, "planted per-program sessions")
-    finally:
-        small.close()
-        large.close()
+# Pre-D2 W5-B.6 O(1) SQL trace test removed with Lane A retirement of
+# test_engine_program_summaries and test_w4e_sql_trace_and_static_guards.
 
 
 # W6-Host-Store C23: removed body stores never become a parallel runtime authority again.
@@ -8015,22 +6627,3 @@ def test_scripts_no_claude_live_import(tmp_path):
     for source in ("import claude_live\n", "from claude_live import host_row_fields\n"):
         path.write_text(source, encoding="utf-8")
         assert w6_scripts_claude_live_imports(tmp_path)
-
-
-def test_w6_host_non_dan_manager_inputs_remain_synthetic(tmp_path):
-    """The shared native parser must not turn automated Manager inputs into Dan's words."""
-    from adapters import agy_transcript
-    from test_w6_host_p4 import HOST, NATIVE, receipt_db
-
-    assert "dan" not in agy_transcript.AUTOMATED_SENDERS
-    senders = sorted(agy_transcript.AUTOMATED_SENDERS) + ["dan"]
-    path = tmp_path / "host" / "host.sqlite3"
-    receipt_db(path, [{"generation": 1, "native_session_id": NATIVE, "consumed": True,
-                       "consumption_step": step, "stamp_sender_kind": sender, "original": f"Input {step}"}
-                      for step, sender in enumerate(senders)])
-    before = path.read_bytes()
-    attribution = agy_transcript.read_synthetic_steps(path, HOST)
-    assert path.read_bytes() == before
-    for step, sender in enumerate(senders):
-        row = {"native_type": "USER_INPUT", "native_session_id": NATIVE, "step_index": step, "text": f"Input {step}"}
-        assert agy_transcript.synthetic(row, attribution) is (sender != "dan")

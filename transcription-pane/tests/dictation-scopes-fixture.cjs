@@ -7,6 +7,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 
+let appMetadataSeam = null;
+function appMetadata() {
+  if (!appMetadataSeam) appMetadataSeam = require('./_app_metadata_fixture.cjs').metadataApi();
+  return appMetadataSeam;
+}
+
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 async function settle(n = 80) { for (let i = 0; i < n; i++) await flush(); }
@@ -108,7 +114,7 @@ function page(options = {}) {
   }
   class WorkletNode {
     constructor(ctx, name, opts) { this.options = opts; state.nodes.push(this);
-      this.port = { postMessage: msg => { this.sent ||= []; this.sent.push(msg); if (msg === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: 'done' })); }, onmessage: null }; }
+      this.port = { postMessage: msg => { this.sent ||= []; this.sent.push(msg); if (msg === 'flush' || (msg && typeof msg === 'object' && msg.type === 'flush')) queueMicrotask(() => this.port.onmessage?.({ data: typeof msg === 'object' ? { type: 'done', id: msg.id } : 'done' })); }, onmessage: null }; }
     connect() {} disconnect() {}
     say(data) { this.port.onmessage?.({ data }); }
   }
@@ -169,6 +175,7 @@ function page(options = {}) {
     opcRefineSettings: () => ({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: 'offline-fixture-not-a-key', thinking: 'medium', historyMode: 'whole', budgetKb: 64 }) };
   ctx.window = { document, localStorage, innerHeight: 800, innerWidth: 1200, addEventListener() {}, removeEventListener() {} };
   ctx.globalThis = ctx;
+  Object.defineProperty(ctx, 'opcAppMetadata', { enumerable: true, configurable: true, get: appMetadata });
   ctx.parent = { opcModelDescriptors: { state: { status: 'ready',
     models: JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8')) } } };
   vm.createContext(ctx);

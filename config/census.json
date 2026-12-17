@@ -26,39 +26,6 @@
   },
   "lines": [
     {
-      "id": "store:host", "kind": "sqlite",
-      "paths": ["~/.local/state/opencode-companion/claude-headless/host.sqlite3"],
-      "backup_group": "F", "way": "windowed", "line": 12000000000,
-      "judged_from": {"activation": "S1:first_trim", "after_days": 30},
-      "rule": "history:trim", "owner": "[ap:AK9X3T]", "basis": "rev 3 section 5.6"
-    },
-    {
-      "id": "store:host-wal", "kind": "file",
-      "paths": ["~/.local/state/opencode-companion/claude-headless/host.sqlite3-wal"],
-      "way": "alarm", "line": 268435456, "judged_from": "now",
-      "owner": "[ap:AK9X3T]", "basis": "64 MiB cap; a transaction may briefly pass it"
-    },
-    {
-      "id": "store:host:neon", "kind": "sqlite",
-      "source": {"type": "weekly_table", "table": "agy_records"},
-      "backup_group": "F", "way": "windowed", "line": 5000000000,
-      "judged_from": {"activation": "N1", "after_days": 7},
-      "owner": "[ap:AK9X3T]", "basis": "rev 3 section 5.3, weekly on Sundays"
-    },
-    {
-      "id": "store:rows", "kind": "sqlite",
-      "paths": ["~/.local/state/opencode-companion/claude-headless/rows.sqlite3"],
-      "way": "windowed", "line": 3000000000,
-      "judged_from": {"activation": "S1:first_trim", "after_days": 30},
-      "rule": "history:trim", "owner": "[ap:AK9X3T]", "basis": "rev 3 section 5.6"
-    },
-    {
-      "id": "store:rows-wal", "kind": "file",
-      "paths": ["~/.local/state/opencode-companion/claude-headless/rows.sqlite3-wal"],
-      "way": "alarm", "line": 268435456, "judged_from": "now",
-      "owner": "[ap:AK9X3T]", "basis": "64 MiB cap"
-    },
-    {
       "id": "store:claude-live", "kind": "tree",
       "paths": ["~/.claude/projects", "~/.local/state/opencode-companion/claude-headless/????????-????-????-????-????????????"],
       "way": "windowed", "line": 25000000000,
@@ -76,14 +43,14 @@
       "id": "store:opencode-side", "kind": "tree",
       "paths": ["~/.local/share/opencode/shell", "~/.local/share/opencode/tool-output", "~/.local/share/opencode/snapshot"],
       "way": "windowed", "line": 2000000000,
-      "judged_from": {"activation": "S3", "after_days": 14},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.4, S3; native seven-day pruning"
+      "judged_from": "now",
+      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.4; native seven-day pruning"
     },
     {
       "id": "store:neon", "kind": "tree",
       "paths": ["~/.local/state/opencode-companion/claude-headless/antigravity", "~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity-cli/brain"],
       "way": "windowed", "line": 25000000000,
-      "judged_from": {"activation": "N1", "after_days": 7},
+      "judged_from": "now",
       "rule": "history:trim", "owner": "[ap:AK9X3T]", "basis": "rev 3 section 5.3"
     },
     {
@@ -95,17 +62,10 @@
     },
     {
       "id": "store:tap", "kind": "file",
-      "paths": ["~/.local/state/opencode-companion/openai-usage*.jsonl", "~/.local/state/opencode-payload-proxy/openai-usage*.jsonl"],
+      "paths": ["~/.local/state/opencode-payload-proxy/openai-usage*.jsonl"],
       "way": "windowed", "line": 300000000,
       "judged_from": {"activation": "S4", "after_days": 14},
       "rule": "usage:horizon", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.5, S4"
-    },
-    {
-      "id": "store:bookkeeping", "kind": "tree",
-      "paths": ["~/.local/state/opencode-companion/conductor-bookkeeping"],
-      "way": "windowed", "line": 2000000000,
-      "judged_from": {"activation": "S8", "after_days": 14},
-      "rule": "bookkeeping:cut", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8, S8"
     },
     {
       "id": "store:memory-index", "kind": "sqlite",
@@ -162,12 +122,6 @@
       "owner": "[ap:2250HK]", "basis": "[ap:NO3P6I] section 1.4; permanent by contract, watch only"
     },
     {
-      "id": "store:telemetry-cache", "kind": "tree",
-      "paths": ["~/.local/state/opencode-companion/telemetry"],
-      "way": "windowed", "line": 3000000000, "judged_from": "now",
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8; its own seven-day idle sweep, S0 measures only"
-    },
-    {
       "id": "store:memory-cap", "kind": "sqlite",
       "paths": ["~/.local/state/opencode-companion/memory-cap/events.sqlite3"],
       "way": "windowed", "line": 500000000, "judged_from": "now",
@@ -200,13 +154,6 @@
       "owner": "[ap:2250HK]", "basis": "rev 3 section 5.5; P4 section 4.1 status contract, S4"
     },
     {
-      "id": "bookkeeping:cut", "kind": "status",
-      "source": {"type": "daily_record", "path": "~/.local/state/opencode-companion/conductor-bookkeeping/pack-status.json", "activation": "S8"},
-      "way": "windowed", "line": {"stale_seconds": 129600},
-      "judged_from": {"activation": "S8", "after_days": 0},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8; P4 section 4.1 status contract, S8"
-    },
-    {
       "id": "backup:{unit}", "kind": "status", "source": {"type": "backup_units"},
       "way": "alarm", "line": {"daily_seconds": 2700}, "judged_from": "now",
       "owner": "[ap:2250HK]", "basis": "rev 3 section 5.7, S5; result, duration and MemoryPeak"
@@ -226,18 +173,12 @@
       "source": {"type": "backup_unaccounted", "path": "/mnt/e/WSL-Backup/receipts/health.json"},
       "way": "alarm", "line": {"max_unaccounted": 0}, "judged_from": "now",
       "owner": "the Manager on duty",
-      "basis": "rev 3 section 5.11; receipts/health.json's unaccounted watcher paths, one standing item via oc.sh standing item raise, cleared only at 0"
+      "basis": "rev 3 section 5.11; receipts/health.json's unaccounted watcher paths, one notice to role:inbox, cleared only at 0"
     },
     {
       "id": "memory:available", "kind": "status", "source": {"type": "vitals_memory"},
       "way": "alarm", "line": 53687091200, "comparison": "below", "span_seconds": 600,
       "judged_from": "now", "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8"
-    },
-    {
-      "id": "memory:past-grace", "kind": "status", "source": {"type": "lifecycle"},
-      "way": "alarm", "line": 8589934592,
-      "judged_from": {"activation": "H2", "after_days": 0},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8; Room.health()['host'] lifecycle_memory projection and Room.closes()"
     },
     {
       "id": "memory:host", "kind": "process",
@@ -278,7 +219,7 @@
     {
       "id": "loop", "kind": "status", "source": {"type": "vitals_loop"},
       "way": "alarm", "line": {"stall_ms": 2000, "lag_p99_ms": 500, "hourly_busy_pct": 20},
-      "judged_from": {"activation": "H1", "after_days": 0},
+      "judged_from": "now",
       "owner": "[ap:2250HK]", "basis": "rev 3 sections 9 and 11, line 3"
     },
     {
@@ -303,9 +244,9 @@
     {
       "id": "workflowy:held", "kind": "status",
       "source": {"type": "workflowy_held", "path": "~/.local/state/opencode-companion/workflowy-size/status.json",
-                 "holds_path": "~/.local/state/opencode-companion/archive/daily/schedule/holds.json"},
+                 "daily_path": "~/.local/state/opencode-companion/archive/daily"},
       "way": "alarm", "line": 259200, "judged_from": "now",
-      "owner": "the Manager on duty", "basis": "P4 section 10, S6: a program held from the archive for more than three days"
+      "owner": "the Manager on duty", "basis": "P4 section 10, S6: a program held from the archive for more than three days (Unit 7 daily archive receipt)"
     },
     {
       "id": "map:behind", "kind": "status",
@@ -319,9 +260,9 @@
       "paths": ["~/.gemini/antigravity-cli/conversation_summaries.db"],
       "source": {"type": "neon_index", "conversations_path": "~/.gemini/antigravity-cli/conversations"},
       "way": "windowed", "line": 2000000000,
-      "judged_from": {"activation": "N1", "after_days": 7},
+      "judged_from": "now",
       "owner": "[ap:AK9X3T]",
-      "basis": "P4 section 4.2, N1: physical bytes, WAL bytes, live vs free pages from header, saved conversation count ([ap:2CF1GK])"
+      "basis": "P4 section 4.2: physical bytes, WAL bytes, live vs free pages from header, saved conversation count ([ap:2CF1GK])"
     },
     {
       "id": "store:first-inputs", "kind": "tree",
@@ -366,18 +307,18 @@
       "paths": ["/var/lib/opencode-companion/runtime"],
       "ceiling": 2000000,
       "way": "windowed", "line": 4000000000,
-      "judged_from": {"activation": "S11", "after_days": 7},
+      "judged_from": "now",
       "rule": "runtime:prune",
       "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.1, 4.2, 11d (S11): per-commit published-source trees and hardlinked blob pool, daily SourceStore.prune, 2,000,000-entry walk ceiling, 4 GB plateau line"
+      "basis": "P4 section 4.1, 4.2, 11d: per-commit published-source trees and hardlinked blob pool, daily SourceStore.prune, 2,000,000-entry walk ceiling, 4 GB plateau line"
     },
     {
       "id": "runtime:prune", "kind": "status",
-      "source": {"type": "runtime_prune", "path": "~/.local/state/opencode-companion/runtime-prune/status.json", "activation": "S11"},
+      "source": {"type": "runtime_prune"},
       "way": "windowed", "line": {"stale_seconds": 129600, "worktrees_unknown_days": 7},
-      "judged_from": {"activation": "S11", "after_days": 0},
+      "judged_from": "now",
       "owner": "[ap:2250HK]",
-      "basis": "P4 section 4.1, 4.2, 11d (S11): runtime-source and worktree prune status record; stale > 36 h, failed, or worktrees_unknown > 0 for a week"
+      "basis": "P4 section 4.1, 4.2, 11d: runtime-source prune status record from source prune (or not recorded)"
     },
     {
       "id": "scratch:oc-scratch", "kind": "tree",
@@ -406,11 +347,10 @@
     },
     {
       "id": "store:workflowy-daemon", "kind": "tree",
-      "paths": ["/mnt/c/Users/*/AppData/Local/workflowy-mcp"],
-      "source": {"type": "weekly_tree"},
+      "source": {"type": "workflowy_daemon_dir", "pointers": "config/workflowy_pointers.toml", "section": "nexus", "key": "state_dir"},
       "way": "archive", "line": 6000000000, "judged_from": "now",
       "owner": "the Manager on duty",
-      "basis": "P4 section 4.4: Windows %LOCALAPPDATA%\\workflowy-mcp (weekly on 9P); 2.67 GB on 12-07; NEXUS [ap:ECOT1S] owns log rotation and job cleanup"
+      "basis": "P4 section 4.4: Windows workflowy-mcp state folder declared in config/workflowy_pointers.toml [nexus] state_dir (weekly on 9P); 2.67 GB on 12-07; NEXUS [ap:ECOT1S] owns log rotation and job cleanup"
     },
     {
       "id": "store:claude-side", "kind": "tree",

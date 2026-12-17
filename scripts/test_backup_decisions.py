@@ -127,12 +127,14 @@ def test_decisions_module_uses_pure_python_stdlib_only():
 
 def test_absent_decisions_dir_and_env_override(tmp_path, monkeypatch):
     missing = tmp_path / "does-not-exist"
-    monkeypatch.setenv(bd.DECISIONS_DIR_ENV, str(missing))
-    assert bd.resolve_decisions_dir() == missing
-    active = bd.load_active()
+    assert not hasattr(bd, "DECISIONS_DIR_ENV")
+    monkeypatch.setenv("OC_BACKUP_DECISIONS_DIR", str(missing))
+    assert bd.resolve_decisions_dir() != missing
+    assert bd.resolve_decisions_dir(missing) == missing
+    active = bd.load_active(missing)
     assert active.decisions == ()
     assert active.delete_paths == frozenset()
-    assert bd.list_delete_receipts() == []
+    assert bd.list_delete_receipts(missing) == []
 
 
 # ---------------------------------------------------------------- guards, bidirectional containment, expires_at
@@ -983,3 +985,102 @@ def test_vault_partial_fields_are_optional_and_never_change_the_decision_sha256(
     # claim_for_vault round-trips the partial progress unchanged into the executing record.
     executing = json.loads(active_file.read_text(encoding="utf-8"))
     assert executing["targets"][0]["vault_partial"]["files"] == 7
+
+
+# ---------------------------------------------------------------- WO-1: I-3 session identity & null actor fact
+
+
+def test_detect_session_uses_i3_identity_and_never_swallows_refusal(monkeypatch):
+    """WO-1: _detect_session reads strictly from engine.identity.session_identity() with zero room.me() or swallow."""
+    from engine.identity import SESSION_ENV_VARS, IdentityRefused
+
+    for var in SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    # Absent I-3 env vars raise IdentityRefused("no_identity") instead of silently returning None.
+    with pytest.raises(IdentityRefused) as no_id:
+        bd._detect_session()
+    assert no_id.value.code == "no_identity"
+
+    # Single I-3 env var returns exact session ID.
+    monkeypatch.setenv("AGY_CONTEXT_EXECUTION_ID", "agy-wo1-exact-123")
+    assert bd._detect_session() == "agy-wo1-exact-123"
+
+    # Multiple I-3 env vars raise IdentityRefused("several_identities").
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", "cc-wo1-other-456")
+    with pytest.raises(IdentityRefused) as multi_id:
+        bd._detect_session()
+    assert multi_id.value.code == "several_identities"
+
+
+def test_create_decision_records_i3_session_refusals_and_null_actor(tmp_path, monkeypatch):
+    """WO-1: create_decision records exact I-3 session, named refusal reasons on IdentityRefused, and actor=None when omitted."""
+    from engine.identity import SESSION_ENV_VARS
+
+    cat, home, dec_dir = _make_env(tmp_path)
+    target = home / ".config" / "wo1-target"
+    target.mkdir(parents=True)
+    (target / "f.txt").write_text("data", encoding="utf-8")
+
+    for var in SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    # (a) Real I-3 env var + omitted --by-actor -> exact session, session_refusal=None, actor=None ("actor": null in JSON).
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", "cc-real-session-99")
+    rec_ok = bd.create_decision(
+        bd.DecisionRequest("ignore", [str(target)], "manager", "[ap:WO1001]", "test exact I-3 identity"),
+        cat,
+        dec_dir,
+    )
+    assert rec_ok.authorized_by.session == "cc-real-session-99"
+    assert rec_ok.authorized_by.session_refusal is None
+    assert rec_ok.authorized_by.actor is None
+    raw_ok = json.loads((dec_dir / "active" / f"{rec_ok.decision_id}.json").read_text(encoding="utf-8"))
+    assert raw_ok["authorized_by"]["actor"] is None
+    assert raw_ok["authorized_by"]["session"] == "cc-real-session-99"
+    assert "session_refusal" not in raw_ok["authorized_by"]
+    parsed_ok = bd.DecisionRecord.from_dict(raw_ok)
+    assert parsed_ok.authorized_by.actor is None
+    assert parsed_ok.authorized_by.session == "cc-real-session-99"
+    assert parsed_ok.authorized_by.session_refusal is None
+    assert bd._verify_decision_sha256(parsed_ok) is True
+
+    # (b1) Absent I-3 env vars -> session=None + session_refusal="no_identity", explicit --by-actor preserved.
+    monkeypatch.delenv("CC_CONTEXT_EXECUTION_ID", raising=False)
+    rec_none = bd.create_decision(
+        bd.DecisionRequest("ignore", [str(target)], "dan", "[ap:WO1002]", "test no_identity", by_actor="  Dan  "),
+        cat,
+        dec_dir,
+    )
+    assert rec_none.authorized_by.session is None
+    assert rec_none.authorized_by.session_refusal == "no_identity"
+    assert rec_none.authorized_by.actor == "Dan"
+    raw_none = json.loads((dec_dir / "active" / f"{rec_none.decision_id}.json").read_text(encoding="utf-8"))
+    assert raw_none["authorized_by"]["session"] is None
+    assert raw_none["authorized_by"]["session_refusal"] == "no_identity"
+    assert raw_none["authorized_by"]["actor"] == "Dan"
+    parsed_none = bd.DecisionRecord.from_dict(raw_none)
+    assert parsed_none.authorized_by.session is None
+    assert parsed_none.authorized_by.session_refusal == "no_identity"
+    assert bd._verify_decision_sha256(parsed_none) is True
+
+    # (b2) Multiple I-3 env vars + whitespace-only --by-actor -> session=None + session_refusal="several_identities", actor=None.
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", "cc-one")
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_two")
+    rec_multi = bd.create_decision(
+        bd.DecisionRequest("ignore", [str(target)], "desk", "[ap:WO1003]", "test several_identities", by_actor="   "),
+        cat,
+        dec_dir,
+    )
+    assert rec_multi.authorized_by.session is None
+    assert rec_multi.authorized_by.session_refusal == "several_identities"
+    assert rec_multi.authorized_by.actor is None
+    raw_multi = json.loads((dec_dir / "active" / f"{rec_multi.decision_id}.json").read_text(encoding="utf-8"))
+    assert raw_multi["authorized_by"]["actor"] is None
+    assert raw_multi["authorized_by"]["session"] is None
+    assert raw_multi["authorized_by"]["session_refusal"] == "several_identities"
+    parsed_multi = bd.DecisionRecord.from_dict(raw_multi)
+    assert parsed_multi.authorized_by.actor is None
+    assert parsed_multi.authorized_by.session is None
+    assert parsed_multi.authorized_by.session_refusal == "several_identities"
+    assert bd._verify_decision_sha256(parsed_multi) is True

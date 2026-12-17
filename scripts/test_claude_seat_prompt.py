@@ -21,12 +21,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 import prompt_composer as pc  # noqa: E402  (path set above)
 import published_source  # noqa: E402  (path set above)
 from claude_headless import seat_prompt as sp  # noqa: E402  (path set above)
-from claude_headless.context import RUNTIME  # noqa: E402  (path set above)
 
 REPO = sp.REPO
 PROMPTS = REPO / "agents" / "prompts"
 OVERLAYS = PROMPTS / "overlays"
 FRAGMENTS = PROMPTS / "fragments" / "claude"
+RUNTIME = (OVERLAYS / "claude_native_context_runtime.md").read_text(encoding="utf-8")
 CLAUDE_QUICK = ("quick-opus55-medium", "quick-opus55-high", "quick-opus55-xhigh", "quick-opus55-max",
                 "quick-fable51-medium", "quick-fable51-high", "quick-fable51-xhigh", "quick-fable51-max",
                 "quick-fable52-medium", "quick-fable52-high", "quick-fable52-xhigh", "quick-fable52-max")
@@ -45,13 +45,13 @@ def expanded(path) -> str:
     """One overlay with the manifest's stable launcher tokens expanded, as prompt_composer emits it."""
     text = read(path)
     for token, relative in (("{{OC_SEAT}}", "scripts/oc_seat.sh"),
-                            ("{{OC_SELF_RESUME}}", "scripts/oc_self_resume.sh"),
                             ("{{OC_SH}}", "scripts/oc.sh")):
         text = text.replace(token, str(published_source.stable_entry(relative, origin=pc.__file__)))
     return text.strip()
 
 
 def test_quick_prompt_is_preamble_body_doctrine_runtime_in_that_order():
+    assert not hasattr(sp, "OC_SELF_RESUME")
     r = sp.compose_quick_worker_prompt("quick-opus55-high")
     text = r["text"]
     assert text.startswith(preamble("claude_quick_preamble.md"))
@@ -237,20 +237,22 @@ def test_conductor_doctrine_is_the_slot_resolved_source():
 
 def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules():
     text = sp.compose_conductor_prompt()["text"]
-    for rule in ("never a subagent", "No in-harness subagent", "scripts/oc_seat.sh quick --agent",
-                 "helper**'s agent follows CAST [ap:DDXU5A]", "`ses_…` or `cc-…`", "run_in_background: true",
-                 "timeout: 3600000", "--max 3000", "never above 3300",
-                 "confirm that a background waiter is registered for every in-flight",
-                 "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
-                 "scripts/oc_self_resume.sh", "mcp__context__context_status", "mcp__workflowy__node",
-                 "never writes code", "Every seat role now carries the same built-ins", "implementation authority",
-                 "A steer reaches a busy Claude session at its next tool step", "`Manager-Session-NNN writes:`",
-                 "`Manager-Session-NNN rules, under [ap:X]:`", "`Question from worker on [ap:S] (not Dan)`",
-                 "`via Inbox-NNN`", "`Inbox-NNN writes:`", "`Inbox-NNN rules, under [ap:9YT8P2]:`",
-                 "dispatch --agent ‹cast agent›", "the same command with `--lead`",
-                 "A Claude agent's lead seat is always fresh", "resume ‹id› --socket",
-                 "a new flat leg, or the same interrupted piece", "execution: {backend: claude",
-                 "the host refuses a root search it is certain of"):
+    for rule in ("never an in-harness subagent", "no subagent inside a", "scripts/oc_seat.sh quick --agent",
+                 "Helper agents follow CAST [ap:DDXU5A]", "`ses_…`/`cc-…`/`agy-…`",
+                 'oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F',
+                 "scripts/oc_seat.sh dispatch --agent ‹cast›", "[--lead] --no-wait",
+                 "Claude lead\n    seats are fresh", "scripts/oc_seat.sh resume ‹id›",
+                 "`oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`)",
+                 "oc.sh card --waiting --covers M-‹your input›",
+                 "run_in_background: true", "timeout: 3600000", "Never use `cmd &`",
+                 "mcp__context__context_status", "mcp__workflowy__node",
+                 "a Conductor never writes\n  code itself",
+                 "Availability of Edit/Write is not implementation authority",
+                 "A steer reaches a busy Claude session", "`Dan rules:`/`Dan writes:`",
+                 "`Manager-Session-NNN rules/writes:`", "`Inbox-NNN`",
+                 "oc.sh room answer M-‹n› --file F", "oc.sh checkin [--until T]",
+                 'oc.sh handoff "[ap:PROG]" --covers M-‹n› --model M --variant V',
+                 "The host refuses certain whole-tree walks"):
         assert rule in text, rule
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
                           "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool",

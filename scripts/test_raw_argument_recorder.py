@@ -186,5 +186,7 @@ def test_store_uses_existing_parser_and_keeps_capture_out_of_status_and_usage(tm
     assert rows[-1]["semantic"]["provider_call_ids"] == ["call_one", "call_two"]
     assert rows[-1]["semantic"]["usage"] == {"input_tokens": 42}
     assert "oldbyte" not in json.dumps(store.snapshot())
-    usage = (tmp_path / "opencode-companion" / "openai-usage.jsonl").read_text()
+    usage_files = sorted((tmp_path / "opencode-companion").glob("openai-usage-*.jsonl"))
+    assert len(usage_files) == 1
+    usage = usage_files[0].read_text()
     assert "oldbyte" not in usage and "raw_event" not in usage

@@ -6,7 +6,7 @@
   const check=(name,passed,detail)=>{checks.push({name,passed:!!passed,...(detail===undefined?{}:{detail})});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,what,attempts=600)=>{for(let i=0;i<attempts;i++){const value=fn();if(value)return value;await sleep(5);}throw Error(what+' did not settle');};
-  const base=new URL('../static/',location.href), sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base),cache=new Map();
+  const base=new URL('../static/',location.href), sharedBase=new URL('../static/',base),cache=new Map();
   const asset=async name=>{
     name=name.replace(/^\//,'');
     if(!cache.has(name))cache.set(name,(async()=>{

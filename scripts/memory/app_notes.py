@@ -6,7 +6,6 @@ hash needs classification. No App store or History record is ever written.
 """
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 import json
 import re
@@ -89,7 +88,7 @@ def _raise_mark_page(page):
 #   id=opc-memory@app_notes.read_sources,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads every live nonempty App note only through Room.notes(state="live", include_parts=True), paged to the last page, with zero JSON or MarkStore read: turn, session, saved-view, recent-root and program notes keep their existing sources, targets and native sessions, structured mark_note_parts ride along on Note.parts, and each saved/recent view resolves its root_handle from Room.view once per view. An unmigrated store raises MarkMigrationPendingError instead of an empty note list.,
+#   comment=Reads every live nonempty App note only through Room.notes(state="live", include_parts=True), paged to the last page, with zero JSON or MarkStore read: turn and session notes resolve engine strictly from Room.session(sid, live=False) once per session id (never guessing from ID prefix; not_found emits honest engine-free keys with target=None/session=None on turns), structured mark_note_parts ride along on Note.parts, and each saved/recent view resolves its root_handle from Room.view once per view. An unmigrated store raises MarkMigrationPendingError instead of an empty note list.,
 # ]
 def read_sources(settings=None, *, room=None) -> list[Note]:
     owned = room is None
@@ -107,7 +106,32 @@ def read_sources(settings=None, *, room=None) -> list[Note]:
                 break
             cursor = _page_cursor(page)
         from engine.mark import addresses
-        result, view_roots = [], {}
+        result, view_roots, session_engines = [], {}, {}
+
+        def _session_engine(sid: str) -> str | None:
+            if sid not in session_engines:
+                ans = room.session(sid, live=False)
+                if not isinstance(ans, dict):
+                    raise RuntimeError(f"Room.session({sid!r}) returned malformed reply")
+                if ans.get("ok") is True:
+                    data = ans.get("data")
+                    engine = data.get("engine") if isinstance(data, dict) else None
+                    if engine is None:
+                        session_engines[sid] = None
+                    elif isinstance(engine, str) and engine in addresses.ENGINES:
+                        session_engines[sid] = engine
+                    else:
+                        raise RuntimeError(f"Room.session({sid!r}) returned unknown engine: {engine!r}")
+                else:
+                    err = ans.get("error")
+                    code = ans.get("code") or (err.get("code") if isinstance(err, dict) else None)
+                    if code == "not_found":
+                        session_engines[sid] = None
+                    else:
+                        msg = ans.get("message") or (err.get("message") if isinstance(err, dict) else str(err))
+                        raise RuntimeError(f"Room.session({sid!r}) failed ({code}): {msg}")
+            return session_engines[sid]
+
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -117,12 +141,19 @@ def read_sources(settings=None, *, room=None) -> list[Note]:
             kind, subject, ident = row.get("subject_kind"), row.get("subject"), row.get("subject_id") or ""
             target = session = handle = None
             if kind == "turn":
-                source = addresses.to_wire(subject)
-                identity = refs.item_target(source)
-                target = identity["ref"]
-                session = identity["history_key"]
+                sid = addresses.parse_mark_address(subject).session_id
+                engine = _session_engine(sid)
+                if engine is not None:
+                    source = addresses.to_wire(subject, engine=engine)
+                    identity = refs.item_target(source)
+                    target = identity["ref"]
+                    session = identity["history_key"]
+                else:
+                    source = addresses.to_wire(subject)
             elif kind == "session":
-                source = addresses.to_wire(subject)
+                sid = addresses.parse_mark_address(subject).session_id
+                engine = _session_engine(sid)
+                source = addresses.to_wire(subject, engine=engine)
                 target = source
                 session = source.removeprefix("session:")
             elif kind in ("view_saved", "view_recent"):
@@ -163,10 +194,11 @@ def view_target(db, handle) -> str | None:
     return row[0] if row else None
 
 
-def resolve_roots(db, notes, *, resolver=None):
-    """Resolve each new View handle once through the existing cache-only reader."""
-    handles = set(note.root_handle for note in notes if note.root_handle)
-    resolved, pending = {}, []
+def resolve_roots(db, notes, *, resolver=None, room=None, cfg=None):
+    """Resolve View handles via Room.program / Room.programs or already-indexed docs (fail loudly on errors)."""
+    handles = sorted({note.root_handle for note in notes if note.root_handle})
+    resolved: dict[str, str] = {}
+    pending: list[str] = []
     for handle in handles:
         cached_row = store.get_source_watermark(db, "app_note_root", handle)
         cached = cached_row.get("signature") if cached_row else None
@@ -175,22 +207,43 @@ def resolve_roots(db, notes, *, resolver=None):
         else:
             pending.append(handle)
     if pending:
-        async def run():
-            if resolver:
-                return {handle: await resolver(handle) for handle in pending}
-            from oc_common import WorkflowyHTTP
-            from oc_seal_status import read_root
-            async with WorkflowyHTTP() as connection:
-                return {handle: await read_root(connection, handle) for handle in pending}
-
-        try:
-            roots = asyncio.run(run())
-        except Exception:
-            roots = {}
-        for handle, root in roots.items():
-            if isinstance(root, dict) and not root.get("error") and root.get("id"):
-                resolved[handle] = "wf:" + root["id"]
-                store.set_source_watermark(db, "app_note_root", handle, signature=resolved[handle])
+        if resolver is not None:
+            for handle in pending:
+                root = resolver(handle)
+                if isinstance(root, dict) and not root.get("error") and root.get("id"):
+                    resolved[handle] = "wf:" + str(root["id"])
+                    store.set_source_watermark(db, "app_note_root", handle, signature=resolved[handle])
+        else:
+            owned_room = None
+            if room is None:
+                from engine.room import Room
+                room = owned_room = Room.open(
+                    cfg.get("engine_store_path") if isinstance(cfg, dict) else None
+                )
+            try:
+                for handle in pending:
+                    if re.fullmatch(r"\[ap:[A-Za-z0-9]{4,8}\]", handle):
+                        ans = room.program(handle, live=False)
+                        if not isinstance(ans, dict):
+                            raise RuntimeError(f"room_program_failed: {handle}: non-dict response")
+                        if ans.get("ok") is False or ans.get("error"):
+                            err = ans.get("error")
+                            code = err.get("code") if isinstance(err, dict) else err
+                            if code == "not_found":
+                                continue
+                            raise RuntimeError(f"room_program_failed: {handle}: {err}")
+                        data = ans.get("data") or {}
+                        target = (
+                            "wf:" + str(data["root_uuid"])
+                            if data.get("root_uuid")
+                            else ("program:" + str(data["id"]) if data.get("id") else None)
+                        )
+                        if target:
+                            resolved[handle] = target
+                            store.set_source_watermark(db, "app_note_root", handle, signature=target)
+            finally:
+                if owned_room is not None:
+                    owned_room.store.close()
     for note in notes:
         if note.root_handle:
             note.target = resolved.get(note.root_handle) or view_target(db, note.root_handle)
@@ -234,16 +287,39 @@ def content_spans(spans, part):
 #   id=opc-memory@app_notes.documents,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Builds confirmed L1 note words and L3 agent summaries from exact current spans at the noted date; legacy undated notes remain explicitly date unknown with source annotation edges.,
+#   comment=Builds L1 note words strictly from structured Note.parts or deterministic note_parts.labelled Dan spans and never promotes model-classified spans to L1; all model-classified spans remain L3 note-summary.,
 # ]
 def documents(db, note, partition):
-    """Only independently confirmed own spans reach the existing L1 paragraph classifier."""
-    verified = note_verification.admitted(note.text, partition)
+    """Admit L1 strictly from structured_parts or deterministic writer labels; never promote model spans."""
+    method = partition.get("method")
+    if method == "structured_parts":
+        verified = note_verification.admitted(note.text, partition)
+        l1_spans = [s for s in verified if s["kind"] == "dan"]
+        l3_spans = [s for s in verified if s["kind"] != "dan"]
+    elif method == "labels":
+        labelled_spans = note_parts.labelled(note.text) or []
+        verified = note_parts.verify(note.text, partition["spans"])
+        l1_spans = [
+            s for s in verified
+            if s["kind"] == "dan"
+            and any(
+                ls["kind"] == "dan" and ls["start"] <= s["start"] and s["end"] <= ls["end"]
+                for ls in labelled_spans
+            )
+        ]
+        l1_ranges = {(s["start"], s["end"]) for s in l1_spans}
+        l3_spans = [s for s in verified if (s["start"], s["end"]) not in l1_ranges]
+    else:
+        # Model-classified / verified spans are NEVER promoted to L1.
+        verified = note_parts.verify(note.text, partition["spans"])
+        l1_spans = []
+        l3_spans = [dict(s, kind="summary") for s in verified]
+
     common = {"source": "app-note", "source_key": note.source, "note_sha": note.sha,
               "store_path": note.path,
               "root_key": (note.source.removeprefix("view:recent:") if note.source.startswith("view:recent:")
                            else note.source.removeprefix("view:") if note.source.startswith("view:") else None),
-               "partition_version": note_parts.VERSION, "classification": partition["method"],
+               "partition_version": note_parts.VERSION, "classification": method,
                "verification": partition.get("verification"),
               "flagged": partition["flagged"], "date_unknown": not bool(note.date),
               "noted": note.entry.get("noted"), "target": note.target,
@@ -253,7 +329,10 @@ def documents(db, note, partition):
         common["classification_failure"] = partition["failure"]
     if note.target and note.target.startswith("h:"):
         common["history_key"], common["message_id"] = refs.history_parts(note.target)
-    groups = {part: content_spans(verified, part) for part in ("dan", "summary")}
+    groups = {
+        "dan": content_spans(l1_spans, "dan"),
+        "summary": content_spans(l3_spans, "summary"),
+    }
     keys = {part: refs.note_ref(note.source, part) for part in groups}
     for part in ("dan", "summary"):
         spans = groups[part]
@@ -348,10 +427,12 @@ def _structured_partition(note):
             return None
         if not isinstance(text, str) or not text:
             return None
-        spans.append({"kind": kind, "start": cursor, "end": cursor + len(text), "text": text,
+        # Model-verified parts are never promoted to L1; keep them strictly at L3.
+        admitted_kind = "summary" if (kind == "dan" and source == "model_verified") else kind
+        spans.append({"kind": admitted_kind, "start": cursor, "end": cursor + len(text), "text": text,
                       "typed_kind": kind,
                       "authorship": {"version": note_verification.VERSION,
-                                     "decision": "confirmed" if kind == "dan" else "not nominated",
+                                     "decision": "confirmed" if admitted_kind == "dan" else "not nominated",
                                      "reason": f"Structured mark_note_parts ({source})."}})
         cursor += len(text)
     if cursor != len(note.text) or "".join(p["text"] for p in parts) != note.text:
@@ -367,13 +448,13 @@ def _structured_partition(note):
 #   kind=ast,
 #   comment=Ingests App notes with exact typing and an independent authorship check; a note carrying structured mark_note_parts is partitioned from those parts directly, never from label/divider scraping or a model classification, while legacy notes keep that path. Keeps all L1 spans and undated L3 summaries while skipping dated L3 summaries past L3's retention window; strictly migrates L1 quotation edges before summaries and reports before and after counts decisions and revoked edges without writing App stores.,
 # ]
-def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=None) -> dict:
+def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=None, room=None) -> dict:
     """The CLI's ingest lock covers typing, independent verification and index writes."""
     from memory.l1_migration import remove_doc, replace_doc
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
-    notes = read_sources() if notes is None else notes
-    resolve_roots(db, notes, resolver=resolver)
+    notes = read_sources(room=room) if notes is None else notes
+    resolve_roots(db, notes, resolver=resolver, room=room, cfg=cfg)
     counts = {"notes": len(notes), "unchanged": 0, "classified": 0, "labelled": 0,
                "changed": 0, "l1_spans": 0, "l3_parts": 0, "flagged": [],
                "before": inventory(db), "verified": 0, "verification_attempted": 0,
@@ -458,15 +539,9 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
         partition = partitions.get(note.source)
         if not partition:
             continue
-        checked = note_verification.admitted(note.text, partition)
-        if any(request["id"] == note.source for request in checking):
-            counts["spans_to_l1"] += sum(s["kind"] == "dan" and s.get("typed_kind") in ("summary", "overview")
-                                         and bool(s["text"].strip()) for s in checked)
-            counts["spans_to_l3"] += sum(s["kind"] != "dan" and s.get("typed_kind") == "dan"
-                                         and bool(s["text"].strip()) for s in checked)
-        if not any(span["kind"] == "dan" and span["text"].strip() for span in partition["spans"]):
-            # A changed note that no longer contains own words must not verify
-            # its new summary against the obsolete own-words revision.
+        if partition.get("method") not in ("structured_parts", "labels") or not any(
+                span["kind"] == "dan" and span["text"].strip() for span in partition["spans"]):
+            # A changed or model-classified note never holds an L1 own-words doc.
             own_key = refs.note_ref(note.source, "dan")
             if db.chunk_by_ref(own_key):
                 migrated(remove_doc(db, own_key, report_revoked=True))

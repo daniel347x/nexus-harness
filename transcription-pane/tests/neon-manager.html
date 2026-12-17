@@ -30,7 +30,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 (async()=>{
@@ -245,17 +245,17 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
 
     const E=await files(['index.html','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','account-switch.js',
       'chatgpt-accounts.js','conversation-reader.js','app.js','tool-inspector.js','manager-order.js','tool-reading.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js']);
+      '../static/tool-record-text.js']);
     const S=await files(['sessions.html','conversation-reader.js','marks.js','item-stars.js','manager-order.js','vendor/marked.umd.js',
       'vendor/purify.min.js','message-markdown.js','note-editor.css','dictation-flow.css',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js']);
+      '../static/tool-preview-core.js','../static/tool-record-text.js']);
     const sessionsConversation=await sessionsRead('conversation.js'),sessionsApp=await sessionsRead('sessions.js'),
       sessionsCSS=await sessionsRead('sessions.css'),phoneCSS=await plain('m.css');
     const Ph=await files(['m.html','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','edit-records.js','refine-defaults.js',
       'refine-core.js','refine-settings.js','context-service.js','read-aloud.js','refine-view.js','browser-storage.js','seen-latest.js',
       'quota-halt.js','status-toast.js','conversation-reader.js','conversation.js','conversation-selection.js','structure-pass.js',
       'dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','m.js',
-      'vendor/highlight.min.js','diff-view.js','tool-reading.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      'vendor/highlight.min.js','diff-view.js','tool-reading.js','../static/tool-preview-core.js',
       'manager-order.js','account-switch.js','chatgpt-accounts.js']);
 
     const editorMarkup=E['index.html'].replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
@@ -263,17 +263,17 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         E['refine-settings.js']+'\n'+E['context-service.js'],E['account-switch.js'],E['chatgpt-accounts.js'],E['conversation-reader.js'],
         E['manager-order.js'],
         E['app.js'].replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,wire,renderTarget,renderNewManager,pollClaudeManager,sendClaude,setBackend,initializeClaudeJournal,initializeTargetState,launchNewManagerBox,adoptLaunchedManager,acceptClaudeTarget,renderClaudeManager,saveDraft};wire();initializeClaudeJournal();',
-        E['../../chrome-extension/codenomad-session-watcher/tool-record-text.js'],E['tool-reading.js'],E['tool-inspector.js']])+'</body>');
+        E['../static/tool-record-text.js'],E['tool-reading.js'],E['tool-inspector.js']])+'</body>');
     const viewerMarkup=S['sessions.html'].replace(/<link[^>]+>/g,'').replace('</head>','<style>'+sessionsCSS+S['note-editor.css']+S['dictation-flow.css']+'</style></head>')
       .replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([pageMock('sessions','transport'),
-        S['../../chrome-extension/codenomad-session-watcher/tool-record-text.js'],S['../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'],
+        S['../static/tool-record-text.js'],S['../static/tool-preview-core.js'],
         S['vendor/marked.umd.js'],S['vendor/purify.min.js'],S['message-markdown.js'],S['marks.js'],S['item-stars.js'],S['manager-order.js'],
         S['conversation-reader.js'],sessionsConversation+'\n'+sessionsApp.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     const phoneMarkup=Ph['m.html'].replace(/<link[^>]+>/g,'').replace('</head>','<style>'+phoneCSS+'</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>[pageMock('phone','phoneTransport'),Ph['vendor/marked.umd.js'],Ph['vendor/purify.min.js'],Ph['message-markdown.js'],
-        Ph['edit-records.js'],Ph['../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'],Ph['tool-reading.js'],Ph['vendor/highlight.min.js'],Ph['diff-view.js'],
+        Ph['edit-records.js'],Ph['../static/tool-preview-core.js'],Ph['tool-reading.js'],Ph['vendor/highlight.min.js'],Ph['diff-view.js'],
         Ph['refine-defaults.js'],Ph['refine-core.js'],Ph['refine-settings.js']+'\n'+Ph['context-service.js'],Ph['read-aloud.js'],Ph['refine-view.js'],
         Ph['browser-storage.js'],Ph['seen-latest.js'],Ph['quota-halt.js'],Ph['manager-order.js'],Ph['account-switch.js'],Ph['chatgpt-accounts.js'],
         Ph['status-toast.js'],Ph['conversation-reader.js'],Ph['conversation.js'],Ph['conversation-selection.js'],Ph['structure-pass.js'],

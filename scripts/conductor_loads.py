@@ -5,8 +5,8 @@ connection. P4 adds the material it assembles from them: ``startup_material``
 (contract [ap:1AJIEE] §6.7's fresh-base profile, generated card, INIT substitution
 and the base inventory of exact witnesses) and ``packet_material`` (a fork's
 standing-source deltas, the whole-current-baton rule and §6.8's act chunk against
-that inventory), plus the read-only live adapter (``program_pointers`` and
-``read_documents``) the fork lane and ``oc.sh conductor_loads`` use. No function
+that inventory), plus the read-only live adapter (``read_documents`` and
+``read_files``) ``oc.sh conductor_loads`` uses. No function
 here starts work, writes a store, or decides the next job; the named resident-set
 addition (``resident_set``) is never called by startup, packet or warmth.
 """
@@ -910,7 +910,7 @@ def startup_parts(material: dict, *, units: int = PART_UNITS, octets: int = PART
 #   id=conductor-loads@printed_inventory,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=U3F-W2: the startup inventory a base holds after the given parts of startup_parts were printed into it: only standing spans every line of which a printed part carried, the baton only when its span is among them, the card only when all its lines were printed, with the parts named (material digest, count, printed). What summary --record records, so a fork's packet subtracts only what reached its base.,
+#   comment=U3F-W2: the startup inventory a base holds after the given parts of startup_parts were printed into it: only standing spans every line of which a printed part carried, the baton only when its span is among them, the card only when all its lines were printed, with the parts named (material digest, count, printed).,
 # ]
 def printed_inventory(material: dict, layout: dict, printed) -> dict:
     """``material``'s inventory narrowed to what the printed parts carried whole (see ``startup_parts``)."""
@@ -1164,54 +1164,6 @@ def read_files(context: dict, manifest: dict, root: str | Path) -> dict:
             continue
         out[name] = {"identity": name, "text": text, "revision_or_modified": commit, "commit": commit}
     return out
-
-
-def _tenure_session_ids(row: dict) -> tuple[str, ...]:
-    """Every session id one registry/tenure row binds, whichever backend wrote it (``ses_``, ``cc-``, ``agy-``)."""
-    exec_id = (row.get("execution") or {}).get("id") if isinstance(row.get("execution"), dict) else None
-    return tuple(
-        value for value in (
-            row.get("session"), row.get("opencode_session_id"),
-            row.get("claude_session_id"), row.get("antigravity_session_id"), exec_id,
-        )
-        if isinstance(value, str) and value
-    )
-
-
-def _tenure_priority(row: dict) -> tuple[int, int, str]:
-    """Sort key for "this program's current tenure": open first, then the highest ``(number, sub_ordinal)``."""
-    state = str(row.get("tenure_state") or row.get("state") or "").strip().lower()
-    is_open = 1 if state == "open" else 0
-    try:
-        number = int(row["number"]) if row.get("number") is not None else -1
-    except (TypeError, ValueError):
-        number = -1
-    return (is_open, number, str(row.get("sub_ordinal") or ""))
-
-
-async def program_pointers(program: str, wf, *, base: str | None = None) -> dict:
-    """The recorded pointers ``startup_material`` reads, through U1's own O(1) light context: root, policy (its
-    StageConfiguration note or the root's policy), the live state handle, the current Conductor row's Briefs and
-    the decisions the state names. Zero history-Dock children are read. The accepted-frontier chronology and
-    Brief-named purpose are not crawled here: they stay named gaps unless the policy records them."""
-    from conductor_bookkeeping import BookkeepingRuntime, _light_context
-    runtime = BookkeepingRuntime(wf)
-    runtime.engine_authority = True   # the O(1) SQLite read; the retired inventory seam cannot serve production
-    found = await _light_context(program, runtime)
-    state = found.get("state") or {}
-    value = state.get("value") if isinstance(state.get("value"), dict) else {}
-    policy = found.get("policy") if isinstance(found.get("policy"), dict) else {}
-    rows = [r for r in found.get("registry") or [] if isinstance(r, dict)]
-    matched = [r for r in rows if base and base in _tenure_session_ids(r)]
-    row = max(matched, key=_tenure_priority) if matched else (max(rows, key=_tenure_priority) if rows else {})
-    decisions = {"last_decision": [h for h in _items(value.get("last_decision")) if isinstance(h, str)],
-                 "policy": [h for h in _items(policy.get("decision") or policy.get("accepted_by")) if isinstance(h, str)]}
-    return {"program": program, "program_root": program,
-            "policy_source": value.get("stage_configuration") or program,
-            "state_source": state.get("handle") or program, "policy": policy, "semantic_state": value,
-            "registry_row": {"briefs": [b for b in _items(row.get("briefs")) if isinstance(b, str)]},
-            "purpose_sources": [h for h in _items(policy.get("purpose") or policy.get("skyview")) if isinstance(h, str)],
-            "decision_inputs": decisions}
 
 
 def _card_entry(kind, key, fields, source, document, selector, start, end):

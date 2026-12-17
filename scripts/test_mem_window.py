@@ -29,8 +29,9 @@ from memory import (
     store,
     vectors,
 )
-from test_mem_l2 import FakeWF, node, seed_l1
-from test_mem_l3 import commit, fixture_repo, header, issue_ruling, live_desk
+from test_mem_l2 import FakeRoom, FakeWF, node, seat_row, seed_l1
+from test_mem_l3 import commit, fixture_repo, header
+from test_mem_l5_desk import DeskWorld
 
 DAY_MS = 86_400_000
 NOW = 1796641200000  # 2026-12-07 11:00:00Z
@@ -206,7 +207,7 @@ def test_ingest_admission_skips_expired_and_readmits_on_newer_change(tmp_path):
     ]
     res = l2_sessions.ingest(
         SimpleNamespace(store=db, levels=[2], since=None, full=True, archives=False, l6_dock=[], now_ms=NOW),
-        cfg, wf=FakeWF(rows),
+        cfg, wf=FakeWF(rows), room=FakeRoom({1: seat_row(1, handle="dock")}),
     )
     assert res["documents"] == 1
     assert {r[0] for r in db.execute("SELECT key FROM docs WHERE level=2")} == {"wf:new-l2"}
@@ -214,7 +215,7 @@ def test_ingest_admission_skips_expired_and_readmits_on_newer_change(tmp_path):
     rows[2]["modifiedAt"] = recent_s
     res2 = l2_sessions.ingest(
         SimpleNamespace(store=db, levels=[2], since=None, full=True, archives=False, l6_dock=[], now_ms=NOW),
-        cfg, wf=FakeWF(rows),
+        cfg, wf=FakeWF(rows), room=FakeRoom({1: seat_row(1, handle="dock")}),
     )
     assert res2["documents"] == 1
     assert {r[0] for r in db.execute("SELECT key FROM docs WHERE level=2")} == {"wf:new-l2", "wf:old-l2"}
@@ -232,27 +233,43 @@ def test_ingest_admission_skips_expired_and_readmits_on_newer_change(tmp_path):
     }
 
     # L1 + L3 Reply companion: L1 turn always kept even at 500d, aged L3 companion skipped.
-    reply_text = (
-        "**↩ REPLY TO AN EARLIER MESSAGE.**\nTurn id: `msg-prev`\nSummary: Agent summary.\n\n"
-        "**User says:** My own words from long ago."
-    )
+    prefix = "Earlier: “the quoted opening”"
+    own_words = "My own words from long ago."
+    reply_text = prefix + "\n" + own_words
     session = {
         "key": "claude:cc-old", "id": "cc-old", "chosen_name": "Manager-Session-100",
         "created_at": NOW - 500 * DAY_MS, "archived_at": NOW - 500 * DAY_MS,
+        "role": "manager", "source_json": "{}", "archive_version": 4,
         "turns": [{"seq": 0, "id": "u1", "role": "user", "ts": NOW - 500 * DAY_MS, "text": reply_text}],
+        "_session_turns": {0: {"author_kind": "dan", "segments_json": json.dumps([
+            {"kind": "reply_prefix", "start": 0, "end": len(prefix),
+             "item_key": "h:claude:cc-prev#m0"},
+            {"kind": "reply_user", "start": len(prefix) + 1, "end": len(reply_text)},
+        ])}},
     }
-    l1_history.ingest(SimpleNamespace(store=db, full=True, now_ms=NOW), cfg, sessions=[session], agy=False)
+    from oc_history import DDL as HISTORY_DDL
+
+    archive_path = tmp_path / "archive.sqlite3"
+    adb = sqlite3.connect(archive_path)
+    adb.executescript(HISTORY_DDL)
+    adb.commit()
+    adb.close()
+    l1_history.ingest(SimpleNamespace(store=db, full=True, now_ms=NOW), cfg,
+                      sessions=[session], messages=[], archive_path=archive_path)
     assert db.execute("SELECT count(*) FROM docs WHERE key='h:claude:cc-old#u1' AND level=1").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 0
 
     # L3 Git + L5 Desk rulings: an old Git file / Desk ruling is skipped past its window.
     repo = fixture_repo(tmp_path)
-    desk = live_desk(tmp_path)
-    issue_ruling(desk, now_ms=NOW)
+    desk = DeskWorld(tmp_path)
+    from engine.state.schema import ensure as ensure_state
+    ensure_state(desk.store)  # Room.programs reads the core state tables, never a live store.
+    desk.run()
+    desk.ruling(at=NOW)
     repo_cfg = {**cfg, "nexus_data": str(repo.path), "engine_store_path": str(desk.store.path)}
     future_now = NOW + 800 * DAY_MS
     skipped = l45_files.ingest_rulings(
-        SimpleNamespace(store=db, full=True, now_ms=future_now), repo_cfg, desk=desk)
+        SimpleNamespace(store=db, full=True, now_ms=future_now), repo_cfg, room=desk.room)
     assert skipped["documents"] == 0
     assert db.execute("SELECT count(*) FROM docs WHERE level=5").fetchone()[0] == 0
     # L3 Git with future_now past 180d skips aged files.
@@ -268,52 +285,21 @@ def test_app_notes_keeps_l1_and_undated_summary_but_skips_expired_dated_l3_summa
     cfg = cfg_for(tmp_path)
     db = store.open_index(cfg=cfg)
     old_sec = (NOW - 200 * DAY_MS) // 1000
-    old_note = app_notes.Note("item:old", "Dan says hi.\nSummary text.", {"noted": old_sec}, "index.json", None)
-    undated = app_notes.Note("item:undated", "Undated summary.", {}, "index.json", None)
-    def fake_classify(items, cfg=None):
-        parts = {}
-        for item in items:
-            if item["id"] == "item:old":
-                parts[item["id"]] = {
-                    "method": "model", "flagged": False,
-                    "spans": [
-                        {"kind": "dan", "start": 0, "end": 13, "text": "Dan says hi.\n"},
-                        {"kind": "summary", "start": 13, "end": len(item["text"]), "text": "Summary text."},
-                    ],
-                }
-            else:
-                parts[item["id"]] = {
-                    "method": "model", "flagged": False,
-                    "spans": [{"kind": "summary", "start": 0, "end": len(item["text"]), "text": item["text"]}],
-                }
-        return parts, {"ok": True}
-    from memory import note_verification
-    def fake_verify(requests, cfg=None):
-        out = {}
-        for req in requests:
-            spans = [
-                {**s, "typed_kind": s["kind"],
-                 **({"authorship": {"decision": "confirmed"}} if s["kind"] == "dan" else {})}
-                for s in req["partition"]["spans"]
-            ]
-            out[req["id"]] = {
-                **req["partition"],
-                "spans": spans,
-                "verification": {
-                    "version": note_verification.VERSION,
-                    "sha": store.digest(req["text"]),
-                    "failure": None,
-                },
-            }
-        return out, {"ok": True}
-    app_notes.ingest(
-        SimpleNamespace(store=db, full=True, now_ms=NOW), cfg,
-        notes=[old_note, undated], classifier=fake_classify, verifier=fake_verify,
-    )
-    # L1 note kept even at 200d; dated aged-out L3 summary skipped; undated L3 summary kept.
+    own = "Dan says hi.\n"
+    summary = "Summary text."
+    old_note = app_notes.Note(
+        "item:old", own + summary, {"noted": old_sec}, "index.json", None,
+        parts=[{"kind": "dan", "authorship_source": "human_typed", "text": own},
+               {"kind": "summary", "authorship_source": "human_typed", "text": summary}])
+    undated_own = "Undated own words."
+    undated = app_notes.Note(
+        "item:undated", undated_own, {}, "index.json", None,
+        parts=[{"kind": "dan", "authorship_source": "human_typed", "text": undated_own}])
+    app_notes.ingest(SimpleNamespace(store=db, full=True, now_ms=NOW), cfg, notes=[old_note, undated])
+    # L1 note kept even at 200d; dated aged-out L3 summary skipped; the undated note stays L1.
     assert db.execute("SELECT count(*) FROM docs WHERE key='app-note:item:old#dan'").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM docs WHERE key='app-note:item:old#summary'").fetchone()[0] == 0
-    assert db.execute("SELECT count(*) FROM docs WHERE key='app-note:item:undated#summary'").fetchone()[0] == 1
+    assert db.execute("SELECT count(*) FROM docs WHERE key='app-note:item:undated#dan'").fetchone()[0] == 1
     db.close()
 
 
@@ -343,30 +329,28 @@ def test_compact_copy_applies_windows_and_preserves_l1_l4_l6_and_fixed_searches(
         assert not out.execute("SELECT rowid FROM fts_l3 WHERE fts_l3 MATCH 'expired'").fetchall()
 
 
-def test_l2_admission_skips_program_cut_docks_without_deleting_genuine_notes(tmp_path):
+def test_l2_admission_skips_room_program_roots_without_deleting_genuine_notes(tmp_path):
     cfg = cfg_for(tmp_path)
     db = store.open_index(cfg=cfg)
     recent_s = (NOW - 5 * DAY_MS) // 1000
+    program_uuid = "00000000-0000-4000-8000-000000000001"
     rows = [
-        node("sessions", "Manager sessions", created=recent_s, modified=recent_s),
-        node("dock", "Manager-Session-210", "sessions", created=recent_s, modified=recent_s),
-        node("cut-tagged", "[ap:DU9YA5] 🧱 MCI · single server · earlier record, cut at -136 "
-             "#wfy-ns--local #sift-sessions--suppress", "dock", "Huge program cut.",
-             created=recent_s, modified=recent_s),
-        node("cut-title", "[ap:CUT999] Some program · earlier record, cut at -004", "dock",
-             "Untagged program cut.", created=recent_s, modified=recent_s),
-        node("boom-note", "[ap:128GOP] 🔎 Boom find · Unified archiving · earlier record", "dock",
-             "Genuine Manager Boom note.", created=recent_s, modified=recent_s),
+        node("dock", "Manager-Session-210", None, created=recent_s, modified=recent_s),
+        node("cut-core", "[ap:DU9YA5] 🧱 MCI · single server #wfy-ns--local", "dock",
+             "Huge program cut.", created=recent_s, modified=recent_s),
+        node(program_uuid, "A program root reached by its UUID", "dock",
+             "A program cut by UUID.", created=recent_s, modified=recent_s),
         node("genuine", "[ap:GOOD01] Regular Manager Anchor Point", "dock",
              "Genuine Manager text.", created=recent_s, modified=recent_s),
     ]
+    room = FakeRoom({1: seat_row(1, handle="dock")},
+                    programs=[{"root_ap": "[ap:DU9YA5]", "root_uuid": program_uuid}])
     res = l2_sessions.ingest(
         SimpleNamespace(store=db, levels=[2], since=None, full=True, archives=False, l6_dock=[], now_ms=NOW),
-        cfg, wf=FakeWF(rows),
+        cfg, wf=FakeWF(rows), room=room,
     )
-    assert res["documents"] == 2
     assert res["programs_skipped"] == 2
-    assert {r[0] for r in db.execute("SELECT key FROM docs WHERE level=2")} == {"wf:boom-note", "wf:genuine"}
+    assert {r[0] for r in db.execute("SELECT key FROM docs WHERE level=2")} == {"wf:genuine"}
     db.close()
 
 

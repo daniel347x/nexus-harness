@@ -21,7 +21,26 @@ FIRST, SECOND = "[ap:PROG01]", "[ap:PROG02]"
 
 @pytest.fixture(autouse=True)
 def local_titles(monkeypatch, tmp_path):
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
     monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "no-registry.json"))
+    st = Store.open(create=True)
+    try:
+        ensure_state(st)
+        with st.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, started_at, lifecycle, excluded_families) "
+                "VALUES (?, 'full', 'Current project', ?, 'open', '[]')",
+                (FIRST, START),
+            )
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, started_at, lifecycle, excluded_families) "
+                "VALUES (?, 'full', 'Archived project', ?, 'sealed', '[]')",
+                (SECOND, START),
+            )
+    finally:
+        st.close()
     monkeypatch.setattr(oc_view_now, "history_sources",
                         lambda: ({"PROG02": {"title": "Archived project", "conversations": 2, "trimmed": 2}},
                                  {"PROG01": {"title": "Current project", "kind": "full"}}, None))
@@ -52,7 +71,7 @@ def meter(db, provider, window, times, *, account="main", unit="percent", limit=
 def ledger(tmp_path):
     path = tmp_path / "usage.sqlite"
     with closing(connect(path)) as db, db:
-        db.executemany("INSERT INTO programs (id, name, kind) VALUES (?, ?, 'program')",
+        db.executemany("INSERT INTO programs (id, name, unit_kind) VALUES (?, ?, 'program')",
                        [(FIRST, "PROGRAM · Old title"), (SECOND, SECOND)])
         seat(db, "worker", FIRST, stamp_row="IMPL.repair")
         seat(db, "author", FIRST, stamp_row="PROMPT_AUTHOR")
@@ -72,7 +91,7 @@ def ledger(tmp_path):
         seat(db, "alloc-now", "job:manager-label:319:[ap:DMSHD5]")
         seat(db, "inbox", "job:manager-label:319:[ap:HL3H4P]")
         seat(db, "boom", "job:manager-label:319:[ap:BBBBBB]", stamp_launcher="oc_view.answer")
-        seat(db, "boom-stamped", "job:manager-label:319:[ap:CCCCCC]", stamp_row="MGR_TOOL.boom", title="Retitled boom")
+        seat(db, "boom-stamped", "lane:boom", stamp_row="MGR_TOOL.boom", title="Retitled boom")
         for sid, usd in {"cc-cond": 10, "worker": 2, "author": 3, "audit": 1, "cc-fork": 1, "fork-helper": 0.5,
                          "ses-fork": 4, "plain-fork": 3, "manager": 2, "alloc-old": 0.5, "alloc-now": 0.5,
                          "boom": 1, "boom-stamped": 1}.items():
@@ -106,9 +125,6 @@ def test_window_reconciles_every_ledger_row_and_uses_shared_calibration(ledger):
     with closing(connect(ledger)) as db:
         calls, usd, credits = db.execute("SELECT count(*), sum(api_proxy_usd), sum(glm_credits) FROM calls "
                                          "WHERE timestamp>=? AND timestamp<?", (START, END)).fetchone()
-        logins, _ = posture.read_logins(db, END, END, posture.AIM, read_only=True)
-        old = posture.aggregate_spend(posture.read_spend(db, END - 21600, END), now=END,
-                                      family_points=posture.primary_family_points(logins))
     assert report["ledger"] == {"newest_call": "2026-11-22T10:32:00Z",
                                 "newest_call_in_window": "2026-11-22T10:31:59.750000Z",
                                 "build_through": "2026-11-22T10:32:01Z", "build_interval_minutes": 15}
@@ -121,11 +137,11 @@ def test_window_reconciles_every_ledger_row_and_uses_shared_calibration(ledger):
         for key in ("api_proxy_usd", "glm_credits", "points"):
             assert (cost[key] or 0) == pytest.approx(
                 sum(row["families"].get(family, {}).get(key) or 0 for row in report["rows"]))
-    claude_rate = report["calibration"]["rates"]["claude"]["points_per_unit"]
-    assert claude_rate == pytest.approx(old["programs"][FIRST]["families"]["claude"]["points"] / 22)
+    assert totals["families"]["claude"]["points"] is None
     assert totals["families"]["go"]["points"] is None
     assert totals["families"]["go"]["usd_without_points"] == pytest.approx(0.03125)
-    assert totals["families"]["glm"]["points"] == pytest.approx(1.5)
+    assert totals["families"]["glm"]["points"] is None
+    assert totals["families"]["glm"]["credits_without_points"] == pytest.approx(2100.0)
     assert totals["families"]["chatgpt"]["usd_without_points"] == pytest.approx(5)
     assert totals["families"]["provider:moonshotai"]["calls"] == 1
 
@@ -164,11 +180,10 @@ def test_ambiguous_links_resume_only_rows_and_unstamped_senders_stay_in_the_fork
 
 def test_boom_dispatches_usage_json_and_program_roles_without_live_reads(ledger, monkeypatch, capsys):
     monkeypatch.setattr(oc_view_now, "run_now", lambda *_: pytest.fail("usage must not enter the NOW view"))
-    monkeypatch.setenv("OC_USAGE_DB", str(ledger))
     original = read_report(ledger)
     with pytest.raises(SystemExit) as result:
-        oc_view.main(["--json", "--usage", "--since", "2h", "--until", "2026-11-22T05:32:00-05:00",
-                      "--program", "[ap:prog01]"])
+        oc_view.main(["--json", "--usage", "--db", str(ledger), "--since", "2h",
+                      "--until", "2026-11-22T05:32:00-05:00", "--program", "[ap:prog01]"])
     assert result.value.code == 0
     capture = capsys.readouterr()
     assert capture.err == ""
@@ -176,17 +191,16 @@ def test_boom_dispatches_usage_json_and_program_roles_without_live_reads(ledger,
     assert report["schema"] == "oc-view-usage/1"
     assert report["window"] == {"since": "2026-11-22T08:32:00Z", "until_exclusive": "2026-11-22T10:32:00Z"}
     assert report["window_total"] == original["window_total"]
-    assert report["calibration"] == original["calibration"]
     assert report["selection"]["program"] == FIRST
     assert report["selection"]["filtered_calls"] + report["shown"]["total"]["calls"] == \
         report["window_total"]["total"]["calls"]
     assert len(report["rows"]) == 1
     assert {group: value["total"]["calls"] for group, value in report["role_groups"].items()} == {
-        "conductor": 1, "doing": 5, "authors": 1, "auditors": 1, "other": 2,
+        "Conductor": 1, "helper": 1, "not recorded": 7, "quick worker": 1,
     }
     text = usage.render(report)
     assert "Current project [ap:PROG01]" in text and "Manager conversations" not in text
-    assert "**Selected total**" in text and "**Window total**" in text and "| Role group |" in text
+    assert "**Selected total**" in text and "**Window total**" in text and "| Role |" in text
 
 
 @pytest.mark.parametrize("flags, message", [
@@ -212,3 +226,53 @@ def test_empty_window_and_missing_ledger_are_distinct(tmp_path, capsys):
         pass
     assert usage.run_usage(["--usage", "--db", str(path)]) == 0
     assert "No recorded calls in this window" in capsys.readouterr().out
+
+
+def test_forklift_programs_direct_exact_join_and_conflict_exclusion(tmp_path):
+    """A6 Proposal 1: direct coverage of oc_view_usage.forklift_programs on real SQLite usage_db_store."""
+    path = tmp_path / "forklift.sqlite"
+    with closing(connect(path)) as db, db:
+        assert usage.forklift_programs(db, set()) == {}
+        # 1. Exact join via Conductor #1 recorded launched_by.
+        seat(db, "cc-cond-1", FIRST, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="cc-fork-1")
+        # 2. Exact join via stamped launch turn from a fork sender.
+        seat(db, "ses-cond-2", SECOND, seat_role="Conductor", conductor_number=1, first_call=START)
+        db.execute(
+            "INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
+            "VALUES('t-stamp','ses-cond-2',?,'launch','stamp','ses-fork-2','fork','first')",
+            (START,),
+        )
+        # 3. Resume-only row, missing first_call, and unstamped wording turn must not attribute.
+        seat(db, "cc-resume", SECOND, seat_role="Conductor", conductor_number=2,
+             first_call=START, stamp_launcher="oc_launch.resume", launched_by="fork-resume")
+        seat(db, "cc-nocall", SECOND, seat_role="Conductor", conductor_number=1,
+             stamp_launcher="oc_quick", launched_by="fork-nocall")
+        seat(db, "cc-wording", FIRST, seat_role="Conductor", conductor_number=1, first_call=START)
+        db.execute(
+            "INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
+            "VALUES('t-word','cc-wording',?,'launch','wording','fork-wording','fork','first')",
+            (START,),
+        )
+        # 4. Ambiguous multi-program fork and conflicting launcher vs sender stay excluded.
+        seat(db, "cc-amb-1", FIRST, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="fork-amb")
+        seat(db, "cc-amb-2", SECOND, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="fork-amb")
+        seat(db, "cc-conf", FIRST, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="fork-conf-a")
+        db.execute(
+            "INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
+            "VALUES('t-conf','cc-conf',?,'launch','stamp','fork-conf-b','fork','first')",
+            (START,),
+        )
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        result = usage.forklift_programs(
+            db,
+            {
+                "cc-fork-1", "ses-fork-2", "fork-resume", "fork-nocall",
+                "fork-wording", "fork-amb", "fork-conf-a", "fork-conf-b",
+            },
+        )
+    assert result == {"cc-fork-1": FIRST, "ses-fork-2": SECOND}

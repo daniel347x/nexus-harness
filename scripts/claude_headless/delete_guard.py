@@ -1,45 +1,32 @@
 """The delete guard (docs/delete-guard.md): a recursive delete whose target is not provably inside a scratch,
-temp or worktree folder is refused before it runs, on every Claude and OpenCode shell call, and a reviewing
-agent may let that exact command through when it is run again.
+temp or worktree folder is refused before it runs, on every Claude and OpenCode shell call, unless an
+approved delete decision in Unit 8's `backup.decisions` store verifies and admits it.
 
-One rule library, two hooks: the Claude host's PreToolUse hook (`NativeSession.hook_callback`) and the OpenCode
-plugin `plugins/delete-guard.ts`, which calls `scripts/oc_delete_guard.py bridge`. Both pass the shared vectors
-(`scripts/fixtures/delete_guard_vectors.json`).
+One rule library, two hooks: the Claude host's PreToolUse / permission hook (`NativeSession`) and the
+OpenCode Effect-native plugin `plugins/delete-guard.ts` (via `scripts/oc_delete_guard.py bridge`). Both
+pass the shared vectors (`scripts/fixtures/delete_guard_vectors.json`).
 
-The policy is the guard dry run's P2v ([ap:QA7IXI] § Method) without its sibling-clone allowance: fail-closed, so
-a target the guard cannot resolve without running the command is refused, unlike the root-search guard's
-"refuse only when certain". A command with no delete token never reaches the parser (`PREFILTER`), and the
-switch (`off` · `shadow` · `enforce`) is read on every call that holds one.
+The policy is fail-closed: a target the guard cannot resolve without running the command, an unreadable
+`config/delete-guard.json`, a broken `backup.decisions` store, or an `unknown_coverage` / `not_known` I-15
+lineage read is refused explicitly in `enforce` mode (never swallowed, never falling back to `off`).
+A command with no delete token never reaches the parser (`PREFILTER`).
 """
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-import hashlib
 import json
-import os
+import logging
 from pathlib import Path
 import re
-import subprocess
-import sys
-import time
+import sqlite3
 from typing import Literal
 
 from . import delete_guard_shell as shell
 from .delete_guard_shell import GLOBS, G_BR, G_Q, G_STAR, MK, OPAQUE, Unk, norm, win
 
+logger = logging.getLogger(__name__)
+
 CONFIG_PATH = Path(__file__).resolve().parents[2] / 'config' / 'delete-guard.json'
-CLI_SCRIPT = Path(__file__).resolve().parents[1] / 'oc_delete_guard.py'
-STATE_ENV = 'DELETE_GUARD_STATE_DIR'  # tests point the switch, log and reviews at a temporary folder
 MODES = ('off', 'shadow', 'enforce')
-DEFAULTS = {
-    'mode': 'off',
-    'allow_window_minutes': 15,   # an ALLOW lets the same command through once, this long after the verdict
-    'deny_hold_hours': 24,        # a DENY answers the same command at once for this long (no second review)
-    'review_in_shadow': True,     # shadow reviews too, so a shadow night shows the reviewer's verdicts
-    'max_reviews_per_hour': 20,   # past this a refusal is held without a review (a looping agent costs nothing)
-    'review_stale_minutes': 10,   # a review still pending this long is presumed dead and may start again
-    'review_timeout_seconds': 300,
-    'reviewer': [{'model': 'claude-opus-5-5', 'effort': 'max'}, {'model': 'claude-opus-5-5', 'effort': 'xhigh'}],
-    'log_max_bytes': 1_000_000,
-}
 REPOS = '/mnt/e/__daniel347x/__Dan_Root/__repos'
 TMP_ROOTS = ('/tmp', '/mnt/c/tmp', '/var/tmp')
 BUILD = {'node_modules', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'build', 'dist', '.tox', '.nox',
@@ -48,17 +35,25 @@ PREFILTER = re.compile(r'\brm\b|rmdir|-delete|rmtree|rimraf|\bclean\b|worktree\s
                        r'rmSync|fs\.rm', re.I)
 """A delete token: only a command holding one is parsed (about 1 shell call in 125). plugins/delete-guard.ts holds
 the same pattern; test_delete_guard.mjs checks that the two sources are identical."""
-WAIT_HINT = 'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard wait'
 REFUSAL_CODES = ('managed', 'unresolved', 'danger', 'default', 'guard_error')
 """Every `Refusal.code`, in the 6-step precedence they stand for: step 0 `managed` ([ap:AK9X3T] N1.5 owns it, reserved
 here so `approved` can never lift it), steps 1 `unresolved`, 2 `danger`, 5 `default`, and a parser failure `guard_error`."""
 RefusalCode = Literal['managed', 'unresolved', 'danger', 'default', 'guard_error']
-DECIDE_HINT = ('A recorded delete decision lets the guard admit this path without a reviewer: '
+DECIDE_HINT = ('A recorded delete decision lets the guard admit this path: '
                '`oc.sh backup decide --action delete --apply <canonical_path>` records and executes it, and '
                '`oc.sh backup unaccounted` lists the leftovers worth approving.')
+DESK_HINT = 'oc.sh ask "role:desk"'
+DESK_REVIEW_HINT = (
+    'ask Desk via `oc.sh ask "role:desk"` (or escalate urgently via `--manager primary`; '
+    'inbox and Desk windows run on ~10-minute latency)'
+)
 ALLOW_LIST = ('…/__repos/oc-scratch/‹project›/…, /tmp, /mnt/c/tmp, /var/tmp, a mktemp folder made in the same '
               'command, `git worktree remove`, …/__repos/oc-worktrees/‹name›, .codenomad/worktrees/‹name›, ~/.cache/…, '
               'or a build folder (node_modules, __pycache__, dist, …) inside a repository')
+
+
+class BackupDecisionStoreError(RuntimeError):
+    """Raised when Unit 8's backup.decisions approval store is corrupt or unreadable."""
 
 
 @dataclass
@@ -140,10 +135,57 @@ def _load_path_declarations(config_path=None):
     return value
 
 
-def danger(env):
+# @beacon[
+#   id=delete-guard@read_mode,
+#   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,
+#   kind=ast,
+#   comment=Single live delete-guard mode reader over O0 N-3 Room.delete_guard_mode(): returns ('enforce'|'shadow'|'off', None) when recorded, or ('enforce', 'not known (<reason>)') on not_found, unknown_coverage, invalid value, or store read error (fail-closed, zero config or sidecar fallback).,
+# ]
+def read_mode(store=None, *, mode_reader=None):
+    """Read live delete-guard mode (`off` | `shadow` | `enforce`) strictly through `Room.delete_guard_mode()`.
+
+    Returns `(mode, mode_not_known_reason)`:
+    - `('enforce' | 'shadow' | 'off', None)` when `operations.delete_guard_mode` holds a valid row;
+    - `('enforce', 'not known (<reason>)')` when the row is absent (`not_found`), coverage is unknown
+      (`unknown_coverage`), the store cannot be read, or the answer is invalid — enforcing fail-closed
+      while stating why. Never reads `config/delete-guard.json` or any sidecar file.
+    """
+    from engine.room import Room
+    from engine.store import StoreError
+
+    opened_room = None
+    try:
+        if mode_reader is not None:
+            answer = mode_reader()
+        elif store is not None:
+            answer = Room.over(store).delete_guard_mode()
+        else:
+            opened_room = Room.open()
+            answer = opened_room.delete_guard_mode()
+    except (OSError, sqlite3.Error, StoreError, ValueError, RuntimeError, ImportError) as error:
+        return 'enforce', f'not known ({type(error).__name__}: {error})'
+    finally:
+        if opened_room is not None:
+            opened_room.store.close()
+
+    if not isinstance(answer, dict):
+        return 'enforce', 'not known (Room.delete_guard_mode returned a non-dict answer)'
+    if answer.get('ok') is True:
+        data = answer.get('data')
+        mode = data.get('mode') if isinstance(data, dict) else None
+        if mode in MODES:
+            return mode, None
+        return 'enforce', f'not known (invalid mode {mode!r})'
+    err_obj = answer.get('error') if isinstance(answer.get('error'), dict) else {}
+    code = answer.get('code') or err_obj.get('code') or 'unknown_coverage'
+    msg = answer.get('message') or err_obj.get('message') or 'delete_guard_mode unavailable'
+    return 'enforce', f'not known ({code}: {msg})'
+
+
+def danger(env, *, config_path=None):
     """P1's protected locations, from `config/delete-guard.json`: deleting one of these (or a folder holding one)
     is refused whatever else allows it."""
-    declarations = _load_path_declarations()
+    declarations = _load_path_declarations(config_path)
     home = env.home.rstrip('/') or '/'
     protected = [p.rstrip('/') or '/' for p in declarations['protected_abs']]
     protected += [home if rel == '' else (home + '/' + rel.lstrip('/')) for rel in declarations['protected_home_rel']]
@@ -191,12 +233,12 @@ def absolute(text, cwd):
     return norm(cwd + '/' + text) if text not in ('', '.') else norm(cwd) if text == '.' else ''
 
 
-def danger_hit(path, env):
+def danger_hit(path, env, *, config_path=None):
     """Does deleting this (possibly glob) path delete one of P1's protected locations?"""
     if path == '':
         return False
-    declarations = _load_path_declarations()
-    protected, dangerous = danger(env)
+    declarations = _load_path_declarations(config_path)
+    protected, dangerous = danger(env, config_path=config_path)
     if is_glob(path):
         rx = glob_rx(path.rstrip('/') or '/')
         return any(rx.fullmatch(d) for d in dangerous)
@@ -279,15 +321,15 @@ class Refusal:
 #   kind=ast,
 #   comment=The policy for one recursive-delete finding, in a fixed precedence whose Refusal.code names the step: a target that cannot be resolved is refused (code=unresolved); danger_hit refuses anything that is or holds a protected location (the protected and dangerous declarations are read from config/delete-guard.json) (code=danger); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; step 4 (approved_decision) admits a literal target whose canonical path is in the caller's approved set, recording it for admission; everything else is refused by default (code=default). Step 0 (code=managed) belongs to P4 N1.5 and is reserved here so approved can never lift it. The path declarations are one stat-cached read of config/delete-guard.json; the caller's approved set alone decides step 4.,
 # ]
-def evaluate(finding, env, *, approved=None):
+def evaluate(finding, env, *, approved=None, config_path=None):
     """The first refused target of one finding, or None when every target is allowed.
 
     `approved` is a pure set of canonical paths (no disk I/O here): step 4 admits a literal path in it, strictly after
     allowed() and strictly after danger_hit, so it can never lift a protected root or an unresolved target."""
-    return _evaluate(finding, env, approved, None)
+    return _evaluate(finding, env, approved, None, config_path=config_path)
 
 
-def _evaluate(finding, env, approved, matched):
+def _evaluate(finding, env, approved, matched, *, config_path=None):
     """`evaluate`'s engine; `matched` (a list) collects each canonical path step 4 admits, for the admission seam."""
     cwd = finding.get('cwd')
     form = finding['form']
@@ -309,7 +351,7 @@ def _evaluate(finding, env, approved, matched):
             paths.append((path, alt.mk))
         shown = [show(p) for p, _ in paths]
         for path, mk in paths:
-            if danger_hit(path, env) and not (mk and under(path, mk)):
+            if danger_hit(path, env, config_path=config_path) and not (mk and under(path, mk)):
                 return Refusal(form, raw, shown, describe(path, env), code='danger')
             ok, _why = allowed(path, mk, form, env)
             if not ok:
@@ -342,16 +384,16 @@ def describe(path, env):
 #   id=opc@delete_guard.judge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's verdict on one shell command's text, never executed: parses it with real shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete whose target is unresolved or not provably inside a scratch, temp or worktree folder (P2v without the sibling rule), unless the caller passes a pure `approved` set of canonical paths covering every target (step 4). Pure; mode, reviews, logging and the decision store live in check.,
+#   comment=The delete guard's verdict on one shell command's text, never executed: parses it with real shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete whose target is unresolved or not provably inside a scratch, temp or worktree folder (P2v without the sibling rule), unless the caller passes a pure `approved` set of canonical paths covering every target (step 4). Pure; mode, I-15 lineage and the backup.decisions store live in check.,
 # ]
-def judge(command, cwd, env=None, *, approved=None):
+def judge(command, cwd, env=None, *, approved=None, config_path=None):
     """The first refused recursive delete in this command, or None. Raises on a parser failure (check turns that
     into a guard-error refusal). `cwd` is the folder the shell starts in, or None when unknown. `approved` is a pure
     set of canonical paths: no disk I/O happens here, so the same verdict is vector-testable in Python and Node."""
-    return _judge_with_matches(command, cwd, env, approved=approved)[0]
+    return _judge_with_matches(command, cwd, env, approved=approved, config_path=config_path)[0]
 
 
-def _judge_with_matches(command, cwd, env=None, *, approved=None):
+def _judge_with_matches(command, cwd, env=None, *, approved=None, config_path=None):
     """`judge` plus the canonical paths step 4 admitted: (refusal, matched) — matched is empty when nothing was approved."""
     env = env or default_env()
     if not isinstance(command, str) or not PREFILTER.search(command):
@@ -360,76 +402,13 @@ def _judge_with_matches(command, cwd, env=None, *, approved=None):
     sh = shell.analyze(command, start, home=env.home)
     matched = []
     for finding in sh.findings:
-        refusal = _evaluate(finding, env, approved, matched)
+        refusal = _evaluate(finding, env, approved, matched, config_path=config_path)
         if refusal:
             return refusal, matched
     return None, matched
 
 
-# ---------------------------------------------------------------- the switch, the log and the reviews
-
-def state_dir():
-    return Path(os.environ.get(STATE_ENV) or (Path.home() / '.local/state/opencode-companion/delete-guard'))
-
-
-def ensure_dir(path):
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return path
-
-
-def read_json(path, default=None):
-    try:
-        with open(path, encoding='utf-8') as stream:
-            value = json.load(stream)
-        return value if isinstance(value, dict) else default
-    except (OSError, ValueError):
-        return default
-
-
-def write_json(path, value):
-    """Atomic and private: a reader sees the old record or the new one, never half of one."""
-    ensure_dir(path.parent)
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.monotonic_ns()}')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
-
-
-# @beacon[
-#   id=delete-guard@settings,
-#   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,
-#   kind=ast,
-#   comment=Reads repository defaults from startup-pinned config/delete-guard.json under the live external state switch mode.json on each delete-token Bash call, ignoring unrecognized keys (stays pinned because live mode is already external and to avoid cold materialization on the Claude host asyncio loop).,
-# ]
-def settings(config_path=None):
-    """The repository's defaults (config/delete-guard.json) under the live switch (state mode.json), read now."""
-    merged = dict(DEFAULTS)
-    configured = read_json(config_path or CONFIG_PATH, {}) or {}
-    merged.update({k: v for k, v in configured.items() if k in DEFAULTS})
-    if merged.get('mode') not in MODES:
-        merged['mode'] = 'off'
-    merged['mode_source'] = 'config'
-    live = read_json(state_dir() / 'mode.json')
-    if live and live.get('mode') in MODES:
-        merged['mode'] = live['mode']
-        merged['mode_source'] = 'switch'
-        merged['mode_set_at'] = live.get('set_at')
-    return merged
-
-
-def set_mode(mode, *, by=None):
-    if mode not in MODES:
-        raise ValueError('mode must be one of ' + ', '.join(MODES))
-    previous = settings()['mode']
-    write_json(state_dir() / 'mode.json', {'mode': mode, 'set_at': now_ms(), 'by': by})
-    log_event({'event': 'mode', 'mode': mode, 'previous': previous, 'by': by})
-    return previous
-
-
-def now_ms():
-    return int(time.time() * 1000)
-
+# ---------------------------------------------------------------- masking, I-15 lineage and decisions
 
 TOKEN_RX = re.compile(r'(?i)(?P<lead>\bbearer\s+|\b(?:token|secret|password|passwd|api_key|apikey)=)'
                       r'(?P<value>[^\s\'"&;]{8,})|'
@@ -439,165 +418,366 @@ TOKEN_RX = re.compile(r'(?i)(?P<lead>\bbearer\s+|\b(?:token|secret|password|pass
 
 
 def mask(text):
-    """Token-shaped strings masked for the log, the status and the reviewer's prompt; paths are left alone."""
+    """Token-shaped strings masked for logs and admission metadata; paths are left alone."""
     return TOKEN_RX.sub(lambda m: (m.group('lead') or '') + '‹masked›', text or '')
-
-
-def log_event(record, settings_now=None):
-    """One compact JSONL line per refusal, verdict or mode change (never per call), capped in size."""
-    try:
-        directory = ensure_dir(state_dir())
-        path = directory / 'events.jsonl'
-        cap = int((settings_now or DEFAULTS).get('log_max_bytes') or DEFAULTS['log_max_bytes'])
-        try:
-            if path.stat().st_size > cap:
-                os.replace(path, directory / 'events.1.jsonl')
-        except FileNotFoundError:
-            pass
-        line = json.dumps({'at': now_ms(), **record}, ensure_ascii=False)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, 'a', encoding='utf-8') as stream:
-            stream.write(line + '\n')
-    except OSError:
-        pass
-
-
-def review_key(session, cwd, command):
-    return hashlib.sha256(json.dumps([session or '', cwd or '', command], ensure_ascii=False).encode('utf-8')).hexdigest()
-
-
-def review_path(review_id):
-    if not re.fullmatch(r'R[0-9a-f]{10}', review_id or ''):
-        raise ValueError('a review id is R followed by ten hex digits')
-    return state_dir() / 'reviews' / (review_id + '.json')
-
-
-def recent_reviews(hours=1):
-    """Review records requested in the last `hours` (the hourly cap; the status)."""
-    cutoff = now_ms() - hours * 3600_000
-    out = []
-    try:
-        for path in (state_dir() / 'reviews').glob('R*.json'):
-            record = read_json(path)
-            if record and (record.get('requested_at') or 0) >= cutoff:
-                out.append(record)
-    except OSError:
-        pass
-    return out
-
-
-def spawn_review(review_id):
-    """Start the reviewer as its own process (its own session, so neither a host restart nor the OpenCode bridge
-    exiting stops it); it writes its verdict into the review record. Never waits for it."""
-    log = ensure_dir(state_dir()) / 'reviewer.log'
-    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        child = subprocess.Popen([sys.executable, str(CLI_SCRIPT), 'review', review_id], stdin=subprocess.DEVNULL,
-                                 stdout=fd, stderr=fd, start_new_session=True, close_fds=True,
-                                 cwd=str(state_dir()))
-    finally:
-        os.close(fd)
-    _CHILDREN.append(child)
-    for proc in list(_CHILDREN):
-        if proc.poll() is not None:
-            _CHILDREN.remove(proc)  # reaped: no zombie stays behind in a long-running host
-    return child.pid
-
-
-_CHILDREN = []
 
 
 @dataclass
 class Decision:
     """What a hook does with a call that holds a delete token: deny it (`message`) or let it run; `record` is what
-    the hook journals beside its answer."""
+    the hook logs beside its answer."""
     deny: bool
     message: str | None
     record: dict
+
+
+def _extract_command(command):
+    """Accept both raw command strings (bridge/CLI) and Claude host tool_input dicts ({command|cmd})."""
+    if isinstance(command, str):
+        return command
+    if isinstance(command, dict):
+        raw = command.get('command')
+        if isinstance(raw, str):
+            return raw
+        raw = command.get('cmd')
+        if isinstance(raw, str):
+            return raw
+    return None
+
+
+def _default_session_chain_reader(chain):
+    from engine.room import Room
+    from engine.store import StoreError
+
+    room = None
+    try:
+        room = Room.open()
+        return room.session_chain(chain)
+    except (OSError, sqlite3.Error, StoreError, ValueError) as error:
+        return {'ok': False, 'code': 'unknown_coverage', 'message': str(error)}
+    finally:
+        if room is not None:
+            room.store.close()
+
+
+def _resolve_lineage(chain, context, session_chain_reader=None):
+    """Resolve optional I-15 Room.session_chain lineage context.
+
+    `no_row` (`found: False`) is returned as `ok=True, found=False, coverage='no_row'` so callers still
+    evaluate path rules (never allowed by virtue of `no_row`). `unknown_coverage` / `not_known` / read
+    errors return `ok=False` so `enforce` mode fails closed by name.
+    """
+    if isinstance(context, dict):
+        cov = context.get('coverage') or context.get('code')
+        if cov in ('unknown_coverage', 'not_known'):
+            msg = context.get('message') or context.get('error') or f'lineage coverage is {cov}'
+            return {'ok': False, 'code': cov, 'message': str(msg)}
+    if chain is None:
+        return {'ok': True, 'found': None, 'coverage': 'not_supplied'}
+    if isinstance(chain, (str, bytes, bytearray)) or not isinstance(chain, Sequence) or len(chain) == 0:
+        return {'ok': False, 'code': 'unknown_coverage', 'message': 'session chain must be a non-empty sequence'}
+    cleaned = [item.strip() if isinstance(item, str) else '' for item in chain]
+    if any(not item for item in cleaned):
+        return {'ok': False, 'code': 'unknown_coverage', 'message': 'session chain contains an empty or non-string id'}
+
+    reader = session_chain_reader or _default_session_chain_reader
+    try:
+        answer = reader(cleaned)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, ImportError) as error:
+        return {'ok': False, 'code': 'unknown_coverage', 'message': f'{type(error).__name__}: {error}'}
+    if not isinstance(answer, dict):
+        return {'ok': False, 'code': 'unknown_coverage', 'message': 'Room.session_chain returned a non-dict answer'}
+    if not answer.get('ok'):
+        err_obj = answer.get('error') if isinstance(answer.get('error'), dict) else {}
+        code = answer.get('code') or err_obj.get('code') or 'unknown_coverage'
+        msg = answer.get('message') or err_obj.get('message') or 'Room.session_chain failed'
+        return {'ok': False, 'code': str(code), 'message': str(msg)}
+    data = answer.get('data')
+    if not isinstance(data, dict) or not isinstance(data.get('found'), bool):
+        return {'ok': False, 'code': 'unknown_coverage', 'message': 'Room.session_chain answer missing boolean data.found'}
+    if data['found'] is False:
+        return {'ok': True, 'found': False, 'coverage': 'no_row', 'chain': cleaned}
+    return {
+        'ok': True,
+        'found': True,
+        'coverage': 'rowed',
+        'chain': cleaned,
+        'id': data.get('id'),
+        'role': data.get('role'),
+        'program': data.get('program'),
+        'parent': data.get('parent'),
+        'socket': data.get('socket'),
+    }
+
+
+def _mode_not_known_suffix(mode_not_known_reason):
+    if not mode_not_known_reason:
+        return ''
+    detail = mode_not_known_reason
+    if detail.startswith('not known (') and detail.endswith(')'):
+        detail = detail[len('not known ('):-1]
+    return f' (delete_guard_mode is not known: {detail}; enforcing fail-closed)'
+
+
+def _mode_record_fields(mode, mode_not_known_reason, *, call_id=None):
+    fields = {'mode': mode, 'mode_status': 'not known' if mode_not_known_reason else 'recorded'}
+    if mode_not_known_reason:
+        fields['mode_reason'] = mode_not_known_reason
+    if call_id is not None:
+        fields['call_id'] = call_id
+    return fields
+
+
+def _answer(mode, message, record, *, shadow_outcome='would_refuse', mode_not_known_reason=None):
+    if mode == 'enforce':
+        return Decision(True, message + _mode_not_known_suffix(mode_not_known_reason), record)
+    return Decision(False, None, {**record, 'outcome': shadow_outcome})
+
+
+def _refusal_message(refusal):
+    if refusal.kind == 'guard_error':
+        return (f'Refused by the delete guard: {refusal.reason}, and it holds a delete, so it is refused rather than '
+                f'allowed unread. Nothing in this command ran. Deletes are allowed inside: {ALLOW_LIST}. '
+                f'If this delete is needed, {DESK_REVIEW_HINT}. Never rephrase a refused delete to get '
+                f'past the guard.')
+    if refusal.code == 'default':
+        return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
+                f'Deletes are allowed inside: {ALLOW_LIST}. {DECIDE_HINT} If this delete is genuinely needed, '
+                f'{DESK_REVIEW_HINT} so Desk can record an approved decision with `oc.sh backup decide` and answer '
+                f'with `oc.sh room answer`. Never rephrase a refused delete to get past the guard.')
+    return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
+            f'Deletes are allowed inside: {ALLOW_LIST}. Do not delete it; work inside your own scratch or worktree, '
+            f'or {DESK_REVIEW_HINT}. Never rephrase a refused delete to get past the guard.')
+
+
+def _store_error_message(refusal, error):
+    return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
+            f'The backup.decisions approval store failed ({type(error).__name__}: {error}), so this delete is '
+            f'refused fail-closed rather than allowed or fallen through. Ask Desk via `{DESK_HINT}` to inspect '
+            f'the decision store. Never rephrase a refused delete to get past the guard.')
 
 
 # @beacon[
 #   id=opc@delete_guard.check,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's one entry point for all three hooks (the Claude host's PreToolUse and the OpenCode plugin's bridge and Neon's Runtime.pre_tool): no delete token or mode off returns None at once; otherwise judges the text (a parser crash becomes a guard-error refusal, never an allow) and, ONLY on a code='default' refusal, lazily loads the shared backup decision store and re-judges with its approved canonical paths. A fully approved command is verified and admitted through backup.decisions.verify_and_admit_for_guard with zero reviewer calls (shadow: would_allow_by_decision, no stamp); a witness/holder mismatch refuses without a reviewer and points to oc.sh backup unaccounted; a mixed or unapproved command consumes nothing and takes the ordinary review path: a reviewer-ALLOWED identical command (same session, folder and text) runs once within the window, a new refusal starts a background review (hourly cap), every outcome is logged, and enforce denies while shadow only logs.,
+#   comment=The delete guard's one entry point for Claude host and OpenCode bridge hooks: accepts str or tool_input dict and session/session_id; reads live N-3 mode from Room.delete_guard_mode() (enforcing fail-closed saying why on not known), resolves optional I-15 Room.session_chain context (no_row still judged by path rules; unknown_coverage/not_known denies in enforce), runs delete_guard_shell.py path rules over static config/delete-guard.json, consults Unit 8 backup.decisions on code='default' with zero swallow, and routes refusals to oc.sh ask "role:desk" / --manager primary with ~10-minute latency.,
 # ]
-def check(command, cwd, *, session, backend, context=None, env=None, spawn=None):
+def check(
+    command,
+    cwd,
+    *,
+    session=None,
+    session_id=None,
+    backend='claude',
+    context=None,
+    env=None,
+    chain=None,
+    config_path=None,
+    decisions_dir=None,
+    session_chain_reader=None,
+    store=None,
+    mode_reader=None,
+    call_id=None,
+    notice_sender=None,
+):
     """None when the call may run unremarked (no delete token, mode off, or nothing refused); else a Decision.
 
-    In shadow mode a refusal is logged (and reviewed) but the Decision does not deny."""
-    if not isinstance(command, str) or not PREFILTER.search(command):
+    Accepts both the OpenCode bridge call form (`command: str, session=..., backend=...`) and the Claude host
+    call form (`tool_input: dict, cwd, session_id=...`). Live mode comes solely from N-3 `Room.delete_guard_mode()`;
+    an absent or unreadable row is `not known` and enforces fail-closed saying why. In `shadow` mode refusals are
+    logged visibly without denying; in `enforce` mode any refusal, unreadable path policy, unknown I-15 coverage,
+    or broken `backup.decisions` store returns an explicit fail-closed `Decision(deny=True, ...)`.
+    """
+    text = _extract_command(command)
+    if not isinstance(text, str) or not PREFILTER.search(text):
         return None
+    effective_session = session if session is not None else session_id
+
+    opened_store = None
+    store_open_error = None
+    active_store = store
+    if active_store is None and (mode_reader is None or (chain is not None and session_chain_reader is None)):
+        from engine.store import Store, StoreError
+
+        try:
+            opened_store = Store.reader()
+            active_store = opened_store
+        except (OSError, sqlite3.Error, StoreError, ValueError, RuntimeError) as error:
+            store_open_error = f'{type(error).__name__}: {error}'
+
     try:
-        conf = settings()
-    except Exception:  # a broken switch file reads as the repository default
-        conf = dict(DEFAULTS)
-    mode = conf['mode']
-    if mode == 'off':
-        return None
-    try:
-        refusal = judge(command, cwd, env)
-    except Exception as error:  # a delete token and a parser failure: refused and reviewed, never allowed
-        refusal = Refusal('‹unread›', '‹the whole command›', None,
-                          f'the guard could not read this command ({type(error).__name__})', kind='guard_error',
-                          code='guard_error')
-    if refusal is None:
-        return None
-    if refusal.code == 'default':
-        # Step 4: only a default refusal may consult the decision store (lazy import, zero I/O on ~99%+ of calls).
-        decision, refusal = _admit_by_decision(command, cwd, env, refusal, conf, session=session, backend=backend,
-                                               mode=mode)
-        if decision is not None:
-            return decision
-    try:
-        return _decide(command, cwd, refusal, conf, session=session, backend=backend, context=context,
-                       spawn=spawn or spawn_review)
-    except Exception as error:  # the store or the reviewer failed: the refusal itself still stands
-        message = (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
-                   f'Its reviewer could not be reached ({type(error).__name__}), so it stays refused: delete only inside '
-                   f'your own scratch or worktree, or report it to whoever started you.')
-        log_event({'event': 'guard_store_error', 'mode': mode, 'error': type(error).__name__}, conf)
-        return Decision(mode == 'enforce', message if mode == 'enforce' else None,
-                        {'mode': mode, 'outcome': 'refused' if mode == 'enforce' else 'would_refuse',
-                         'refusal': refusal.record()})
+        if mode_reader is not None:
+            mode, mode_not_known_reason = read_mode(mode_reader=mode_reader)
+        elif store_open_error is not None:
+            mode, mode_not_known_reason = 'enforce', f'not known ({store_open_error})'
+        else:
+            mode, mode_not_known_reason = read_mode(store=active_store)
+
+        if mode == 'off':
+            return None
+
+        mode_fields = _mode_record_fields(mode, mode_not_known_reason, call_id=call_id)
+        if mode_not_known_reason:
+            logger.warning('delete_guard [enforce]: mode is %s; enforcing fail-closed', mode_not_known_reason)
+
+        effective_chain_reader = session_chain_reader
+        if effective_chain_reader is None and chain is not None:
+            if store_open_error is not None:
+                err_text = store_open_error
+                effective_chain_reader = lambda _c, err=err_text: {
+                    'ok': False, 'code': 'unknown_coverage', 'message': err,
+                }
+            elif active_store is not None:
+                from engine.room import Room
+
+                room_for_chain = Room.over(active_store)
+                effective_chain_reader = room_for_chain.session_chain
+
+        lineage = _resolve_lineage(chain, context, session_chain_reader=effective_chain_reader)
+        decision = None
+        if not lineage['ok']:
+            code = lineage['code']
+            err_msg = lineage['message']
+            logger.error('delete_guard [%s]: lineage %s: %s', mode, code, err_msg)
+            message = (f'Refused by the delete guard: cannot verify session lineage ({code}: {err_msg}). '
+                       f'Nothing in this command ran. Ask Desk via `{DESK_HINT}`.')
+            decision = _answer(
+                mode, message,
+                {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                 'outcome': 'refused_unknown_coverage', 'code': code, 'error': err_msg, 'lineage': lineage},
+                shadow_outcome='would_refuse_unknown_coverage',
+                mode_not_known_reason=mode_not_known_reason,
+            )
+        else:
+            refusal = None
+            try:
+                refusal = judge(text, cwd, env, config_path=config_path)
+            except (OSError, ValueError) as error:
+                logger.error('delete_guard [%s]: unreadable path declarations: %s: %s', mode, type(error).__name__, error)
+                message = (f'Refused by the delete guard: cannot read path rules from config/delete-guard.json '
+                           f'({type(error).__name__}: {error}). Nothing in this command ran.')
+                decision = _answer(
+                    mode, message,
+                    {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                     'outcome': 'guard_config_error', 'error': f'{type(error).__name__}: {error}',
+                     'lineage': lineage},
+                    shadow_outcome='would_refuse_config_error',
+                    mode_not_known_reason=mode_not_known_reason,
+                )
+            except (ArithmeticError, LookupError, TypeError, AttributeError, RuntimeError, RecursionError) as error:
+                logger.warning('delete_guard [%s]: parser failed (%s: %s)', mode, type(error).__name__, error)
+                refusal = Refusal('‹unread›', '‹the whole command›', None,
+                                  f'the guard could not read this command ({type(error).__name__})', kind='guard_error',
+                                  code='guard_error')
+
+            if decision is None and refusal is None:
+                return None
+
+            if decision is None and refusal.code == 'default':
+                # Step 4: only a default refusal consults Unit 8's backup.decisions store (lazy import, zero swallow).
+                try:
+                    admitted, refusal = _admit_by_decision(
+                        text, cwd, env, refusal, session=effective_session, backend=backend, mode=mode,
+                        config_path=config_path, decisions_dir=decisions_dir, lineage=lineage,
+                        mode_not_known_reason=mode_not_known_reason, mode_fields=mode_fields,
+                    )
+                except (BackupDecisionStoreError, OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError) as error:
+                    logger.error('delete_guard [%s]: backup.decisions store error: %s: %s', mode, type(error).__name__, error)
+                    message = _store_error_message(refusal, error)
+                    decision = _answer(
+                        mode, message,
+                        {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                         'outcome': 'guard_decision_error',
+                         'error': f'{type(error).__name__}: {error}',
+                         'refusal': refusal.record(), 'lineage': lineage},
+                        shadow_outcome='would_refuse_decision_error',
+                        mode_not_known_reason=mode_not_known_reason,
+                    )
+                else:
+                    if admitted is not None:
+                        decision = admitted
+
+            if decision is None:
+                message = _refusal_message(refusal)
+                logger.warning('delete_guard [%s]: %s: %s', mode, refusal.code, refusal.piece)
+                decision = _answer(
+                    mode, message,
+                    {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                     'outcome': 'refused', 'refusal': refusal.record(), 'lineage': lineage},
+                    mode_not_known_reason=mode_not_known_reason,
+                )
+
+        if decision is not None and decision.deny and notice_sender is not None:
+            decision.record['notice'] = notice_sender(
+                session=effective_session,
+                call_id=call_id,
+                command=text,
+                cwd=cwd,
+                decision=decision,
+            )
+        return decision
+    finally:
+        if opened_store is not None:
+            opened_store.close()
 
 
-def _admit_by_decision(command, cwd, env, refusal, conf, *, session, backend, mode):
-    """Step 4's admission seam: (a Decision to answer with, refusal) — a None Decision means fall through to _decide.
+def _admit_by_decision(
+    command,
+    cwd,
+    env,
+    refusal,
+    *,
+    session,
+    backend,
+    mode,
+    config_path=None,
+    decisions_dir=None,
+    lineage=None,
+    mode_not_known_reason=None,
+    mode_fields=None,
+):
+    """Step 4's admission seam: (Decision | None, refusal).
 
-    Only a `code == 'default'` refusal reaches here. The decision store is imported lazily and every failure fails
-    closed: the original default refusal is handed back, so nothing is ever allowed by a broken store."""
-    try:
-        from backup import decisions
-        active = decisions.load_active()
-        if not active.delete_paths:
-            return None, refusal
-        refusal2, matched = _judge_with_matches(command, cwd, env, approved=active.delete_paths)
-        if refusal2 is not None:  # mixed approved + unapproved (or danger): consume nothing, review the real refusal
-            return None, refusal2
-        if not matched:
-            return None, refusal
-        meta = {'session': session, 'backend': backend, 'command': mask(command)[:400],
-                'home': (env.home if env is not None else None)}
-        result = decisions.verify_and_admit_for_guard(matched, meta, dry_run=(mode != 'enforce'))
-        if result.ok:  # every matched target verified and admitted: zero reviewer calls
-            log_event({'event': result.outcome, 'mode': mode, 'backend': backend, 'session': session, 'cwd': cwd,
-                       'decisions': list(result.decision_ids), 'receipts': list(result.receipt_ids),
-                       'command': mask(command)[:400]}, conf)
-            return Decision(False, None, {'mode': mode, 'outcome': result.outcome,
-                                          'decisions': list(result.decision_ids)}), refusal
-        if result.outcome in ('refused_decision_mismatch', 'executing_in_vault', 'default'):
-            message = decision_mismatch_message(refusal, result)
-            log_event({'event': 'refused_decision_mismatch', 'mode': mode, 'backend': backend, 'session': session,
-                       'cwd': cwd, 'outcome': result.outcome, 'decisions': list(result.decision_ids),
-                       'command': mask(command)[:400]}, conf)
-            return Decision(mode == 'enforce', message,
-                            {'mode': mode, 'outcome': 'refused_decision_mismatch',
-                             'decisions': list(result.decision_ids)}), refusal
-        return None, refusal  # 'not_approved' (a store race) and anything unknown: the ordinary reviewer path
-    except Exception as error:  # a broken store must never allow: the default refusal still stands
-        log_event({'event': 'guard_decision_error', 'mode': mode, 'error': type(error).__name__}, conf)
+    Only a `code == 'default'` refusal reaches here. Imports Unit 8's `backup.decisions` lazily and never
+    swallows store errors or corrupt decision files: any broken store propagates to `check()`, which returns
+    an explicit fail-closed `DENY` naming the store error.
+    """
+    from backup import decisions
+
+    extra_mode = mode_fields if mode_fields is not None else {'mode': mode}
+    active = decisions.load_active(decisions_dir)
+    corrupt = tuple(getattr(active, 'corrupt_files', ()) or ())
+    if corrupt:
+        raise BackupDecisionStoreError(f"corrupt active decision file(s): {', '.join(corrupt)}")
+    if not active.delete_paths:
         return None, refusal
+    refusal2, matched = _judge_with_matches(command, cwd, env, approved=active.delete_paths, config_path=config_path)
+    if refusal2 is not None:  # mixed approved + unapproved (or danger): consume nothing, refuse the real target
+        return None, refusal2
+    if not matched:
+        return None, refusal
+    meta = {'session': session, 'backend': backend, 'command': mask(command)[:400],
+            'home': (env.home if env is not None else None)}
+    result = decisions.verify_and_admit_for_guard(matched, meta, decisions_dir, dry_run=(mode != 'enforce'))
+    if result.ok:
+        logger.info('delete_guard [%s]: %s decisions=%s', mode, result.outcome, list(result.decision_ids))
+        return Decision(False, None, {**extra_mode, 'outcome': result.outcome,
+                                      'decisions': list(result.decision_ids),
+                                      'receipts': list(result.receipt_ids),
+                                      'lineage': lineage}), refusal
+    if result.outcome in ('refused_decision_mismatch', 'executing_in_vault', 'default'):
+        message = decision_mismatch_message(refusal, result)
+        logger.warning('delete_guard [%s]: refused_decision_mismatch (%s) decisions=%s',
+                       mode, result.outcome, list(result.decision_ids))
+        return _answer(mode, message,
+                       {**extra_mode, 'backend': backend, 'session': session, 'cwd': cwd,
+                        'outcome': 'refused_decision_mismatch',
+                        'decisions': list(result.decision_ids),
+                        'refusal': refusal.record(), 'lineage': lineage},
+                       shadow_outcome='would_refuse_decision_mismatch',
+                       mode_not_known_reason=mode_not_known_reason), refusal
+    return None, refusal
 
 
 def holder_words(result):
@@ -627,85 +807,12 @@ def holder_words(result):
 
 
 def decision_mismatch_message(refusal, result):
-    """The refusal for a decision whose witness/holder/lifecycle no longer admits the target: no reviewer involved."""
+    """The refusal for a decision whose witness/holder/lifecycle no longer admits the target."""
     extra = holder_words(result)
     reason = result.reason or 'the recorded decision no longer matches the target on disk'
     detail = f' ({extra})' if extra else ''
     return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. An approved delete decision covers '
             f'this path, but its witness no longer admits it: {reason}{detail}. Nothing in this command ran. Run '
             f'`oc.sh backup unaccounted` to surface the path, then a fresh `oc.sh backup decide --action delete '
-            f'--apply <canonical_path>` decides it from the current bytes. Never rephrase a refused delete to get '
-            f'past the guard.')
-
-
-def _decide(command, cwd, refusal, conf, *, session, backend, context, spawn):
-    mode = conf['mode']
-    key = review_key(session, cwd, command)
-    review_id = 'R' + key[:10]
-    path = review_path(review_id)
-    record = read_json(path)
-    now = now_ms()
-    base = {'mode': mode, 'backend': backend, 'session': session, 'cwd': cwd, 'review': review_id,
-            'refusal': refusal.record()}
-    if record and record.get('key') == key:
-        state = record.get('state')
-        decided = record.get('decided_at') or 0
-        if state == 'allow' and not record.get('used_at') and now - decided <= conf['allow_window_minutes'] * 60_000:
-            if mode == 'enforce':
-                write_json(path, {**record, 'used_at': now})
-            log_event({'event': 'allowed_after_review', **base, 'command': mask(command)[:400]}, conf)
-            return Decision(False, None, {**base, 'outcome': 'allowed_after_review'})
-        if state == 'deny' and now - decided <= conf['deny_hold_hours'] * 3600_000:
-            reason = (record.get('verdict') or {}).get('reason') or 'no reason given'
-            hint = f' {DECIDE_HINT}' if refusal.code == 'default' else ''
-            message = (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
-                       f'The reviewing agent already DENIED this exact command (review {review_id}): {reason} '
-                       f'Do not delete it; work inside your own scratch or worktree, or report it to whoever started you.'
-                       f'{hint} '
-                       f'Never rephrase a refused delete to get past the guard.')
-            log_event({'event': 'refused_after_deny' if mode == 'enforce' else 'would_refuse', **base,
-                       'command': mask(command)[:400]}, conf)
-            return _answer(mode, message, {**base, 'outcome': 'refused_after_deny'})
-        if state == 'pending' and now - (record.get('requested_at') or 0) <= conf['review_stale_minutes'] * 60_000:
-            message = held_message(refusal, review_id, conf, again=True)
-            log_event({'event': 'refused' if mode == 'enforce' else 'would_refuse', **base, 'again': True,
-                       'command': mask(command)[:400]}, conf)
-            return _answer(mode, message, {**base, 'outcome': 'refused_under_review'})
-    reviewed = mode == 'enforce' or conf.get('review_in_shadow')
-    started = False
-    if reviewed and len(recent_reviews(1)) < int(conf['max_reviews_per_hour']):
-        write_json(path, {'id': review_id, 'key': key, 'state': 'pending', 'requested_at': now, 'mode': mode,
-                          'backend': backend, 'session': session, 'cwd': cwd, 'command': command,
-                          'refusal': refusal.record(), 'context': context or {}})
-        spawn(review_id)
-        started = True
-    message = held_message(refusal, review_id, conf) if started else (
-        f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
-        f'Its reviewer is at its hourly limit, so it stays refused: delete only inside your own scratch '
-        f'({ALLOW_LIST}), or report it to whoever started you. Never rephrase a refused delete to get past the guard.')
-    log_event({'event': 'refused' if mode == 'enforce' else 'would_refuse', **base, 'review_started': started,
-               'command': mask(command)[:400]}, conf)
-    return _answer(mode, message, {**base, 'outcome': 'refused', 'review_started': started})
-
-
-def _answer(mode, message, record):
-    if mode == 'enforce':
-        return Decision(True, message, record)
-    return Decision(False, None, {**record, 'outcome': 'would_refuse'})
-
-
-def held_message(refusal, review_id, conf, again=False):
-    if refusal.kind == 'guard_error':
-        head = (f'Refused by the delete guard: {refusal.reason}, and it holds a delete, so it is refused rather than '
-                f'allowed unread. Nothing in this command ran.')
-    else:
-        hint = f' {DECIDE_HINT}' if refusal.code == 'default' else ''
-        head = (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
-                f'Deletes are allowed inside: {ALLOW_LIST}.{hint}')
-    review = ('This exact command is still under review' if again else
-              'A reviewing agent is checking this exact command now')
-    return (f'{head} {review} (review {review_id}, usually within two minutes): run `{WAIT_HINT} {review_id}` to '
-            f'get its verdict. If it says ALLOW, run exactly the same command again from the same folder within '
-            f'{conf["allow_window_minutes"]} minutes and it will run once. If it says DENY, do not delete it: work '
-            f'inside your own scratch or worktree, or report it to whoever started you. Never rephrase a refused '
-            f'delete to get past the guard.')
+            f'--apply <canonical_path>` decides it from the current bytes (or ask Desk via `{DESK_HINT}`). '
+            f'Never rephrase a refused delete to get past the guard.')

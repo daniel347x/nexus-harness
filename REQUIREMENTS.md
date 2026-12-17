@@ -82,11 +82,9 @@ inputs, not packages. The [install guide](docs/install.md) puts them in order.
 | SyncBack Pro and Backblaze on Windows | Dan's separate off-machine copy of the Manager Library; not installed by the WSL backup | Check the latest Library mirror and upload in those apps ([ap:SDSOWU]) |
 | ElevenLabs API access | Manager App dictation and Read Aloud; local chat does not depend on it | Try a short dictation and Read Aloud in the App after adding the keys |
 | Git for Windows and Windows Python for optional local commit hooks | Optional repo-specific pre-commit hooks, not the Engine Room delete guard | `python --version` in Windows |
-| `bubblewrap`, `passt`, `nftables` in WSL | The A/B replay box only | `command -v bwrap pasta nft` |
 
-Development and diagnostics are not runtime prerequisites. The existing
-`oc.sh allocator setup` (if using the local solver) and
+Development and diagnostics are not runtime prerequisites.
 [`scripts/run_tests.sh --setup`](scripts/run_tests.sh) (for companion tests)
-use Ubuntu's `python3-venv`; check `python3 -m venv --help`. They manage their
+uses Ubuntu's `python3-venv`; check `python3 -m venv --help`. It manages its
 own dependencies, not a replacement for `.venv-wsl`. The App's
 [browser checks](transcription-pane/README.md#checks) have their own driver.

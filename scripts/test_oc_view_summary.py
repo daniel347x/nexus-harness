@@ -66,14 +66,14 @@ def test_delta_receives_base_not_live_appendix_and_merges_brand_new_account():
 
 def test_sealed_writer_one_call_real_provenance_and_no_prompt_hash_cache(monkeypatch):
     calls = []
-    def write(system, prompt, model, effort, limit):
-        calls.append((system, prompt, model, effort, limit))
+    def write(system, prompt, model, effort):
+        calls.append((system, prompt, model, effort))
         return {"text": "FOR: Purpose.\n\nTHE STORY SO FAR: Built.\n\nSTATUS: Reviewing.", "model": "actual-writer",
                 "effort": "high", "account": "fixture", "seconds": 3.2, "usage": {"input_tokens": 10}}
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     monkeypatch.setattr(S.time, "time", lambda: 123)
     answer = S.summarize_one("Actual selected sources", "claude-opus-5-5", "medium")
-    assert len(calls) == 1 and calls[0][-1] == S.CALL_SECONDS == 180
+    assert calls == [(S.SYSTEM, "Actual selected sources", "claude-opus-5-5", "medium")]
     assert answer["at"] == 123 and answer["model"] == "actual-writer" and answer["effort"] == "high"
     assert answer["account"] == "fixture" and not answer["cached"]
 
@@ -92,15 +92,17 @@ def test_the_sealed_writer_writes_the_standing_account_only(monkeypatch):
     assert S.FOCUS_SYSTEM.strip().startswith("The final JSON string is Dan's question or focus.")
 
 
-@pytest.mark.parametrize("effort,seconds", [("medium", 180), ("high", 180), ("xhigh", 540), ("max", 900), (None, 180)])
-def test_writer_time_limit_grows_with_level(monkeypatch, effort, seconds):
+@pytest.mark.parametrize("effort", ["medium", "high", "xhigh", "max", None])
+def test_writer_time_limit_grows_with_level(monkeypatch, effort):
+    """D2 removed wall-clock writer deadlines: summarize_one passes exact (system, prompt, model, effort) with no limit."""
     calls = []
-    def write(system, prompt, model, effort, limit):
-        calls.append(limit)
-        return {"text": "FOR: P.\n\nTHE STORY SO FAR: B.\n\nSTATUS: R.", "model": "w", "effort": effort}
+    def write(system, prompt, model, effort_arg):
+        calls.append((model, effort_arg))
+        return {"text": "FOR: P.\n\nTHE STORY SO FAR: B.\n\nSTATUS: R.", "model": "w", "effort": effort_arg}
     monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+    assert not hasattr(S, "CALL_SECONDS") and not hasattr(S, "call_limit")
     S.summarize_one("Small evidence", "claude-opus-5-5", effort)
-    assert calls == [seconds] and S.call_limit("Small evidence", effort) == seconds
+    assert calls == [("claude-opus-5-5", effort)]
 
 
 @pytest.mark.parametrize("reply", ["", "   ", None])
@@ -111,18 +113,37 @@ def test_empty_answer_is_not_ready(monkeypatch, reply):
 
 
 def test_the_writer_s_time_limit_grows_with_a_large_prompt_so_size_never_stops_it(monkeypatch):
-    limits = []
-    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda *a, limit: limits.append(limit) or {"text": "FOR: ok"}))
+    """Large prompts pass through whole to the writer with zero deadline or size truncation."""
+    sizes = []
+    def write(system, prompt, model, effort):
+        sizes.append(len(prompt))
+        return {"text": "FOR: ok"}
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
     for size in (1_000, 440_000, 1_154_000, 1_540_000):  # about 455, 200K, 525K and 700K estimated tokens
         assert S.summarize_one("x" * size, "claude-opus-5-5", "high")["status"] == "ready"
-    assert limits == [180, 180, 473, 630]
+    assert sizes == [1_000, 440_000, 1_154_000, 1_540_000]
 
 
 def test_writer_failure_is_explicit_not_a_core_failure(monkeypatch):
-    def fail(*a, **k):
-        raise RuntimeError("Fixture transport unavailable")
-    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=fail))
-    assert S.summarize_one("Evidence", "claude-opus-5-5", "high")["error"] == "The summary writer failed"
+    class FakeWriterError(Exception):
+        def __init__(self, msg):
+            super().__init__(msg)
+            self.detail_code = "writer_unavailable"
+
+    def fail_typed(*a, **k):
+        raise FakeWriterError("Fixture transport unavailable")
+
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=fail_typed, WriterError=FakeWriterError))
+    res = S.summarize_one("Evidence", "claude-opus-5-5", "high")
+    assert res["status"] == "unavailable" and res["error"] == "Fixture transport unavailable"
+    assert res["error_code"] == "writer_unavailable"
+
+    def fail_unexpected(*a, **k):
+        raise RuntimeError("Unexpected bug")
+
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=fail_unexpected, WriterError=FakeWriterError))
+    with pytest.raises(RuntimeError, match="Unexpected bug"):
+        S.summarize_one("Evidence", "claude-opus-5-5", "high")
 
 
 def test_wire_additions_keep_original_types_and_actual_fallback_clocks():
@@ -154,13 +175,14 @@ def test_model_choice(monkeypatch):
     assert S.model_choice() == ("claude-opus-5-5", "high")
     assert S.model_choice("claude-sonnet-5-5:high") == ("claude-sonnet-5-5", "high")
     assert S.model_choice("claude-opus-5-5") == ("claude-opus-5-5", "medium")
+    # D2 removed the OC_VIEW_SUMMARY_MODEL env override side channel.
     monkeypatch.setenv("OC_VIEW_SUMMARY_MODEL", "claude-haiku-5-5")
-    assert S.model_choice() == ("claude-haiku-5-5", "medium")
+    assert S.model_choice() == ("claude-opus-5-5", "high")
 
 
 def test_pane_writer_is_imported_read_only():
     writer = S._writer()
-    assert callable(writer.write) and writer.MODEL.fullmatch("claude-opus-5-5")
+    assert callable(writer.write) and writer.parse_choice("claude-opus-5-5") == ("claude-opus-5-5", "high")
 
 
 def stored(hint, at, text):
@@ -198,14 +220,14 @@ def test_combine_questions_sends_whole_answers_in_order_and_selects_by_number():
             {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60,
              "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
     seen = {}
-    def write(system, prompt, model, effort, limit):
-        seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
+    def write(system, prompt, model, effort):
+        seen.update(system=system, prompt=prompt, model=model, effort=effort)
         return {"text": 'Selected.\n{"related": [2, 1, 9, true, "1"]}'}
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
                                write=write) == {"base": None, "related": ["k1", "k2"]}  # the older reply, oldest first
     prompt = seen["prompt"]
-    # Its default level is xhigh (TOOL_COMBINER_MODEL's), its limit scaled with the prompt (call_limit).
-    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", S.call_limit(prompt, "xhigh"))
+    # Its default level is xhigh (TOOL_COMBINER_MODEL's), with zero wall-clock deadline.
+    assert (seen["model"], seen["effort"]) == ("claude-opus-5-5", "xhigh")
     assert "never answer, rewrite or summarize" in seen["system"] and S.COMBINER_RULES in prompt
     assert "\nAnswer:\n" + "A" * 2000 + "\n\n" in prompt and "Answer begins" not in prompt and "B" * 100 in prompt
     assert prompt.index('"What happened in leg 2?"') < prompt.index('"Why did it fail?"') < prompt.index("### New question")
@@ -307,7 +329,7 @@ def test_the_selector_gets_its_two_choices_and_the_gatherer_its_bar():
     rows = [{"key": "k1", "hint": "How was it archived?", "at": 1.8e9, "entry": stored("x", 0, "A five-minute lag.")}]
     seen = {}
 
-    def write(system, prompt, model, effort, limit):
+    def write(system, prompt, model, effort):
         seen["prompt"] = prompt
         return {"text": '{"base": null, "related": []}'}
     assert S.combine_questions("How does the five-minute lag bear on CF-241?", rows, "claude-opus-5-5", write=write) == \
@@ -327,7 +349,7 @@ def test_who_asked_reaches_the_combiner_only_when_a_prompt_author_is_involved():
                "entry": {**stored("y", 0, "Two tests."), "promptAuthor": True}, "promptAuthor": True}
     prompts = []
 
-    def write(system, prompt, model, effort, limit):
+    def write(system, prompt, model, effort):
         prompts.append(prompt)
         return {"text": '{"related": [1]}'}
     legacy = {name: value for name, value in dans.items() if name != "promptAuthor"}  # a row from before the marker
@@ -335,14 +357,16 @@ def test_who_asked_reaches_the_combiner_only_when_a_prompt_author_is_involved():
     S.combine_questions("Following up on that, why?", [dans], "m", write=write)
     assert prompts[0] == prompts[1] and prompts[0].startswith("These are questions about one program. Below are the 1 ")
     assert "asked by" not in prompts[0] and S.COMBINER_ASKERS not in prompts[0] and "Dan" not in prompts[0]
-    assert S.combine_questions("Following up on that, why?", [dans, authors], "m", write=write) == \
-        {"base": None, "related": ["k1"]}
+    assert S.combine_questions("Following up on that, why?", [dans, authors], "m", write=write,
+                               asker={"kind": "manager"}) == {"base": None, "related": ["k1"]}
     mixed = prompts[-1]
     assert mixed.startswith("These are questions about one program, asked by Dan or by agents. Below are the 2 ")
     assert mixed.index(S.COMBINER_RULES) < mixed.index(S.COMBINER_ASKERS) < mixed.index("### Earlier question 1")
     assert "· asked by Dan\nQuestion: " + json.dumps("What happened in leg 2?") in mixed
     assert "· asked by the program's prompt author\nQuestion: " + json.dumps(authors["hint"]) in mixed
     assert "### New question · asked by Dan\n" + json.dumps("Following up on that, why?") in mixed
+    S.combine_questions("Following up on that, why?", [dans, authors], "m", write=write)
+    assert "### New question · asked by not recorded\n" in prompts[-1]
     rule = " ".join(S.COMBINER_ASKERS.split())
     assert "it means Dan's most recent question it fits, not an agent's question asked in between" in rule
     assert "A question that clearly builds on an agent's question chooses it, whoever asks" in rule
@@ -361,7 +385,8 @@ def test_the_gatherer_and_the_answering_agent_see_who_asked_each_earlier_questio
     for block in (S.elided_block([row, author]), S.safety_net_lines([row, author])):
         assert S.COMBINER_ASKERS in block and block.count("asked by the program's prompt author") == 1
         assert block.index(S.COMBINER_BAR) < block.index(S.COMBINER_ASKERS)
-    entries = {"k1": stored("What happened in leg 2?", 1.8e9, "Leg 2 failed."),
+    entries = {"k1": {**stored("What happened in leg 2?", 1.8e9, "Leg 2 failed."),
+                      "asker": {"kind": "manager", "program": None, "own": False}},
                "k2": {**stored("For the Leg 5 prompt: which tests?", 1.8e9 + 60, "Two tests."), "promptAuthor": True}}
     plain = S.thread_block(entries, ["k1"])["text"]
     assert S.THREAD_ASKERS not in plain and "asked by" not in plain
@@ -373,10 +398,11 @@ def test_the_gatherer_and_the_answering_agent_see_who_asked_each_earlier_questio
 
 
 def test_every_agent_s_question_is_marked_as_that_agent_s_never_dan_s():
-    """[ap:NO3P6I] §1.5: a question is Dan's only from his Manager, a fork or no session (or legacy and unmarked); any
-    other asker is an agent, named by its kind and, where its program is known, as this program's own or from outside.
-    The marks appear whenever a candidate or the new question is not Dan's."""
-    assert S.asker_label(None) == "Dan"
+    """[ap:NO3P6I] §1.5 / U9-P1: 'Dan' only when recorded as manager/fork/dan; absent or unknown is 'not recorded'."""
+    assert S.asker_label(None) == "not recorded"
+    assert S.asker_label({"kind": "unknown"}) == "not recorded"
+    assert S.asker_label({"kind": "manager"}) == "Dan"
+    assert S.asker_label({"kind": "fork"}) == "Dan"
     assert S.asker_label({"kind": "conductor", "own": True}) == "a Conductor of this program"
     assert S.asker_label({"kind": "worker", "own": False}) == "a worker from outside this program"
     assert S.asker_label({"kind": "helper"}) == "a helper"
@@ -391,10 +417,10 @@ def test_every_agent_s_question_is_marked_as_that_agent_s_never_dan_s():
                   "entry": stored("y", 0, "Two tests."), "asker": {"kind": "conductor", "own": True}, "promptAuthor": False}
     prompts = []
 
-    def write(system, prompt, model, effort, limit):
+    def write(system, prompt, model, effort):
         prompts.append(prompt)
         return {"text": '{"base": null, "related": []}'}
-    S.combine_questions("And who reviewed it?", [dans, conductors], "m", write=write)
+    S.combine_questions("And who reviewed it?", [dans, conductors], "m", write=write, asker={"kind": "manager"})
     assert "· asked by a Conductor of this program\nQuestion: " + json.dumps("Which tests cover the lock?") in prompts[-1]
     assert "· asked by Dan\nQuestion: " + json.dumps("What happened in leg 2?") in prompts[-1]
     assert "### New question · asked by Dan\n" in prompts[-1] and S.COMBINER_ASKERS in prompts[-1]
@@ -440,8 +466,10 @@ def test_an_agent_s_question_is_headed_as_that_agent_s_and_dan_s_as_always():
 
 def three_big_answers():
     big = lambda tag: f"{tag} " + "z" * 50_000  # about 23K estimated tokens each
-    return big, {"k1": stored("First?", 1.8e9, big("ONE")), "k2": stored("Second? é", 1.8e9 + 60, big("TWO")),
-                 "k3": stored("Third?", 1.8e9 + 120, big("THREE"))}
+    mgr = {"kind": "manager", "program": None, "own": False}
+    return big, {"k1": {**stored("First?", 1.8e9, big("ONE")), "asker": mgr},
+                 "k2": {**stored("Second? é", 1.8e9 + 60, big("TWO")), "asker": mgr},
+                 "k3": {**stored("Third?", 1.8e9 + 120, big("THREE")), "asker": mgr}}
 
 
 def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_identical_to_before():
@@ -462,14 +490,14 @@ def test_the_sealed_question_combiner_is_gone_and_the_whole_answer_form_is_byte_
              "entry": {**stored("y", 0, "B" * 100), "thread": {"related": ["k1"]}}}]
     seen = {}
 
-    def write(system, prompt, model, effort, limit):
-        seen.update(system=system, prompt=prompt, model=model, effort=effort, limit=limit)
+    def write(system, prompt, model, effort):
+        seen.update(system=system, prompt=prompt, model=model, effort=effort)
         return {"text": '{"related": [1]}'}
     assert S.combine_questions("Following up on that, who fixed it?", rows, "claude-opus-5-5", title="Unit 4",
                                effort="xhigh", write=write) == {"base": None, "related": ["k1"]}
     assert hashlib.sha256((seen["system"] + "\x00" + seen["prompt"]).encode("utf-8")).hexdigest() == \
         "853d979a66fe65f3aff8a81e0d77c335a3f894e9e35f887879fdb8d1dcff6bc8"
-    assert (seen["model"], seen["effort"], seen["limit"]) == ("claude-opus-5-5", "xhigh", 540)
+    assert (seen["model"], seen["effort"]) == ("claude-opus-5-5", "xhigh")
     _big, entries = three_big_answers()
     block = S.thread_block(entries, ["k1", "k2", "k3"])
     assert hashlib.sha256(json.dumps(block, sort_keys=True).encode("utf-8")).hexdigest() == \
@@ -482,8 +510,8 @@ def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its
             {"key": "k2", "hint": "Why did it fail?", "at": 1.8e9 + 60, "entry": stored("y", 0, "B" * 100)}]
     seen = []
 
-    def write(system, prompt, model, effort, limit):
-        seen.append({"system": system, "prompt": prompt, "model": model, "effort": effort, "limit": limit})
+    def write(system, prompt, model, effort):
+        seen.append({"system": system, "prompt": prompt, "model": model, "effort": effort})
         return {"text": '{"related": [1]}'}
     assert S.combine_questions("And then?", rows, "claude-opus-5-5", effort="xhigh", write=write) == \
         {"base": None, "related": ["k1"]}
@@ -493,12 +521,11 @@ def test_tool_mode_s_combiner_reads_whole_answers_within_a_limit_scaled_with_its
     assert "each with the time it was answered and its stored answer, whole; then the new question." in prompt
     assert S.COMBINER_RULES in prompt and seen[0]["system"] == S.COMBINER_SYSTEM  # the same bar and JSON reply
     assert (seen[0]["model"], seen[0]["effort"]) == ("claude-opus-5-5", "xhigh")
-    assert seen[0]["limit"] == S.call_limit(prompt, "xhigh") == 3 * S.CALL_SECONDS
     S.combine_questions("And then?", rows, "claude-opus-5-5", effort="low", write=write)
-    assert seen[1]["limit"] == S.CALL_SECONDS  # its level
+    assert seen[1]["effort"] == "low"
     huge = [{**rows[0], "entry": stored("x", 0, "C" * 600_000)}]
     S.combine_questions("And then?", huge, "claude-opus-5-5", effort="max", write=write)
-    assert seen[2]["limit"] == S.call_limit(seen[2]["prompt"], "max") > 5 * S.CALL_SECONDS  # and its prompt
+    assert seen[2]["effort"] == "max" and "C" * 600_000 in seen[2]["prompt"]
 
 
 def test_combiner_choice_defaults_to_opus_at_xhigh_and_refuses_anything_but_a_claude_call():
@@ -507,7 +534,9 @@ def test_combiner_choice_defaults_to_opus_at_xhigh_and_refuses_anything_but_a_cl
     assert S.combiner_choice("claude-opus-5-5:low") == ("claude-opus-5-5", "low")
     assert S.combiner_choice("claude-haiku-5-5") == ("claude-haiku-5-5", "xhigh")  # an unsuffixed model: xhigh
     assert S.combiner_choice(" claude-sonnet-5-5:MAX ") == ("claude-sonnet-5-5", "max")
-    for bad in ("gpt-6.1", "openai/gpt-6.1:high", "claude-opus-5-5:extreme", "deepseek-v4-flash:max"):
+    # D2 shared writer grammar also accepts OpenCode provider/model references.
+    assert S.combiner_choice("openai/gpt-6.1:high") == ("openai/gpt-6.1", "high")
+    for bad in ("gpt-6.1", "claude-opus-5-5:extreme", "deepseek-v4-flash:max"):
         with pytest.raises(ValueError, match="invalid combiner model"):
             S.combiner_choice(bad)
 

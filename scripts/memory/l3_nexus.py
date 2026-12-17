@@ -13,7 +13,6 @@ import time
 
 from memory import edges, labels, retention, store
 from memory import l2_sessions as pages
-import record_kinds
 from oc_export_manifest import (ManifestMissingError, is_manifest_path, unit_ident_for_path,
                                 validate_index_manifest, validate_unit_manifest)
 
@@ -49,7 +48,7 @@ class GitRead:
         try:
             result = subprocess.run(
                 ["git", "-C", str(self.path), "-c", "core.quotepath=false", *args],
-                input=input_bytes, capture_output=True, timeout=600)
+                input=input_bytes, capture_output=True)
         finally:
             self.seconds += time.monotonic() - started
         self.bytes_read += len(result.stdout)
@@ -114,7 +113,7 @@ class GitRead:
                         files[path] = blob.decode("utf-8", "replace") if kind == "blob" else None
                         del blob
                     process.stdin.close()
-                    returncode = process.wait(timeout=600)
+                    returncode = process.wait()
                 except BaseException:
                     process.kill()
                     raise
@@ -348,11 +347,27 @@ class ReportText(HTMLParser):
         return "\n\n".join(parts)
 
 
+def _structural_kind(path: str, suffix: str = "") -> str:
+    """Structural filename classification only: CARD.md, README.md/ROOT, HTML reports, else page."""
+    norm = str(path or "").replace("\\", "/")
+    name = norm.rsplit("/", 1)[-1]
+    lower = norm.casefold()
+    if name == "CARD.md":
+        return "card"
+    if name == "README.md" or suffix == "ROOT":
+        return "root"
+    if lower.startswith("reports/") and lower.endswith((".html", ".htm")):
+        return "html-report"
+    if re.search(r"(?:^|/)artifacts/[^/]+/index\.html$", lower):
+        return "html-report"
+    return "page"
+
+
 # @beacon[
 #   id=opc-memory@l3_document,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Builds current L3 Git record text from the unit and record manifests (program, export state, node identity and creation; a manifested file's own header is never read as schema), projecting a manifested record_kind through H05 record_kinds.retrieval_kind_of so docs.kind stays inside the locked L3 vocabulary while meta keeps the raw kind, falling back to the direct unit's frontmatter only for an unmanifested file; book records inherit program creation and keep the file modification time separately.,
+#   comment=Builds current L3 Git record text from unit and record manifests using structural filenames only (card, root, html-report, page) with zero title/tag kind or author inference; PROGRAM.md preserves program creation date basis.,
 # ]
 def document(db, path, item, modified, program_title=None, *, unit_manifest=None, record_manifest=None):
     meta = dict(item["frontmatter"])
@@ -371,17 +386,7 @@ def document(db, path, item, modified, program_title=None, *, unit_manifest=None
     created = (int(datetime.fromisoformat(raw_created).replace(tzinfo=labels.NY).timestamp() * 1000)
                if raw_created and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_created)
                else pages.timestamp(raw_created)) or modified
-    if record_manifest is not None:
-        kind = (record_kinds.retrieval_kind_of(record_manifest["record_kind"])
-                or labels.kind_of_title(item["raw_title"], item["tags"], path))
-    elif Path(path).name == "CARD.md":
-        kind = "card"
-    elif Path(path).name == "README.md" or item["suffix"] == "ROOT":
-        kind = "root"
-    else:
-        kind = labels.kind_of_title(item["raw_title"], item["tags"], path)
-    if item["suffix"] == "ROOT" and kind == "other":
-        kind = "root"
+    kind = _structural_kind(path, item["suffix"])
     meta.update({"tags": item["tags"], "program_created": created})
     if unit_manifest is not None or record_manifest is not None:
         meta.update({
@@ -390,17 +395,15 @@ def document(db, path, item, modified, program_title=None, *, unit_manifest=None
             "program_profile": unit_manifest["program_profile"] if unit_manifest else None,
             "node_uuid": (record_manifest["node_uuid"] if record_manifest
                           else unit_manifest["node_uuid"] if unit_manifest else None),
-            "record_kind": record_manifest["record_kind"] if record_manifest else kind,
             "export_state": export_state,
         })
     if Path(path).name == "PROGRAM.md":
         meta["date_basis"] = "program-created"
-    author = "manager" if re.search(r"Manager-Session-\d{3,4}(?:-[a-z])? writes", item["title"]) or (
-        "🚜" in item["title"]) else "program-agent"
+    author = "program-agent"
     doc = {"key": key, "level": 3, "author": author, "kind": kind,
            "title": item["title"], "program": program, "ap": item["ap"],
            "path": path, "event_ts": created, "modified_ts": modified,
-           "export_state": meta.get("state") if meta.get("state") in ("live", "frozen") else None,
+           "export_state": export_state if export_state in ("live", "frozen") else None,
            "meta_json": meta}
     context = (f"Program {program or '(none)'} {program_title or ''} · {kind} · "
                f"{'[ap:' + item['ap'] + ']' if item['ap'] else ''} {item['title']} · "
@@ -430,75 +433,87 @@ def delete_path(db, path, retained=(), *, level=3, keys=None):
 #   id=opc-memory@l3_stream_roots,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Indexes current Residue Field Notes Board and sub-session pages at their page or subtree modification date without per-line dates; expired and unchanged pages skip rendering and verification.,
+#   comment=Indexes current Residue Field Notes Board and sub-session pages at their page or subtree modification date excluding Room program roots by canonical AP core or UUID without tag inspection; expired and unchanged pages skip rendering and verification.,
 # ]
-async def stream_roots(args, cfg, *, wf=None):
-    """Read only the configured root pages, with retention and modified-time skips."""
+async def stream_roots(args, cfg, *, wf=None, room=None):
+    """Read only the configured root pages, excluding Room program roots cleanly."""
     if wf is None:
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as connection:
-            return await stream_roots(args, cfg, wf=connection)
+            return await stream_roots(args, cfg, wf=connection, room=room)
     source = pages.MemorySource(wf)
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     counts = {"stream_documents": 0, "stream_pages": 0, "stream_unchanged": 0,
               "stream_deleted": 0, "missing_roots": 0}
+    owned_room = None
+    if room is None:
+        from engine.room import Room
+        room = owned_room = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
+    try:
+        program_cores, program_uuids = pages.room_program_roots(room)
 
-    async def index_page(row, kind, terrain, *, alone=False):
-        if "#prog-root" in pages.plain(row.get("name")).split():
-            key = "wf:" + row["id"]
-            old = db.execute("SELECT level FROM docs WHERE key=?", (key,)).fetchone()
-            if old and old["level"] == 3:
-                store.delete_doc(db, key)
-                counts["stream_deleted"] += 1
-            return
-        counts["stream_pages"] += 1
-        modified = pages.record_time(row) if alone else terrain.modified(row["id"])
-        if retention.is_expired(3, modified, modified, now, cfg, admission=True):
-            counts["stream_expired_skipped"] = counts.get("stream_expired_skipped", 0) + 1
-            return
-        if pages.unchanged(db, {**row, "modifiedAt": modified}, full=getattr(args, "full", False)):
-            counts["stream_unchanged"] += 1
-            return
-        records = [row] if alone else list(terrain.subtree(row["id"]))
-        title, text, meta = pages.render_page(records, row["id"])
-        meta["stream_root"] = kind
-        modified = meta["modified_ts"]
-        doc = {"key": "wf:" + row["id"], "level": 3, "author": "manager", "kind": kind,
-               "title": title, "ap": meta["ap"], "event_ts": modified,
-               "modified_ts": modified, "meta_json": meta}
-        built = pages.verified_page(db, doc, text, f"{kind} · {title} · modified "
-                                    f"{datetime.fromtimestamp(modified / 1000, labels.NY):%Y-%m-%d}",
-                                    classify=pages.paragraph_class)
-        if pages.write_doc(db, built):
-            counts["stream_documents"] += 1
-        else:
-            counts["stream_unchanged"] += 1
+        async def index_page(row, kind, terrain, *, alone=False):
+            if pages.is_room_program(row, program_cores, program_uuids):
+                key = "wf:" + row["id"]
+                old = db.execute("SELECT level FROM docs WHERE key=?", (key,)).fetchone()
+                if old and old["level"] == 3:
+                    store.delete_doc(db, key)
+                    counts["stream_deleted"] += 1
+                return
+            counts["stream_pages"] += 1
+            modified = pages.record_time(row) if alone else terrain.modified(row["id"])
+            if retention.is_expired(3, modified, modified, now, cfg, admission=True):
+                counts["stream_expired_skipped"] = counts.get("stream_expired_skipped", 0) + 1
+                return
+            if pages.unchanged(db, {**row, "modifiedAt": modified}, full=getattr(args, "full", False)):
+                counts["stream_unchanged"] += 1
+                return
+            records = [row] if alone else list(terrain.subtree(row["id"]))
+            title, text, meta = pages.render_page(
+                records, row["id"], program_cores=program_cores, program_uuids=program_uuids)
+            meta["stream_root"] = kind
+            modified = meta["modified_ts"]
+            doc = {"key": "wf:" + row["id"], "level": 3, "author": "manager", "kind": kind,
+                   "title": title, "ap": meta["ap"], "event_ts": modified,
+                   "modified_ts": modified, "meta_json": meta}
+            built = pages.verified_page(db, doc, text, f"{kind} · {title} · modified "
+                                        f"{datetime.fromtimestamp(modified / 1000, labels.NY):%Y-%m-%d}",
+                                        classify=pages.paragraph_class)
+            if pages.write_doc(db, built):
+                counts["stream_documents"] += 1
+            else:
+                counts["stream_unchanged"] += 1
 
-    for kind, handle in cfg.get("stream_roots", {}).items():
-        terrain = await pages.snapshot(source, handle)
-        if terrain is None:
-            counts["missing_roots"] += 1
-            continue
-        root = terrain.root
-        if kind in {"residue", "board"}:
-            await index_page(root, kind, terrain, alone=True)
-        elif kind == "field-notes":
-            await index_page(root, kind, terrain, alone=True)
-            for row in terrain.children[root["id"]]:
-                await index_page(row, kind, terrain)
-        else:
-            for row in terrain.children[root["id"]]:
-                await index_page(row, kind, terrain)
-    counts.update(stream_source_bytes=source.bytes_read, stream_daemon_calls=source.calls,
-                  stream_daemon_seconds=round(source.seconds, 3))
-    return counts
+        for kind, handle in cfg.get("stream_roots", {}).items():
+            terrain = await pages.snapshot(source, handle)
+            if terrain is None:
+                counts["missing_roots"] += 1
+                continue
+            root = terrain.root
+            if kind in {"residue", "board"}:
+                await index_page(root, kind, terrain, alone=True)
+            elif kind == "field-notes":
+                await index_page(root, kind, terrain, alone=True)
+                for row in terrain.children[root["id"]]:
+                    await index_page(row, kind, terrain)
+            else:
+                for row in terrain.children[root["id"]]:
+                    await index_page(row, kind, terrain)
+        counts.update(stream_source_bytes=source.bytes_read, stream_daemon_calls=source.calls,
+                      stream_daemon_seconds=round(source.seconds, 3))
+        return counts
+    finally:
+        if owned_room is not None:
+            owned_room.store.close()
 
 
 def _record_path(path: str) -> bool:
     """An L3 record source: Markdown or an HTML report, never a manifest."""
+    norm = str(path or "").replace("\\", "/").casefold()
     return not is_manifest_path(path) and (
-        path.endswith(".md") or labels.kind_of_title("", path=path) == "html-report")
+        norm.endswith(".md") or _structural_kind(path) == "html-report"
+    )
 
 
 def _unit_markdown_paths(unit_manifest, indexed_paths=()):
@@ -565,7 +580,7 @@ def _manifest_added(reader, previous):
 #   kind=ast,
 #   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests. Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reconciles unit-grouped 64-file / 16 MiB batches with explicit commits; oversized blobs travel alone, source text is released before writing chunks and large commits best-effort trim the glibc heap. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
 # ]
-def ingest(args, cfg, *, wf=None, repo=None):
+def ingest(args, cfg, *, wf=None, repo=None, room=None):
     """Stream resumable L3 batches with early text release and heap trim; publish only complete coverage."""
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
@@ -573,8 +588,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
     previous = (store.get_watermark(db, "l3_nexus") or {}).get("cursor_text")
     raw_index = reader.read(["manifest.json"]).get("manifest.json")
     if raw_index is None:
-        raise ManifestMissingError(
-            "Root manifest.json is missing at HEAD; run `oc.sh export manifest-backfill` first.")
+        raise ManifestMissingError("Root manifest.json is missing at HEAD.")
     index = validate_index_manifest(json.loads(raw_index))
     changed = reader.changed(previous, full=getattr(args, "full", False),
                               since=first_since(args, cfg) if not previous else None)
@@ -615,8 +629,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
         for path in batch:
             raw = raw_units.pop(path)
             if raw is None:
-                raise ManifestMissingError(
-                    f"{path} is missing; run `oc.sh export manifest-backfill` first.")
+                raise ManifestMissingError(f"{path} is missing.")
             units_by_core[manifest_cores[path]] = validate_unit_manifest(json.loads(raw))
             del raw
         del raw_units
@@ -660,7 +673,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
                 program = unit_manifest["unit_id"] if unit_manifest else None
                 items = []
                 if text is not None:
-                    if path.endswith(".html"):
+                    if path.lower().endswith((".html", ".htm")):
                         parser = ReportText()
                         parser.feed(text)
                         parser.close()
@@ -698,7 +711,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
         except BaseException:
             db.rollback()
             raise
-    counts.update(asyncio.run(stream_roots(args, cfg, wf=wf)))
+    counts.update(asyncio.run(stream_roots(args, cfg, wf=wf, room=room)))
     counts.update(git_seconds=round(reader.seconds, 3), git_bytes=reader.bytes_read)
     if previous != reader.sha:
         store.set_watermark(db, "l3_nexus", cursor_text=reader.sha)

@@ -9,24 +9,23 @@ usage_db_store.connect (that one creates and alters tables), and nothing here la
 
 What a window holds is `oc.sh view --usage`'s own rule, so the totals are its totals: a round trip belongs to the window
 that holds its `timestamp` (half-open), its program comes from oc_view_usage._program, else a forklift's launched
-program (forklift_programs), else its lane (_lane), and points come from point_rates at the window's end through the
-CLI's own Spend and _project. Inside the window a round trip is filed whole in the bucket holding its start
-(`model_start`, else its recorded time), clamped to the window's edges; how many were filed by their recorded time or
-at an edge is counted, never hidden. "Whole pieces" adds the earlier round trips of every line the window touched (a
-line from its first round trip; work without a line session by session), never a whole program.
+program (forklift_programs), else its lane (_lane), and spend totals come through the CLI's own Spend and 1-arg
+_project (under v7, points is None and recorded API proxy USD and GLM credits are reported directly). Inside the window
+a round trip is filed whole in the bucket holding its start (`model_start`, else its recorded time), clamped to the
+window's edges; how many were filed by their recorded time or at an edge is counted, never hidden. "Whole pieces" adds
+the earlier round trips of every line the window touched (a line from its first round trip; work without a line session
+by session), never a whole program.
 
-Lines, kinds and components are the ledger's stored labels (usage_db_lines, rules l1). A ledger without them, or with
-other rules, still answers by program and by kind (kind_of, computed) and says the lines are unavailable.
+Lines, kinds and components are the ledger's stored labels (usage_db_lines, rules l2). A ledger without them, or with
+other rules, still answers by program and by declared seat_role ('not recorded' when absent) and says the lines are
+unavailable.
 
-One worker thread does every read, one at a time, off the request thread. An answer is kept by (the newest completed
-build's `until`, the per-session fold marks' derived revision, the normalized request); identical requests in flight
-share one read, and while no other connection has committed since that read (the worker connection's own
-`PRAGMA data_version`, read without blocking) a kept answer is served on the request thread, so steady polls cost the
-worker nothing. A POST waits at most `DEADLINE_SECONDS` before it says the read is still running; the read itself goes
-on and its answer is kept for the next check (P0 #3, 2026-12-10). No poller here, no store, no
-write: a page that follows the ledger (static/tokens.js, while it shows) asks its smallest question again, which is a
-kept answer until the next build, and every answer carries the frontier (`asOf`, `builtAt`) and the builds' measured
-pace (`buildSeconds`), so the page knows when the next one is due.
+One answer is computed per request, at the request: the ledger is opened read-only (`mode=ro`, one `BEGIN`), the fold
+runs, and the connection closes with the answer. There is no worker thread, no kept answer, no `data_version` memo, no
+deadline: a slow ledger is the request's own wait, and every answer carries the frontier (`asOf`, `builtAt`) and the
+builds' measured pace (`buildSeconds`), so the page knows when the next one is due. Program titles come from Room's
+own program rows at the request. No poller here, no store, no write: a page that follows the ledger (static/tokens.js,
+while it shows) asks its smallest question again, which is a fresh read.
 
 Asked with `burn`, a view's answer also carries the subscription burn of its grid (`_burn`): the meter readings the
 5-minute sampler stored in `quota_readings` say how much each subscription's window moved, the ledger's calls say when.
@@ -37,7 +36,7 @@ subscription's meter at the ledger's edge whatever the view's window (`_burn_now
 Asked with `gauges` (a window and a bucket, nothing else), the answer is another, smaller one (`_gauges`): the same fold
 by program and seat role, given whole for every program and lane, and session by session for the work outside a program
 (the lanes, a forklift's own sessions), so the desktop's Running list can draw one tiny bar chart per entry from one
-kept answer, whatever is running.
+fresh read, whatever is running.
 """
 from __future__ import annotations
 
@@ -52,10 +51,15 @@ from pathlib import Path
 import sqlite3
 import statistics
 import sys
-import threading
 import time
-import weakref
-from usage_db_store import totals_source
+
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+from engine.room import Room  # noqa: E402  (program titles per request)
+from engine.store import Store, default_path  # noqa: E402
+from usage_db_store import totals_source  # noqa: E402
 
 SCHEMA = 1
 BODY_LIMIT = 16 * 1024
@@ -67,9 +71,8 @@ MAX_TOP = 40
 ROW_LIMIT = 400              # rows a breakdown lists; the rest fold into "other (N more)"
 LONG_TRIP = 900              # a round trip over 15 minutes is flagged, never smeared
 MIN_SPAN, MAX_SPAN = 60.0, 3 * 366 * 86400.0
-KEPT_ANSWERS = 64
-DEADLINE_SECONDS = 12.0      # a POST never waits past this behind a fold: it says the read is still running
-NAMES_SECONDS = 3600.0       # a program title read from the boom's index is kept this long
+READING_STALE_AFTER = 45 * 60  # the ledger's own staleness rule (oc_usage_ledger.STALE_AFTER): a meter reading older than three missed 15-minute loads is shown stale
+SPEND_WINDOW = 6 * 3600      # the allocator's own six-hour spend window, the calibration line's range
 PACE_BUILDS = 9              # the newest completed builds whose gaps give the ledger's measured pace
 PIVOT_COLUMNS = 24           # columns a pivot keeps; the rest fold into "other (N more)"
 SPLIT_LIMIT = 60_000         # the pivot's per-bucket split: entries, a named column weighing eight (about 2 MB); beyond it the split is left out, and said so
@@ -233,20 +236,28 @@ class _Lib:
     """The CLI's own modules (scripts/ is on the server's path): reused, never re-derived."""
 
     def __init__(self):
-        import oc_posture
-        import oc_stamp
         import oc_view_usage
         import usage_db_lines
         import usage_db_quota
         import usage_db_sources
-        self.posture, self.usage, self.lines, self.quota = oc_posture, oc_view_usage, usage_db_lines, usage_db_quota
+        self.usage, self.lines, self.quota = oc_view_usage, usage_db_lines, usage_db_quota
         self.sources = usage_db_sources
-        self.rows = dict(oc_stamp.ROWS)
+
+
+def _spend_family(provider: str, *, split_other=False) -> str:
+    """A call provider's spending family from the one provider catalog's call-family table."""
+    families = _scripts_modules()[0].call_families()
+    return families.get(provider) or (f'provider:{provider}' if split_other and provider else 'other')
+
+
+def _period_hours(window: str):
+    """A window id's period in hours from the one provider catalog, or None when it names none."""
+    return _scripts_modules()[0].window_period_hours(window)
 
 
 def _scripts_modules():
-    """(allocator_providers, usage_db_store) from scripts/: the provider catalog and the ledger's own reader, reached
-    directly so a caller's lib need carry nothing but the posture (the burn layer's minimal contract)."""
+    """(allocator_providers, usage_db_store) from scripts/: the provider catalog and the ledger's own reader,
+    reached directly so the burn layer needs no other library."""
     scripts = str(Path(__file__).resolve().parent.parent / 'scripts')
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
@@ -263,11 +274,20 @@ def _family_names():
 
 
 def open_ledger(path):
-    """One read-only connection (mode=ro), in one transaction: a consistent snapshot that can write nothing."""
+    """One read-only connection (mode=ro), in one transaction: a consistent snapshot that can write nothing.
+
+    The ledger's own schema version is checked at open (the one schema: v7 tables only), so every read below may use
+    them directly and a file written by another version refuses by name instead of answering part of a schema."""
     import pane_room
+    import usage_db_store
     conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro', uri=True, timeout=20,
                            factory=pane_room.SerializedConnection)
     conn.row_factory = sqlite3.Row
+    version = usage_db_store.schema_version(conn)
+    if version != usage_db_store.SCHEMA_VERSION:
+        conn.close()
+        raise TokensError(503, f'the usage ledger is at schema v{version}; this pane reads v'
+                               f'{usage_db_store.SCHEMA_VERSION} (run the usage-db build)')
     conn.execute('BEGIN')
     return conn
 
@@ -296,96 +316,101 @@ class Directory:
     def __init__(self, conn, lib, asof):
         usage, lines = lib.usage, lib.lines
         self.asof = asof
-        have = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
-        self.tables = have
         self.rules, self.lines_ok, self.lines_note = None, False, None
-        if 'session_lines' not in have:
-            self.lines_note = 'this ledger has no line labels (no session_lines table)'
+        found = sorted(str(row[0]) for row in conn.execute('SELECT DISTINCT rules FROM session_lines'))
+        if found == [lines.LINES_VERSION]:
+            self.rules, self.lines_ok = found[0], True
+        elif not found:
+            self.lines_note = 'this ledger has no line labels yet (session_lines is empty)'
         else:
-            found = sorted(str(row[0]) for row in conn.execute('SELECT DISTINCT rules FROM session_lines'))
-            if found == [lines.LINES_VERSION]:
-                self.rules, self.lines_ok = found[0], True
-            elif not found:
-                self.lines_note = 'this ledger has no line labels yet (session_lines is empty)'
-            else:
-                self.lines_note = (f"the ledger's line labels carry rules {', '.join(found)}; "
-                                   f'this pane reads rules {lines.LINES_VERSION}')
-        use_read_table = 'session_rows_read' in have
-        row = ('coalesce(s.stamp_row, r.code)' if use_read_table
-               else 'r.row_code' if 'session_rows' in have else 's.stamp_row')
-        labels = ('l.program_shape, l.launched_quick, l.line, l.line_basis, l.serves, l.kind, l.component'
-                  if self.lines_ok else 'NULL, NULL, NULL, NULL, NULL, NULL, NULL')
-        sql = (f'SELECT s.id, s.backend, s.program_root, s.stamp_program, p.kind, p.name, s.seat_role, s.title, '
-               f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels}, '
-               "json_extract(s.metadata, '$.accounting_owner') "
+            self.lines_note = (f"the ledger's line labels carry rules {', '.join(found)}; "
+                               f'this pane reads rules {lines.LINES_VERSION}')
+        row = 'coalesce(s.stamp_row, r.code)'
+        labels = ('l.line, l.line_basis, l.serves, l.kind, l.component'
+                  if self.lines_ok else 'NULL, NULL, NULL, NULL, NULL')
+        sql = (f'SELECT s.id, s.backend, s.program_root, s.stamp_program, p.unit_kind, p.name, s.seat_role, s.title, '
+               f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels} '
                'FROM sessions s LEFT JOIN programs p ON p.id = s.program_root '
-               + ('LEFT JOIN session_rows_read r ON r.session_id = s.id ' if use_read_table
-                  else 'LEFT JOIN session_rows r ON r.session_id = s.id ' if 'session_rows' in have else '')
+               'LEFT JOIN session_rows_read r ON r.session_id = s.id '
                + ('LEFT JOIN session_lines l ON l.session_id = s.id' if self.lines_ok else ''))
         raw = conn.execute(sql).fetchall()
         forks = {usage._fork_id(r[2]) for r in raw} - {None}
-        self.links = usage.forklift_programs(conn, forks) if 'programs' in have else {}
+        self.links = usage.forklift_programs(conn, forks)
         self.sessions, self.shapes, self.root_names, self.attached = {}, {}, {}, 0
         self._by_program = collections.defaultdict(list)
-        for (sid, backend, root, stamp_program, pkind, pname, role, title, parent, launcher, first, last, model, code,
-             shape, quick, line, basis, serves, kind, component, owner) in raw:
-            program = usage._program(root, stamp_program, pkind)
+        resolved = []
+        ap_handles = set()
+        for (sid, backend, root, stamp_program, unit_kind, pname, role, title, parent, launcher, first, last, model,
+             code, line, basis, serves, kind, component) in raw:
+            program = usage._program(root, stamp_program)
             via = None
             if not program and (fork := usage._fork_id(root)) in self.links:
                 program, via = self.links[fork], 'forklift'
                 self.attached += 1
             if not program:
-                program = 'lane:' + usage._lane({'program_root': root, 'row_code': code, 'stamp_launcher': launcher,
-                                                 'title': title, 'accounting_owner': owner})
+                program = 'lane:' + usage._lane({'program_root': root, 'stamp_launcher': launcher})
             if not self.lines_ok:
-                kind = lines.kind_of(code, role, title)[0]
+                raw_role = (role or '').strip()
+                kind = raw_role if raw_role and raw_role != lines.NOT_RECORDED else lines.NOT_RECORDED
             if root is not None and pname:
                 self.root_names.setdefault(root, pname)
-            if self.lines_ok and program == root and shape:
-                self.shapes.setdefault(program, (shape, bool(quick)))
+            if program.startswith('[ap:'):
+                ap_handles.add(program)
+            resolved.append((sid, program, via, root, backend, role, code, title, parent, first, last, model,
+                             unit_kind, line, basis, serves, kind, component))
+        ap_kinds = _fast_program_kinds(ap_handles)
+        for (sid, program, via, root, backend, role, code, title, parent, first, last, model,
+             unit_kind, line, basis, serves, kind, component) in resolved:
+            if program.startswith('[ap:'):
+                shape = ap_kinds.get(program)
+            elif unit_kind and unit_kind != 'program':
+                shape = unit_kind
+            else:
+                shape = None
+            if shape:
+                self.shapes.setdefault(program, shape)
             self.sessions[sid] = {
                 'id': sid, 'program': program, 'via': via, 'root': root, 'backend': backend, 'role': role, 'row': code,
                 'title': title, 'parent': parent, 'first': first, 'last': last, 'model': model, 'shape': shape,
-                'grown': bool(quick) and shape == 'full', 'line': line, 'basis': basis, 'serves': serves,
-                'kind': kind or 'unknown', 'component': component}
+                'grown': False, 'line': line, 'basis': basis, 'serves': serves,
+                'kind': kind or lines.NOT_RECORDED, 'component': component}
             self._by_program[program].append(sid)
         self.unknown = {'id': None, 'program': 'lane:unattributed', 'via': None, 'root': None, 'backend': None,
                         'role': None, 'row': None, 'title': None, 'parent': None, 'first': None, 'last': None,
                         'model': None, 'shape': None, 'grown': False, 'line': None, 'serves': None,
-                        'basis': 'no session row in the ledger', 'kind': 'unknown', 'component': None}
+                        'basis': 'no session row in the ledger', 'kind': lines.NOT_RECORDED, 'component': None}
         self._daily_life = {}
-        if 'daily' in have:
-            # Sessions stay whole. Resolve a retired ownership root through the
-            # same current directory as its live suffix, not a frozen UI lane.
-            representatives = {(e['root'], e['role'] or ''): e for e in self.sessions.values()}
-            daily_tok = ('coalesce(input_uncached,0)+coalesce(cache_read,0)+coalesce(cache_write,0)'
-                         '+coalesce(output,0)+coalesce(reasoning,0)')
-            for root, role, first, last, trips, tokens in conn.execute(
-                    f'SELECT program_root,seat_role,min(first_call),max(last_call),sum(calls),sum({daily_tok}) '
-                    'FROM daily WHERE calls>0 GROUP BY program_root,seat_role'):
-                sid = 'daily:' + json.dumps([root, role], ensure_ascii=False, separators=(',', ':'))
-                original = representatives.get((root, role)) or representatives.get((root or None, role)) or self.unknown
-                e = dict(original)
-                e.update(id=sid, root=root, role=role or None, first=first, last=last,
-                         line=None, basis=HISTORY_NOTE, kind='unknown', component=None, row=None,
-                         title=HISTORY_NOTE, parent=None, model=None)
-                self.sessions[sid] = e
-                prog = e['program']
-                slot = self._daily_life.get(prog)
-                if slot is None:
-                    self._daily_life[prog] = [trips or 0, tokens or 0, first, last]
-                else:
-                    slot[0] += trips or 0
-                    slot[1] += tokens or 0
-                    if first is not None:
-                        slot[2] = first if slot[2] is None else min(slot[2], first)
-                    if last is not None:
-                        slot[3] = last if slot[3] is None else max(slot[3], last)
+        # Sessions stay whole. Resolve a retired ownership root through the
+        # same current directory as its live suffix, not a frozen UI lane.
+        representatives = {(e['root'], e['role'] or ''): e for e in self.sessions.values()}
+        daily_tok = ('coalesce(input_uncached,0)+coalesce(cache_read,0)+coalesce(cache_write,0)'
+                     '+coalesce(output,0)+coalesce(reasoning,0)')
+        for root, role, first, last, trips, tokens in conn.execute(
+                f'SELECT program_root,seat_role,min(first_call),max(last_call),sum(calls),sum({daily_tok}) '
+                'FROM daily WHERE calls>0 GROUP BY program_root,seat_role'):
+            sid = 'daily:' + json.dumps([root, role], ensure_ascii=False, separators=(',', ':'))
+            original = representatives.get((root, role)) or representatives.get((root or None, role)) or self.unknown
+            e = dict(original)
+            e.update(id=sid, root=root, role=role or None, first=first, last=last,
+                     line=None, basis=HISTORY_NOTE, kind=lines.NOT_RECORDED, component=None, row=None,
+                     title=HISTORY_NOTE, parent=None, model=None)
+            self.sessions[sid] = e
+            prog = e['program']
+            slot = self._daily_life.get(prog)
+            if slot is None:
+                self._daily_life[prog] = [trips or 0, tokens or 0, first, last]
+            else:
+                slot[0] += trips or 0
+                slot[1] += tokens or 0
+                if first is not None:
+                    slot[2] = first if slot[2] is None else min(slot[2], first)
+                if last is not None:
+                    slot[3] = last if slot[3] is None else max(slot[3], last)
         self._life = {}
         self._life_done = set()
         self._life_all = False
         self._ghosts = None
-        self.marks = self._marks(conn) if 'quota_readings' in have else {}
+        self.marks = self._marks(conn)
         self.lanes = {e['program'] for e in self.sessions.values() if e['program'].startswith('lane:')}
 
     def entry(self, sid):
@@ -424,7 +449,6 @@ class Directory:
         """Exact lifetime totals from the daily-plus-detail seam; targeted per requested program when small."""
         if self._life_all:
             return self._life
-        has_view = 'usage_totals' in self.tables
         if programs is not None:
             missing = set(programs) - self._life_done
             if not missing:
@@ -439,30 +463,19 @@ class Directory:
                     sids.extend(self._ghosts)
                 found = {}
                 if sids:
-                    if has_view:
-                        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                               'FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
-                               'WHERE c.session_id IN (SELECT value FROM json_each(?)) '
-                               'AND (s.folded_through IS NULL OR c.timestamp>=s.folded_through) '
-                               'GROUP BY c.session_id')
-                    else:
-                        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                               'FROM calls c WHERE c.session_id IN (SELECT value FROM json_each(?)) '
-                               'GROUP BY c.session_id')
+                    sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+                           'FROM usage_totals c '
+                           'WHERE c.session_id IN (SELECT value FROM json_each(?)) AND c.folded=0 '
+                           'GROUP BY c.session_id')
                     self._merge_life_rows(found, conn.execute(sql, (json.dumps(sids),)))
                 self._merge_daily_life(found, missing)
                 self._life.update(found)
                 self._life_done.update(missing)
                 return self._life
         whole = {}
-        if has_view:
-            sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                   'FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
-                   'WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through '
-                   'GROUP BY c.session_id')
-        else:
-            sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                   'FROM calls c GROUP BY c.session_id')
+        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+               'FROM usage_totals c WHERE c.folded=0 '
+               'GROUP BY c.session_id')
         self._merge_life_rows(whole, conn.execute(sql))
         self._merge_daily_life(whole)
         self._life = whole
@@ -553,10 +566,9 @@ def _totals(acc, cost):
 class Fold:
     """Reads one window (or its whole pieces) and folds it by the request's dimensions."""
 
-    def __init__(self, conn, lib, directory, plan_, window, rates):
+    def __init__(self, conn, lib, directory, plan_, window):
         self.conn, self.lib, self.dir, self.plan = conn, lib, directory, plan_
         self.f, self.t = window
-        self.rates = rates
         self.spend = lib.usage.Spend
         self.rows, self.cells, self.columns = {}, {}, {}
         self.total = Acc(self.spend)
@@ -573,13 +585,13 @@ class Fold:
         self.call_filters = [d for d in self.filters if d not in self.session_filters]
         dims = list(dict.fromkeys(plan_['group'] + list(self.filters)))
         self.extras = [d for d in EXTRA_SQL if d in dims]
-        self.family = lib.posture.spend_family
+        self.family = _spend_family
 
     # ---- which sessions the request selects (the program choice and the filters that a session decides)
     def selects(self, e):
         if self.program_set is not None and e['program'] not in self.program_set:
             return False
-        if self.shape is not None and (self.dir.shapes.get(e['program']) or ('',))[0] != self.shape:
+        if self.shape is not None and self.dir.shapes.get(e['program']) != self.shape:
             return False
         for dim in self.session_filters:
             if self.value(dim, e, None, None)[0] not in self.filters[dim]:
@@ -592,7 +604,7 @@ class Fold:
         if dim == 'program':
             return e['program'], 'value'
         if dim == 'shape':
-            key = (e['shape'] or '~none') + ('+grown' if e['grown'] else '')
+            key = e['shape'] or '~none'
             return key, (MISSING if not e['shape'] else 'value')
         if dim == 'line':
             line, basis = e['line'], e['basis']
@@ -602,15 +614,12 @@ class Fold:
                 return '~unplaced' + SEP + (basis or 'not labelled'), MISSING
             if line == self.lib.lines.WHOLE:
                 return '~whole', 'whole'
-            if line == self.lib.lines.SEVERAL:
-                info.setdefault('~several', set()).add(e['serves'] or '')
-                return '~several', 'several'
             key = (e['root'] or '') + SEP + line
             if key not in info:
                 info[key] = {'root': e['root'], 'line': line, 'program': e['program'], 'basis': basis}
             return key, 'value'
         if dim == 'kind':
-            return e['kind'], (MISSING if e['kind'] == 'unknown' else 'value')
+            return e['kind'], (MISSING if e['kind'] in ('unknown', self.lib.lines.NOT_RECORDED) else 'value')
         if dim == 'component':
             if not self.dir.lines_ok:
                 return '~unlabelled', MISSING
@@ -668,7 +677,7 @@ class Fold:
             args['ids'] = json.dumps(sorted(ids))
         extras, n = self.extras, len(self.extras)
         base = 3 + n + (1 if pieces else 0)
-        group, rates, want = self.plan['group'], self.rates, self.plan['family']
+        group = self.plan['group']
         entry, selects, value, family_of = self.dir.entry, self.selects, self.value, self.family
         chosen = {}
         base_spend = collections.defaultdict(self.spend) if collect_base else None
@@ -690,9 +699,6 @@ class Fold:
                 continue
             bucket = min(max(int(row[0]), 0), count - 1)
             points = 0.0
-            if want == family and (rate := rates.get(family)):
-                basis = row[base + (USD if rate['basis'] == 'api_proxy_usd' else CREDITS)]
-                points = (basis or 0.0) * rate['points_per_unit']
             key, tag = value(group[0], e, extra, family)
             acc = self.rows.get(key)
             if acc is None:
@@ -768,14 +774,11 @@ class Labels:
         if dim == 'program':
             shape = self.dir.shapes.get(key)
             out.update(label=self.program(key), detail=None if key.startswith('lane:') else key,
-                       shape=shape[0] if shape else None, grown=bool(shape and shape[1] and shape[0] == 'full'))
+                       shape=shape, grown=False)
         elif dim == 'shape':
-            name = key.replace('+grown', '')
             out['label'] = {'~none': 'not labelled', 'quick': 'quick programs', 'full': 'full programs',
                             'job': 'Manager jobs', 'manager': 'Manager conversations', 'session': 'one-session programs',
-                            'lane': 'lanes', 'unattributed': 'unattributed', 'none': 'no program'}.get(name, name)
-            if key.endswith('+grown'):
-                out.update(label='full programs · ⇧ grown from quick', detail='launched quick, past both bounds')
+                            'lane': 'lanes', 'unattributed': 'unattributed', 'none': 'no program'}.get(key, key)
         elif dim == 'line':
             if key == '~unlabelled':
                 out.update(label='not labelled', detail=self.dir.lines_note)
@@ -785,10 +788,6 @@ class Labels:
                                                                                           'helper of unplaced work'))
             elif key == '~whole':
                 out.update(label='program-wide', detail='Conductors and pre-pass bases: they serve the whole program')
-            elif key == '~several':
-                served = sorted(s for s in (info or ()) if s)
-                out.update(label='several units', detail=('serves ' + ' · '.join(served[:6]) + (' …' if len(served) > 6 else ''))
-                           if served else 'serves several declared units')
             elif info:
                 one = info['line'] == info['root']
                 out.update(label=self.root(info['root']) if one else info['line'],
@@ -803,12 +802,12 @@ class Labels:
                 out.update(label='(unnamed)', detail=key.split(SEP, 1)[1] + ' work whose title names no component')
             elif info:
                 line = info['line']
-                where = {None: 'unplaced', self.lib.lines.WHOLE: 'program-wide', self.lib.lines.SEVERAL: 'several units',
+                where = {None: 'unplaced', self.lib.lines.WHOLE: 'program-wide',
                          info['root']: None}.get(line, line)
                 out.update(label=info['component'], program=info['program'],
                            detail=' · '.join(x for x in (info['kind'], where, self.root(info['root'])) if x))
         elif dim == 'row':
-            out.update(label='no row' if key == '~none' else key, detail=self.lib.rows.get(key))
+            out.update(label='no row' if key == '~none' else key, detail=None)
         elif dim == 'role':
             out['label'] = key
         elif dim == 'session':
@@ -833,57 +832,25 @@ class Labels:
 
 # ------------------------------------------------------------------------------------------------ one answer
 
-class Cache:
-    """What stays true while the ledger's newest build stands: the directory, each window's base and each rate."""
+class RequestWork:
+    """Intermediate aggregates for one request only; no public entry accepts a retained work object."""
 
     def __init__(self):
-        self.asof = object()
         self.directory = None
-        self.bases, self.rates = collections.OrderedDict(), {}
+        self.bases = collections.OrderedDict()
         self.burns = collections.OrderedDict()           # (origin, end, window end, cell, step) → the grid's subscription burn
-        self.names, self.names_at = {}, 0.0
-        self.cards = None                                # reused ProgramCards instance for title fallbacks
-
-    def turn(self, asof):
-        if asof != self.asof:
-            self.asof, self.directory = asof, None
-            self.bases.clear()
-            self.rates.clear()
-            self.burns.clear()
-
-
-def _retention_key(conn):
-    """Derive cache identity from the sole fold marks, not a second progress record."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='daily' AND type='table'").fetchone():
-        return ()
-    return tuple(conn.execute(
-        "SELECT count(*),coalesce(sum(folded_call_count),0),coalesce(sum(folded_through),0) "
-        "FROM sessions WHERE folded_through IS NOT NULL").fetchone())
-
 
 def _newest_call(conn):
-    """Newest round-trip timestamp across the daily-plus-detail seam via O(log N) index lookup."""
-    has_view = conn.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='usage_totals'").fetchone()
-    if has_view:
-        live = conn.execute(
-            'SELECT c.timestamp FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
-            'WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through '
-            'ORDER BY c.timestamp DESC LIMIT 1'
-        ).fetchone()
-        daily = (conn.execute('SELECT max(last_call) FROM daily WHERE calls>0').fetchone()
-                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily'").fetchone() else None)
-        candidates = [row[0] for row in (live, daily) if row and row[0] is not None]
-        return max(candidates) if candidates else None
-    row = conn.execute('SELECT max(timestamp) FROM calls').fetchone()
-    return row[0] if row else None
+    """The ledger owner's newest round trip, through its one daily-plus-detail totals view."""
+    row = conn.execute('SELECT max(last_call) FROM usage_totals').fetchone()
+    return row[0]
 
 
 def _frontier(conn):
     """(asOf, how it is known, the build's completion, the newest round trip): the ledger's edge."""
     newest = _newest_call(conn)
-    have = conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone()
     row = conn.execute('SELECT until, completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL '
-                       'ORDER BY until DESC LIMIT 1').fetchone() if have else None
+                       'ORDER BY until DESC LIMIT 1').fetchone()
     if row:
         return row[0], 'build', row[1], newest
     return newest, 'newest round trip (no completed build recorded)', None, newest
@@ -893,8 +860,6 @@ def _pace(conn):
     """Seconds from one build's end to the next, measured: the median gap between the newest PACE_BUILDS completions.
     None with fewer than three (nothing to measure). What the ledger did, not what its timer is set to: a page that
     follows the ledger expects the next build this long after the last one."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone():
-        return None
     ends = sorted(row[0] for row in conn.execute(
         'SELECT completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL ORDER BY until DESC LIMIT ?',
         (PACE_BUILDS,)))
@@ -911,7 +876,7 @@ def _base(conn, lib, directory, f, t):
             f'sum(c.unpriced_calls), sum({TOKENS}) FROM {totals_source(conn)} c '
             'WHERE c.timestamp >= ? AND c.timestamp < ? GROUP BY c.session_id, c.provider', (f, t)):
         row = {'calls': trips, 'unpriced_calls': unpriced or 0, 'api_proxy_usd': usd, 'glm_credits': credits}
-        spend[lib.posture.spend_family(provider, split_other=True)].add(row)
+        spend[_spend_family(provider, split_other=True)].add(row)
         slot = programs.setdefault(directory.entry(sid)['program'], [0, 0, set()])
         slot[0] += trips
         slot[1] += tok or 0
@@ -920,75 +885,61 @@ def _base(conn, lib, directory, f, t):
     return {'spend': spend, 'programs': programs, 'tokens': tokens}
 
 
-def _fast_program_names(conn, handles, cache):
-    """Same title precedence as oc_view_usage.program_names (roots -> card -> history -> ledger programs),
-    without invoking program_index() -> program_cards.pauses() -> meta.overview() or uncached NTFS card scans."""
-    import oc_view_find
+def _fast_program_kinds(handles):
+    """Program kinds ('quick' or 'full') strictly from Room.program_kind at the request; absent reads None."""
+    kinds = {}
+    if not handles or not default_path().exists():
+        return kinds
+    with Store.reader() as store:
+        room = Room.over(store)
+        for handle in sorted(handles):
+            answer = room.program_kind(handle)
+            if answer.get('ok'):
+                kind = (answer.get('data') or {}).get('kind')
+                if isinstance(kind, str) and kind.strip():
+                    kinds[handle] = kind.strip()
+            else:
+                code = (answer.get('error') or {}).get('code') if isinstance(answer.get('error'), dict) else None
+                if code not in ('no_program', 'not_recorded', 'not_found', 'unknown_coverage'):
+                    raise RuntimeError(f'Room.program_kind({handle}): {answer.get("error")}')
+    return kinds
+
+
+def _fast_program_names(handles):
+    """Program titles from Room's own program rows at the request: one PK read each, no card, index or history ladder.
+
+    The title is Room's recorded `programs.title`, passed through as it is recorded (the engine's own name, never a
+    cleaned-up or derived one). A machine with no engine store yet has no recorded program titles: the handles read
+    not known rather than the numbers failing over a display-only fact. A store that exists but cannot be read is a
+    loud error."""
     from oc_running import program_handle
-    from program_cards import core_of, program_title
-    from app_room_hub import get_hub
 
     def words(title, handle):
-        name = program_title(str(title or ''))
-        if (name.casefold() in {'(untitled)', 'untitled', 'name unavailable', 'title unavailable'}
+        name = ' '.join(str(title or '').split())
+        if (not name or name.casefold() in {'(untitled)', 'untitled', 'name unavailable', 'title unavailable'}
                 or program_handle(name) == handle or name.startswith(('job:', 'session:', 'manager:'))):
             return ''
-        return ' '.join(name.split())
+        return name
 
-    names = {key: words(name, key) for raw, name in conn.execute('SELECT id, name FROM programs')
-             if (key := program_handle(raw) or raw) in handles}
-    cores = {}
-    for handle in handles:
-        try:
-            cores[core_of(handle)] = handle
-        except ValueError:
-            continue
-    if cores:
-        roots = oc_view_find.cached_roots()
-        need_card = []
-        for core, handle in cores.items():
-            title = (roots.get(core) or {}).get('title')
-            if title:
-                if name := words(title, handle):
-                    names[handle] = name
+    names = {}
+    if not default_path().exists():
+        return names
+    with Store.reader() as store:
+        room = Room.over(store)
+        for handle in handles:
+            answer = room.program(handle, live=False)
+            if not answer.get('ok'):
                 continue
-            need_card.append(core)
-        need_history = []
-        if need_card:
-            program_names = get_hub().snapshot().program_names
-            for core in need_card:
-                title = program_names.get(core)
-                if title:
-                    if name := words(title, cores[core]):
-                        names[cores[core]] = name
-                    continue
-                need_history.append(core)
-        if need_history:
-            history, _ = oc_view_find.read_history()
-            for core in need_history:
-                title = (history.get(core) or {}).get('title')
-                if title:
-                    if name := words(title, cores[core]):
-                        names[cores[core]] = name
+            title = (answer.get('data') or {}).get('title')
+            if title and (name := words(title, handle)):
+                names[handle] = name
+    return names
+
+
+def _names(handles):
+    """Program titles from Room per request; a handle Room does not name reads 'Title unavailable'."""
+    names = _fast_program_names(handles)
     return {handle: names.get(handle) or 'Title unavailable' for handle in handles}
-
-
-def _names(conn, lib, cache, handles, clock, refresh):
-    """Program titles from the boom's saved index (program_names), kept NAMES_SECONDS; a failed read keeps handles."""
-    if refresh or clock() - cache.names_at > NAMES_SECONDS:
-        cache.names, cache.names_at = {}, clock()
-    missing = {h for h in handles if h not in cache.names}
-    if missing:
-        try:
-            fn = getattr(lib.usage, 'program_names', None)
-            if getattr(fn, '__module__', None) == 'oc_view_usage' and getattr(fn, '__qualname__', None) == 'program_names':
-                cache.names.update(_fast_program_names(conn, missing, cache))
-            else:
-                cache.names.update(fn(conn, missing))
-        except Exception:  # noqa: BLE001 — a title index that cannot be read never fails the numbers
-            for handle in missing:
-                cache.names.setdefault(handle, None)
-    return cache.names
 
 
 def _split(cells, keep_series, kept, with_points, label):
@@ -1071,6 +1022,7 @@ BURN_CELLS = ((8 * 86400, 900), (45 * 86400, 3600), (None, 21600))   # a grid sp
 BURN_STEP = 60               # calls and readings meet at one-minute steps (five-minute steps would save a month's read 8% and
                              # call a fast meter's movement "outside" when both of its readings fall in one step)
 BURN_OVER = 100.0            # a window that lands over this runs out before its reset
+BURN_COLD = 70.0             # display-only chart colour band for an under-used window (never state)
 BURN_KEPT = 8                # burns kept while a build stands (one per grid; an earlier view also keeps the edge's, for `now`)
 BURN_GONE = 86400            # a window read this much less recently than its account's freshest one is no longer reported
 READINGS_OK = ('ok', 'manual')            # a reading that was read; stale, auth_needed, refresh_triggered … were not
@@ -1080,14 +1032,11 @@ ENROLLED = 'enrolled'                     # an account origin: the label is a lo
 
 def _burn_meters(conn, lib, lo, hi):
     """Every window and balance with a reading in [lo, hi]: what it is and its readings that were read, oldest first.
-    What a reading is — its meter kind, window kind, parent window, rollup and budget period — comes from the v6 typed
-    columns; a row written before them (or by an older fixture) is classified once by usage_db_store. No window name is
-    ever sliced. The description is the newest normalized reading's, else the newest reading's."""
-    _allocator_providers, usage_db_store = _scripts_modules()
+    What a reading is — its meter kind, window kind, parent window, rollup and budget period — comes from the v7 typed
+    columns. No window name is ever sliced. The description is the newest normalized reading's, else the newest
+    reading's."""
     typed = ('meter_kind', 'window_kind', 'parent_window', 'rollup_kind', 'window_scope_model', 'budget_period_kind')
-    columns = {row[1] for row in conn.execute('PRAGMA table_info(quota_readings)')}
-    has_typed = all(name in columns for name in typed)
-    extra = (', ' + ', '.join(typed)) if has_typed else ''
+    extra = ', ' + ', '.join(typed)
     meters = []
     marks = ', '.join('?' * len(READINGS_OK))
     for provider, account, window, newest in conn.execute(
@@ -1107,13 +1056,7 @@ def _burn_meters(conn, lib, lo, hi):
         except ValueError:
             raw = {}
         raw = raw if isinstance(raw, dict) else {}
-        if has_typed and row[3] is not None:
-            meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind = row[3:9]
-        else:   # a pre-v6 database, or a row a build wrote before the typed columns: the store classifies it once
-            stored = usage_db_store.classify_quota_window(provider, window, raw)
-            meter_kind, window_kind, parent_window = stored['meter_kind'], stored['window_kind'], stored['parent_window']
-            rollup_kind, window_scope_model = stored['rollup_kind'], stored['window_scope_model']
-            budget_period_kind = stored['budget_period_kind']
+        meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind = row[3:9]
         balance = meter_kind == 'balance'
         what = raw.get('balance' if balance else 'window')
         what, who = what if isinstance(what, dict) else {}, raw.get('account') if isinstance(raw.get('account'), dict) else {}
@@ -1133,7 +1076,7 @@ def _burn_meters(conn, lib, lo, hi):
             'rank': (normalized, newest), 'label': what.get('label') or str(window), 'kind': what.get('kind'),
             'model': model, 'scope': what.get('scope'), 'window_kind': window_kind, 'parent_window': parent_window,
             'rollup_kind': rollup_kind, 'budget_period_kind': budget_period_kind,
-            'seconds': seconds or (lib.posture.period_hours(str(window)) or 0) * 3600 or None,
+            'seconds': seconds or (_period_hours(str(window)) or 0) * 3600 or None,
             'unit': row[1] or what.get('unit'), 'limit': row[2], 'resolution': what.get('percent_resolution'),
             'estimated': bool(raw.get('estimated')), 'origin': who.get('origin'), 'plan': who.get('plan'),
             'sources': [p for p in (data.get('opencode_providers') or []) if isinstance(p, str)]})
@@ -1254,10 +1197,31 @@ def _burn_since(conn, lib, families, before):
     return out
 
 
-def _burn_spread(points, steps, values, trips, grid, resolution, segments):
-    """One window's burn, the meter's own movement placed in time: (periods, facts). Inside one reset period (segments:
-    usage_db_quota._segments), between two readings that differ the movement is shared over this window's calls in between
-    by their value, each at its start step; with no call in between it is spread evenly and counted outside the ledger.
+def _burn_period_runs(points):
+    """Group ordered (observed_at, value, resets_at) readings by whole-second recorded resets_at (round).
+
+    Readings with resets_at None (cash balances) stay in one run with no inferred reset.
+    Tolerated: two readings whose stored resets_at straddle a half second can split one period in the chart.
+    """
+    runs = []
+    last_key = None
+    for point in points:
+        key = None if point[2] is None else round(point[2])
+        if not runs or key != last_key:
+            runs.append([point])
+            last_key = key
+        else:
+            runs[-1].append(point)
+    return runs
+
+
+def _burn_spread(points, steps, values, trips, grid, resolution, segments, *, is_balance=False):
+    """One window's burn, the meter's own movement placed in time: (periods, facts). Inside one reset period (grouped
+    by `segments`, i.e. equal round(resets_at) for timed windows; one unsplit run for cash balances whose resets_at is
+    None), between two readings that differ the movement is shared over this window's calls in between by their value,
+    each at its start step; with no call in between it is spread evenly and counted outside the ledger. For a cash
+    balance (`is_balance=True`, values stored as -remaining), a decrease in remaining is spend and an increase is
+    recorded in `topUps` while advancing the anchor (never counted as spend, never dropped, no inferred reset).
     Calls since the newest movement are provisional: their value at the rate of the span's last day (points moved by
     value), never more than one meter step in all; without a rate (under three steps moved in that day) they get no
     number and are counted as pending. A period's cells are {cell: [metered, provisional, outside]} and add up to the
@@ -1267,7 +1231,7 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
     prefix = [0.0]
     for value in values:
         prefix.append(prefix[-1] + value)
-    periods, smallest, moves, k_points, k_value = [], resolution or None, 0, 0.0, 0.0
+    periods, smallest, moves, k_points, k_value, top_ups = [], resolution or None, 0, 0.0, 0.0, []
     rate = pending = None
     parts = segments(points)
     for number, segment in enumerate(parts):
@@ -1281,6 +1245,10 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
         anchor = segment[0]
         for point in segment[1:]:
             delta = point[1] - anchor[1]
+            if is_balance and delta < -1e-9:
+                top_ups.append({'at': point[0], 'amount': round(-delta, 5), 'remaining': -point[1]})
+                anchor = point
+                continue
             if delta <= 1e-9:
                 continue
             a = max(int(anchor[0] // step) + 1, lo)
@@ -1316,7 +1284,7 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
                     pending = {'trips': int(sum(trips[i0:])), 'value': round(tail, 4)}
         periods.append({'from': segment[0][0], 'usedAtStart': segment[0][1], 'resetsAt': segment[-1][2],
                         'cells': [[index] + [round(v, 5) for v in slot] for index, slot in sorted(cells.items())]})
-    return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves}
+    return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves, 'topUps': top_ups}
 
 
 def _burn_newest(conn, provider, labels, window, edge, *, is_balance=False):
@@ -1357,7 +1325,7 @@ def _now_of(pill, edge, stale_after, found=None):
     return out
 
 
-def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
+def _burn_now(conn, lib, cache, pills, sources, hi, asof):
     """Gives every pill its `now`: its subscription's meter at the ledger's edge (asof), the same whatever window the view
     shows, for the line under the pill: its windows (or cash balance) as read in the day before the edge, else `since`,
     when a meter of it was last read. A view that ends at the edge has it in its own newest readings. An earlier view
@@ -1366,13 +1334,13 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
     its own windows' newest readings that were read, looked up to the edge (`sources`: (pill key, window id) → (provider,
     labels, window)). A family with no meter in the view that is read at the edge under pills this view does not have
     (each login its own) gets `split`, their names. Never a reading after the edge, never a write."""
-    stale_after, metered = lib.posture.STALE_AFTER, 'quota_readings' in tables
+    stale_after = READING_STALE_AFTER
     if asof is None or hi >= asof:
         for pill in pills:
             pill['now'] = _now_of(pill, hi, stale_after)
         return
     cell = BURN_CELLS[0][1]
-    edge = _burn(conn, lib, cache, tables, (asof - cell, cell, 1), asof, asof)['pills']
+    edge = _burn(conn, lib, cache, (asof - cell, cell, 1), asof, asof)['pills']
     by_key, read = {p['key']: p for p in edge}, lambda p: 'windows' in p['now'] or 'balance' in p['now']  # noqa: E731
     for pill in pills:
         who = (pill['family'], pill['account'], (pill['model'] or '').lower())
@@ -1382,23 +1350,23 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
         elif pill['windows'] or pill.get('balance'):             # not read in the edge's day: when it last was
             found = {name: _burn_newest(conn, provider, labels, window, asof, is_balance=is_balance)
                      for (key, name), (provider, labels, window, is_balance) in sources.items()
-                     if key == pill['key']} if metered else {}
+                     if key == pill['key']}
             pill['now'] = _now_of(pill, asof, stale_after, found)
         elif twin is not None:                                   # calls and no meter, then and now
             pill['now'] = twin['now']
         else:
             others = [p['name'] for p in edge if p['family'] == pill['family'] and read(p)]
             pill['now'] = {'split': others} if others else {
-                'since': _burn_since(conn, lib, {pill['family']}, asof).get(pill['family']) if metered else None}
+                'since': _burn_since(conn, lib, {pill['family']}, asof).get(pill['family'])}
 
 
 # @beacon[
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v6 typed columns (an untyped pre-v6 row classified once by usage_db_store.classify_quota_window, never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
+#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v7 typed columns (never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; timed periods grouped strictly by equal round(resets_at) in _burn_period_runs with zero gap/drop/tolerance heuristics — Tolerated: two readings whose stored resets_at straddle a half second can split one period in the chart — and cash balances with resets_at None computed over one unsplit run where decreases are spend and increases record explicit topUps without inferred resets; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in RequestWork.burns for the request.,
 # ]
-def _burn(conn, lib, cache, tables, grid, t, asof):
+def _burn(conn, lib, cache, grid, t, asof):
     """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
     t0, _size, _count = grid
     off = _offset(t)
@@ -1411,13 +1379,13 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
     if kept is not None:
         cache.burns.move_to_end(key)
         return kept
-    posture, families = lib.posture, _family_names()
+    families = _family_names()
     allocator_providers, _store = _scripts_modules()
     fam_display = allocator_providers.subscription_family_display()
     family_order = tuple(fam_display)
     account_order = allocator_providers.account_display_order()
     count = max(lead + 1, math.ceil((t - origin) / cell))
-    meters = _burn_meters(conn, lib, origin, hi) if 'quota_readings' in tables else []
+    meters = _burn_meters(conn, lib, origin, hi)
     accounts, merged, skipped = _burn_accounts(lib, meters)
     feeders = collections.defaultdict(list)                          # call provider → the accounts its calls may burn
     for acct in accounts:
@@ -1439,7 +1407,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         seen, index = at >= view_step, (at * step - origin) // cell
         fed = feeders.get(provider)
         if not fed:
-            family = posture.spend_family(provider, split_other=True)
+            family = _spend_family(provider, split_other=True)
             slot = loose.setdefault(family, {'trips': 0, 'unpriced': 0, 'usd': {}})
         elif len(fed) == 1 and fed[0]['origin'] != ENROLLED:         # one subscription on this provider: its calls, whatever their label
             slot = fed[0]
@@ -1467,18 +1435,23 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
                     mine[1] += credits
                     mine[2] += cost
                     mine[3] += trips
-    stale_after = posture.STALE_AFTER
+    stale_after = READING_STALE_AFTER
     shape = (step, cell, origin, lo_step, hi_step, hi)
     several = collections.Counter(acct['family'] for acct in accounts)
 
     def window(acct, w, column):
         series = acct['series'][w['model'].lower() if w['model'] else None]
         steps = sorted(at for at, v in series.items() if v[column] > 0)
+        is_balance = bool(w['balance'])
         periods, facts = _burn_spread(w['points'], steps, [series[at][column] for at in steps], [series[at][3] for at in steps],
-                                      shape, w['resolution'] if type(w['resolution']) in (int, float) else None, lib.quota._segments)
-        return w['points'][-1], {
+                                      shape, w['resolution'] if type(w['resolution']) in (int, float) else None, _burn_period_runs,
+                                      is_balance=is_balance)
+        body = {
             'step': facts['step'], 'rate': None if facts['rate'] is None else {'pointsPerUnit': facts['rate'], 'unit': 'credits' if column == 1 else 'usd'},
             'pending': facts['pending'], 'periods': periods}
+        if is_balance:
+            body['topUps'] = facts['topUps']
+        return w['points'][-1], body
 
     def cells(usd):
         return [[index, round(value, 4)] for index, value in sorted(usd.items())]
@@ -1523,7 +1496,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
             if pill['windows'] or pill.get('balance'):
                 pills.append(pill)
     if loose:
-        since = _burn_since(conn, lib, set(loose), origin) if 'quota_readings' in tables else {}
+        since = _burn_since(conn, lib, set(loose), origin)
         for family, slot in loose.items():
             pills.append({'key': family, 'family': family, 'account': None, 'labels': [], 'model': None, 'plan': None,
                           'name': (fam_display.get(family) or {}).get('short_name') or families.get(family)
@@ -1537,9 +1510,9 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
                 account_order.index(account) if account in account_order else len(account_order), account,
                 pill['model'] or '')
     pills.sort(key=place)
-    _burn_now(conn, lib, cache, tables, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
+    _burn_now(conn, lib, cache, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
     burn = {'asOf': hi, 'edge': hi if asof is None else asof, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
-            'over': BURN_OVER, 'cold': lib.quota.STATE_COLD_BELOW, 'staleAfter': stale_after, 'pills': pills,
+            'over': BURN_OVER, 'cold': BURN_COLD, 'staleAfter': stale_after, 'pills': pills,
             'unmatched': [{'provider': provider, 'account': label, 'trips': trips, 'usd': round(usd, 4)}
                           for (provider, label), (trips, usd) in sorted(unmatched.items(), key=lambda kv: (-kv[1][0], kv[0]))],
             'merged': merged, 'skipped': skipped}
@@ -1706,36 +1679,17 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
     }
 
 
-def _rates_for(conn, lib, cache, t, families):
-    """Cache point_rates per window end `t` across family subsets so one build reads logins once."""
-    if not families:
-        return {}
-    entry = cache.rates.get(t)
-    if entry is not None and families <= entry[0]:
-        return {f: entry[1][f] for f in families if f in entry[1]}
-    fn = lib.usage.point_rates
-    is_default = getattr(fn, '__module__', None) == 'oc_view_usage' and getattr(fn, '__qualname__', None) == 'point_rates'
-    prev_asked = entry[0] if entry is not None else frozenset()
-    allocator_providers, _store = _scripts_modules()
-    ask_families = families | prev_asked | (set(allocator_providers.subscription_family_display()) if is_default else set())
-    got = fn(conn, t, ask_families)
-    cache.rates[t] = (frozenset(ask_families), got)
-    return {f: got[f] for f in families if f in got}
-
-
 # @beacon[
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
-#   comment=One read-only Tokens answer through the shared daily-plus-detail totals seam. Reuses supplied frontier/retention, fuses unfiltered window base+fold into one pass, caches point_rates per window end across family subsets, targets Directory.life to window programs, and resolves titles without meta.overview. Lifetime totals stay exact without adding any store or writer.,
+#   comment=One request-scoped Tokens answer directly over the v7 usage ledger (usage_db_store v7, usage_db_lines l2, 2-arg oc_view_usage._program, 1-arg _project, Room titles/kinds per request); intermediate window aggregates never survive the request and no v6 shim, point conversion rate lookup, or schema probe exists here.,
 # ]
-def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None, retention=None):
+def compute(conn, plan_, lib=None, clock=time.time, *, frontier=None):
     """One read-only answer, with exact lifetime totals and visibly coarse retired detail."""
     lib = lib or _Lib()
-    cache = cache if cache is not None else Cache()
+    cache = RequestWork()
     asof, source, built, newest = frontier if frontier is not None else _frontier(conn)
-    ret = retention if retention is not None else _retention_key(conn)
-    cache.turn((asof, ret))
     if cache.directory is None:
         cache.directory = Directory(conn, lib, asof)
     directory = cache.directory
@@ -1763,27 +1717,25 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
         size, adjusted = choose_bucket(t - f, plan_['bucket'])
         t0 = math.floor((f + off) / size) * size - off
         count = max(1, math.ceil((t - t0) / size))
-        fold = Fold(conn, lib, directory, plan_, (f, t), {}).run((t0, size, count, f), collect_base=True)
+        fold = Fold(conn, lib, directory, plan_, (f, t)).run((t0, size, count, f), collect_base=True)
         base = cache.bases[base_key] = fold.collected_base
         while len(cache.bases) > 24:
             cache.bases.popitem(last=False)
-        rates = _rates_for(conn, lib, cache, t, set(base['spend']))
     else:
         if base is None:
             base = cache.bases[base_key] = _base(conn, lib, directory, f, t)
             while len(cache.bases) > 24:
                 cache.bases.popitem(last=False)
-        rates = _rates_for(conn, lib, cache, t, set(base['spend']))
-        fold = Fold(conn, lib, directory, plan_, (f, t), rates)
+        fold = Fold(conn, lib, directory, plan_, (f, t))
         if isinstance(plan_['programs'], list) and t - f > 3 * 86400:
             narrow = {sid for sid, e in directory.sessions.items() if e['program'] in fold.program_set}
         if plan_['mode'] == 'pieces':
-            probe = Fold(conn, lib, directory, plan_, (f, t), rates).run((f, max(t - f, 1.0), 1, f), ids=narrow, charts=False)
+            probe = Fold(conn, lib, directory, plan_, (f, t)).run((f, max(t - f, 1.0), 1, f), ids=narrow, charts=False)
             seeds, touched, members = set(probe.session_tokens), set(), set()
-            whole, several = lib.lines.WHOLE, lib.lines.SEVERAL
+            whole = lib.lines.WHOLE
             for sid in seeds:
                 e = directory.entry(sid)
-                if e['root'] is not None and e['line'] not in (None, whole, several):
+                if e['root'] is not None and e['line'] not in (None, whole):
                     touched.add((e['root'], e['line']))
                 else:
                     members.add(sid)
@@ -1804,14 +1756,14 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
             fold.run((t0, size, count, extent), pieces=True, ids=members)
         else:
             fold.run((t0, size, count, f), ids=narrow)
-    project = lambda spend: lib.usage._project(spend, rates)  # noqa: E731
+    project = lib.usage._project
 
     tags, ptags = fold.infos.get('~tags', {}), fold.infos.get('~ptags', {})
     handles = {key for key in set(base['programs']) | {e['program'] for e in (directory.entry(s) for s in fold.session_tokens)}
                if not key.startswith('lane:')}
     handles |= {info['root'] for dim in ('line', 'component') for info in fold.infos[dim].values()
                 if isinstance(info, dict) and str(info.get('root') or '').startswith('[ap:')}
-    names = _names(conn, lib, cache, handles, clock, plan_['refresh'])
+    names = _names(handles)
     labels = Labels(lib, directory, names, fold)
     with_points = plan_['measure'] == 'points'
     costs = {key: project(acc.spend) for key, acc in fold.rows.items()}
@@ -1833,9 +1785,9 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
             series.append({**labels.of(group[0], key, tags[key]), 'values': _dense(acc, count, with_points)})
         else:
             _merge(rest_series, acc)
-    folded_rows, folded_series = len(order) - len(keep_rows), len(order) - len(keep_series)
-    if folded_rows:
-        rows.append({'key': '~other', 'tag': OTHER, 'label': f'other ({folded_rows:,} more)', 'detail': None,
+    other_row_count, folded_series = len(order) - len(keep_rows), len(order) - len(keep_series)
+    if other_row_count:
+        rows.append({'key': '~other', 'tag': OTHER, 'label': f'other ({other_row_count:,} more)', 'detail': None,
                      **_totals(rest_rows, project(rest_rows.spend)), 'before': None})
     if folded_series:
         series.append({'key': '~other', 'tag': OTHER, 'label': f'other ({folded_series:,} more)', 'detail': None,
@@ -1874,8 +1826,7 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
     for key, (trips, tokens, sids) in sorted(base['programs'].items(), key=lambda kv: -kv[1][1]):
         shape, whole = directory.shapes.get(key), life.get(key) or [0, 0, None, None]
         program_rows.append({'key': key, 'label': labels.program(key), 'lane': key.startswith('lane:'),
-                             'shape': shape[0] if shape else None,
-                             'grown': bool(shape and shape[1] and shape[0] == 'full'), 'trips': trips, 'tokens': tokens,
+                             'shape': shape, 'grown': False, 'trips': trips, 'tokens': tokens,
                              'sessions': len(sids), 'life': {'trips': whole[0], 'tokens': whole[1], 'first': whole[2],
                                                              'last': whole[3]}})
     window_cost = project(base['spend'])
@@ -1891,13 +1842,13 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
         'bucket': {'seconds': size, 'count': count, 't0': t0, 'auto': not plan_['bucket'], 'adjusted': adjusted,
                    'asked': plan_['bucket'] or None},
         'request': {k: plan_[k] for k in ('programs', 'group', 'filters', 'measure', 'family', 'top', 'mode', 'hist', 'lines')},
-        'groupBy': group, 'rows': rows, 'rowsFolded': folded_rows, 'series': series, 'seriesFolded': folded_series,
+        'groupBy': group, 'rows': rows, 'rowsFolded': other_row_count, 'series': series, 'seriesFolded': folded_series,
         'pivot': pivot, 'totals': total,
         'before': {'trips': fold.total.pre[0], 'tokens': fold.total.pre[1]} if pieces is not None else None,
         'windowTotals': {'trips': window_cost['total']['calls'], 'tokens': base['tokens'], 'cost': window_cost,
                          'outsideSelection': window_cost['total']['calls'] - (pieces['windowTrips'] if pieces else total['trips'])},
-        'rates': rates, 'calibration': {'from': t - lib.posture.SPEND_WINDOW, 'to': t},
-        'pointsUnchecked': bool(rates) and (directory.marks.get('firstMeterReading') or 0) > f,
+        'rates': {}, 'calibration': {'from': t - SPEND_WINDOW, 'to': t},
+        'pointsUnchecked': False,
         'inFlight': in_flight[:count], 'flags': [list(kv) for kv in sorted(fold.flags.items())], 'peaks': peaks,
         'peakSessions': peak_sessions,
         'programs': program_rows, 'forkliftSessions': directory.attached, 'marks': directory.marks,
@@ -1905,12 +1856,12 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
     }
     single = plan_['programs'][0] if isinstance(plan_['programs'], list) and len(plan_['programs']) == 1 else None
     if plan_['lines'] and single and not single.startswith('lane:'):
-        answer['lines'] = _lines(conn, lib, directory, labels, single, (f, t), (t0, size, count), rates)
+        answer['lines'] = _lines(conn, lib, directory, labels, single, (f, t), (t0, size, count))
     if plan_['hist']:
         answer['hist'] = _hist(conn, directory, fold, plan_, (f, t), pieces is not None and members, narrow)
     if plan_['burn']:                                    # only when asked: an answer without it is as it always was
-        answer['burn'] = _burn(conn, lib, cache, directory.tables, (t0, size, count), t, asof)
-    if 'daily' in directory.tables and conn.execute(
+        answer['burn'] = _burn(conn, lib, cache, (t0, size, count), t, asof)
+    if conn.execute(
             'SELECT 1 FROM daily WHERE calls>0 AND day<? AND (day>=? OR ?) LIMIT 1',
             (t, f, plan_['mode'] == 'pieces')).fetchone():
         # The existing browser renders unavailable/linesNote as a nonblocking
@@ -1922,15 +1873,19 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
 
 # ------------------------------------------------------------------------------------------------ one program's lines
 
-def _lines(conn, lib, directory, labels, program, window, grid, rates):
+def _lines(conn, lib, directory, labels, program, window, grid):
     """The swimlanes of one program: usage_db_lines.coverage's lines and components (its numbers, unchanged), with each
     session's own first and last round trip, what fell in the window, and tokens per bucket for the component's bar."""
     if not directory.lines_ok:
         return {'program': program, 'available': False, 'note': directory.lines_note, 'lanes': []}
-    cov = lib.lines.coverage(conn, program)
+    if default_path().exists():
+        with Store.reader() as store:
+            cov = lib.lines.coverage(conn, program, room=Room.over(store))
+    else:
+        cov = lib.lines.coverage(conn, program)
     f, t = window
     t0, size, count = grid
-    whole, several = lib.lines.WHOLE, lib.lines.SEVERAL
+    whole = lib.lines.WHOLE
     life = {}
     ids = json.dumps([sid for sid, e in directory.sessions.items() if e['root'] == program])
     for sid, trips, first, last, tokens, usd in conn.execute(
@@ -1952,14 +1907,14 @@ def _lines(conn, lib, directory, labels, program, window, grid, rates):
         slot['trips'] += trips
         slot['tokens'] += tokens or 0
         slot['buckets'][bucket] = slot['buckets'].get(bucket, 0) + (tokens or 0)
-        slot['spend'][lib.posture.spend_family(provider, split_other=True)].add(
+        slot['spend'][_spend_family(provider, split_other=True)].add(
             {'calls': trips, 'unpriced_calls': unpriced or 0, 'api_proxy_usd': usd, 'glm_credits': credits})
     members = collections.defaultdict(list)
     for sid, e in directory.sessions.items():
         if e['root'] == program and sid in life:
             members[e['line'], e['kind'], e['component']].append(sid)
     lanes = []
-    rank = lambda line: 0 if line == whole else 2 if line == several else 3 if line is None else 1  # noqa: E731
+    rank = lambda line: 0 if line == whole else 2 if line is None else 1  # noqa: E731
     for entry in sorted(cov.get('lines', []), key=lambda x: (rank(x['line']), x['first_at'] or 0)):
         line = entry['line']
         parts = []
@@ -1987,12 +1942,12 @@ def _lines(conn, lib, directory, labels, program, window, grid, rates):
                           'tokens': part['tokens'], 'first': part['first_at'], 'last': part['last_at'],
                           'trips': sum(r['trips'] for r in rows), 'usd': math.fsum(r['usd'] or 0.0 for r in rows),
                           'startSession': starts, 'endSession': ends,
-                          'window': {'trips': win[0], 'tokens': win[1], 'cost': lib.usage._project(spend, rates)},
+                          'window': {'trips': win[0], 'tokens': win[1], 'cost': lib.usage._project(spend)},
                           'spark': [list(kv) for kv in sorted(spark.items())], 'members': rows})
         bases = sorted({directory.sessions[s]['basis'] for key, sids in members.items() if key[0] == line for s in sids
                         if directory.sessions[s]['basis']})
-        tag = 'whole' if line == whole else 'several' if line == several else MISSING if line is None else 'value'
-        label = {'whole': 'program-wide', 'several': 'several units', MISSING: 'unplaced'}.get(
+        tag = 'whole' if line == whole else MISSING if line is None else 'value'
+        label = {'whole': 'program-wide', MISSING: 'unplaced'}.get(
             tag, labels.root(line) if line == program else line)
         lanes.append({'line': line, 'tag': tag, 'label': label, 'basis': bases, 'sessions': entry['sessions'],
                       'tokens': entry['tokens'], 'first': entry['first_at'], 'last': entry['last_at'], 'components': parts})
@@ -2001,10 +1956,10 @@ def _lines(conn, lib, directory, labels, program, window, grid, rates):
         by_tag[lane['tag']] += lane['tokens']
     workers = cov['tokens'] - by_tag['whole'] if lanes else 0
     return {'program': program, 'available': True, 'label': labels.program(program), 'rules': cov['rules'],
-            'tokens': cov['tokens'] if lanes else 0, 'lanes': lanes, 'basis': cov['full_line_basis'], 'shapes': cov['shapes'],
-            'placed': {'tokens': by_tag['value'] + by_tag['several'], 'workers': workers,
-                       'share': ((by_tag['value'] + by_tag['several']) / workers) if workers else None,
-                       'whole': by_tag['whole'], 'several': by_tag['several'], 'unplaced': by_tag[MISSING]}}
+            'tokens': cov['tokens'] if lanes else 0, 'lanes': lanes, 'basis': cov['line_basis'], 'shapes': cov['program_kinds'],
+            'placed': {'tokens': by_tag['value'], 'workers': workers,
+                       'share': (by_tag['value'] / workers) if workers else None,
+                       'whole': by_tag['whole'], 'several': 0, 'unplaced': by_tag[MISSING]}}
 
 
 # ------------------------------------------------------------------------------------------------ histograms
@@ -2053,44 +2008,25 @@ def _hist(conn, directory, fold, plan_, window, members, narrow):
                                  for name, counts in sorted(sessions.items(), key=lambda kv: -sum(kv[1].values()))]}
 
 
-def read(body, path=None, cache=None, lib=None, clock=time.time):
+def read(body, path=None, lib=None, clock=time.time):
     """One answer straight from a ledger file (tests, the live check): the request body as the browser sends it."""
     lib = lib or _Lib()
     with closing(open_ledger(path or lib.quota.default_db())) as conn:
-        return compute(conn, plan(body), cache, lib, clock)
+        return compute(conn, plan(body), lib, clock)
 
 
 # ------------------------------------------------------------------------------------------------ the owner
-
-class _Job:
-    def __init__(self, plan_):
-        self.plan, self.done, self.reply = plan_, threading.Event(), None
-
 
 # @beacon[
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
-#   comment=One worker owns read-only Tokens answers, coalesces identical in-flight requests, and checks SQLite PRAGMA data_version on an unlocked mode=ro connection so cache hits skip full ledger scans. A kept answer is served on the request thread while that connection's data_version says no other writer committed since it was read (the check never blocks behind the worker); a POST never waits past its deadline behind a queued fold. Cache identity includes the completed build and per-session fold marks; frontier and retention are computed once per miss and passed into compute. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
+#   comment=POST /api/tokens' owner: one read-only answer from one mode=ro ledger snapshot with its schema checked at open, fresh frontier, burn and gauges, and Room titles per request. No retained work object, fold-position copy, worker, memo, poll or deadline survives the answer.,
 # ]
 class PaneTokens:
-    def __init__(self, *, path=None, clock=time.time, start=None, lib=None):
+    def __init__(self, *, path=None, clock=time.time, lib=None):
         self.path, self.clock, self._lib = path, clock, lib
-        self.start = start or (lambda work: threading.Thread(target=work, name='pane-tokens', daemon=True).start())
-        self.lock = threading.Lock()
-        self.ready = threading.Condition(self.lock)
-        self.queue = collections.deque()
-        self.jobs = {}                                   # request key → the _Job pending or running for it
-        self.kept = collections.OrderedDict()            # (build and fold revision, request key) → answer
-        self.cache = Cache()                             # worker thread only
-        self.worker = False
         self.reads = 0                                   # ledger reads done (tests)
-        self.deadline = DEADLINE_SECONDS
-        self._conn_lock = threading.RLock()              # the worker's connection: its read and the request-thread check
-        self._conn = None                                # mode=ro, isolation_level=None
-        self._conn_id = None
-        self._data_version = None
-        self._last_revision = None
 
     @property
     def lib(self):
@@ -2098,153 +2034,28 @@ class PaneTokens:
             self._lib = _Lib()
         return self._lib
 
-    def _kept(self, revision, key):
-        """The kept answer for ``key`` at ``revision``, moved to the end under the one lock; None when absent."""
-        with self.lock:
-            answer = self.kept.get((revision, key))
-            if answer is not None:
-                self.kept.move_to_end((revision, key))
-            return answer
-
-    def _unchanged(self):
-        """Whether no other connection has committed since the worker's last read.
-
-        Reads the worker connection's own ``PRAGMA data_version`` (per connection, so the one valid comparison) under
-        a non-blocking acquire: while a fold holds the connection this answers False at once instead of waiting."""
-        if not self._conn_lock.acquire(blocking=False):
-            return False
-        try:
-            return (self._conn is not None and self._data_version is not None
-                    and self._conn.execute('PRAGMA data_version').fetchone()[0] == self._data_version)
-        except sqlite3.Error:
-            return False
-        finally:
-            self._conn_lock.release()
-
-    def answer(self, body, gone=None, wait=0.5):
-        """One request → (HTTP code, payload), or None when the page went away while it waited (the read goes on)."""
+    def answer(self, body):
+        """One request → (HTTP code, payload), computed in this request."""
         plan_ = plan(body)
-        key = plan_['key'] + ('|refresh' if plan_['refresh'] else '')
-        if not plan_['refresh'] and self._unchanged():
-            # The ledger has not changed since the worker's last read: the kept answer is exact, and it is served
-            # on the request thread, never behind the worker or a fold (P0 #3, 2026-12-10).
-            with self.lock:
-                revision = self._last_revision
-            if revision is not None:
-                kept = self._kept(revision, plan_['key'])
-                if kept is not None:
-                    return 200, {**kept, 'servedAt': int(self.clock() * 1000), 'cacheHit': True}
-        with self.lock:
-            job = self.jobs.get(key)
-            if job is None:
-                job = self.jobs[key] = _Job(plan_)
-                self.queue.append((key, job))
-                self.ready.notify()
-            if not self.worker:
-                self.worker = True
-                self.start(self._run)
-        deadline = time.monotonic() + self.deadline
-        while not job.done.wait(wait):
-            if gone is not None and gone():
-                return None
-            if time.monotonic() >= deadline:
-                # The read goes on and its answer is kept for the next check; this request does not hold a POST
-                # behind a fold (the 78 s and 216 s waits of 2026-12-10).
-                return 503, {'schemaVersion': SCHEMA, 'status': 'working', 'cacheHit': False,
-                             'error': 'the Tokens read is still running; the next check will answer it'}
-        code, payload, hit = job.reply
-        return code, {**payload, 'servedAt': int(self.clock() * 1000), 'cacheHit': hit}
-
-    def _run(self):
-        while True:
-            with self.lock:
-                while not self.queue:
-                    self.ready.wait(timeout=3600)
-                key, job = self.queue.popleft()
-            try:
-                with self._conn_lock:      # the one connection: a fold holds it; a request-thread check never waits
-                    reply = self._read(job.plan)
-            except TokensError as error:
-                reply = (error.code, self._failure(str(error)), False)
-            except sqlite3.Error as error:
-                self._close_conn()
-                reply = (502, self._failure(f'cannot read the usage ledger: {error}'), False)
-            except Exception as error:  # noqa: BLE001 — a failed read is answered, never kept
-                reply = (502, self._failure(f'the ledger read failed: {type(error).__name__}: {error}'[:400]), False)
-            with self.lock:
-                if self.jobs.get(key) is job:
-                    del self.jobs[key]
-            job.reply = reply
-            job.done.set()
-
-    def _close_conn(self):
-        with self._conn_lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._conn = None
-                self._conn_id = None
-                self._data_version = None
-
-    def _connection(self, path):
-        resolved = path.resolve()
-        st = os.stat(resolved)
-        cid = (str(resolved), st.st_dev, st.st_ino)
-        if self._conn is None or self._conn_id != cid:
-            self._close_conn()
-            import pane_room
-            conn = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=20,
-                                   isolation_level=None, check_same_thread=False,
-                                   factory=pane_room.SerializedConnection)
-            conn.row_factory = sqlite3.Row
-            weakref.finalize(self, conn.close)
-            self._conn, self._conn_id = conn, cid
-        return self._conn
+        try:
+            answer = self._read(plan_)
+        except TokensError as error:
+            return error.code, self._failure(str(error))
+        except (sqlite3.Error, OSError) as error:
+            return 502, self._failure(f'cannot read the usage ledger: {type(error).__name__}: {error}')
+        return 200, {**answer, 'servedAt': int(self.clock() * 1000), 'cacheHit': False}
 
     def _read(self, plan_):
         path = Path(self.path or self.lib.quota.default_db()).expanduser()
         if not path.is_file():
-            self._close_conn()
-            return 502, self._failure(f'no usage ledger at {path}'), False
-        conn = self._connection(path)
-        dv = conn.execute('PRAGMA data_version').fetchone()[0]
-        if not plan_['refresh'] and dv == self._data_version and self._last_revision is not None:
-            kept = self._kept(self._last_revision, plan_['key'])
-            if kept is not None:
-                return 200, kept, True
-        conn.execute('BEGIN')
-        try:
-            dv_in_tx = conn.execute('PRAGMA data_version').fetchone()[0]
+            raise TokensError(502, f'no usage ledger at {path}')
+        with closing(open_ledger(path)) as conn:
             frontier = _frontier(conn)
-            retention = _retention_key(conn)
-            revision = (frontier[0], retention)
-            with self.lock:
-                self._data_version = dv_in_tx
-                self._last_revision = revision
-            kept_key = (revision, plan_['key'])
-            if not plan_['refresh']:
-                kept = self._kept(revision, plan_['key'])
-                if kept is not None:
-                    return 200, kept, True
             started = time.monotonic()
-            answer = compute(conn, plan_, self.cache, self.lib, self.clock, frontier=frontier, retention=retention)
+            answer = compute(conn, plan_, self.lib, self.clock, frontier=frontier)
             answer['readSeconds'] = round(time.monotonic() - started, 3)
-            self.reads += 1
-        finally:
-            try:
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
-            except sqlite3.Error:
-                self._close_conn()
-        with self.lock:
-            for old in [k for k in self.kept if k[0] != revision]:
-                del self.kept[old]
-            self.kept[kept_key] = answer
-            while len(self.kept) > KEPT_ANSWERS:
-                self.kept.popitem(last=False)
-        return 200, answer, False
+        self.reads += 1
+        return answer
 
     @staticmethod
     def _failure(message):

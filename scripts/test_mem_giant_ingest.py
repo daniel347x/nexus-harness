@@ -20,7 +20,7 @@ import pytest
 import oc_mem
 from memory import codec, l2_sessions as pages, l3_nexus as l3, store
 from memory.spaces import SPACES
-from test_mem_l2 import FakeWF
+from test_mem_l2 import FakeRoom, FakeWF
 from test_mem_l3 import args, commit, config, fixture_repo
 
 
@@ -161,7 +161,7 @@ def test_l3_releases_each_source_before_write_and_trims_only_committed_large_bat
     monkeypatch.setattr(pages, "write_doc", observe_write)
     with store.open_index(tmp_path / "index.sqlite3") as db:
         monkeypatch.setattr(store, "trim_heap", lambda: trims.append(db.in_transaction))
-        assert l3.ingest(args(db, full=True), config(repo), wf=FakeWF([]))["documents"] == 2
+        assert l3.ingest(args(db, full=True), config(repo), wf=FakeWF([]), room=FakeRoom())["documents"] == 2
         assert trims == [False]
         assert len(seen) == 2 and all("text" not in item for item in seen)
 

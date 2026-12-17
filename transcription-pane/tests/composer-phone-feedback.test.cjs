@@ -69,7 +69,7 @@ test('snapshot failure records the exact failed key and error in the existing ph
   assert.equal(JSON.stringify(f.ctx.phone.state.lastStorageFailure).includes('Not diagnostic content.'), false);
 });
 
-test('max-thinking reminder survives completion, Sending and refusal in the actual current notice', async () => {
+test('max-thinking reminder survives completion and refusal in the actual current notice', async () => {
   const f = phone({holdProvider: true, holdSend: true, refuse: true});
   f.ctx.localStorage.setItem('refine_think_level', 'max');
   f.type('Words for a costly Refine.');
@@ -77,7 +77,7 @@ test('max-thinking reminder survives completion, Sending and refusal in the actu
   await f.until(() => f.providers.length); f.releaseProvider();
   await f.until(() => f.sends.length);
   assert.equal(f.el('m-status').querySelector('.m-think-warn')?.textContent, 'Reminder: you are currently set to max');
-  assert.match(f.el('m-status').textContent, /^Sending\./);
+  assert.match(f.el('m-status').textContent, /^Refined\./);
   f.releaseSend(); await action; await f.c.settled();
   assert.equal(f.el('m-status').querySelector('.m-think-warn')?.textContent, 'Reminder: you are currently set to max');
   assert.equal(f.el('m-status').dataset.error, 'true');

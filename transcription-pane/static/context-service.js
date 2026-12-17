@@ -141,12 +141,14 @@
     };
   }
 
-  // 'mode' is the history-mode mismatch message; 'identity' is every other refusal.
+  // 'mode' is the history-mode mismatch message; 'engine' a target that names no known engine; 'identity' is every
+  // other refusal.
   function claudeVerdict(data, target, targetRevision, mode, budgetBytes) {
     if (!data || typeof data !== 'object') return 'identity';
     if (data.schemaVersion === 1 && data.historyMode !== undefined && data.historyMode !== mode) return 'mode';
-    const expectedBackend = target?.backend === 'antigravity' || (typeof target?.executionId === 'string' && target.executionId.startsWith('agy-'))
-      ? 'antigravity' : 'claude';
+    // The engine is what the captured target states about itself, never a guess from the id it happens to carry.
+    const expectedBackend = target?.backend === 'claude' || target?.backend === 'antigravity' ? target.backend : null;
+    if (!expectedBackend) return 'engine';
     if (data.schemaVersion !== 1 || data.backend !== expectedBackend || data.status !== 'stored') return 'identity';
     if (data.targetRevision !== targetRevision) return 'identity';
     if (typeof data.text !== 'string' || data.bytes !== utf8Bytes(data.text)) return 'identity';
@@ -271,6 +273,7 @@
         if (verdict === 'mode') {
           throw new Error('Claude context history mode mismatch (' + data.historyMode + ' while ' + mode + ' was requested); original retained');
         }
+        if (verdict === 'engine') throw new Error('Claude context target names no engine (backend); original retained');
         if (verdict !== 'ok') throw new Error('Claude context identity/epoch/schema mismatch; original retained');
         return slice(data, source, mode, selected.budgetBytes, claudeWitness(target, data));
       }

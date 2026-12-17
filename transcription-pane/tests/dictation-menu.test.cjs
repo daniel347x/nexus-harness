@@ -1,5 +1,5 @@
-// The ⋯ menu under the dictation box and its two shortcuts, through the actual app.js (offline VM; inert note-writer
-// reply and /api/send): ⋯ opens and closes as RA&S's menu does (one of the two at a time), 📄 Paste MD hands the box to
+// The ⋯ menu under the dictation box and its two shortcuts, through the actual app.js (offline VM; inert provider stream
+// and /api/send): ⋯ opens and closes as RA&S's menu does (one of the two at a time), 📄 Paste MD hands the box to
 // paste-markdown.js, Ctrl+M opens the Teams break for the box from anywhere on the page, and Ctrl+Alt+Shift+R is RA&S's
 // "Refine, then Send" exactly as its menu item (not Alt+Shift+R, which a Chrome extension can hold before the page). The
 // real menu, clipboard and converter run in paste-markdown.html.
@@ -12,8 +12,8 @@ const { pane } = require('./pane-fixture.cjs');
 
 function fixture({ modules = true } = {}) {
   const f = pane({ response: { schemaVersion: 1, text: 'Cleaned whole.' } });
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   // The page's modules, as stand-ins that record what the page asks of them.
   f.pasted = []; f.teams = [];
   if (modules) {
@@ -103,7 +103,7 @@ test('Ctrl+Alt+Shift+R is Refine, then Send: one Refine, then the refined box se
     assert.equal(e.defaultPrevented, true);
     for (let i = 0; i < 20 && !sends(f).length; i++) await settle();
     assert.equal(calls(f).length, 1);
-    assert.deepEqual(sends(f).map(body => body.text), ['Cleaned whole.']);
+    assert.deepEqual(sends(f).map(body => body.submitted), ['Cleaned whole.']);
   }
 });
 

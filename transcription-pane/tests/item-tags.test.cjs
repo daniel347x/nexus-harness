@@ -6,6 +6,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const marksSource = fs.readFileSync(path.join(__dirname, '../static/marks.js'), 'utf8');
+const {getMetadata, metadataApi} = require('./_app_metadata_fixture.cjs');
 const ROUTE = '/api/marks/item-tags';
 const SWARM = 'tag:swarm001', IDEA = 'tag:idea0002';
 const item = n => 'item:opencode:ses_fixture256@msg-' + n;
@@ -42,20 +43,25 @@ function server(entries = {}) {
   }
   return {fetch, requests, doc, posts: () => requests.filter(r => r.method === 'POST'), set fail(v) { fail = v; }, set hold(v) { hold = v; }};
 }
-function load(fake, source = marksSource) {
+function load(fake, metadata = metadataApi()) {
   const notes = [];
   const ctx = {fetch: fake.fetch, URL, URLSearchParams, document: {visibilityState: 'visible', addEventListener() {}}, console: {warn() {}, error() {}},
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, Promise, JSON, Object, Map, Set, Date, Number, String, Array, WeakMap, encodeURIComponent,
-    opcMarksNote: (text, error) => notes.push({text, error})};
+    opcAppMetadata: metadata, opcMarksNote: (text, error) => notes.push({text, error})};
   ctx.globalThis = ctx;
-  vm.runInNewContext(source, ctx);
+  vm.runInNewContext(marksSource, ctx);
   return {tags: ctx.opcMarks.kind('item-tags'), notes};
 }
-// An older chat-only declaration: the current ordered client with item-tags' pre-view prefix list. Only its
+// An older chat-only declaration: the same server payload with item-tags' pre-view prefix list. Only its
 // projection differs; every request it makes is the current client's own.
-const olderMarksSource = marksSource.replace(
-  /('item-tags':\s*\{\s*shape:\s*'document',\s*prefix:\s*)\[[^\]]*\]/, "$1['item:', 'tag:']");
-assert.notEqual(olderMarksSource, marksSource, 'the older declaration keeps the current client and its old item-tags prefixes');
+function olderMetadata() {
+  const payload = JSON.parse(JSON.stringify(getMetadata()));
+  payload.marks.kinds['item-tags'].prefixes = ['item:', 'tag:'];
+  return metadataApiFrom(payload);
+}
+function metadataApiFrom(payload) {
+  return {get: () => payload, ready: async () => payload, ...payload};
+}
 const base = () => ({[SWARM]: {name: 'Sample Swarm', color: 'blue', created: 1000}, [IDEA]: {name: 'Idea', color: 'amber', created: 1000},
   [item(1)]: {tags: ['swarm001']}, [item(2)]: {tags: ['swarm001', 'idea0002']}});
 
@@ -224,7 +230,7 @@ test('removing a tag takes its id off items and views in the one reply', async (
 
 test('an older chat-only declaration ignores view entries and its partial save names no view key', async () => {
   const fake = server({...base(), [view]: {tags: ['swarm001']}});
-  const {tags} = load(fake, olderMarksSource);
+  const {tags} = load(fake, olderMetadata());
   await settle();
   assert.equal(tags.get(view), null, 'the older projection drops a view entry it does not declare');
   assert.deepEqual(plain(tags.keys()), [SWARM, IDEA, item(1), item(2)], 'only its item and tag keys are projected');

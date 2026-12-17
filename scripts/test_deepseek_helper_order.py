@@ -8,8 +8,6 @@ import oc_seat
 import prompt_composer
 
 DOCTRINE = agent_catalog.REPO_ROOT / "agents" / "prompts" / "quick_worker_doctrine.md"
-MANAGER_QUICK_PREAMBLE = (agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays"
-                          / "opencode_manager_quick_preamble.md")
 QUICK_ORDER = (
     "quick-ds41go-flash", "quick-ds41ollama-flash", "quick-ds41cmdcode-flash",
     "quick-ds41opendesign-flash", "quick-ds41-flash",
@@ -33,41 +31,10 @@ def test_shared_doctrine_and_catalog_manager_choose_subscription_pools_by_room()
     assert "live proof or test" in section and "`--model`" in section
     assert "later ends in a provider error" in section and "same socket" in section
     assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol61-medium`, then yourself." in section
-    body, _, _ = agent_catalog.agent_body_text("manager-quick")
-    assert body == (MANAGER_QUICK_PREAMBLE.read_text(encoding="utf-8")
-                    + prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"])
+    assert "manager-quick" not in agent_catalog.load_catalog()
 
 
-@pytest.mark.parametrize("runtime", ["claude", "opencode"])
-@pytest.mark.parametrize("forklift", [False, True])
-def test_manager_fork_openings_try_subscription_pools_before_cash(runtime, forklift):
-    text = oc_seat.manager_fork_prompt(
-        sid="ses_child", manager="ses_parent", session="305", model="openai/gpt-6.1-sol",
-        effort="max", cwd="/fixture", title="Helper order fixture", tool_use_id="call_fixture",
-        forklift=forklift, bell="auto", runtime=runtime)
-    assert_order(text.split("helpers use the four DeepSeek pools", 1)[1])
-    assert "by room left, chosen at start" in text
-    assert "stay outage and refusal fallbacks" in text
-    assert "Each step is for an outage or provider refusal only" not in text
-    assert "live proofs and tests" in text and "`--model`" in text
-    assert "including a later provider error, on the same socket" in text
-    assert "exception for company-facing programs" in text and "Sample Swarm" in text
-
-
-def test_quick_program_fork_opening_uses_the_same_order(monkeypatch):
-    def unavailable():
-        raise OSError("Socket unavailable")
-    monkeypatch.setattr(oc_seat, "Workflowy", unavailable)
-    text = oc_seat.fork_prompt(sid="ses_child", socket="[ap:SOCKET]", program="[ap:PROG]", map_handles=[])
-    assert_order(text.split("helpers use the four DeepSeek pools", 1)[1])
-    assert "by room left, chosen at start" in text
-    assert "stay outage and refusal fallbacks" in text
-    assert "Each step is for an outage or provider refusal only" not in text
-    assert "live proof or test" in text and "`--model`" in text
-    assert "Sample Swarm" in text
-
-
-@pytest.mark.parametrize("overlay", ["claude_manager_runtime.md", "claude_manager_quick_preamble.md"])
+@pytest.mark.parametrize("overlay", ["claude_manager_runtime.md"])
 def test_native_manager_prompts_keep_pool_order_and_company_exception(overlay):
     text = (agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays" / overlay).read_text(encoding="utf-8")
     assert_order(" ".join(text.split()).split("helpers use the four DeepSeek pools", 1)[1])

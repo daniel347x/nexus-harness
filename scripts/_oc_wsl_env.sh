@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # _oc_wsl_env.sh — the ONE interpreter selector for opencode-companion CLI scripts
-# (sourced by oc.sh · oc_seat.sh · oc_measure.sh · oc_map_refresh.sh · oc_self_resume.sh · replay_box/box.sh).
+# (sourced by oc.sh · oc_seat.sh · oc_measure.sh · oc_map_refresh.sh · oc_self_resume.sh).
 #   • selects PY by executability without Python probes:
 #       1. $OC_PY (explicit override)
 #       2. realpath of ~/.local/share/opencode-companion/venv + /bin/python (so the interpreter's

@@ -1,319 +1,311 @@
-"""Ledger role labels for pre-passes and their forks (usage_db_sources.role / classify_sessions, usage_db_phases)."""
-import json
-import sqlite3
+"""Ledger role labels and phase stamps strictly from Room (schema v7).
+
+A session's role is what Room's session record says: `usage_db_sources.classify_sessions(db, room)` copies
+`sessions.role`, the program, the engine's model identity and the session's structural fields, and writes
+'not recorded' where Room says nothing. A session's phase family is `usage_db_phases.family_of` over that role (a
+launch row's `IMPL.` prefix decides first), and `usage_db_phases.stamp_phases(db, room=..., request=...)` stamps
+phases and activity strictly from Room plus the rebuilt `oc_telemetry` over the engine decoders: zero `opencode.db`,
+zero `host.sqlite3`, zero scalar cache, zero title heuristics.
+
+The deleted role ladder (`usage_db_sources.role()`), the `oc_stamp` readers and the title/launch-row heuristics are
+gone: a title never supplies a role, and a session Room does not know is left alone rather than guessed."""
+from __future__ import annotations
+
+import inspect
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import opencode_records  # noqa: E402
+import usage_db_phases  # noqa: E402
 from usage_db_phases import family_of, stamp_phases  # noqa: E402
-from usage_db_sources import classify_sessions, role  # noqa: E402
+from usage_db_sources import classify_sessions  # noqa: E402
 from usage_db_store import connect  # noqa: E402
 
-PROG = "[ap:ZN65YR]"
+REPO = Path(__file__).resolve().parent.parent
+PROG = "[ap:PROG01]"
+SID = "ses_5f0e1c2a9b3d4e6f8a0b1c2d3e4f5061"
 
 
-def claude_record(uuid, title, **labels):
-    return {"execution_id": f"cc-{uuid}", "native_uuid": uuid, "role": "worker", "agent": "opus55-max",
-            "program": PROG, "socket": labels.pop("socket", None), "forked_from": labels.pop("forked_from", None),
-            "labels": {"title": title, **labels}}
+def _answer(**kw):
+    """Room._answer's two shapes: a data reply and an error reply."""
+    if kw.get("data") is not None:
+        return {"ok": True, "as_of": 1_800_000_000.0, "data": kw["data"], "error": None}
+    code, message = kw["code"], kw["message"]
+    return {"ok": False, "code": code, "message": message, "as_of": 1_800_000_000.0, "data": None,
+            "items": None, "has_more": False, "next_cursor": None,
+            "error": {"code": code, "message": message}}
 
 
-class RoleLadder(unittest.TestCase):
-    def test_role_less_fork_is_a_pre_pass_fork(self):
-        s = {"title": "[ap:ZN65YR]-072 ▸ fork · [ap:5EJJ7O] · WORKER · Fork · A10 · W2-U6",
-             "metadata": {"kind": "fork", "forked_from": "cc-base"}}
-        self.assertEqual(role(s, forked=True)[0], "pre-pass fork")
+class Room:
+    """A Room serving session and program_kind reads in Room._answer's strict shape."""
 
-    def test_a_fork_with_a_role_keeps_it(self):
-        s = {"title": "Retitled prompt author", "metadata": {"stamp_v": 1, "row": "PROMPT_AUTHOR"}}
-        self.assertEqual(role(s, forked=True)[0], "prompt author")
-        # Title words alone never supply a role on a fork.
-        title_only = {"title": "[ap:6MU3WV]-168 ▸ seat · [ap:0DMZ6W] · PROMPT AUTHOR · U05", "metadata": {}}
-        self.assertEqual(role(title_only, forked=True)[0], "pre-pass fork")
+    def __init__(self, sessions=None, *, kinds=None, error=None):
+        self._sessions = sessions or {}
+        self._kinds = kinds or {}
+        self._error = error or {}
 
-    def test_prose_worker_is_a_role(self):
-        s = {"title": "Retitled prose worker", "metadata": {"kind": "fork", "stamp_v": 1, "row": "PROSE.prose"}}
-        self.assertEqual(role(s, forked=True)[0], "prose worker")
+    def session(self, sid, *, live=False):
+        del live
+        if sid in self._error:
+            return _answer(**self._error[sid])
+        found = self._sessions.get(sid)
+        return _answer(data=found) if found is not None else _answer(code="not_found",
+                                                                    message=f"session not found: {sid}")
 
-    def test_pre_pass_label_wins_over_the_dispatch_role(self):
-        s = {"title": "[ap:ZN65YR]-071 ▸ seat · [ap:JCAL6Y] · RECON · Pre-pass · Wave 2 specs",
-             "metadata": {"kind": "seat", "pre_pass": True}}
-        self.assertEqual(role(s)[0], "pre-pass / base")
+    def program_kind(self, handle):
+        kind = self._kinds.get(handle)
+        if kind:
+            return _answer(data={"id": handle, "kind": kind})
+        return _answer(code="not_recorded", message=f"no program kind for {handle}")
 
-    def test_a_forked_seat_with_no_role_is_a_base(self):
-        s = {"title": "[ap:L6AOKV]-001 ▸ seat · 8c2fa560 · WORKER · Fork check · base", "metadata": {"kind": "seat"}}
-        self.assertEqual(role(s, forked_by=2)[0], "pre-pass / base")
 
-    def test_the_standing_agents_have_seats_of_their_own(self):
-        quick = {"quick": True}
-        self.assertEqual(role({"title": "▸ ⚡ quick worker · Allocator-011", "metadata": quick},
-                              row="MGR_TOOL.allocator"), ("allocator", "Launch row"))
-        self.assertEqual(role({"title": "▸ ⚡ quick worker · Inbox-018", "metadata": quick},
-                              row="MGR_TOOL.inbox"), ("inbox agent", "Launch row"))
-        # Unstamped title-only names no longer classify standing agents: launch row decides alone.
-        self.assertEqual(role({"title": "Inbox-017", "metadata": quick})[0], "quick worker")
-        self.assertEqual(role({"title": "▸ ⚡ quick worker · Allocator-001", "metadata": quick},
-                              row="MGR_TOOL.watch")[0], "quick worker")
-        # Retitled standing agents still classify from their launch row.
-        self.assertEqual(role({"title": "Renamed", "metadata": quick}, row="MGR_TOOL.inbox")[0], "inbox agent")
-        # A job whose task text names the allocator stays a quick worker.
-        self.assertEqual(role({"title": "[ap:H2PH8R]-002 ▸ ⚡ quick worker · [ap:X21UMR] · QUICK · Allocator-011 check",
-                               "metadata": quick})[0], "quick worker")
-
-    def test_a_managers_quick_fork_stays_a_fork(self):
-        s = {"title": "Manager-Session-272 ▸ ⚡ quick fork worker · x",
-             "metadata": {"quick": True, "forked_from": "cc-manager"}}
-        self.assertEqual(role(s, forked=True)[0], "fork / forklift")
-
-    def test_a_managers_forklift_is_not_a_recon_for_its_task_words(self):
-        s = {"title": "Manager-Session-229 ▸ 🚜 forklift · Forklift: deep recon of beacon block errors",
-             "metadata": {"quick": True, "forked_from": "cc-manager"}}
-        self.assertEqual(role(s, forked=True)[0], "fork / forklift")
-
-    def test_a_quick_slot_is_not_overridden_by_task_words(self):
-        s = {"title": "[ap:CWI4ZP]-001 ▸ ⚡ quick worker · [ap:HDDSMU] · QUICK · Report bloat: consolidation recon",
-             "metadata": {"quick": True}}
-        self.assertEqual(role(s)[0], "quick worker")
-
-    def test_a_quick_job_without_a_slot_takes_no_role_from_free_text(self):
-        s = {"title": "[ap:U7TWLE]-001 ▸ ⚡ quick worker · Toolkit: prompt-writing recon role", "metadata": {"quick": True}}
-        self.assertEqual(role(s)[0], "quick worker")
-
-    def test_typed_seat_role_and_launch_row_win_over_title_words(self):
-        s = {"title": "Retitled task · resident recon A", "metadata": {"kind": "seat", "seat_role": "IMPLEMENTER"}}
-        self.assertEqual(role(s)[0], "implementer")
-        # Without typed seat_role or launch row, title words alone stay unknown.
-        title_only = {"title": "[ap:Z362II]-008 ▸ seat · [ap:41P3BJ] · implementer · N06b's prompts · resident recon A",
-                      "metadata": {"kind": "seat"}}
-        self.assertEqual(role(title_only)[0], "unknown")
-
-    def test_a_recon_stamp_is_still_recon(self):
-        s = {"title": "Retitled recon", "metadata": {"quick": True, "stamp_v": 1, "row": "RECON_FALLBACK"}}
-        self.assertEqual(role(s)[0], "RECON")
-
-    def test_a_conductor_fork_is_a_slice_of_its_own_on_both_backends(self):
-        title = "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]"
-        # Claude: kind fork with a fork parent, which alone would read as a pre-pass fork.
-        claude = {"title": title, "metadata": {"kind": "fork", "fork_source": "conductor", "forked_from": "cc-base"}}
-        self.assertEqual(role(claude, forked=True), ("Conductor fork", "Stored Conductor fork metadata"))
-        # OpenCode: a fork keeps its base's conductor agent, and the shared view may count it a Conductor.
-        opencode = {"title": title, "agent": "conductor",
-                    "metadata": {"kind": "fork", "fork_source": "conductor", "conductor_sid": "ses_base"}}
-        self.assertEqual(role(opencode, conductor=True, forked=True)[0], "Conductor fork")
-        # A Manager's fork is untouched.
-        manager = {"title": "Manager-Session-272 ▸ ⚡ quick fork worker · x",
-                   "metadata": {"quick": True, "forked_from": "cc-manager", "fork_source": "manager", "kind": "fork"}}
-        self.assertEqual(role(manager, forked=True)[0], "fork / forklift")
-
-    def test_no_evidence_stays_unknown(self):
-        self.assertEqual(role({"title": "[ap:Q2M7XJ]-003 ▸ seat · [ap:FWXG83]", "metadata": {"kind": "seat"}})[0],
-                         "unknown")
-
-    def test_phase_readings(self):
-        self.assertEqual(family_of("pre-pass / base"), "recon")
-        self.assertEqual(family_of("pre-pass fork"), "author")
-        self.assertEqual(family_of("RECON"), "recon")
+def record(**fields):
+    """One Room session record's declared fields (the non-secret columns Room.session returns)."""
+    base = {"id": SID, "engine": "opencode", "role": None, "program": None, "agent": "quick-ds41ollama-flash",
+            "model": {"providerID": "ollama-cloud", "id": "deepseek-v4.1-flash", "variant": "max"},
+            "requested_model": "deepseek-v4.1-flash", "socket": "[ap:SOCK01]", "parent": None,
+            "engine_session_id": "ses_engine_01", "login": None, "started_at": 1_796_000_000.0,
+            "label": "▸ ⚡ quick worker · Leg 1", "row": None, "transcript_path": None}
+    base.update(fields)
+    return base
 
 
 class Classification(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
-        self.db = connect(root / "ledger.sqlite")
-        src = sqlite3.connect(root / "oc.sqlite")
-        src.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, title TEXT, agent TEXT, model TEXT,"
-                    " metadata TEXT, time_created INTEGER, time_updated INTEGER, fork_session_id TEXT,"
-                    " fork_boundary TEXT)")
-        src.commit()
-        src.row_factory = sqlite3.Row
-        self.src = src
+        self.db = connect(Path(self.tmp.name) / "ledger.sqlite")
 
     def tearDown(self):
         self.db.close()
-        self.src.close()
         self.tmp.cleanup()
 
-    def roles(self, records):
-        classify_sessions(self.db, self.src, {r["native_uuid"]: r for r in records})
-        return {sid: (seat_role, json.loads(md or "{}")) for sid, seat_role, md in
-                self.db.execute("SELECT id, seat_role, metadata FROM sessions")}
+    def seed(self, *sids):
+        for sid in sids:
+            self.db.execute("INSERT OR IGNORE INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                            (sid, "opencode", 1_796_000_000.0))
+        self.db.commit()
 
-    def test_claude_pre_pass_and_its_forks(self):
-        base = claude_record("base", "[ap:ZN65YR]-071 ▸ seat · [ap:JCAL6Y] · RECON · Pre-pass · Wave 2 specs",
-                             kind="seat", seat_role="lead", pre_pass=True, socket="[ap:JCAL6Y]")
-        fork = claude_record("fork1", "[ap:ZN65YR]-072 ▸ fork · [ap:5EJJ7O] · WORKER · Fork · A10",
-                             kind="fork", seat_base="cc-base", forked_from="cc-base")
-        author = claude_record("fork2", "Retitled prompt author",
-                               kind="fork", seat_base="cc-base", forked_from="cc-base",
-                               stamp_v=1, row="PROMPT_AUTHOR", launcher="oc_seat.fork")
-        got = self.roles([base, fork, author])
-        self.assertEqual(got["cc-base"][0], "pre-pass / base")
-        self.assertTrue(got["cc-base"][1].get("pre_pass"))
-        self.assertEqual(got["cc-fork1"][0], "pre-pass fork")
-        self.assertEqual(got["cc-fork1"][1].get("seat_base"), "cc-base")
-        self.assertEqual(got["cc-fork2"][0], "prompt author")
+    def row(self, sid):
+        found = self.db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        return dict(found) if found is not None else None
 
-    def test_unlabelled_seat_forked_by_seats_is_a_base_but_not_by_quick_forks(self):
-        seat = claude_record("seat", "[ap:L6AOKV]-001 ▸ seat · 8c2fa560 · WORKER · Fork check", kind="seat")
-        child = claude_record("child", "[ap:L6AOKV]-001 ▸ fork · ab231eaf · WORKER · Fork 2",
-                              kind="fork", forked_from="cc-seat")
-        lone = claude_record("lone", "[ap:L6AOKV]-001 ▸ seat · 11111111 · WORKER · alone", kind="seat")
-        quick_child = claude_record("qchild", "x ▸ ⚡ quick fork worker · y", quick=True, forked_from="cc-lone")
-        got = self.roles([seat, child, lone, quick_child])
-        self.assertEqual(got["cc-seat"][0], "pre-pass / base")
-        self.assertEqual(got["cc-child"][0], "pre-pass fork")
-        self.assertEqual(got["cc-lone"][0], "unknown")
+    def test_a_session_reads_its_role_program_and_model_from_room(self):
+        self.seed(SID)
+        receipt = classify_sessions(self.db, Room({SID: record(role="implementer", program=PROG)}))
+        self.assertEqual(receipt["errors"], [])
+        self.assertEqual((receipt["sessions"], receipt["updated"], receipt["programs"]), (1, 1, 1))
+        row = self.row(SID)
+        self.assertEqual((row["backend"], row["program_root"], row["seat_role"]), ("opencode", PROG, "implementer"))
+        self.assertEqual((row["seat_role_id"], row["seat_role_source"], row["role_evidence"]),
+                         ("implementer", "room", "Room session.role"))
+        self.assertEqual((row["provider"], row["model"], row["thinking_level"]),
+                         ("ollama-cloud", "deepseek-v4.1-flash", "max"))
+        self.assertEqual((row["native_id"], row["socket"], row["agent"]),
+                         ("ses_engine_01", "[ap:SOCK01]", "quick-ds41ollama-flash"))
+        self.assertEqual((row["attribution_kind"], row["attribution_source"], row["attribution"]),
+                         ("program", "room", "Room session record"))
+        self.assertEqual(row["title"], "▸ ⚡ quick worker · Leg 1")
+        program = dict(self.db.execute("SELECT * FROM programs WHERE id=?", (PROG,)).fetchone())
+        self.assertEqual((program["unit_kind"], program["owner_ref"]), ("program", PROG))
 
-    def test_claude_conductor_fork_beside_its_base(self):
-        base = {"execution_id": "cc-cbase", "native_uuid": "cbase", "role": "conductor", "agent": "conductor",
-                "program": PROG, "labels": {"title": "[ap:ZN65YR]-004 · Unified archiving", "kind": "conductor",
-                                            "registry_n": 4, "program_core": "ZN65YR"}}
-        fork = claude_record("cfork", "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA] [ap:BBBBBB]",
-                             kind="fork", fork_source="conductor", forked_from="cc-cbase", fork_point="call",
-                             fork_call="toolu_x", program="[ap:ZN65YR]", program_core="ZN65YR", conductor_n=4,
-                             conductor_id="cc-cbase", returns="[ap:AAAAAA] [ap:BBBBBB]")
-        note = claude_record("cnote", "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · note", kind="fork",
-                             fork_source="conductor", forked_from="cc-cbase", conductor_n=4,
-                             conductor_id="cc-cbase", returns="")
-        got = self.roles([base, fork, note])
-        self.assertEqual(got["cc-cbase"][0], "Conductor")
-        self.assertEqual(got["cc-cfork"][0], "Conductor fork")
-        self.assertEqual(got["cc-cfork"][1].get("fork_source"), "conductor")
-        self.assertEqual(got["cc-cnote"][0], "Conductor fork")
+    def test_a_role_room_does_not_record_is_not_recorded_and_never_read_from_a_title(self):
+        self.seed(SID)
+        classify_sessions(self.db, Room({SID: record(
+            role=None, program=None, label="[ap:PROG01]-072 ▸ seat · IMPLEMENTER · WORKER · recon")}))
+        row = self.row(SID)
+        self.assertEqual(row["seat_role"], "not recorded")
+        self.assertIsNone(row["seat_role_id"])
+        self.assertIsNone(row["seat_role_source"])
+        self.assertEqual(row["role_evidence"], "not recorded")
+        self.assertEqual((row["attribution_kind"], row["attribution_source"]), ("unattributed", "unattributed"))
+        self.assertIsNone(family_of(row["seat_role"]))
 
-    def test_opencode_conductor_fork_beside_its_base(self):
-        rows = [("ses_cbase", "[ap:ZN65YR]-004 · Unified archiving",
-                 {"kind": "conductor", "program": PROG, "conductor_n": 4}, None),
-                ("ses_cfork", "[ap:ZN65YR]-004 ▸ 🍴 Conductor fork · [ap:AAAAAA]",
-                 {"kind": "fork", "fork_source": "conductor", "forked_from": "ses_cbase", "program": PROG,
-                  "program_core": "ZN65YR", "conductor_n": 4, "conductor_id": "ses_cbase",
-                  "conductor_sid": "ses_cbase", "returns": "[ap:AAAAAA]"}, "ses_cbase")]
-        for sid, title, md, fork_of in rows:
-            self.src.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?)",
-                             (sid, None, title, "conductor", json.dumps({"providerID": "openai", "id": "gpt"}),
-                              json.dumps(md), 1, 2, fork_of, None))
-        self.src.commit()
-        got = self.roles([])
-        self.assertEqual(got["ses_cbase"][0], "Conductor")
-        self.assertEqual(got["ses_cfork"][0], "Conductor fork")
+    def test_a_lane_program_names_its_kind_and_owner_from_room(self):
+        self.seed("ses_lane", "ses_mgr")
+        sessions = {
+            "ses_lane": record(id="ses_lane", role="helper", program="lane:allocator"),
+            "ses_mgr": record(id="ses_mgr", role="Manager", program="manager:mgr1", engine="claude",
+                              model={"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "high"}),
+        }
+        classify_sessions(self.db, Room(sessions))
+        kinds = {r["id"]: r["attribution_kind"] for r in self.db.execute("SELECT id, attribution_kind FROM sessions")}
+        self.assertEqual(kinds["ses_lane"], "lane")
+        self.assertEqual(kinds["ses_mgr"], "manager")
+        progs = {r["id"]: (r["unit_kind"], r["owner_ref"]) for r in self.db.execute("SELECT * FROM programs")}
+        self.assertEqual(progs["lane:allocator"], ("lane", "allocator"))
+        self.assertEqual(progs["manager:mgr1"], ("manager", "mgr1"))
+
+    def test_a_string_model_splits_into_provider_model_and_level(self):
+        self.seed("ses_claude", "ses_agy")
+        sessions = {
+            "ses_claude": record(id="ses_claude", engine="claude", model="openai/gpt-6.2-sol"),
+            "ses_agy": record(id="ses_agy", engine="antigravity", model=None, requested_model=None),
+        }
+        classify_sessions(self.db, Room(sessions))
+        rows = {r["id"]: dict(r) for r in self.db.execute("SELECT id, provider, model, thinking_level FROM sessions")}
+        self.assertEqual((rows["ses_claude"]["provider"], rows["ses_claude"]["model"]), ("openai", "gpt-6.2-sol"))
+        self.assertIsNone(rows["ses_claude"]["thinking_level"])
+        self.assertEqual(rows["ses_agy"]["provider"], "antigravity")
+
+    def test_a_session_room_does_not_know_is_skipped_and_a_bad_reply_is_named(self):
+        self.seed("ses_gone", "ses_broken")
+        receipt = classify_sessions(
+            self.db,
+            Room({}, error={"ses_broken": {"code": "internal", "message": "store unavailable"}}),
+        )
+        self.assertIsNone(self.row("ses_gone"))
+        self.assertEqual([e["session_id"] for e in receipt["errors"]], ["ses_broken"])
+        self.assertIn("internal", receipt["errors"][0]["error"])
+
+
+@pytest.mark.parametrize("role,stamp_row,expected", [
+    ("implementer", None, "implementer"),
+    ("Conductor", None, "conductor"),
+    ("findings auditor", None, "auditor"),
+    ("adjudicator", None, "auditor"),
+    ("adjudicator / verdict", None, "auditor"),
+    ("recon", None, "recon"),
+    ("pre-pass / base", None, "recon"),
+    ("prompt author", None, "author"),
+    ("spec author", None, "author"),
+    ("pre-pass fork", None, "author"),
+    ("helper", None, None),
+    ("quick worker", None, None),
+    ("not recorded", None, None),
+    (None, None, None),
+    ("unknown", None, None),
+    ("quick worker", "IMPL.primary", "implementer"),
+    ("quick worker", "IMPL.repair", "implementer"),
+    ("quick worker", "HELPER.quick", None),
+])
+def test_the_room_role_decides_the_family_and_an_impl_launch_row_decides_first(role, stamp_row, expected):
+    assert family_of(role, stamp_row) == expected
+
+
+class Transport:
+    """An OpenCode message API serving one fixed conversation (the transport the steps are read through)."""
+
+    def __init__(self, messages):
+        self.messages = messages
+        self.paths: list[str] = []
+        self.status = None
+
+    def __call__(self, path):
+        self.paths.append(path)
+        if self.status is not None:
+            return self.status, {"error": {"message": f"HTTP {self.status}"}}
+        parsed = urlparse(path)
+        parts = parsed.path.strip("/").split("/")
+        if parts == ["api", "session", unquote(SID)]:
+            return 200, {"data": {"id": SID, "fork": None, "time": {"created": self.messages[0]["time"]["created"]}}}
+        if parts[:4] != ["api", "session", unquote(SID), "message"]:
+            raise AssertionError(f"unexpected transport path {path}")
+        query = parse_qs(parsed.query)
+        limit = int(query.get("limit", [str(opencode_records.DEFAULT_PAGE_LIMIT)])[0])
+        start = 0
+        if "cursor" in query:
+            after = query["cursor"][0]
+            start = next((n + 1 for n, m in enumerate(self.messages) if m["id"] == after), len(self.messages))
+        page = self.messages[start:start + limit]
+        return 200, {"data": page, "cursor": {"next": page[-1]["id"] if page else None}}
+
+
+def _assistant(mid, created, calls):
+    parts = []
+    for call_id, name, value in calls:
+        parts.append({"type": "tool", "id": call_id, "name": name,
+                      "state": {"status": "completed", "input": value,
+                                "content": [{"type": "text", "text": "ok"}]},
+                      "time": {"created": created + 10, "ran": created + 20, "completed": created + 30}})
+    return {"id": mid, "type": "assistant", "finish": "tool-calls",
+            "time": {"created": created, "streamed": created + 5, "completed": created + 40},
+            "tokens": {"input": 1_000, "output": 10, "reasoning": 0, "cache": {"read": 9_000, "write": 0}},
+            "content": parts}
+
+
+class Stamping(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = connect(Path(self.tmp.name) / "ledger.sqlite")
+        self.t0 = t0 = 1_796_000_000_000
+        self.messages = [
+            {"id": "m0", "type": "user", "time": {"created": t0}, "text": "You are a QUICK WORKER (session)."},
+            _assistant("m1", t0 + 1_000, [("call_doc", "read", {"filePath": str(REPO / "docs" / "REFERENCE.md")})]),
+            _assistant("m2", t0 + 2_000, [("call_src", "read",
+                                           {"filePath": str(REPO / "scripts" / "oc_telemetry.py")})]),
+            _assistant("m3", t0 + 3_000, [("call_edit", "edit",
+                                          {"filePath": str(REPO / "scripts" / "oc_telemetry.py"),
+                                           "oldString": "x", "newString": "y"})]),
+            _assistant("m4", t0 + 4_000, [("call_src2", "read",
+                                          {"filePath": str(REPO / "scripts" / "oc_usage_db.py")})]),
+        ]
+        self.transport = Transport(self.messages)
+        self.db.execute(
+            "INSERT INTO sessions(id, backend, seat_role, first_call, program_root) VALUES (?,?,?,?,?)",
+            (SID, "opencode", "implementer", t0 / 1000, PROG),
+        )
+        for n, mid in enumerate(("m1", "m2", "m3", "m4"), 1):
+            self.db.execute(
+                "INSERT INTO calls(id, session_id, timestamp, source, message_id) VALUES (?,?,?,?,?)",
+                (f"opencode:{mid}", SID, (t0 + n * 1_000) / 1000, "opencode", mid),
+            )
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def stamp(self, **record_fields):
+        return stamp_phases(self.db, room=Room({SID: record(program=PROG, **record_fields)}), request=self.transport)
+
+    def rows(self):
+        return [tuple(r) for r in self.db.execute(
+            "SELECT phase, phase_n, activity FROM calls WHERE session_id=? ORDER BY timestamp", (SID,))]
+
+    def test_stamp_phases_reads_the_room_role_and_the_rebuilt_steps(self):
+        receipt = self.stamp(role="implementer")
+        self.assertEqual((receipt["sessions"], receipt["stamped"], receipt["unavailable"]), (1, 1, 0))
+        self.assertEqual(receipt["calls_updated"], 4)
+        self.assertEqual([(r[1], r[2]) for r in self.rows()],
+                         [(1, "doc read"), (2, "source read"), (3, "edit"), (3, "source read")])
+        self.assertEqual([r[0] for r in self.rows()],
+                         ["loading", "recon", "implementation", "implementation"])
+        # A second pass finds nothing left to stamp.
+        self.assertEqual(self.stamp(role="implementer")["calls_updated"], 0)
+
+    def test_a_session_room_cannot_read_is_unavailable_rather_than_guessed(self):
+        receipt = stamp_phases(self.db, room=Room({}), request=self.transport)
+        self.assertEqual((receipt["sessions"], receipt["unavailable"], receipt["stamped"]), (1, 1, 0))
+        self.assertEqual(receipt["reasons"], {"session not in Room": 1})
+        self.assertEqual(self.rows(), [(None, None, None)] * 4)
+
+    def test_a_transport_failure_leaves_the_calls_unstamped_and_names_the_error(self):
+        self.transport.status = 503
+        receipt = self.stamp(role="implementer")
+        self.assertEqual((receipt["sessions"], receipt["unavailable"]), (1, 1))
+        self.assertIn("opencode_read_failed", next(iter(receipt["reasons"])))
+        self.assertEqual(self.rows(), [(None, None, None)] * 4)
+
+    def test_a_role_with_no_phase_reading_records_activity_but_no_phase(self):
+        receipt = self.stamp(role="helper")
+        self.assertEqual(receipt["stamped"], 1)
+        self.assertEqual([r[0] for r in self.rows()], [None, None, None, None])
+        self.assertEqual([r[2] for r in self.rows()], ["doc read", "source read", "edit", "source read"])
+
+    def test_the_phase_reader_holds_no_legacy_store_doors(self):
+        self.assertEqual(sorted(inspect.signature(stamp_phases).parameters),
+                         ["db", "progress", "request", "room", "since", "until"])
+        source = inspect.getsource(usage_db_phases)
+        for gone in ("opencode_db", "host_db", "CACHE_DIR", "oc_stamp"):
+            self.assertNotIn(gone, source, gone)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-# Relay series additions: existing test bodies above remain unchanged.
-def test_relay_header_role_reaches_the_ledger_for_all_three_seats():
-    import oc_seat
-    import oc_stamp
-    roles = [
-        ("STEP_DOWN_IMPLEMENTER", "STEP DOWN IMPLEMENTER", "implementer", "IMPL.primary"),
-        ("STEP_UP_IMPLEMENTER", "STEP UP IMPLEMENTER", "step up implementer", "IMPL.step_up"),
-        ("IMPLEMENTER", "IMPLEMENTER", "implementer", "IMPL.primary"),
-    ]
-    actual = []
-    for header, slot, ledger_role, row in roles:
-        note = f"```yaml\nsession_role: {header}\nseries_leg:\n  pieces: [P1]\n```\n"
-        assert oc_seat.title_role("⏳ Unit · S1 Leg 1", note) == slot
-        assert oc_stamp.role_row(slot) == row
-        actual.append(role({"title": "Retitled worker", "metadata": {"quick": True, "stamp_v": 1, "row": row}},
-                           row=row)[0])
-    assert actual == [r[2] for r in roles]
-
-
-@pytest.mark.parametrize("identifier,ledger_role,row", [
-    ("SERIES_AUTHOR", "spec author", "SPEC_AUTHOR.write"),
-    ("TEST_AUTHOR", "test author", "IMPL.acceptance_tests"),
-    ("READINESS_READER", "readiness reader", "AUDIT_SPEC.readiness"),
-    ("PIECE_CHECKER", "piece checker", "AUDIT_IMPL.piece_check"),
-])
-def test_relay_front_end_role_reaches_the_ledger(identifier, ledger_role, row):
-    import oc_seat
-    import oc_stamp
-    import oc_telemetry
-    slot = identifier.replace("_", " ")
-    assert oc_seat.title_role("Relay work", f"session_role: {identifier}\n") == slot
-    assert oc_telemetry.role_of_label(slot) == slot
-    assert oc_stamp.role_row(slot) == row
-    assert role({"title": "Retitled", "metadata": {"quick": True, "stamp_v": 1, "row": row}}, row=row)[0] == ledger_role
-
-
-def test_series_author_uses_the_dispatch_role_before_its_header_or_manual():
-    import oc_seat
-    note = "session_role: SERIES_AUTHOR\ndispatch:\n  role: SERIES_AUTHOR\n  role_manual: '[ap:COQHBV]'\n"
-    assert oc_seat.title_role("Prompt · Unit", note) == "SERIES AUTHOR"
-    assert oc_seat.title_role("Prompt · Unit", note.replace("  role: SERIES_AUTHOR", "  role: SPEC_AUTHOR")) == "SPEC AUTHOR"
-
-
-@pytest.mark.parametrize("legacy,row,version,expected", [
-    ("quick worker", "IMPL", 1, "implementer"),
-    ("fork / forklift", "IMPL.repair", 1, "implementer"),
-    ("step up implementer", "IMPL.step_up", 1, "implementer"),
-    ("quick worker", "HELPER.Implementer", 1, None),
-    ("implementer", "AUDIT_IMPL", 1, None),
-    ("findings auditor", "AUDIT_IMPL", 1, "auditor"),
-    ("implementer", "IMPL.unknown", 1, None),
-    ("implementer", None, 1, None),
-    ("implementer", None, None, "implementer"),
-    ("some title with implementer in it", None, None, None),
-])
-def test_implementer_family_uses_valid_launch_rows_before_legacy_role(legacy, row, version, expected):
-    assert family_of(legacy, row, version) == expected
-
-
-def test_stamped_quick_worker_gets_implementer_phases_in_the_ledger(tmp_path, monkeypatch):
-    import oc_telemetry as telemetry
-
-    monkeypatch.setattr(telemetry, "CACHE_DIR", tmp_path / "cache")
-    sid = "ses_phase_fixture"
-    worktree = tmp_path / "checkout"
-    worktree.mkdir()
-    (worktree / ".git").mkdir()
-    source = tmp_path / "opencode.sqlite"
-    with sqlite3.connect(source) as native:
-        native.execute("CREATE TABLE session_v2 (id, title, agent, metadata, parent_id, time_created, "
-                       "time_updated, directory)")
-        native.execute("CREATE TABLE session_message (session_id, seq, id, type, time_created, time_updated, data)")
-        native.execute("INSERT INTO session_v2 VALUES (?, 'quick worker', 'agent', '{}', NULL, 0, 0, ?)",
-                       (sid, str(worktree)))
-        events = [
-            ("read", {"path": "docs/guide.md"}),
-            ("read", {"path": "src/module.py"}),
-            ("patch", {"patchText": "*** Update File: docs/guide.md"}),
-            ("read", {"path": "src/module.py"}),
-        ]
-        for i, (name, inputs) in enumerate(events, 1):
-            data = {"content": [{"type": "tool", "name": name, "state": {
-                "input": inputs, "content": [{"text": "Read file\ncontents"}]}}]}
-            native.execute("INSERT INTO session_message VALUES (?, ?, ?, 'assistant', ?, ?, ?)",
-                           (sid, i, f"m{i}", i, i, json.dumps(data)))
-    with connect(tmp_path / "ledger.sqlite") as ledger:
-        ledger.execute("INSERT INTO sessions(id, backend, seat_role, stamp_v, stamp_row) "
-                       "VALUES (?, 'opencode', 'quick worker', 1, 'IMPL.repair')", (sid,))
-        ledger.executemany("INSERT INTO calls(id, session_id, timestamp) VALUES (?, ?, ?)",
-                           [(f"opencode:m{i}", sid, i) for i in range(1, 5)])
-        assert stamp_phases(ledger, opencode_db=source, host_db=tmp_path / "no-host")["calls_updated"] == 4
-        assert [tuple(row) for row in ledger.execute("SELECT phase_n, activity FROM calls ORDER BY timestamp")] == [
-            (1, "doc read"), (2, "source read"), (3, "edit"), (3, "source read"),
-        ]
-        assert ledger.execute("SELECT seat_role FROM sessions").fetchone()[0] == "quick worker"
-        assert stamp_phases(ledger, opencode_db=source, host_db=tmp_path / "no-host")["calls_updated"] == 0
-
-
-def test_wall_clock_optimizer_reaches_the_ledger_and_its_row():
-    """The wall-clock optimizer's socket writes session_role: WALLCLOCK_OPTIMIZER; its seat reads as its own ledger
-    role (a sidecar, the test analyst's successor), and that role reads as its stamp row ANALYST.wallclock."""
-    import oc_seat
-    import oc_stamp
-    import usage_db_lines
-    slot = oc_seat.title_role("⚡ QUICK · WALL-CLOCK OPTIMIZER · since 05:00 UTC · quick-opus55-xhigh",
-                              "session_role: WALLCLOCK_OPTIMIZER\n")
-    assert slot == "WALLCLOCK OPTIMIZER"
-    assert {oc_stamp.role_row(w) for w in ("wall-clock optimizer", slot, "WALLCLOCK_OPTIMIZER")} == {"ANALYST.wallclock"}
-    assert role({"title": "Retitled pass", "metadata": {"quick": True}}, row="ANALYST.wallclock")[0] == "wall-clock optimizer"
-    assert oc_stamp.work_kind(None, "wall-clock optimizer") == ("sidecar", "seat role")

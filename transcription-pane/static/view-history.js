@@ -935,7 +935,7 @@ const opcViewHistory = (() => {
     // desktop. Keyed view:‹root key›, so a Recent-roots card's ★ is lit by a join at read time, never a second copy of
     // its state. A ★ copies the card's note once; after that the two notes are independent.
     const SHOW_KEY = 'pane_view_roots_show_v1:' + (device || 'page');
-    const savedKey = key => 'view:' + key, savedOn = () => !!saved && !saved.gone?.() && (saved.available || saved.status?.() === 'unavailable');
+    const savedKey = key => 'view:' + key, savedOn = () => !!saved && !saved.gone?.() && (saved.available || saved.status?.() === 'error' || saved.status?.() === 'unavailable');
     // The only fields a saved view carries on the wire: the opaque id and its typed root descriptor (never a trail).
     const savedValue = (vid, desk, note) => ({view_id: vid, root_kind: desk.root_kind, root_ref: desk.root_ref,
       renderSpec: desk.render_spec, rootTitle: desk.root_title, rootDescription: desk.root_description,
@@ -1410,7 +1410,7 @@ const opcViewHistory = (() => {
       if (!typing && rebuild) { list.replaceChildren(...shown.map(cardNode)); foldNotes(list); if (tagBar) tagBar.stamp = stamp; }
       if (tagBar) { if (!typing && rebuild) for (const node of list.children) tagBar.decorate(node); tagBar.counted(pool.map(card => savedKey(card.key))); }
       if (only) {
-        const unknown = !!(saved && !saved.available && saved.status?.() === 'unavailable');
+        const unknown = !!(saved && !saved.available && (saved.status?.() === 'error' || saved.status?.() === 'unavailable'));
         $('roots-status').textContent = outer.note ? outer.note : unknown ? '⚠ unavailable'
           : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
           : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.'

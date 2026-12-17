@@ -1193,12 +1193,13 @@ test('continuity producer: a suspended page does not spend a pass deadline and l
   assert.equal(r.listeners(), 0);
 });
 
-test('continuity producer: the visible-time limit still stops a stuck pass', async () => {
+test('continuity producer: time elapsed while a pass is in flight never stops it', async () => {
   const r = suspendedProducer();
   await until(() => r.p.calls.length === 2);
   r.elapsed(181000); r.release();
-  await assert.rejects(r.job.promise, /time limit/);
-  assert.equal(r.p.posts.length, 1);
+  const reply = await r.job.promise;
+  assert.equal(reply.item.complete, true);
+  assert.equal(r.p.posts.length, r.p.calls.length, 'every pass is saved exactly once');
   assert.equal(r.listeners(), 0);
 });
 
@@ -2653,7 +2654,9 @@ test('U59 C5: a delayed title reply after replacement is inert; failure keeps us
     await plan.titled; await settle();
     assert.equal(rig.api.current, next); assert.deepEqual(rows.map(textOf), before);
     rig.titleWaits[1].resolve({ ok: false }); await next.plan.titled; await settle();
-    assert.equal(next.plan.titlesStatus, 'fallback'); assert.deepEqual(rows.map(textOf), before);
+    assert.equal(next.plan.titlesStatus, 'error');
+    assert.match(next.plan.titlesError, /note writer answered HTTP/);
+    assert.deepEqual(rows.map(textOf), before);
     press(rows[0]); await until(() => next.player?.playing);
   } finally { rig.close(); }
 });

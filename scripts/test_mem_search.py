@@ -6,8 +6,8 @@ import pytest
 
 import oc_mem
 from engine.desk import Desk
-from engine.store import StoreError
 from memory import chunking, edges, formats, labels, search, store
+from memory.desk_records import DeskModesUnreadable
 
 NOW = 1796209200000
 CFG = {"rrf_k": 60, "list_depth": 50, "top": 8, "time_floor": 0.35,
@@ -139,10 +139,7 @@ def test_show_and_walk(db, capsys):
     assert reached[0]["hit"]["ref"] == one["ref"] and reached[0]["hit"]["level"] == 1
 
 
-def test_kind_table_and_chunking():
-    assert labels.kind_of_title("⚖️ RESULT", tags=["prog-result"]) == "result"
-    assert labels.kind_of_title("A result", tags=["prog-result"]) == "result"
-    assert labels.kind_of_title("Anything", path="CARD.md") == "card"
+def test_chunking_paragraphs_and_fences():
     chunks = chunking.paragraphs("# A heading\nShort words.\n\n" + "Long words. " * 130 +
                                   "\n\n## Different heading\n> quoted words\n\nMy own words.",
                                   classify=lambda t: "pasted" if t.startswith(">") else "said")
@@ -182,18 +179,22 @@ def test_ingest_partial_build_and_busy_lock(db, tmp_path, monkeypatch, capsys):
     assert record["levels"]["1"]["kept"] == 1 and record["missing_levels"] == [2, 3, 4, 5]
     with (state / "ingest.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert oc_mem.cmd_ingest(args, cfg) == 0
+        assert oc_mem.cmd_ingest(args, cfg) == 1
     assert "another run is already going" in capsys.readouterr().out
+    skipped_record = json.loads((state / "ingest.log").read_text().splitlines()[-1])
+    assert skipped_record["skipped"] is True and skipped_record["exit_code"] == 1
 
 
 def test_vectors_fail_open_without_provider_details(db, monkeypatch):
+    from memory import embed
     add(db, "h:original#turn", "Searchable original words.")
     def fail(*args, **kwargs):
-        raise RuntimeError("sensitive provider details must not be printed")
+        raise embed.EmbeddingError("sensitive provider details must not be printed")
     monkeypatch.setattr(search.vectors, "source", fail)
     answer = search.search(db, search.Query("Searchable", levels=[1], now_ms=NOW))
     assert answer.levels["1"]
-    assert answer.footer["meaning_reason"] == "query embedding failed: RuntimeError"
+    assert answer.footer["meaning_reason"] == "query embedding failed: EmbeddingError"
+    assert "sensitive provider details" not in search.render_text(answer) + search.render_json(answer)
 
 
 def test_claim_quote_row_climbs_in_two_steps_and_relay_needs_original(db):
@@ -247,10 +248,16 @@ def test_exact_quotation_leads_repeated_partial_matches(db):
 
 
 def test_program_bar_reads_desk_modes_and_ignores_stale_yaml(tmp_path):
+    from engine.store import Store
+
     store_path = tmp_path / "authority" / "desk-test.sqlite3"
+    Store.open(store_path, create=True).close()
     with Desk.open(store_path) as desk:
-        desk.set_mode("[ap:TEST]", bar=[1, 3], grill_mode="auto")
-        desk.set_mode("default", bar=[2, 5], grill_mode="auto")
+        # Desk modes live in the Engine Room database; the fixture seeds the real table.
+        with desk.store.write(("desk", "state")) as tx:
+            for scope, bar in (("[ap:TEST]", [1, 3]), ("default", [2, 5])):
+                tx.execute("INSERT INTO desk_modes(scope,bar_json,grill_mode,set_by,set_at_ms) "
+                           "VALUES(?,?,?,?,?)", (scope, json.dumps(bar), "auto", "fixture", NOW))
     nexus = tmp_path / "nexus"
     (nexus / "memory").mkdir(parents=True)
     (nexus / "memory/desk-modes.yaml").write_text(formats.write_modes({
@@ -260,7 +267,7 @@ def test_program_bar_reads_desk_modes_and_ignores_stale_yaml(tmp_path):
     cfg = {"nexus_data": str(nexus), "engine_store_path": str(store_path)}
     assert search.program_bar(cfg, "[ap:TEST]") == [1, 3]
     assert search.program_bar(cfg, "[ap:OTHER]") == [2, 5]
-    with pytest.raises(StoreError):
+    with pytest.raises(DeskModesUnreadable):
         search.program_bar({**cfg, "engine_store_path": str(tmp_path / "absent")}, "[ap:TEST]")
 
 
@@ -336,7 +343,8 @@ def test_json_and_text_call_a_mechanical_predecessor_only_the_message_before_his
     previous = {"seq": 1, "id": "previous", "role": "assistant",
                 "text": "A different topic from the Manager.\n\nAnother paragraph, still not Dan."}
     turn = {"seq": 2, "id": "own", "role": "user", "text": "My own new subject is a dropdown.", "ts": NOW}
-    doc = l1_history.make_doc(session, turn, previous)
+    doc = l1_history.make_doc(session, turn, previous, metadata={"author_kind": "dan", "segments": [
+        {"kind": "said", "start": 0, "end": len(turn["text"])}]})
     db.upsert_doc(doc, doc["chunks"], doc["edges"])
     answer = search.search(db, search.Query("dropdown", levels=[1], no_vectors=True, now_ms=NOW))
     assert answer.levels["1"][0]["answering"].startswith("the message before his: ")
@@ -430,7 +438,8 @@ def test_show_text_caps_preceding_message_and_compacts_edges(db, monkeypatch, ca
     previous = {"seq": 1, "id": "prevmsg", "role": "assistant", "text": long_prev}
     dan_words = "Dan's own words stay completely intact even when the preceding reply is huge."
     turn = {"seq": 2, "id": "danmsg", "role": "user", "text": dan_words, "ts": NOW}
-    doc = l1_history.make_doc(session, turn, previous)
+    doc = l1_history.make_doc(session, turn, previous, metadata={"author_kind": "dan", "segments": [
+        {"kind": "said", "start": 0, "end": len(dan_words)}]})
     db.upsert_doc(doc, doc["chunks"], doc["edges"])
     target = add(db, "wf:carry1", "A Manager Anchor Point quoting Dan.", level=2)
     db.add_edges([{"src": target["ref"], "rel": "quotes", "dst": doc["key"] + "¶2", "how": "verified"}])

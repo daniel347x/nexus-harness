@@ -12,7 +12,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 (async()=>{
@@ -21,12 +21,11 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,what)=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
-  const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+  const base=new URL('../static/',location.href),shared=new URL('../static/',base);
   const read=async(name,root=base)=>{const response=await fetch(new URL(name,root));if(!response.ok)throw Error(name+' HTTP '+response.status);return response.text();};
   const safe=text=>text.replace(/<\/script/gi,'<\\/script');
   const S='/transcription-pane/static/';
-  const asset=(attr,file)=>attr+'="'+(file==='tool-record-text.js'||file==='tool-preview-core.js'?
-    '/chrome-extension/codenomad-session-watcher/':S)+file+'"';
+  const asset=(attr,file)=>attr+'="'+S+file+'"';
   const rewrite=html=>html.replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,attr,file)=>asset(attr,file));
   const shot=async name=>{const token=name+'-'+Date.now();window.shotRequest={name,token};await until(()=>window.shotApplied===token,'screenshot '+name);evidence.shots.push(name);};
   const click=async(frame,node)=>{node.scrollIntoView({block:'nearest'});await sleep(30);const a=frame.getBoundingClientRect(),b=node.getBoundingClientRect();

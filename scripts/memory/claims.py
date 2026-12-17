@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from oc_export_git import Repo
 from anchor_ids import parse_handle as _parse_handle
 from memory import formats, ids as memory_ids, quote, seats, store, vocab
-from memory.claims_store import ClaimsStore
+from memory.claims_store import ClaimsStore, RunNotRunningError
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
 from published_source import latest_published_root, stable_entry
 
@@ -68,20 +68,50 @@ def _emit(args, data: dict, text: str) -> None:
     print(json.dumps(data, ensure_ascii=False) if getattr(args, "json", False) else text)
 
 
-def _allowed(args) -> str | None:
-    category = seats.caller_category()
+def _caller_identity(*, room=None, env=None) -> tuple[str, str | None]:
+    """Identify level-4 writer caller strictly via I-3 session_identity + Room.session(sid)."""
+    from engine import identity
+
+    try:
+        sid = identity.session_identity(env)
+    except identity.IdentityRefused as err:
+        if err.code == "no_identity":
+            return "terminal", None
+        raise
+
+    owned_store = None
+    target_room = room
+    if target_room is None:
+        from engine.room import Room
+        from engine.store import Store
+
+        owned_store = Store.open()
+        target_room = Room(owned_store)
+    try:
+        ans = target_room.session(sid, live=False)
+    finally:
+        if owned_store is not None:
+            owned_store.close()
+    if isinstance(ans, dict) and ans.get("ok") is True and isinstance(ans.get("data"), dict):
+        if ans["data"].get("started_by_job") == "job:oc-mem-claims":
+            return "claim-writer", sid
+    return "other", sid
+
+
+def _allowed(args, *, room=None, env=None) -> tuple[str, str | None] | None:
+    category, sid = _caller_identity(room=room, env=env)
     if category in {"claim-writer", "terminal"}:
-        return category
-    _emit(args, {"error": f"Only the claim writer or a terminal may write level 4; caller is {category}."},
-          f"Refused: only the claim writer or a terminal may write level 4; caller is {category}.")
+        return category, sid
+    detail = f"{category} ({sid})" if sid else category
+    _emit(args, {"error": f"Only the claim writer or a terminal may write level 4; caller is {detail}."},
+          f"Refused: only the claim writer or a terminal may write level 4; caller is {detail}.")
     return None
 
 
-def _written_by(category: str) -> str:
+def _written_by(category: str, sid: str | None = None) -> str:
     if category == "terminal":
         return "terminal"
-    who = seats.caller_details()["identity"]
-    return "claim-writer " + str(who.get("conversation") or "unknown session")
+    return "claim-writer " + str(sid or "unknown session")
 
 
 def _repo(cfg) -> Repo:
@@ -126,21 +156,18 @@ def _record_run(cfg, run, *, written=(), refused=(), superseded=(), commit=None,
         claims.update_run(record["run"], summary=summary)
 
 
-def _ingest(levels: str) -> None:
-    """Refresh through the checkout's launcher; an unbuilt A2 is not a failure."""
+def _ingest(levels: str, *, post_commit: bool = False) -> None:
+    """Refresh by exit code; only an explicitly post-commit refresh may skip a held lock."""
+    from oc_mem import INGEST_LOCK_HELD, INGEST_SUCCESS, INGEST_UNBUILT_ONLY
+
     command = ["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest",
                "--levels", levels, "--no-embed"]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=3600)
+    done = subprocess.run(command, capture_output=True, text=True)
     text = (done.stdout or "") + (done.stderr or "")
-    # A1 returns 1 for an explicitly requested, not-yet-built level. Do not
-    # disguise an actual reader failure merely because A2 is also absent.
-    missing_only = done.returncode == 1 and "not built yet (piece A2)" in text
-    for line in text.splitlines():
-        if line.startswith("ingest L") and ": {" in line:
-            result = json.loads(line.split(": ", 1)[1])
-            if isinstance(result, dict) and (result.get("exit_code", 0) or result.get("error")):
-                missing_only = False
-    if done.returncode and (not missing_only or "ingest failed:" in text):
+    if post_commit and done.returncode == INGEST_LOCK_HELD:
+        print("Claim committed; memory refresh skipped because another ingest holds the lock.", file=sys.stderr)
+        return
+    if done.returncode not in (INGEST_SUCCESS, INGEST_UNBUILT_ONLY):
         raise RuntimeError(f"Memory ingest exited {done.returncode}: {text.strip()}")
     if text.strip():
         print(text.rstrip(), file=sys.stderr)
@@ -248,26 +275,29 @@ class DigestBundle:
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer or a terminal: verifies quotations against the index, commits rows to claims.sqlite3 first (allocating CLM-YYYYMMDD-NNN through H19), then submits one strictly one-way S10 topic render request whose applier reads only ClaimsStore.,
+#   comment=Writes verified level-4 claims for the claim writer (I-3 started_by_job='job:oc-mem-claims') or a terminal: verifies quotations, enforces mem_claim_runs.state='running' for --run, commits claims.sqlite3, then requests its one-way S10 topic render; a post-commit ingest lock skip is informational by exit code.,
 # ]
-def cmd_claim_add(args, cfg) -> int:
-    """Verify quotations against the index, commit to SQLite, then request a one-way render."""
+def cmd_claim_add(args, cfg, *, room=None, env=None) -> int:
+    """Verify, commit and render claims; a held post-commit refresh lock is informational."""
     dry = getattr(args, "dry_run", False)
-    category = seats.caller_category() if dry else _allowed(args)
-    if category is None:
-        return 1
+    if dry:
+        category, sid = _caller_identity(room=room, env=env)
+    else:
+        allowed = _allowed(args, room=room, env=env)
+        if allowed is None:
+            return 1
+        category, sid = allowed
     run = getattr(args, "run", None)
     payload = yaml.safe_load(Path(args.file).read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("claims"), list):
         raise ValueError("a claim draft needs a claims list")
     repo, now = _repo(cfg), _now()
-    by = _written_by(category) if category in {"terminal", "claim-writer"} else category
+    by = _written_by(category, sid) if category in {"terminal", "claim-writer"} else category
     day = f"{now:%Y%m%d}"
     with _claims_store(cfg) as claims:
         if run:
             canonical_run = memory_ids.parse_id(run, expected_kind="CW").canonical
-            if claims.get_run(canonical_run) is None:
-                raise ValueError(f"claim-writer run not found: {run}")
+            claims.require_running(canonical_run)
         topics = {topic["slug"]: topic for topic in claims.list_topics()}
         existing = {claim["id"]: claim for claim in claims.list_claims()}
         prepared_entries, refused = [], []
@@ -347,16 +377,18 @@ def cmd_claim_add(args, cfg) -> int:
     lines.extend(f"{claim['id']} · {claim['topic']} · {claim['heading']}" for claim in accepted)
     _emit(args, data, "\n".join(lines))
     if accepted and not dry:
-        _ingest("4")
+        _ingest("4", post_commit=True)
     return 1 if refused else 0
 
 
-def _change_claim(args, cfg, operation) -> int:
-    category = _allowed(args)
-    if category is None:
+def _change_claim(args, cfg, operation, *, room=None, env=None) -> int:
+    """Commit and render a claim change; a held post-commit refresh lock is informational."""
+    allowed = _allowed(args, room=room, env=env)
+    if allowed is None:
         return 1
+    category, sid = allowed
     ident = getattr(args, "claim_id", None) or getattr(args, "id", None)
-    now, by = _now(), _written_by(category)
+    now, by = _now(), _written_by(category, sid)
     with _claims_store(cfg) as claims:
         if claims.get_claim(ident) is None:
             raise ValueError(f"claim not found: {ident}")
@@ -395,7 +427,7 @@ def _change_claim(args, cfg, operation) -> int:
         raise ValueError(failed.error) from None
     sha = None if done.get("commit") in (None, "noop") else done.get("commit")
     _emit(args, {"claim": updated, "commit": sha}, f"{ident} · {operation} · commit {sha or 'unchanged'}")
-    _ingest("4")
+    _ingest("4", post_commit=True)
     return 0
 
 
@@ -442,11 +474,12 @@ def cmd_claims_list(args, cfg) -> int:
 #   kind=ast,
 #   comment=Compiles the capped horizon strictly from claims.sqlite3 through one durable horizon request whose applier reads only ClaimsStore; only the claim writer or a terminal may submit it.,
 # ]
-def cmd_claims_horizon(args, cfg) -> int:
+def cmd_claims_horizon(args, cfg, *, room=None, env=None) -> int:
     """Compile orientation, never evidence, through a durable horizon request."""
-    category = _allowed(args)
-    if category is None:
+    allowed = _allowed(args, room=room, env=env)
+    if allowed is None:
         return 1
+    category, sid = allowed
     run = getattr(args, "run", None)
     repo, now = _repo(cfg), _now()
     with _claims_store(cfg) as claims:
@@ -457,7 +490,7 @@ def cmd_claims_horizon(args, cfg) -> int:
             "horizon",
             f"horizon:{run or 'terminal'}",
             {"action": "render_horizon", "claims_db_path": str(claims.path),
-             "now_iso": _iso(now), "by": _written_by(category), "run": run,
+             "now_iso": _iso(now), "by": _written_by(category, sid), "run": run,
              "reason": "oc.sh mem claims horizon"},
         )
     try:
@@ -600,21 +633,72 @@ def _l2_leads(db, since: int, until: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _previous_runs(cfg) -> list[dict]:
-    """Every durable run, newest first, exactly as the App and the writer see it."""
-    with _claims_store(cfg) as claims:
-        return claims.list_runs()
-
-
-# A claims day starts at the old daily fire, 12:30 UTC (07:30 EST); the hourly timer fires at :30.
+# A claims day starts at 12:30 UTC (07:30 EST); the hourly timer fires at :30.
 _DAY_STARTS = day_time(12, 30)
-# Dan's one-hour cutoff on a claim-writer session (M-6903); the longest healthy run took 31 minutes.
+# Dan's third approved timeout ([ap:MGS0KW]): 1-hour cutoff on oc-mem-claims with no data loss.
 _CUTOFF = timedelta(hours=1)
 
 
+def _send_notice(key: str, body: str, *, store_handle=None, env=None, send_notice=None) -> dict:
+    """Send one keyed act-2 notice to role:primary through Core Mail.send (job:oc-mem-claims)."""
+    if send_notice is not None:
+        return send_notice(key=key, body=body, to="role:primary")
+    from engine.msg.store import Mail
+    from engine.store import Store
+
+    owned = None
+    target_store = store_handle
+    if target_store is None:
+        owned = Store.open()
+        target_store = owned
+    try:
+        row, created = Mail(target_store).send(
+            kind="notice",
+            to="role:primary",
+            key=key,
+            body=body,
+            act="notice",
+            env=env,
+            attested_actor=True,
+        )
+        return {"ok": True, "message_id": row["id"], "created": created, "key": key}
+    finally:
+        if owned is not None:
+            owned.close()
+
+
+def _close_claims_session(
+    session_id: str,
+    *,
+    store_handle=None,
+    room=None,
+    host=None,
+    env=None,
+    close_session=None,
+) -> dict:
+    """Invoke the ONE close act (`oc_seat.cmd_close`) as attested `job:oc-mem-claims`."""
+    if close_session is not None:
+        return close_session(session_id)
+    import argparse
+    import oc_backend
+    import oc_seat
+
+    try:
+        rc = oc_seat.cmd_close(
+            argparse.Namespace(sid=session_id),
+            store=store_handle,
+            room=room,
+            host=host,
+            env=env,
+            attested_actor=True,
+        )
+    except oc_backend.SeatError as exc:
+        return {"ok": False, "code": exc.code or "close_refused", "message": str(exc)}
+    return {"ok": rc == 0, "session": session_id, "exit_code": rc}
+
+
 def _window(since, previous, now) -> tuple[int, int]:
-    """Compute [since, until]; default anchors on the newest finished run only, so the days of a
-    failed, timed-out or merely started run are covered again by the next run."""
+    """Compute [since, until]; default anchors strictly on the newest finished run only."""
     if since is not None:
         match = re.fullmatch(r"([1-7])d", since)
         if not match:
@@ -685,6 +769,7 @@ def _first_message(data, folder: Path, cfg, execution_id: str) -> str:
         "", "Extract, judge with hindsight, write the real claims, compile horizon, then finish.",
         "If none are worth a claim, say so in your final account; still compile horizon and finish.",
         "Your final account names the helpers, claims written and refused, and the horizon commit.",
+        f"When done, close this seat last with: {launcher} card --done --covers M-‹id› --close",
     ])
     return "\n".join(lines) + "\n"
 
@@ -697,80 +782,251 @@ def _summary(data) -> str:
             f"Horizon commit: {data.get('horizon_commit') or 'none'}")
 
 
-def _start_run(args, cfg):
-    import seat_turn
-    from claude_headless.errors import EXECUTION_NOT_FOUND
+# @beacon[
+#   id=memory-claims@_start_run,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Start one unattended claim-writer run under run.lock using bounded mem_claim_runs queries, hourly done-today skip, Room/I-9/close_requested_at predecessor check and Dan's [ap:MGS0KW] 1-hour Core close cutoff across Claude/Neon/OpenCode, keyed act-2 role:primary notices, finished-only window anchoring (Condition 3a), full digest + inventory.md rebuild (Condition 3b), synchronous U2-P5 launch, and monotone post-start session writeback.,
+# ]
+def _start_run(
+    args,
+    cfg,
+    *,
+    store_handle=None,
+    room=None,
+    host=None,
+    env=None,
+    close_session=None,
+    send_notice=None,
+    dispatch=None,
+    check_policy=None,
+    resolve_backend=None,
+    ingest_fn=None,
+):
     from oc_backend import SeatError
 
-    previous = _previous_runs(cfg)
     now = _now()
+    now_ms = _milliseconds(now)
     day_start = datetime.combine(now.date(), _DAY_STARTS, timezone.utc)
     if day_start > now:
         day_start -= timedelta(days=1)
-    # The hourly timer's first question: did a run already finish this claims day? (An explicit --since
-    # is an operator's backfill and always runs.)
-    if getattr(args, "since", None) is None and any(
-            run.get("state") == "finished" and run.get("finished_at") and _instant(run["finished_at"]) >= day_start
-            for run in previous):
-        _emit(args, {"skipped": True, "reason": "finished today"},
-              "A claim-writer run already finished today; no new run started.")
-        return 0, None
-    if previous and previous[0].get("state") == "running" and previous[0].get("session"):
-        run, session = previous[0]["run"], previous[0]["session"]
-        try:   # The shared reader retains native ownership where available and covers OpenCode too.
-            turn = seat_turn.turn_end(session)
-            if turn.live is None:
-                raise SeatError("; ".join(turn.reasons) or "claim-writer session state is unknown")
-            alive = turn.owner != "gone" if turn.owner is not None else turn.live
-        except SeatError as error:
-            if error.code != EXECUTION_NOT_FOUND:
-                _emit(args, {"error": str(error)}, f"Claim-writer status failed: {error}")
-                return 3, None
-            alive = False
-        age = now - _instant(previous[0]["started_at"])
-        minutes = int(age.total_seconds() // 60)
-        if alive and age < _CUTOFF:
-            _emit(args, {"skipped": True, "run": run, "session": session},
-                  f"Claim writer {session} ({run}) is still working, {minutes} minutes in; no new run started.")
-            return 0, None
-        if alive:
-            from engine.meta.holds import decider
-            closed = seat_turn.close(session, decider("dan", "M-6903 claims one-hour cutoff"), force=True)
-            if not closed["ok"]:
-                _emit(args, {"error": closed}, f"Claim-writer close of {session} refused: "
-                      f"{closed.get('code')}: {closed.get('why')}; no new run started.")
-                return 3, None
-            why = f"timed out: its session {session} was closed {minutes} minutes after the run started"
-        else:
-            why = f"its session {session} is gone without finishing"
-        with _claims_store(cfg) as claims:
-            claims.update_run(run, state="failed", finished_at_ms=_milliseconds(now), error=why)
-        try:   # one notice to the Manager on duty, through the engine check's own role:primary Mail
-            import oc_engine
-            sent = oc_engine.send(
-                f"Memory claims: run {run} {why}. The hourly claims job marked it failed and starts a new run "
-                "now over the same days; claims it wrote stay, and the new run reads them in inventory.md "
-                "instead of writing them again. Look: journalctl -u oc-mem-claims -n 50 --no-pager",
-                key=f"oc-mem-claims:{run}")
-            print(f"notice {sent.get('outcome')} · {sent.get('message_id') or sent.get('detail')}", file=sys.stderr)
-        except Exception as error:  # noqa: BLE001 — a lost notice never holds the claims back
-            print(f"notice failed: {error}", file=sys.stderr)
-    since, until = _window(getattr(args, "since", None), previous, now)
-    root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
+
+    owned_store = None
+    target_store = store_handle
+    target_room = room
+
+    def _ensure_room():
+        nonlocal owned_store, target_store, target_room
+        if target_room is None:
+            from engine.room import Room
+            from engine.store import Store
+
+            if target_store is None:
+                owned_store = Store.open()
+                target_store = owned_store
+            target_room = Room(target_store)
+        return target_room
+
     claims = _claims_store(cfg)
     try:
+        # 1. Hourly check-and-retry ([ap:MGS0KW] Choice 1): skip once a run finished today;
+        # an explicit --since always runs.
+        if getattr(args, "since", None) is None and claims.has_finished_since(_milliseconds(day_start)):
+            _emit(args, {"skipped": True, "reason": "finished today"},
+                  "A claim-writer run already finished today; no new run started.")
+            return 0, None
+
+        # 2. Interrupted 'starting' rows (launcher exited before writeback): honest state + notice.
+        for stale in claims.interrupted_starting():
+            stale_run = stale["run"]
+            claims.mark_failed_null_session(
+                stale_run,
+                finished_at_ms=now_ms,
+                error="launcher_exited_before_writeback",
+            )
+            _send_notice(
+                f"claims-launch-unrecorded:{stale_run}",
+                f"Memory claims: run {stale_run} exited before recording its session id "
+                "(launcher_exited_before_writeback); marked failed and proceeding to start a new run.",
+                store_handle=target_store,
+                env=env,
+                send_notice=send_notice,
+            )
+
+        # 3. Bounded active / awaiting-drain predecessor check & Dan's 1-hour cutoff ([ap:MGS0KW] Choice 2).
+        for prev in claims.active_or_awaiting_drain():
+            prev_run = prev["run"]
+            prev_state = prev["state"]
+            prev_sid = prev["session"]
+            r = _ensure_room()
+            sess_ans = r.session(prev_sid, live=True)
+            if not isinstance(sess_ans, dict) or sess_ans.get("ok") is not True or not isinstance(sess_ans.get("data"), dict):
+                err = (sess_ans or {}).get("error") if isinstance(sess_ans, dict) else {"message": str(sess_ans)}
+                _emit(args, {"error": err, "run": prev_run, "session": prev_sid},
+                      f"Claim-writer session read for {prev_sid} ({prev_run}) failed: {err}")
+                return 3, None
+            sdata = sess_ans["data"]
+            engine = sdata.get("engine")
+            proc = sdata.get("process")
+            close_req = sdata.get("close_requested_at")
+            age = now - _instant(prev["started_at"])
+            minutes = int(age.total_seconds() // 60)
+
+            if engine in ("claude", "antigravity"):
+                if prev_state == "running":
+                    if proc == "alive":
+                        if age < _CUTOFF:
+                            _emit(args, {"skipped": True, "run": prev_run, "session": prev_sid},
+                                  f"Claim writer {prev_sid} ({prev_run}) is still working, {minutes} minutes in; no new run started.")
+                            return 0, None
+                        closed = _close_claims_session(
+                            prev_sid,
+                            store_handle=target_store,
+                            room=r,
+                            host=host,
+                            env=env,
+                            close_session=close_session,
+                        )
+                        if not closed.get("ok"):
+                            _emit(args, {"error": closed, "run": prev_run, "session": prev_sid},
+                                  f"Claim-writer close of {prev_sid} refused: "
+                                  f"{closed.get('code')}: {closed.get('message')}; no new run started.")
+                            return 3, None
+                        why = f"timed out: session {prev_sid} closed via job:oc-mem-claims at {minutes} minutes"
+                        claims.mark_timed_out(prev_run, error=why)
+                        _send_notice(
+                            f"claims-timed-out:{prev_run}",
+                            f"Memory claims: run {prev_run} ({prev_sid}) hit the 1-hour cutoff and was closed "
+                            "via job:oc-mem-claims; marked timed_out. The next hourly tick starts cleanly once gone.",
+                            store_handle=target_store,
+                            env=env,
+                            send_notice=send_notice,
+                        )
+                        _emit(args, {"timed_out": True, "run": prev_run, "session": prev_sid},
+                              f"Claim writer {prev_sid} ({prev_run}) closed at 1-hour cutoff; marked timed_out.")
+                        return 0, None
+                    if proc == "gone":
+                        claims.update_run(
+                            prev_run,
+                            state="failed",
+                            finished_at_ms=now_ms,
+                            error="session_gone_without_finishing",
+                        )
+                        _send_notice(
+                            f"claims-unfinished:{prev_run}",
+                            f"Memory claims: run {prev_run} ({prev_sid}) is gone without finishing; "
+                            "marked failed and starting a new run now over the same days.",
+                            store_handle=target_store,
+                            env=env,
+                            send_notice=send_notice,
+                        )
+                        continue
+                    _emit(args, {"error": "process_not_known", "run": prev_run, "session": prev_sid},
+                          f"Claim writer {prev_sid} ({prev_run}) process state is {proc!r}; failing closed.")
+                    return 3, None
+                else:
+                    # prev_state == 'timed_out' with finished_at_ms IS NULL
+                    if proc == "gone":
+                        claims.update_run(prev_run, finished_at_ms=now_ms)
+                        continue
+                    _send_notice(
+                        f"claims-held:{prev_run}",
+                        f"Memory claims: timed_out run {prev_run} ({prev_sid}) still reads process={proc!r}; "
+                        "holding without starting a new run until gone.",
+                        store_handle=target_store,
+                        env=env,
+                        send_notice=send_notice,
+                    )
+                    _emit(args, {"held": True, "run": prev_run, "session": prev_sid, "process": proc},
+                          f"Claim writer {prev_sid} ({prev_run}) is timed_out and still {proc}; holding.")
+                    return 0, None
+            elif engine == "opencode":
+                # OpenCode uses ONLY core's sole closure fact close_requested_at and started_at;
+                # never stop_kind and never /api/session/active.
+                if prev_state == "running":
+                    if close_req is not None:
+                        claims.update_run(
+                            prev_run,
+                            state="failed",
+                            finished_at_ms=now_ms,
+                            error="session_closed_without_finishing",
+                        )
+                        _send_notice(
+                            f"claims-unfinished:{prev_run}",
+                            f"Memory claims: OpenCode run {prev_run} ({prev_sid}) closed without finishing; "
+                            "marked failed and starting a new run now over the same days.",
+                            store_handle=target_store,
+                            env=env,
+                            send_notice=send_notice,
+                        )
+                        continue
+                    if age < _CUTOFF:
+                        _emit(args, {"skipped": True, "run": prev_run, "session": prev_sid},
+                              f"Claim writer {prev_sid} ({prev_run}) is still working, {minutes} minutes in; no new run started.")
+                        return 0, None
+                    closed = _close_claims_session(
+                        prev_sid,
+                        store_handle=target_store,
+                        room=r,
+                        host=host,
+                        env=env,
+                        close_session=close_session,
+                    )
+                    if not closed.get("ok"):
+                        _emit(args, {"error": closed, "run": prev_run, "session": prev_sid},
+                              f"Claim-writer close of {prev_sid} refused: "
+                              f"{closed.get('code')}: {closed.get('message')}; no new run started.")
+                        return 3, None
+                    why = f"timed out: opencode session {prev_sid} closed via job:oc-mem-claims at {minutes} minutes"
+                    claims.mark_timed_out(prev_run, error=why)
+                    _send_notice(
+                        f"claims-timed-out:{prev_run}",
+                        f"Memory claims: OpenCode run {prev_run} ({prev_sid}) hit the 1-hour cutoff and was closed "
+                        "via job:oc-mem-claims; marked timed_out. The next hourly tick starts cleanly.",
+                        store_handle=target_store,
+                        env=env,
+                        send_notice=send_notice,
+                    )
+                    _emit(args, {"timed_out": True, "run": prev_run, "session": prev_sid},
+                          f"Claim writer {prev_sid} ({prev_run}) closed at 1-hour cutoff; marked timed_out.")
+                    return 0, None
+                else:
+                    # prev_state == 'timed_out' with finished_at_ms IS NULL
+                    if close_req is not None:
+                        claims.update_run(prev_run, finished_at_ms=now_ms)
+                        continue
+                    _send_notice(
+                        f"claims-held:{prev_run}",
+                        f"Memory claims: timed_out OpenCode run {prev_run} ({prev_sid}) still has "
+                        "close_requested_at NULL; holding without starting a new run.",
+                        store_handle=target_store,
+                        env=env,
+                        send_notice=send_notice,
+                    )
+                    _emit(args, {"held": True, "run": prev_run, "session": prev_sid},
+                          f"Claim writer {prev_sid} ({prev_run}) is timed_out without close_requested_at; holding.")
+                    return 0, None
+            else:
+                _emit(args, {"error": f"unknown_engine: {engine!r}", "run": prev_run, "session": prev_sid},
+                      f"Claim writer {prev_sid} ({prev_run}) has unknown engine {engine!r}; failing closed.")
+                return 3, None
+
+        # 4. No-data-loss window anchor (Condition 3a): strictly newest finished run.
+        anchor = claims.newest_finished()
+        since, until = _window(getattr(args, "since", None), anchor, now)
+        root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
         run = claims.allocate_run_id(now)
         folder = (root / run).resolve()
         folder.mkdir(parents=True)
         for name in ("candidates", "drafts", "helpers"):
             (folder / name).mkdir()
         claims.create_run(
-            run, state="starting", started_at_ms=_milliseconds(now),
+            run, state="starting", started_at_ms=now_ms,
             summary={"since": since, "until": until,
                      "counts": {"written": 0, "refused": 0, "superseded": 0, "topics": []},
                      "digests": []})
         try:
-            _ingest("1,2")
+            (ingest_fn or _ingest)("1,2")
             all_claims = claims.list_claims()
             (folder / "inventory.md").write_text(_inventory(claims, now), encoding="utf-8")
             (folder / "l2-leads.md").write_text(_l2_leads(args.store, since, until), encoding="utf-8")
@@ -811,33 +1067,64 @@ def _start_run(args, cfg):
             def message(execution_id):
                 return _first_message(run_data, folder, cfg, execution_id)
 
-            receipt = seats.start_seat("claim-writer", folder, message,
-                                       **cfg["seats"]["claim_writer"], extra_labels={"run": run})
-            data = claims.get_run(run)
-            if data["state"] == "starting":
-                claims.update_run(run, session_id=receipt["execution_id"], state="running")
-            else:
-                claims.update_run(run, session_id=receipt["execution_id"])
-            return 0, claims.get_run(run)
+            seat_cfg = dict(cfg["seats"]["claim_writer"])
+            receipt = seats.start_seat(
+                "claim-writer",
+                folder,
+                message,
+                model=seat_cfg.get("model"),
+                effort=seat_cfg.get("effort"),
+                context_target=seat_cfg.get("context_target", 0.65),
+                agent=seat_cfg.get("agent"),
+                row=seat_cfg.get("row"),
+                role="worker",
+                title=f"Claims {run}",
+                m1_key=f"claims:{run}",
+                attested_job_start=True,
+                close_on_done=1,
+                store=target_store,
+                room=target_room,
+                host=host,
+                env=env,
+                dispatch=dispatch,
+                check_policy=check_policy,
+                resolve_backend=resolve_backend,
+            )
+            data = claims.mark_running_if_starting(run, receipt["execution_id"])
+            return 0, data
         except Exception as error:
-            data = claims.update_run(
-                run, state="failed", finished_at_ms=_milliseconds(_now()), error=str(error))
+            data = claims.mark_failed_null_session(
+                run, finished_at_ms=_milliseconds(_now()), error=str(error))
             _emit(args, data, f"{run} failed: {error}")
             return (3 if isinstance(error, SeatError) else 1), None
     finally:
         claims.close()
+        if owned_store is not None:
+            owned_store.close()
 
 
 # @beacon[
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=The hourly oc-mem-claims timer's entry (any caller may run it): under claims/run.lock it exits 0 at once when a run already finished this claims day (from 12:30 UTC; an explicit --since always runs); when the newest run is running it reads the existing cross-backend seat_turn verdict, retaining native ownership when present and holding an unknown reading, waits while under an hour, closes it through seat_turn.close past the one-hour cutoff, marks a closed or gone run failed with one role:primary notice through oc_engine.send, then starts. The default window anchors on the newest finished run only, so a cut-off run's days are redone. Ingests levels one and two, creates the run row before launching the configured frontier seat, records session_id only after seats.start_seat returns, and reports a refused start (SeatError) as exit three, which the engine check tells the Manager.,
+#   comment=The hourly oc-mem-claims timer entry: under claims/run.lock runs _start_run (hourly done-today skip, bounded active/awaiting-drain predecessor check and Dan's [ap:MGS0KW] 1-hour Core close cutoff across Claude/Neon/OpenCode, finished-only window anchoring, full digest/inventory rebuild, synchronous U2-P5 launch, and monotone post-start session writeback) and returns immediately with zero wait loop.,
 # ]
-def cmd_claims_run(args, cfg) -> int:
-    """One run at a time, and one finished run a claims day; no caller restriction and no vector prerequisite."""
-    import oc_claude
-
+def cmd_claims_run(
+    args,
+    cfg,
+    *,
+    store_handle=None,
+    room=None,
+    host=None,
+    env=None,
+    close_session=None,
+    send_notice=None,
+    dispatch=None,
+    check_policy=None,
+    resolve_backend=None,
+    ingest_fn=None,
+) -> int:
+    """One run at a time, and one finished run a claims day; returns cleanly once started."""
     folder = Path(cfg["state_dir"]).expanduser() / "claims"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "run.lock").open("a") as lock:
@@ -846,47 +1133,33 @@ def cmd_claims_run(args, cfg) -> int:
         except BlockingIOError:
             _emit(args, {"skipped": True}, "A claim-writer run is being started; no new run started.")
             return 0
-        code, data = _start_run(args, cfg)
+        code, data = _start_run(
+            args,
+            cfg,
+            store_handle=store_handle,
+            room=room,
+            host=host,
+            env=env,
+            close_session=close_session,
+            send_notice=send_notice,
+            dispatch=dispatch,
+            check_policy=check_policy,
+            resolve_backend=resolve_backend,
+            ingest_fn=ingest_fn,
+        )
     if data is None:
         return code
-    wait_command = ("bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh "
-                    f"wait {data['session']} --max 540")
-    if getattr(args, "no_wait", False):
-        _emit(args, {**data, "wait_command": wait_command}, _summary(data) + "\nWait: " + wait_command)
-        return 0
-    while True:
-        code = oc_claude.wait(data["session"], max_s=540, out=lambda line: print(line, file=sys.stderr))
-        if code != 2:
-            break
-    with _claims_store(cfg) as claims:
-        data = claims.get_run(data["run"])
-    _emit(args, data, _summary(data))
-    return 0 if code == 0 and data["state"] == "finished" else 1
-
-
-def cmd_claims_finish(args, cfg) -> int:
-    """Close the run with its actual command receipts, never inferred claims."""
-    if _allowed(args) is None:
-        return 1
-    run = memory_ids.parse_id(args.run, expected_kind="CW").canonical
-    with _claims_store(cfg) as claims:
-        if claims.get_run(run) is None:
-            raise ValueError(f"claim-writer run not found: {run}")
-        data = claims.update_run(run, state="finished", finished_at_ms=_milliseconds(_now()))
-    data.setdefault("counts", {"written": 0, "refused": 0, "superseded": 0, "topics": []})
     _emit(args, data, _summary(data))
     return 0
 
 
-def cmd_claims_import_legacy(args, cfg) -> int:
-    """One-time strict import of committed topic Markdown and legacy run.json files."""
-    repo = _repo(cfg)
-    dry = bool(getattr(args, "dry_run", False))
+def cmd_claims_finish(args, cfg, *, room=None, env=None) -> int:
+    """Close the run via strict CAS WHERE state='running'; refuses run_not_running after cutoff."""
+    if _allowed(args, room=room, env=env) is None:
+        return 1
+    run = memory_ids.parse_id(args.run, expected_kind="CW").canonical
     with _claims_store(cfg) as claims:
-        result = claims.import_from_git(repo, Path(cfg["state_dir"]).expanduser(), dry_run=dry)
-    text = ("Dry run: " if dry else "Imported ") + (
-        f"{result['claims']} claims · {result['topics']} topics · {result['runs']} runs"
-        f" · Git {result.get('git_sha') or 'no commit'}"
-        + (" (already imported)" if result.get("already_imported") else ""))
-    _emit(args, result, text)
+        data = claims.finish_run(run, _milliseconds(_now()))
+    data.setdefault("counts", {"written": 0, "refused": 0, "superseded": 0, "topics": []})
+    _emit(args, data, _summary(data))
     return 0

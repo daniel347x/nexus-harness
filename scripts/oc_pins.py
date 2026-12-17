@@ -1,345 +1,504 @@
-"""The shared uncapped pin store for the pane and the trim planner.
+"""Dan's engine star and Keep facade over Room.marks and MarkStore (U7-P13).
 
-Every read and write is an engine mark operation: ``SessionPins`` owns
-``mark_marks(kind='star')`` and ``mark_marks(kind='keep')`` only (the W5-A
-write-ownership rule, A3), never a JSON document, a lock file or ``mark_files``.
+Every read (`get`, `all`) goes strictly through paginated `Room.marks(kind="star"|"keep")`
+(I-4, fail-closed; zero direct reader handles or pre-migration probes). Every write
+(`set`, `mark`, `apply_batch`, `remove_many`, `restore`) attests its actor via aligned I-3
+(`session_identity` + `check_caller`, or an attested `app:*` unit via `attested_unit`) and
+commits inside `MarkStore.batch()`.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from pathlib import Path
 import re
 import threading
 import time
+from typing import Any
 
+from engine.identity import IdentityRefused, attested_unit, session_identity
 from engine.mark import MarkNotFoundError, MarkStore, addresses
+from engine.room import Room
+from engine.state.sessions import check_caller
 from engine.store import Store
 
 
-_UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-_PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|program:\[ap:[A-Z0-9]{6}\]'
-                      r'|session:(?:opencode:ses_[A-Za-z0-9]+'
-                      r'|claude:cc-' + _UUID + r'(?:/agent-[A-Za-z0-9_-]+)?'
-                      r'|antigravity:agy-' + _UUID + r'))')
+# Syntax-only wire-key pattern (Desk D-351: validates canonical key spelling only, never derives engine).
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_PIN_KEY = re.compile(
+    r"(?:program:[A-Z0-9]{6}|program:\[ap:[A-Z0-9]{6}\]"
+    r"|session:(?:(?:opencode:)?ses_[A-Za-z0-9]+"
+    r"|(?:claude:)?cc-" + _UUID + r"(?:/agent-[A-Za-z0-9_-]+)?"
+    r"|(?:antigravity:)?agy-" + _UUID + r"))"
+)
+
+
+class PinsReadError(RuntimeError):
+    """Room could not be read or returned an error for a mark/session lookup."""
+
+
+class _SnapshotCursor:
+    """Minimal read-only cursor adapting ReadSnapshot.read for check_caller."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _SnapshotTx:
+    """Minimal read-only Tx adapter over Store.read_snapshot() for check_caller."""
+
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+
+    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
+        return _SnapshotCursor(list(self._snap.read(sql, args)))
 
 
 # @beacon[
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=The one program/session star and Keep store over MarkStore, with no JSON or lock-file persistence. Every mutation preserves its return shape and captures a thread-local last_event_id before closing the store, so concurrent App writers can await their own committed Hub cursor. Clear retains program entries, restar restores them, Keep never invents a star and Undo never overwrites an active entry.,
+#   comment=Program and session star/Keep facade: reads strictly through paginated Room.marks(kind='star'|'keep') resolving session engines via Room.session (zero prefix derivation, zero direct store readers, zero retained/snapshot/standing); writes attest I-3 actor (session_identity + check_caller or attested app:* unit) before committing inside MarkStore.batch().,
 # ]
 class SessionPins:
-    """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
+    """Active star and Keep facade over Room.marks (reads) and MarkStore (I-3 attested writes)."""
 
-    Native Neon sessions use their permanent ``antigravity:agy-UUID`` host key,
-    not a native conversation ID, generation or History record.
-    ``set(key, False)`` and ``remove_many`` remove active membership, retaining
-    whole program entries as cleared star rows under ``retained()``. ``set(key)``
-    restores that exact entry, or creates a new timestamp if never starred;
-    repeated stars preserve every field. ``get``/``all`` and ``mark`` see ACTIVE
-    pins only: retained metadata gives no inclusion or trim protection, and a
-    Keep never invents a star. ``restore`` is atomic Undo: a currently active key
-    keeps its newer fields. Every mutation runs in ``MarkStore``'s own engine
-    transaction; reads fail closed with ``MarkMigrationPendingError`` until the
-    one-time mark migration has run.
-    """
+    _store_name = "stars"
+    _payload = "pins"
 
-    _retain_programs = True
-    _store_name = 'stars'
-    _payload = 'pins'
-
-    def __init__(self, path=None, lock_path=None, clock=time.time, *, store=None):
-        # The legacy JSON path/lock arguments are accepted and never touched: only `.path`
-        # survives, as a passive attribute for callers that display where the old store was.
-        self.path = Path(path) if path is not None else None
-        self.lock_path = Path(lock_path) if lock_path is not None else None
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.time,
+        store: Store | None = None,
+        room: Any = None,
+    ) -> None:
         self.clock = clock
         self.lock = threading.Lock()
         self._store = store
-        self._events = threading.local()
-
-    @property
-    def last_event_id(self) -> int | None:
-        """This calling thread's last mutation event; another HTTP writer cannot clobber it."""
-        return getattr(self._events, "last_event_id", None)
+        self._room_obj = room
 
     @staticmethod
-    def _check_key(key):
+    def _check_key(key: Any) -> None:
         if not isinstance(key, str) or not _PIN_KEY.fullmatch(key):
-            raise ValueError('a session:<session key> or program:<CORE> pin key is required')
+            raise ValueError("a session:<session key> or program:<CORE> pin key is required")
 
     @staticmethod
-    def _subject(key):
-        """The canonical mark subject for either accepted program spelling or a session wire key."""
-        if key.startswith('program:[ap:'):
-            return addresses.to_canonical('program:' + key[len('program:[ap:'):-1])
+    def _subject(key: str) -> str:
+        """Canonical mark subject for an accepted program spelling or session wire key."""
+        if key.startswith("program:[ap:"):
+            return addresses.to_canonical("program:" + key[len("program:[ap:"):-1])
         return addresses.to_canonical(key)
 
     @contextmanager
-    def _marks(self, read_only=False):
-        """One mark store for a read or a write: the injected store, else the engine store itself."""
-        if self._store is not None:
-            marks = MarkStore(self._store, clock=self.clock)
-            if not read_only and not marks.is_migrated() and (self.path is None or not self.path.exists()):
-                marks.admit_fresh()
-            yield marks
+    def _room(self):
+        """Yield a read-only Room handle (injected room, Room.over(store), or Room.open())."""
+        if self._room_obj is not None:
+            yield self._room_obj
             return
-        store = Store.reader() if read_only else Store.open()
+        if self._store is not None:
+            yield Room.over(self._store, clock=self.clock)
+            return
+        room = Room.open()
         try:
-            marks = MarkStore(store, clock=self.clock)
-            if not read_only and not marks.is_migrated() and (self.path is None or not self.path.exists()):
-                # A fresh store with no legacy mark file has nothing for the importer to move: admit it now,
-                # so the first pin on a new install works. An existing legacy file keeps the gate closed.
-                marks.admit_fresh()
-            yield marks
+            yield room
+        finally:
+            room.store.close()
+
+    @contextmanager
+    def _write_store(self):
+        """Yield a writable Store handle (injected store or Store.open())."""
+        if self._store is not None:
+            yield self._store
+            return
+        store = Store.open()
+        try:
+            yield store
         finally:
             store.close()
 
     @staticmethod
-    def _entry(ms, subject):
-        """The wire entry one subject is active as, or None: its pinned_at plus an active Keep."""
-        row = ms.get_mark(subject, 'star')
-        if row is None:
+    def _attest_actor(
+        store: Store,
+        *,
+        environ: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+        cgroup_file: Any = None,
+        ns_link: Any = None,
+        config_path: Any = None,
+    ) -> str:
+        """Attest the caller via aligned I-3: either an app:* system unit or session_identity + check_caller."""
+        if attested_actor:
+            kind, unit = attested_unit(
+                cgroup_file=cgroup_file,
+                ns_link=ns_link,
+                environ=environ,
+                config_path=config_path,
+            )
+            if kind != "app":
+                raise IdentityRefused(
+                    "not_attested",
+                    f"SessionPins write requires an app:* unit or attested session, got {kind}:{unit}",
+                )
+            return f"{kind}:{unit}"
+        sid = session_identity(environ)
+        with store.read_snapshot() as snap:
+            check_caller(_SnapshotTx(snap), sid, env=environ)
+        return sid
+
+    @staticmethod
+    def _paginate_marks(
+        room: Any,
+        *,
+        kind: str,
+        subject: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read every active mark row of kind (and optional subject) through paginated Room.marks."""
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            kwargs: dict[str, Any] = {"kind": kind, "limit": 100}
+            if subject is not None:
+                kwargs["subject"] = subject
+            if cursor is not None:
+                kwargs["cursor"] = cursor
+            ans = room.marks(**kwargs)
+            if not isinstance(ans, dict) or ans.get("ok") is not True:
+                code = ans.get("code") if isinstance(ans, dict) else "unreadable"
+                err = ans.get("error") if isinstance(ans, dict) else repr(ans)
+                raise PinsReadError(f"Room.marks({kind!r}) failed ({code}): {err}")
+            batch = ans.get("items")
+            if not isinstance(batch, list):
+                raise PinsReadError(f"Room.marks({kind!r}) returned malformed items: {type(batch).__name__}")
+            items.extend(batch)
+            if not ans.get("has_more"):
+                break
+            nxt = ans.get("next_cursor")
+            if not isinstance(nxt, str) or not nxt or nxt in seen_cursors:
+                raise PinsReadError(f"Room.marks({kind!r}) pagination cursor did not advance")
+            seen_cursors.add(nxt)
+            cursor = nxt
+        return items
+
+    @staticmethod
+    def _wire_key(room: Any, subject: str) -> str:
+        """Convert one canonical subject to a wire key; session engine comes strictly from Room.session."""
+        if subject.startswith("session:"):
+            sid = subject[len("session:"):]
+            ans = room.session(sid, live=False)
+            if not isinstance(ans, dict):
+                raise PinsReadError(f"Room.session({sid!r}) returned malformed reply")
+            if ans.get("ok") is True:
+                data = ans.get("data") or {}
+                engine = data.get("engine") if isinstance(data, dict) else None
+                if isinstance(engine, str) and engine in addresses.ENGINES:
+                    return addresses.to_wire(subject, engine=engine)
+                return addresses.to_wire(subject)
+            if ans.get("code") == "not_found":
+                return addresses.to_wire(subject)
+            raise PinsReadError(f"Room.session({sid!r}) failed ({ans.get('code')}): {ans.get('error')}")
+        return addresses.to_wire(subject)
+
+    @classmethod
+    def _room_entry(cls, room: Any, subject: str) -> dict[str, Any] | None:
+        """One active wire entry read strictly through Room.marks."""
+        stars = cls._paginate_marks(room, kind="star", subject=subject)
+        if not stars:
             return None
-        entry = {'pinned_at': row.set_at}
-        if ms.get_mark(subject, 'keep') is not None:
-            entry['mark'] = 'keep'
+        entry: dict[str, Any] = {"pinned_at": float(stars[0]["set_at"])}
+        keeps = cls._paginate_marks(room, kind="keep", subject=subject)
+        if keeps:
+            entry["mark"] = "keep"
         return entry
 
     @classmethod
-    def _entries(cls, ms):
-        """Every active program/session star by wire key; turn-item stars never belong to this store."""
-        kept = {row.subject for row in ms.list_marks(kind='keep')}
-        entries = {}
-        for row in ms.list_marks(kind='star'):
-            if not row.subject.startswith(('program:', 'session:')):
+    def _room_entries(cls, room: Any) -> dict[str, dict[str, Any]]:
+        """Every active program and session star entry read strictly through Room.marks."""
+        kept = {
+            row["subject"]
+            for row in cls._paginate_marks(room, kind="keep")
+            if isinstance(row, dict) and isinstance(row.get("subject"), str)
+        }
+        entries: dict[str, dict[str, Any]] = {}
+        for row in cls._paginate_marks(room, kind="star"):
+            if not isinstance(row, dict):
                 continue
-            entry = {'pinned_at': row.set_at}
-            if row.subject in kept:
-                entry['mark'] = 'keep'
-            entries[addresses.to_wire(row.subject)] = entry
+            subject = row.get("subject")
+            if not isinstance(subject, str) or not subject.startswith(("program:", "session:")):
+                continue
+            entry: dict[str, Any] = {"pinned_at": float(row["set_at"])}
+            if subject in kept:
+                entry["mark"] = "keep"
+            entries[cls._wire_key(room, subject)] = entry
         return entries
 
-    def _apply_set(self, ms, key, pinned):
-        """Star or clear one key on the open store; program clears retain the whole entry."""
+    @staticmethod
+    def _room_stars_revision(room: Any) -> str | None:
+        """Read the recorded stars revision from Room.mark_revisions; None when no revision is recorded."""
+        ans = room.mark_revisions(["stars"])
+        if not isinstance(ans, dict):
+            raise PinsReadError("Room.mark_revisions returned malformed reply")
+        if ans.get("ok") is True:
+            revs = (ans.get("data") or {}).get("revisions") or {}
+            val = revs.get("stars")
+            return str(val) if val is not None else None
+        if ans.get("code") == "not_found":
+            return None
+        raise PinsReadError(f"Room.mark_revisions failed ({ans.get('code')}): {ans.get('error')}")
+
+    def _apply_set(self, ms: MarkStore, key: str, pinned: bool) -> None:
+        """Star or clear one key inside an open MarkStore write transaction."""
         subject = self._subject(key)
         if pinned:
-            existing = ms.get_mark(subject, 'star', include_cleared=True)
-            # A re-star restores the exact entry it had: an active star, a retained program entry, or
-            # any cleared program star (cleared with no Keep, it still keeps its original timestamp).
-            preserve = (existing is None or existing.cleared_at is None
-                        or existing.meta.get('retained_keep') is not None
-                        or subject.startswith('program:'))
-            ms.set_mark(subject, 'star', preserve_set_at=preserve)
+            existing = ms.get_mark(subject, "star", include_cleared=True)
+            preserve = (
+                existing is None
+                or existing.cleared_at is None
+                or existing.meta.get("retained_keep") is not None
+                or subject.startswith("program:")
+            )
+            ms.set_mark(subject, "star", preserve_set_at=preserve)
             return
-        ms.clear_mark(subject, 'star', retain=subject.startswith('program:'))
+        ms.clear_mark(subject, "star", retain=subject.startswith("program:"))
 
-    def _apply_mark(self, ms, key, value):
-        """Set or remove one Keep on the open store; a missing pin answers False."""
+    def _apply_mark(self, ms: MarkStore, key: str, value: str | None) -> bool:
+        """Set or remove one Keep inside an open MarkStore write transaction; missing pin answers False."""
         subject = self._subject(key)
-        if value == 'keep':
+        if value == "keep":
             try:
-                ms.set_mark(subject, 'keep')
+                ms.set_mark(subject, "keep")
             except MarkNotFoundError:
                 return False
             return True
-        if ms.get_mark(subject, 'star') is None:
+        if ms.get_mark(subject, "star") is None:
             return False
-        ms.clear_mark(subject, 'keep')
+        ms.clear_mark(subject, "keep")
         return True
 
-    def get(self, key):
-        """One active pin entry, with mark 'keep' when kept; None when it is not active."""
+    def get(self, key: str) -> dict[str, Any] | None:
+        """One active pin entry via Room.marks, with mark 'keep' when kept; None when not active."""
         self._check_key(key)
-        with self.lock, self._marks(read_only=True) as ms:
-            return self._entry(ms, self._subject(key))
+        with self.lock, self._room() as room:
+            return self._room_entry(room, self._subject(key))
 
-    def all(self):
-        """Every active program and session star entry by wire key."""
-        with self.lock, self._marks(read_only=True) as ms:
-            return self._entries(ms)
+    def all(self) -> dict[str, dict[str, Any]]:
+        """Every active program and session star entry via paginated Room.marks."""
+        with self.lock, self._room() as room:
+            return self._room_entries(room)
 
-    def retained(self, keys=None):
-        """Cleared program star entries (all of them unless keys are named): the evidence a card
-        Clear's lost reply reconciles against. Retained metadata gives no trim protection."""
-        wanted = None
-        if keys is not None:
-            wanted = {key for key in (keys if isinstance(keys, (list, tuple, set, dict)) else [keys])
-                      if isinstance(key, str)}
-        with self.lock, self._marks(read_only=True) as ms:
-            entries = {}
-            for row in ms.list_marks(kind='star', include_cleared=True):
-                if row.cleared_at is None or not row.subject.startswith('program:'):
-                    continue
-                wire = addresses.to_wire(row.subject)
-                if wanted is not None and wire not in wanted:
-                    continue
-                entry = {'pinned_at': row.set_at}
-                if row.meta.get('retained_keep') is True:
-                    entry['mark'] = 'keep'
-                entries[wire] = entry
-            return entries
-
-    # @beacon[
-    #   id=opc-history@SessionPins.snapshot,
-    #   slice_labels=opc-history,opc-marks,
-    #   kind=ast,
-    #   comment=Fresh active entries and the mark revision read under the store lock, pairing entries with the revision of the same read. standing() is the same dict without the revision, for callers that already depend on that shape.,
-    # ]
-    def snapshot(self):
-        """Entries, state and revision captured under the store lock, after a fresh read."""
-        with self.lock, self._marks(read_only=True) as ms:
-            return {'state': 'ok', 'pins': self._entries(ms), 'path': str(ms._store.path or ''),
-                    'detail': '', 'revision': ms.revision('stars')}
-
-    def standing(self):
-        """Freshly read ★ state: R4 trusts only a fully migrated mark store."""
-        shot = self.snapshot()
-        shot.pop('revision', None)
-        return shot
-
-    def _set_change(self, key, pinned):
-        """The per-key mutation behind set(): applies to the open store, holding no lock itself."""
-        def change(ms):
+    def _set_change(self, key: str, pinned: bool):
+        def change(ms: MarkStore) -> None:
             self._apply_set(ms, key, pinned)
+
         return change
 
-    def set(self, key, pinned=True):
-        """Star/unstar and capture this thread's commit; program off/on restores every field."""
-        self._events.last_event_id = None
+    def set(
+        self,
+        key: str,
+        pinned: bool = True,
+        *,
+        environ: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+        cgroup_file: Any = None,
+        ns_link: Any = None,
+        config_path: Any = None,
+    ) -> bool:
+        """Star or unstar one key after I-3 actor attestation."""
         self._check_key(key)
-        with self.lock, self._marks() as ms:
+        with self.lock, self._write_store() as store:
+            self._attest_actor(
+                store,
+                environ=environ,
+                attested_actor=attested_actor,
+                cgroup_file=cgroup_file,
+                ns_link=ns_link,
+                config_path=config_path,
+            )
+            ms = MarkStore(store, clock=self.clock)
             ms.batch(self._set_change(key, pinned))
-            self._events.last_event_id = ms.last_event_id
         return bool(pinned)
 
-    def _mark_change(self, key, value):
-        """The per-key mutation behind mark(): applies to the open store, holding no lock itself."""
-        def change(ms):
+    def _mark_change(self, key: str, value: str | None):
+        def change(ms: MarkStore) -> bool:
             return self._apply_mark(ms, key, value)
+
         return change
 
-    def mark(self, key, value):
-        """Set ('keep') or remove (None) one existing pin's mark; returns False for a missing pin."""
-        self._events.last_event_id = None
+    def mark(
+        self,
+        key: str,
+        value: str | None,
+        *,
+        environ: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+        cgroup_file: Any = None,
+        ns_link: Any = None,
+        config_path: Any = None,
+    ) -> bool:
+        """Set ('keep') or remove (None) one existing pin's Keep mark after I-3 actor attestation."""
         self._check_key(key)
-        if value not in ('keep', None):
+        if value not in ("keep", None):
             raise ValueError("a pin mark is 'keep' or None")
-        with self.lock, self._marks() as ms:
-            result = ms.batch(self._mark_change(key, value))
-            self._events.last_event_id = ms.last_event_id
-            return result
+        with self.lock, self._write_store() as store:
+            self._attest_actor(
+                store,
+                environ=environ,
+                attested_actor=attested_actor,
+                cgroup_file=cgroup_file,
+                ns_link=ns_link,
+                config_path=config_path,
+            )
+            ms = MarkStore(store, clock=self.clock)
+            return bool(ms.batch(self._mark_change(key, value)))
+
+    @staticmethod
+    def _tx_entry(ms: MarkStore, subject: str) -> dict[str, Any] | None:
+        """In-transaction entry snapshot strictly inside MarkStore.batch() for prior/result deltas."""
+        row = ms.get_mark(subject, "star")
+        if row is None:
+            return None
+        entry: dict[str, Any] = {"pinned_at": float(row.set_at)}
+        if ms.get_mark(subject, "keep") is not None:
+            entry["mark"] = "keep"
+        return entry
 
     # @beacon[
     #   id=opc-history@SessionPins.apply_batch,
     #   slice_labels=opc-history,opc-marks,
     #   kind=ast,
-    #   comment=Every per-key pin change runs in ONE MarkStore transaction; after commit, captures the calling thread's last_event_id and returns unchanged per-key outcomes, active entries and route revision.,
+    #   comment=Attests I-3 actor (session_identity + check_caller or attested app:* unit), executes multi-key star/Keep callbacks inside ONE outer MarkStore.batch() write transaction, and reads back active entries and recorded stars revision strictly via Room.marks and Room.mark_revisions.,
     # ]
-    def apply_batch(self, changes):
-        """One transaction for every per-key change; answers each key's entry as read (prior) and as
-        the batch left it (result), the document's active entries and its revision."""
-        self._events.last_event_id = None
-        changes = list(changes)
-        for key, _ in changes:
+    def apply_batch(
+        self,
+        changes: Iterable[tuple[str, Callable[[MarkStore], Any]]],
+        *,
+        environ: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+        cgroup_file: Any = None,
+        ns_link: Any = None,
+        config_path: Any = None,
+    ) -> dict[str, Any]:
+        """Run per-key mark mutations in one transaction after I-3 attestation; read back via Room."""
+        change_list = list(changes)
+        for key, _ in change_list:
             self._check_key(key)
-        with self.lock, self._marks() as ms:
-            def batch(store):
-                outcomes = []
-                for key, change in changes:
+        with self.lock, self._write_store() as store:
+            actor = self._attest_actor(
+                store,
+                environ=environ,
+                attested_actor=attested_actor,
+                cgroup_file=cgroup_file,
+                ns_link=ns_link,
+                config_path=config_path,
+            )
+            ms = MarkStore(store, clock=self.clock)
+
+            def batch(tx_ms: MarkStore) -> list[tuple[str, dict[str, Any] | None, dict[str, Any] | None]]:
+                outcomes: list[tuple[str, dict[str, Any] | None, dict[str, Any] | None]] = []
+                for key, change in change_list:
                     subject = self._subject(key)
-                    prior = self._entry(store, subject)
-                    change(store)
-                    outcomes.append((key, prior, self._entry(store, subject)))
+                    prior = self._tx_entry(tx_ms, subject)
+                    change(tx_ms)
+                    outcomes.append((key, prior, self._tx_entry(tx_ms, subject)))
                 return outcomes
 
             outcomes = ms.batch(batch)
-            self._events.last_event_id = ms.last_event_id
-            return {'published': True, 'outcomes': outcomes, 'entries': self._entries(ms),
-                    'revision': ms.revision('stars')}
+            room = self._room_obj if self._room_obj is not None else Room.over(store, clock=self.clock)
+            return {
+                "published": True,
+                "actor": actor,
+                "outcomes": outcomes,
+                "entries": self._room_entries(room),
+                "revision": self._room_stars_revision(room),
+            }
 
-    def remove_many(self, keys):
-        """Clear in ONE transaction, remembering whole program entries; return the removed entries."""
-        self._events.last_event_id = None
-        keys = list(keys)
-        for key in keys:
+    def remove_many(
+        self,
+        keys: Iterable[str],
+        *,
+        environ: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+        cgroup_file: Any = None,
+        ns_link: Any = None,
+        config_path: Any = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Clear stars in one transaction after I-3 attestation; return removed entries."""
+        key_list = list(keys)
+        for key in key_list:
             self._check_key(key)
-        removed = {}
-        with self.lock, self._marks() as ms:
-            def batch(store):
-                for key in keys:
+        removed: dict[str, dict[str, Any]] = {}
+        with self.lock, self._write_store() as store:
+            self._attest_actor(
+                store,
+                environ=environ,
+                attested_actor=attested_actor,
+                cgroup_file=cgroup_file,
+                ns_link=ns_link,
+                config_path=config_path,
+            )
+            ms = MarkStore(store, clock=self.clock)
+
+            def batch(tx_ms: MarkStore) -> None:
+                for key in key_list:
                     subject = self._subject(key)
-                    entry = self._entry(store, subject)
+                    entry = self._tx_entry(tx_ms, subject)
                     if entry is None:
                         continue
-                    store.clear_mark(subject, 'star', retain=subject.startswith('program:'))
+                    tx_ms.clear_mark(subject, "star", retain=subject.startswith("program:"))
                     removed[key] = entry
 
             ms.batch(batch)
-            self._events.last_event_id = ms.last_event_id
         return removed
 
-    def restore(self, entries):
-        """Undo in ONE transaction; an active pin keeps its newer fields.
-
-        Returns the {key: entry} mapping actually restored: a key starred again before
-        the undo is left exactly as it now is, so nothing newer is overwritten.
-        """
-        self._events.last_event_id = None
-        if not isinstance(entries, dict):
-            raise ValueError('restore needs a {pin key: {pinned_at, ...}} mapping')
-        prepared = {}
+    # @beacon[
+    #   id=opc-history@SessionPins.restore,
+    #   slice_labels=opc-history,opc-marks,
+    #   kind=ast,
+    #   comment=Multi-program and session Undo after I-3 actor attestation inside ONE outer MarkStore.batch() write transaction: skips keys already carrying an active star, restores set_at via set_mark(star, preserve_set_at=False), and re-applies Keep when entry.mark=='keep'.,
+    # ]
+    def restore(
+        self,
+        entries: Mapping[str, Mapping[str, Any]],
+        *,
+        environ: Mapping[str, Any] | None = None,
+        attested_actor: bool = False,
+        cgroup_file: Any = None,
+        ns_link: Any = None,
+        config_path: Any = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Undo cleared pins in one transaction after I-3 attestation; active pins stay untouched."""
+        if not isinstance(entries, Mapping):
+            raise ValueError("restore needs a {pin key: {pinned_at, ...}} mapping")
+        prepared: dict[str, dict[str, Any]] = {}
         for key, entry in entries.items():
             self._check_key(key)
-            if not isinstance(entry, dict) or type(entry.get('pinned_at')) not in (int, float):
-                raise ValueError('a restored pin needs a {pinned_at: epoch seconds} entry')
+            if not isinstance(entry, Mapping) or type(entry.get("pinned_at")) not in (int, float):
+                raise ValueError("a restored pin needs a {pinned_at: epoch seconds} entry")
             prepared[key] = dict(entry)
-        restored = {}
-        with self.lock, self._marks() as ms:
-            def batch(store):
+        restored: dict[str, dict[str, Any]] = {}
+        with self.lock, self._write_store() as store:
+            self._attest_actor(
+                store,
+                environ=environ,
+                attested_actor=attested_actor,
+                cgroup_file=cgroup_file,
+                ns_link=ns_link,
+                config_path=config_path,
+            )
+            ms = MarkStore(store, clock=self.clock)
+
+            def batch(tx_ms: MarkStore) -> None:
                 for key, entry in prepared.items():
                     subject = self._subject(key)
-                    if store.get_mark(subject, 'star') is not None:
+                    if tx_ms.get_mark(subject, "star") is not None:
                         continue
-                    store.set_mark(subject, 'star', set_at=entry['pinned_at'], preserve_set_at=False)
-                    if entry.get('mark') == 'keep':
-                        store.set_mark(subject, 'keep')
+                    tx_ms.set_mark(subject, "star", set_at=entry["pinned_at"], preserve_set_at=False)
+                    if entry.get("mark") == "keep":
+                        tx_ms.set_mark(subject, "keep")
                     restored[key] = dict(entry)
 
             ms.batch(batch)
-            self._events.last_event_id = ms.last_event_id
         return restored
-
-
-# @beacon[
-#   id=opc-pins@star_new_program,
-#   slice_labels=opc-basic,opc-pane,
-#   kind=ast,
-#   comment=Best-effort program-birth star in SessionPins (no server); keep an existing pin's timestamp, print one success or warning line, and never open the store on a dry run. Birth-only admission belongs to oc_quick and oc_launch, never to pin presence.,
-# ]
-def star_new_program(program: str, *, dry_run: bool = False) -> None:
-    """Star only a caller-proved birth; absence of a pin never proves a birth.
-
-    oc_quick calls once when it assigns the new root's AP-ID; oc_launch claims
-    a full program's first reservation before calling. A store failure must not
-    stop either launch. Dry runs may use the not-yet-allocated root placeholder.
-    """
-    if dry_run:
-        print(f"★ would star {program} (Favorite programs)", flush=True)
-        return
-    try:
-        match = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program)
-        if not match:
-            raise ValueError('the program root needs a 6-character AP-ID core')
-        pins = SessionPins()
-        key = f'program:{match[1]}'
-        if pins.get(key) is not None:
-            print(f"★ already starred {program} (Favorite programs)", flush=True)
-            return
-        pins.set(key)
-    except Exception as error:  # A favorite is useful, never a launch prerequisite.
-        reason = ' '.join(str(error).splitlines()) or type(error).__name__
-        print(f"⚠️ program {program} was not starred: {type(error).__name__}: {reason}", flush=True)
-        return
-    print(f"★ starred {program} (Favorite programs)", flush=True)

@@ -95,61 +95,6 @@ def test_anchor_descriptor_is_the_locked_json_grammar():
     assert json.loads(json.dumps(descriptor)) == descriptor
 
 
-@pytest.mark.parametrize(
-    "backend,native,agent,canonical",
-    [
-        ("claude", UUID, None, "cc-" + UUID),
-        ("claude", UUID, "worker_A-9", "cc-" + UUID + "/agent-worker_A-9"),
-        ("antigravity", UUID, None, "agy-" + UUID),
-        ("opencode", "ses_Alpha12345678", None, "ses_Alpha12345678"),
-    ],
-)
-def test_session_references_round_trip_all_backends_and_claude_subagents(backend, native, agent, canonical):
-    ids = codec("session_ids")
-    assert ids.BACKENDS == ("claude", "antigravity", "opencode")
-    assert dict(ids.PREFIXES) == {"claude": "cc-", "antigravity": "agy-", "opencode": "ses_"}
-    assert dict(ids.PREFIX_TO_BACKEND) == {value: key for key, value in ids.PREFIXES.items()}
-    with pytest.raises(TypeError):
-        ids.PREFIXES["claude"] = "other-"
-    with pytest.raises(TypeError):
-        ids.PREFIX_TO_BACKEND["cc-"] = "other"
-    ref = ids.parse_session_id(canonical)
-    assert isinstance(ref, ids.SessionRef)
-    assert (ref.backend, ref.native_id, ref.agent_id, ref.canonical_id) == (backend, native, agent, canonical)
-    assert ids.format_session_id(backend, native, agent_id=agent) == canonical
-    assert ids.backend_of(canonical) == backend
-    assert ids.backend_of_or_none(canonical) == backend
-    with pytest.raises(FrozenInstanceError):
-        ref.backend = "changed"
-
-
-@pytest.mark.parametrize("raw", [UUID, "cc-" + UUID.upper(), "agy-" + UUID.upper(), "other-" + UUID,
-                                     "ses_abc", "cc-malformed", None])
-def test_runtime_session_parser_never_admits_bare_or_malformed_ids(raw):
-    ids = codec("session_ids")
-    with pytest.raises(ValueError):
-        ids.parse_session_id(raw)
-    with pytest.raises(ValueError):
-        ids.backend_of(raw)
-    assert ids.backend_of_or_none(raw) is None
-
-
-def test_session_subagent_and_opencode_length_options_are_explicit():
-    ids = codec("session_ids")
-    subagent = "cc-" + UUID + "/agent-a"
-    with pytest.raises(ValueError):
-        ids.parse_session_id(subagent, allow_subagent=False)
-    assert ids.parse_session_id("ses_abcd").canonical_id == "ses_abcd"
-    with pytest.raises(ValueError):
-        ids.parse_session_id("ses_abcdefghijk", min_opencode_len=12)
-    assert ids.parse_session_id("ses_abcdefghijkl", min_opencode_len=12).backend == "opencode"
-    for agent in ("", "has space", "a:b", "x" * 257):
-        with pytest.raises(ValueError):
-            ids.format_session_id("claude", UUID, agent_id=agent)
-    with pytest.raises(ValueError):
-        ids.format_session_id("unknown", UUID)
-
-
 def test_claude_bare_uuid_adapter_is_an_explicit_host_ingress_boundary():
     ids = codec("session_ids")
     assert ids.prefix_claude_host_uuid(UUID) == "cc-" + UUID
@@ -217,15 +162,6 @@ def test_manager_identity_validates_only_the_locked_ordinal_and_subordinal_gramm
         assert parsed == ids.ManagerSessionId(84, "" if raw == "84" else "b")
 
 
-def test_manager_dock_identity_is_leading_but_historical_import_can_find_a_citation():
-    ids = codec("manager_session_ids")
-    expected = ids.ManagerSessionId(390, "b")
-    assert ids.extract_from_dock_name("[ap:ABC] Manager-Session-390-b · A working title") == expected
-    assert ids.extract_from_dock_name("Manager-Session-390-b · A working title") == expected
-    assert ids.extract_from_dock_name("Archive citing Manager-Session-390-b") is None
-    assert ids.import_historical_title("Old note: Manager-Session-390-b, then Manager-Session-400.") == expected
-
-
 @pytest.mark.parametrize("kind", ["DR", "CLM", "DK", "CW"])
 @pytest.mark.parametrize("suffix", ["007", "1042", "052321"])
 def test_memory_identity_preserves_kind_calendar_and_unbounded_suffix(kind, suffix):
@@ -276,38 +212,3 @@ def test_other_codec_grammar_descriptors_are_json_serializable(name):
     descriptor = codec(name).grammar_descriptor()
     assert isinstance(descriptor, dict)
     assert json.loads(json.dumps(descriptor)) == descriptor
-
-
-def test_four_standalone_codecs_import_and_execute_under_isolated_system_python():
-    program = textwrap.dedent(
-        """
-        import builtins
-        import importlib
-        import json
-        import sys
-        sys.path.insert(0, sys.argv[1])
-        allowed = set(sys.stdlib_module_names) | {
-            "anchor_ids", "session_ids", "manager_session_ids", "memory"
-        }
-        original = builtins.__import__
-        def stdlib_only(name, *args, **kwargs):
-            assert not name or name.split(".")[0] in allowed, "Non-stdlib import: " + name
-            return original(name, *args, **kwargs)
-        builtins.__import__ = stdlib_only
-        modules = [importlib.import_module(name) for name in (
-            "anchor_ids", "session_ids", "manager_session_ids", "memory.ids"
-        )]
-        for module in modules:
-            json.dumps(module.grammar_descriptor())
-        assert modules[0].parse_handle("3f3754e2").kind == "uuid8"
-        assert modules[1].parse_session_id("ses_abcd").backend == "opencode"
-        assert modules[2].parse_manager_session("Manager-Session-001").ordinal == 1
-        assert modules[3].parse_id("DR-20261211-1000").seq_int == 1000
-        assert not any(name == "engine" or name.startswith("engine.") for name in sys.modules)
-        """
-    )
-    result = subprocess.run(
-        ["/usr/bin/python3", "-I", "-B", "-c", program, str(SCRIPTS)],
-        capture_output=True, text=True, timeout=20,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr

@@ -1,15 +1,14 @@
 """Visual-only 📌 pins in the engine's mark tables, independent of ★.
 
 Showcase writes `mark_marks(kind='showcase')` through MarkStore and never touches `SessionPins.set`/`_write`,
-never creates a `kind='star'` row, and never reads stars, cards, Workflowy or program records. Reads answer from
-the process `AppRoomHub`'s RAM projection of the showcase document. The Library path and lock a caller may still
-pass are accepted and ignored.
+never creates a `kind='star'` row, and never reads stars, cards, Workflowy or program records. Every read is one
+request-scoped `MarkStore` read and every write one mark transaction. The Library path and lock a caller may
+still pass are accepted and ignored.
 """
 from __future__ import annotations
 
 import time
 
-import hub_mark_projection
 import mark_document
 from oc_pins import SessionPins
 
@@ -18,7 +17,7 @@ from oc_pins import SessionPins
 #   id=opc-pane@Showcase,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Visual-only 📌 pins held in the engine store as mark_marks(kind='showcase') with no retention and no star: set/unset and one promised batch write through MarkStore, while every read and the revisioned snapshot answer from the AppRoomHub's frozen RAM snapshot. Never calls SessionPins.set/_write and never touches the Library showcase file.,
+#   comment=Visual-only 📌 pins held in the engine store as mark_marks(kind='showcase') with no retention and no star: set/unset and one promised batch write through MarkStore normalizing incoming keys to canonical engine-free wire keys so repeated sets keep pinned_at without duplicates and clears commit reliably to SQLite, while every read and the revisioned snapshot open one request-scoped MarkStore.reader() read of the store's own showcase rows and its revision counter. Never calls SessionPins.set/_write and never touches the Library showcase file.,
 # ]
 class Showcase:
     """Independent {schemaVersion: 1, showcase: {key: {pinned_at}}}; no retention."""
@@ -39,36 +38,41 @@ class Showcase:
         from engine.mark.addresses import to_canonical
         return to_canonical(key)
 
+    @classmethod
+    def _wire(cls, key):
+        from engine.mark.addresses import to_wire
+        return to_wire(cls._subject(key))
+
     @staticmethod
     def _entries(marks):
         from engine.mark.addresses import to_wire
         return {to_wire(row.subject): {'pinned_at': row.set_at} for row in marks.list_marks('showcase')}
 
     def get(self, key):
-        from engine.mark.addresses import to_wire
         subject = self._subject(key)
-        entry = hub_mark_projection.mark_snapshot('showcase')[1].get(to_wire(subject))
-        return dict(entry) if entry is not None else None
+        with mark_document.read_marks() as marks:
+            row = marks.get_mark(subject, self.kind)
+        return {'pinned_at': row.set_at} if row is not None else None
 
     def all(self):
-        return hub_mark_projection.mark_snapshot('showcase')[1]
+        with mark_document.read_marks() as marks:
+            return self._entries(marks)
 
-    def snapshot(self, *, rev=None, uncached=False):
-        """Entries, state and the Hub projection's own revision, as a marks GET needs."""
-        revision, entries, _data = hub_mark_projection.mark_snapshot('showcase')
-        if not uncached and rev is not None and rev == revision:
-            return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
-        return {'state': 'ok', 'pins': entries, 'path': '', 'detail': '', 'revision': revision}
+    def snapshot(self):
+        """Entries and the store's own showcase revision, both from one request-scoped read."""
+        with mark_document.read_marks() as marks:
+            return {'pins': self._entries(marks), 'revision': marks.revision(self.rev_kind)}
 
     def _set_change(self, key, pinned):
         """The per-key mutation behind set(): applies to the in-batch pins dict, holding no lock itself."""
+        wire = self._wire(key)
         def change(pins):
             if pinned:
-                if key in pins:  # A repeated pin keeps the entry it already had.
+                if wire in pins:  # A repeated pin keeps the entry it already had.
                     return True, False
-                pins[key] = {'pinned_at': self.clock()}
+                pins[wire] = {'pinned_at': float(self.clock())}
                 return True, True
-            entry = pins.pop(key, None)
+            entry = pins.pop(wire, None)
             return False, entry is not None
         return change
 
@@ -88,15 +92,17 @@ class Showcase:
             pins = {key: dict(value) for key, value in self._entries(marks).items()}
             outcomes, changed = [], False
             for key, change in changes:
-                prior = dict(pins[key]) if key in pins else None
+                wire = self._wire(key)
+                prior = dict(pins[wire]) if wire in pins else None
                 _, key_changed = change(pins)
                 changed = changed or key_changed
-                outcomes.append((key, prior, dict(pins[key]) if key in pins else None))
+                outcomes.append((key, prior, dict(pins[wire]) if wire in pins else None))
             if changed:
                 marks.batch(lambda store: self._commit(store, outcomes))
             revision = marks.revision(self.rev_kind)
+            entries = self._entries(marks) if changed else {key: dict(value) for key, value in pins.items()}
         return {'published': True, 'outcomes': outcomes,
-                'entries': {key: dict(value) for key, value in pins.items()}, 'revision': revision}
+                'entries': entries, 'revision': revision}
 
     def _commit(self, marks, outcomes):
         from engine.mark.addresses import to_canonical

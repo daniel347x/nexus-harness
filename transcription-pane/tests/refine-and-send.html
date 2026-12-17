@@ -8,7 +8,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 // Dan taps RA&S, picks Refine, then Send or After ---, then Send in its pop-up, and walks away: that pill freezes with the
@@ -29,7 +29,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   try{
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'rs'};await until(()=>window.deviceApplied==='rs','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,toastCss,opcLoaderDraftsCss,opcLoaderFlowCss,...scripts]=await Promise.all(['m.html', 'm.css', 'status-toast.css', 'drafts.css', 'dictation-flow.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'structure-pass.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'status-toast.js', 'opencode-manager.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js', 'm.js'].map(read));
+    const [html,css,toastCss,opcLoaderDraftsCss,opcLoaderFlowCss,...scripts]=await Promise.all(['m.html', 'm.css', 'status-toast.css', 'drafts.css', 'dictation-flow.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'structure-pass.js', 'refine-view.js', '../static/tool-preview-core.js', '../static/tool-record-text.js', 'tool-reading.js', 'seen-latest.js', 'manager-order.js', 'status-toast.js', 'opencode-manager.js', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js', 'm.js'].map(read));
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     if (contextService) scripts[5] += '\n' + contextService;

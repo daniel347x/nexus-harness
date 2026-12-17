@@ -16,7 +16,7 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
 - the maintained settings profile (:data:`PROFILE_PATH`) carries the one-hour deadline profile and
   is validated on every launch — it must keep ``autoCompactEnabled``, ``idleCompaction``,
   ``autoMemoryEnabled`` and ``fastMode`` false, must not carry the positive capacity-wait cap, and
-  must not contain variables barred by :func:`_is_removed_env` or an allow-list;
+  must not contain variables barred by :func:`is_route_variable` or ``HOME`` or an allow-list;
 - MCP is explicit and strict: Workflowy HTTP and the local launch-bound context stdio adapter,
   with one-hour per-server timeouts. Credentials/callback capabilities live only in child env;
 - the collector's execution-feature envelope (:func:`collector_envelope`) is computed from the
@@ -25,10 +25,10 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   setting sources, no auxiliary-inference request and compaction/memory/fast-mode off — and is
   recorded in ``safe``. Anything unrecognized renders the launch ineligible (fail-closed), never
   silently collectible;
-- a resume or fork re-resolves the Workflowy endpoint (explicit override, then ``WORKFLOWY_MCP_URL``,
-  then the dynamic gateway; an endpoint an operator chose explicitly is preserved) and migrates the
-  stored ``mcp.json`` by replacing only the Workflowy URL and context-tool script path lexical spans—
-  every other byte stays exact.
+- a resume or fork re-resolves the Workflowy endpoint (explicit override, else the single declared
+  OpenCode config entry via :mod:`workflowy_endpoint`; an endpoint an operator chose explicitly is
+  preserved) and migrates the stored ``mcp.json`` by replacing only the Workflowy URL and context-tool
+  script path lexical spans—every other byte stays exact.
 
 This module sets no timeouts of its own (the CLI's deadlines come from the maintained profile) and
 it never logs: the bearer token is never an argv, file or launch-record value.
@@ -57,13 +57,11 @@ import model_catalog
 from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
 import native_surface
 import service_env
+import workflowy_endpoint
 
 
 CLI = "/home/daniel347x/.local/bin/claude"
 """The Linux install that holds Dan's Max login; never a Windows shim on PATH."""
-
-BROKER_TOKEN_PATH = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token")
-"""The Workflowy daemon's broker token file, as used by the interim Claude Manager script."""
 
 PROFILE_PATH = Path(__file__).resolve().parents[2] / "config" / "claude-headless-settings.json"
 """The maintained launch profile: the one-hour deadline profile materialized from the limits run."""
@@ -99,15 +97,8 @@ def role_policy(role: str, source: Path | None = None) -> dict:
         raise ValueError('invalid native role persona/tools policy')
     return policy
 
-WORKFLOWY_URL_ENV = "WORKFLOWY_MCP_URL"
-"""Environment variable that overrides the derived Workflowy MCP endpoint."""
-
 BEARER_ENV = "WORKFLOWY_MCP_BEARER"
 """Environment variable the MCP config names and the host fills; the token never appears elsewhere."""
-
-WORKFLOWY_PORT = 8766
-WORKFLOWY_PATH = "/mcp"
-"""The Workflowy MCP HTTP daemon on the Windows host (as seen from WSL through the gateway)."""
 
 MCP_SERVER_TIMEOUT_MS = 3600000
 """One-hour per-server MCP timeout, for the ``timeout`` key of the per-run MCP config."""
@@ -194,17 +185,9 @@ recorded (``request_env`` in ``launch.json``), and the fork's first call still r
 # ---------------------------------------------------------------------------------------------
 
 _ANNUAL_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
-_ANNUAL_MCP_ENV = "CLAUDE_CODE_MCP_ALLOWLIST_ENV"
-_ANNUAL_ROUTE_OVERRIDES = frozenset({
-    'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR',
-    'CLAUDE_CODE_API_BASE_URL', 'CLAUDE_CODE_SESSION_ACCESS_TOKEN', 'CLAUDE_BG_AUTH_SNAPSHOT_PATH',
-    'CLAUDE_CODE_SUBSCRIPTION_TYPE', 'CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_ORGANIZATION_UUID',
-    'CLAUDE_CODE_USER_EMAIL',
-})
 
-
-_REMOVED_ENV_NAMES = (
-    'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
+_ROUTE_VARIABLE_NAMES = frozenset({
+    'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_GENERATION', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
     REAL_SHELL, CLAUDE_ID, CLAUDE_PREVIOUS,
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
@@ -232,35 +215,62 @@ _REMOVED_ENV_NAMES = (
     # turn / structured-try / budget caps: a session ends when its owner ends it
     "CLAUDE_CODE_MAX_TURNS",
     "MAX_STRUCTURED_OUTPUT_RETRIES",
-)
+    # former annual route overrides (Design §11.3 leg 1 / §8 item 55)
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
+    "CLAUDE_CODE_SUBSCRIPTION_TYPE",
+    "CLAUDE_CODE_ACCOUNT_UUID",
+    "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_USER_EMAIL",
+    # client cert / cert store overrides
+    "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    # Desk D-333 ten transport / proxy / TLS trust variables
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    # Desk D-339 code-loading and system trust-store variables
+    "BUN_INSPECT",
+    "BUN_INSPECT_PRELOAD",
+    "NODE_OPTIONS",
+    "NODE_USE_SYSTEM_CA",
+})
 
-_REMOVED_ENV_PREFIXES = (
-    # provider selection: Bedrock / Vertex / Foundry / Claude Platform on AWS / Mantle …
+_ROUTE_VARIABLE_PREFIXES = (
+    # provider selection, OAuth tokens, and dynamic-loader code-loading variables
+    "ANTHROPIC_",
     "CLAUDE_CODE_USE_",
-    "ANTHROPIC_",  # auth/provider/model remaps must not defeat the explicit native choices
-)
-
-_REMOVED_ENV_SUFFIXES = (
-    # every provider base-URL override (ANTHROPIC_BASE_URL above; VERTEX/BEDROCK/FOUNDRY here)
-    ("ANTHROPIC_", "_BASE_URL"),
+    "CLAUDE_CODE_OAUTH_",
+    "LD_",
 )
 
 
-def _is_removed_env(name: str) -> bool:
-    """True when ``name`` is one of the inherited variables a Max-only child must not carry."""
-    if name in _REMOVED_ENV_NAMES:
+def is_route_variable(name: str) -> bool:
+    """Single route-variable predicate (Design §11.3 leg 1, §8 item 55) applied across every launch path."""
+    if name in _ROUTE_VARIABLE_NAMES:
         return True
-    if name.startswith(_REMOVED_ENV_PREFIXES):
+    if name.startswith(_ROUTE_VARIABLE_PREFIXES):
         return True
-    return any(name.startswith(prefix) and name.endswith(suffix)
-               for prefix, suffix in _REMOVED_ENV_SUFFIXES)
+    return name.endswith("_BASE_URL")
 
 
 # @beacon[
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Copies a host's environment for a Max-only Claude child through service_env.child_environment, dropping every name any runtime's inventory prefixes or session entries attribute to it (Claude's, Antigravity's and OpenCode's), then the Max-only removals outside every namespace (_REMOVED_ENV_NAMES and its prefixes). Every other inherited name is kept. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
+#   comment=Copies a host's environment for a Max-only Claude child through service_env.child_environment (dropping every runtime inventory prefix and session name), then strips every name matched by the single route-variable predicate is_route_variable (Design §11.3 leg 1 / §8 item 55: auth, OAuth, cert, transport, LD_*, Bun/Node loader/trust, and *_BASE_URL). Records dropped names only.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -269,35 +279,18 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     sorted names that were dropped — names only, never values, so the pair is safe to record and
     report. The child rule is the inventory's (:func:`service_env.child_environment`): every name
     attributed to a runtime by its prefixes or an ``env`` session entry is dropped, a Claude, an
-    Antigravity or an OpenCode caller's alike, so a new session marker in a known namespace needs no
-    code change. What remains is then filtered by :func:`_is_removed_env`: auth/credential-directory/
-    provider/baseURL/minimal-mode/helper, memory adapter binding and inherited capacity/turn/budget
-    variables that fall outside every namespace. Unknown variables are kept. Parent-context removal is
-    inheritance-only: explicit profile values remain configured and collector-ineligible, not newly
-    forbidden by profile/resume validation. ``environ`` defaults to ``os.environ``; the input mapping
-    is never mutated.
+    Antigravity or an OpenCode caller's alike. What remains is then filtered by
+    :func:`is_route_variable` (Design §11.3 leg 1 / §8 item 55). ``environ`` defaults to
+    ``os.environ``; the input mapping is never mutated.
     """
     source = os.environ if environ is None else environ
     sanitized, dropped = service_env.child_environment(source)
     removed = list(dropped)
     for name in list(sanitized):
-        if _is_removed_env(name):
+        if is_route_variable(name):
             removed.append(name)
             del sanitized[name]
     return sanitized, sorted(removed)
-
-
-def _annual_route_override(name):
-    return name in _ANNUAL_ROUTE_OVERRIDES or name.startswith('CLAUDE_CODE_OAUTH_')
-
-
-def _without_annual_overrides(env):
-    return {name: value for name, value in env.items() if not _annual_route_override(name)}
-
-
-def _with_annual_token(env, credential):
-    """Set the worker's sole override after sanitization, in preflight and native spawn."""
-    return {**_without_annual_overrides(env), _ANNUAL_TOKEN_ENV: credential.token, _ANNUAL_MCP_ENV: '1'}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -334,8 +327,8 @@ def _load_profile(raw: bytes, where: str | None = None, *, warnings: list | None
     for name, value in env.items():
         if not isinstance(name, str) or not isinstance(value, str) or not value:
             raise ValueError(f"profile env must map names to non-empty strings: {where}")
-        if _is_removed_env(name):
-            raise ValueError(f"profile env must not carry the sanitized variable {name}: {where}")
+        if is_route_variable(name) or name == "HOME":
+            raise ValueError(f"profile env must not carry route variable {name}: {where}")
     if "apiKeyHelper" in profile:
         raise ValueError(f"the maintained profile must not carry apiKeyHelper: {where}")
 
@@ -477,8 +470,15 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
     effective_env = {**env, **profile_env}
     tools = policy.get("tools")
     default_tools = tools == "default"
-    monitor_offered = not isinstance(tools, list) or any(
-        isinstance(tool, str) and tool.lower() == "monitor" for tool in tools)
+    empty_tools = tools == ""
+    monitor_offered = (
+        False
+        if empty_tools
+        else (
+            not isinstance(tools, list)
+            or any(isinstance(tool, str) and tool.lower() == "monitor" for tool in tools)
+        )
+    )
     state_variable = next((name for name in
         ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "CLAUDE_CODE_SDK_READS_SESSION_STATE")
         if effective_env.get(name) == "1"), None)
@@ -549,6 +549,7 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
             "cron_disabled": cron_disabled,
             "monitor_not_offered": not monitor_offered,
             "tools_policy": "default" if default_tools else
+                            [] if empty_tools else
                             sorted(tools) if isinstance(tools, list) else "unknown",
             "hooks_absent": hooks_absent,
             "setting_sources_empty": setting_sources_empty,
@@ -567,35 +568,6 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
 # ---------------------------------------------------------------------------------------------
 # Endpoint, token and input validation
 # ---------------------------------------------------------------------------------------------
-
-def default_gateway_ip() -> str:
-    """The WSL default-route gateway: the Windows host that serves the Workflowy MCP daemon.
-
-    Read from ``/proc/net/route`` — the same default route the interim Claude Manager script takes
-    from ``ip route`` — with no subprocess and no timeout. Fails loudly when there is no default
-    route, so the caller can pass an explicit ``workflowy_url`` or ``WORKFLOWY_MCP_URL`` instead.
-    """
-    if os.name != "posix":
-        raise RuntimeError(
-            "cannot derive the Workflowy endpoint: default-gateway discovery needs /proc/net/route; "
-            f"pass workflowy_url or set {WORKFLOWY_URL_ENV}")
-    try:
-        lines = Path("/proc/net/route").read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise RuntimeError(
-            "cannot derive the Workflowy endpoint: /proc/net/route is unreadable; "
-            f"pass workflowy_url or set {WORKFLOWY_URL_ENV}") from exc
-    for line in lines[1:]:
-        fields = line.split()
-        if len(fields) >= 3 and fields[1] == "00000000":
-            try:
-                return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
-            except (ValueError, OSError, struct.error) as exc:
-                raise RuntimeError(
-                    "cannot derive the Workflowy endpoint: bad default route in /proc/net/route") from exc
-    raise RuntimeError(
-        "cannot derive the Workflowy endpoint: no default route; "
-        f"pass workflowy_url or set {WORKFLOWY_URL_ENV}")
 
 
 def _validate_endpoint(url: str) -> str:
@@ -620,23 +592,23 @@ def _validate_endpoint(url: str) -> str:
     return url
 
 
-def resolve_workflowy_endpoint(workflowy_url: str | None = None,
-                               environ: dict | None = None) -> dict:
+def resolve_workflowy_endpoint(
+    workflowy_url: str | None = None,
+    environ: dict | None = None,
+    *,
+    config_path: str | Path | None = None,
+) -> dict:
     """Resolve the current Workflowy MCP endpoint and where it came from.
 
-    Order: an explicit startup override, then ``WORKFLOWY_MCP_URL``, then the dynamic WSL default
-    gateway. Returns ``{"url": ..., "source": "explicit" | "environment" | "gateway"}``; the source
-    is what lets a resume tell a deliberate operator endpoint from a gateway address that may have
-    changed after a reboot.
+    Order: an explicit startup override, else the single declared OpenCode config entry via
+    :func:`workflowy_endpoint.mcp_url`. Returns ``{"url": ..., "source": "explicit" | "config"}``.
+    Fails closed with :class:`workflowy_endpoint.WorkflowyEndpointError` when undeclared; never
+    reads ``WORKFLOWY_MCP_URL`` or ``/proc/net/route``.
     """
-    env = os.environ if environ is None else environ
+    _ = environ
     if workflowy_url is not None:
         return {"url": _validate_endpoint(workflowy_url), "source": "explicit"}
-    inherited = env.get(WORKFLOWY_URL_ENV)
-    if inherited:
-        return {"url": _validate_endpoint(inherited), "source": "environment"}
-    return {"url": _validate_endpoint(
-        f"http://{default_gateway_ip()}:{WORKFLOWY_PORT}{WORKFLOWY_PATH}"), "source": "gateway"}
+    return {"url": _validate_endpoint(workflowy_endpoint.mcp_url(config_path)), "source": "config"}
 
 
 def context_mcp_script() -> str:
@@ -906,40 +878,41 @@ def mcp_url_only_change(prior: bytes, current: bytes) -> dict:
     return result
 
 
-def _resume_endpoint(saved_launch: dict, previous_url: str, workflowy_url: str | None,
-                     environ: dict) -> dict:
+def _resume_endpoint(
+    saved_launch: dict,
+    previous_url: str,
+    workflowy_url: str | None,
+    environ: dict | None = None,
+    *,
+    config_path: str | Path | None = None,
+) -> dict:
     """Where a resumed generation's Workflowy endpoint comes from.
 
     An explicit startup override wins. Otherwise an endpoint the operator chose explicitly at the
-    original launch is preserved as standing intent; every other source (inherited
-    ``WORKFLOWY_MCP_URL``, the dynamic gateway, or a record from before the source field existed)
-    is re-resolved now, because a gateway address baked into an old snapshot can be stale after a
-    reboot.
+    original launch is preserved as standing intent; every other source (declared ``config`` or
+    legacy ``gateway`` / ``environment`` / absent source) is re-resolved through
+    :mod:`workflowy_endpoint`.
     """
     if workflowy_url is not None:
         return {"url": _validate_endpoint(workflowy_url), "source": "explicit"}
     if saved_launch.get("workflowy_url_source") == "explicit":
         return {"url": _validate_endpoint(previous_url), "source": "explicit"}
-    return resolve_workflowy_endpoint(None, environ)
+    return resolve_workflowy_endpoint(None, environ, config_path=config_path)
 
 
-def _resolve_bearer(environ: dict) -> str:
-    """The Workflowy bearer: an inherited ``WORKFLOWY_MCP_BEARER``, else the broker token file.
+def _resolve_bearer(
+    environ: dict | None = None,
+    *,
+    config_path: str | Path | None = None,
+) -> str:
+    """Read the Workflowy bearer exclusively through :func:`workflowy_endpoint.token`.
 
-    Raises when neither source yields a token. The value is never logged, recorded or written.
+    Fails closed with :class:`workflowy_endpoint.WorkflowyEndpointError` when undeclared or
+    unreadable; never reads ``WORKFLOWY_MCP_BEARER`` from ``environ`` or any hardcoded token path.
+    The value is never logged, recorded or written.
     """
-    token = environ.get(BEARER_ENV, "").strip()
-    if token:
-        return token
-    try:
-        token = BROKER_TOKEN_PATH.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(
-            f"no Workflowy MCP bearer: set {BEARER_ENV} or provide {BROKER_TOKEN_PATH}") from exc
-    if not token:
-        raise RuntimeError(
-            f"no Workflowy MCP bearer: {BROKER_TOKEN_PATH} is empty")
-    return token
+    _ = environ
+    return workflowy_endpoint.token(config_path)
 
 
 def _validated_session_id(native_uuid: str) -> str:
@@ -1045,7 +1018,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; validates model and effort dynamically through model_catalog via _validated_model and _validated_effort; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
+#   comment=Builds fixed native launches from bound settings and role policy; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1064,8 +1037,11 @@ def build_launch(
     account: dict | None = None,
     annual_credential=None,
     verified_monthly: bool = False,
+    generation: int | None = None,
     write=None,
     quick_worker_agents_sha256: str | None = None,
+    sealed_writer: bool = False,
+    output_tokens: int | None = None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -1076,8 +1052,8 @@ def build_launch(
     the Syncer's variant, the same write with its syncs left to the round its barrier before the
     spawn waits for (line R2, [ap:BQKQDF] 139). ``native_uuid`` is the
     preallocated session UUID (``--session-id``, or ``--resume`` when ``resume`` is true).
-    ``environ`` defaults to ``os.environ``. The native login folder and, when present, the
-    captured annual credential are applied separately, never serialized with the settings.
+    ``environ`` defaults to ``os.environ``. Annual OAuth credentials are refused by name
+    (``annual_login_refused``). The native login folder is applied separately, never serialized with the settings.
 
     ``fork_from`` (a base session's UUID) builds a **fork**: ``--resume BASE --fork-session
     --session-id NEW``, a new session that starts with the base's whole conversation and leaves
@@ -1115,12 +1091,22 @@ def build_launch(
     resolved now and the running host's own ``claude_context_mcp.py`` path
     (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
     endpoint the original record marked ``explicit`` is preserved as operator intent, and every
-    other source is re-resolved (``WORKFLOWY_MCP_URL``, then the dynamic gateway).
+    other source is re-resolved through :mod:`workflowy_endpoint`.
 
     Raises ``ValueError`` for a policy or input violation (bad UUID, missing directory, refused
-    endpoint, unknown effort) and ``RuntimeError`` when the profile, the bearer token or the
-    gateway cannot be resolved.
+    endpoint, unknown effort), :class:`workflowy_endpoint.WorkflowyEndpointError` when the declared
+    Workflowy endpoint or bearer token is missing/unreadable, and ``RuntimeError`` when the profile
+    cannot be resolved.
     """
+    if annual_credential is not None:
+        raise ValueError("annual_login_refused: annual OAuth credentials are not admitted (annual token reads not known)")
+    if generation is not None and (type(generation) is not int or generation < 1):
+        raise ValueError("generation must be a positive integer")
+    if type(sealed_writer) is not bool:
+        raise ValueError("sealed_writer must be a boolean")
+    if output_tokens is not None and (type(output_tokens) is not int or output_tokens <= 0 or output_tokens >= 2**63):
+        raise ValueError("output_tokens must be a positive signed 64-bit integer")
+
     run_dir = Path(run_dir)
     if not run_dir.is_absolute() or not run_dir.is_dir():
         raise ValueError(f"run_dir must be an existing absolute directory: {run_dir}")
@@ -1133,6 +1119,8 @@ def build_launch(
         raise ValueError("system_prompt must be a string")
     if not isinstance(resume, bool):
         raise ValueError("resume must be a boolean")
+    if sealed_writer and (resume or fork_from is not None or snapshot_source is not None):
+        raise ValueError("sealed_writer=True is forbidden with resume, fork_from, or snapshot_source")
     if fork_from is not None:
         fork_from = _validated_session_id(fork_from)
         if resume:
@@ -1146,25 +1134,26 @@ def build_launch(
 
     base_environ = dict(os.environ) if environ is None else dict(environ)
     child_env, removed_env_names = sanitize_environment(base_environ)
-    from .accounts import selected_account, account_environment
-    account = selected_account() if account is None else dict(account)
+    if generation is not None:
+        child_env["CC_CONTEXT_GENERATION"] = str(generation)
+    from .accounts import account_environment
+    if account is None:
+        raise ValueError("build_launch requires an explicit admitted account mapping")
+    account = dict(account)
 
     source = Path(snapshot_source) if snapshot_source is not None else None
     if source is not None and not resume and fork_from is None:
         raise ValueError('snapshot_source is for a resume or a fork only')
-    policy = role_policy(role, source)
+    if sealed_writer:
+        policy = {"system_prompt_mode": "replace", "tools": "", "disable_skills": True}
+    else:
+        policy = role_policy(role, source)
     raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
     # A resume validates its stored bytes against the rules that protect a real property only; a policy
     # rule added since its launch warns (profile_warnings), so it can never refuse every sleeping session.
     profile_warnings = [] if source else None
     profile = _load_profile(raw_profile, where=str(source / 'settings.json') if source else None,
                             warnings=profile_warnings)
-    if ((annual_credential is not None or verified_monthly)
-            and any(_annual_route_override(name) or name == 'HOME' for name in profile['env'])) or (
-            annual_credential is not None and profile['env'].get(_ANNUAL_MCP_ENV, '1') != '1'):
-        # Native settings env outranks the process env. Never write different snapshot
-        # bytes or knowingly spawn on a substituted source or with exposed MCP credentials.
-        raise ValueError('The settings environment conflicts with the captured authentication route or MCP custody.')
     for name, value in profile["env"].items():
         child_env[name] = value
     for name, value in {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV}.items():
@@ -1189,11 +1178,21 @@ def build_launch(
         # The generated profile materializes the collector's native gates where the maintained
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
-        profile = {**FORCED_PROFILE_SETTINGS, **profile,
-                   "env": {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
-        resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
-        previous_url = None
-        mcp_bytes = None  # built from the resolved endpoint below
+        merged_profile_env = {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}
+        if output_tokens is not None:
+            # settings.json["env"] outranks child_env, so materialize CLAUDE_CODE_MAX_OUTPUT_TOKENS
+            # in BOTH per-run settings.json and child_env to override the maintained profile's 128000.
+            merged_profile_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(output_tokens)
+            child_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(output_tokens)
+        profile = {**FORCED_PROFILE_SETTINGS, **profile, "env": merged_profile_env}
+        if sealed_writer:
+            resolution = {"url": None, "source": "sealed_writer_none"}
+            previous_url = None
+            mcp_bytes = (json.dumps({"mcpServers": {}}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        else:
+            resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
+            previous_url = None
+            mcp_bytes = None  # built from the resolved endpoint below
     else:
         saved_mcp = (source / 'mcp.json').read_bytes()
         previous_url = _workflowy_url_span(_decode_saved_mcp(saved_mcp))[2]
@@ -1201,11 +1200,8 @@ def build_launch(
         mcp_bytes = migrate_mcp_endpoint(
             saved_mcp, resolution['url'], context_script=context_mcp_script())['bytes']
     endpoint = resolution['url']
-    child_env[BEARER_ENV] = _resolve_bearer(base_environ)
-    if annual_credential is not None:
-        child_env = _with_annual_token(child_env, annual_credential)
-    elif verified_monthly:
-        child_env = _without_annual_overrides(child_env)
+    if not sealed_writer:
+        child_env[BEARER_ENV] = _resolve_bearer(base_environ)
     command_memory_environment(child_env, session_id)
 
     prompt_path = run_dir / "prompt.md"
@@ -1241,14 +1237,10 @@ def build_launch(
     write(mcp_path, mcp_bytes)
 
     agents_bytes = None
-    if role == 'Manager':
-        from .quick_agent import manager_quick_definition
-        agents, agents_provenance = manager_quick_definition()
-        agents_bytes = (json.dumps(agents, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
-        write(run_dir / 'agents.json', agents_bytes)
-    elif saved_launch.get('agents_sha256'):
-        # A fork of a Manager, and its resumes: the base's per-run agent definitions, byte-identical. They shape
-        # the Agent tool's description, which every request carries; regenerated ones would miss the cache.
+    agents_provenance = None
+    if saved_launch.get('agents_sha256'):
+        # Carried pre-C7 Manager snapshots (and their forks/resumes): preserve stored agents.json byte-identical.
+        # Fresh Manager launches never generate agents.json (manager-quick retired at C7, [ap:U2PV19]).
         agents_bytes = (source / 'agents.json').read_bytes()
         if _sha256(agents_bytes) != saved_launch['agents_sha256']:
             raise ValueError(('fork' if fork_from else 'resume') + ' agents.json differs from snapshot')
@@ -1264,7 +1256,7 @@ def build_launch(
         "--replay-user-messages",
         "--include-partial-messages",
         "--thinking-display", "summarized",
-        *(['--forward-subagent-text'] if role == 'Manager' else []),
+        *(['--forward-subagent-text'] if (role == 'Manager' and agents_bytes is not None) else []),
         "--permission-prompt-tool", "stdio",
         "--permission-prompts", "host",
         "--permission-mode", "manual",
@@ -1313,11 +1305,8 @@ def build_launch(
     if source is None:
         from .host_start import _identity_from_file
         safe['companion_source'] = _identity_from_file(__file__)
-        qw_sha = quick_worker_agents_sha256
-        if qw_sha is None and agents_bytes is not None and isinstance(agents_provenance, dict):
-            qw_sha = agents_provenance.get('source_sha256')
-        if qw_sha:
-            safe['quick_worker_agents_sha256'] = qw_sha
+        if quick_worker_agents_sha256:
+            safe['quick_worker_agents_sha256'] = quick_worker_agents_sha256
     else:
         if 'companion_source' in saved_launch:
             safe['companion_source'] = saved_launch['companion_source']
@@ -1332,6 +1321,10 @@ def build_launch(
         safe['fork_snapshot_source'] = str(source)
     if request_env:
         safe['request_env'] = request_env
+    if sealed_writer:
+        safe["sealed_writer"] = True
+    if source is None and output_tokens is not None:
+        safe["output_tokens"] = output_tokens
     if agents_bytes is not None:
         safe['paths']['agents'] = str(run_dir / 'agents.json')
         safe['agents_sha256'] = _sha256(agents_bytes)

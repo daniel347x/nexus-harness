@@ -15,33 +15,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 STEER_FLAGS = (
-    "--help", "--manager", "--file", "--rules", "--asks", "--writes", "--note", "--note-id",
-    "--adds-file", "--allocator", "--tripwire", "--desk", "--under", "--sid", "--session",
-    "--remember", "--record", "--socket", "--fallback-program", "--force", "--no-reminder", "--queue", "--max",
-    "--deliver-wait", "--dry-run", "--model", "--variant", "--queue-class", "--queue-care",
-    "--queue-care-file", "--queue-note", "--queue-note-file", "--queue-hold", "--queue-hold-file",
-    "--keep-hold",
+    "--help", "--manager", "--file", "--rules", "--writes", "--asks", "--sid", "--key",
+    "--queue", "--supersedes", "--record", "--socket", "--wait", "--max", "--deliver-wait",
+    "--dry-run", "--force-context", "--under", "--adds-file", "--follow-up", "--no-reminder",
+    "--desk", "--allocator", "--tripwire", "--about", "--resend",
 )
 
 VIEW_FLAGS = (
     "--help", "--since", "--json", "-v", "--verbose", "--all", "--no-summary", "--refresh",
     "--tools", "--answer-agent", "--research-agent", "--helper-agent", "--combiner-model",
-    "--check-model", "--no-chinese", "--wait", "--wait-on", "--summary-model", "--find",
-    "--find-file", "--find-agent", "--hint", "--hint-file", "--standalone", "--asked", "--answer",
-    "--limit", "--keep-under", "--prompt-author", "--running", "--verify-programs", "--records",
-    "--title", "--title-file", "--sid", "--recent", "--r", "--bytes", "--full", "--detail",
-    "--conductors", "--finished", "--lines", "--tab", "--modal", "--tags", "--workers",
-    "--no-modal", "--no-workflowy", "--show-tools",
+    "--exclusions", "--programless", "--operation-id", "--wait", "--wait-on",
+    "--summary-model", "--find", "--find-file", "--find-agent", "--hint", "--hint-file",
+    "--standalone", "--asked", "--answer", "--limit", "--keep-under", "--prompt-author",
+    "--running", "--verify-programs", "--records", "--title", "--title-file", "--sid",
+    "--recent", "--r", "--bytes", "--full", "--detail", "--conductors", "--finished",
+    "--lines", "--tab", "--modal", "--tags", "--workers", "--no-modal", "--no-workflowy",
+    "--show-tools",
 )
 
 QUICK_FLAGS = (
-    "--help", "--parent", "--title", "--title-file", "--job", "--full", "--brief-file", "--route",
-    "--authority", "--authority-file", "--purpose", "--purpose-file", "--owed", "--owed-file",
-    "--map", "--no-map", "--fork-from", "--before", "--worker", "--worker-speed",
-    "--worker-thinking", "--row", "--model", "--conductor-speed", "--variant",
-    "--conductor-thinking", "--continuations", "--board", "--session", "--dry-run", "--allow-gpt62",
-    "--json", "--queue-class", "--queue-care", "--queue-care-file", "--queue-note",
-    "--queue-note-file", "--queue-hold", "--queue-hold-file",
+    "--help", "--parent", "--title", "--title-file", "--job", "--exclusions", "--full",
+    "--brief-file", "--route", "--authority", "--authority-file", "--skyview", "--map",
+    "--no-map", "--fork-from", "--before", "--worker", "--worker-speed", "--worker-thinking",
+    "--row", "--model", "--conductor-speed", "--variant", "--conductor-thinking",
+    "--allow-gpt62", "--no-wait", "--dry-run", "--json",
 )
 
 
@@ -65,7 +62,6 @@ def test_steer_help_is_concise_and_lists_every_option(monkeypatch, capsys):
     text = _capture_help(monkeypatch, capsys, oc_steer.main)
     size = len(text.encode("utf-8"))
     assert size <= 2700, f"steer --help is {size} B:\n{text}"
-    assert "docs/REFERENCE.md" in text
     assert "program" in text
     _assert_all_flags(text, STEER_FLAGS)
 
@@ -83,7 +79,7 @@ def test_quick_help_is_concise_and_lists_every_option(monkeypatch, capsys):
     text = _capture_help(monkeypatch, capsys, lambda: oc_quick.main(["--help"]))
     size = len(text.encode("utf-8"))
     assert size <= 2950, f"quick --help is {size} B:\n{text}"
-    assert "docs/REFERENCE.md" in text
+    assert "program" in text
     _assert_all_flags(text, QUICK_FLAGS)
 
 

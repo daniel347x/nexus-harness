@@ -390,7 +390,9 @@ function recordingRig({ transcripts = [], passes = [], refineMs = 2000 } = {}) {
     close() { return Promise.resolve(); }
   }
   class Node {
-    constructor() { node = this; this.port = { postMessage: msg => { if (msg === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: 'done' })); }, onmessage: null }; }
+    constructor() { node = this; this.port = { postMessage: msg => {
+      if (msg && typeof msg === 'object' && msg.type === 'flush') { const id = msg.id; queueMicrotask(() => this.port.onmessage?.({ data: { type: 'done', id } })); }
+    }, onmessage: null }; }
     connect() {} disconnect() {}
   }
   const media = { getUserMedia: async () => { log.gum++; const track = { stop() {}, addEventListener() {} }; return { getTracks: () => [track], getAudioTracks: () => [track] }; } };
@@ -580,7 +582,7 @@ test('✕ Cancel send in each of its three paths: nothing is sent, the draft sta
 
 // The standard Refine's exact request (built request and HTTP body), hashed; recorded on main c453bfa0 before Leg 5,
 // re-recorded for the deliberate prompt changes since (heading guidance, the emoji grant, the "gonna" and "gotta" spelling fixes).
-const GOLDEN = { whole: '9e56598a8a735f12', chunk: 'c2ba201ce0371dce', reply: '903106788b25ff80', note: '47df9f56f2514ffb', view: '601d4442617f6bf2' };
+const GOLDEN = { whole: 'eeec3bc6ff729c9d', chunk: 'c457af5b081b0cc1', reply: 'dec7c273f9465ded', note: '39dca89ead8f8501', view: '1b6a98578e05bee8' };
 test('the standard Refine request is byte for byte what main sent before the structure pass', async () => {
   const fresh = load(), c = fresh.core, p = fresh.parts;
   const turns = ['[USER]\nPlease look at the cache.', '[ASSISTANT]\nThe cache reads 97% from the second call 😀.', '[USER]\nGood; now the structure pass.'];

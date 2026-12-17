@@ -27,7 +27,9 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    the next line. Apply both files at the planned first WSL re-entry:
    from Windows, `wsl.exe --terminate Ubuntu`, then open Ubuntu again. Do
    this before starting the harness. Run `sudo -n loginctl enable-linger "$USER"`
-   so the user timers can run without an open WSL terminal.
+   so the user's systemd instance stays up without an open WSL terminal (all 41
+   declared Engine Room units in `config/field_ownership.toml` are system units
+   under `/etc/systemd/system/`).
    **Check:** `ps -p 1 -o comm=` says `systemd`; `id -un` is the setup user;
    `sudo -n true` succeeds; `loginctl show-user "$USER" -p Linger` says
    `Linger=yes`. Both `systemctl show -p DefaultOOMPolicy` and
@@ -117,25 +119,29 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    **Options → Archive folder**, and the user, home and backup roots in
    `config/backup.json`. The sign-in script and the tripwire also assume the
    stock drive and checkout layout; a different layout needs matching
-   component settings, not just a different working directory. For a move,
-   restore the Library and marks as in [ap:83WM6D], not over a fresh ★ store.
-   Only if there has never been a star store, run `oc marks cutover --fresh-start`
-   after the CLI can reach NEXUS (step 8) and before starting the App.
+   layout needs matching component settings, not just a different working
+   directory. For a move, restore the Library and `engine.sqlite3` as in
+   [ap:83WM6D] (marks live in `engine.sqlite3`, not a separate side store).
    **Check:** the configured folders are the intended actual destinations;
    NEXUS `system.archives.list` reads the intended Workflowy archive folder.
 
-8. **WSL · first OpenCode service and proxy start.** From the companion root,
-   in a WSL login shell, run `bash scripts/restart_oc_server.sh` **for the cold
-   first start, when neither OpenCode nor the proxy is running**. It probes the
-   master config, installs the worker instructions, plugins and agents, and
-   starts the proxy and the registered OpenCode service with its loopback
-   settings. `--activate` is for updating a running service without replacing
-   it, not for installing into an absent service. On an existing installation,
-   leave the running processes alone and use
+8. **WSL · first OpenCode service and payload proxy start.** Install the payload
+   proxy system unit (`bash proxy/oc_payload_proxy.sh install` →
+   `oc-payload-proxy.service`), then from the companion root in a WSL login
+   shell run `bash scripts/restart_oc_server.sh` **for the cold first start,
+   when OpenCode is not running**. It probes the master config (`prompt_composer`
+   strict validation plus throwaway server), installs `opencode.json`, plugins,
+   rendered OpenCode agents, and `prompt_composer` doctrine files (`~/AGENTS.md`
+   and `~/.local/share/opencode-companion/quick-worker/AGENTS.md`), reloads
+   `oc-payload-proxy.service`, and starts the registered OpenCode service with
+   its loopback settings. `--activate` is for updating a running service without
+   replacing it, not for installing into an absent service. On an existing
+   installation, leave the running processes alone and use
    [the lifecycle guide](server-lifecycle.md) for deliberate changes.
    The delete guard ships enforcing with the OpenCode plugin and the Claude
-   host; there is no switch step. **Check:** `opencode service status`, ports
-   4096 and 4097, and `workflowy` connected in the startup receipt.
+   host; there is no switch step. **Check:** `opencode service status`,
+   `systemctl is-active oc-payload-proxy.service`, ports 4096 and 4097, and
+   `workflowy` connected in the startup receipt.
    `oc delete_guard status` shows `enforce`. Never print the service password
    or the raw credential endpoint.
 
@@ -161,113 +167,116 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     `~/.config/opencode-companion/pane-remote.json` before starting the App.
     The optional Cloudflare door has its own setup. See [ap:UPYN76],
     [ap:JIE6CI] and the [App guide](../transcription-pane/README.md#remote-manager-app-access-through-tailscale-serve-optional-off-by-default).
-    For voice features set the ElevenLabs keys as in checklist row 16. Run
-    `bash transcription-pane/start.sh`; the History sweep is built into the App,
-    not a separate scheduled task. **Check:** the host returns health, the
+    For voice features set the ElevenLabs keys as in checklist row 16. Install
+    `scripts/systemd/oc-manager-app.service` into `/etc/systemd/system/` (the
+    one system `continuous_service` serving both desktop/phone V1 and V2
+    in-process via `source_entry.sh`) and run
+    `bash transcription-pane/start.sh start`. **Check:** the host returns
+    health, `systemctl is-active oc-manager-app.service` is `active`, the
     desktop App answers at `http://127.0.0.1:9911`, and `/m` opens on the phone
     if configured.
 
-11. **WSL · system and user timers.** First install the validated
-    `91-wsl-backup` sudoers rule from [Backup → Install](backup.md#install-once-per-machine)
-    for the setup user and applicable local paths, and the mail workers' rule
-    `scripts/sudoers/92-oc-mail-workers` (only the three literal
-    `systemctl start --no-block oc-mail-<runtime>.service` commands; no wildcards).
-    Install the mail rule once per machine by root bootstrap, from Windows
-    PowerShell with the stock user and checkout path:
+11. **WSL · system units and timers (41 declared system units in `config/field_ownership.toml`).**
+    First install the validated `scripts/sudoers/91-wsl-backup` sudoers rule from
+    [Backup → Install](backup.md#install-once-per-machine) for the setup user
+    and applicable local paths. There is no mail-worker sudoers rule (`oc.sh
+    engine install` runs zero sudoers preflight). All 41 declared units in
+    `config/field_ownership.toml` are **system** units under
+    `/etc/systemd/system/` (zero user timers), and every timer installer validates each timer against
+    `config/field_ownership.toml` through `oc_tripwire.check_timer_registry_for_enable`
+    (X-12) before enabling it.
 
-    ```powershell
-    wsl.exe -d Ubuntu -u root -- bash -c "sed 's/@USER@/daniel347x/' /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/sudoers/92-oc-mail-workers > /etc/sudoers.d/92-oc-mail-workers.tmp && visudo -cf /etc/sudoers.d/92-oc-mail-workers.tmp && install -o root -g root -m 0440 /etc/sudoers.d/92-oc-mail-workers.tmp /etc/sudoers.d/92-oc-mail-workers && rm /etc/sudoers.d/92-oc-mail-workers.tmp"
-    ```
-
-    Replace `daniel347x` with the setup user and the checkout path with this
-    machine's. `visudo -cf` must print `parsed OK`; the installed file is
-    `root:root`, mode `0440`. Both rules are installed once per machine; a later
-    `oc.sh engine install` never writes `/etc/sudoers.d`.
-
-    Run these as that user:
+    Run the CLI installers as the setup user (each uses `sudo -n` for
+    `/etc/systemd/system/`):
 
     ```bash
     oc backup init
     oc backup units --install
-    oc archive_schedule --install
+    oc history install-capture
     oc usage_db timers --install
-    oc strands --install
     oc upgrade_watch --install
     oc base_warm install
+    oc login_watch install
+    oc session_recover install
+    bash "$C/scripts/restart_oc_server.sh" --install-restart-unit
     oc engine install
     sudo systemctl start oc-engine
     oc export run
     oc export timer --install
     oc mem timers --install
     oc vitals --install
+    oc optimizer install
+    python3 "$C/scripts/phone_links_server.py" --install-unit
     ```
 
-    Backup setup includes History's 15-minute capture. For that pair alone
-    use `oc history install-capture`. `oc base_warm install` enables
-    `oc-base-warm.timer`, which keeps native Claude fork bases warm (one tiny
-    cache-read call after 50 quiet minutes; it enrolls nothing by itself;
-    [Claude host](claude-headless-host.md)); check it with `oc base_warm status`.
-    `oc engine install` writes the Engine Room's engine and its units:
-    `oc-engine.service` (the keeper: it wakes the standing agents for their duties,
-    sends the inbox's batch, watches every program and replaces a dead standing agent;
-    [Reference](REFERENCE.md#standing-agent-seats-and-recovery)), enabled at boot
-    but not started, hence the `systemctl start`; the three on-demand mail worker
-    templates `oc-mail-{claude,opencode,antigravity}.service` (written `0644`,
-    deliberately never enabled: a mail send starts them on demand through the
-    `92-oc-mail-workers` rule), each carrying
-    `ConditionPathExists=!/var/lib/oc-tripwire/halt.lock`; and it starts
-    three timers:
-    `oc-engine-check.timer`, which every minute tells the primary Manager when the
-    keeper stops passing or a background job keeps failing,
-    `oc-engine-daily.timer`, the daily pass: at 11:30 UTC one fresh Claude seat
-    looks over the background jobs, may fix their documentation (never a script)
-    and tells the inbox when something is really wrong, and
-    `oc-desk-sweep.timer`, the Desk's recovery sweep: every minute it acts on
-    what the Desk store says is due (offer transfers,
-    abandoned runs and explain runs), watched by the engine check with the other
-    background jobs. Before it writes a unit, `oc engine install` runs the
-    read-only `sudo -n -l` preflight for the three literal worker starts and
-    stops, changing nothing, when the rule is missing or does not cover them,
-    naming the root bootstrap command above; it never writes `/etc/sudoers.d`
-    over `sudo -n`. On a release that changes the engine's schema floors
+    What each installer covers:
+    - `oc backup units --install` dynamically discovers and installs the 6
+      backup system pairs (`wsl-backup-{15m,1h,6h,daily,library,weekly}.{service,timer}`).
+    - `oc history install-capture` (`scripts/history_capture_units.py`) installs
+      and enables all 4 History/archive/census system pairs:
+      `oc-history-capture`, `oc-history-sweep`, `oc-archive-daily`, and
+      `oc-census`. Check the daily archive timer with `oc archive_daily --status`.
+    - `oc usage_db timers --install` installs and enables the 3 usage-DB system
+      pairs (`usage-db-sample`, `usage-db-build`, `usage-db-backup`).
+    - `oc upgrade_watch --install` installs `oc-upgrade-watch.{service,timer}`;
+      `oc base_warm install` enables `oc-base-warm.{service,timer}` (keeps
+      enrolled native Claude fork bases warm; check with `oc base_warm status`);
+      `oc login_watch install` installs `oc-login-watch.{service,timer}`;
+      `oc session_recover install` installs `oc-session-recover.{service,timer}`
+      (act-8 crashed-session continuation); and
+      `restart_oc_server.sh --install-restart-unit` installs
+      `oc-opencode-restart.{service,timer}` (stop-gated OpenCode restarts).
+    - `oc engine install` writes all 14 declared Unit 4 system unit files:
+      `oc-engine.service` (the single-job Mail delivery loop, enabled at boot
+      and started via `sudo systemctl start oc-engine`, with
+      `RestartPreventExitStatus=75`), `oc-engine-alert.service` (the
+      `OnFailure=` escalation handler), and the 6 system timer pairs
+      `oc-infra-watch` (declared-unit infrastructure watch), `oc-engine-daily`
+      (daily act-5 check-over), `oc-seat-cutoff` (standing-seat cutoff),
+      `oc-access-heal`, `oc-workflowy-tab`, and `oc-windows-watch`, enabling and
+      starting all 6 timers. Check with `oc engine status`; preview daily with
+      `oc engine daily --dry-run`.
+    - `oc export run` creates the `nexus-data` repository ([nexus-data](nexus-data.md));
+      `oc export timer --install` writes `oc-export.{service,timer}` **off**
+      (enabled by `oc export timer --on` on Dan's word).
+    - `oc mem timers --install` writes `oc-mem-ingest.{service,timer}` and
+      `oc-mem-claims.{service,timer}` (hourly at :30 UTC; one finished run a
+      claims day, from 12:30 UTC) without enabling them. Verify
+      `config/memory.json` and `~/.config/opencode-companion/memory.json`, run
+      the first `oc mem ingest`, then enable with `oc mem timers --on` (`--off`
+      stops both; see [Manager memory](memory.md#the-two-timers)).
+    - `oc vitals --install` installs `oc-vitals.{service,timer}` ([System vitals](vitals.md)).
+    - `oc optimizer install` installs `oc-optimizer.{service,timer}` (scheduled
+      act-5 once-over passes).
+    - `python3 "$C/scripts/phone_links_server.py" --install-unit` installs and
+      starts `oc-phone-links.service` (system `continuous_service` for HTML
+      reports and phone links; [nexus-data](nexus-data.md#report-server-one-time-setup)).
+    - The remaining declared system unit templates in `scripts/systemd/` (no
+      separate CLI installer; installed into `/etc/systemd/system/` at setup /
+      C7 step 8 alongside `oc-manager-app.service` and `oc-payload-proxy.service`)
+      are `oc-allocator-loop.{service,timer}`, `oc-standing-recover.{service,timer}`,
+      `oc-check-in.{service,timer}`, `oc-boom.{service,timer}`,
+      `oc-engine-retention.{service,timer}`, and `oc-wfsize.{service,timer}`
+      (with `oc-memory-cap-watch.service` in step 12 and `oc-tripwire.service`
+      in step 13 completing all 41 declared `[[units]]` rows).
+
+    On a release that changes the engine's schema floors
     (`min_writer_version`/`min_reader_version`, both `DEFAULT 0`), activate in
-    exactly this order: Manager App V1
-    (`bash transcription-pane/start.sh restart --max 1800`, then wait for
-    `GET :9911/api/pane-quiet`) → Manager App V2
-    (`bash manager-v2/start.sh restart`, then `GET :9912/api/v2/health` with
-    `engine_fds == 0`) → `oc engine install` (writes every unit, including
-    `RestartPreventExitStatus=75` on `oc-engine.service`) →
-    `oc engine restart --json` then `oc engine status --json` → Claude/Neon
-    host warm restart. Each older process keeps working until its turn:
-    additive steps never lock it out, while a breaking floor fails closed
-    (CLI exit `75`, App HTTP `503`, keeper exit `75` and no restart loop)
-    instead of writing through a stale build.
-    Check the engine's own units with `oc engine status`;
-    `oc engine daily --dry-run` prints what the pass looks at and starts
-    nothing. `oc export run` creates the nexus-data
-    repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
-    installed **off** and runs only after `oc export timer --on`, on the owner's
-    word. The separate Manager memory pairs, `oc-mem-ingest` (:13, :28, :43,
-    :58) and `oc-mem-claims` (hourly at :30 UTC; one finished run a claims day,
-    from 12:30 UTC), are also installed without enabling
-    them. Check the memory paths and source handles in `config/memory.json`
-    and the user's `~/.config/opencode-companion/memory.json` overlay.
-    The first `oc mem ingest` fills the index; hosted embeddings use the
-    saved OpenCode OpenRouter credential, and the claim writer uses the
-    Claude host. After the first fill, `oc mem timers --on` enables both;
-    `--off` stops both. See [Manager memory](memory.md#the-two-timers).
-    `oc vitals --install` starts `oc-vitals.timer`: one record a minute of the
-    machine, the Claude host, OpenCode and the Workflowy daemon, read with
-    `oc vitals` ([System vitals](vitals.md)).
-    For HTML reports and phone links, also follow the separate
-    [report server setup](nexus-data.md#report-server-one-time-setup);
-    neither the export installer nor the reboot script installs that user unit.
+    this order: Manager App (`bash transcription-pane/start.sh restart`, which
+    serves V1 and V2 in-process inside `oc-manager-app.service` and verifies
+    readiness via `pane_quiet.py`) → `oc engine install` →
+    `oc engine restart --json` then `oc engine status --json` → Claude/Neon host
+    warm restart. Each older process keeps working until its turn: additive
+    steps never lock it out, while a breaking floor fails closed (CLI exit `75`,
+    App HTTP `503`, keeper exit `75` and no restart loop) instead of writing
+    through a stale build.
+
     **Check:** `oc backup units`, `oc history status`,
-    `oc archive_schedule --status`, `oc engine status`, `oc export status`,
-    `oc mem timers --status`, `oc vitals --status`, `systemctl --user list-timers --all` and
-    `systemctl --user is-active oc-phone-links`. On a fresh install, a registered
-    timer can be healthy before its first run; check the run result once due
-    (`oc backup status` for the backup).
+    `oc archive_daily --status`, `oc engine status`, `oc export status`,
+    `oc mem timers --status`, `oc vitals --status`, `systemctl list-timers --all`
+    and `systemctl is-active oc-phone-links.service`. On a fresh install, a
+    registered timer can be healthy before its first run; check the run result
+    once due (`oc backup status` for the backup).
     These backups end on E:. A copy off this machine (another disk, the cloud)
     is not part of this system and not an install step: it is recommended, set
     up with your own tools, pointed at the Manager Library ([ap:SDSOWU]).
@@ -313,8 +322,11 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
 15. **Both · put the Engine Room to work.** The sign-in task runs
     `bash scripts/start_after_reboot.sh` one minute after Windows sign-in
     ([ap:5BMTLI]); run it by hand on the new machine if you want the standing
-    seats before the next sign-in. It starts the missing services and recovers
-    standing agents; it is not an installer or a primary Manager launch.
+    seats before the next sign-in. It starts `oc-engine.service`,
+    `oc-manager-app.service`, `oc-payload-proxy.service`, OpenCode's native
+    service, the Claude host, the Windows Workflowy daemon, and
+    `oc-standing-recover.service`; it is not an installer or a primary Manager
+    launch.
     Keep the real Workflowy tab connected, open the App, and use **+ New
     Manager** or resume your existing primary. The Manager Sessions and
     Program Conductor Toolkit are Workflowy outlines: use your existing

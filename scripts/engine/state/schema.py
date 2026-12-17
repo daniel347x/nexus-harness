@@ -1,0 +1,258 @@
+"""Core first-class state DDL for Destination 2 (`programs`, `sessions`, `messages`, `cutover`).
+
+Step 1 creates the four core tables (95 core fact columns + structural `cutover.id`) and 18 core secondary
+indexes (9 `sessions` + 9 `messages`) settled on locked `packet-d33` rev 33 (`[ap:ZOOST3]`). Step 2
+(`2c-hooks`, `CH-F1-1` / `[ap:8F4HCI]`) adds the 7 locked nullable F1/F3 `sessions` columns (zero SQL
+defaults, `context_target` CHECK `(>0 AND <=1)`) and 2 partial indexes (`sessions_open_login_idx`,
+`sessions_open_pool_idx`). Step 3 (`packet-d2d3-e`, Core LOCK amendment D-3 `[ap:VU743F]`) adds 2
+nullable core `sessions` columns (`cwd`, `effort`; zero SQL defaults, zero indexes). Step 4 (C3 · F4 LOCK
+`[ap:Q3ACVR]` §3.14.6 + Unit 5 B7 `[ap:Q1O3A5]`) adds nullable `programs.export_opt_out` (CHECK NULL/0/1,
+zero SQL default, zero index) and partial index `idx_sessions_program_close_requested` on
+`sessions(program) WHERE close_requested_at IS NOT NULL`. Step 5 (F4 LOCK `[ap:Q3ACVR]` §3.14.4 & §3.14.6)
+adds 4 nullable F4 `messages` columns (`door`, `original_text`, `reply_segments_json`, `author_kind`, zero SQL
+defaults) and 2 partial `sessions` indexes (`idx_sessions_open_started_at`, `idx_sessions_close_requested_at`).
+Step 6 adds 2 additive partial indexes (`idx_messages_to_wake_id`, `idx_sessions_parent_id`). Step 7 (D4-12 CQ-2
+`[ap:OG7C7M]`) adds nullable `messages.ref` (zero SQL default) and partial index `idx_messages_ref`, for 110
+managed fact columns total. Step 8 (CQ-U9-1 / packet-so-r20) adds `idx_messages_sender_id` on
+`messages(sender, id)`. Step 9 (Unit 2 Chain 4 r1 / `[ap:8LDW5W]` WO-1) adds partial index
+`idx_sessions_daily_counted` on `sessions(started_by_job, id)` covering only potentially counted
+`job:oc-engine-daily` rows (open rows on any engine or close-requested Claude/Neon rows whose current
+generation has not been observed drained). Zero SQL defaults, zero foreign keys, zero triggers, and zero
+`records` table (Dan `[ap:ERM79I]`).
+"""
+from __future__ import annotations
+
+from ..store import Store
+
+SCHEMA_NAME: str = "state"
+
+# @beacon[
+#   id=engine.state.schema@STATE_SCHEMA,
+#   slice_labels=opc-data-map,opc-stores,
+#   kind=ast,
+#   comment=9-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 36 = 31 core + 4 F4 door/provenance cols + D4-12 ref, cutover 2+1; 110 managed fact cols + structural cutover.id; 4 PKs + 16 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at/parent_id/daily_counted + 12 messages indexes incl. idx_messages_to_wake_id/ref/sender_id; zero defaults, no records table).,
+# ]
+STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
+    (
+        """CREATE TABLE IF NOT EXISTS programs (
+            id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT CHECK (kind IS NULL OR kind IN ('full', 'quick')),
+            title TEXT,
+            started_at REAL,
+            started_by TEXT,
+            excluded_families TEXT,
+            paused_until TEXT,
+            stance TEXT CHECK (stance IS NULL OR stance IN ('done', 'halted', 'waiting')),
+            stance_note TEXT,
+            stance_until REAL,
+            stance_at REAL,
+            stance_by TEXT,
+            lifecycle TEXT CHECK (lifecycle IS NULL OR lifecycle IN ('open', 'sealed')),
+            sealed_at REAL,
+            sealed_by TEXT,
+            pause_why TEXT,
+            pause_ref TEXT,
+            notes_ap TEXT,
+            skyview TEXT,
+            brief TEXT,
+            project_map TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY NOT NULL,
+            engine TEXT NOT NULL CHECK (engine IN ('claude', 'opencode', 'antigravity')),
+            program TEXT,
+            socket TEXT,
+            parent TEXT,
+            role TEXT NOT NULL,
+            model TEXT,
+            requested_model TEXT,
+            requested_ladder TEXT,
+            requested_rung TEXT,
+            generation INTEGER,
+            pid INTEGER,
+            pid_start INTEGER,
+            boot_id TEXT,
+            binding_sha256 TEXT,
+            spool TEXT,
+            read_offset INTEGER,
+            seat TEXT CHECK (
+                seat IS NULL
+                OR seat IN ('role:primary', 'role:inbox', 'role:desk', 'role:allocator')
+                OR (
+                    substr(seat, 1, 12) = 'program:[ap:'
+                    AND substr(seat, -1) = ']'
+                    AND length(seat) > 13
+                    AND instr(substr(seat, 13, length(seat) - 13), ']') = 0
+                    AND instr(substr(seat, 13, length(seat) - 13), ' ') = 0
+                )
+            ),
+            seat_number INTEGER,
+            holds_seat INTEGER NOT NULL CHECK (holds_seat IN (0, 1)),
+            seat_input INTEGER,
+            covered_seq INTEGER NOT NULL,
+            stop_kind TEXT CHECK (
+                stop_kind IS NULL OR stop_kind IN ('done', 'partial', 'failed', 'halted', 'waiting', 'handoff')
+            ),
+            stopped_at REAL,
+            context_tokens INTEGER,
+            context_window INTEGER,
+            context_at REAL,
+            started_at REAL,
+            started_by_job TEXT,
+            close_requested_at REAL,
+            close_requested_by TEXT,
+            engine_session_id TEXT,
+            program_kind TEXT CHECK (program_kind IS NULL OR program_kind IN ('program', 'freestanding')),
+            transcript_path TEXT,
+            run_dir TEXT,
+            run_scope TEXT,
+            drained_generation INTEGER,
+            close_on_done INTEGER NOT NULL CHECK (close_on_done IN (0, 1)),
+            label TEXT,
+            excluded_families TEXT,
+            prompt_source TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('steer', 'ask', 'answer', 'ring', 'notice', 'carry')),
+            sender TEXT,
+            "to" TEXT NOT NULL,
+            body TEXT,
+            record TEXT,
+            reply_to INTEGER,
+            supersedes INTEGER,
+            carry_of INTEGER,
+            wake TEXT NOT NULL CHECK (
+                wake = 'now'
+                OR (substr(wake, 1, 3) = 'at:' AND length(trim(substr(wake, 4))) > 0)
+                OR (substr(wake, 1, 8) = 'covered:' AND length(trim(substr(wake, 9))) > 0)
+                OR (substr(wake, 1, 5) = 'gone:' AND length(trim(substr(wake, 6))) > 0)
+            ),
+            delivery TEXT NOT NULL CHECK (delivery IN ('steer', 'queue')),
+            created_at REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'passing', 'passed', 'not known', 'returned')),
+            passed_to TEXT,
+            native_id TEXT,
+            generation INTEGER,
+            claim_pid INTEGER,
+            claim_start INTEGER,
+            claim_boot TEXT,
+            claims INTEGER NOT NULL,
+            rang_on TEXT CHECK (
+                rang_on IS NULL OR rang_on IN (
+                    'gone', 'closed', 'returned', 'time',
+                    'covered:done', 'covered:partial', 'covered:failed',
+                    'covered:halted', 'covered:waiting', 'covered:handoff'
+                )
+            ),
+            marked_at REAL,
+            passed_at REAL,
+            passed_seq INTEGER,
+            replied_at REAL,
+            reply_error TEXT,
+            refused_at REAL,
+            refused_why TEXT,
+            returned_why TEXT CHECK (
+                returned_why IS NULL
+                OR returned_why IN ('sealed', 'session_closed', 'superseded', 'dropped', 'covered', 'retired')
+            ),
+            body_dropped_at REAL
+        )""",
+        """CREATE TABLE IF NOT EXISTS cutover (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            boot_id TEXT NOT NULL,
+            recorded_at REAL NOT NULL
+        )""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_key ON messages(key)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_passing_passed_to ON messages(passed_to) WHERE state = 'passing'",
+        "CREATE INDEX IF NOT EXISTS idx_messages_supersedes ON messages(supersedes)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_state ON messages(state)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_carry_of ON messages(carry_of)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_passed_to_state ON messages(passed_to, state)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_owes_work ON messages(passed_to, passed_seq) WHERE state = 'passed' AND (sender IS NULL OR sender != 'job:oc-base-warm')",
+        'CREATE INDEX IF NOT EXISTS idx_messages_to_state_id ON messages("to", state, id)',
+        "CREATE INDEX IF NOT EXISTS idx_messages_drop_body ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_seat_held ON sessions(seat) WHERE holds_seat = 1",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_seat_seat_number ON sessions(seat, seat_number) WHERE seat IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_engine_session_id ON sessions(engine_session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_open_engine_role ON sessions(engine, role) WHERE close_requested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_open_parent_role ON sessions(parent, role) WHERE close_requested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_socket ON sessions(socket)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_program ON sessions(program)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_open_label ON sessions(label) WHERE close_requested_at IS NULL",
+    ),
+    # Step 2 (2c-hooks · CH-F1-1 & F1/F3 LOCK [ap:8F4HCI]): 7 locked nullable sessions cols (zero defaults) + 2 partial indexes.
+    (
+        "ALTER TABLE sessions ADD COLUMN row TEXT",
+        "ALTER TABLE sessions ADD COLUMN context_target REAL CHECK (context_target IS NULL OR (context_target > 0 AND context_target <= 1))",
+        "ALTER TABLE sessions ADD COLUMN login TEXT",
+        "ALTER TABLE sessions ADD COLUMN login_dir TEXT",
+        "ALTER TABLE sessions ADD COLUMN login_scope TEXT",
+        "CREATE INDEX IF NOT EXISTS sessions_open_login_idx ON sessions(login) WHERE close_requested_at IS NULL AND login IS NOT NULL",
+        "ALTER TABLE sessions ADD COLUMN pool TEXT",
+        "ALTER TABLE sessions ADD COLUMN pool_read TEXT",
+        "CREATE INDEX IF NOT EXISTS sessions_open_pool_idx ON sessions(engine, pool) WHERE close_requested_at IS NULL AND pool IS NOT NULL",
+    ),
+    # Step 3 (packet-d2d3-e · Core LOCK amendment D-3 [ap:VU743F]): 2 nullable core sessions cols (zero defaults, zero indexes).
+    (
+        "ALTER TABLE sessions ADD COLUMN cwd TEXT",
+        "ALTER TABLE sessions ADD COLUMN effort TEXT",
+    ),
+    # Step 4 (C3 · F4 LOCK [ap:Q3ACVR] §3.14.6 + Unit 5 B7 [ap:Q1O3A5]): programs.export_opt_out (zero default, zero index) + idx_sessions_program_close_requested.
+    (
+        "ALTER TABLE programs ADD COLUMN export_opt_out INTEGER CHECK (export_opt_out IS NULL OR export_opt_out IN (0, 1))",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_program_close_requested ON sessions(program) WHERE close_requested_at IS NOT NULL",
+    ),
+    # Step 5 (F4 LOCK [ap:Q3ACVR] §3.14.4 & §3.14.6): 4 nullable F4 messages cols (zero defaults) + 2 additive sessions partial indexes.
+    (
+        "ALTER TABLE messages ADD COLUMN door TEXT CHECK (door IS NULL OR substr(door, 1, 18) = 'cloudflare_access:' OR substr(door, 1, 7) = 'paired:' OR door = 'loopback')",
+        "ALTER TABLE messages ADD COLUMN original_text TEXT",
+        "ALTER TABLE messages ADD COLUMN reply_segments_json TEXT",
+        "ALTER TABLE messages ADD COLUMN author_kind TEXT CHECK (author_kind IS NULL OR author_kind IN ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'))",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_open_started_at ON sessions(started_at) WHERE close_requested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_close_requested_at ON sessions(close_requested_at, started_at) WHERE close_requested_at IS NOT NULL",
+    ),
+    # Step 6 (C0 · M1 D4-12 window read [ap:L2POPW] + O2 Sub-sessions 15-s15:56 / [ap:MZAGJ0]; ruling [ap:3GYWJF]):
+    # 2 additive partial indexes over already-locked core columns (zero new tables/columns).
+    (
+        'CREATE INDEX IF NOT EXISTS idx_messages_to_wake_id ON messages("to", wake, id) WHERE wake IS NOT NULL',
+        "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent, id) WHERE parent IS NOT NULL",
+    ),
+    # Step 7 (C2 · D4-12 CQ-2 [ap:OG7C7M]): nullable messages.ref (zero default) + partial index idx_messages_ref.
+    (
+        "ALTER TABLE messages ADD COLUMN ref TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_messages_ref ON messages(ref) WHERE ref IS NOT NULL",
+    ),
+    # Step 8 (CQ-U9-1 / packet-so-r20): additive messages(sender, id) index for L1 id-watermark reads.
+    (
+        "CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender, id)",
+    ),
+    # Step 9 (Unit 2 Chain 4 r1 · [ap:8LDW5W] WO-1, discharges [ap:HZZNEO]/F1): additive partial index for
+    # bounded I-16 job:oc-engine-daily concurrency admission (excludes closed OpenCode and already-drained
+    # closed Claude/Neon history so sessions.start never scans sessions or probes historical rows).
+    (
+        "CREATE INDEX IF NOT EXISTS idx_sessions_daily_counted ON sessions(started_by_job, id) "
+        "WHERE started_by_job = 'job:oc-engine-daily' "
+        "AND (close_requested_at IS NULL "
+        "OR (engine IN ('claude', 'antigravity') "
+        "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
+    ),
+)
+
+
+# @beacon[
+#   id=engine.state.schema@ensure,
+#   slice_labels=opc-data-map,opc-stores,
+#   kind=ast,
+#   comment=Applies 9-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (9) atomically inside one state transaction.,
+# ]
+def ensure(store: Store) -> int:
+    """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""
+    return store.schema(
+        SCHEMA_NAME,
+        STATE_SCHEMA,
+        min_writer_version=len(STATE_SCHEMA),
+        min_reader_version=len(STATE_SCHEMA),
+    )

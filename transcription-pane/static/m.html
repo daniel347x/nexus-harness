@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/m.css">
   <link rel="stylesheet" href="/model-picker.css">
   <link rel="stylesheet" href="/account-switch.css">
+  <link rel="stylesheet" href="/pairing.css">
   <link rel="stylesheet" href="/phone-warning-stack.css">
   <link rel="stylesheet" href="/status-toast.css">
   <link rel="stylesheet" href="/teams-break.css">
@@ -26,6 +27,7 @@
   <link rel="stylesheet" href="/v2/v2-widgets.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
+  <script src="/pairing.js"></script>
 </head>
 <body data-view="chat">
   <main id="m-page">
@@ -42,6 +44,7 @@
               <button id="m-view-context" type="button" aria-pressed="false">Context</button>
               <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
             </div>
+            <button id="m-pair-device" type="button" aria-label="Pair device" title="Pair this device: request a code, then have Dan type it on a Cloudflare-admitted page">Pair device</button>
             <button id="m-glare" type="button" data-glare-toggle aria-pressed="false" aria-label="Outdoor glare mode" title="Outdoor glare mode: bright white text and larger small print everywhere, for reading in the sun. Stays on until you tap it again."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.3" fill="currentColor"/><path d="M12 2.4v2.7M12 18.9v2.7M2.4 12h2.7M18.9 12h2.7M5.2 5.2l1.9 1.9M16.9 16.9l1.9 1.9M5.2 18.8l1.9-1.9M16.9 7.1l1.9-1.9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
             <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
             <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
@@ -53,6 +56,14 @@
             </div>
           </section>
         </header>
+        <div id="m-c7-recovery-banner" class="c7-recovery-banner" role="status" aria-live="polite" hidden style="padding:8px 12px;border:1px solid #b58900;background:#2a2410;color:#f4e6b0;">
+          <div style="display:flex;gap:8px;align-items:center;">
+            <strong>Pre-C7 recovery — legacy delivery entries in this browser (read-only)</strong>
+            <span style="flex:1;"></span>
+            <button id="m-c7-recovery-dismiss" type="button" class="m-small" title="Hide this banner; no stored entry is changed">Dismiss</button>
+          </div>
+          <pre id="m-c7-recovery-text" style="max-height:160px;overflow:auto;white-space:pre-wrap;margin:6px 0 0;"></pre>
+        </div>
         <div id="m-chat-view">
           <section id="m-chat" aria-labelledby="m-title">
             <h2 id="m-title" class="m-sr">Choose a Manager</h2>
@@ -73,24 +84,17 @@
                 <label for="m-new-runtime">Runtime</label>
                 <select id="m-new-runtime" title="Claude: the native Claude Code Manager. Neon: the native Antigravity Manager (idle Send). OpenCode: a first-class Manager on any real catalog model and its thinking levels."><option value="claude">Claude</option><option value="antigravity">Neon</option><option value="opencode">OpenCode</option></select>
                 <details id="m-new-options">
-                  <summary>Model and thinking · <span id="m-new-choice">claude-opus-5-5 · high</span></summary>
+                  <summary>Model and thinking · <span id="m-new-choice">—</span></summary>
                   <div class="m-new-fields" id="m-new-claude-fields">
                     <label for="m-new-model">Model</label>
-                    <input id="m-new-model" type="text" list="m-new-models" value="claude-opus-5-5" maxlength="128" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" title="Any Claude model the host accepts: claude-‹family›-N (e.g. claude-opus-5-5, or a newer release) or a family alias (opus, fable). Paid-context/provider routes are refused by the host.">
-                    <datalist id="m-new-models"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-fable-5-2">Fable 5.2</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></datalist>
+                    <input id="m-new-model" type="text" list="m-new-models" maxlength="128" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" title="Any model the host accepts, from the live /api/app/metadata catalog (claude-‹family›-N or a family alias; Neon model ids as listed). Paid-context/provider routes are refused by the host.">
+                    <datalist id="m-new-models"></datalist>
+                    <span id="m-new-models-status" class="m-new-hint" role="status"></span>
                     <label for="m-new-effort">Thinking</label>
-                    <select id="m-new-effort"><option value="high">high</option><option value="xhigh" selected>xhigh</option><option value="max">max</option><option value="medium">medium</option><option value="low">low</option></select>
+                    <select id="m-new-effort"></select>
                   </div>
                   <div class="m-new-fields" id="m-new-oc-fields" hidden>
-                    <label for="m-new-agent">Manager persona</label>
-                    <select id="m-new-agent" title="The installed primary Manager persona this conversation runs as"><option value="manager">manager</option><option value="manager-gpt">manager-gpt</option></select>
-                    <div class="oc-model-picker">
-                      <label for="m-new-oc-model">Model (this workspace's real catalog)</label>
-                      <select id="m-new-oc-model"><option value="">Reading the catalog…</option></select>
-                    </div>
-                    <label for="m-new-oc-variant">Thinking</label>
-                    <select id="m-new-oc-variant"><option value="">model default</option></select>
-                    <div id="m-new-mcp" class="m-new-hint"></div>
+                    <p class="m-new-hint">OpenCode launch uses POST /api/launch-manager with the runtime chosen here; model choices are not recorded in app metadata.</p>
                   </div>
                 </details>
                 </div></div>
@@ -118,7 +122,7 @@
               <form id="m-sub-form" aria-label="New sub-session" hidden>
                 <div class="m-new-head"><strong id="m-sub-title">New sub-session</strong><button id="m-sub-close" type="button" class="m-small">Close</button></div>
                 <textarea id="m-sub-text" rows="5" spellcheck="true" aria-label="The sub-session's first message (its saved default, editable); the reason goes in its own box below"></textarea>
-                <!-- The reason: its own box with the composer's Refine, After ---, ⋯ and RA&S (m.js phoneRefineAdded); Send sends the first message with the reason after its colon. -->
+                <!-- The reason: its own box with the composer's Refine, After ---, ⋯ and RA&S (m.js mountLaunchComposers); Send sends the first message with the reason after its colon. -->
                 <div class="m-added"><textarea id="m-sub-added" class="m-added-text" rows="3" spellcheck="true" aria-label="Reason for this sub-session" placeholder="Reason for this sub-session: dictate it here"></textarea>
                   <div class="m-added-actions"><button id="m-sub-refine" type="button" title="Clean up the selection, or the whole reason (the first message never goes to Refine)">Refine</button><button id="m-sub-after" type="button" title="Refine the selection, or the text after the last --- or three dots (... or …) alone on a line outside code fences. If there is no break, refine the whole box.">After ---</button><button id="m-sub-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-sub-more-menu" aria-label="More: Paste, Undo Refine" title="More: Paste · Undo Refine"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button><button id="m-sub-ras" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-sub-ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send">RA&amp;S</button></div>
                   <div id="m-sub-more-menu" class="m-added-menu" role="menu" aria-label="More" hidden><button id="m-sub-paste" type="button" role="menuitem">Paste<small>The clipboard, selected for Refine</small></button><button id="m-sub-undo" type="button" role="menuitem" hidden>Undo Refine</button></div>
@@ -134,6 +138,10 @@
               <div id="m-lines-text" class="m-lines-text"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>
             </div>
             <div id="m-halt" role="status" hidden></div>
+            <div id="m-manager-controls" class="m-manager-controls" role="group" aria-label="Manager controls">
+              <button id="m-reconnect-btn" type="button" class="m-small" title="Reconnect: POST /api/claude/reconnect with the selected targetRef and generation, then refresh live Room state">Reconnect</button>
+              <button id="m-close-session-btn" type="button" class="m-small" title="Close the selected session: POST /api/session/close with the selected targetRef (no confirmation)">Close session</button>
+            </div>
             <div id="m-running-tools" class="running-tools" aria-label="Current running tools" hidden></div>
             <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
             <div id="m-pills"><button id="m-notes" type="button" hidden></button><button id="m-latest" type="button" hidden>Rounds</button></div>
@@ -166,7 +174,7 @@
             <strong data-account-viewing></strong>
             <div id="m-claude" data-account-quotas></div>
             <div class="account-quota-foot"><span data-account-quota-status></span><button type="button" class="m-small" data-account-refresh>Refresh quota</button></div>
-            <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button><button type="button" data-account-cancel hidden>Cancel switch</button></div>
+            <div class="account-actions"><button type="button" data-account-switch disabled>Switch</button></div>
             <div class="account-hint">Account names only view quota. Switch restarts the Claude host when running work is quiet, then resumes the Manager.</div>
             <div class="claude-renewal-controls" data-account-renewal-controls hidden></div>
             <div class="m-account-status" data-account-status role="status"></div>
@@ -254,14 +262,25 @@
               <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
             </div>
             <div class="m-compose-footer">
-              <!-- Leg 11: Refine… · ⋯ · Send (and the maximize toggle beside them). Refine…'s menu holds Refine, After --- and the
-                   structure pass, each also "then Send" (m.js setRefineMenu); while a Refine runs on this draft it reads Cancel. -->
-              <div id="m-actions">
-                <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
-                <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-                <button id="m-send" type="button">Send</button>
+              <!-- Leg 11: Send target on its own compact row above Refine… · ⋯ · Send + maximize so every control
+                   stays inside 390px and tappable. Refine…'s menu holds Refine, After --- and the structure pass,
+                   each also "then Send" (m.js setRefineMenu); while a Refine runs on this draft it reads Cancel. -->
+              <div class="m-send-target-row">
+                <label class="m-send-target-label" for="m-send-target">Send to</label>
+                <select id="m-send-target" aria-label="Send target" title="Explicit Send target, never inferred from the selected conversation">
+                  <option value="role:primary" selected>role:primary</option>
+                  <option value="role:inbox">role:inbox</option>
+                  <option value="role:desk">role:desk</option>
+                </select>
               </div>
-              <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+              <div class="m-actions-row">
+                <div id="m-actions">
+                  <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
+                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                  <button id="m-send" type="button">Send</button>
+                </div>
+                <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+              </div>
               <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
                 <button id="m-interrupt" type="button" role="menuitem" disabled>Interrupt<small id="m-interrupt-caption">Stop the Manager's current turn now</small></button>
                 <button id="m-paste" type="button" role="menuitem" title="Paste: the clipboard, selected so Refine cleans just that passage">Paste<small>The clipboard, selected for Refine</small></button>
@@ -335,18 +354,13 @@
         <div class="m-tune-label" id="m-tune-effort-label">Thinking</div>
         <div id="m-tune-efforts" class="m-tune-choices" role="radiogroup" aria-label="Thinking level"><button type="button" role="radio" data-value="low">low</button><button type="button" role="radio" data-value="medium">medium</button><button type="button" role="radio" data-value="high">high</button><button type="button" role="radio" data-value="xhigh">xhigh</button><button type="button" role="radio" data-value="max">max</button></div>
         <div id="m-tune-oc" hidden>
-          <div class="oc-model-picker">
-            <label class="m-tune-label" for="m-tune-oc-model">Model · this workspace's real catalog</label>
-            <select id="m-tune-oc-model" aria-label="Model"></select>
-          </div>
-          <div class="m-tune-label">Thinking</div>
-          <div id="m-tune-oc-variants" class="m-tune-choices" role="radiogroup" aria-label="Thinking variant"></div>
-          <p id="m-tune-oc-variants-empty" class="m-tune-hint"></p>
+          <p id="m-tune-oc-note" class="m-tune-hint" role="status"></p>
         </div>
         <details id="m-tune-model-box">
           <summary>Model · <span id="m-tune-model-name"></span></summary>
-          <div id="m-tune-models" class="m-tune-choices" role="radiogroup" aria-label="Model"><button type="button" role="radio" data-value="claude-haiku-5-5">Haiku 5.5</button><button type="button" role="radio" data-value="claude-sonnet-5-5">Sonnet 5.5</button><button type="button" role="radio" data-value="claude-opus-5-5">Opus 5.5</button><button type="button" role="radio" data-value="claude-fable-5-1">Fable 5.1</button><button type="button" role="radio" data-value="claude-fable-5-2">Fable 5.2</button></div>
-          <p class="m-tune-hint">Switching model can cost this Manager its prompt cache.</p>
+          <div id="m-tune-models" class="m-tune-choices" role="radiogroup" aria-label="Model"></div>
+          <p id="m-tune-models-status" class="m-tune-hint" role="status"></p>
+          <p class="m-tune-hint">Changing the model uses resume_model (a new generation); switching can cost this Manager its prompt cache.</p>
         </details>
         <button id="m-tune-apply" type="button">Nothing to apply</button>
         <div id="m-tune-note" role="status"></div>

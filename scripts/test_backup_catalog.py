@@ -41,16 +41,19 @@ def _sandbox_cfg(tmp_path: Path) -> tuple[Path, dict, Path, Path]:
 
 # ---------------------------------------------------------------- package & real config/backup.json v2
 
-def test_six_hour_lock_wait_seconds_loads_and_defaults(tmp_path):
-    """W1: six_hour_lock_wait_seconds comes from config/backup.json and defaults to 3600 when absent."""
+def test_lock_wait_seconds_and_command_timeout_removed_from_catalog(tmp_path):
+    """WO-4: unapproved *_lock_wait_seconds and command_timeout keys stay absent from Catalog and config/backup.json."""
     cfg_path, raw, _home, dec_dir = _sandbox_cfg(tmp_path)
-    raw["six_hour_lock_wait_seconds"] = 1234
-    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
-    assert bc.load_catalog(cfg_path, decisions_dir=dec_dir).six_hour_lock_wait_seconds == 1234
-
-    raw.pop("six_hour_lock_wait_seconds")
-    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
-    assert bc.load_catalog(cfg_path, decisions_dir=dec_dir).six_hour_lock_wait_seconds == 3600
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    for key in (
+        "daily_lock_wait_seconds",
+        "six_hour_lock_wait_seconds",
+        "library_lock_wait_seconds",
+        "verify_lock_wait_seconds",
+    ):
+        assert not hasattr(cat, key)
+        assert key not in raw
+    assert "command_timeout" not in (raw.get("groups", {}).get("I") or {})
 
 
 def test_backup_package_exports_catalog_and_decisions():
@@ -65,15 +68,53 @@ def test_real_config_v2_schema_and_groups(tmp_path):
 
     assert cat.schema_version == 2
     assert "inline_sqlite_max_bytes" not in cat.raw
-    assert cat.daily_lock_wait_seconds == 900
-    assert cat.six_hour_lock_wait_seconds == 3600
-    assert cat.library_lock_wait_seconds == 3600
-    assert cat.verify_lock_wait_seconds == 3600
+    for removed_wait in (
+        "daily_lock_wait_seconds",
+        "six_hour_lock_wait_seconds",
+        "library_lock_wait_seconds",
+        "verify_lock_wait_seconds",
+    ):
+        assert not hasattr(cat, removed_wait)
+        assert removed_wait not in cat.raw
+    assert "command_timeout" not in cat.groups["I"].raw
     assert cat.universal_excludes == ("*.lock", "*.pid", "*.tmp", "*.part")
     assert cat.watched_roots == (".config", ".local/state/opencode-companion", ".claude")
     assert cat.known_unbacked == {".config": ("procps",)}
     assert "backup" in cat.known_ephemeral[".local/state/opencode-companion"]
     assert "cache" in cat.known_ephemeral[".claude"]
+    for retired_eph in ("first-inputs", "allocator*", "base-warm", "claude-account.json", "desk-wakes"):
+        assert retired_eph not in cat.known_ephemeral[".local/state/opencode-companion"]
+
+    # N-10 backup_due_s replaces deleted stale_minutes and busy_fail_minutes.
+    assert not hasattr(cat, "stale_minutes")
+    assert not hasattr(cat, "busy_fail_minutes")
+    assert "stale_minutes" not in cat.raw
+    assert "busy_fail_minutes" not in cat.raw
+    assert cat.backup_due_s == {
+        "15m": 2700,
+        "1h": 9000,
+        "6h": 25200,
+        "daily": 93600,
+        "k-second": 93600,
+        "library-daily": 93600,
+        "library-memory": 93600,
+        "library-repository": 93600,
+        "library-weekly-host": 691200,
+        "library-weekly-transcripts": 691200,
+        "verify": 691200,
+    }
+    assert bc.validate_backup_due_s(cat) == {
+        "15m": 2700,
+        "1h": 9000,
+        "6h": 25200,
+        "daily": 93600,
+        "library-daily": 93600,
+        "library-memory": 93600,
+        "library-repository": 93600,
+        "library-weekly-host": 691200,
+        "library-weekly-transcripts": 691200,
+        "verify": 691200,
+    }
 
     expected_domains = {
         "ladder", "engine", "usage", "host", "nodes", "claude", "git", "memory", "state",
@@ -97,15 +138,21 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     for forbidden in (".config", ".local/state/opencode-companion", ".claude", "$HOME", "/"):
         assert forbidden not in grp_a.sources
     assert ".config/opencode-companion" in grp_a.sources
+    assert ".config/antigravity" in grp_a.sources
+    assert ".local/state/opencode-companion/claude-annual-enrollments" in grp_a.sources
     assert ".local/state/opencode-companion/transcription-pane/chatgpt-switch.sqlite3" in grp_a.sources
-    assert ".local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3" in grp_a.sources
-    assert ".local/state/opencode-companion/delete-guard/mode.json" in grp_a.sources
+    for retired_a in (
+        ".local/state/opencode-companion/billing-identity",
+        ".local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3",
+        ".local/state/opencode-companion/delete-guard/mode.json",
+    ):
+        assert retired_a not in grp_a.sources
     assert ".claude/.credentials.json" in grp_a.sources
     assert ".claude.json" in grp_a.parse_check
     assert ".claude/.credentials.json" in grp_a.library["omit"]
     assert "*.lock" in grp_a.effective_excludes
 
-    # Group N: 15m+daily SQLite engine.sqlite3 with W2-A in_place_enabled=True (P2 config flip).
+    # Group N: 15m+daily SQLite engine.sqlite3 with W2-A in_place_enabled=True (P2 config flip) and retired restore_marker gone.
     grp_n = cat.groups["N"]
     assert grp_n.kind == "sqlite"
     assert grp_n.tiers == ("15m", "daily")
@@ -117,21 +164,27 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     assert grp_n.required == (".local/state/opencode-companion/engine/engine.sqlite3",)
     assert grp_n.restore["in_place_enabled"] is True
     assert grp_n.restore["units"] == ["oc-engine.service"]
-    assert grp_n.restore["restore_marker"] == ".local/state/opencode-companion/engine/restore-marker.json"
+    assert "restore_marker" not in grp_n.restore
+    assert cat.groups["P"].restore["restore_marker"] == ".local/state/opencode-companion/memory/claims-restore-marker.json"
+    assert not any("seatbases.json" in p for p in cat.groups["I"].raw.get("repo_local", []))
 
-    # Group C: P4 §6.2 .gemini/antigravity-cli optional sources + 3 in-flight excludes.
+    # Group C: Dan [ap:TNKX15] — Claude transcripts & host run folders only; no raw Antigravity CLI stores or hooks.bin.
     grp_c = cat.groups["C"]
     assert grp_c.delta is True
+    assert grp_c.title == "Claude transcripts and host run folders"
+    assert grp_c.sources == (".claude/projects", ".local/state/opencode-companion/claude-headless")
     for gem in (
         ".gemini/antigravity-cli/conversations",
         ".gemini/antigravity-cli/brain",
         ".gemini/antigravity-cli/annotations",
     ):
-        assert gem in grp_c.sources
+        assert gem not in grp_c.sources
         assert gem not in grp_c.required
     assert grp_c.required == (".claude/projects", ".local/state/opencode-companion/claude-headless")
     for inflight in ("antigravity-removing", "antigravity-parked", "antigravity-restoring"):
         assert f".local/state/opencode-companion/claude-headless/{inflight}" in grp_c.exclude
+    assert ".local/state/opencode-companion/claude-headless/antigravity/*/hooks.bin" in grp_c.exclude
+    assert "omit" not in grp_c.library
 
     # Group S: daily delta durable companion state, floor_only.
     grp_s = cat.groups["S"]
@@ -473,3 +526,102 @@ def test_classify_watched_entry_covers_all_categories(tmp_path):
     assert bc.classify_watched_entry(cat, str(home / ".local/state/opencode-companion/usage-db-aside-322"), active) == "unaccounted"
     assert bc.classify_watched_entry(cat, str(home / ".config/pending-delete-app"), active) == "unaccounted"
     assert active.pending_delete_id(str(home / ".config/pending-delete-app")) is not None
+
+
+# ---------------------------------------------------------------- Unit 8 O7: backup_due_s & env override removal
+
+
+@pytest.mark.parametrize(
+    "bad_due",
+    [
+        "not-a-dict",
+        ["15m"],
+        {"15m": True},
+        {"15m": 0},
+        {"15m": -10},
+        {"15m": 2700.5},
+        {"15m": "2700"},
+        {"": 2700},
+        {" 15m ": 2700},
+    ],
+)
+def test_backup_due_s_rejects_invalid_types_and_non_positive_values(tmp_path, bad_due):
+    _cfg_path, raw, _home, dec_dir = _sandbox_cfg(tmp_path)
+    mutated = copy.deepcopy(raw)
+    mutated["backup_due_s"] = bad_due
+    with pytest.raises(bc.GuardError):
+        bc.load_catalog(_write_cfg(tmp_path / "bad-due.json", mutated), decisions_dir=dec_dir)
+
+
+def test_configured_due_keys_and_validate_backup_due_s(tmp_path):
+    cfg_path, raw, _home, dec_dir = _sandbox_cfg(tmp_path)
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    # With K.second_root off, configured_due_keys has 10 active keys while k-second in backup_due_s is allowed.
+    active = bc.configured_due_keys(cat)
+    assert "k-second" not in active
+    assert len(active) == 10
+    validated = bc.validate_backup_due_s(cat)
+    assert tuple(validated) == active
+
+    # Enabling K.second_root activates and requires k-second (11 keys).
+    with_second = copy.deepcopy(raw)
+    with_second["groups"]["K"]["second_root"] = str(tmp_path / "second-disk")
+    cat_sec = bc.load_catalog(_write_cfg(tmp_path / "sec.json", with_second), decisions_dir=dec_dir)
+    assert "k-second" in bc.configured_due_keys(cat_sec)
+    assert len(bc.configured_due_keys(cat_sec)) == 11
+    assert bc.validate_backup_due_s(cat_sec)["k-second"] == 93600
+
+    # Missing required configured key refuses by name.
+    missing = copy.deepcopy(raw)
+    del missing["backup_due_s"]["verify"]
+    cat_missing = bc.load_catalog(_write_cfg(tmp_path / "missing.json", missing), decisions_dir=dec_dir)
+    with pytest.raises(bc.GuardError, match="verify"):
+        bc.validate_backup_due_s(cat_missing)
+
+    # Extra unconfigured key refuses by name.
+    extra = copy.deepcopy(raw)
+    extra["backup_due_s"]["bogus-key"] = 60
+    cat_extra = bc.load_catalog(_write_cfg(tmp_path / "extra.json", extra), decisions_dir=dec_dir)
+    with pytest.raises(bc.GuardError, match="bogus-key"):
+        bc.validate_backup_due_s(cat_extra)
+
+    # Absent backup_due_s loads as {} for minimal test configs and refuses at validate_backup_due_s time.
+    no_due = copy.deepcopy(raw)
+    del no_due["backup_due_s"]
+    cat_no_due = bc.load_catalog(_write_cfg(tmp_path / "no-due.json", no_due), decisions_dir=dec_dir)
+    assert cat_no_due.backup_due_s == {}
+    with pytest.raises(bc.GuardError, match="missing configured key"):
+        bc.validate_backup_due_s(cat_no_due)
+
+
+def test_backup_env_overrides_are_ignored(tmp_path, monkeypatch):
+    cfg_path, raw, home, dec_dir = _sandbox_cfg(tmp_path)
+    bogus_cfg = tmp_path / "bogus-config.json"
+    bogus_cfg.write_text("{not json", encoding="utf-8")
+    bogus_export = tmp_path / "bogus-export.json"
+    bogus_export.write_text("{not json", encoding="utf-8")
+    bogus_dec = tmp_path / "bogus-decisions"
+    bogus_dec.mkdir()
+    (bogus_dec / "active").mkdir()
+    (bogus_dec / "active" / "corrupt.json").write_text("{not json", encoding="utf-8")
+
+    monkeypatch.setenv("OC_BACKUP_CONFIG", str(bogus_cfg))
+    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(bogus_export))
+    monkeypatch.setenv("OC_BACKUP_DECISIONS_DIR", str(bogus_dec))
+
+    # Default config path ignores OC_BACKUP_CONFIG; export settings ignores OC_EXPORT_SETTINGS; decisions ignores OC_BACKUP_DECISIONS_DIR.
+    cat_default = bc.load_catalog(decisions_dir=dec_dir)
+    assert cat_default.config_path == bc.DEFAULT_CONFIG_PATH
+
+    raw_no_src = copy.deepcopy(raw)
+    raw_no_src["library_repository"] = {
+        "export_settings_path": "~/.config/opencode-companion/export.json",
+        "default_source": str(tmp_path / "default-nexus-data"),
+        "newest": 3,
+        "level": 6,
+    }
+    p = _write_cfg(tmp_path / "env-test.json", raw_no_src)
+    cat = bc.load_catalog(p)
+    assert cat.decisions_dir == dec_dir
+    assert cat.library_repository is not None
+    assert cat.library_repository["source"] == str(tmp_path / "default-nexus-data")

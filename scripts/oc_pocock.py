@@ -244,8 +244,8 @@ def sha256(data: bytes | str) -> str:
     return hashlib.sha256(data.encode('utf-8') if isinstance(data, str) else data).hexdigest()
 
 
-def git(upstream: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(['git', '-C', str(upstream), *args], capture_output=True, timeout=timeout)
+def git(upstream: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(['git', '-C', str(upstream), *args], capture_output=True)
 
 
 def resolve(upstream: Path, ref: str) -> str | None:
@@ -406,15 +406,16 @@ def notice_line(notice: dict) -> str:
             'on it')
 
 
-def read_our_texts(seconds: float = 60) -> tuple[str | None, str | None]:
+def read_our_texts() -> tuple[str | None, str | None]:
     """(our two texts joined, None) from Workflowy, or (None, why) when they cannot be read."""
     try:
+        import asyncio
         import oc_common
 
         async def work():
             async with oc_common.WorkflowyHTTP() as wf:
                 return [await wf.read_note_text(handle) for handle in OUR_TEXTS]
-        notes = oc_common.run_bounded(work, seconds)
+        notes = asyncio.run(work())
     except Exception as error:  # noqa: BLE001: unreadable texts only widen the notices, never fail them
         return None, f'{type(error).__name__}: {error}'[:300]
     if not all('HTML REPORT' in (note or '') for note in notes):
@@ -464,10 +465,7 @@ def fetch(upstream: Path) -> tuple[str | None, str | None]:
     """(his newest commit, None) after a fetch that adopts nothing, or (None, why)."""
     if not (upstream / '.git').is_dir():
         return None, f'no clone at {upstream}'
-    try:
-        done = git(upstream, 'fetch', '--quiet', 'origin', timeout=300)
-    except subprocess.TimeoutExpired:
-        return None, 'git fetch timed out'
+    done = git(upstream, 'fetch', '--quiet', 'origin')
     if done.returncode != 0:
         return None, f'git fetch failed: {done.stderr.decode(errors="replace").strip()[:300]}'
     newest = resolve(upstream, 'refs/remotes/origin/HEAD') or resolve(upstream, 'refs/remotes/origin/main')
@@ -586,7 +584,7 @@ def adopt(upstream: Path = UPSTREAM, out: Path | None = None, files: dict = FILE
     branch = git(commit_repo, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.decode().strip()
     if not push or branch != 'main':
         return 0, lines + [f'not pushed (on {branch}): push it yourself']
-    done = git(commit_repo, 'push', '--quiet', 'origin', 'main', timeout=300)
+    done = git(commit_repo, 'push', '--quiet', 'origin', 'main')
     if done.returncode != 0:
         return 1, lines + [f'push failed: {done.stderr.decode(errors="replace").strip()[:300]}; pull --rebase, then '
                            'push']

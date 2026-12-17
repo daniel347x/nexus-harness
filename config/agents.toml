@@ -29,9 +29,6 @@ prompt_profile = "opencode_manager"
 [body_templates.manager_gpt]
 prompt_profile = "opencode_manager_gpt"
 
-[body_templates.manager_quick]
-prompt_profile = "opencode_manager_quick"
-
 [agents.astra]
 mode = "subagent"
 backend = "opencode"
@@ -286,7 +283,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "cast_worker"
 status = "active"
-description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
+description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
 
 [agents.fable51]
 mode = "subagent"
@@ -606,17 +603,6 @@ body_template = "manager_gpt"
 status = "active"
 description = "The MANAGER for GPT models: the same Manager prompt as manager.md, with a GPT-only initiative overlay at its very start, at the hinge before the tool reference, and at its very end. Pick it in the agent picker for a Manager Session on GPT. Wrapper fallback: GPT-6.1 Sol Fast/medium (872,000-token harness operating window); GPT speed has no default, so choose Fast (priority service tier: 2 times the Standard rate in API pricing; subscription points unmeasured) or ordinary non-Fast explicitly by the week's program load and allotment risk before reset. Rendered by agent_catalog from agents/prompts/manager.md and agents/prompts/manager_gpt/; edit those shared sources rather than generated Markdown."
 
-[agents.manager-quick]
-mode = "subagent"
-backend = "opencode"
-install_in_opencode = true
-model = "openai/gpt-6.1-sol-fast"
-effort = "xhigh"
-permission_profile = "worker"
-body_template = "manager_quick"
-status = "active"
-description = "[QUICK WORKER FOR THE MANAGER · wrapper fallback GPT-6.1 Sol Fast/XHIGH] GPT speed has no default: choose Fast (priority service tier: 2 times the Standard rate in API pricing; subscription points unmeasured) or ordinary non-Fast Sol at the same level by program load and allotment risk before the next reset. At each launch and steer, pass speed/thinking explicitly through the subagent model string, e.g. model openai/gpt-6.1-sol#medium or openai/gpt-6.1-sol-fast#max. Sol is $2 input / $0.10 cached input / $10 output per M Standard ($4 / $0.20 / $15 above 272K input); 872,000-token harness operating window. Its body is rendered by agent_catalog from agents/prompts/overlays/opencode_manager_quick_preamble.md and the live quick-worker/AGENTS.md doctrine; edit those sources rather than generated Markdown."
-
 [agents.opus5]
 mode = "subagent"
 backend = "claude-code"
@@ -878,7 +864,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
 
 [agents.quick-fable51-high]
 mode = "subagent"

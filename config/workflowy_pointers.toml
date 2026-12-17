@@ -7,9 +7,20 @@ name = "Allocator"
 dock_name = "🎛️ ALLOCATOR"
 history = "its Dock in 📄 View: each Allocator-NNN page with its ⏱️ wake records"
 
+[standing_agents.desk]
+dock = "[ap:S1GYXQ]"
+icon = "🛎️"
+name = "Desk"
+dock_name = "🖼️ DESK DECISION REPORTS"
+history = "its Dock in 📄 View: explained Desk decision reports"
+
 [standing_agents.inbox]
 dock = "5d596123"
 icon = "📥"
 name = "Inbox"
 dock_name = "📥 INBOX"
 history = "what came in, what it settled, batched and relayed"
+
+[nexus]
+state_dir = "/mnt/c/Users/userx/AppData/Local/workflowy-mcp"
+broker_url = "http://172.18.176.1:8765/_nexus/refresh-activity"

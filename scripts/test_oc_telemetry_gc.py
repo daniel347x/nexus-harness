@@ -1,184 +1,132 @@
-"""Disposable telemetry GC, isolated from every live database and cache."""
-import fcntl
-import gzip
+"""Telemetry's disposable .json.gz cache is gone: reads are stateless engine-decoder reads (Destination 2).
+
+Proves:
+- The deleted cache and legacy DB/loader names are absent from oc_telemetry.
+- load_steps reads claude_records / agy_records / opencode_records live and creates zero disk cache files,
+  with or without use_cache=True (the flag is accepted for compatibility only).
+- An unknown engine and a missing transcript_path fail loudly, never silently.
+"""
+from __future__ import annotations
+
 import json
-import os
 from pathlib import Path
-import sqlite3
 
 import pytest
 
+import agy_records
+import claude_records
 import oc_telemetry as T
 
-NOW = 1_800_000_000.0
-DAY = 86400
+
+DELETED_NAMES = (
+    # legacy databases and loaders
+    "HOST_DB", "OC_DB", "sqlite3", "open_ro", "oc_rows", "oc_data", "load_opencode",
+    "ClaudeParser", "load_claude", "_agy_hook_inventory", "_agy_transcript_identity",
+    "_probe_agy_usage_state", "agy_hook_steps", "agy_steps", "_enrich_agy_steps",
+    # the .json.gz cache
+    "CACHE_DIR", "cache_path", "cache_lock", "cache_get", "cache_put", "cache_version",
+    "cache_sources", "cache_source_removed", "cache_sweep",
+    # pre-Destination-2 metadata/stamp helpers
+    "oc_meta", "oc_stamp", "model_family_known", "agent_model_family", "RECENT_MS",
+    "mark_live", "FOLLOWUP_RX", "classify", "learn", "probe", "program_signature",
+)
 
 
-@pytest.fixture
-def cache(tmp_path, monkeypatch):
-    directory = tmp_path / "cache"
-    directory.mkdir()
-    monkeypatch.setattr(T, "CACHE_DIR", directory)
-    monkeypatch.setattr(T, "OC_DB", tmp_path / "oc.db")
-    monkeypatch.setattr(T, "HOST_DB", tmp_path / "host.db")
-    monkeypatch.setattr(T, "transcript_path", lambda sid: None)
-    monkeypatch.setattr(T.time, "time", lambda: NOW)
-    with sqlite3.connect(T.OC_DB) as con:
-        con.execute("create table session_v2(id text primary key, time_archived integer)")
-        con.executemany("insert into session_v2 values (?,?)", [("ses_live", None), ("ses_archived", 123)])
-    with sqlite3.connect(T.HOST_DB) as con:
-        con.execute("create table sessions(sid text primary key, record text)")
-        for sid, extra in [("live", {}), ("archived", {"archived": {"key": "claude:cc-archived"}})]:
-            con.execute("insert into sessions values (?,?)", (sid, json.dumps({"native_uuid": sid, **extra})))
-
-    def write(sid, age=2 * DAY, version=None, legacy=False):
-        path = T.cache_path(sid)
-        body = {"v": T.EXTRACT_VERSION if version is None else version, "steps": ["x" * 1000]}
-        if legacy:
-            body = {"steps": ["x" * 1000], "v": body["v"]}
-        with gzip.open(path, "wt") as out:
-            json.dump(body, out, separators=(",", ":"))
-        os.utime(path, (NOW - age, NOW - age))
-        return path
-    return write
+def test_cache_and_legacy_names_are_deleted_from_oc_telemetry():
+    for name in DELETED_NAMES:
+        assert not hasattr(T, name), f"oc_telemetry still exposes deleted name {name}"
 
 
-def test_sweep_removes_only_disposable_entries_and_is_silent(cache, capsys):
-    keep = [cache("ses_live"), cache("cc-live"), cache("cc-live-claude-phases"),
-            cache("fresh-old", age=30, version=1), cache("future", version=T.EXTRACT_VERSION + 1)]
-    remove = [cache("old-version", version=1), cache("legacy-version", version=1, legacy=True),
-              cache("ses_removed"), cache("ses_archived"), cache("cc-removed"),
-              cache("cc-archived-claude-phases"), cache("idle", age=8 * DAY)]
-    untouched = T.CACHE_DIR / "operation-receipt.json"
-    untouched.write_text("valuable")
-    temp = T.CACHE_DIR / ".tmp_inflight.gz"
-    temp.write_bytes(b"unfinished")
-    os.utime(temp, (NOW, NOW))
-    result = T.cache_sweep(now=NOW)
-    assert result["removed"] == len(remove)
-    assert all(path.exists() for path in keep)
-    assert not any(path.exists() for path in remove)
-    assert (untouched.read_text(), temp.read_bytes()) == ("valuable", b"unfinished")
-    assert capsys.readouterr() == ("", "")
+def _claude_transcript(tmp_path: Path) -> Path:
+    records = [
+        {"type": "user", "uuid": "u1", "timestamp": "2026-10-19T10:00:00Z",
+         "message": {"content": "You are a QUICK WORKER (session cc-test) in program [ap:ABCDEF]. "
+                                 "Your socket is [ap:SOCKAA]: its note is your prompt."}},
+        {"type": "assistant", "uuid": "a1", "timestamp": "2026-10-19T10:00:05Z",
+         "message": {"id": "m1", "model": "claude-opus-5-5",
+                     "content": [{"type": "text", "text": "done"}],
+                     "usage": {"input_tokens": 10, "cache_read_input_tokens": 5,
+                               "cache_creation_input_tokens": 0, "output_tokens": 2}}},
+    ]
+    path = tmp_path / "claude.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    return path
 
 
-def test_throttle_is_persistent_version_aware_and_does_not_accumulate_stamps(cache):
-    T.cache_sweep(now=NOW)
-    late = cache("late-old", version=1)
-    assert T.cache_sweep(now=NOW + 1)["removed"] == 0
-    assert late.exists()
-    assert T.cache_sweep(now=NOW + T.CACHE_SWEEP_SECONDS)["removed"] == 1
-    stamp = (T.CACHE_DIR / ".sweep.lock").read_text().split()
-    assert len(stamp) == 2
-    assert T.cache_sweep(force=True, now=NOW + 2 * T.CACHE_SWEEP_SECONDS)["removed"] == 0
-    assert len((T.CACHE_DIR / ".sweep.lock").read_text().split()) == 2
+def test_load_steps_claude_is_stateless_and_writes_no_cache_files(tmp_path):
+    path = _claude_transcript(tmp_path)
+    inv = T.Inventory(room=object())
+    s = {"sid": "cc-test", "engine": "claude", "transcript_path": str(path)}
+    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    steps, how = T.load_steps(inv, s)
+    assert how == "read" and [st["k"] for st in steps] == ["user", "assistant"]
+    assert steps[1]["occ"] == 15
+    # use_cache=True is accepted for compatibility, but still performs a live stateless read.
+    steps_again, how_again = T.load_steps(inv, s, use_cache=True)
+    assert how_again == "read" and steps_again == steps
+    after = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    assert after == before, "load_steps must not create cache files"
+    assert not list(tmp_path.rglob("*.gz"))
 
 
-def test_recent_hit_touches_open_inode_and_is_spared(cache):
-    old = cache("ses_live", age=8 * DAY)
-    assert T.cache_get("ses_live")["steps"]
-    assert old.stat().st_mtime == NOW
-    assert T.cache_sweep(now=NOW)["removed"] == 0
+def _opencode_transport(messages):
+    def request(path: str):
+        if "/message" in path:
+            return 200, {"data": list(messages), "cursor": {}}
+        return 404, {"message": f"unknown path {path}"}
+    return request
 
 
-def test_failed_use_clock_touch_does_not_turn_a_readable_cache_into_a_miss(cache, monkeypatch):
-    cache("ses_live")
-    monkeypatch.setattr(T.os, "utime", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
-    assert T.cache_get("ses_live")["steps"]
+def test_load_steps_opencode_reads_via_injected_transport_statelessly(tmp_path):
+    messages = [
+        {"id": "m1", "type": "user", "text": "launch", "time": {"created": 1000}},
+        {"id": "m2", "type": "assistant", "model": {"providerID": "openai", "id": "gpt-6.1-sol-fast"},
+         "tokens": {"input": 5, "output": 1, "reasoning": 0, "cache": {"read": 100, "write": 0}},
+         "time": {"created": 2000, "completed": 3000},
+         "content": [{"type": "tool", "id": "c1", "name": "read",
+                      "state": {"status": "completed", "input": {"filePath": "/repo/a.py"},
+                                "content": [{"type": "text", "text": "abc"}]}}]},
+    ]
+    inv = T.Inventory(room=object(), request=_opencode_transport(messages))
+    s = {"sid": "ses_x", "engine": "opencode"}
+    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    steps, how = T.load_steps(inv, s)
+    after = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    assert after == before
+    assert how == "read"
+    assert [st["k"] for st in steps] == ["user", "assistant"]
+    assert steps[1]["occ"] == 105
+    assert steps[1]["calls"][0]["out_len"] == 3
 
 
-def test_abandoned_temps_expire_but_an_inflight_writer_is_spared(cache):
-    temp = T.CACHE_DIR / ".tmp_abandoned.gz"
-    temp.write_bytes(b"partial gzip")
-    os.utime(temp, (NOW - 8 * DAY, NOW - 8 * DAY))
-    with T.cache_lock():
-        assert T.cache_sweep(force=True, now=NOW)["removed"] == 0
-    assert temp.exists()
-    assert T.cache_sweep(force=True, now=NOW)["removed"] == 1
-    assert not temp.exists()
+def test_load_steps_antigravity_reads_transcript_statelessly(tmp_path):
+    path = tmp_path / "transcript_full.jsonl"
+    rows = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+         "content": "<USER_REQUEST>\nlaunch prompt\n</USER_REQUEST>", "created_at": "2026-12-12T00:00:00Z"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+         "content": "", "input_tokens": 300, "cache_read_tokens": 700, "output_tokens": 20,
+         "created_at": "2026-12-12T00:00:01Z", "model": "gemini-4-neon"},
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    inv = T.Inventory(room=object())
+    s = {"sid": "agy-6c50ccaa-ed05-4d9c-a81c-c4bb22493693", "engine": "antigravity",
+         "transcript_path": str(path), "engine_session_id": "7ab29230-d1b4-43d0-b016-2fd0cc434618"}
+    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    steps, how = T.load_steps(inv, s)
+    after = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    assert after == before
+    assert how == "read"
+    assert [st["k"] for st in steps] == ["user", "assistant"]
+    assert steps[1]["occ"] == 1000
+    assert steps[1]["clock"]["backend"] == "antigravity"
 
 
-@pytest.mark.parametrize("stamp", [b"17 interrupted", b"17 999999999999", b"\xff\xff"])
-def test_damaged_or_future_throttle_stamp_is_healed(cache, stamp):
-    path = cache("idle", age=8 * DAY)
-    (T.CACHE_DIR / ".sweep.lock").write_bytes(stamp)
-    assert T.cache_sweep(now=NOW)["removed"] == 1
-    assert not path.exists()
-
-
-def test_inflight_reads_and_writes_do_not_wait_for_the_sweep(cache):
-    old = cache("old", age=8 * DAY)
-    with T.cache_lock():
-        assert T.cache_sweep(force=True, now=NOW)["removed"] == 0
-    assert old.exists()
-    assert T.cache_sweep(force=True, now=NOW)["removed"] == 1
-    with (T.CACHE_DIR / ".sweep.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        assert T.cache_sweep(force=True, now=NOW)["removed"] == 0
-
-
-def test_replaced_or_touched_entry_is_rechecked_before_unlink(cache, monkeypatch):
-    path = cache("old", version=1)
-
-    def replaced(candidate):
-        assert candidate == path
-        T.cache_put("old", {"steps": ["replacement"]})
-        return 1
-
-    monkeypatch.setattr(T, "cache_version", replaced)
-    assert T.cache_sweep(now=NOW)["removed"] == 0
-    assert T.cache_get("old")["steps"] == ["replacement"]
-
-
-def test_unknown_source_inventory_does_not_mean_removed(cache):
-    path = cache("ses_live")
-    T.OC_DB.write_bytes(b"not sqlite")
-    T.HOST_DB.write_bytes(b"not sqlite")
-    assert T.cache_sweep(now=NOW)["removed"] == 0
-    assert path.exists()
-
-
-@pytest.mark.parametrize("raw", ["null", "[]", '"scalar"'])
-def test_bad_host_metadata_is_unknown_not_a_housekeeping_crash(cache, raw):
-    with sqlite3.connect(T.HOST_DB) as con:
-        con.execute("insert into sessions values ('broken', ?)", (raw,))
-    keep = cache("cc-live")
-    old = cache("idle", age=8 * DAY)
-    assert T.cache_sweep(now=NOW)["removed"] == 1
-    assert keep.exists() and not old.exists()
-
-
-def test_native_transcript_without_host_record_is_still_a_source(cache, monkeypatch):
-    path = cache("cc-native")
-    monkeypatch.setattr(T, "transcript_path", lambda sid: Path("native.jsonl"))
-    assert T.cache_sweep(now=NOW)["removed"] == 0
-    assert path.exists()
-
-
-@pytest.mark.parametrize("failure", [OSError("write failed"), TypeError("cannot serialize")])
-def test_cache_put_cleans_failed_temps_and_keeps_existing_parse(cache, monkeypatch, failure):
-    path = cache("ses_live")
-    before = path.read_bytes()
-    if isinstance(failure, OSError):
-        monkeypatch.setattr(T.os, "replace", lambda *args: (_ for _ in ()).throw(failure))
-        T.cache_put("ses_live", {"steps": []})
-    else:
-        with pytest.raises(TypeError):
-            T.cache_put("ses_live", {"steps": {object()}})
-    assert path.read_bytes() == before
-    assert not list(T.CACHE_DIR.glob(".tmp_*"))
-
-
-def test_current_version_is_first_even_when_republishing_a_legacy_state(cache):
-    T.cache_put("ses_live", {"steps": [], "v": 1})
-    with gzip.open(T.cache_path("ses_live"), "rb") as out:
-        assert out.read().startswith(f'{{"v":{T.EXTRACT_VERSION},'.encode())
-
-
-def test_cli_sweep_alone_is_silent_and_no_cache_leaves_cache_alone(cache, monkeypatch, capsys):
-    old = cache("old", age=8 * DAY)
-    assert T.main(["--sweep-cache"]) == 0
-    assert not old.exists()
-    assert capsys.readouterr() == ("", "")
-    monkeypatch.setattr(T, "cache_sweep", lambda **kw: pytest.fail("--no-cache collected the cache"))
-    assert T.main(["--sid", "anything", "--role", "RECON", "--no-cache"]) == 2
+def test_load_steps_fails_loudly_on_unknown_engine_or_missing_copy(tmp_path):
+    inv = T.Inventory(room=object())
+    with pytest.raises(ValueError, match="unknown session engine"):
+        T.load_steps(inv, {"sid": "ses_unknown", "engine": "mystery"})
+    with pytest.raises(claude_records.CopyUnavailableError):
+        T.load_steps(inv, {"sid": "cc-none", "engine": "claude"})
+    with pytest.raises(agy_records.CopyUnavailableError):
+        T.load_steps(inv, {"sid": "agy-none", "engine": "antigravity"})

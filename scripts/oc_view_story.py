@@ -35,8 +35,6 @@ import sqlite3
 import time
 
 from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
-from oc_binding import row_binding
-from opencode_parts import has_parts, message_parts, with_parts
 from oc_view import (_record_briefs, _record_handle, _record_number, extract_yaml_block, registry_pointer)
 from workflowy_read import split_node_read
 
@@ -121,16 +119,34 @@ def _block(note, key):
     return parsed.get(key) if isinstance(parsed.get(key), dict) else {}
 
 
+def _row_binding(source):
+    """Extract (engine, session_id) directly from a Room tenure or registry row."""
+    if not isinstance(source, dict):
+        return None
+    execution = source.get("execution") if isinstance(source.get("execution"), dict) else {}
+    engine = source.get("engine") or source.get("backend") or execution.get("engine") or execution.get("backend")
+    norm_engine = str(engine).strip().lower() if isinstance(engine, str) and engine.strip() else None
+    for key in ("session_id", "sessionId", "session", "holder", "opencode_session_id", "claude_session_id"):
+        sid = source.get(key)
+        if isinstance(sid, str) and sid.strip():
+            return (norm_engine, sid.strip())
+    exec_id = execution.get("id")
+    if isinstance(exec_id, str) and exec_id.strip():
+        return (norm_engine, exec_id.strip())
+    return None
+
+
 def _normal_registry(interface):
     rows = []
     for source in interface.get("sessions") or []:
         if not isinstance(source, dict):
             continue
-        binding = row_binding(source)
+        binding = _row_binding(source)
         rows.append({**source, "number": _record_number(source), "briefs": _record_briefs(source),
                      "report": _record_handle(source.get("report")) or None,
                      "backend": binding[0] if binding else None,
-                     "sessionId": binding[1] if binding and binding[0] != "invalid" else None,
+                     "engine": binding[0] if binding else None,
+                     "sessionId": binding[1] if binding else None,
                      "reservation": binding is None})
     return sorted(rows, key=lambda row: (row["number"], row.get("sessionId") or ""))
 
@@ -138,7 +154,7 @@ def _normal_registry(interface):
 def _registry_fixture(row):
     """True for the untagged Conductor sessions archive fixture child (bare `conductor_sessions_archive:` note).
 
-    Its rows now live in seats_tenures; rendered as a story working note it would duplicate every
+    Its rows are superseded by Room's sessions and messages; rendered as a story working note it would duplicate every
     Conductor row and make each compaction a packet change, so selection drops it. Pure and import-free:
     a skip classifier only, never a reader."""
     note = row.get("note")
@@ -179,54 +195,132 @@ def without_answers(rows):
 #   id=oc-view-story@all_room_tenures,
 #   slice_labels=opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Read every seats_tenures row of one program's Conductor line from Room, following next_cursor past its default 20-row page and projecting the registry-row shape _normal_registry reads; newest-first pages come back oldest number first and an unbound reservation keeps no execution binding.,
+#   comment=Delegate to oc_view._all_room_tenures to read one program's Conductor/report rows strictly from Room (Room.seat, Room.reports, Room.open_sessions), failing visibly on Room error.,
 # ]
-def _all_room_tenures(program: str) -> list[dict]:
-    """Every seats_tenures row of one program's Conductor line, oldest number first.
+def _all_room_tenures(program: str, *, room=None) -> list[dict]:
+    """Read one program's Conductor/report rows strictly from Room (delegates to oc_view._all_room_tenures)."""
+    from oc_view import _all_room_tenures as _read_tenures
 
-    Room pages newest-first at its own default limit (20), so only the next_cursor drain reaches a
-    24-tenure program's older Briefs. The projection is the registry-row shape `_normal_registry`
-    reads (`report` is the row's `report_ap`; `execution` only for a bound session, so an unbound
-    reservation stays a reservation)."""
-    from engine.room import Room
-    room = Room.open()
-    try:
-        rows: list[dict] = []
-        cursor, seen = None, set()
-        while True:
-            ans = room.tenures(program, cursor=cursor, index_only=True)
-            if not ans.get("ok") or ans.get("error"):
-                error = ans.get("error")
-                message = error.get("message") if isinstance(error, dict) else str(error or "")
-                raise RuntimeError(message or "Room.tenures unreadable")
-            rows.extend(ans.get("items") or [])
-            if not ans.get("has_more"):
-                break
-            cursor = ans.get("next_cursor")
-            if not cursor or cursor in seen:
-                break
-            seen.add(cursor)
-    finally:
-        room.store.close()
-    ordered = sorted(rows, key=lambda row: (int(row.get("number") or 0), str(row.get("sub_ordinal") or "")))
-    out: list[dict] = []
-    for tenure in ordered:
-        session = tenure.get("session")
-        bound = isinstance(session, str) and bool(session)
-        out.append({
-            "number": int(tenure.get("number") or 0),
-            "session": session,
-            "report": tenure.get("report_ap"),
-            "briefs": list(tenure.get("briefs") or []),
-            "authority": tenure.get("authority"),
-            "entry_action": tenure.get("entry_action"),
-            "human_present": tenure.get("human_present"),
-            "state": "running" if tenure.get("tenure_state") == "open" else "stopped",
-            "execution": ({"backend": tenure.get("backend"), "id": session,
-                           "model": tenure.get("model"), "variant": tenure.get("variant")}
-                          if bound else None),
-        })
-    return out
+    return _read_tenures(program, room=room)
+
+
+def _room_error_code(answer) -> str | None:
+    if not isinstance(answer, dict):
+        return None
+    err = answer.get("error")
+    if isinstance(err, dict):
+        code = err.get("code")
+        return str(code) if code else None
+    return None
+
+
+def _require_room_ok(answer, verb: str) -> dict:
+    if not isinstance(answer, dict) or answer.get("ok") is False or answer.get("error"):
+        err = answer.get("error") if isinstance(answer, dict) else answer
+        raise RuntimeError(f"{verb} failed: {err}")
+    return answer
+
+
+# @beacon[
+#   id=oc-view-story@room_brief_tenures,
+#   slice_labels=opc-basic,opc-room-api,opc-boom,
+#   kind=ast,
+#   comment=Read one program's Conductor tenure rows strictly through Room (oc_view._all_room_tenures plus Room.seat_latest_number/Room.seat_by_number for historical seat holders); backfilled state prints only Room's holds_seat, stopped_at, stop_kind and close_requested_at facts with null facts not known and no inferred lifecycle; clears any programs.brief fallback and marks every Room-backed tenure Briefs as not known (zero message prose parsing or Room.messages Brief sweeps) while failing loudly on any unexpected Room error.,
+# ]
+def _room_brief_tenures(program: str, *, room) -> list[dict]:
+    """Build Room-backed Conductor rows with direct facts for backfilled state and honest Briefs: not known.
+
+    Holding a seat, a recorded stop and a close request remain separate Room facts;
+    none is interpreted as a session lifecycle label. Null facts read `not known`.
+    Room-backed tenures carry no prose-parsed Briefs (`briefs: []`, `briefs_known: False`).
+    """
+    seat_name = f"program:{program}"
+    raw_tenures = [
+        dict(row)
+        for row in _all_room_tenures(program, room=room)
+        if isinstance(row, dict)
+        and not (
+            not row.get("number")
+            and not row.get("session")
+            and not row.get("session_id")
+            and not row.get("report")
+        )
+    ]
+
+    latest_ans = _require_room_ok(room.seat_latest_number(seat_name), f"Room.seat_latest_number({seat_name})")
+    latest_data = latest_ans.get("data") if isinstance(latest_ans.get("data"), dict) else {}
+    latest_num = latest_data.get("seat_number")
+
+    by_sid: dict[str, dict] = {}
+    by_num: dict[int, dict] = {}
+    for row in raw_tenures:
+        sid = row.get("session") or row.get("session_id")
+        if isinstance(sid, str) and sid:
+            by_sid[sid] = row
+        num = row.get("number")
+        if isinstance(num, int) and num > 0 and num not in by_num:
+            by_num[num] = row
+
+    if isinstance(latest_num, int) and not isinstance(latest_num, bool) and latest_num >= 1:
+        for num in range(1, latest_num + 1):
+            existing = by_num.get(num)
+            if existing is not None and (existing.get("session") or existing.get("session_id")):
+                continue
+            sb_ans = room.seat_by_number(seat_name, num)
+            if _room_error_code(sb_ans) == "not_found":
+                continue
+            _require_room_ok(sb_ans, f"Room.seat_by_number({seat_name}, {num})")
+            sdata = sb_ans.get("data") if isinstance(sb_ans.get("data"), dict) else {}
+            sid = sdata.get("id")
+            if not isinstance(sid, str) or not sid:
+                continue
+            if sid in by_sid:
+                if not by_sid[sid].get("number"):
+                    by_sid[sid]["number"] = num
+                continue
+            holds_seat = sdata.get("holds_seat")
+            state = f"holds seat: {'not known' if holds_seat is None else 'yes' if holds_seat else 'no'}"
+            for field, label in (("stopped_at", "stopped at"), ("stop_kind", "stop kind"),
+                                 ("close_requested_at", "close requested at")):
+                value = sdata.get(field)
+                state += f" · {label}: {value if value is not None else 'not known'}"
+            execution = {"engine": sdata.get("engine"), "id": sid, "model": sdata.get("model")}
+            if existing is not None:
+                existing["session"] = sid
+                existing["session_id"] = sid
+                existing["execution"] = execution
+                existing["state"] = state
+                by_sid[sid] = existing
+            else:
+                added = {
+                    "number": num,
+                    "session": sid,
+                    "session_id": sid,
+                    "report": None,
+                    "briefs": [],
+                    "authority": None,
+                    "entry_action": None,
+                    "human_present": None,
+                    "state": state,
+                    "execution": execution,
+                }
+                raw_tenures.append(added)
+                by_sid[sid] = added
+                by_num[num] = added
+
+    ordered = sorted(
+        raw_tenures,
+        key=lambda row: (int(row.get("number") or 0), str(row.get("session") or row.get("session_id") or "")),
+    )
+    return [
+        {
+            **row,
+            "briefs": [],
+            "briefs_source": "room",
+            "briefs_known": False,
+        }
+        for row in ordered
+    ]
 
 
 # @beacon[
@@ -509,8 +603,7 @@ def _consolidation(row):
 def _consolidations(rows, index, classes, root, quick=None):
     """Every consolidator's record that is primary evidence: each FINAL, and the current PREFIX of each scope that has
     no FINAL yet (the newest at its scope; it absorbs the earlier ones). A PREFIX inside a scope whose FINAL exists, at
-    that scope or any enclosing one, or behind a newer PREFIX at its scope, is superseded: {id: reason}. A quick
-    program's current history summary (quick_state.history_summary) is its consolidator's record too.
+    that scope or any enclosing one, or behind a newer PREFIX at its scope, is superseded: {id: reason}.
     A scope is the declared `covers.scope`, else the nearest unit-like container, else the program for a record
     directly under the root; a record whose parent lies outside the inventory (an archived one read by reference) has
     an unknown scope, never the program's, and is matched by its title's `covers ‹…›` words instead.
@@ -597,7 +690,7 @@ CARD_SNAPSHOT_HEAD = "### Card Result/Owed (dated snapshot)"
 #   comment=The one renderer of the 📇 card's parts for every boom reader (the packet's frame and build_prompt's fallback alike): each present part as `Key · ‹UTC clock› · ‹by›:` then its text; Owed (the card's items list) one `- item` line each, or `none` when the card owes nothing.,
 # ]
 def card_text(card, keys):
-    """The card's parts in `keys` order (program_cards' local projection: Purpose and Result carry `text`, Owed a list
+    """The card's parts in `keys` order (Room card projection: Purpose and Result carry `text`, Owed a list
     of `items`). A part the card lacks is left out; an Owed with no items says `none`, as the card's note does."""
     out = []
     for key in keys:
@@ -664,7 +757,7 @@ FRAME_FLOOR = 4_000  # the least fit_frame keeps of a cropped Brief or SkyView, 
 #   id=oc-view-story@fit_frame,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Specification [ap:GMOCN3] §4's fallback for an extraordinarily long frame (the card, SkyView, current Briefs and quick assignment over the caller's limit, half its ceiling): every current Brief but the newest becomes one reference line (handle, for -NNN, rev, size), then the newest Brief and then the SkyView are cropped head and tail around one line naming the whole text's handle; the card and the assignment stay whole, the index (appended later) is never cropped; within the limit the orientation is returned untouched.,
+#   comment=Long-frame fallback when card, SkyView, current Briefs and quick assignment exceed the caller's limit (half its ceiling): turns older Briefs into reference lines, then head/tail crops the newest Brief and SkyView around a handle pointer while keeping the card, assignment and appended index whole.,
 # ]
 def fit_frame(packet, card, limit_characters):
     """→ (orientation, record): the packet's orientation within `limit_characters` where §4 can bring it there, and
@@ -763,7 +856,7 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the live StageConfiguration (Room's stage_config_handle when the caller passes policy_data, else the live ConductorState's record), guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row; the boom's 🧾 Answer nodes and anything under them are never selected or counted as changes (without_answers).,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; for Room-backed tenure rows reports Briefs honestly as not known on a full program (zero prose parsing or body-mention promotion, preserving pure fixture briefs when briefs_source is absent); the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the live StageConfiguration (Room's stage_config_handle when the caller passes policy_data, else the live ConductorState's record), guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row; the boom's 🧾 Answer nodes and anything under them are never selected or counted as changes (without_answers).,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B",
                    program_kind=None, policy_data=None):
@@ -802,11 +895,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         # read the root mirror's own rows, and a selection must never start I/O of its own.
         interface = (extract_yaml_block(root_note, "program_interface") or {}).get("program_interface") or {}
     registry = _normal_registry(interface)
-    policy, quick = _block(root_note, "policy"), _block(root_note, "quick_state")
-    # quick_state commonly shares policy's YAML fence; the shared reader handles either placement.
-    if policy and not quick:
-        parsed = extract_yaml_block(root_note, "policy") or {}
-        quick = parsed.get("quick_state") if isinstance(parsed.get("quick_state"), dict) else {}
+    policy, quick = _block(root_note, "policy"), {}
     index, candidates, represented, missing = HandleIndex(rows), [], set(), []
     classes = {row["id"]: _class(row) for row in rows}
     if program_kind in ("full", "quick"):
@@ -821,9 +910,14 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         # guaranteed history, never an invented quick-leg history before -001. One outside the program is context.
         classes = {identifier: ("leg" if index.rows[identifier].get("in_program", True) else "working")
                    if kind == "quick_leg" else kind for identifier, kind in classes.items()}
+    for entry in registry:
+        if entry.get("briefs_source") == "room":
+            entry["briefs"] = []
+            entry["briefs_known"] = False
     newest = registry[-1] if registry else {}
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     current_briefs = set(newest.get("briefs") or [])
+    current_brief_ids = {hit["id"] for handle in current_briefs if (hit := index.resolve(handle))}
     skyview = _record_handle(seed.get("skyview"))
     seed_ids = {hit["id"] for key in ("master_spec", "masterspec", "ledger", "conductor_state")
                 if (handle := _record_handle(seed.get(key))) and (hit := index.resolve(handle))}
@@ -915,7 +1009,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     # Historical Briefs are deduplicated across the complete numeric registry.
     for entry in registry:
         for handle in entry["briefs"]:
-            if handle not in current_briefs:
+            hit = index.resolve(handle)
+            if handle not in current_briefs and not (hit and hit["id"] in current_brief_ids):
                 reference(handle, "brief", "history", number=entry["number"], attribution="historical Brief, not current instructions")
         if entry.get("report"):
             reference(entry["report"], "report", "history", number=entry["number"])
@@ -1155,7 +1250,17 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                 for name in section_order}
     # The frame every reader gets first (frame_text): the card whole, its Result and Owed a dated snapshot, then the
     # SkyView, the current Briefs and a quick assignment. A delta's frame is the card and its changed orientation.
+    briefs_unknown_notice = (
+        "Current Briefs: not known (no first-class tenure Brief assignment is recorded in Room)."
+        if full_program and newest.get("briefs_known") is False
+        else None
+    )
     sections["orientation"] = frame_text(card, [item for item in selected if item["section"] == "orientation"])
+    if briefs_unknown_notice and not delta:
+        sections["orientation"] = (
+            f"{sections['orientation']}\n\n{briefs_unknown_notice}"
+            if sections["orientation"] else briefs_unknown_notice
+        )
     card_overlay = card_text(card, ("result", "owed"))
     reported = [entry for entry in registry if entry.get("report")]
     highest = max(reported, key=lambda entry: entry["number"], default=None)
@@ -1181,6 +1286,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         qualifications.append("No numeric Conductor registry; legacy/quick history is reconstructed from the observed records.")
     elif not reported and full_program:
         qualifications.append("No registry report pointers; available scopes, decisions and results provide the historical fallback.")
+    if briefs_unknown_notice:
+        qualifications.append(briefs_unknown_notice)
     result = {"program": (root or {}).get("id"), "handle": (root or {}).get("ap_id") or (root or {}).get("id"),
             "title": (root or {}).get("title") or "", "items": selected, "inventory": inventory,
             "cut": {"nodes": versions, "messages": {}}, "purposeFingerprint": purpose_fingerprint,
@@ -1202,7 +1309,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                                   "ranges": item["ranges"], "contractFingerprint": _hash(_contract_text(item)),
                                   **{key: versions[item["id"]].get(key) for key in ("createdAt", "modifiedAt", "nameFingerprint", "selfBytes")}}
                                  for item in orientation]
-    full = select_sources(rows, interface, card=card, sessions=sessions) if delta and previous_cut is not None else result
+    full = (select_sources(rows, interface, card=card, sessions=sessions, program_kind=program_kind,
+                           policy_data=policy_data) if delta and previous_cut is not None else result)
     result["fullSelection"] = {key: full["coverage"][key] for key in ("characters", "bytes", "estimatedTokens")}
     result["fullEstimatedTokens"] = result["fullSelection"]["estimatedTokens"]
     return result
@@ -1219,23 +1327,18 @@ def _json_reply(reply):
 #   id=oc-view-story@required_references,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Follows only the program's own records outside its inventory, by explicit ownership: the seed's records, the registry's Briefs and reports, the quick job, and the quick_state or conductor_state pointers (active_socket, result, results, record, master_spec, ledger) of the program's own notes; a link a note merely names is never read, so the packet renders the program's own material only.,
+#   comment=Follows only the program's own records outside its inventory, by explicit ownership: Room/seed records, non-Room fixture registry Briefs and reports (zero Room message prose/ref scraping), policy.job, and conductor_state pointers (active_socket, result, results, record, master_spec, ledger).,
 # ]
 def _required_references(rows, interface):
-    """The program's own records outside its observed inventory, by explicit ownership only.
-
-    Explicit seed/registry/actual-job records (and the state pointers of the
-    program's own records) remain primary even when moved or archived outside
-    discovery. A link a note only names is never followed: outside material is
-    not the program's, so it is never rendered into the packet.
-    """
+    """The program's own records outside its observed inventory, by explicit ownership only."""
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     out = []
-    for key in ("skyview", "master_spec", "masterspec", "ledger", "conductor_state", "stage_configuration"):
+    for key in ("skyview", "brief", "master_spec", "masterspec", "ledger", "conductor_state", "stage_configuration"):
         if handle := _record_handle(seed.get(key)):
             out.append(handle)
     for entry in _normal_registry(interface):
-        out.extend(entry["briefs"])
+        if entry.get("briefs_source") != "room":
+            out.extend(entry["briefs"])
         if entry.get("report"):
             out.append(entry["report"])
     root_note = rows[0].get("note") or "" if rows else ""
@@ -1251,13 +1354,9 @@ def _required_references(rows, interface):
         policy = _block(note, "policy")
         if handle := _record_handle(policy.get("job")):
             out.append(handle)
-        state = _block(note, "quick_state") or _block(note, "conductor_state")
+        state = _block(note, "conductor_state")
         for key in ("active_socket", "result", "results", "record", "master_spec", "ledger"):
             out.extend(_references(state.get(key)))
-    # Only the program's own records, by explicit ownership (the seed, the registry, the quick job, its state's
-    # pointers). A link a note merely names (a Navigator or human account, a Brief or SkyView elsewhere) is never read
-    # into the packet: the packet renders the program's own material only (Dan, 2026-11-16); what the configuration
-    # and the DECISIONs name outside it reaches the gatherers as reference lines (oc_view_sources.references).
     return list(dict.fromkeys(out))
 
 
@@ -1340,21 +1439,10 @@ def _json_reply_if_object(text):
             raise RuntimeError("Artifact acknowledgement is not an evidence body")
 
 
-EARLIER = " · earlier record, cut at -"
-
-
 def _plain_title(text):
     """A title without its leading AP-ID, the archives' 📦 marks and trailing tags (peek rows keep the AP-ID)."""
     text = re.sub(r"^\s*\[ap:[^\]]+\]\s*", "", str(text or ""))
     return re.sub(r"^(?:📦\s*)+", "", re.sub(r"(?:\s+#[\w-]+)+\s*$", "", text)).strip()
-
-
-def _names_root(note, root):
-    """The earlier-record sentence names the root: its AP-ID, its UUID or its 8-hex segment."""
-    note = note or ""
-    if root.get("ap_id") and root["ap_id"].lower() in note.lower():
-        return True
-    return root["id"].lower() in note.lower() or bool(re.search(rf"(?<![\w-]){root['id'][:8]}(?![\w-])", note, re.I))
 
 
 def _archive_rows(node, served=False):
@@ -1367,109 +1455,84 @@ def _archive_rows(node, served=False):
             _archive_rows(child, served)
 
 
-def _typed_root_earlier_records(root_note: str) -> list[str]:
-    """Structured ``program_interface.earlier_records`` handles declared in the program root note, if any."""
-    from oc_view import extract_yaml_block
-    block = extract_yaml_block(root_note or "", "program_interface") or {}
-    interface = block.get("program_interface") if isinstance(block, dict) else None
-    raw = interface.get("earlier_records") if isinstance(interface, dict) else None
-    if not isinstance(raw, list):
-        return []
-    out: list[str] = []
-    for item in raw:
-        handle = item.get("dock") or item.get("handle") if isinstance(item, dict) else item
-        if isinstance(handle, str) and handle.strip() and handle.strip() not in out:
-            out.append(handle.strip())
-    return out
+async def _cut_ledger_earlier_records(wf, root, known=(), *, ledger_path=None):
+    """Read the program's earlier-record Docks strictly from Unit 7's cut ledger (oc_archive_cut.ledger_read),
+    failing closed with no cuts admitted while loudly surfacing ledger_malformed and ledger_torn_tail in notes
+    and missing, surfacing every repair receipt, and treating delete/delete-attested strictly as Dock-to-file
+    pairing (never current state)."""
+    from oc_archive_cut import (
+        LedgerMalformedError,
+        LedgerTornTailError,
+        ledger_read,
+    )
 
-
-def _legacy_root_note_earlier_handles(root_note: str) -> list[str]:
-    """Flagged pre-ledger fallback: extract ``Earlier record …: [ap:X]`` handles from legacy root notes."""
-    found: list[str] = []
-    for line in (root_note or "").splitlines():
-        if re.match(r"^\W*earlier record\b", line, re.I):
-            for handle in _references(line):
-                if handle not in found:
-                    found.append(handle)
-    return found
-
-
-def _legacy_sibling_matches_earlier(row: dict, base: str) -> bool:
-    """Flagged pre-ledger fallback: match legacy sibling Dock titles ``<base> · earlier record, cut at -…``."""
-    return _plain_title(row.get("title") or row.get("name")).startswith(base + EARLIER)
-
-
-async def _earlier_records(wf, root, known=()):
-    """The program's earlier-record Docks, each scried whole, archive-inclusive: (rows, records, notes, missing).
-
-    Typed-first: reads the cut ledger first (each `cut` receipt names the root and its Dock), then any structured
-    `program_interface.earlier_records` handles. Flagged pre-ledger fallbacks handle older hand-made/pre-ledger cuts
-    (root-note `Earlier record …` lines and sibling Docks titled `<base> · earlier record, cut at -` whose note names
-    the root). Rows are the program's own (in_program); an archive-served Dock's rows are marked archived. A Dock the
-    program's own scry already holds (`known`) is not read twice."""
-    from oc_archive_cut import ledger_read
-    docks, notes, missing = [], [], []
+    docks: list[tuple[str, str]] = []
+    notes: list[str] = []
+    missing: list[dict] = []
+    file_pairings: dict[str, str] = {}
     seen = lambda handle: any(d == handle for d, _ in docks)
+
     try:
-        events = ledger_read()
-    except (OSError, UnicodeError) as error:
+        events = ledger_read(ledger_path)
+    except (LedgerMalformedError, LedgerTornTailError) as err:
+        code = getattr(err, "code", type(err).__name__)
+        notes.append(f"Earlier records cut ledger {code}: {err}")
+        missing.append({"handle": str(ledger_path or "cuts.jsonl"), "class": "earlier record",
+                        "pending": True, "reason": f"{code}: {err}"})
         events = []
-        notes.append(f"Earlier records: the cut ledger could not be read ({error}); its siblings alone were checked.")
+
     for event in events:
-        if (isinstance(event, dict) and event.get("event") == "cut" and event.get("dock")
-                and (event.get("root") == root["id"] or root.get("ap_id") and event.get("program") == root["ap_id"])
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("event") or "").strip().lower()
+        if kind == "repair":
+            at = event.get("at") or "not recorded"
+            detail = event.get("reason") or event.get("detail") or event.get("dropped") or "cut ledger repaired"
+            notes.append(f"Earlier records cut ledger repair ({at}): {detail}")
+            continue
+        if kind in ("delete", "delete-attested"):
+            dock_id = event.get("dock")
+            archive_file = event.get("archive") or event.get("archive_file") or event.get("file")
+            if isinstance(dock_id, str) and dock_id.strip() and isinstance(archive_file, str) and archive_file.strip():
+                file_pairings[dock_id.strip()] = archive_file.strip()
+            continue
+        if (kind == "cut" and event.get("dock")
+                and (event.get("root") == root["id"] or (root.get("ap_id") and event.get("program") == root["ap_id"]))
                 and not seen(event["dock"])):
             docks.append((event["dock"], "the cut ledger"))
-    for handle in _typed_root_earlier_records(root.get("note") or ""):
-        if not seen(handle):
-            docks.append((handle, "program_interface"))
-    # Flagged pre-ledger fallback for hand-made / older cuts recorded only as prose lines in the root note.
-    for handle in _legacy_root_note_earlier_handles(root.get("note") or ""):
-        if not seen(handle):
-            docks.append((handle, "the root note"))
-    base = _plain_title(root.get("title") or root.get("name")).split(" — ", 1)[0]
-    if root.get("parent_id") and base:
-        try:
-            reply = _json_reply(await wf.call("anchor", "dock.peek", {"dock_handle": root["parent_id"], "detail": "full",
-                                                                       "include_archives": True, "include_completed": True}))
-            for row in reply.get("rows") or [] if isinstance(reply, dict) else []:
-                identifier = row.get("uuid") or row.get("id")
-                if (identifier and identifier != root["id"] and not seen(identifier)
-                        and _legacy_sibling_matches_earlier(row, base)):
-                    docks.append((identifier, "a sibling of the root"))
-        except Exception as error:  # noqa: BLE001 — the ledger's Docks still stand
-            notes.append(f"Earlier records: the root's siblings could not be listed ({error}).")
+
     rows, records = [], []
     for dock, source in docks:
         try:
-            reply = _json_reply(await wf.call("node", "scry", {"root_handle": dock, "size_limit": 0, "allow_anchor_dock": True,
-                                                              "include_archives": True}))
+            reply = _json_reply(await wf.call("node", "scry", {"root_handle": dock, "size_limit": 0,
+                                                              "allow_anchor_dock": True, "include_archives": True}))
             archived = bool(reply.get("archive_warning"))
             _archive_rows(reply.get("root"), archived)
             for child in reply.get("children") or []:
                 _archive_rows(child, archived)
             inventory = inventory_from_scry(reply)
-        except Exception as error:  # noqa: BLE001
-            if source != "a sibling of the root":
-                missing.append({"handle": dock, "class": "earlier record", "pending": True,
-                                "reason": f"Earlier-record Dock named by {source} unavailable: {error}"})
+        except Exception as error:
+            missing.append({"handle": dock, "class": "earlier record", "pending": True,
+                            "reason": f"Earlier-record Dock named by {source} unavailable ({type(error).__name__}: {error})"})
             continue
         dock_row = inventory["root"]
         if dock_row["id"] == root["id"] or dock_row["id"] in known or any(record["dock"] == dock_row["id"] for record in records):
             continue
-        if source == "a sibling of the root" and not _names_root(dock_row.get("note"), root):
-            continue
-        if source == "the root note" and "earlier record" not in _plain_title(dock_row.get("title")).lower():
-            continue
+        archive_file = file_pairings.get(dock) or file_pairings.get(dock_row["id"]) or file_pairings.get(dock_row.get("ap_id") or "")
         mark = {"dock": dock_row["id"], "handle": dock_row.get("ap_id") or dock_row["id"], "archived": archived}
+        if archive_file:
+            mark["archiveFile"] = archive_file
         for row in inventory["rows"]:
             if archived or row.get("_nexus_archive"):
                 row["archived"] = True
-            row["earlier_record"] = mark  # select_sources: never a current overlay; packet_toc: the block's origin
+            row["earlier_record"] = mark
         rows.extend(inventory["rows"])
-        records.append({"dock": dock_row["id"], "handle": dock_row.get("ap_id") or dock_row["id"],
-                        "title": _plain_title(dock_row.get("title")), "source": source,
-                        "nodes": len(inventory["rows"]), "archived": archived})
+        rec = {"dock": dock_row["id"], "handle": dock_row.get("ap_id") or dock_row["id"],
+               "title": _plain_title(dock_row.get("title")), "source": source,
+               "nodes": len(inventory["rows"]), "archived": archived}
+        if archive_file:
+            rec["archiveFile"] = archive_file
+        records.append(rec)
     return rows, records, notes, missing
 
 
@@ -1539,9 +1602,12 @@ def _finalize(result, current=None):
                "FINALs (and an open scope's current PREFIX) and leg Results; "
                "current plan/state/whole Ledger; current Conductor/primary-worker material, in whole rounds. "
                "Source order is not authority: newer evidence and later Ledger dispositions can supersede stale snapshots.")
-    registry_lines = [f"Conductor -{entry['number']:03d} · {entry.get('sessionId') or 'unbound reservation'} · "
-                      f"report: {entry.get('report') or 'none'} · Briefs: {', '.join(entry['briefs']) or 'none'}"
-                      for entry in result["registry"]]
+    registry_lines = [
+        f"Conductor -{entry['number']:03d} · {entry.get('sessionId') or 'unbound reservation'} · "
+        f"report: {entry.get('report') or 'none'} · Briefs: "
+        f"{', '.join(entry['briefs']) if entry['briefs'] else ('not known' if entry.get('briefs_known') is False else 'none')}"
+        for entry in result["registry"]
+    ]
     parts = [heading, mapping]
     if registry_lines:
         parts.append("## Registry spine\n\n" + "\n".join(registry_lines))
@@ -1651,9 +1717,9 @@ def _toc_facts(item, finals, legs):
     elif kind == "stage":
         out.append("the program's configuration and the references it names")
     elif kind == "program":
-        blocks = [key for key in ("program_interface", "policy", "quick_state")
+        blocks = [key for key in ("program_interface", "policy")
                   if re.search(rf"^\s*{key}\s*:", item.get("text") or "", re.M)]
-        if "policy" in blocks or "quick_state" in blocks:
+        if "policy" in blocks:
             out.append("the quick program's configuration and its references: " + ", ".join(blocks))
         elif blocks:
             out.append("program_interface: the seed and the Conductor registry")
@@ -1870,10 +1936,11 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated live-only cached scry of the root (an archived root is archive-served whole) plus missing durable references; archived subtrees under a live root are never read back in full (Conversation view's units archived for size made the archive-inclusive read 161M characters): one metadata-only archive-inclusive peek names each as a deliberate omission (coverage omissions, the packet's Source qualifications), so a program with none keeps its packet byte for byte; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is Room's complete tenure history (every cursor page, oldest number first; an unreadable Room is a visible missing entry, never a partial registry); the boom's 🧾 Answer nodes are left out of the inventory (without_answers).,
+#   comment=Gather one program's live-only scry, Room.program/Room.program_kind plus Room-backed Conductor tenures reporting Briefs honestly as not known with zero prose parsing or Room.messages sweeps (failing visibly on Room error; optional injectable room for offline Store.memory tests), and earlier-record Docks strictly from Unit 7's cut ledger (oc_archive_cut.ledger_read(), failing closed on ledger_malformed/ledger_torn_tail while surfacing errors and repair receipts visibly; zero YAML/regex/sibling heuristics).,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
-                         regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
+                         regather=False, delta=False, current=None, changes_cut=None, earlier_records=False,
+                         room=None):
     """Gather one program with whole large responses; never print on success.
 
     ``current`` may be the owner's already-read current_material dictionary. A
@@ -1902,7 +1969,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
         async with SealClient() as client:
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current,
-                                        changes_cut=changes_cut, earlier_records=earlier_records)
+                                        changes_cut=changes_cut, earlier_records=earlier_records, room=room)
     missing, rows, left_out, archive_notes = [], [], [], []
     try:
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
@@ -1929,24 +1996,39 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
             rows = [root]
         except Exception as root_error:
             missing.append({"handle": program, "class": "program", "reason": str(root_error), "pending": True})
-    parsed = ((extract_yaml_block((rows[0] if rows else {}).get("note") or "", "program_interface") or {})
-              .get("program_interface"))
-    interface = parsed if isinstance(parsed, dict) else {}
-    try:
-        interface["sessions"] = _all_room_tenures(program)
-    except Exception as error:  # Room unavailable: a partial registry is never shown silently
-        interface = {key: interface[key] for key in ("state", "seed", "seal") if key in interface}
-        interface["sessions"] = []
-        missing.append({"handle": program, "class": "registry",
-                        "reason": f"Room tenures unreadable: {error}", "pending": True})
+    def read_room_facts():
+        from engine.room import Room
+
+        owned = room is None
+        active_room = Room.open() if owned else room
+        try:
+            p_ans = _require_room_ok(active_room.program(program, live=False), f"Room.program({program})")
+            pdata = p_ans.get("data") if isinstance(p_ans.get("data"), dict) else {}
+            k_ans = active_room.program_kind(program)
+            k_err = _room_error_code(k_ans)
+            if k_err in ("not_recorded", "no_program"):
+                kind = pdata.get("kind")
+            else:
+                _require_room_ok(k_ans, f"Room.program_kind({program})")
+                kdata = k_ans.get("data")
+                kind = kdata.get("kind") if isinstance(kdata, dict) else (kdata if isinstance(kdata, str) else pdata.get("kind"))
+            canonical_program = pdata.get("id") if isinstance(pdata.get("id"), str) and pdata.get("id") else program
+            tenures = _room_brief_tenures(canonical_program, room=active_room)
+            return kind, pdata, tenures
+        finally:
+            if owned:
+                active_room.store.close()
+
+    program_kind, pdata, tenures = await asyncio.to_thread(read_room_facts)
+    seed = {k: pdata[k] for k in ("skyview", "ledger", "notes_ap") if pdata.get(k)}
+    interface = {"sessions": tenures, "seed": seed}
     earlier, earlier_notes = [], []
     if earlier_records and rows:
         known_ids = {row["id"] for row in rows}
-        found, earlier, earlier_notes, gaps = await _earlier_records(wf, rows[0], known_ids)
+        found, earlier, earlier_notes, gaps = await _cut_ledger_earlier_records(wf, rows[0], known_ids)
         missing.extend(gaps)
         added = [row for row in found if row["id"] not in known_ids and not known_ids.add(row["id"])]
         if added:
-            # Earlier records are older history: after the root (which stays first) and before the live rows.
             rows = [rows[0], *added, *rows[1:]]
             for order, row in enumerate(rows):
                 row["order"] = order
@@ -1972,22 +2054,8 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                 rows.append(extra)
                 seen.add(extra["id"])
         index = HandleIndex(rows)
-    program_kind = policy_data = None
-    try:
-        from engine.room import Room
-
-        def read_room():
-            room = Room.open()
-            try:
-                kind = (room.program(program, index_only=True).get("data") or {}).get("kind")
-                return kind, room.policy(program).get("data") or {}
-            finally:
-                room.store.close()
-        program_kind, policy_data = await asyncio.to_thread(read_room)
-    except Exception:  # noqa: BLE001 — an offline fixture keeps the note-only selection
-        program_kind = policy_data = None
     result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions,
-                            program_kind=program_kind, policy_data=policy_data)
+                            program_kind=program_kind)
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
     if left_out:  # the archived subtrees the live-only read left out, named (Source qualifications: Deliberate omission)
@@ -2006,7 +2074,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
         result["qualifications"].extend(earlier_notes)
     if changes_cut is not None:
         changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions,
-                                 block_prefix="C", program_kind=program_kind, policy_data=policy_data)
+                                 block_prefix="C", program_kind=program_kind)
         changes["handle"] = result["handle"]
         changes["coverage"]["missing"].extend(missing)
         result["changes"] = _finalize(changes)
@@ -2190,49 +2258,21 @@ def _message(message, sid, number=None):
     return {"id": identifier, "sessionId": sid, "conductor": number, "at": at, "text": text, "cropped": False}
 
 
-def _native_messages(sid, *, since=None):
-    """Native hour or complete history across all three backends (Claude transcripts, stored Antigravity events v2,
-    and OpenCode SQLite/API with split assistant parts restored); no newest-N scan."""
-    if sid.startswith("cc-"):
-        from oc_claude_view import messages
-        return messages(sid)
-    if sid.startswith("agy-"):
-        from oc_claude_view import agy_messages
-        msgs = agy_messages(sid, include_tool_bodies=False)
-        if since is None or not msgs:
-            return msgs
-        from oc_view_reports import rounds
-        first = next((i for i, m in enumerate(msgs)
-                      if (_seconds((m.get("time") or {}).get("created"), native=True) or -math.inf) >= since), None)
-        if first is None:
-            return []
-        start = next((g["positions"][0] for g in rounds(msgs) if first in g["positions"]), first)
-        return msgs[start:]
-    from oc_view_now import _connect
-    try:
-        with _connect() as connection:
-            where = "session_id = ?"
-            params = [sid]
-            if since is not None:
-                where += " and time_created >= ?"
-                params.append(since * 1000)
-            rows = connection.execute("select id, type, time_created, data from session_message where " + where + " order by seq asc", params).fetchall()
-            parts_table = has_parts(connection)
-            return [_native_row(sid, kind, created, data,
-                                message_parts(connection, mid) if parts_table and kind == "assistant" else None)
-                    for mid, kind, created, data in rows]
-    except (OSError, sqlite3.Error):
-        from oc_client import oc_messages
-        return oc_messages(sid)
+def _native_messages(sid, *, since=None, room=None, session=None):
+    """Read complete conversation messages strictly via Room.session(sid).engine (opencode_records, claude_records,
+    or agy_records) with zero prefix guessing."""
+    from oc_view_reports import report_messages
 
-
-def _native_row(sid, kind, created, data, parts=None):
-    """Keep the native row's metadata shape, merging any assistant parts through the shared adapter."""
-    value = json.loads(data) if isinstance(data, str) else data
-    if not isinstance(value, dict):
-        raise ValueError(f"Unreadable native message in {sid}")
-    value = with_parts(kind, value, parts)
-    return {**value, "type": kind, "time": {**(value.get('time') or {}), "created": created}}
+    msgs = report_messages(sid, room=room, session=session)
+    if since is None or not msgs:
+        return msgs
+    from oc_view_reports import rounds
+    first = next((i for i, m in enumerate(msgs)
+                  if (_seconds((m.get("time") or {}).get("created"), native=True) or -math.inf) >= since), None)
+    if first is None:
+        return []
+    start = next((g["positions"][0] for g in rounds(msgs) if first in g["positions"]), first)
+    return msgs[start:]
 
 
 def _starts_mid_round(native, since):
@@ -2241,23 +2281,6 @@ def _starts_mid_round(native, since):
                          for message in native):
         return False
     return str(native[0].get("type") or native[0].get("role") or "") != "user"
-
-
-def _round_lead_in(sid, since):
-    """OpenCode's native rows before `since` back to the last prompt or steer before it, oldest first, at most
-    LEAD_ROWS: the start of a round the hour begins inside, with split assistant parts restored by opencode_parts.
-    (messages, complete)."""
-    from oc_view_now import _connect
-    with _connect() as connection:
-        start = connection.execute("select max(seq) from session_message where session_id = ? and type = 'user' "
-                                   "and time_created < ?", (sid, since * 1000)).fetchone()[0]
-        rows = connection.execute("select id, type, time_created, data from session_message where session_id = ? "
-                                  "and time_created < ? and seq >= ? order by seq desc limit ?",
-                                  (sid, since * 1000, start if start is not None else 0, LEAD_ROWS + 1)).fetchall()
-        parts_table = has_parts(connection)
-        return [_native_row(sid, kind, created, data,
-                            message_parts(connection, mid) if parts_table and kind == "assistant" else None)
-                for mid, kind, created, data in reversed(rows[:LEAD_ROWS])], len(rows) <= LEAD_ROWS
 
 
 def _read_messages(reader, sid, since=None):
@@ -2432,26 +2455,16 @@ def _crop_message(text, budget):
 #   id=oc-view-story@recent_messages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads registry Conductor and quick primary worker native hour sets across OpenCode, Claude and Antigravity/Neon without AP reads or copied fork history, completing each round the hour touches (OpenCode SQLite lead-in guarded strictly to backend_of == opencode; Neon and Claude preserve full rounds directly), each message marked written along the way or its round's final reply; deduplicates chronological messages and fits total UTF-8 framing with newest suffix head-tail crops exact omissions and named source gaps.,
+#   comment=Reads registry Conductor and quick primary worker native hour sets via Room-routed engine readers (opencode_records, claude_records, agy_records) with zero prefix guessing, completing each round the hour touches and reporting named source gaps.,
 # ]
 def recent_messages(row, *, registry=None, now=None, since_account=None, read_messages=None, budget=RECENT_BYTES):
     """Fresh deterministic appendix only; never store it as a model conclusion. A round with a text in the hour is
     shown whole: its texts before the hour (positionally before its first one in the hour) come with it."""
-    from engine.meta.rules import backend_of
     now = time.time() if now is None else float(now)
     since, all_messages, errors, seen, earlier = now - 3600, [], [], set(), 0
     for sid, number in _session_targets(row, registry):
         try:
             native = list(_read_messages(read_messages, sid, since))
-            if read_messages is None and backend_of(sid) == "opencode" and _starts_mid_round(native, since):
-                try:
-                    lead, complete = _round_lead_in(sid, since)
-                    native = lead + native
-                    if not complete:
-                        errors.append(f"A round of {sid} began more than {LEAD_ROWS} native messages before the hour; "
-                                      "its opening messages are not shown")
-                except (OSError, sqlite3.Error, ValueError) as error:
-                    errors.append(f"Native messages before the hour unavailable for {sid}: {error}")
             for group in _session_rounds(native, sid, number, _session_birth(row, sid)):
                 for _, message in group["texts"]:
                     if message["at"] is None:

@@ -14,25 +14,16 @@ from backup.catalog import Catalog, DEFAULT_CONFIG_PATH as CONFIG_PATH, load_cat
 from backup.decisions import DecisionRequest, GuardError, cancel_decision, create_decision
 from backup.engine import _run_capture, discover_units
 from backup.vault import (
-    EXIT_FAILED,
-    TIERS,
-    NoRoomError,
-    SnapshotError,
-    SyncBackWindowError,
-    list_snapshots,
-    local_now as _local_now,
-    refuse_in_syncback_window,
-    utc_now,
+    EXIT_FAILED, TIERS, NoRoomError, SnapshotError, SyncBackWindowError,
+    list_snapshots, local_now as _local_now, refuse_in_syncback_window, utc_now,
 )
 
 UNIT_DIR = Path("/etc/systemd/system")
 
 
 def __getattr__(name: str) -> Any:
-    if name == "UNITS":
-        return discover_units()[0]
-    if name == "TIMERS":
-        return discover_units()[1]
+    if name in ("UNITS", "TIMERS"):
+        return discover_units()[0 if name == "UNITS" else 1]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -46,11 +37,8 @@ def _ports_at(now: datetime | None) -> engine.BackupPorts:
         return base
 
     class _FixedClock:
-        def utc_now(self) -> datetime:
-            return now
-
-        def local_now(self) -> datetime:
-            return _local_now()
+        def utc_now(self) -> datetime: return now
+        def local_now(self) -> datetime: return _local_now()
 
     return engine.BackupPorts(base.systemd, base.library_settings, base.sudo_read, _FixedClock())
 
@@ -82,7 +70,7 @@ def _read_reason(args: argparse.Namespace) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="oc.sh backup: explicit WSL backup & decision engine")
-    p.add_argument("--config", type=Path, help="default config/backup.json (or OC_BACKUP_CONFIG)")
+    p.add_argument("--config", type=Path, help="default config/backup.json")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="prepare marked backup roots and staging folders (idempotent)")
     c = sub.add_parser("run", help="run one backup tier, then unconditional per-domain thinning")
@@ -99,6 +87,9 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--json", action="store_true")
     c = sub.add_parser("status", help="read-only 3-state health report (never writes health.json)")
     c.add_argument("--json", action="store_true")
+    c = sub.add_parser("due", help="issue initial N-10 backup-due deadline rings (role:primary only)")
+    c.add_argument("--first", action="store_true", required=True)
+    c.add_argument("--json", action="store_true")
     c = sub.add_parser("verify", help="verify checksums, tar/SQLite/Git integrity, and delete receipts")
     c.add_argument("snapshot", nargs="?")
     c.add_argument("--json", action="store_true")
@@ -110,7 +101,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("ack", help="acknowledge one domain alarm or all latched alarms")
     c.add_argument("domain", nargs="?")
     c.add_argument("--all", dest="all_domains", action="store_true")
-    c = sub.add_parser("units", help="show or install dynamically discovered backup + History systemd units")
+    c = sub.add_parser("units", help="show or install dynamically discovered backup systemd units")
     c.add_argument("--install", action="store_true")
     c = sub.add_parser("list", help="list snapshots in the local backup vault")
     c.add_argument("--json", action="store_true")
@@ -149,15 +140,14 @@ def _build_parser() -> argparse.ArgumentParser:
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Thin <=250-line CLI dispatcher over the scripts/backup package covering init, run, library, status (read-only; exit 0 on ok|degraded, 1 on red), verify, prune, ack, units (dynamic discovery), list, restore, unaccounted, decide, and apply-decisions.,
+#   comment=Thin <=250-line CLI dispatcher over scripts/backup covering init, run, library, status (read-only, Room-backed due rings, clock-free), due --first (primary-only N-10 initial rings), verify, prune, ack, units, list, restore, unaccounted, decide, and apply-decisions.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments and dispatch directly to `scripts/backup/*`."""
     args = _build_parser().parse_args(argv)
     try:
         if args.command == "units":
-            cfg_u = load_config(args.config)
-            return engine.install_or_show_units(cfg_u, args.install, unit_dir=UNIT_DIR, origin=__file__)
+            return engine.install_or_show_units(load_config(args.config), args.install, unit_dir=UNIT_DIR, origin=__file__)
         cat = load_catalog(args.config)
         ports = engine.default_ports()
         if args.command == "init":
@@ -167,23 +157,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             lib_mode = "always" if args.library else ("catch-up" if args.library_catch_up else None)
             code, entry = engine.run_tier(cat, args.tier, ports, library=lib_mode)
-            if args.json:
-                print(json.dumps(entry, indent=1, default=str))
+            if args.json: print(json.dumps(entry, indent=1, default=str))
             return code
         if args.command == "library":
             wk = True if args.weekly else (False if args.no_weekly else None)
             code, entry = engine.run_library(cat, ports, weekly=wk, dry_run=args.dry_run)
-            if args.json:
-                print(json.dumps(entry, indent=1, default=str))
+            if args.json: print(json.dumps(entry, indent=1, default=str))
             return code
         if args.command == "status":
-            verdict = health.evaluate_health(cat, cat.local_root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir)
+            verdict = health.evaluate_status_with_due(cat, ports)
             print(json.dumps(verdict.to_dict(), indent=1) if args.json else health.render_text(verdict))
             return 0 if verdict.state in ("ok", "degraded") else EXIT_FAILED
+        if args.command == "due":
+            res = health.due_first(cat, store=ports.store, env=ports.env)
+            print(json.dumps(res, indent=1) if args.json else f"issued {len(res['issued'])}, already present {len(res['already_present'])}")
+            return 0
         if args.command == "verify":
             code, entry = engine.run_verify(cat, ports, snapshot=args.snapshot)
-            if args.json:
-                print(json.dumps(entry, indent=1, default=str))
+            if args.json: print(json.dumps(entry, indent=1, default=str))
             return code
         if args.command == "prune":
             code, res = engine.prune_now(cat, ports, apply=args.apply)
@@ -217,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(done, indent=1))
             return 0
         if args.command == "unaccounted":
-            ph = vault.read_json(cat.local_root / "receipts" / "health.json") or {}
+            hp = cat.local_root / "receipts" / "health.json"
+            ph = vault.read_json(hp) if hp.exists() else {}
             prev_notices = list(ph.get("notices") or []) if isinstance(ph, dict) else []
             entries = engine.scan_unaccounted(cat, cat.decisions_dir, prev_notices, include_ignored=args.include_all, persist_seen=False)
             print(json.dumps(entries, indent=1) if args.json else health.render_unaccounted(entries))
@@ -239,9 +231,14 @@ def main(argv: list[str] | None = None) -> int:
             receipts = engine.apply_decisions(cat, decision_id=args.decision_id, decisions_dir=cat.decisions_dir, takeover_shell=args.takeover_shell)
             print(json.dumps([r.to_dict() for r in receipts], indent=1) if args.json else f"applied {len(receipts)} decision(s)")
             return 0
-    except (GuardError, SnapshotError, RuntimeError, OSError) as error:
+    except (GuardError, SnapshotError, RuntimeError, OSError, ValueError) as error:
         print(f"oc.sh backup {args.command}: {error}", file=sys.stderr)
         return EXIT_FAILED
+    except Exception as error:
+        if type(error).__name__ in ("StateRefused", "StoreError"):
+            print(f"oc.sh backup {args.command}: {error}", file=sys.stderr)
+            return EXIT_FAILED
+        raise
     return 2
 
 

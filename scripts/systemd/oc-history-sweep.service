@@ -1,5 +1,5 @@
 [Unit]
-Description=History daily Keep trim, verified originals and monthly images (opencode-companion oc.sh history sweep)
+Description=Daily reduced History capture and period images (opencode-companion)
 After=local-fs.target
 
 [Service]
@@ -9,7 +9,10 @@ Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/bin/bash "@OC_SH@" history sweep
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# deadline basis: journal 2026-12-11T00:58:17Z..2026-12-15T13:35:30Z, native MESSAGE_ID and JOB_RESULT=done, 6 healthy runs, longest monotonic 2055.425461s (INVOCATION_ID=224ba303e3124b968d43300f7cce07ca), rounded 2x=4140s < floor 14400s
 TimeoutStartSec=14400
+TimeoutStopSec=14400
 Nice=19
 IOSchedulingClass=idle
 ProtectSystem=full

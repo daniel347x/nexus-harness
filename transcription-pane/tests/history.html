@@ -8,7 +8,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 (async()=>{
@@ -18,7 +18,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   // U23: a query flag runs one piece's checks over this fixture's real frame(s) instead of the whole suite.
   const piece=new URLSearchParams(location.search).get('u23');
   try {
-    const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const base=new URL('../static/',location.href),sharedBase=new URL('../static/',base);
     const read=async(name,from=base)=>(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',from)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',from)).then(async r=>r.ok?'\n'+await r.text():''):'');

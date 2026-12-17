@@ -1,0 +1,11 @@
+[Unit]
+Description=Standing seat recovery pass every 5 minutes (opencode-companion oc.sh standing recover)
+
+[Timer]
+# Runs five minutes after boot and five minutes after each completion; non-persistent so missed ticks never pile up.
+OnBootSec=5min
+OnUnitActiveSec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

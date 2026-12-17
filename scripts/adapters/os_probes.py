@@ -1,8 +1,8 @@
 """The ONE offline OS probe adapter: /proc file holders, Chromium SingletonLocks, /proc/locks and process samples.
 
-Pure stdlib, and apart from the Engine Room's control plane (never `engine.*`, `oc_meta`, `Room` or `Mail`).
-PID liveness is never judged here: it delegates strictly to `scripts/proc_witness.py`, so a zombie, a reused PID
-and a cross-boot witness all read exactly as that one witness says.
+Pure stdlib apart from `engine.state.process.capture_witness` (so a zombie, a reused PID, and a cross-boot
+witness all read through that one witness). Every probe fails closed on unreadable OS state by raising
+`OsProbeUnknown` ("not known (<reason>)"), never returning empty collections or False.
 """
 from __future__ import annotations
 
@@ -13,11 +13,19 @@ import socket
 import stat
 from typing import Any, Sequence
 
-from proc_witness import DEAD_STATES, boot_id, proc_witness, witness_matches
+from engine.state.process import capture_witness
 
 
 PROC = Path("/proc")
 PROC_LOCKS = Path("/proc/locks")
+
+
+class OsProbeUnknown(RuntimeError):
+    """Raised when an OS probe cannot read its source; callers must hold or fail closed, never guess."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"not known ({reason})")
 
 
 @dataclass(frozen=True)
@@ -65,24 +73,24 @@ class ProcessSample:
 
 def pid_is_alive(pid: int) -> bool:
     """A live, non-zombie PID, strictly as `proc_witness` reads it (no raw /proc stat, no os.kill)."""
-    return proc_witness(pid, include_boot_id=False) is not None
+    return capture_witness(pid) is not None
 
 
 # @beacon[
 #   id=os-probes@scan_proc_fds,
 #   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Scans /proc/<pid>/fd for open file descriptors naming any given path exactly (or, with match_descendants, also anything strictly underneath, with a trailing-slash prefix so /tmp/data never matches /tmp/data-other), counting permission-hidden fd directories and optionally reading each holder's comm.,
+#   comment=Scans /proc/<pid>/fd for open file descriptors naming any given path (or descendants with match_descendants), counting permission-hidden fd directories in hidden_count and failing closed with OsProbeUnknown ("not known") on unreadable proc_root or unexpected OSErrors rather than returning empty.,
 # ]
 def scan_proc_fds(
     paths: Sequence[Path | str],
     *,
     match_descendants: bool = False,
     include_comm: bool = False,
-    proc_root: Path = PROC,
+    proc_root: Path | None = None,
     exclude_pid: int | None = None,
 ) -> ProcFdScan:
-    """Find the processes holding any of `paths` open; exact matches unless `match_descendants`."""
+    """Find the processes holding any of `paths` open; fail closed with OsProbeUnknown on unreadable /proc."""
     targets: set[str] = set()
     for raw in paths:
         text = str(raw)
@@ -90,38 +98,48 @@ def scan_proc_fds(
         try:
             if not os.path.islink(text):
                 targets.add(os.path.realpath(text).rstrip("/") or "/")
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as err:
+            raise OsProbeUnknown(f"cannot resolve target path {text}: {err}") from err
     prefixes = tuple(target + "/" for target in targets if target != "/")
     skip_pid = os.getpid() if exclude_pid is None else exclude_pid
     holders: list[FdHolder] = []
     pids: set[int] = set()
     hidden_count = 0
-    root = Path(proc_root)
+    root = Path(PROC if proc_root is None else proc_root)
     try:
         with os.scandir(root) as entries:
             process_entries = list(entries)
-    except OSError:
-        return ProcFdScan(holders=(), pids=(), hidden_count=0)
+    except OSError as err:
+        raise OsProbeUnknown(f"cannot scan {root}: {err}") from err
     for entry in process_entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         if pid == skip_pid:
             continue
+        fd_dir = root / entry.name / "fd"
         try:
-            with os.scandir(root / entry.name / "fd") as fd_entries:
+            with os.scandir(fd_dir) as fd_entries:
                 descriptors = list(fd_entries)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
         except PermissionError:
             hidden_count += 1
             continue
-        except OSError:
-            continue
+        except OSError as err:
+            raise OsProbeUnknown(f"cannot scan {fd_dir}: {err}") from err
         for descriptor in descriptors:
             try:
                 link = os.readlink(descriptor.path)
-            except OSError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+            except PermissionError:
+                hidden_count += 1
+                continue
+            except OSError as err:
+                raise OsProbeUnknown(f"cannot readlink {descriptor.path}: {err}") from err
             clean = link.removesuffix(" (deleted)").rstrip("/") or "/"
             matched = clean in targets or (
                 match_descendants and ("/" in targets or any(clean.startswith(prefix) for prefix in prefixes))
@@ -131,8 +149,10 @@ def scan_proc_fds(
             if include_comm:
                 try:
                     comm = (root / entry.name / "comm").read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
+                except (FileNotFoundError, ProcessLookupError):
                     comm = "?"
+                except OSError:
+                    comm = "not known"
             else:
                 comm = ""
             holders.append(FdHolder(pid=pid, comm=comm, target=clean))
@@ -146,11 +166,13 @@ def parse_singleton_lock(
     *,
     hostname: str | None = None,
 ) -> SingletonLockInfo | None:
-    """Read one Chromium `SingletonLock` symlink (`<hostname>-<pid>`); judge its PID only when the host matches."""
+    """Read one Chromium `SingletonLock` symlink (`<hostname>-<pid>`); None only if absent, OsProbeUnknown on other OSError."""
     try:
         target = os.readlink(lock_path)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as err:
+        raise OsProbeUnknown(f"cannot read SingletonLock {lock_path}: {err}") from err
     host = socket.gethostname() if hostname is None else hostname
     host_part, separator, pid_str = target.rpartition("-")
     pid: int | None = None
@@ -176,19 +198,21 @@ def parse_singleton_lock(
 #   id=os-probes@find_singleton_locks,
 #   slice_labels=opc-backup,opc-delete-guard,
 #   kind=ast,
-#   comment=Walks a folder without following symlinks and returns every Chromium SingletonLock symlink it finds (or the path itself when it is one), sorted by relative name, each judged through parse_singleton_lock so a live same-host PID is the shared proc_witness answer and a dangling SingletonSocket still reads present.,
+#   comment=Walks a folder without following symlinks and returns every Chromium SingletonLock symlink judged through parse_singleton_lock; returns () only if absent and raises OsProbeUnknown ("not known") on unreadable lstat, scandir, stat, or readlink errors.,
 # ]
 def find_singleton_locks(
     canonical_path: str,
     *,
     hostname: str | None = None,
 ) -> tuple[SingletonLockInfo, ...]:
-    """Find every `SingletonLock` under (or at) `canonical_path`, without following any symlink."""
+    """Find every `SingletonLock` under (or at) `canonical_path`; fail closed with OsProbeUnknown on unreadable entries."""
     results: list[SingletonLockInfo] = []
     try:
         info = os.lstat(canonical_path)
-    except OSError:
+    except FileNotFoundError:
         return ()
+    except OSError as err:
+        raise OsProbeUnknown(f"cannot lstat {canonical_path}: {err}") from err
     if stat.S_ISLNK(info.st_mode):
         if os.path.basename(canonical_path) == "SingletonLock":
             lock = parse_singleton_lock(Path(canonical_path), "SingletonLock", hostname=hostname)
@@ -203,14 +227,18 @@ def find_singleton_locks(
         try:
             with os.scandir(current_dir) as entries:
                 children = list(entries)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as err:
+            raise OsProbeUnknown(f"cannot scan {current_dir}: {err}") from err
         for entry in children:
             rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
             try:
                 child = entry.stat(follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError as err:
+                raise OsProbeUnknown(f"cannot stat {entry.path}: {err}") from err
             if stat.S_ISLNK(child.st_mode) and entry.name == "SingletonLock":
                 lock = parse_singleton_lock(Path(entry.path), rel, hostname=hostname)
                 if lock is not None:
@@ -221,34 +249,37 @@ def find_singleton_locks(
     return tuple(results)
 
 
-def lock_held(path: Path, *, proc_locks_path: Path = PROC_LOCKS) -> bool:
-    """Whether `/proc/locks` shows a flock on this file's inode."""
+def lock_held(path: Path, *, proc_locks_path: Path | None = None) -> bool:
+    """Whether `/proc/locks` shows a flock on this file's inode; False only if absent, OsProbeUnknown on unreadable stat or /proc/locks."""
     try:
         info = os.stat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError as err:
+        raise OsProbeUnknown(f"cannot stat lock {path}: {err}") from err
     key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    locks_path = PROC_LOCKS if proc_locks_path is None else proc_locks_path
     try:
-        with open(proc_locks_path, encoding="utf-8") as handle:
+        with open(locks_path, encoding="utf-8") as handle:
             return any(len(fields) > 5 and fields[5] == key for fields in (line.split() for line in handle))
-    except OSError:
-        return False
+    except OSError as err:
+        raise OsProbeUnknown(f"cannot read {locks_path}: {err}") from err
 
 
 # @beacon[
 #   id=os-probes@list_processes,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Samples every numeric /proc entry for the daily census: exe (a deleted marker stripped), argv, RSS from statm times the page size, and comm with the executable's name as its fallback; a process that exits mid-read is simply skipped.,
+#   comment=Samples every numeric /proc entry for the daily census: skips only processes that exit mid-read (FileNotFoundError/ProcessLookupError) and raises OsProbeUnknown ("not known", subclass of RuntimeError) on unreadable proc_root, permission-denied PIDs, or malformed statm.,
 # ]
-def list_processes(*, proc_root: Path = PROC) -> list[ProcessSample]:
-    """One sample per readable numeric `/proc/<pid>` entry; a process that exits during the read is skipped."""
+def list_processes(*, proc_root: Path | None = None) -> list[ProcessSample]:
+    """Sample every numeric `/proc/<pid>` entry; skip exited processes and raise OsProbeUnknown on unreadable OS state."""
     page_size = os.sysconf("SC_PAGE_SIZE")
-    root = Path(proc_root)
+    root = Path(PROC if proc_root is None else proc_root)
     try:
         entries = list(root.iterdir())
-    except OSError:
-        return []
+    except OSError as err:
+        raise OsProbeUnknown(f"cannot list {root}: {err}") from err
     samples: list[ProcessSample] = []
     for entry in entries:
         if not entry.name.isdigit():
@@ -256,12 +287,15 @@ def list_processes(*, proc_root: Path = PROC) -> list[ProcessSample]:
         try:
             exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
             argv = tuple(part.decode("utf-8", "replace") for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
-            rss = int((entry / "statm").read_text(encoding="utf-8").split()[1]) * page_size
+            statm_parts = (entry / "statm").read_text(encoding="utf-8").split()
+            rss = int(statm_parts[1]) * page_size
             try:
                 comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 comm = Path(exe).name
-            samples.append(ProcessSample(pid=int(entry.name), exe=exe, argv=argv, rss=rss, comm=comm))
-        except (OSError, ValueError, IndexError):
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        except (OSError, ValueError, IndexError) as err:
+            raise OsProbeUnknown(f"cannot inspect {entry}: {err}") from err
+        samples.append(ProcessSample(pid=int(entry.name), exe=exe, argv=argv, rss=rss, comm=comm))
     return samples

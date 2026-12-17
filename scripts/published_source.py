@@ -9,11 +9,9 @@ commit parsing, and Manager App HTML asset stamping in one stdlib-only module.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import errno
-import fcntl
 import html as _html
 import json
 import os
@@ -21,37 +19,21 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import stat
 import subprocess
 import sys
 import threading
-import time
+import types
 from typing import Any
-from urllib.request import urlopen
 
 DEFAULT_RUNTIME_ROOT = Path("/var/lib/opencode-companion/runtime")
-DEFAULT_E_WORKTREES_ROOT = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees")
 MANIFEST_NAME = ".published-source.json"
-PRUNE_LOCK_NAME = ".prune.lock"
-PRUNE_STATUS_NAME = "status.json"
-PRUNE_LATCH_NAME = "partners-latched.json"
 SCHEMA_VERSION = 1
 MODE_PUBLISHED = "published"
 MODE_CHECKOUT_LOCAL = "checkout_local"
 VALID_MODES = frozenset({MODE_PUBLISHED, MODE_CHECKOUT_LOCAL})
 REMOTE_NAME = "origin"
 BRANCH_NAME = "main"
-
-# Pinned landed S11.3/S11.4 partner commit ([ap:1JAADD]):
-# - S11.3: host health.implemented advertises 'context_tool_rebind'
-# - S11.4: Manager App /api/pane-quiet companion_source.commit contains this commit
-S11_3_HOST_CAPABILITY = "context_tool_rebind"
-S11_4_APP_COMMIT = "1d0394b231c83bfcf4644f973361af43b5cf6b4a"
-
-PRUNE_MAX_AGE_SECONDS = 24 * 3600
-ORPHAN_STAGING_AGE_SECONDS = 3600
-WORKTREE_SEAL_MIN_AGE_SECONDS = 7 * 86400
-_ALLOWED_WORKTREE_IGNORED_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+_UNSET = object()
 
 DEFAULT_REPOSITORIES: dict[str, Path] = {
     "opencode-companion": Path("/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"),
@@ -72,6 +54,7 @@ ERROR_CODES = frozenset({
     "materialize_failed",
     "runtime_root_unavailable",
     "manifest_invalid",
+    "prune_failed",
 })
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -80,8 +63,9 @@ _CMDLINE_RUNTIME_RE = re.compile(
     r"(?:^|/)runtime/(?P<repo>opencode-companion|workflowy-nexus-mcp-tools)/(?P<commit>[0-9a-f]{40})(?:/|$)"
 )
 _CMDLINE_ROOT_INSTALL_RE = re.compile(r"(?:^|/)usr/local/lib/oc-(?:tripwire|memory-cap)/commits/([0-9a-f]{40})(?:/|$)")
-_ORPHAN_TEMP_DIR_RE = re.compile(r"^\.(?:pruning|staging)-[0-9a-f]{40}-(\d+)(?:-.*)?$")
-_WORKTREE_AP_PREFIX_RE = re.compile(r"^([A-Z0-9]{6})-")
+_STAGING_WITNESS_NAME_RE = re.compile(
+    r"^\.staging-(?P<commit>[0-9a-f]{40})-(?P<pid>\d+)-(?P<pid_start>\d+)-(?P<boot_id>.+)-(?P<hex>[0-9a-f]{12})$"
+)
 
 _HTML_TOKEN_RE = re.compile(
     r"(?P<comment><!--.*?-->)"
@@ -249,233 +233,6 @@ def _iso_utc(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _default_prune_state_dir() -> Path:
-    return Path.home() / ".local" / "state" / "opencode-companion" / "runtime-prune"
-
-
-def _default_opencode_config() -> Path:
-    return Path.home() / ".config" / "opencode" / "opencode.json"
-
-
-def _default_worktrees_root() -> Path:
-    return Path.home() / "oc-worktrees"
-
-
-def _touch_manifest(directory: Path) -> None:
-    """Stamp a published tree's manifest mtime to now before returning its root (P4 §11d S11.1)."""
-    manifest_path = directory / MANIFEST_NAME
-    try:
-        os.utime(manifest_path, None)
-    except OSError:
-        pass
-
-
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-    try:
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
-
-
-def _extract_runtime_trees(
-    text: str,
-    store_root: Path | None = None,
-    repo_names: Sequence[str] = (),
-) -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
-    if not text:
-        return found
-    for match in _CMDLINE_RUNTIME_RE.finditer(text):
-        found.add((match.group("repo"), match.group("commit")))
-    if store_root is not None:
-        names = sorted(set(repo_names) | set(DEFAULT_REPOSITORIES.keys()))
-        if names:
-            root_prefix = re.escape(str(store_root).rstrip("/"))
-            repo_alt = "|".join(re.escape(name) for name in names)
-            pat = re.compile(rf"{root_prefix}/(?P<repo>{repo_alt})/(?P<commit>[0-9a-f]{{40}})(?:/|$)")
-            for match in pat.finditer(text):
-                found.add((match.group("repo"), match.group("commit")))
-    return found
-
-
-def _running_runtime_trees(
-    proc_root: Path,
-    uid: int,
-    store_root: Path,
-    repo_names: Sequence[str],
-) -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
-    try:
-        entries = list(proc_root.iterdir())
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            st = entry.stat()
-        except OSError:
-            continue
-        if st.st_uid != uid:
-            continue
-        try:
-            raw_cmdline = (entry / "cmdline").read_bytes()
-        except OSError:
-            raw_cmdline = b""
-        if raw_cmdline:
-            for part in raw_cmdline.split(b"\x00"):
-                if part:
-                    arg = part.decode("utf-8", errors="surrogateescape")
-                    found.update(_extract_runtime_trees(arg, store_root, repo_names))
-        try:
-            cwd = os.readlink(entry / "cwd")
-        except OSError:
-            cwd = ""
-        if cwd:
-            found.update(_extract_runtime_trees(cwd, store_root, repo_names))
-    return found
-
-
-def _config_runtime_trees(
-    opencode_config: Path,
-    store_root: Path,
-    repo_names: Sequence[str],
-) -> set[tuple[str, str]]:
-    try:
-        raw = opencode_config.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return set()
-    cfg = json.loads(raw)
-    if not isinstance(cfg, dict):
-        raise ValueError(f"{opencode_config}: expected a JSON object")
-    plugins = cfg.get("plugins")
-    found: set[tuple[str, str]] = set()
-    if isinstance(plugins, str):
-        plugins = [plugins]
-    if isinstance(plugins, list):
-        for entry in plugins:
-            candidates: list[str] = []
-            if isinstance(entry, str):
-                candidates.append(entry)
-            elif isinstance(entry, dict):
-                for key in ("path", "dir", "url"):
-                    val = entry.get(key)
-                    if isinstance(val, str):
-                        candidates.append(val)
-            for cand in candidates:
-                cleaned = cand[7:] if cand.startswith("file://") else cand
-                found.update(_extract_runtime_trees(cleaned, store_root, repo_names))
-                try:
-                    found.update(_extract_runtime_trees(str(Path(cleaned).resolve()), store_root, repo_names))
-                except OSError:
-                    pass
-    return found
-
-
-def _default_host_health_probe() -> dict[str, Any] | None:
-    try:
-        from claude_headless.client import Client, SOCKET_PATH
-
-        sock = Path(os.environ.get("OC_CLAUDE_HOST_SOCKET", SOCKET_PATH))
-        reply = Client(sock).request("health", deadline=time.monotonic() + 5)
-        return reply if isinstance(reply, dict) else None
-    except Exception:
-        return None
-
-
-def _default_app_status_probe() -> dict[str, Any] | None:
-    try:
-        with urlopen("http://127.0.0.1:9911/api/pane-quiet", timeout=5) as response:
-            payload = json.load(response)
-        return payload if isinstance(payload, dict) else None
-    except Exception:
-        return None
-
-
-def _default_seal_ledger_reader() -> dict[str, dict[str, Any]]:
-    import oc_seal_ledger
-
-    return oc_seal_ledger.read()
-
-
-def _dir_allocated_bytes(root: Path, *, max_entries: int = 50_000) -> int:
-    """Measure allocated bytes of a folder without following symlinks, bounded by max_entries."""
-    seen: set[tuple[int, int]] = set()
-    total = 0
-    count = 0
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            st = os.lstat(current)
-        except OSError:
-            continue
-        is_link = stat.S_ISLNK(st.st_mode)
-        is_dir = stat.S_ISDIR(st.st_mode) and not is_link
-        if not is_dir and st.st_nlink > 1:
-            inode_key = (st.st_dev, st.st_ino)
-            if inode_key not in seen:
-                seen.add(inode_key)
-                total += st.st_blocks * 512
-        else:
-            total += st.st_blocks * 512
-        if is_dir:
-            try:
-                with os.scandir(current) as listing:
-                    for item in listing:
-                        count += 1
-                        if count > max_entries:
-                            return total
-                        stack.append(Path(item.path))
-            except OSError:
-                continue
-    return total
-
-
-def _worktree_status_clean(wt: Path, runner=subprocess.run) -> bool:
-    """Return True iff `git status --porcelain --ignored -z` lists nothing except __pycache__/ and .pytest_cache/."""
-    try:
-        proc = runner(
-            ["git", "-C", str(wt), "status", "--porcelain", "--ignored", "-z"],
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if proc.returncode != 0:
-        return False
-    raw = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout).encode("utf-8")
-    for token in raw.split(b"\x00"):
-        if not token:
-            continue
-        if len(token) < 4 or token[:3] != b"!! ":
-            return False
-        rel = token[3:].decode("utf-8", errors="surrogateescape").rstrip("/")
-        parts = tuple(p for p in rel.split("/") if p)
-        if not parts or not any(p in _ALLOWED_WORKTREE_IGNORED_DIRS for p in parts):
-            return False
-    return True
-
-
 def _source_from_dict(data: dict[str, Any]) -> PublishedSource:
     return PublishedSource(
         schema=int(data["schema"]),
@@ -581,6 +338,33 @@ def _read_exact(stream: Any, size: int) -> bytes:
     return b"".join(chunks)
 
 
+def _import_real_process_module() -> Any:
+    """Import the real I-9 module engine.state.process for normal calls."""
+    script_file = globals().get("__file__")
+    if isinstance(script_file, str) and script_file != "<stdin>":
+        scripts_dir = str(Path(script_file).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+    import engine.state.process as process_module
+
+    return process_module
+
+
+def _load_process_module_from_fd(fd: int) -> Any:
+    """Compile and execute the I-9 source read from fd as the module engine.state.process."""
+    with os.fdopen(fd, "rb") as source_handle:
+        source = source_handle.read()
+    if not source.strip():
+        raise ValueError(f"empty process module source on fd {fd}")
+    module = types.ModuleType("engine.state.process")
+    module.__file__ = f"<fd:{fd}>"
+    module.__package__ = "engine.state"
+    exec(compile(source, "engine.state.process", "exec"), module.__dict__)
+    if not callable(getattr(module, "capture_witness", None)):
+        raise AttributeError("process module source did not define callable capture_witness")
+    return module
+
+
 class SourceStore:
     """Lock-free published-source store backed by a hard-linked content-addressed blob pool."""
 
@@ -590,14 +374,21 @@ class SourceStore:
         root: Path = DEFAULT_RUNTIME_ROOT,
         *,
         runner=subprocess.run,
+        process_module: Any = _UNSET,
     ) -> None:
         source_repos = DEFAULT_REPOSITORIES if repositories is None else repositories
         self.repositories: dict[str, Path] = {str(name): Path(path) for name, path in source_repos.items()}
         self.root = Path(root)
         self._runner = runner
+        self._process_module: Any = process_module
         self._cache_lock = threading.Lock()
         self._latest_cache: dict[tuple[str, str], PublishedSource] = {}
         self._packed_refs_cache: dict[Path, tuple[tuple[int, int, int], dict[str, str]]] = {}
+
+    def _process_oracle(self) -> Any:
+        if self._process_module is _UNSET:
+            return _import_real_process_module()
+        return self._process_module
 
     def _checkout_for(self, repository: str) -> Path:
         if repository not in self.repositories:
@@ -706,19 +497,17 @@ class SourceStore:
     #   id=opc-source@select_published,
     #   slice_labels=opc-runtime-code,opc-basic,
     #   kind=ast,
-    #   comment=Resolves canonical refs/remotes/origin/main once (fetching origin main first when refresh=True) via shared _resolve_origin_main, materializes that commit into the runtime store and stamps its manifest mtime to now before returning; raises typed SourceError on failure without checkout or older-commit fallback.,
+    #   comment=Resolves canonical refs/remotes/origin/main once (fetching origin main first when refresh=True) via shared _resolve_origin_main and materializes that commit into the runtime store; raises typed SourceError on failure without checkout or older-commit fallback.,
     # ]
     def select_published(self, repository: str, *, refresh: bool = False) -> PublishedSource:
         commit = self._resolve_origin_main(repository, refresh=refresh)
-        published = self.materialize(repository, commit)
-        _touch_manifest(published.root)
-        return published
+        return self.materialize(repository, commit)
 
     # @beacon[
     #   id=opc-source@latest_published,
     #   slice_labels=opc-runtime-code,opc-basic,
     #   kind=ast,
-    #   comment=Resolves the newest locally published refs/remotes/origin/main commit with zero fetch and zero timer via shared _resolve_origin_main, stamping the tree's manifest mtime to now before returning on cache hit, materialized adoption or cold materialization; raises SourceError without checkout or stale fallback.,
+    #   comment=Resolves the newest locally published refs/remotes/origin/main commit with zero fetch and zero timer via shared _resolve_origin_main, returning the cached, already-materialized or freshly materialized PublishedSource; raises SourceError without checkout or stale fallback.,
     # ]
     def latest_published(self, repository: str) -> PublishedSource:
         commit = self._resolve_origin_main(repository, refresh=False)
@@ -726,12 +515,10 @@ class SourceStore:
         with self._cache_lock:
             cached = self._latest_cache.get(key)
         if cached is not None and (cached.root / MANIFEST_NAME).is_file():
-            _touch_manifest(cached.root)
             return cached
         target = self.root / repository / commit
         existing = _read_manifest(target, expected_repo=repository, expected_commit=commit)
         if existing is not None:
-            _touch_manifest(target)
             resolved_source = _source_from_dict(existing)
             self._cache_latest(repository, commit, resolved_source)
             return resolved_source
@@ -860,7 +647,7 @@ class SourceStore:
     #   id=opc-source@materialize,
     #   slice_labels=opc-runtime-code,opc-stores,
     #   kind=ast,
-    #   comment=Atomically materializes one exact Git commit into /var/lib/opencode-companion/runtime using a lock-free hard-linked blob pool (NEXUS scoped to workflowy-glimpse-cache) and declared live-data symlinks for scripts/.oc_config.json and packages/. Refetches and retries once if a pooled blob vanishes before os.link, and stamps the tree's manifest mtime to now before returning.,
+    #   comment=Atomically materializes one exact Git commit into /var/lib/opencode-companion/runtime using a lock-free hard-linked blob pool (NEXUS scoped to workflowy-glimpse-cache) and declared live-data symlinks for scripts/.oc_config.json and packages/. Names its staging folder .staging-<commit>-<pid>-<pid_start>-<boot_id>-<hex12> from capture_witness(os.getpid()) or .staging-<commit>-nowitness-<hex12>; on its own failure removes only that staging folder and names any removal error.,
     # ]
     def materialize(self, repository: str, commit: str) -> PublishedSource:
         checkout = self._checkout_for(repository)
@@ -891,7 +678,6 @@ class SourceStore:
         target = repo_dir / commit
         existing = _read_manifest(target, expected_repo=repository, expected_commit=commit, expected_tree=tree)
         if existing is not None:
-            _touch_manifest(target)
             return _source_from_dict(existing)
 
         try:
@@ -926,7 +712,16 @@ class SourceStore:
         symlink_oids = {oid for _, oid in symlinks}
         symlink_targets = self._populate_objects(checkout, needed_blobs, symlink_oids)
 
-        staging = repo_dir / f".staging-{commit}-{os.getpid()}-{secrets.token_hex(6)}"
+        oracle = self._process_oracle()
+        witness = oracle.capture_witness(os.getpid()) if oracle is not None else None
+        token = secrets.token_hex(6)
+        if witness is not None:
+            staging_name = (
+                f".staging-{commit}-{witness['pid']}-{witness['pid_start']}-{witness['boot_id']}-{token}"
+            )
+        else:
+            staging_name = f".staging-{commit}-nowitness-{token}"
+        staging = repo_dir / staging_name
         resolved_checkout = checkout.resolve()
         identity = PublishedSource(
             schema=SCHEMA_VERSION,
@@ -939,19 +734,28 @@ class SourceStore:
             checkout=resolved_checkout,
             mode=MODE_PUBLISHED,
         )
+        created_staging = False
+
+        def _cleanup_staging() -> str | None:
+            nonlocal created_staging
+            if not created_staging:
+                return None
+            created_staging = False
+            try:
+                shutil.rmtree(staging)
+            except FileNotFoundError:
+                return None
+            except OSError as cleanup_exc:
+                return f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            return None
+
         try:
             staging.mkdir(parents=True, exist_ok=False)
+            created_staging = True
             for relpath, oid, git_mode in regular_files:
                 dest = staging / relpath
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                blob_file = self._blob_path(oid, git_mode)
-                try:
-                    os.link(blob_file, dest)
-                except FileNotFoundError:
-                    # S11.2: a concurrent prune removed an old single-link blob between check and link;
-                    # refetch that blob from Git and retry the link once.
-                    self._populate_objects(checkout, {oid: {git_mode}}, set())
-                    os.link(blob_file, dest)
+                os.link(self._blob_path(oid, git_mode), dest)
             for relpath, oid in symlinks:
                 dest = staging / relpath
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -970,27 +774,39 @@ class SourceStore:
             except OSError as exc:
                 winner = _read_manifest(target, expected_repo=repository, expected_commit=commit, expected_tree=tree)
                 if winner is not None:
-                    _touch_manifest(target)
+                    cleanup_error = _cleanup_staging()
+                    if cleanup_error is not None:
+                        raise SourceError(
+                            "materialize_failed",
+                            f"Staging cleanup failed at {staging}: {cleanup_error}",
+                        ) from exc
                     return _source_from_dict(winner)
                 raise SourceError(
                     "materialize_failed",
                     f"Atomic publish failed for {repository}@{commit} at {target}: {exc}",
                 ) from exc
-            _touch_manifest(target)
+            created_staging = False
             return identity
-        except SourceError:
+        except SourceError as exc:
+            cleanup_error = _cleanup_staging()
+            if cleanup_error is not None:
+                raise SourceError(
+                    exc.code,
+                    f"{exc}; staging cleanup failed at {staging}: {cleanup_error}",
+                ) from exc
             raise
         except OSError as exc:
-            raise SourceError("materialize_failed", f"Materialization failed for {repository}@{commit}: {exc}") from exc
-        finally:
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+            cleanup_error = _cleanup_staging()
+            message = f"Materialization failed for {repository}@{commit}: {exc}"
+            if cleanup_error is not None:
+                message += f"; staging cleanup failed at {staging}: {cleanup_error}"
+            raise SourceError("materialize_failed", message) from exc
 
     # @beacon[
     #   id=opc-source@materialized_root,
     #   slice_labels=opc-runtime-code,
     #   kind=ast,
-    #   comment=Returns the resolved path of an already-materialized commit tree without Git I/O, stamping its manifest mtime to now before returning so active reads pin the tree for 24 h (S11.1).,
+    #   comment=Returns the resolved path of an already-materialized commit tree without Git I/O; no manifest touch and no control-plane state.,
     # ]
     def materialized_root(self, repository: str, commit: str) -> Path | None:
         if repository not in self.repositories or not _is_hex40(commit):
@@ -998,510 +814,97 @@ class SourceStore:
         target = self.root / repository / commit
         if _read_manifest(target, expected_repo=repository, expected_commit=commit) is None:
             return None
-        _touch_manifest(target)
         return target.resolve()
-
-    def _commit_contains_ancestor(self, repository: str, ancestor: str, commit: str) -> bool:
-        if not _is_hex40(ancestor) or not _is_hex40(commit):
-            return False
-        if commit == ancestor:
-            return True
-        checkout = self.repositories.get(repository)
-        if checkout is None:
-            return False
-        try:
-            res = self._runner(
-                ["git", "-C", str(checkout), "merge-base", "--is-ancestor", ancestor, commit],
-                capture_output=True,
-                check=False,
-                timeout=10,
-            )
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    def _check_partner_gate(
-        self,
-        state_dir: Path,
-        *,
-        now: float,
-        dry_run: bool,
-        host_health_probe: Callable[[], dict[str, Any] | None],
-        app_status_probe: Callable[[], dict[str, Any] | None],
-        app_commit_check: Callable[[str], bool],
-    ) -> tuple[bool, str | None]:
-        latch_path = state_dir / PRUNE_LATCH_NAME
-        latched = _read_json_dict(latch_path)
-        if latched and latched.get("latched") is True and latched.get("required_app_commit") == S11_4_APP_COMMIT:
-            return True, None
-
-        health = host_health_probe()
-        implemented = health.get("implemented") if isinstance(health, dict) else None
-        host_ready = isinstance(implemented, list) and S11_3_HOST_CAPABILITY in implemented
-
-        app_payload = app_status_probe()
-        app_commit = (
-            (app_payload.get("companion_source") or {}).get("commit")
-            if isinstance(app_payload, dict) and isinstance(app_payload.get("companion_source"), dict)
-            else None
-        )
-        app_ready = _is_hex40(app_commit) and bool(app_commit_check(str(app_commit)))
-
-        if host_ready and app_ready:
-            if not dry_run:
-                _write_json_atomic(
-                    latch_path,
-                    {
-                        "latched": True,
-                        "latched_at": _iso_utc(now),
-                        "host_capability": S11_3_HOST_CAPABILITY,
-                        "app_commit": str(app_commit),
-                        "required_app_commit": S11_4_APP_COMMIT,
-                    },
-                )
-            return True, None
-        missing: list[str] = []
-        if not host_ready:
-            missing.append("host")
-        if not app_ready:
-            missing.append("app")
-        return False, ",".join(missing)
-
-    # @beacon[
-    #   id=opc-source@prune_worktrees,
-    #   slice_labels=opc-runtime-code,opc-stores,
-    #   kind=ast,
-    #   comment=Reclaims merged, clean (or __pycache__/.pytest_cache-only) git worktrees under ~/oc-worktrees (or E: on Sundays) whose folder name carries a program AP core sealed >= 7 days in oc_seal_ledger.read, via unforced git worktree remove and git branch -d; never touches symlink targets, and counts/reports kept and unknown folders with largest unknown folders for census detail.,
-    # ]
-    def prune_worktrees(
-        self,
-        *,
-        roots: Sequence[Path] | None = None,
-        dry_run: bool = False,
-        now: float | None = None,
-        min_sealed_seconds: float = WORKTREE_SEAL_MIN_AGE_SECONDS,
-        seal_ledger_reader: Callable[[], dict[str, dict[str, Any]]] | None = None,
-    ) -> dict[str, Any]:
-        now_ts = time.time() if now is None else float(now)
-        scan_roots = [Path(r) for r in (roots if roots is not None else (_default_worktrees_root(),))]
-        reader = _default_seal_ledger_reader if seal_ledger_reader is None else seal_ledger_reader
-        seals = reader()
-
-        removed = 0
-        kept = 0
-        unknown = 0
-        unknown_entries: list[dict[str, Any]] = []
-        removed_paths: list[str] = []
-
-        for wt_root in scan_roots:
-            if not wt_root.exists() or not wt_root.is_dir():
-                continue
-            try:
-                children = sorted(wt_root.iterdir(), key=lambda p: p.name)
-            except OSError:
-                continue
-            for entry in children:
-                if entry.is_symlink() or not entry.is_dir():
-                    unknown += 1
-                    try:
-                        size = os.lstat(entry).st_blocks * 512
-                    except OSError:
-                        size = 0
-                    unknown_entries.append({
-                        "name": entry.name,
-                        "path": str(entry),
-                        "bytes": size,
-                        "reason": "not a directory",
-                    })
-                    continue
-
-                dot_git = entry / ".git"
-                if not dot_git.is_file() or dot_git.is_symlink():
-                    unknown += 1
-                    unknown_entries.append({
-                        "name": entry.name,
-                        "path": str(entry),
-                        "bytes": _dir_allocated_bytes(entry),
-                        "reason": "not a git worktree",
-                    })
-                    continue
-
-                main_repo = _git_common_checkout(entry)
-                if main_repo is None or not (main_repo / ".git").exists():
-                    unknown += 1
-                    unknown_entries.append({
-                        "name": entry.name,
-                        "path": str(entry),
-                        "bytes": _dir_allocated_bytes(entry),
-                        "reason": "worktree main repository unavailable",
-                    })
-                    continue
-
-                prefix_match = _WORKTREE_AP_PREFIX_RE.match(entry.name)
-                if prefix_match is None:
-                    unknown += 1
-                    unknown_entries.append({
-                        "name": entry.name,
-                        "path": str(entry),
-                        "bytes": _dir_allocated_bytes(entry),
-                        "reason": "folder name has no program AP core prefix",
-                    })
-                    continue
-
-                core = prefix_match.group(1)
-                seal_entry = seals.get(core)
-                if not isinstance(seal_entry, dict) or not isinstance(seal_entry.get("sealed_at"), (int, float)):
-                    kept += 1
-                    continue
-                sealed_at_s = float(seal_entry["sealed_at"]) / 1000.0
-                if (now_ts - sealed_at_s) < min_sealed_seconds:
-                    kept += 1
-                    continue
-
-                try:
-                    head_proc = self._runner(
-                        ["git", "-C", str(entry), "rev-parse", "--verify", "HEAD"],
-                        capture_output=True,
-                        check=False,
-                        timeout=15,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    kept += 1
-                    continue
-                head_stdout = (
-                    head_proc.stdout.decode("ascii", errors="replace").strip()
-                    if isinstance(head_proc.stdout, bytes)
-                    else str(head_proc.stdout).strip()
-                )
-                if head_proc.returncode != 0 or not _is_hex40(head_stdout):
-                    kept += 1
-                    continue
-
-                try:
-                    anc_proc = self._runner(
-                        ["git", "-C", str(entry), "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"],
-                        capture_output=True,
-                        check=False,
-                        timeout=15,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    kept += 1
-                    continue
-                if anc_proc.returncode != 0:
-                    kept += 1
-                    continue
-
-                if not _worktree_status_clean(entry, runner=self._runner):
-                    kept += 1
-                    continue
-
-                branch: str | None = None
-                try:
-                    br_proc = self._runner(
-                        ["git", "-C", str(entry), "symbolic-ref", "--quiet", "--short", "HEAD"],
-                        capture_output=True,
-                        check=False,
-                        timeout=15,
-                    )
-                    if br_proc.returncode == 0:
-                        br_out = (
-                            br_proc.stdout.decode("utf-8", errors="replace").strip()
-                            if isinstance(br_proc.stdout, bytes)
-                            else str(br_proc.stdout).strip()
-                        )
-                        if br_out and br_out not in ("main", "master"):
-                            branch = br_out
-                except (OSError, subprocess.SubprocessError):
-                    branch = None
-
-                if dry_run:
-                    removed += 1
-                    removed_paths.append(str(entry))
-                    continue
-
-                try:
-                    rm_proc = self._runner(
-                        ["git", "-C", str(main_repo), "worktree", "remove", str(entry)],
-                        capture_output=True,
-                        check=False,
-                        timeout=60,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    kept += 1
-                    continue
-                if rm_proc.returncode != 0:
-                    kept += 1
-                    continue
-
-                removed += 1
-                removed_paths.append(str(entry))
-                if branch is not None:
-                    try:
-                        self._runner(
-                            ["git", "-C", str(main_repo), "branch", "-d", branch],
-                            capture_output=True,
-                            check=False,
-                            timeout=30,
-                        )
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-
-        largest_unknown = sorted(unknown_entries, key=lambda r: (-r["bytes"], r["name"]))[:10]
-        return {
-            "worktrees_removed": removed,
-            "worktrees_kept": kept,
-            "worktrees_unknown": unknown,
-            "worktrees_unknown_largest": largest_unknown,
-            "removed_paths": removed_paths,
-        }
 
     # @beacon[
     #   id=opc-source@prune,
     #   slice_labels=opc-runtime-code,opc-stores,
     #   kind=ast,
-    #   comment=Daily runtime-source pruner under non-blocking flock on runtime/.prune.lock: gates pruning until host health.implemented advertises context_tool_rebind and App /api/pane-quiet carries its required quiet-endpoint commit (then latches); keeps trees resolved within 24 h, named by any live user process /proc/<pid>/cmdline or cwd (companion and NEXUS), or named by ~/.config/opencode/opencode.json plugins; removes other trees via rename-to-.pruning, second manifest-mtime inode check, then delete; reaps orphaned .pruning-/.staging- folders (>1 h, dead PID); prunes single-link blobs with ctime > 24 h last; optionally runs prune_worktrees and atomically writes runtime-prune/status.json.,
+    #   comment=Runtime-source pruner: enumerates its own runtime repository and blob directories only, removes staging only when its recorded I-9 witness reads gone, keeps and lists every undecidable staging folder and every snapshot and blob entry including temporary blob files, writes no status file lock or time window, and fails by name on an OSError.,
     # ]
-    def prune(
-        self,
-        *,
-        dry_run: bool = False,
-        worktrees: bool = False,
-        worktree_roots: Sequence[Path] | None = None,
-        now: float | None = None,
-        max_age_seconds: float = PRUNE_MAX_AGE_SECONDS,
-        staging_max_age_seconds: float = ORPHAN_STAGING_AGE_SECONDS,
-        proc_root: Path = Path("/proc"),
-        uid: int | None = None,
-        opencode_config: Path | None = None,
-        state_dir: Path | None = None,
-        host_health_probe: Callable[[], dict[str, Any] | None] | None = None,
-        app_status_probe: Callable[[], dict[str, Any] | None] | None = None,
-        app_commit_check: Callable[[str], bool] | None = None,
-        seal_ledger_reader: Callable[[], dict[str, dict[str, Any]]] | None = None,
-        before_rename_hook: Callable[[str, str, Path], None] | None = None,
-        after_rename_hook: Callable[[str, str, Path], None] | None = None,
-    ) -> dict[str, Any]:
-        now_ts = time.time() if now is None else float(now)
-        resolved_state_dir = _default_prune_state_dir() if state_dir is None else Path(state_dir)
-        resolved_oc_config = _default_opencode_config() if opencode_config is None else Path(opencode_config)
-        effective_uid = os.getuid() if uid is None else int(uid)
-        health_probe = _default_host_health_probe if host_health_probe is None else host_health_probe
-        app_probe = _default_app_status_probe if app_status_probe is None else app_status_probe
-        commit_check = (
-            (lambda commit: self._commit_contains_ancestor("opencode-companion", S11_4_APP_COMMIT, commit))
-            if app_commit_check is None
-            else app_commit_check
-        )
+    def prune(self, *, apply: bool = False) -> dict[str, Any]:
+        oracle = self._process_oracle()
+        folders: list[dict[str, Any]] = []
+        removed = 0
+        already_gone = 0
+        would_remove = 0
+        kept = 0
 
-        if not self.root.exists():
-            if not dry_run:
-                self.root.mkdir(parents=True, exist_ok=True)
-        resolved_root = self.root.resolve() if self.root.exists() else self.root
+        def _record(path: Path, kind: str, fact: str, action: str) -> None:
+            folders.append({"path": str(path), "kind": kind, "fact": fact, "action": action})
 
-        lock_fd: int | None = None
-        if resolved_root.is_dir():
-            lock_path = resolved_root / PRUNE_LOCK_NAME
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                os.close(lock_fd)
-                if exc.errno in (errno.EACCES, errno.EAGAIN):
-                    return {
-                        "at": _iso_utc(now_ts),
-                        "ok": True,
-                        "skipped_locked": True,
-                        "dry_run": dry_run,
-                    }
-                raise
-
-        record: dict[str, Any] = {
-            "at": _iso_utc(now_ts),
-            "ok": True,
-            "trees": 0,
-            "kept_resolved": 0,
-            "kept_running": 0,
-            "kept_config": 0,
-            "waiting": None,
-            "pruned": 0,
-            "blobs_removed": 0,
-            "staging_removed": 0,
-            "worktrees_removed": 0,
-            "worktrees_kept": 0,
-            "worktrees_unknown": 0,
-            "error": "",
-        }
-        try:
-            repo_names = tuple(self.repositories.keys())
-            running_trees = _running_runtime_trees(proc_root, effective_uid, resolved_root, repo_names)
-            config_trees = _config_runtime_trees(resolved_oc_config, resolved_root, repo_names)
-
-            partners_ready, waiting = self._check_partner_gate(
-                resolved_state_dir,
-                now=now_ts,
-                dry_run=dry_run,
-                host_health_probe=health_probe,
-                app_status_probe=app_probe,
-                app_commit_check=commit_check,
-            )
-            record["waiting"] = waiting
-
-            # 1. Scan repository trees and prune eligible trees via rename -> recheck -> delete.
-            for repo in repo_names:
-                repo_dir = resolved_root / repo
-                if not repo_dir.is_dir():
+        for repo in self.repositories:
+            repo_dir = self.root / repo
+            if not repo_dir.is_dir():
+                continue
+            for entry in sorted(repo_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_dir():
                     continue
-                try:
-                    entries = sorted(repo_dir.iterdir(), key=lambda p: p.name)
-                except OSError:
+                name = entry.name
+                if _is_hex40(name):
+                    kept += 1
+                    _record(entry, "snapshot", "kept · no use record", "kept")
                     continue
-                for entry in entries:
-                    if entry.is_symlink() or not entry.is_dir():
-                        continue
-                    name = entry.name
-                    if _is_hex40(name):
-                        record["trees"] += 1
-                        manifest_path = entry / MANIFEST_NAME
-                        try:
-                            mstat = manifest_path.stat()
-                        except OSError:
-                            try:
-                                mstat = entry.stat()
-                            except OSError:
-                                continue
-                        pre_mtime_ns = mstat.st_mtime_ns
-                        is_resolved = (now_ts - mstat.st_mtime) <= max_age_seconds
-                        is_running = (repo, name) in running_trees
-                        is_config = (repo, name) in config_trees
-                        if is_resolved:
-                            record["kept_resolved"] += 1
-                        if is_running:
-                            record["kept_running"] += 1
-                        if is_config:
-                            record["kept_config"] += 1
-                        if is_resolved or is_running or is_config:
-                            continue
-                        if not partners_ready:
-                            continue
-                        if dry_run:
-                            record["pruned"] += 1
-                            continue
-
-                        if before_rename_hook is not None:
-                            before_rename_hook(repo, name, entry)
-
-                        pruning_dir = repo_dir / f".pruning-{name}-{os.getpid()}"
-                        if pruning_dir.exists():
-                            pruning_dir = repo_dir / f".pruning-{name}-{os.getpid()}-{secrets.token_hex(4)}"
-                        try:
-                            os.rename(entry, pruning_dir)
-                        except FileNotFoundError:
-                            continue
-
-                        if after_rename_hook is not None:
-                            after_rename_hook(repo, name, pruning_dir)
-
-                        renamed_manifest = pruning_dir / MANIFEST_NAME
-                        try:
-                            post_mtime_ns = renamed_manifest.stat().st_mtime_ns
-                        except OSError:
-                            post_mtime_ns = pre_mtime_ns
-
-                        if post_mtime_ns > pre_mtime_ns:
-                            restored = False
-                            if not entry.exists():
-                                try:
-                                    os.rename(pruning_dir, entry)
-                                    restored = True
-                                except OSError:
-                                    restored = False
-                            if restored:
-                                record["kept_resolved"] += 1
-                                continue
-                            # A new materialization took `entry`'s name and serves; delete only `pruning_dir`.
-                            shutil.rmtree(pruning_dir, ignore_errors=False)
-                            continue
-
-                        shutil.rmtree(pruning_dir, ignore_errors=False)
-                        record["pruned"] += 1
-                    else:
-                        match = _ORPHAN_TEMP_DIR_RE.match(name)
-                        if match is None or not partners_ready:
-                            continue
-                        owner_pid = match.group(1)
-                        if (proc_root / owner_pid).exists():
-                            continue
-                        try:
-                            ost = entry.stat()
-                        except OSError:
-                            continue
-                        if (now_ts - ost.st_mtime) <= staging_max_age_seconds:
-                            continue
-                        if not dry_run:
-                            shutil.rmtree(entry, ignore_errors=False)
-                        record["staging_removed"] += 1
-
-            # 2. Prune single-link blobs older than 24 h (ctime) LAST.
-            if partners_ready:
-                blobs_root = resolved_root / "blobs"
-                if blobs_root.is_dir():
-                    for bucket in sorted(blobs_root.iterdir(), key=lambda p: p.name):
-                        if bucket.is_symlink() or not bucket.is_dir():
-                            continue
-                        try:
-                            blob_entries = list(bucket.iterdir())
-                        except OSError:
-                            continue
-                        for blob_file in blob_entries:
-                            if blob_file.name.startswith("."):
-                                continue
-                            try:
-                                bst = os.lstat(blob_file)
-                            except OSError:
-                                continue
-                            if not stat.S_ISREG(bst.st_mode):
-                                continue
-                            if bst.st_nlink == 1 and (now_ts - bst.st_ctime) > max_age_seconds:
-                                if not dry_run:
-                                    try:
-                                        blob_file.unlink()
-                                    except FileNotFoundError:
-                                        continue
-                                record["blobs_removed"] += 1
-
-            # 3. Optional worktree prune (S11.5).
-            if worktrees:
-                wt_res = self.prune_worktrees(
-                    roots=worktree_roots,
-                    dry_run=dry_run,
-                    now=now_ts,
-                    seal_ledger_reader=seal_ledger_reader,
+                if name.startswith(".pruning-"):
+                    kept += 1
+                    _record(entry, "pruning", "no witness", "kept")
+                    continue
+                if not name.startswith(".staging-"):
+                    continue
+                witness_match = _STAGING_WITNESS_NAME_RE.match(name)
+                if witness_match is None:
+                    kept += 1
+                    _record(entry, "staging", "no witness", "kept")
+                    continue
+                state = (
+                    "not known"
+                    if oracle is None
+                    else oracle.read_process(
+                        int(witness_match.group("pid")),
+                        int(witness_match.group("pid_start")),
+                        witness_match.group("boot_id"),
+                    )
                 )
-                record["worktrees_removed"] = wt_res["worktrees_removed"]
-                record["worktrees_kept"] = wt_res["worktrees_kept"]
-                record["worktrees_unknown"] = wt_res["worktrees_unknown"]
-                if wt_res["worktrees_unknown_largest"]:
-                    record["worktrees_unknown_largest"] = wt_res["worktrees_unknown_largest"]
+                if state != "gone":
+                    kept += 1
+                    _record(entry, "staging", str(state), "kept")
+                    continue
+                if not apply:
+                    would_remove += 1
+                    _record(entry, "staging", "gone", "would remove")
+                    continue
+                try:
+                    shutil.rmtree(entry)
+                except FileNotFoundError:
+                    already_gone += 1
+                    _record(entry, "staging", "gone", "already gone")
+                    continue
+                except OSError as exc:
+                    raise SourceError(
+                        "prune_failed",
+                        f"Failed to remove staging folder {entry}: {exc}",
+                    ) from exc
+                removed += 1
+                _record(entry, "staging", "gone", "removed")
 
-            if not dry_run:
-                _write_json_atomic(resolved_state_dir / PRUNE_STATUS_NAME, record)
-            return {**record, "dry_run": dry_run}
-        except Exception as exc:
-            record["ok"] = False
-            record["error"] = f"{type(exc).__name__}: {exc}"
-            if not dry_run:
-                try:
-                    _write_json_atomic(resolved_state_dir / PRUNE_STATUS_NAME, record)
-                except OSError:
-                    pass
-            return {**record, "dry_run": dry_run}
-        finally:
-            if lock_fd is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(lock_fd)
+        blobs_root = self.root / "blobs"
+        if blobs_root.is_dir():
+            for bucket in sorted(blobs_root.iterdir(), key=lambda p: p.name):
+                if bucket.is_symlink() or not bucket.is_dir():
+                    continue
+                for blob_file in sorted(bucket.iterdir(), key=lambda p: p.name):
+                    kept += 1
+                    _record(blob_file, "blob", "kept · no use record", "kept")
+
+        return {
+            "ok": True,
+            "applied": apply,
+            "folders": folders,
+            "removed": removed,
+            "already_gone": already_gone,
+            "would_remove": would_remove,
+            "kept": kept,
+        }
 
 
 # @beacon[
@@ -1802,30 +1205,52 @@ def asset_document(
     return stamped.encode("utf-8")
 
 
+# @beacon[
+#   id=opc-source@_cli,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=CLI for published_source: materialize selects its I-9 process module lazily (fd source compiled as engine.state.process, or nowitness on stdin/no fd or printed i9_module_not_loaded warning), prune removes only gone-witness staging folders and lists kept snapshots/blobs and staging, and status reads identity_from_file(__file__) strictly and prints the bound commit or JSON identity.,
+# ]
 def _cli(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Published runtime source materializer and pruner")
+    parser = argparse.ArgumentParser(description="Published runtime source materializer, pruner and status readback")
     sub = parser.add_subparsers(dest="command", required=True)
     mat = sub.add_parser("materialize", help="Materialize one exact Git commit into the runtime store")
     mat.add_argument("--repo", required=True, type=Path)
     mat.add_argument("--name", required=True)
     mat.add_argument("--commit", required=True)
     mat.add_argument("--root", type=Path, default=DEFAULT_RUNTIME_ROOT)
+    mat.add_argument(
+        "--process-module-fd",
+        type=int,
+        default=None,
+        help="File descriptor carrying engine.state.process source for capture_witness",
+    )
 
-    pr = sub.add_parser("prune", help="Prune old runtime-source trees, single-link blobs, and eligible worktrees")
-    pr.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting or writing status")
-    pr.add_argument("--worktrees", action="store_true", help="Also prune merged, clean worktrees of 7-day-sealed programs")
-    pr.add_argument("--e-worktrees", action="store_true", help="Prune only E: worktrees (Sunday census step)")
-    pr.add_argument("--worktrees-only", action="store_true", help="Prune worktrees only without pruning runtime trees")
-    pr.add_argument("--worktree-root", action="append", type=Path, dest="worktree_roots",
-                    help="Explicit worktree root to scan (repeatable)")
+    pr = sub.add_parser("prune", help="Remove gone-witness staging folders and report kept snapshots, blobs and staging")
+    pr.add_argument("--apply", action="store_true", help="Remove staging folders whose creator witness reads gone")
     pr.add_argument("--root", type=Path, default=DEFAULT_RUNTIME_ROOT)
-    pr.add_argument("--state-dir", type=Path, default=None)
-    pr.add_argument("--json", action="store_true", help="Emit JSON output (default)")
+    pr.add_argument("--json", action="store_true", help="Emit JSON output (one entry per folder with its fact and action)")
+
+    st = sub.add_parser("status", help="Attest the running published snapshot's bound commit")
+    st.add_argument("--json", action="store_true", help="Emit JSON identity instead of the plain 40-hex commit")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "materialize":
+        process_module: Any = _UNSET
+        if args.process_module_fd is not None:
+            try:
+                process_module = _load_process_module_from_fd(args.process_module_fd)
+            except Exception as exc:
+                print(f"i9_module_not_loaded: {type(exc).__name__}: {exc}", file=sys.stderr)
+                process_module = None
+        elif globals().get("__file__") == "<stdin>":
+            process_module = None
         try:
-            store = SourceStore(repositories={args.name: args.repo}, root=args.root)
+            store = SourceStore(
+                repositories={args.name: args.repo},
+                root=args.root,
+                process_module=process_module,
+            )
             published = store.materialize(args.name, args.commit)
         except SourceError as exc:
             print(f"published_source[{exc.code}]: {exc}", file=sys.stderr)
@@ -1833,23 +1258,54 @@ def _cli(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(published.to_dict()))
         return 0
 
-    store = SourceStore(root=args.root)
-    if args.e_worktrees or args.worktrees_only:
-        roots = list(args.worktree_roots or ())
-        if args.e_worktrees and not roots:
-            roots = [DEFAULT_E_WORKTREES_ROOT]
-        res = store.prune_worktrees(roots=roots or None, dry_run=args.dry_run)
-        print(json.dumps({"ok": True, "dry_run": args.dry_run, **res}))
+    if args.command == "status":
+        try:
+            identity = identity_from_file(__file__)
+            if identity is None:
+                raise SourceError(
+                    "manifest_invalid",
+                    f"No published-source manifest found for {__file__}",
+                )
+            if identity.get("mode") != MODE_PUBLISHED:
+                raise SourceError(
+                    "manifest_invalid",
+                    f"Running snapshot is not published (mode {identity.get('mode')!r}): {__file__}",
+                )
+        except SourceError as exc:
+            print(f"published_source[{exc.code}]: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({
+                "ok": True,
+                "mode": identity["mode"],
+                "repository": identity["repository"],
+                "commit": identity["commit"],
+                "tree": identity["tree"],
+                "root": identity["root"],
+                "checkout": identity["checkout"],
+            }))
+        else:
+            print(identity["commit"])
         return 0
 
-    res = store.prune(
-        dry_run=args.dry_run,
-        worktrees=bool(args.worktrees or args.worktree_roots),
-        worktree_roots=args.worktree_roots,
-        state_dir=args.state_dir,
-    )
-    print(json.dumps(res))
-    return 0 if res.get("ok") else 1
+    try:
+        res = SourceStore(root=args.root).prune(apply=args.apply)
+    except SourceError as exc:
+        print(f"published_source[{exc.code}]: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"published_source[prune_failed]: prune failed: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res))
+    else:
+        for entry in res["folders"]:
+            print(f"{entry['action']} · {entry['fact']} · {entry['path']}")
+        print(
+            f"removed {res['removed']} · already gone {res['already_gone']} · "
+            f"would remove {res['would_remove']} · kept {res['kept']}"
+        )
+    return 0
 
 
 if __name__ == "__main__":

@@ -31,14 +31,11 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".pytest_cache", "tmp", "scr
 
 # (path relative to the repository, the literal) -> why it is not a version gate.
 ALLOWED = {
-    ("scripts/oc_usage.py", "2.1.300"):
-        "fallback User-Agent for the native OAuth usage endpoint when CLI version discovery fails; "
-        "never compared and never gates tool capability or account selection",
     ("scripts/claude_context_mcp.py", "1.0.0"):
         "our own MCP server's version, reported in serverInfo; nothing compares it",
-    ("chrome-extension/codenomad-session-watcher/session-focus.js", "0.20.1"):
-        "names the CodeNomad build the selectors were read from; used only in the visible failure "
-        "message ('CodeNomad may have changed'), never compared",
+    ("scripts/claude_headless/agy_result_codec.py", "SUPPORTED_FRAME_VERSIONS"):
+        "internal tool-result wire-format frame versions (v2 current, v1 legacy) owned by this repo; "
+        "never reads or gates on any external tool version",
 }
 
 _VERSION = r"v?\d+\.\d+\.\d+(?!\.?\d)"

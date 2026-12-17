@@ -173,7 +173,7 @@ def test_bound_launcher_receipt_file_reaches_an_existing_emit_caller_without_new
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
     manifest_at(root, "published")
-    for name in ("oc.sh", "_published_source_prelude.sh", "_oc_wsl_env.sh", "published_source.py", "oc_receipt.py"):
+    for name in ("oc.sh", "_published_source_prelude.sh", "_oc_wsl_env.sh", "_oc_cli_run.py", "published_source.py", "oc_receipt.py"):
         shutil.copyfile(SCRIPTS / name, scripts / name)
     (scripts / "oc_w6_receipt_probe.py").write_text(
         "import argparse\n"
@@ -242,19 +242,6 @@ def assert_file_channel(calls):
     return rows[0]
 
 
-def test_archive_schedule_reads_the_child_file_receipt_and_preserves_child_exit(tmp_path, monkeypatch, capsys):
-    import oc_archive_schedule as archive
-    report = tmp_path / "actual report.json"
-    folder, calls, _ = producer_edge(tmp_path, monkeypatch, outcome="dry_run", code=18,
-                                     report={"path": str(report)})
-    monkeypatch.setattr(archive, "LAUNCHER", folder / "oc.sh")
-    code, path, last = archive.run_archive(False)
-    assert code == 18 and path == report.resolve()
-    assert last == "human progress after the decoy"
-    assert "human progress after the decoy" in capsys.readouterr().out
-    assert_file_channel(calls)
-
-
 def test_optimizer_uses_the_file_session_not_stdout_guessing(tmp_path, monkeypatch):
     import oc_optimizer as optimizer
     folder, calls, _ = producer_edge(tmp_path, monkeypatch, session="ses_file_winner")
@@ -262,20 +249,6 @@ def test_optimizer_uses_the_file_session_not_stdout_guessing(tmp_path, monkeypat
     sid, display, code = optimizer.start_seat("quick-sol61-max", "[ap:SOCK01]", None)
     assert (sid, code) == ("ses_file_winner", 0)
     assert "human progress after the decoy" in display
-    assert_file_channel(calls)
-
-
-def test_restart_projects_file_outcome_without_running_a_restart_or_a_popup(tmp_path, monkeypatch, capsys):
-    import oc_restart as restart
-    folder, calls, _ = producer_edge(tmp_path, monkeypatch, outcome="degraded")
-    monkeypatch.setattr(restart, "HERE", folder)
-    monkeypatch.setattr(restart, "oc_status", lambda: (True, {}))
-    monkeypatch.setattr(restart.time, "sleep", lambda seconds: None)
-    popups = []
-    monkeypatch.setattr(restart, "popup", lambda title, text: popups.append((title, text)))
-    restart.worker(60)
-    assert len(popups) == 1 and "NO WORKFLOWY" in popups[0][0], popups
-    assert "human progress after the decoy" in capsys.readouterr().out
     assert_file_channel(calls)
 
 
@@ -291,7 +264,7 @@ def test_upgrade_watch_reads_checks_failed_from_the_file_receipt(tmp_path, monke
 
 
 @pytest.mark.parametrize("name", [
-    "oc_archive_schedule.py", "oc_optimizer.py", "oc_restart.py", "oc_upgrade_watch.py",
+    "oc_optimizer.py", "oc_upgrade_watch.py",
 ])
 def test_ops_callers_no_longer_import_or_call_split_receipt(name):
     tree = ast.parse((SCRIPTS / name).read_text(encoding="utf-8"))

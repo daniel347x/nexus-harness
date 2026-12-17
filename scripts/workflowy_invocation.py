@@ -12,7 +12,6 @@ import errno
 import hashlib
 import json
 import re
-import threading
 import time
 import uuid
 
@@ -304,288 +303,6 @@ def reply_too_large_message(limit):
             "use the stdlib client (oc_common.WorkflowyHTTP) or a smaller read")
 
 
-class WorkflowyUnreachable(RuntimeError):
-    """A daemon call made under a keeper pass's deadline (``PassDeadline``) that got no answer in time, or one not
-    made because an earlier call got none or the pass spent its Workflowy time. It is never an answer: nothing may be
-    decided from it.
-    ``outcome_unknown``: a call that is not read-safe was sent and may still land (read back before making it again)."""
-
-    def __init__(self, message, *, what=None, sent=False, read_safe=True):
-        super().__init__(message)
-        self.what = what
-        self.sent = bool(sent)
-        self.outcome_unknown = bool(sent and not read_safe)
-
-
-class ClaudeHostUnreachable(RuntimeError):
-    """A Claude host call made under a keeper pass's deadline (``PassDeadline``'s Claude host leg) that got no answer
-    in time, or one not made because an earlier one got none or the leg's total is spent. It is never an answer:
-    nothing may be decided from it, and the pass's next attempt is the next pass."""
-
-    def __init__(self, message, *, what=None):
-        super().__init__(message)
-        self.what = what
-
-
-CANCEL_GRACE = 2.0   # seconds an abandoned call's own cleanup may take once cancelled (a pass's deadline only)
-# One Claude host call of a keeper pass gets this long (PassDeadline's host leg), never more than the pass's Workflowy
-# figure: the host is local, a Unix socket on this machine, and a healthy call answers in milliseconds, so ten seconds
-# with no answer is a stalled host, not a slow one. A pass in a host outage spends this, not Workflowy's 25 s, on its
-# first host call before the leg trips and refuses the rest ([ap:LCEG2C] proposal 3, under [ap:9V32RP]). The leg's
-# total stays the pass's.
-CLAUDE_HOST_CALL = 10.0
-
-
-# @beacon[
-#   id=workflowy-invocation@PassDeadline,
-#   slice_labels=opc-basic,opc-engine,
-#   kind=ast,
-#   comment=The keeper pass's one deadline, in two legs. Workflowy: at most `seconds` per call and `total` seconds of Workflowy waiting across the pass (handshakes, sends, reconnects and recovery pauses; overlapping waits, including existing reader threads, count once; work between calls costs nothing); a miss or spent total trips the same WorkflowyUnreachable path and refuses later calls without touching the daemon. The Claude host (oc_backend.HostConnection.call, host_begin/host_expire; oc_claude.wait_ready's watch): its own per-call figure `host_seconds` (CLAUDE_HOST_CALL 10 s, never above `seconds`) and the same total, on its own ledger and trip, so a stalled host refuses the rest of the pass's host calls and never Workflowy's (nor the reverse); a readiness watch that runs out is counted (host_cut) without a trip. Clients made outside a pass stay unbounded; mark/missed_since and host_mark/host_missed_since detect swallowed misses and cuts.,
-# ]
-class PassDeadline:
-    """One keeper pass's bound on the Workflowy daemon calls it makes. Opt-in: only a pass opens one
-    (``pass_deadline``); every other caller is unbounded, as before. A client made while it is open carries it: each
-    call gets at most ``seconds`` from its first attempt to its answer, its reconnects and retries included. ``total``
-    caps Workflowy waiting across all calls: handshakes, sends, reconnects and recovery pauses, overlapping waits on
-    existing clients and reader threads counted once, never other work between calls. Both clamp the existing wait,
-    without another timer. A request
-    still in flight is abandoned (``WorkflowyUnreachable``). The first miss or spent total trips the pass: every later
-    call is refused at once without touching the daemon. ``first`` names the cause; ``misses`` counts calls abandoned
-    or refused, so a step can detect its own miss (``missed_since(mark())``) even where a caller below swallowed it.
-    With no ``total``, only the per-call bound applies, as before.
-
-    The Claude host's leg (``host_*``) bounds every Claude host call the pass makes (``oc_backend.HostConnection.call``,
-    its connect waits and Reader retries included) with its own per-call figure ``host_seconds`` (``CLAUDE_HOST_CALL``,
-    never above ``seconds``) and the same ``total``, on its own ledger and its own trip: ``host_first`` names its first
-    miss, ``host_misses`` counts its calls abandoned or refused. A resumed session's readiness watch
-    (``oc_claude.wait_ready``) is charged to the same ledger, and one that runs out is counted (``host_cut``) without a
-    trip: the host answered. A host miss never refuses a Workflowy call, nor a Workflowy miss a host call: the pass goes
-    on with what still answers. Its times are ``time.monotonic()``, the clock the host client's own deadline reads."""
-
-    def __init__(self, seconds, *, total=None, clock=None, host_seconds=None):
-        self.seconds = float(seconds)
-        self.host_seconds = min(self.seconds, CLAUDE_HOST_CALL) if host_seconds is None else float(host_seconds)
-        self.total = None if total is None else float(total)
-        self.clock = clock or time.monotonic
-        self.first = None
-        self.misses = 0
-        self._spent = 0.0
-        self._waiting = 0
-        self._since = None
-        self._time_lock = threading.Lock()   # existing run_bounded readers may share the pass across threads
-        self.host_first = None
-        self.host_misses = 0
-        self.host_cuts = 0
-        self._host_spent = 0.0
-        self._host_waiting = 0
-        self._host_since = None
-
-    def remaining(self):
-        """Workflowy time left, including a wait in progress; unrelated work never spends it."""
-        with self._time_lock:
-            spent = self._spent + (self.clock() - self._since if self._waiting else 0.0)
-        return float("inf") if self.total is None else max(0.0, self.total - spent)
-
-    @contextmanager
-    def _timed(self):
-        """Account for the union of Workflowy waits, including overlapping calls on different clients."""
-        with self._time_lock:
-            if not self._waiting:
-                self._since = self.clock()
-            self._waiting += 1
-        try:
-            yield
-        finally:
-            with self._time_lock:
-                self._waiting -= 1
-                if not self._waiting:
-                    self._spent += self.clock() - self._since
-                    self._since = None
-
-    def mark(self):
-        return self.misses
-
-    def missed_since(self, mark):
-        return self.misses > (mark or 0)
-
-    def begin(self, what):
-        """The call's own answer time; a spent total or tripped pass refuses at once. Each wait clamps to the total
-        then, not here: time between waits must not silently shorten the Workflowy budget."""
-        if self.first is not None:
-            self.misses += 1
-            raise WorkflowyUnreachable(f"Workflowy unreachable this pass ({self.first}): {what} not made", what=what)
-        if self.remaining() <= 0:
-            raise self.expire(what)
-        return self.clock() + self.seconds
-
-    def expire(self, what, *, sent=False, read_safe=True):
-        """Trip the pass through its existing first-miss path, naming a spent total on the same report line."""
-        self.misses += 1
-        said = (f"total Workflowy time reached {self.total:g} s during {what}" if self.remaining() <= 0
-                else f"no answer to {what} within {self.seconds:g} s")
-        if self.first is None:
-            self.first = said
-        return WorkflowyUnreachable(f"Workflowy unreachable: {said}", what=what, sent=sent, read_safe=read_safe)
-
-    async def within(self, awaitable, until, what, *, client=None, sent=False, read_safe=True):
-        """``awaitable``'s outcome if it ends by ``until``; else the client's in-flight work is abandoned (its
-        ``_abandon``: what cancelling cannot stop, such as a socket read on a thread), the work is cancelled, and
-        WorkflowyUnreachable is raised. An outcome of its own (its own timeout included) is the caller's to classify."""
-        remaining = min(until - self.clock(), self.remaining())
-        if remaining <= 0:
-            if asyncio.iscoroutine(awaitable):
-                awaitable.close()
-            raise self.expire(what, sent=sent, read_safe=read_safe)
-        task = asyncio.ensure_future(awaitable)
-        try:
-            with self._timed():
-                done, _ = await asyncio.wait({task}, timeout=remaining)
-        except BaseException:   # the caller's own cancellation: the work goes with it
-            task.cancel()
-            raise
-        if task in done and self.remaining() > 0:
-            return task.result()
-        abandon = getattr(client, "_abandon", None)
-        if abandon is not None:
-            try:
-                await abandon()
-            except Exception:  # noqa: BLE001 — abandoning is best effort; the deadline stands either way
-                pass
-        task.cancel()
-        await asyncio.wait({task}, timeout=CANCEL_GRACE)
-        if task.done() and not task.cancelled():
-            task.exception()   # retrieved: an abandoned call's failure is this deadline's, never logged as unseen
-        raise self.expire(what, sent=sent, read_safe=read_safe)
-
-    async def sleep(self, delay, until, what, *, sent=False, read_safe=True):
-        """A recovery pause, charged to the pass and clamped to both bounds; none left: the call is abandoned."""
-        remaining = min(until - self.clock(), self.remaining())
-        if remaining <= 0:
-            raise self.expire(what, sent=sent, read_safe=read_safe)
-        with self._timed():
-            await _recovery_sleep(min(delay, remaining))
-        if self.clock() >= until or self.remaining() <= 0:
-            raise self.expire(what, sent=sent, read_safe=read_safe)
-
-    # ------------------------------------------------------------------ the Claude host's leg
-
-    def host_remaining(self):
-        """Claude host time left in this pass, including a wait in progress; unrelated work never spends it."""
-        with self._time_lock:
-            spent = self._host_spent + (time.monotonic() - self._host_since if self._host_waiting else 0.0)
-        return float("inf") if self.total is None else max(0.0, self.total - spent)
-
-    @contextmanager
-    def host_timed(self):
-        """Account for the union of Claude host waits (a reconnect's health refresh inside its call counts once)."""
-        with self._time_lock:
-            if not self._host_waiting:
-                self._host_since = time.monotonic()
-            self._host_waiting += 1
-        try:
-            yield
-        finally:
-            with self._time_lock:
-                self._host_waiting -= 1
-                if not self._host_waiting:
-                    self._host_spent += time.monotonic() - self._host_since
-                    self._host_since = None
-
-    def host_mark(self):
-        return self.host_misses + self.host_cuts
-
-    def host_missed_since(self, mark):
-        return self.host_misses + self.host_cuts > (mark or 0)
-
-    def host_cut(self):
-        """A readiness watch of this pass (``oc_claude.wait_ready``) ran to its budget: nothing was sent, and the step
-        that made it reads ``host_missed_since`` and goes again next pass. Never a trip: the host answered."""
-        self.host_cuts += 1
-
-    def host_begin(self, what):
-        """One Claude host call's end, on ``time.monotonic()``: at most ``host_seconds`` from now and the leg's total
-        left. A tripped or spent leg refuses at once (``ClaudeHostUnreachable``), touching no host."""
-        if self.host_first is not None:
-            self.host_misses += 1
-            raise ClaudeHostUnreachable(f"Claude host unreachable this pass ({self.host_first}): {what} not made",
-                                        what=what)
-        left = self.host_remaining()
-        if left <= 0:
-            raise self.host_expire(what)
-        return time.monotonic() + min(self.host_seconds, left)
-
-    def host_expire(self, what, *, total=None):
-        """Trip the host leg (its first miss names the cause, a spent total or a call with no answer) → the error.
-        ``total``: whether the call's window was the leg's total left (None: read from the ledger now)."""
-        self.host_misses += 1
-        spent = self.host_remaining() <= 0 if total is None else total
-        said = (f"total Claude host time reached {self.total:g} s during {what}" if spent
-                else f"no answer to {what} within {self.host_seconds:g} s")
-        if self.host_first is None:
-            self.host_first = said
-        return ClaudeHostUnreachable(f"Claude host unreachable: {said}", what=what)
-
-
-_pass_deadline = None   # the open pass's deadline: process-wide, so a reader on another thread (run_bounded) has it too
-
-
-# @beacon[
-#   id=workflowy-invocation@pass_deadline,
-#   slice_labels=opc-basic,opc-engine,
-#   kind=ast,
-#   comment=Opens one keeper pass's PassDeadline for this process (the keeper's run_pass only); clients made inside carry it, and the previous one is restored on exit.,
-# ]
-@contextmanager
-def pass_deadline(deadline):
-    """Open ``deadline`` (a PassDeadline) for the clients made inside; the previous one is restored on exit."""
-    global _pass_deadline
-    previous, _pass_deadline = _pass_deadline, deadline
-    try:
-        yield deadline
-    finally:
-        _pass_deadline = previous
-
-
-def current_pass_deadline():
-    return _pass_deadline
-
-
-def pass_mark():
-    """The open pass's miss count now (None outside a pass), for ``missed_since``."""
-    deadline = _pass_deadline
-    return None if deadline is None else deadline.mark()
-
-
-def missed_since(mark):
-    """Whether a daemon call of the open pass was abandoned or refused since ``mark`` (``pass_mark()``)."""
-    deadline = _pass_deadline
-    return deadline is not None and mark is not None and deadline.missed_since(mark)
-
-
-def pass_host_mark():
-    """The open pass's Claude host miss count now (None outside a pass), for ``host_missed_since``."""
-    deadline = _pass_deadline
-    return None if deadline is None else deadline.host_mark()
-
-
-def host_missed_since(mark):
-    """Whether a Claude host call of the open pass was abandoned or refused since ``mark`` (``pass_host_mark()``)."""
-    deadline = _pass_deadline
-    return deadline is not None and mark is not None and deadline.host_missed_since(mark)
-
-
-async def finish(task, seconds):
-    """Await ``task`` at most ``seconds``; then cancel it until it stops, briefly each time (a pass's teardown only)."""
-    await asyncio.wait({task}, timeout=max(0.0, seconds))
-    for _ in range(10):
-        if task.done():
-            break
-        task.cancel()
-        await asyncio.wait({task}, timeout=CANCEL_GRACE / 4)
-    if task.done() and not task.cancelled():
-        task.exception()
-
-
 class ObservationBudgetExpired(Exception):
     """The observer may add no recovery work; this says nothing about execution."""
 
@@ -737,51 +454,43 @@ def _stream_ended(exc):
 
 
 def _report_lost_reply(client, family, verb, params, attempt, sent_at, exc):
-    """Tell the client's optional ``on_lost_reply`` observer that this call's reply was lost and it will be re-sent:
-    {call, handle, attempt (the send that was lost, 1-based), sentAt, lostAt, error}. Visibility only (Dan's headless
-    rule: silence is logged, never acted on): it never changes the retry, and an observer's own failure is ignored."""
+    """Tell the client's optional ``on_lost_reply`` observer that this call's reply was lost and will be re-sent:
+    {call, handle, attempt (the send that was lost, 1-based), sentAt, lostAt, error}. Visibility only: returns None
+    when recorded (or no observer is set), or ``'lost_reply_unrecorded: <error>'`` when the observer raises."""
     observer = getattr(client, "on_lost_reply", None)
     if not callable(observer):
-        return
+        return None
     handle = next((params[key] for key in ("root_handle", "node_handle", "dock_handle", "parent_handle")
                    if isinstance(params, dict) and isinstance(params.get(key), str)), None)
     try:
         observer({"call": f"{family} {verb}", "handle": handle, "attempt": attempt, "sentAt": sent_at,
                   "lostAt": time.time(), "error": str(exc)[:300]})
-    except Exception:  # noqa: BLE001 — a record that cannot be written never stops the call
-        pass
+    except Exception as err:  # noqa: BLE001 — return observer failure in the call's result instead of swallowing
+        return f"lost_reply_unrecorded: {type(err).__name__}: {err}"
+    return None
 
 
 # @beacon[
 #   id=workflowy-invocation@connect_with_retry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Retry adapter initialization with inherited absolute observer checks and clamped recovery sleeps; default unbounded and existing in-flight socket/framing ownership unchanged. A client carrying a keeper pass's PassDeadline is bounded by it: refused at once while the pass is tripped, else its handshakes, waits and retries end by `until` (a call's own window inside its recovery) with WorkflowyUnreachable.,
+#   comment=Retry adapter initialization with inherited absolute observer checks and recovery sleeps; unbounded by default with no keeper-pass deadline.,
 # ]
-async def connect_with_retry(open_once, *, client=None, until=None):
-    """Retry initialization within the inherited observer budget, unbounded otherwise. ``client``: the adapter, whose
-    keeper-pass deadline (``_deadline``) bounds the handshake and its retries (``until``: the calling call's window)."""
-    deadline = getattr(client, "_deadline", None)
-    if deadline is not None and until is None:
-        until = deadline.begin("the daemon's handshake")
+async def connect_with_retry(open_once, *, client=None):
+    """Retry initialization within the inherited observer budget, unbounded otherwise."""
     delay = 1
     while True:
         check_observation_budget()
         try:
-            if deadline is None:
-                return await open_once()
-            return await deadline.within(open_once(), until, "the daemon's handshake", client=client)
-        except (ObservationBudgetExpired, WorkflowyUnreachable):
+            return await open_once()
+        except ObservationBudgetExpired:
             raise
         except Exception as exc:
             if not (not_sent(exc) or transport_loss(exc)):
                 raise
             # Initialize carries no semantic work. Keep the adapters' existing
-            # socket budgets; these waits add no execution deadline or refusal.
-            if deadline is None:
-                await _recovery_sleep(delay)
-            else:
-                await deadline.sleep(delay, until, "the daemon's handshake")
+            # socket ownership; these waits add no execution deadline or refusal.
+            await _recovery_sleep(delay)
             delay = min(delay * 2, 30)
 
 
@@ -789,18 +498,17 @@ async def connect_with_retry(open_once, *, client=None, until=None):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Both adapters keep one validated canonical nxi1-UUIDv4 key (caller-supplied keys fail before the wire via validate_invocation_id) and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. A client carrying a keeper pass's PassDeadline is the one exception to in-flight work: refused at once while the pass is tripped, else the whole call (waits, sends, pauses, reconnects) ends by its window with WorkflowyUnreachable, outcome unknown when a write may have been sent. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer (call, handle, attempt, sent and lost times), visibility only, the retry unchanged.,
+#   comment=Both adapters keep one validated canonical nxi1-UUIDv4 key (caller-supplied keys fail before the wire via validate_invocation_id) and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer, surfacing any observer error as lost_reply_unrecorded in the call's result.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
     """One key across session rejection/loss; bound added recovery, never framing.
 
     A rejection describes only its current attempt; it cannot clear an earlier
     possible send or turn sticky recover intent back into invoke. A reply too
-    large to read raises ReplyTooLarge instead of reconnecting forever. A client
-    made inside a keeper pass (its ``_deadline``) is bounded whole by the pass's
-    deadline instead: WorkflowyUnreachable, never an answer. A lost reply that
-    will be re-sent is reported to the client's ``on_lost_reply`` observer, if it
-    has one (_report_lost_reply), and the retry goes on exactly as before.
+    large to read raises ReplyTooLarge instead of reconnecting forever. A lost
+    reply that will be re-sent is reported to the client's ``on_lost_reply``
+    observer, if it has one (_report_lost_reply), and any observer error is
+    returned in the call's result as ``lost_reply_unrecorded: <error>``.
     """
     key = validate_invocation_id(invocation_id) if invocation_id is not None else mint_invocation_id()
     params = deepcopy(params)  # bind the invocation before any await or caller mutation
@@ -808,30 +516,20 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
     client.last_result = None
     intent, delay, ended, attempts, sent_at = "invoke", 1, 0, 0, None
     read_safe = verb in READ_SAFE.get(family, set())
-    deadline, what, sent = getattr(client, "_deadline", None), f"{family} {verb}", False
-    until = deadline.begin(what) if deadline is not None else None
+    lost_reply_warnings: list[str] = []
 
-    async def pause(seconds):
-        if deadline is None:
-            await _recovery_sleep(seconds)
-        else:
-            await deadline.sleep(seconds, until, what, sent=sent, read_safe=read_safe)
-
-    async def reopen(generation):
-        if deadline is None:
-            return await client._reopen(generation)
-        try:
-            await client._reopen(generation, until=until)
-        except WorkflowyUnreachable as lost:   # this call's words: a write sent before the reconnect may still land
-            raise WorkflowyUnreachable(str(lost), what=what, sent=sent, read_safe=read_safe) from None
+    def _finalize(result):
+        if lost_reply_warnings and isinstance(result, dict):
+            result = dict(result)
+            result["lost_reply_unrecorded"] = (
+                lost_reply_warnings[0] if len(lost_reply_warnings) == 1 else "; ".join(lost_reply_warnings)
+            )
+        client.last_result = result
+        return result
 
     while True:
         check_observation_budget()
-        if deadline is None:
-            await client._wait_connected()
-        else:
-            await deadline.within(client._wait_connected(), until, what, client=client, sent=sent,
-                                  read_safe=read_safe)
+        await client._wait_connected()
         check_observation_budget()
         generation = client._session_generation
         keyed = client._invocation_capable
@@ -839,11 +537,8 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
             raise OutcomeUnknown(key, "The reply was lost and this daemon cannot recover invocation receipts; read back before retry.")
         attempts, sent_at = attempts + 1, time.time()
         try:
-            send = client._send_tool(family, arguments(verb, params, key if keyed else None, intent))
-            if deadline is not None:   # no answer by the window: abandoned, and sent as far as anyone knows
-                send = deadline.within(send, until, what, client=client, sent=True, read_safe=read_safe)
-            result = as_dict(await send)
-        except (ObservationBudgetExpired, WorkflowyUnreachable):
+            result = as_dict(await client._send_tool(family, arguments(verb, params, key if keyed else None, intent)))
+        except ObservationBudgetExpired:
             raise
         except Exception as exc:
             # Resource/prompt-style errors can also arrive from an MCP peer.
@@ -862,23 +557,23 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
                         "clients' SSE event limit; use the stdlib client (oc_common.WorkflowyHTTP) or a smaller read"
                         + ("" if read_safe else ". The call's outcome is unknown: read back before retry")) from exc
                 if not not_sent(exc):
-                    sent = True
                     if keyed:
                         intent = "recover"
                     elif not read_safe:
                         raise OutcomeUnknown(key, f"Workflowy reply lost ({exc}); read back before retry, not blindly resend.") from exc
-                    _report_lost_reply(client, family, verb, params, attempts, sent_at, exc)
-                await pause(delay)
+                    unrecorded = _report_lost_reply(client, family, verb, params, attempts, sent_at, exc)
+                    if unrecorded is not None:
+                        lost_reply_warnings.append(unrecorded)
+                await _recovery_sleep(delay)
                 delay = min(delay * 2, 30)
                 check_observation_budget()
-                await reopen(generation)
+                await client._reopen(generation)
                 continue
             else:
                 raise
         error = tool_error(result)
         if error.get("code") in {"upstream_outcome_unknown", "invocation_key_conflict"}:
-            client.last_result = result
-            return result
+            return _finalize(result)
         if keyed and "_nexus" in forbidden_parameters(result):
             client._invocation_capable = False
             # A refusal of a recovery says nothing about the original execution.
@@ -886,9 +581,8 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
                 raise OutcomeUnknown(key, "This daemon refuses receipt recovery; the original call remains unknown. Read back before retry.")
             continue
         if error.get("outcome") == "not_sent" and error.get("retryable") is True:
-            await pause(float(error.get("retry_after") or delay))
+            await _recovery_sleep(float(error.get("retry_after") or delay))
             check_observation_budget()
-            await reopen(generation)
+            await client._reopen(generation)
             continue
-        client.last_result = result
-        return result
+        return _finalize(result)

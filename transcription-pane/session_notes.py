@@ -2,14 +2,13 @@
 
 SessionNotes writes `mark_notes(subject_kind='session')` through MarkStore and never touches
 `SessionPins.set`/`_write`, never creates a `kind='star'` row, and keeps no Library note file or
-`app-marks/recovery/` folder: exact versions are `mark_history`. Reads answer from the process `AppRoomHub`'s
-RAM projection of the session-notes document.
+`app-marks/recovery/` folder: exact versions are `mark_history`. Every read is one request-scoped `MarkStore`
+read and every save one mark transaction.
 """
 from __future__ import annotations
 
 import time
 
-import hub_mark_projection
 import mark_document
 import note_saves
 from oc_pins import SessionPins
@@ -21,7 +20,7 @@ NOTE_LIMIT = note_saves.NOTE_LIMIT
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with their C8 versions in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Reads and the revisioned snapshot answer from the AppRoomHub's frozen RAM snapshot, saves write through MarkStore and wake the Hub, and no Library notes file or recovery folder is touched.,
+#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with versioned history in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry, _native parses both engine-free and engine-prefixed wire keys via engine.mark.addresses, and set_note returns the saved entry by normalized wire key. Every read and the revisioned snapshot open one request-scoped MarkStore.reader() read of the store's own session notes and its revision counter, saves write through one MarkStore.open() mark transaction, and no Library notes file or recovery folder is touched.,
 # ]
 class SessionNotes:
     """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""
@@ -42,9 +41,10 @@ class SessionNotes:
 
     @classmethod
     def _native(cls, key):
-        """The prefixed session id a wire session key names (cc-…, agy-…, ses_…)."""
+        """The canonical prefixed session id a wire session key names (cc-…, agy-…, ses_…)."""
         cls._check_key(key)
-        return key[len('session:'):].partition(':')[2]
+        from engine.mark.addresses import MarkAddressKind, parse_mark_address, to_canonical
+        return parse_mark_address(to_canonical(key), allowed_kinds=(MarkAddressKind.SESSION,)).session_id
 
     @staticmethod
     def _entry(row):
@@ -55,24 +55,26 @@ class SessionNotes:
         return {to_wire(row.subject): self._entry(row) for row in marks.list_notes('session', include_captured=False) if row.text}
 
     def get(self, key):
-        from engine.mark.addresses import to_wire
         native = self._native(key)
-        entry = hub_mark_projection.mark_snapshot('session-notes')[1].get(to_wire('session:' + native))
-        return dict(entry) if entry is not None else None
+        with mark_document.read_marks() as marks:
+            row = marks.get_note('session', native, include_captured=False)
+        return self._entry(row) if row is not None and row.text else None
 
     def all(self):
-        return hub_mark_projection.mark_snapshot('session-notes')[1]
+        with mark_document.read_marks() as marks:
+            return self._entries(marks)
 
-    def snapshot(self, *, rev=None, uncached=False):
-        """Entries, state and the Hub projection's own revision, as a marks GET needs."""
-        revision, entries, _data = hub_mark_projection.mark_snapshot('session-notes')
-        if not uncached and rev is not None and rev == revision:
-            return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
-        return {'state': 'ok', 'pins': entries, 'path': '', 'detail': '', 'revision': revision}
+    def snapshot(self):
+        """Entries and the store's own session revision, both from one request-scoped read."""
+        with mark_document.read_marks() as marks:
+            return {'pins': self._entries(marks), 'revision': marks.revision(self.rev_kind)}
 
     def set_note(self, key, text):
         """Legacy delegate retaining normalization and the entry-or-None return, through the common C8 saver."""
-        return self.save_note(key, {'note': text})['notes'].get(key)
+        from engine.mark.addresses import to_canonical, to_wire
+        self._check_key(key)
+        wire = to_wire(to_canonical(key))
+        return self.save_note(key, {'note': text})['notes'].get(wire)
 
     def save_note(self, key, payload):
         """Save only this session's note under the C8 rules in one mark transaction; ACK the snapshot."""
@@ -89,4 +91,5 @@ class SessionNotes:
     def note_versions(self, key):
         """This session's exact C8 versions from mark_history; no recovery files."""
         native = self._native(key)
-        return hub_mark_projection.hub().view_note_versions(native, subject_kind='session')
+        with mark_document.read_marks() as marks:
+            return marks.note_versions('session', native)

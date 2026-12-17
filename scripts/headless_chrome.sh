@@ -18,13 +18,11 @@
 #   OC_CHROME_HEADLESS_SHELL    the chrome-headless-shell binary
 #   OC_CHROME_FULL_CHROME       the full chrome binary
 #   OC_CHROME_PLAYWRIGHT_ROOTS  colon-separated Playwright browser roots, then $HOME, then the account's own home
-#   OC_CHROME_TIMEOUT           seconds before the run is killed (default 30; timeout --kill-after=5)
 #   OC_CHROME_TMPROOT           parent of the private tree (default /tmp; a test gives it its own root)
 #
 # A caller's own --user-data-dir keeps its place in the command line, but this wrapper's --user-data-dir="$P/profile"
 # goes last and Chrome takes the last one, so the run is always confined to $P (its profile, XDG homes and every
-# SQLite database inside) and $P is always removed. Exit status is the browser's own (124 = OC_CHROME_TIMEOUT
-# expired, 137 = it had to be SIGKILLed, 130/143 = this wrapper was interrupted).
+# SQLite database inside) and $P is always removed. Exit status is the browser's own (130/143 = interrupted).
 set -euo pipefail
 
 die() { printf 'headless_chrome.sh: %s\n' "$*" >&2; exit 2; }
@@ -77,14 +75,16 @@ find_full_chrome() {
 
 # --full-chrome is this script's own switch, never Chrome's; so is --print-browser, which only reports the choice.
 want_full=0
-headless_flag=0
 print_browser=0
 args=()
 for arg in "$@"; do
   case "$arg" in
     --full-chrome) want_full=1 ;;
     --print-browser) print_browser=1 ;;
-    --headless|--headless=*|--headless-shell) headless_flag=1; args+=("$arg") ;;
+    --headless=false|--headless=0|--headless=off)
+      die "refusing $arg: headless_chrome.sh always runs headless" ;;
+    --headless|--headless=*|--headless-shell)
+      ;; # always forced to --headless=new for full chrome below
     *) args+=("$arg") ;;
   esac
 done
@@ -133,17 +133,13 @@ chrome_processes() {
 }
 
 stop_chrome_children() {
-  # Kill the whole tree and wait for it to be really gone: a dying helper that recreates a profile file after the
-  # delete would otherwise put the tree back, which is exactly how a SIGKILLed browser left one behind before.
-  local round=() pid
-  [ -n "$child" ] && { kill -KILL "$child" 2>/dev/null || true; }
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-    round=()
-    while IFS= read -r pid; do [ -z "$pid" ] || round+=("$pid"); done < <(chrome_processes)
-    [ "${#round[@]}" -eq 0 ] && return 0
-    for pid in "${round[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
-    sleep 0.1
-  done
+  # Signal the child and any matching browser helpers cleanly with SIGTERM (no sleep/SIGKILL polling loop).
+  local pid
+  [ -n "$child" ] && { kill -TERM "$child" 2>/dev/null || true; }
+  while IFS= read -r pid; do
+    [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+  done < <(chrome_processes)
+  [ -n "$child" ] && { wait "$child" 2>/dev/null || true; }
 }
 
 cleanup() {
@@ -151,12 +147,6 @@ cleanup() {
   trap - EXIT INT TERM
   stop_chrome_children
   if [ -e "$P" ]; then
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      rm -rf -- "$P" 2>/dev/null || true
-      [ -e "$P" ] || break
-      sleep 0.1
-      stop_chrome_children
-    done
     rm -rf -- "$P" 2>/dev/null || true
     [ -e "$P" ] && printf 'headless_chrome.sh: could not remove %s\n' "$P" >&2
   fi
@@ -168,12 +158,10 @@ trap 'cleanup 143' TERM
 
 status=0
 # --user-data-dir="$P/profile" comes last on purpose: Chrome takes the last one, so this run is always confined to $P.
-if [ "$wants_headless_shell" -eq 0 ] && [ "$headless_flag" -eq 0 ] && [ "${browser##*/}" != "chrome-headless-shell" ]; then
-  timeout --kill-after=5 "${OC_CHROME_TIMEOUT:-30}" "$browser" --headless=new \
-    "${args[@]}" --user-data-dir="$profile" &
+if [ "${browser##*/}" != "chrome-headless-shell" ]; then
+  "$browser" --headless=new "${args[@]}" --user-data-dir="$profile" &
 else
-  timeout --kill-after=5 "${OC_CHROME_TIMEOUT:-30}" "$browser" \
-    "${args[@]}" --user-data-dir="$profile" &
+  "$browser" "${args[@]}" --user-data-dir="$profile" &
 fi
 child=$!
 wait "$child" || status=$?

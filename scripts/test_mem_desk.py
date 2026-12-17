@@ -51,7 +51,7 @@ def draft():
 
 
 def modes(**extra):
-    return {**deepcopy(records.DEFAULT_MODES), "now_ms": NOW, **extra}
+    return {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}, "fresh_days": 30, "now_ms": NOW, **extra}
 
 
 def test_settled_computes_bar_and_round_trips(db, draft):
@@ -139,7 +139,7 @@ def test_l2_unverified_span_stays_l2_pasted_stays_below(db, draft):
     add_doc(db, ref, 2, "manager", text)
     draft["notes"][0].update(ref=ref, quote=text)
     assert records.evaluate(draft, db, modes()).allowed
-    assert not records.evaluate(draft, db, modes(default={"bar": [1]})).allowed
+    assert not records.evaluate(draft, db, modes(default={"bar": [1], "grill": "auto"})).allowed
     add_doc(db, REF, 1, "pasted", WORDS)
     draft["notes"][0].update(ref=REF, quote=WORDS)
     assert not records.evaluate(draft, db, modes()).allowed
@@ -230,10 +230,20 @@ def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path, monke
     assert len(small) <= 3000 and "✂️ Cut at 3,000 characters: " in small
     assert small.count("[desk:") == small.count("[/desk:")
     assert "answer: tell the Manager" in records.card_text(card)
-    path = tmp_path / "memory"
-    path.mkdir()
-    (path / "desk-modes.yaml").write_text("default: {bar: [1], grill: required}\n")
-    assert records.load_modes(tmp_path)["default"]["bar"] == [1]
+    from engine.desk import schema as desk_schema
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    mode_db = tmp_path / "modes-store.sqlite3"
+    mode_store = Store.open(mode_db, create=True)
+    try:
+        state_schema.ensure(mode_store)
+        desk_schema.ensure(mode_store)
+        with mode_store.write("desk") as tx:
+            tx.execute("INSERT INTO desk_modes VALUES ('default', '[1]', 'required', 'ses_primary', ?)", (NOW,))
+        assert records.load_modes({"engine_store_path": str(mode_db)})["default"]["bar"] == [1]
+    finally:
+        mode_store.close()
 
 
 def test_a_shown_ruling_the_size_of_dr_025_reaches_the_manager_whole():
@@ -283,9 +293,21 @@ def cfg(tmp_path):
     return {"nexus_data": str(repo.path), "state_dir": str(tmp_path / "state"),
         "engine_store_path": str(tmp_path / "desk-store.sqlite3"),
         "index_path": str(tmp_path / "index.sqlite3"), "fresh_days": 30,
-        "workflowy": {"permission_page": "[ap:9CZAZP]", "working_parent": "[ap:U3KYEY]"},
-        "seats": {"desk": {"model": "fake/desk", "effort": "xhigh", "context_target": 0.6},
-                  "proxy": {"model": "fake/proxy", "effort": "high", "context_target": 0.6}}}
+        "workflowy": {"permission_page": "[ap:9CZAZP]", "desk_page": "[ap:DGIFE2]", "working_parent": "[ap:U3KYEY]"},
+        "seats": {"desk": {"model": "openai/gpt-6-sol", "effort": "xhigh", "context_target": 0.6},
+                  "proxy": {"model": "openai/gpt-6-sol", "effort": "high", "context_target": 0.6}}}
+
+
+DESK_ENV = {"OPENCODE_SESSION_ID": "ses_desk"}
+PRIMARY_ENV = {"OPENCODE_SESSION_ID": "ses_primary"}
+DESK_CATALOG = {
+    "models": {
+        "anthropic/claude-opus-5-5": {"family": "claude"},
+        "openai/gpt-6-sol": {"family": "openai"},
+        "deepseek/deepseek-4.1": {"family": "deepseek"},
+    },
+    "rules": {"no_chinese": ["deepseek", "qwen", "glm"]},
+}
 
 
 def caller(category="terminal", run=None):
@@ -296,37 +318,132 @@ def args(*words):
     return oc_desk.build_parser().parse_args(words)
 
 
-def go_live(desk, at=NOW):
-    """The exact live protocol the D-4 flip writes, set by a test's own private store."""
-    with desk.store.write("desk") as tx:
-        tx.execute("INSERT INTO desk_counters VALUES ('cutover_state',1,'live',?)"
-                   " ON CONFLICT(key) DO UPDATE SET value=1, text_value='live', updated_at_ms=excluded.updated_at_ms",
-                   (at,))
+def _insert_desk_message(store, *, key, kind="notice", sender="ses_asker", to="role:desk",
+                         passed_to="ses_desk", passed_seq=1, body="Use the database?", created_at=NOW / 1000):
+    with store.write("state") as tx:
+        cur = tx.execute(
+            """INSERT INTO messages (
+                key, kind, sender, "to", body, record, reply_to, supersedes, carry_of,
+                wake, delivery, created_at, state,
+                passed_to, native_id, generation, claim_pid, claim_start, claim_boot,
+                claims, rang_on, marked_at, passed_at, passed_seq,
+                replied_at, reply_error, refused_at, refused_why, returned_why, body_dropped_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL,
+                'now', 'queue', ?, 'passed',
+                ?, 'nat-1', 1, NULL, NULL, NULL,
+                1, NULL, ?, ?, ?,
+                NULL, NULL, NULL, NULL, NULL, NULL
+            )""",
+            (key, kind, sender, to, body, created_at, passed_to, created_at, created_at, passed_seq),
+        )
+        return int(cur.lastrowid)
 
 
 @pytest.fixture
 def desk(cfg):
-    """A private live Desk store at cfg['engine_store_path']; the CLI opens the same file."""
+    """A private live Desk v4 store at cfg['engine_store_path']; the CLI opens the same file."""
+    from engine import identity
     from engine.desk import Desk
+    from engine.state import VALID_EXTENSION_INTERFACES, cutover, programs as state_programs
+    from engine.store import Store
 
-    opened = Desk.open(cfg["engine_store_path"])
-    go_live(opened)
+    store = Store.open(cfg["engine_store_path"], create=True)
+    exts = identity.load_extension_fillers()
+    required_schemas = {"state", "desk"}
+    for iface in VALID_EXTENSION_INTERFACES:
+        for piece, _hook in exts.hooks_for(iface):
+            required_schemas.update(exts.store_modules_for(piece, iface))
+    for schema_name, ensure_fn in cutover.KEPT_SCHEMA_ENSURERS:
+        if schema_name in required_schemas:
+            ensure_fn(store)
+    with store.write("state") as tx:
+        for sid, role, seat, holds, prog in (
+            ("ses_primary", "manager", "role:primary", 1, None),
+            ("ses_inbox", "inbox", "role:inbox", 1, None),
+            ("ses_desk", "desk", "role:desk", 1, None),
+            ("ses_asker", "conductor", None, 0, None),
+            ("ses_prog_aa", "conductor", "program:[ap:PROGAA]", 1, "[ap:PROGAA]"),
+            ("ses_prog_31", "conductor", "program:[ap:31RYU5]", 1, "[ap:31RYU5]"),
+        ):
+            tx.execute(
+                """INSERT INTO sessions
+                   (id, engine, role, program, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+                   VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0, ?)""",
+                (sid, role, prog, "program" if prog else "freestanding", seat, holds, NOW / 1000),
+            )
+        for prog_id, title in (("[ap:PROGAA]", "Fixture program AA"), ("[ap:31RYU5]", "Fixture program 31")):
+            state_programs.birth(
+                tx,
+                id=prog_id,
+                kind="full",
+                title=title,
+                started_by="ses_primary",
+                excluded_families=[],
+                env=PRIMARY_ENV,
+                now=NOW / 1000,
+            )
+    with store.write("desk") as tx:
+        tx.execute(
+            "INSERT INTO desk_modes (scope, bar_json, grill_mode, set_by, set_at_ms) VALUES (?, ?, ?, ?, ?)",
+            ("default", "[1, 2]", "auto", "ses_primary", NOW),
+        )
+    opened = Desk(store, ensure_schema=False)
+    opened._test_refs = {}
+    opened._test_seq = 0
     yield opened
-    opened.close()
+    store.close()
 
 
-def seed_run(desk, run="DK-20261202-110000", refs=("B1.1",), *, program="[ap:PROGAA]"):
-    items = [{"ref": ref, "program": program, "sender": "Fixture caller", "inbox_n": n,
-              "text": "Use the database?", "at": records.iso(NOW)}
-             for n, ref in enumerate(refs, 1)]
-    desk.create_run(run, "Desk-001", "B1", items, state="running", desk_session="cc-desk-fixture",
-                    now_ms=NOW)
+def seed_run(desk, run="DK-20261202-110000", refs=("B1.1",), *, program="[ap:PROGAA]", kind="notice"):
+    desk._test_seq = getattr(desk, "_test_seq", 0) + 1
+    m1_id = _insert_desk_message(
+        desk.store,
+        key=f"desk-run:{run}",
+        kind="notice",
+        sender="ses_primary",
+        to="ses_desk",
+        passed_to="ses_desk",
+        passed_seq=desk._test_seq,
+        body=f"Desk run {run}",
+    )
+    items = []
+    with desk.store.write("desk") as tx:
+        tx.execute(
+            """INSERT INTO desk_runs
+               (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported)
+               VALUES (?, 'Desk-001', 'ses_desk', 'ses_primary', 'open', ?, ?, 0)""",
+            (run, m1_id, NOW / 1000),
+        )
+    for n, ref in enumerate(refs, 1):
+        desk._test_seq += 1
+        mid = _insert_desk_message(
+            desk.store,
+            key=f"desk-item:{run}:{ref}:{desk._test_seq}",
+            kind=kind,
+            sender="ses_asker",
+            to="role:desk",
+            passed_to="ses_desk",
+            passed_seq=desk._test_seq,
+            body="Use the database?",
+        )
+        with desk.store.write("desk") as tx:
+            tx.execute(
+                """INSERT INTO desk_run_items
+                   (run_id, root_message_id, source_message_id, state, exit)
+                   VALUES (?, ?, ?, 'open', NULL)""",
+                (run, mid, mid),
+            )
+        desk._test_refs[(run, ref)] = mid
+        items.append({"ref": ref, "root_message_id": mid, "program": program, "sender": "Fixture caller",
+                      "inbox_n": n, "text": "Use the database?", "at": records.iso(NOW)})
     return items
 
 
 def seed_ruling(desk, run="DK-20261202-110000", ref="B1.1", outcome="settled", *,
-                title="One database authority", show_dan=False):
-    """One committed ruling through the real Desk transaction, with no evaluation round trip."""
+                title="One database authority", show_dan=False, program="[ap:PROGAA]"):
+    """One committed ruling through the real Desk v4 transaction, with no evaluation round trip."""
+    root_id = desk._test_refs[(run, ref)]
     payload = {"outcome": outcome, "state": "active", "title": title, "question": "Use the database?",
                "ruling": "Use the database state.", "recommend": "Use the database state.",
                "waiting": {"what": "the ruling", "critical": False},
@@ -334,16 +451,28 @@ def seed_ruling(desk, run="DK-20261202-110000", ref="B1.1", outcome="settled", *
                          "real_tradeoff": False, "why": "A bounded reversible decision."},
                "undoable": True, "show_dan": show_dan, "bar": [1, 2], "bar_met": True,
                "notes": [], "rests_on": [], "grill": {"used": False, "rounds": 0},
-               "see_also": ["[ap:PROGAA]"],
-               "item": {"ref": ref, "inbox_n": 1, "program": "[ap:PROGAA]", "from": "Fixture caller"}}
-    delivery = None
+               "see_also": [program], "program_ap": program,
+               "item": {"ref": ref, "root_message_id": root_id, "inbox_n": 1, "program": program,
+                        "from": "Fixture caller"}}
     if outcome in records.TO_PROGRAM:
-        delivery = {"target_address": "program:[ap:PROGAA]", "route_kind": "direct_steer",
-                    "voice_label": "Desk-001", "message_text": "Desk-001 rules, under [ap:9CZAZP]\nDone."}
+        deliver = "to-program"
+        message_text = "Desk-001 rules, under [ap:9CZAZP]\nDone."
     elif outcome == "to-manager":
-        delivery = {"target_address": "role:primary", "voice_label": "Desk-001",
-                    "message_text": "Desk-001 asks, under [ap:9CZAZP]\nQuestion."}
-    ruling, _, _ = desk.commit_ruling(run, ref, payload, delivery=delivery, now_ms=NOW)
+        deliver = "to-manager"
+        message_text = "Desk-001 asks, under [ap:9CZAZP]\nQuestion."
+    else:
+        deliver = "recorded"
+        message_text = None
+    ruling, _, _ = desk.commit_ruling(
+        run,
+        root_id,
+        payload,
+        deliver=deliver,
+        message_text=message_text,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+    )
     return ruling
 
 
@@ -548,22 +677,21 @@ def test_every_run_names_the_desk_page_right_after_the_permission_page(cfg):
     desk_page = json.loads((oc_desk.REPO / "config/memory.json").read_text())["workflowy"]["desk_page"]
     assert desk_page.startswith("[ap:")
     cfg["workflowy"]["desk_page"] = desk_page
-    lines = oc_desk.first_message({"batch": "B1", "items": []}, "DK-1", "Desk-001", "DK-1", cfg, {},
-                                  "cc-fake").splitlines()
+    lines = oc_desk.first_message("DK-1", "Desk-001", "cc-fake", [], cfg, modes(),
+                                  desk_page="Desk instructions.").splitlines()
     assert lines[lines.index("Permission page: [ap:9CZAZP]") + 1].startswith(f"Desk page: {desk_page} ")
 
 
 def test_first_message_carries_the_desk_page_verbatim_or_a_loud_notice(cfg):
-    """Every run gets Dan's standing instructions inside its first message; a page that could not be read says so."""
+    """Every run gets Dan's standing instructions inside its first message; an unreadable page refuses fail-closed."""
     cfg["workflowy"]["desk_page"] = "[ap:DGIFE2]"
     page = "## FIRST, ABOVE EVERYTHING\nveto side channels and brittle algorithms"
-    carried = oc_desk.first_message({"batch": "B1", "items": []}, "DK-1", "Desk-001", "DK-1", cfg, {},
-                                    "cc-fake", desk_page=page)
+    carried = oc_desk.first_message("DK-1", "Desk-001", "cc-fake", [], cfg, modes(), desk_page=page)
     assert page in carried
     assert carried.index(page) < carried.index("Horizon")
-    missing = oc_desk.first_message({"batch": "B1", "items": []}, "DK-1", "Desk-001", "DK-1", cfg, {}, "cc-fake")
-    assert "THE DESK PAGE [ap:DGIFE2] COULD NOT BE CARRIED" in missing
-    assert page not in missing
+    with pytest.raises(oc_desk.DeskError) as exc_info:
+        oc_desk.desk_page_text(cfg, read_desk_page=lambda _handle: "")
+    assert exc_info.value.code == "desk_page_unreadable"
 
 
 def test_conversation_command_is_read_only_and_takes_its_budgets(tmp_path, cfg, capsys):
@@ -602,71 +730,49 @@ def test_formats_csafeloader_keeps_iso_timestamps_as_strings():
 
 # ------------------------------------------------------------------ the live Desk CLI writes only the database (P2)
 
-def test_run_dry_run_writes_nothing(tmp_path, cfg, desk, capsys):
-    item = tmp_path / "item.md"
-    item.write_text("A harmless hand question.")
+def test_run_dry_run_writes_nothing(cfg, desk, capsys, monkeypatch):
+    import oc_client
 
-    def forbidden(*a, **kw):
-        raise AssertionError("dry run must not launch")
+    mid = _insert_desk_message(desk.store, key="dry-run:item:1", body="A harmless hand question.")
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: pytest.fail("dry run must not launch"))
 
-    assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:31RYU5]", "--dry-run"),
-                           cfg, start_seat=forbidden, caller_details=caller()) == 0
+    assert oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{mid}", "--dry-run"),
+        cfg,
+        desk=desk,
+        read_desk_page=lambda _h: "Standing Desk instructions.",
+        conversation=lambda _cfg, _progs: "FEED",
+    ) == 0
     output = capsys.readouterr().out
-    assert "Desk-NNN (dry run)" in output and "DK-… (dry run)" in output
+    assert "DK-dry-run" in output and "Desk-dry-run" in output
     assert not Path(cfg["state_dir"]).exists()
     assert desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0] == 0
 
 
 def test_run_first_message_carries_the_conversation_and_saves_what_the_desk_saw(
-        tmp_path, cfg, desk, capsys, monkeypatch):
-    monkeypatch.setattr(oc_desk, "conversation_feed", lambda cfg, programs: "FEED WORDS")
-    item = tmp_path / "item.md"
-    item.write_text("Should the Desk start in shadow mode?")
-    launches = []
+        cfg, desk, capsys, monkeypatch):
+    import oc_client
 
-    def start(kind, directory, first, **kwargs):
-        launches.append((kind, directory, first("cc-fake"), kwargs))
-        return {"execution_id": "cc-fake"}
+    mid = _insert_desk_message(desk.store, key="run-feed:item:1", body="Should the Desk start in shadow mode?")
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_fake"})
 
-    assert oc_desk.cmd_run(args("run", "--item-file", str(item), "--program", "[ap:31RYU5]", "--json"),
-                           cfg, start_seat=start, caller_details=caller()) == 0
+    assert oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{mid}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: "Standing Desk instructions.",
+        conversation=lambda _cfg, _progs: "FEED WORDS",
+        catalog=DESK_CATALOG,
+        now=NOW / 1000,
+    ) == 0
     run = desk.store.read("SELECT * FROM desk_runs")[0]
-    directory = oc_desk.run_dir(cfg, run["run_id"])
-    assert (directory / "conversation.md").read_text(encoding="utf-8").startswith("FEED WORDS")
-    kind, launched_at, text, kwargs = launches[0]
-    assert kind == "desk" and launched_at == directory
-    assert "FEED WORDS" in text and "Your own id for helper --parent-seat: cc-fake" in text
-    assert kwargs["extra_labels"] == {"run": run["run_id"], "desk": run["desk_label"]}
+    m1 = desk.store.read("SELECT body FROM messages WHERE id = ?", (run["m1_message_id"],))[0]["body"]
+    assert "FEED WORDS" in m1 and "Your own id for helper --parent-seat: ses_desk_fake" in m1
     assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == 1
+    directory = oc_desk.run_dir(cfg, run["run_id"])
     assert not (directory / "run.json").exists() and not (directory / "cards.json").exists()
-
-
-# ------------------------------------------------------------------ D-2 Chain 1 r1 · CLI/store/health regressions (WO-1..WO-6)
-
-
-def _wo_delivery(desk, rid):
-    rows = desk.store.read("SELECT * FROM desk_deliveries WHERE ruling_id=?", (rid,))
-    assert rows, "no delivery row was written"
-    return dict(rows[0])
-
-
-def _wo_state(desk, key):
-    return desk.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?", (key,))[0][0]
-
-
-def _wo_notice(desk, run="DK-20261202-110000"):
-    rows = desk.store.read("SELECT * FROM desk_deliveries WHERE delivery_key=?", ("notice:" + run,))
-    assert rows, "no card notice was written"
-    return dict(rows[0])
-
-
-def _wo_counting_steer(sends):
-    def steer(argv, on_dispatch=None):
-        sends.append(list(argv))
-        if on_dispatch is not None:
-            on_dispatch({"conversation": "cc-target", "backend": "claude", "message_id": "m-wo"})
-        return 0, "delivered"
-    return steer
 
 
 def test_wo4_cmd_cards_excludes_wiped_in_text_and_json(cfg, desk, capsys):
@@ -677,7 +783,8 @@ def test_wo4_cmd_cards_excludes_wiped_in_text_and_json(cfg, desk, capsys):
     for index, (state, command) in enumerate(states, 1):
         rulings[state] = seed_ruling(desk, ref=refs[index], outcome="to-dan")
     for state, command in states:
-        desk.record_fate(rulings[state]["id"], command, actor_kind="manager", now_ms=NOW + 1)
+        desk.record_fate(rulings[state]["id"], command, caller="ses_primary", actor_kind="manager",
+                         env=PRIMARY_ENV, now=(NOW + 1000) / 1000)
 
     assert oc_desk.cmd_cards(args("cards", "--open"), cfg, desk=desk) == 0
     opened = capsys.readouterr().out
@@ -694,315 +801,119 @@ def test_wo4_cmd_cards_excludes_wiped_in_text_and_json(cfg, desk, capsys):
     assert rulings["wiped"]["id"] not in ids
 
 
-# ---------------------------------------------------------------- Track 1C · WO-4/WO-5 proxy collect
+# ---------------------------------------------------------------- Desk v4 Grill Me (--collect via Room.answers_for)
+# Pre-D2 proxy-table / seat_turn / _wait_for_proxy_turn_input tests were retired with Unit 8's deletion of
+# desk_proxy_rounds/desk_proxy_answers and seat_turn; full Grill Me ask/ring/answer coverage also lives in
+# scripts/test_engine_desk_runs.py::test_grill_rounds_ask_and_answers_for.
 
 PROXY_RUN = "DK-20261210-120000"
-PROXY_CC = "cc-00000000-0000-4000-8000-0000000000c2"
-PROXY_SES = "ses_000000000001abcdefghijklmn"
-PROXY_MID = "msg_000000000001abcdefghijklmn"
-PROXY_QUESTION = {"n": 1, "q": "Which source is authoritative?", "recommended": "Use the typed store."}
-PROXY_PROMPT = "The original durable prompt.\nDo not recompose it."
+PROXY_SES = "ses_grill_fixture"
 
 
-def proxy_mailbox(desk):
-    """The live mailbox a writable CLI Desk carries, on this fixture's own engine store."""
-    oc_desk.Mail.ensure(desk.store)
-    with desk.store.write("msg") as tx:
-        tx.execute("INSERT INTO msg_counters(key,value,text_value,updated_at)"
-                   " VALUES ('cutover_state',1,'live',?) ON CONFLICT(key) DO UPDATE SET"
-                   " value=1,text_value='live',updated_at=excluded.updated_at", (NOW,))
-    desk.mail = oc_desk.Mail(desk.store, oc_desk.Seats(desk.store))
-    return desk
+def _seed_grill_session(desk, sid=PROXY_SES):
+    with desk.store.write("state") as tx:
+        tx.execute(
+            """INSERT OR IGNORE INTO sessions
+               (id, engine, role, program, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+               VALUES (?, 'opencode', 'desk-grill', NULL, 'freestanding', NULL, 0, 0, 0, ?)""",
+            (sid, NOW / 1000),
+        )
 
 
-def proxy_claim(desk, run=PROXY_RUN, number=1, *, session=PROXY_SES, mid=PROXY_MID, claimant=None,
-                mail_body=None):
-    from proc_witness import proc_witness
-    return desk.claim_proxy_round(
-        run, number, [PROXY_QUESTION], proxy_session=session, round_input_uuid=mid,
-        claimant=claimant or proc_witness(os.getpid()), first_prompt_text=PROXY_PROMPT,
-        mail_body=mail_body, asked_at_ms=NOW)
+def _send_grill_round(desk, round_num, *, run=PROXY_RUN, sid=PROXY_SES):
+    _seed_grill_session(desk, sid)
+    mail = oc_desk.Mail(desk.store)
+    ask_msg, _ = mail.send(
+        kind="ask",
+        key=f"grill:{run}:{round_num}",
+        to=sid,
+        delivery="queue",
+        body=f"Round {round_num} questions.",
+        env=DESK_ENV,
+        now=(NOW + round_num * 1000) / 1000,
+    )
+    return int(ask_msg["id"])
 
 
-def proxy_collect(cfg, desk, *extra, run=PROXY_RUN, **hooks):
-    from memory import store as memory_store
-    index = memory_store.open_index(cfg["index_path"])
-    try:
-        parsed = oc_desk.build_parser().parse_args(["ask-proxy", "--run", run, *extra])
-        return oc_desk.cmd_ask_proxy(parsed, cfg, desk=desk, db=index, live_turns=lambda *a, **kw: [],
-                                     caller_details=caller(), **hooks)
-    finally:
-        index.close()
+def _answer_grill_round(desk, ask_id, body, *, key, sid=PROXY_SES):
+    mail = oc_desk.Mail(desk.store)
+    ans_msg, _ = mail.send(
+        kind="answer",
+        key=key,
+        reply_to=ask_id,
+        delivery="queue",
+        body=body,
+        env={"OPENCODE_SESSION_ID": sid},
+        now=(NOW + 10_000) / 1000,
+    )
+    return int(ans_msg["id"])
 
 
-def proxy_round_answers(desk, run=PROXY_RUN, number=2):
-    return desk.store.read(
-        "SELECT a.* FROM desk_proxy_answers a JOIN desk_proxy_rounds r ON r.round_id=a.round_id"
-        " WHERE r.run_id=? AND r.round_num=? ORDER BY r.question_num", (run, number))
-
-
-def proxy_first_round(desk, run=PROXY_RUN, *, session=PROXY_SES, mid=PROXY_MID,
-                      receipt="delivered"):
-    proxy_claim(desk, run, session=session, mid=mid)
-    desk.mark_proxy_dispatched(run, 1, proxy_session=session, round_input_uuid=mid,
-                               input_receipt_state=receipt)
-    desk.record_proxy_answers(run, 1, [{"n": 1, "status": "none"}], answered_at_ms=NOW + 1)
-
-
-def proxy_second_round(desk, run=PROXY_RUN, *, session=PROXY_SES, mid="msg_000000000002abcdefghijklmn"):
-    proxy_claim(desk, run, number=2, session=session, mid=mid, mail_body="The exact second round.")
-    return f"desk:proxy:{run}:r2"
-
-
-def test_t1c_wo4_collect_on_a_dispatched_first_round_collects_without_reclaiming(cfg, desk):
+def test_grill_collect_unanswered_round_returns_two(cfg, desk, capsys):
     seed_run(desk, PROXY_RUN)
-    proxy_claim(desk)
-    desk.mark_proxy_dispatched(PROXY_RUN, 1, proxy_session=PROXY_SES, round_input_uuid=PROXY_MID,
-                               input_receipt_state="delivered")
-    calls = []
-
-    def waited(sid, *, max_s, result_text, out=None):
-        calls.append((sid, max_s))
-        result_text.append("```yaml\nanswers: [{n: 1, status: none, leads: []}]\n```")
-        return 0
-
-    assert proxy_collect(cfg, desk, "--collect", "--json", wait=waited) == 0
-    assert calls == [(PROXY_SES, 540)], "An already dispatched first round is collected, not reclaimed"
-    run = dict(desk.store.read("SELECT * FROM desk_runs WHERE run_id=?", (PROXY_RUN,))[0])
-    assert run["proxy_round_completed"] == 1
-    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE run_id=?", (PROXY_RUN,))[0][
-        "state"] == "answered"
-    assert [row["answer_text"] for row in proxy_round_answers(desk, number=1)] == [""]
+    ask_id = _send_grill_round(desk, 1)
+    rc = oc_desk.cmd_ask_proxy(
+        args("ask-proxy", "--run", PROXY_RUN, "--collect", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+    )
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["answered"] is False and payload["ask_message_id"] == ask_id and payload["answers"] == []
 
 
-def test_t1c_wo4_collect_on_a_crashed_claiming_first_round_still_recovers(cfg, desk, monkeypatch):
+def test_grill_collect_round_two_never_collects_stale_round_one(cfg, desk, db, capsys):
     seed_run(desk, PROXY_RUN)
-    claimed = proxy_claim(desk, claimant={"pid": 999999999, "start_ticks": 0, "boot_id": None})
-    assert claimed["state"] == "claiming" and claimed["reclaimed"] is False
-    monkeypatch.setattr(oc_desk, "proxy_first_input_state", lambda *a, **kw: ("input_received", "delivered"))
-    seen = []
+    ask1 = _send_grill_round(desk, 1)
+    _answer_grill_round(
+        desk,
+        ask1,
+        "```yaml\nanswers: [{n: 1, status: answered, answer: 'STALE ROUND ONE', quote: '" + WORDS + "', ref: '" + REF + "'}]\n```",
+        key=f"grill-ans:{PROXY_RUN}:1",
+    )
+    ask2 = _send_grill_round(desk, 2)
+    round_dir = oc_desk.run_dir(cfg, PROXY_RUN) / "rounds"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    round2 = {"round": 2, "program": "[ap:PROGAA]", "context": "Round 2", "bar": [1, 2],
+              "questions": [{"n": 1, "q": "Did Dan choose?", "recommended": "Yes."}]}
+    (round_dir / "round-2.yaml").write_text(formats._dump(round2), encoding="utf-8")
 
-    def waited(sid, *, max_s, result_text, out=None):
-        seen.append(dict(desk.store.read("SELECT state, claim_pid FROM desk_proxy_rounds"
-                                         " WHERE run_id=?", (PROXY_RUN,))[0]))
-        result_text.append("```yaml\nanswers: [{n: 1, status: none, leads: []}]\n```")
-        return 0
+    # Round 2 has no answer yet: returns 2 and never surfaces Round 1's stale answer.
+    rc = oc_desk.cmd_ask_proxy(
+        args("ask-proxy", "--run", PROXY_RUN, "--collect", "--json"),
+        cfg,
+        desk=desk,
+        db=db,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+    )
+    assert rc == 2
+    unanswered = json.loads(capsys.readouterr().out)
+    assert unanswered["round"] == 2 and unanswered["answered"] is False and unanswered["ask_message_id"] == ask2
 
-    assert proxy_collect(cfg, desk, "--collect", "--json", wait=waited) == 0
-    assert seen == [{"state": "dispatched", "claim_pid": os.getpid()}]
-    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE run_id=?", (PROXY_RUN,))[0][
-        "state"] == "answered"
-
-
-def test_t1c_wo5_pending_followup_mail_returns_two_and_commits_nothing(cfg, desk, monkeypatch):
-    import oc_seat
-    seed_run(desk, PROXY_RUN)
-    proxy_mailbox(desk)
-    proxy_first_round(desk)
-    key = proxy_second_round(desk)
-    assert dict(desk.store.read("SELECT * FROM msg_messages WHERE key=?", (key,))[0])["state"] == "pending"
-    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
-        "A follow-up with a mail_key must never fall back to a bare wait_any"))
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 2
-    assert proxy_round_answers(desk) == []
-    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE round_num=2")[0]["state"] == "dispatched"
-
-
-@pytest.mark.parametrize("state", ["returned", "held"])
-def test_t1c_wo5_terminal_followup_mail_states_fail_loudly(cfg, desk, monkeypatch, state):
-    import oc_seat
-    seed_run(desk, PROXY_RUN)
-    proxy_mailbox(desk)
-    proxy_first_round(desk)
-    key = proxy_second_round(desk)
-    with desk.store.write("msg") as tx:
-        tx.execute("UPDATE msg_messages SET state=?, why='fixture' WHERE key=?", (state, key))
-    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
-        "A follow-up with a mail_key must never fall back to a bare wait_any"))
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 3
-    assert proxy_round_answers(desk) == []
-    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE round_num=2")[0]["state"] == "dispatched"
-
-
-def test_t1c_wo5_delivered_followup_without_its_turn_never_collects_the_stale_round(cfg, desk, monkeypatch):
-    import oc_client
-    import oc_seat
-    import seat_turn
-    from types import SimpleNamespace
-    seed_run(desk, PROXY_RUN)
-    proxy_mailbox(desk)
-    proxy_first_round(desk)
-    key = proxy_second_round(desk)
-    with desk.store.write("msg") as tx:
-        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='msg_round2',"
-                   " delivered_at=? WHERE key=?", (NOW, key))
-    stale = {"id": "msg_a1", "type": "assistant", "content": [{"type": "text", "text": (
-        "```yaml\nanswers: [{n: 1, status: answered, answer: 'STALE ROUND ONE', leads: []}]\n```")}]}
-    fresh = {"id": "msg_a2", "type": "assistant", "content": [{"type": "text", "text": (
-        "```yaml\nanswers: [{n: 1, status: answered, answer: 'FRESH ROUND TWO', leads: []}]\n```")}]}
-    history = [{"id": "msg_u1", "type": "user", "text": "round one"}, stale,
-               {"id": "msg_round2", "type": "user", "text": "round two"}, fresh,
-               {"type": "idle", "outcome": "succeeded"}]
-    monkeypatch.setattr(seat_turn, "turn_end", lambda sid, **kw: SimpleNamespace(phase="done"))
-    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
-        "A follow-up with a mail_key must never fall back to a bare wait_any"))
-    # Delivered in the mailbox but its own turn is not in the history yet: no stale Round 1 words.
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid, *a, **kw: history[:2])
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 2
-    assert proxy_round_answers(desk) == []
-    # The promoted turn appears: only its reply is recorded.
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid, *a, **kw: history)
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 0
-    stored = [row["answer_text"] for row in proxy_round_answers(desk)]
-    assert stored == ["FRESH ROUND TWO"] and "STALE ROUND ONE" not in " ".join(stored)
-    run = dict(desk.store.read("SELECT * FROM desk_runs WHERE run_id=?", (PROXY_RUN,))[0])
-    assert run["proxy_round_completed"] == 2
-
-
-def test_t1c_wo5_claude_followup_waits_for_its_own_receipt(cfg, desk, monkeypatch):
-    import oc_claude
-    run = PROXY_RUN + "-claude"
-    seed_run(desk, run)
-    proxy_mailbox(desk)
-    proxy_first_round(desk, run, session=PROXY_CC, mid="00000000-0000-4000-8000-0000000000c2",
-                      receipt="accepted")
-    key = proxy_second_round(desk, run, session=PROXY_CC, mid="mid-round-2")
-    with desk.store.write("msg") as tx:
-        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='mid-r2' WHERE key=?", (key,))
-
-    class Host:
-        completed = False
-        calls = []
-
-        def call(self, verb, **kwargs):
-            assert verb == "receipt"
-            self.calls.append(dict(kwargs))
-            return {"message_uuid": kwargs["message_uuid"], "completed": self.completed,
-                    "results": [{"origin": "user", "result": (
-                        "```yaml\nanswers: [{n: 1, status: answered, "
-                        "answer: 'FRESH CLAUDE ROUND TWO', leads: []}]\n```")}]}
-
-    host = Host()
-    monkeypatch.setattr(oc_claude, "connect", lambda *a, **kw: host)
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0", run=run) == 2
-    assert host.calls[0] == {"execution_id": PROXY_CC, "message_uuid": "mid-r2", "wait": False}
-    assert proxy_round_answers(desk, run) == []
-    host.completed = True
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0", run=run) == 0
-    assert [row["answer_text"] for row in proxy_round_answers(desk, run)] == ["FRESH CLAUDE ROUND TWO"]
-
-
-@pytest.mark.parametrize("phase,input_id", [
-    ("done", "msg_u1"), ("done", "msg_round2"), ("attention", "msg_u1"),
-])
-def test_c2_wo1_collect_round_two_waits_for_its_idle_not_a_cached_card(
-        cfg, desk, monkeypatch, phase, input_id):
-    import oc_client
-    import seat_turn
-    seed_run(desk, PROXY_RUN)
-    proxy_mailbox(desk)
-    proxy_first_round(desk)
-    key = proxy_second_round(desk)
-    with desk.store.write("msg") as tx:
-        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='msg_round2'"
-                   " WHERE key=?", (key,))
-    history = [
-        {"id": "msg_u1", "type": "user", "text": "round one"},
-        {"id": "msg_a1", "type": "assistant", "content": [{"type": "text", "text": (
-            "```yaml\nanswers: [{n: 1, status: answered, answer: 'STALE ROUND ONE', leads: []}]\n```")}]},
-        {"type": "idle", "outcome": "succeeded"},
-        {"id": "msg_round2", "type": "user", "text": "round two"},
-        {"id": "msg_step2", "type": "assistant", "content": [
-            {"type": "text", "text": (
-                "```yaml\nanswers: [{n: 1, status: answered, answer: 'UNFINISHED ROUND TWO', leads: []}]\n```")},
-            {"type": "tool", "name": "read", "state": {"status": "running"}},
-        ]},
-    ]
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: history)
-    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seat_turn.TurnEnd(
-        phase, evidence={"input_id": input_id}))
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 2
-    assert proxy_round_answers(desk) == []
-    assert desk.store.read("SELECT proxy_round_completed FROM desk_runs WHERE run_id=?",
-                           (PROXY_RUN,))[0]["proxy_round_completed"] == 1
-
-
-@pytest.mark.parametrize("active", [None, {}])
-@pytest.mark.parametrize("later_turn", [False, True])
-def test_c2_wo1_unknown_card_and_empty_active_never_complete_an_open_input(
-        monkeypatch, active, later_turn):
-    import oc_client
-    import seat_turn
-    history = [
-        {"id": "msg_round2", "type": "user", "text": "round two"},
-        {"id": "msg_step2", "type": "assistant", "content": [{"type": "text", "text": "Still working."}]},
-    ]
-    if later_turn:
-        history.extend([
-            {"id": "msg_u3", "type": "user", "text": "round three"},
-            {"id": "msg_a3", "type": "assistant", "content": [{"type": "text", "text": "Later reply."}]},
-            {"type": "idle", "outcome": "succeeded"},
-        ])
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: history)
-    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seat_turn.TurnEnd("unknown"))
-    monkeypatch.setattr(oc_client, "oc_get", lambda path: active)
-    result = []
-    assert oc_desk._wait_for_proxy_turn_input(
-        PROXY_SES, "msg_round2", deadline=time.monotonic(), result_text=result) == 2
-    assert result == []
-
-
-@pytest.mark.parametrize("outcome,has_assistant,expected", [
-    ("succeeded", True, 0), ("failed", True, 4), ("interrupted", True, 4),
-    ("succeeded", False, 4), ("unknown", True, 2),
-])
-def test_c2_wo1_closing_idle_controls_only_round_two_answers(
-        cfg, desk, monkeypatch, outcome, has_assistant, expected):
-    import oc_backend
-    import oc_client
-    import seat_turn
-    seed_run(desk, PROXY_RUN)
-    proxy_mailbox(desk)
-    proxy_first_round(desk)
-    key = proxy_second_round(desk)
-    with desk.store.write("msg") as tx:
-        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='msg_round2'"
-                   " WHERE key=?", (key,))
-    history = [
-        {"id": "msg_u1", "type": "user", "text": "round one"},
-        {"id": "msg_a1", "type": "assistant", "content": [{"type": "text", "text": "STALE ROUND ONE"}]},
-        {"type": "idle", "outcome": "succeeded"},
-        {"id": "msg_round2", "type": "user", "text": "round two"},
-    ]
-    final = "```yaml\nanswers: [{n: 1, status: answered, answer: 'FRESH ROUND TWO', leads: []}]\n```"
-    if has_assistant:
-        history.extend([
-            {"id": "msg_a2", "type": "assistant", "content": [{"type": "text", "text": final}]},
-            {"id": "msg_empty2", "type": "assistant", "content": []},
-        ])
-    idle = {"type": "idle", "outcome": outcome}
-    if outcome in ("failed", "interrupted"):
-        idle["error"] = {"message": "The second turn failed or was interrupted."}
-    history.extend([
-        idle,
-        {"id": "msg_u3", "type": "user", "text": "round three"},
-        {"id": "msg_a3", "type": "assistant", "content": [],
-         "error": {"message": "An unrelated later turn failed."}},
-        {"type": "idle", "outcome": "failed"},
-    ])
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: history)
-    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seat_turn.TurnEnd(
-        "done", evidence={"input_id": "msg_u1"}))
-    result = []
-    rc = oc_desk._wait_for_proxy_turn_input(
-        PROXY_SES, "msg_round2", deadline=time.monotonic(), result_text=result)
-    assert rc == expected
-    assert result == ([final] if expected == 0 else [])
-    # The CLI preserves its existing non-timeout wait failure mapping to exit 1.
-    cli_expected = 1 if expected == oc_backend.EXIT_ATTENTION else expected
-    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == cli_expected
-    assert [row["answer_text"] for row in proxy_round_answers(desk)] == (
-        ["FRESH ROUND TWO"] if expected == 0 else [])
-    assert [row["answer_text"] for row in proxy_round_answers(desk, number=1)] == [""]
-    assert desk.store.read("SELECT proxy_round_completed FROM desk_runs WHERE run_id=?",
-                           (PROXY_RUN,))[0]["proxy_round_completed"] == (2 if expected == 0 else 1)
+    # Once Round 2's answer arrives, only Round 2's verified reply is collected.
+    _answer_grill_round(
+        desk,
+        ask2,
+        "```yaml\nanswers: [{n: 1, status: answered, answer: 'FRESH ROUND TWO', quote: '" + WORDS + "', ref: '" + REF + "'}]\n```",
+        key=f"grill-ans:{PROXY_RUN}:2",
+    )
+    rc = oc_desk.cmd_ask_proxy(
+        args("ask-proxy", "--run", PROXY_RUN, "--collect", "--json"),
+        cfg,
+        desk=desk,
+        db=db,
+        caller="ses_desk",
+        env=DESK_ENV,
+        now=NOW / 1000,
+    )
+    assert rc == 0
+    collected = json.loads(capsys.readouterr().out)
+    assert collected["round"] == 2 and collected["answered"] is True
+    assert "FRESH ROUND TWO" in collected["view"] and "STALE ROUND ONE" not in collected["view"]
+    assert collected["answers"][0]["verified"] is True
+    assert collected["grill"] == {"used": True, "proxy_session": PROXY_SES, "rounds": 2}

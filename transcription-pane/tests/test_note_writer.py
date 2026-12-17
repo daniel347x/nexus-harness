@@ -1,643 +1,1103 @@
-"""Claude writes the note (note_writer.py, POST /api/note-writer): the sealed call with an inert CLI.
+"""The note writer (POST /api/note-writer): Refine schema, single-signature route, and real U2-P5 -> H6 end-to-end proofs.
 
-The fixture records the sealed arguments, working folder, environment checks and stdin, then plays a reply or failure.
-Fixture native auth status and print mode are separate. Annual custody is recorded only as predicates, never a value.
+Every test runs strictly on private `tmp_path` SQLite stores, real AF_UNIX socketpairs, real
+`oc_seat.dispatch_two_tx`, real `claude_headless.host.Host.launch` / `launch.build_launch`, and
+synthetic Python fake child scripts. Never touches the live Claude host socket, live engine store,
+or a real `claude` CLI process.
 """
-import scratch_settings  # noqa: F401
-import functools
+from __future__ import annotations
+
+import asyncio
 import http.client
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import sys
-import tempfile
 import threading
 import time
+from typing import Any
 import unittest
-from contextlib import contextmanager
-from http.server import ThreadingHTTPServer
-from unittest.mock import patch
+import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-import server  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import rsa
+import jwt
+from jwt.algorithms import RSAAlgorithm
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+PANE = REPO / 'transcription-pane'
+for _p in (str(REPO / 'scripts'), str(PANE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from claude_headless import channels, host as host_mod, launch as launch_mod, wire  # noqa: E402
+from cloudflare_access import AccessVerifier  # noqa: E402
+from engine import identity  # noqa: E402
+from engine.alloc import schema as alloc_schema  # noqa: E402
+from engine.app import schema as app_schema  # noqa: E402
+from engine.desk import schema as desk_schema  # noqa: E402
+from engine.login import fillers as login_fillers, schema as login_schema  # noqa: E402
+from engine.mark import schema as mark_schema  # noqa: E402
+from engine.operations import ensure as operations_ensure  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import schema as state_schema  # noqa: E402
+from engine.store import Store as EngineStore  # noqa: E402
+from engine.supervision import schema as supervision_schema  # noqa: E402
 import note_writer  # noqa: E402
-from claude_headless import accounts, annual_enrollment  # noqa: E402
+import oc_backend  # noqa: E402
+import oc_seat  # noqa: E402
+import server  # noqa: E402
+import workflowy_endpoint  # noqa: E402
 
-FAKE = r'''
-import json, os, subprocess, sys, time
-record = os.environ['FAKE_RECORD']
-mode = os.environ.get('FAKE_MODE', 'ok')
-annual = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')
-expected = 'fixture-' + 'writer-grant'
-if 'auth' in sys.argv and 'status' in sys.argv:
-    with open(record + '.auth', 'a') as out:
-        out.write(json.dumps({'annual': annual == expected, 'stored': annual is None,
-                              'config': os.environ.get('CLAUDE_CONFIG_DIR')}) + '\n')
-    auth = {'loggedIn': True, 'authMethod': 'oauth_token' if annual else 'claude.ai', 'apiProvider': 'firstParty'}
-    if not annual:
-        auth.update(email='fixture@example.invalid', subscriptionType='max')
-    if mode == 'status_wrong':
-        auth.update(email='other@example.invalid')
-    if mode == 'status_absent':
-        auth.pop('email', None); auth.pop('authMethod', None)
-    if mode == 'status_bad_source':
-        auth.update(authMethod='claude.ai')
-    print(json.dumps(auth))
-    sys.exit(0)
-data = sys.stdin.buffer.read().decode('utf-8')
-keep = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE',
-        'CLAUDE_CODE_SESSION_ID', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
-        'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'KEEP_ME')
-facts = {'argv': sys.argv, 'cwd': os.getcwd(), 'env': {k: os.environ.get(k) for k in keep}, 'stdin': data,
-         'annual': annual == expected, 'stored': annual is None,
-         'override': any(k in os.environ for k in ('CLAUDE_CODE_USER_EMAIL', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN')),
-         'pid': os.getpid(), 'pgid': os.getpgid(0)}
-def save():
-    with open(record, 'w') as out:
-        json.dump(facts, out)
-def say(frame):
-    sys.stdout.write(json.dumps(frame) + '\n'); sys.stdout.flush()
-init = {'type': 'system', 'subtype': 'init', 'apiKeySource': 'none', 'tools': [], 'mcp_servers': [], 'model': 'claude-opus-5-5'}
-mode, _, timing = mode.partition(':')
-if mode == 'silent':
-    save(); sys.exit(3)
-if mode == 'apikey':
-    init['apiKeySource'] = 'ANTHROPIC_API_KEY'
-if mode == 'keyoauth':
-    init['apiKeySource'] = 'CLAUDE_CODE_OAUTH_TOKEN'
-if mode == 'keyunknown':
-    init['apiKeySource'] = 'unknown'
-if mode == 'keymissing':
-    init.pop('apiKeySource', None)
-if mode == 'keynull':
-    init['apiKeySource'] = None
-if mode == 'tools':
-    init['tools'] = ['Read']
-if mode == 'mcp':
-    init['mcp_servers'] = [{'name': 'fixture'}]
-if mode == 'wrong_plan':
-    init['account'] = {'subscriptionType': 'pro', 'email': 'other@example.invalid'}
-if mode == 'wrong_source':
-    init['authMethod'] = 'claude.ai'
-if timing == 'hold' or mode in ('hang', 'gone', 'apikey', 'tools', 'mcp'):
-    child = subprocess.Popen(['sleep', '60'])
-    facts['child'] = child.pid
-    save(); say(init)
-    time.sleep(60); sys.exit(0)
-save(); say(init)
-if mode == 'noresult':
-    sys.exit(0)
-if mode == 'error':
-    say({'type': 'result', 'subtype': 'success', 'is_error': True,
-         'result': 'Raw diagnostic: ' + expected + ' fixture@example.invalid'})
-    sys.exit(1)
-reply = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from ' + str(len(data)) + ' characters.'
-if mode == 'echo':
-    reply = expected
-say({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': reply}]}})
-say({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': reply, 'duration_ms': 1234,
-     'usage': {'input_tokens': 10, 'output_tokens': 20, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 5}})
-'''
-ACCOUNT = {'label': 'work', 'config_dir': '/home/someone/.claude-work', 'identity': 'x', 'epoch': 3}
-FIXTURE_TOKEN = 'fixture-' + 'writer-grant'
-FIXTURE_EMAIL = 'fixture@example.invalid'
-SEALED_PRINT_ARGS = [
-    '-p', '--model', 'claude-opus-5-5', '--effort', 'medium', '--system-prompt', 'SYSTEM PROMPT',
-    '--input-format', 'text', '--output-format', 'stream-json', '--verbose',
-    '--no-session-persistence', '--safe-mode', '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
-    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '', '--disable-slash-commands',
-    '--no-chrome', '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
-]
+CLAUDE = 'claude-opus-4-5'
+CLAUDE_46 = 'claude-opus-4-6'
+WRITER_EMAIL = 'writer@example.invalid'
+WRITER_LOGIN = login_fillers.email_identity(WRITER_EMAIL)
+WRITER_SCOPE = 'acct-uuid-c3/org-uuid-c3'
+DEFAULT_ACCOUNT: dict[str, Any] = {
+    'label': 'writer-acct',
+    'config_dir': None,
+    'identity': f'oauth:{WRITER_EMAIL}',
+    'epoch': 1,
+}
+
+_TEAM = 'fixture-team.cloudflareaccess.com'
+_AUD = 'fixture-aud-c3-note-writer'
+_EMAIL = 'dan@example.test'
+_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_KID = 'fixture-kid-c3'
 
 
-def enroll_fixture(root, label, *, annual):
-    """Use the real enrollment record format in a test home with no monthly login."""
-    stack = patch.dict(os.environ, {'HOME': str(root)})
-    stack.start()
-    try:
-        accounts._write(accounts.registry_path(), {'emails': {label: FIXTURE_EMAIL}})
-        accounts._write(accounts.selector_path(), {'label': label, 'config_dir': None, 'epoch': 1})
-        if annual:
-            annual_enrollment._store(label, FIXTURE_TOKEN)
-    except BaseException:
-        stack.stop()
-        raise
-    return stack.stop
+def _access_headers() -> dict[str, str]:
+    now = int(time.time())
+    token = jwt.encode(
+        {'aud': [_AUD], 'iss': 'https://' + _TEAM, 'email': _EMAIL,
+         'iat': now, 'nbf': now, 'exp': now + 600, 'type': 'app', 'sub': 'fixture-user'},
+        _KEY, algorithm='RS256', headers={'kid': _KID},
+    )
+    return {'Cf-Access-Jwt-Assertion': token}
 
 
-def dead(pid, within=3.0):
-    """True once ``pid`` is gone (or only a zombie waiting for its reaper)."""
-    deadline = time.monotonic() + within
-    while time.monotonic() < deadline:
-        try:
-            state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
-        except (FileNotFoundError, ProcessLookupError, IndexError):
-            return True
-        if state == 'Z':
-            return True
-        time.sleep(0.05)
-    return False
+def _access_verifier() -> AccessVerifier:
+    jwks = {'keys': [{**json.loads(RSAAlgorithm.to_jwk(_KEY.public_key())), 'kid': _KID, 'alg': 'RS256', 'use': 'sig'}]}
+    return AccessVerifier(_TEAM, _AUD, _EMAIL, fetch=lambda url: jwks)
 
 
-class Writer(unittest.TestCase):
-    """note_writer.write over the fake CLI."""
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='note-writer-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        # The writer captures enrollment in the parent, not from the fake CLI's environment.
-        home = patch.dict(os.environ, HOME=str(self.root))
-        home.start()
-        self.addCleanup(home.stop)
-        self.cli = self.root / 'claude'
-        self.cli.write_text('#!' + sys.executable + '\n' + FAKE, encoding='utf-8')
-        self.cli.chmod(0o755)
-        self.record = self.root / 'record.json'
-        self.gates, self.selects = [], 0
-
-    @contextmanager
-    def gate(self, shared=False):
-        self.gates.append(shared)
-        yield
-
-    def select(self):
-        self.selects += 1
-        return dict(ACCOUNT)
-
-    def run_writer(self, mode='ok', user='The subject: one message.', **extra):
-        base = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.root), 'FAKE_RECORD': str(self.record),
-                'FAKE_MODE': mode, 'KEEP_ME': 'yes', 'ANTHROPIC_API_KEY': 'sk-must-vanish', 'ANTHROPIC_AUTH_TOKEN': 't',
-                'CLAUDE_CODE_OAUTH_TOKEN': 'o', 'CLAUDE_CONFIG_DIR': '/wrong/folder', 'CLAUDECODE': '1',
-                'CLAUDE_CODE_SESSION_ID': 'parent'}
-        args = dict(cli=str(self.cli), workdir=self.root / 'scratch', select=self.select, gate=self.gate, base_env=base)
-        args.update(extra)
-        return note_writer.write('SYSTEM PROMPT', user, 'claude-opus-5-5', 'medium', **args)
-
-    def facts(self):
-        return json.loads(self.record.read_text())
-
-    def test_the_sealed_argument_vector_the_selected_login_and_the_reply(self):
-        reply = self.run_writer(user='Ünïcode subject ' + 'x' * 200000)
-        facts = self.facts()
-        self.assertEqual(facts['argv'], [str(self.cli), *SEALED_PRINT_ARGS])
-        self.assertFalse(self.record.with_suffix('.json.auth').exists(), 'the unregistered login goes straight to print')
-        self.assertEqual(facts['stdin'], 'Ünïcode subject ' + 'x' * 200000, 'the prompt goes whole on stdin, never argv')
-        self.assertEqual(facts['cwd'], str(self.root / 'scratch'))
-        env = facts['env']
-        self.assertEqual(env['CLAUDE_CONFIG_DIR'], ACCOUNT['config_dir'], 'the login selected for new work')
-        for gone in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID'):
-            self.assertIsNone(env[gone], gone + ' must never reach the CLI')
-        self.assertTrue(facts['stored'])
-        self.assertEqual((env['KEEP_ME'], env['DISABLE_AUTOUPDATER'], env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']), ('yes', '1', '1'))
-        self.assertEqual(facts['pgid'], facts['pid'], 'its own process group, so the whole group can be stopped')
-        self.assertEqual((self.selects, self.gates), (1, [True]), 'one account capture, the switch gate held shared for the spawn')
-        self.assertTrue(reply['text'].startswith('<<<NOTE-BLOCK>>>\nFirst topic.'))
-        self.assertEqual((reply['model'], reply['effort'], reply['account'], reply['durationMs']), ('claude-opus-5-5', 'medium', 'work', 1234))
-        self.assertEqual(reply['route'], {'apiKeySource': 'none', 'tools': 0, 'mcpServers': 0})
-        self.assertEqual(reply['usage']['output_tokens'], 20)
-
-    def test_the_default_login_unsets_the_config_folder(self):
-        self.run_writer(select=lambda: {'label': 'default', 'config_dir': None, 'identity': 'y', 'epoch': 0})
-        self.assertIsNone(self.facts()['env']['CLAUDE_CONFIG_DIR'], 'the default login: CLAUDE_CONFIG_DIR unset, never inherited')
-
-    def test_refine_preserves_the_output_allowance_on_the_same_native_call(self):
-        self.run_writer(output_tokens=128000, user='Exact conversation 😀 and dictated text.')
-        self.assertEqual(self.facts()['env']['CLAUDE_CODE_MAX_OUTPUT_TOKENS'], '128000')
-        self.assertEqual(self.facts()['stdin'], 'Exact conversation 😀 and dictated text.')
-        self.assertEqual(self.selects, 1)
-        for invalid in (True, 0, -1, '8192'):
-            with self.assertRaises(note_writer.WriterError):
-                self.run_writer(output_tokens=invalid)
-        self.assertEqual(self.selects, 1, 'bad allowances never start another call')
-
-    def test_an_api_key_route_is_stopped_and_refused(self):
-        started = time.monotonic()
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('apikey')
-        self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
-        self.assertIn('API key', str(caught.exception))
-        self.assertLess(time.monotonic() - started, 15, 'stopped at the init frame, not after the call')
-        facts = self.facts()
-        self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
-
-    def test_a_missing_or_null_subscription_witness_is_refused_even_after_a_reply(self):
-        for mode in ('keymissing', 'keynull'):
-            with self.subTest(mode=mode):
-                with self.assertRaises(note_writer.WriterError) as caught:
-                    self.run_writer(mode)
-                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
-                self.assertNotIn('NOTE-BLOCK', str(caught.exception), 'the note text is never evidence')
-                self.assertTrue(dead(self.facts()['pid']), 'the finished CLI is gone')
-
-    def test_unknown_or_other_witnesses_are_refused_after_the_reply(self):
-        for mode in ('keyunknown', 'keyoauth'):
-            with self.subTest(mode=mode):
-                with self.assertRaises(note_writer.WriterError) as caught:
-                    self.run_writer(mode)
-                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
-                self.assertNotIn('NOTE-BLOCK', str(caught.exception), 'the note text is never evidence')
-
-    def test_a_nonliteral_witness_in_a_held_init_stops_the_call_and_its_child(self):
-        for mode in ('keymissing', 'keynull', 'keyunknown', 'keyoauth'):
-            with self.subTest(mode=mode):
-                started = time.monotonic()
-                with self.assertRaises(note_writer.WriterError) as caught:
-                    self.run_writer(mode + ':hold', limit=4)
-                self.assertEqual((caught.exception.code, caught.exception.status), (502, 'route'))
-                self.assertLess(time.monotonic() - started, 10, 'refused at the held init, not when the fake wait ends')
-                facts = self.facts()
-                self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
-
-    def test_the_literal_none_witness_returns_the_note_text_exactly(self):
-        user = 'The subject: one message.'
-        reply = self.run_writer('ok', user=user)
-        self.assertEqual(reply['route']['apiKeySource'], 'none', 'the witness the init frame gave')
-        expected = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from %d characters.' % len(user)
-        self.assertEqual(reply['text'], expected)
-
-    def test_tools_or_mcp_in_the_init_frame_are_refused(self):
-        for mode in ('tools', 'mcp'):
-            with self.subTest(mode=mode):
-                with self.assertRaises(note_writer.WriterError) as caught:
-                    self.run_writer(mode)
-                self.assertEqual(caught.exception.status, 'route')
-                self.assertTrue(dead(self.facts()['child']))
-
-    def test_only_the_literal_string_none_is_a_subscription_witness(self):
-        for value in (None, '', False, 0, [], {}, 'NONE', 'None', 'unknown', 'ANTHROPIC_API_KEY'):
-            with self.subTest(value=value):
-                self.assertIsNotNone(note_writer._unsealed({'apiKeySource': value, 'tools': [], 'mcp_servers': []}))
-        self.assertIsNotNone(note_writer._unsealed({'tools': [], 'mcp_servers': []}))
-        self.assertIsNone(note_writer._unsealed({'apiKeySource': 'none', 'tools': [], 'mcp_servers': []}))
-
-    def test_the_time_limit_kills_the_whole_process_group(self):
-        started = time.monotonic()
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('hang', limit=1)
-        self.assertEqual((caught.exception.code, caught.exception.status), (504, 'timeout'))
-        self.assertLess(time.monotonic() - started, 10)
-        facts = self.facts()
-        self.assertTrue(dead(facts['pid']), 'the CLI is stopped')
-        self.assertTrue(dead(facts['child']), 'and every process in its group')
-
-    def test_the_page_going_away_stops_the_call(self):
-        asked = []
-        def gone():
-            asked.append(1)
-            return len(asked) > 2
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('gone', gone=gone)
-        self.assertEqual(caught.exception.status, 'gone')
-        self.assertTrue(dead(self.facts()['child']))
-
-    def test_cli_errors_come_back_in_plain_words(self):
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('error')
-        self.assertEqual((caught.exception.code, caught.exception.status), (502, 'claude'))
-        self.assertEqual(str(caught.exception), 'Claude Code did not complete the call')
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('silent')
-        self.assertIn('without starting the call', str(caught.exception))
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer('noresult')
-        self.assertIn('without a reply', str(caught.exception))
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer(cli=str(self.root / 'missing'))
-        self.assertEqual((caught.exception.code, caught.exception.status), (503, 'cli'))
-
-    def test_an_account_switch_in_progress_refuses_before_any_spawn(self):
-        def switching():
-            raise RuntimeError('Claude account/host transition in progress; retry after it settles')
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer(select=switching)
-        self.assertEqual((caught.exception.code, caught.exception.status), (409, 'switching'))
-        self.assertFalse(self.record.exists(), 'nothing was started')
-
-        @contextmanager
-        def closed_gate(shared=False):
-            raise RuntimeError('Claude account/host transition in progress; retry after it settles')
-            yield
-        with self.assertRaises(note_writer.WriterError) as caught:
-            self.run_writer(gate=closed_gate)
-        self.assertEqual(caught.exception.status, 'switching')
-        self.assertFalse(self.record.exists())
-
-    def test_bad_requests_are_refused_before_the_account_is_read(self):
-        for model, effort, system, user in (('opus', 'medium', 's', 'u'), ('gpt-5', 'medium', 's', 'u'),
-                                            ('claude-opus-5-5', 'ultracode', 's', 'u'), ('claude-opus-5-5', 'low', '', 'u'),
-                                            ('claude-opus-5-5', 'low', 's' * (65 * 1024), 'u'), ('claude-opus-5-5', 'low', 's', '  ')):
-            with self.assertRaises(note_writer.WriterError) as caught:
-                note_writer.write(system, user, model, effort, cli=str(self.cli), select=self.select, gate=self.gate)
-            self.assertEqual(caught.exception.code, 400)
-        self.assertEqual(self.selects, 0)
-
-    def test_fallback_needs_positive_same_account_monthly_max_evidence(self):
-        self.addCleanup(enroll_fixture(self.root, 'work', annual=False))
-        for mode in ('status_wrong', 'status_absent'):
-            with self.subTest(mode=mode):
-                with self.assertRaises(note_writer.WriterError) as caught:
-                    self.run_writer(mode)
-                self.assertEqual(caught.exception.status, 'route')
-                self.assertNotIn(FIXTURE_EMAIL, str(caught.exception))
-                self.assertFalse(self.record.exists(), 'an unverified fallback must not reach print mode')
-        with self.assertLogs('note_writer', level='WARNING') as warning:
-            reply = self.run_writer()
-        self.assertIn('using the verified monthly login', warning.output[0])
-        self.assertNotIn(FIXTURE_EMAIL, warning.output[0])
-        self.assertEqual(reply['account'], 'work')
-        facts = self.facts()
-        self.assertTrue(facts['stored'])
-        self.assertEqual(facts['env']['CLAUDE_CONFIG_DIR'], ACCOUNT['config_dir'])
-        status_facts = [json.loads(line) for line in self.record.with_suffix('.json.auth').read_text().splitlines()]
-        self.assertTrue(all(r['stored'] and r['config'] == ACCOUNT['config_dir'] for r in status_facts))
-
-    def test_exclusive_switch_refuses_actual_admission(self):
-        self.addCleanup(enroll_fixture(self.root, 'work', annual=True))
-        with accounts.transition_lock():
-            with self.assertRaises(note_writer.WriterError) as caught:
-                note_writer.capture_route()
-        self.assertEqual(caught.exception.status, 'switching')
-        self.assertFalse(self.record.exists())
+def _stage_oc_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cfg = tmp_path / 'oc_config.json'
+    cfg.write_text(
+        json.dumps({
+            'claude_max_seats': 50,
+            'claude_quota_seven_day': 0.97,
+            'max_live_manager_forks': 12,
+            'fork_context_limit': 0.9,
+        }),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(login_fillers, 'DEFAULT_OC_CONFIG_PATH', cfg)
+    return cfg
 
 
-class Route(unittest.TestCase):
-    """POST /api/note-writer over an injected writer."""
-
-    def setUp(self):
-        self.calls, self.answer = [], None
-        test = self
-
-        def write(system, user, model, effort, *, gone, **options):
-            test.calls.append((system, user, model, effort, options) if options else (system, user, model, effort))
-            if callable(test.answer):
-                return test.answer(gone)
-            if isinstance(test.answer, Exception):
-                raise test.answer
-            return {'text': '<<<NOTE-BLOCK>>>\nA block.', 'model': model, 'effort': effort, 'account': 'work', 'seconds': 1.5}
-
-        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        self.httpd.note_writer = write
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        self.addCleanup(self.httpd.server_close)
-        self.addCleanup(self.httpd.shutdown)
-
-    def post(self, body, content_type='application/json', origin=None, method='POST', path='/api/note-writer'):
-        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=10)
-        data = json.dumps(body).encode('utf-8') if not isinstance(body, bytes) else body
-        headers = {'Content-Type': content_type, 'Content-Length': str(len(data))}
-        if origin:
-            headers['Origin'] = origin
-        connection.request(method, path, body=data, headers=headers)
-        response = connection.getresponse()
-        reply = json.loads(response.read() or b'null')
-        connection.close()
-        return response.status, reply
-
-    def good(self, **extra):
-        return {'schemaVersion': 1, 'system': 'S', 'user': 'U', 'model': 'claude-opus-5-5', 'effort': 'medium', **extra}
-
-    def test_a_good_request_reaches_the_writer_and_answers_its_reply(self):
-        status, reply = self.post(self.good())
-        self.assertEqual(status, 200)
-        self.assertEqual(reply, {'schemaVersion': 1, 'text': '<<<NOTE-BLOCK>>>\nA block.', 'model': 'claude-opus-5-5',
-                                 'effort': 'medium', 'account': 'work', 'seconds': 1.5})
-        self.assertEqual(self.calls, [('S', 'U', 'claude-opus-5-5', 'medium')])
-
-    def test_refine_uses_the_same_route_with_whole_context_and_optional_output_allowance(self):
-        user = '[USER]\nConversation 😀\n\n<transcription>\nAll the original words\n</transcription>'
-        status, reply = self.post(self.good(user=user, outputTokens=128000))
-        self.assertEqual(status, 200)
-        self.assertEqual(self.calls, [('S', user, 'claude-opus-5-5', 'medium', {'output_tokens': 128000})])
-        for invalid in (True, 0, -1, '8192', None):
-            self.assertEqual(self.post(self.good(outputTokens=invalid))[0], 400)
-        self.assertEqual(len(self.calls), 1)
-
-    def test_refusals(self):
-        self.assertEqual(self.post(self.good(extra='x'))[0], 400)
-        self.assertEqual(self.post({**self.good(), 'schemaVersion': 2})[0], 400)
-        self.assertEqual(self.post({**self.good(), 'user': 5})[0], 400)
-        self.assertEqual(self.post(self.good(), content_type='text/plain')[0], 403)
-        self.assertEqual(self.post(self.good(), origin='http://evil.example')[0], 403)
-        self.assertEqual(self.post(self.good(), method='PUT')[0], 405)
-        self.assertEqual(self.calls, [], 'no refused request reaches the writer')
-        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=10)
-        connection.request('OPTIONS', '/api/note-writer')
-        self.assertEqual(connection.getresponse().status, 403)
-        connection.close()
-
-    def test_a_long_turn_goes_whole_and_past_the_limit_is_a_plain_refusal(self):
-        turn = 'x' * (2 * 1024 * 1024)  # far past a note's 32 KiB crop
-        self.assertEqual(self.post({**self.good(), 'user': turn})[0], 200)
-        self.assertEqual(self.calls[-1][1], turn, 'nothing on this route cuts the text')
-        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=10)
-        connection.putrequest('POST', '/api/note-writer')
-        connection.putheader('Content-Type', 'application/json')
-        connection.putheader('Content-Length', str(note_writer.BODY_LIMIT + 1))
-        connection.endheaders()
-        response = connection.getresponse()
-        self.assertEqual((response.status, json.loads(response.read())['status']), (413, 'body-limit'))
-        connection.close()
-        self.assertEqual(len(self.calls), 1)
-
-    def test_writer_errors_keep_their_code_and_words(self):
-        self.answer = note_writer.WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles')
-        self.assertEqual(self.post(self.good()), (409, {'schemaVersion': 1, 'status': 'switching',
-                                                        'error': 'a Claude account switch is in progress; try again once it settles'}))
-        self.answer = note_writer.WriterError(504, 'timeout', 'Claude did not finish within 300 s; stopped')
-        self.assertEqual(self.post(self.good())[0], 504)
-
-    def test_a_note_being_written_holds_the_guarded_restart(self):
-        self.assertIn('/api/note-writer', server.MUTATION_PATHS)
-        release, inside = threading.Event(), threading.Event()
-
-        def slow(gone):
-            inside.set()
-            release.wait(5)
-            return {'text': 'x'}
-        self.answer = slow
-        worker = threading.Thread(target=self.post, args=(self.good(),), daemon=True)
-        worker.start()
-        self.assertTrue(inside.wait(5))
-        self.assertFalse(server._activity.snapshot()['quiet'], 'start.sh restart waits while a note is being written')
-        release.set()
-        worker.join(5)
-        self.assertTrue(server._activity.snapshot()['quiet'])
-
-    def test_a_page_that_goes_away_is_heard_as_gone(self):
-        heard, inside = threading.Event(), threading.Event()
-
-        def until_gone(gone):
-            inside.set()
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if gone():
-                    heard.set()
-                    raise note_writer.WriterError(499, 'gone', 'the page went away; stopped')
-                time.sleep(0.05)
-            return {'text': 'nobody stopped me'}
-        self.answer = until_gone
-        data = json.dumps(self.good()).encode('utf-8')
-        raw = socket.create_connection(self.httpd.server_address, timeout=5)
-        raw.sendall(b'POST /api/note-writer HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n'
-                    b'Content-Length: %d\r\n\r\n' % (self.httpd.server_address[1], len(data)) + data)
-        self.assertTrue(inside.wait(5))
-        self.assertFalse(heard.is_set(), 'a page still waiting is not gone')
-        raw.close()
-        self.assertTrue(heard.wait(5), 'the closed connection stops the call')
+def _seed_writer_login(store: EngineStore) -> None:
+    with store.write('login') as tx:
+        tx.execute(
+            'INSERT OR REPLACE INTO login_selection '
+            '(engine, label, config_dir, identity, scope, version, selected_at) '
+            "VALUES ('claude', ?, 'default', ?, ?, 1, '2026-12-16T00:00:00Z')",
+            ('writer-acct', WRITER_LOGIN, WRITER_SCOPE),
+        )
 
 
-class RouteThroughWriter(unittest.TestCase):
-    """POST /api/note-writer into the actual note_writer.write, the fake CLI and the login injected beneath it."""
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='note-writer-route-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        home = patch.dict(os.environ, HOME=str(self.root))
-        home.start()
-        self.addCleanup(home.stop)
-        self.cli = self.root / 'claude'
-        self.cli.write_text('#!' + sys.executable + '\n' + FAKE, encoding='utf-8')
-        self.cli.chmod(0o755)
-        self.record = self.root / 'record.json'
-        self.gates, self.selects = [], 0
-
-    @contextmanager
-    def gate(self, shared=False):
-        self.gates.append(shared)
-        yield
-
-    def select(self):
-        self.selects += 1
-        return dict(ACCOUNT)
-
-    def base(self, mode):
-        return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.root), 'FAKE_RECORD': str(self.record),
-                'FAKE_MODE': mode, 'KEEP_ME': 'yes'}
-
-    def serve(self, mode, limit=10, *, production_selection=False):
-        """The pane's own ephemeral server; its note_writer injection calls the actual write with the fake CLI."""
-        httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        httpd.note_writer = functools.partial(note_writer.write, cli=str(self.cli), workdir=self.root / 'scratch',
-                                              gate=self.gate, base_env=self.base(mode), limit=limit,
-                                              **({} if production_selection else {'select': self.select}))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
-        return httpd
-
-    def post(self, httpd, body):
-        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=20)
-        data = json.dumps(body).encode('utf-8')
-        connection.request('POST', '/api/note-writer', body=data,
-                           headers={'Content-Type': 'application/json', 'Content-Length': str(len(data))})
-        response = connection.getresponse()
-        reply = json.loads(response.read() or b'null')
-        connection.close()
-        return response.status, reply
-
-    def good(self, **extra):
-        return {'schemaVersion': 1, 'system': 'S', 'user': 'U', 'model': 'claude-opus-5-5', 'effort': 'medium', **extra}
-
-    def test_the_literal_none_witness_answers_the_note_text_exactly(self):
-        self.addCleanup(enroll_fixture(self.root, 'work', annual=False))
-        httpd = self.serve('ok')
-        self.assertIs(httpd.note_writer.func, note_writer.write, 'the route is served by the actual writer')
-        user = 'The subject: one message.'
-        status, reply = self.post(httpd, self.good(system='SYSTEM PROMPT', user=user))
-        self.assertEqual(status, 200)
-        expected = '<<<NOTE-BLOCK>>>\nFirst topic.\n<<<NOTE-BLOCK>>>\nSecond topic, from %d characters.' % len(user)
-        self.assertEqual(reply['text'], expected)
-        self.assertEqual(reply['route'], {'apiKeySource': 'none', 'tools': 0, 'mcpServers': 0})
-        self.assertEqual((reply['account'], reply['durationMs'], reply['usage']['output_tokens']), ('work', 1234, 20))
-        status_record = json.loads(self.record.with_suffix('.json.auth').read_text())
-        print_record = json.loads(self.record.read_text())
-        self.assertEqual(status_record, {'annual': False, 'stored': True, 'config': ACCOUNT['config_dir']})
-        self.assertEqual(print_record['argv'], [str(self.cli), '--debug-to-stderr', *SEALED_PRINT_ARGS])
-        self.assertEqual(print_record['env']['CLAUDE_CONFIG_DIR'], status_record['config'])
-        self.assertTrue(print_record['stored'])
-        self.assertEqual((self.selects, self.gates), (1, [True, True]),
-                         'one account capture, a shared gate for each of the status and print spawns')
-        self.assertNotIn('status', reply)
-
-    def test_missing_or_null_witnesses_are_refused_with_no_output_text(self):
-        for mode in ('keymissing', 'keynull'):
-            with self.subTest(mode=mode):
-                status, reply = self.post(self.serve(mode), self.good())
-                self.assertEqual(status, 502)
-                self.assertEqual((reply.get('schemaVersion'), reply.get('status')), (1, 'route'))
-                self.assertNotIn('text', reply)
-                self.assertNotIn('NOTE-BLOCK', json.dumps(reply), 'the note text is never passed off as evidence')
-
-    def test_an_api_key_unknown_or_other_witness_is_refused_with_no_output_text(self):
-        for mode in ('apikey', 'keyoauth', 'keyunknown'):
-            with self.subTest(mode=mode):
-                status, reply = self.post(self.serve(mode), self.good())
-                self.assertEqual(status, 502)
-                self.assertEqual((reply.get('schemaVersion'), reply.get('status')), (1, 'route'))
-                self.assertNotIn('text', reply)
-                self.assertNotIn('NOTE-BLOCK', json.dumps(reply), 'the note text is never passed off as evidence')
-
-    def test_a_held_init_with_a_nonliteral_witness_is_refused_and_its_child_stopped(self):
-        started = time.monotonic()
-        status, reply = self.post(self.serve('keymissing:hold', limit=4), self.good())
-        self.assertEqual((status, reply.get('status')), (502, 'route'))
-        self.assertLess(time.monotonic() - started, 10, 'refused at the held init, not when the fake wait ends')
-        facts = json.loads(self.record.read_text())
-        self.assertTrue(dead(facts['pid']) and dead(facts['child']), 'the CLI and its child are gone')
+def _writer_auth_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        'loggedIn': True,
+        'authMethod': 'claude.ai',
+        'apiProvider': 'firstParty',
+        'email': WRITER_EMAIL,
+        'accountId': 'acct-uuid-c3',
+        'subscriptionType': 'max',
+        'loginExpiresAt': None,
+    }
 
 
-    def test_edit_note_uses_the_annual_enrollment_with_no_monthly_login(self):
-        self.addCleanup(enroll_fixture(self.root, 'personal', annual=True))
-        status, reply = self.post(self.serve('ok', production_selection=True), self.good())
-        self.assertEqual(status, 200)
-        self.assertEqual(reply['account'], 'personal')
-        self.assertEqual(reply['route'], {'apiKeySource': 'none', 'tools': 0, 'mcpServers': 0})
-        self.assertIn('First topic.', reply['text'])
-        status_record = json.loads(self.record.with_suffix('.json.auth').read_text())
-        print_record = json.loads(self.record.read_text())
-        self.assertEqual(status_record, {'annual': True, 'stored': False, 'config': None})
-        self.assertTrue(print_record['annual'], 'the actual print child receives the captured grant')
-        self.assertIsNone(print_record['env']['CLAUDE_CONFIG_DIR'])
-        self.assertNotIn('CLAUDE_CODE_OAUTH_TOKEN', os.environ, 'the parent never takes the grant')
-        for payload in (reply, print_record, status_record):
-            self.assertNotIn(FIXTURE_TOKEN, json.dumps(payload))
-            self.assertNotIn(FIXTURE_EMAIL, json.dumps(payload))
+def _writer_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        'ok': True,
+        'auth_refused': False,
+        'profile_ok': True,
+        'usage_ok': True,
+        'scope': WRITER_SCOPE,
+        'profile_email': WRITER_EMAIL,
+        'profile_identity': WRITER_LOGIN,
+        'usage': {
+            'seven_day': {'utilization': 0.12},
+            'five_hour': {'utilization': 0.08},
+        },
+        'profile_error': None,
+        'usage_error': None,
+    }
 
-    def test_annual_print_and_status_contradictions_never_return_a_note(self):
-        self.addCleanup(enroll_fixture(self.root, 'personal', annual=True))
-        for mode, expected in (('status_bad_source', 'route'), ('status_wrong', 'route'),
-                               ('status_absent', 'route'), ('keymissing', 'route'), ('keyoauth', 'route'),
-                               ('wrong_plan', 'route'), ('wrong_source', 'route'), ('error', 'claude'), ('echo', 'claude')):
-            with self.subTest(mode=mode):
-                self.record.unlink(missing_ok=True)
-                status, reply = self.post(self.serve(mode, production_selection=True), self.good())
-                self.assertEqual((status, reply.get('status')), (502, expected))
-                self.assertNotIn('text', reply)
-                self.assertNotIn(FIXTURE_TOKEN, json.dumps(reply))
-                self.assertNotIn(FIXTURE_EMAIL, json.dumps(reply))
-                self.assertEqual(self.record.exists(), not mode.startswith('status_'))
 
-    def test_disconnect_cancels_the_actual_annual_print_process(self):
-        self.addCleanup(enroll_fixture(self.root, 'personal', annual=True))
-        httpd = self.serve('gone', production_selection=True)
-        data = json.dumps(self.good()).encode('utf-8')
-        with socket.create_connection(httpd.server_address, timeout=5) as raw:
-            raw.sendall(b'POST /api/note-writer HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n'
-                        b'Content-Length: %d\r\n\r\n' % (httpd.server_address[1], len(data)) + data)
-            until = time.monotonic() + 5
-            while time.monotonic() < until:
+def _open_full_engine(tmp_path: Path, name: str = 'engine.sqlite3', *, seed_login: bool = True) -> EngineStore:
+    store = EngineStore.open(tmp_path / name, create=True)
+    state_schema.ensure(store)
+    alloc_schema.ensure(store)
+    supervision_schema.ensure(store)
+    purge_schema.ensure(store)
+    mark_schema.ensure(store)
+    desk_schema.ensure(store)
+    login_schema.ensure(store)
+    app_schema.ensure(store)
+    operations_ensure(store)
+    if seed_login:
+        _seed_writer_login(store)
+    return store
+
+
+def _write_ownership_without_note_writer(tmp_path: Path) -> Path:
+    src = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding='utf-8')
+    needle = ', "note_writer"'
+    assert needle in src
+    dst = tmp_path / 'field_ownership_no_note_writer.toml'
+    dst.write_text(src.replace(needle, '', 1), encoding='utf-8')
+    return dst
+
+
+def _write_fake_writer_cli(
+    tmp_path: Path,
+    *,
+    filename: str = 'fake_claude_writer.py',
+    applied_model: str = CLAUDE_46,
+    account_email: str = WRITER_EMAIL,
+    org_uuid: str = 'org-uuid-c3',
+    assistant_text: str = 'Refined note text.',
+    result_field: str | None = 'Refined note text.',
+    is_error: bool = False,
+    subtype: str = 'success',
+    duration_ms: int = 321,
+    crash_before_result: bool = False,
+    omit_get_settings_model: bool = False,
+    record_file: Path | None = None,
+) -> Path:
+    script = tmp_path / filename
+    script.write_text(
+        'import json, os, sys\n'
+        f'MODEL = {applied_model!r}\n'
+        f'EMAIL = {account_email!r}\n'
+        f'ORG_UUID = {org_uuid!r}\n'
+        f'ASSISTANT_TEXT = {assistant_text!r}\n'
+        f'RESULT_FIELD = {result_field!r}\n'
+        f'IS_ERROR = {is_error!r}\n'
+        f'SUBTYPE = {subtype!r}\n'
+        f'DURATION_MS = {duration_ms!r}\n'
+        f'CRASH_BEFORE_RESULT = {crash_before_result!r}\n'
+        f'OMIT_SETTINGS_MODEL = {omit_get_settings_model!r}\n'
+        f'RECORD_FILE = {str(record_file) if record_file else ""!r}\n'
+        'received = []\n'
+        'def _flush_record():\n'
+        '    if RECORD_FILE:\n'
+        '        with open(RECORD_FILE, "w", encoding="utf-8") as fh:\n'
+        '            json.dump({\n'
+        '                "received": received,\n'
+        '                "max_output_tokens_env": os.environ.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS"),\n'
+        '                "execution_id_env": os.environ.get("CC_CONTEXT_EXECUTION_ID"),\n'
+        '            }, fh)\n'
+        'print(json.dumps({"type": "system", "subtype": "init", "model": MODEL}), flush=True)\n'
+        'for line in sys.stdin:\n'
+        '    line = line.strip()\n'
+        '    if not line:\n'
+        '        continue\n'
+        '    msg = json.loads(line)\n'
+        '    received.append(msg)\n'
+        '    _flush_record()\n'
+        '    if msg.get("type") == "control_request":\n'
+        '        rid = msg["request_id"]\n'
+        '        sub = msg["request"]["subtype"]\n'
+        '        if sub == "initialize":\n'
+        '            body = {"account": {"email": EMAIL}, "stored_login_organization_uuid": ORG_UUID}\n'
+        '            print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body}}), flush=True)\n'
+        '        elif sub == "get_settings":\n'
+        '            applied = {"effort": "high", "apiProvider": "firstParty"} if OMIT_SETTINGS_MODEL else {"model": MODEL, "effort": "high", "apiProvider": "firstParty"}\n'
+        '            body = {"applied": applied, "errors": [], "withheld": False, "served_settings_state": "ok", "sources": [{"source": "flagSettings"}]}\n'
+        '            print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body}}), flush=True)\n'
+        '    elif msg.get("type") == "user":\n'
+        '        if CRASH_BEFORE_RESULT:\n'
+        '            sys.exit(0)\n'
+        '        if ASSISTANT_TEXT:\n'
+        '            print(json.dumps({\n'
+        '                "type": "assistant",\n'
+        '                "message": {\n'
+        '                    "model": MODEL,\n'
+        '                    "content": [{"type": "text", "text": ASSISTANT_TEXT}],\n'
+        '                    "usage": {"input_tokens": 120, "output_tokens": 45},\n'
+        '                },\n'
+        '            }), flush=True)\n'
+        '        res_frame = {\n'
+        '            "type": "result",\n'
+        '            "subtype": SUBTYPE,\n'
+        '            "is_error": IS_ERROR,\n'
+        '            "duration_ms": DURATION_MS,\n'
+        '            "usage": {"input_tokens": 120, "output_tokens": 45},\n'
+        '            "modelUsage": {MODEL: {"contextWindow": 1000000}},\n'
+        '        }\n'
+        '        if RESULT_FIELD is not None:\n'
+        '            res_frame["result"] = RESULT_FIELD\n'
+        '        print(json.dumps(res_frame), flush=True)\n',
+        encoding='utf-8',
+    )
+    return script
+
+
+def _real_build_with_fake_cli(script: Path, *, seen_builder_kwargs: list[dict[str, Any]] | None = None):
+    def _builder(
+        session_dir: Path,
+        *,
+        native_uuid: str,
+        cwd: str,
+        model: str,
+        effort: str,
+        system_prompt: str,
+        resume: bool = False,
+        generation: int = 1,
+        sealed_writer: bool = False,
+        output_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        if seen_builder_kwargs is not None:
+            seen_builder_kwargs.append({
+                'native_uuid': native_uuid,
+                'cwd': cwd,
+                'model': model,
+                'effort': effort,
+                'system_prompt': system_prompt,
+                'resume': resume,
+                'generation': generation,
+                'sealed_writer': sealed_writer,
+                'output_tokens': output_tokens,
+            })
+        spec = launch_mod.build_launch(
+            session_dir,
+            native_uuid=native_uuid,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            system_prompt=system_prompt,
+            resume=resume,
+            role='worker',
+            account=dict(DEFAULT_ACCOUNT),
+            generation=generation,
+            sealed_writer=sealed_writer,
+            output_tokens=output_tokens,
+            environ={'PATH': os.environ.get('PATH', '/usr/bin')},
+            workflowy_url=None if sealed_writer else 'http://127.0.0.1:8766/mcp',
+        )
+        launch_mod._write_private(
+            session_dir / 'launch.json',
+            (json.dumps(spec['safe'], indent=2, sort_keys=True) + '\n').encode('utf-8'),
+        )
+        return {**spec, 'argv': [sys.executable, '-u', str(script)]}
+
+    return _builder
+
+
+class _SocketpairHostConnection:
+    """Synchronous HostConnection adapter driving real Host.connection over an AF_UNIX socketpair."""
+
+    def __init__(self, host: host_mod.Host, *, on_call=None):
+        self.host = host
+        self.on_call = on_call
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, method: str, **params: Any) -> dict[str, Any]:
+        self.calls.append((method, dict(params)))
+        wire_params = dict(params)
+
+        async def _exchange() -> dict[str, Any]:
+            tail_task = asyncio.create_task(channels.tail_tick(self.host))
+            cli_sock, srv_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_reader, srv_writer = await asyncio.open_connection(sock=srv_sock)
+            cli_reader, cli_writer = await asyncio.open_connection(sock=cli_sock)
+            conn_task = asyncio.create_task(self.host.connection(srv_reader, srv_writer))
+            try:
+                await wire.write_packet(cli_writer, {'method': method, 'params': wire_params})
+                return await wire.read_packet(cli_reader)
+            finally:
+                cli_writer.close()
                 try:
-                    facts = json.loads(self.record.read_text())
-                    break
-                except (OSError, ValueError):
-                    time.sleep(0.02)
-            else:
-                self.fail('the fixture print process did not start')
-            self.assertTrue(facts['annual'])
-        self.assertTrue(dead(facts['pid']) and dead(facts['child']))
+                    await cli_writer.wait_closed()
+                except ConnectionError:
+                    pass
+                await conn_task
+                tail_task.cancel()
+                await asyncio.gather(tail_task, return_exceptions=True)
+
+        resp = asyncio.run(_exchange())
+        if self.on_call is not None:
+            self.on_call(method, params, resp)
+        if not resp.get('ok'):
+            code = resp.get('code') if isinstance(resp.get('code'), str) else None
+            msg = str(resp.get('message') or resp.get('error') or 'host RPC failed')
+            extra = resp.get('extra') if isinstance(resp.get('extra'), dict) else {}
+            raise oc_backend.SeatError(
+                f'❌ Claude host {method}: {msg}',
+                oc_backend.EXIT_ERROR,
+                lost=False,
+                error={'code': code or 'operation_failed', 'message': msg, 'extra': extra},
+            )
+        return resp['result']
+
+
+class Clock:
+    """A monotonic test clock: one second per reading, never the wall clock."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        self.now += 1.0
+        return self.now
+
+
+class Start:
+    """The injected admitted-start double taking the exact declared signature."""
+
+    def __init__(self, reply=None):
+        self.calls = []
+        self.reply = reply if reply is not None else note_writer.AdmittedReply(
+            text='written', session='cc-2', generation=1, model=CLAUDE, account='dan@example',
+            duration_ms=12, usage={'input_tokens': 7, 'output_tokens': 9})
+
+    def __call__(self, *, system, user, model, effort, output_tokens=None, gone=None, operation_id=None, door=None):
+        self.calls.append({
+            'system': system,
+            'user': user,
+            'model': model,
+            'effort': effort,
+            'output_tokens': output_tokens,
+            'gone': gone,
+            'operation_id': operation_id,
+            'door': door,
+        })
+        return self.reply
+
+
+def write(start, **overrides):
+    args = {'output_tokens': None, 'start': start, 'clock': Clock()}
+    args.update(overrides)
+    return note_writer.write('SYSTEM\r\n  exact  ', 'USER  text\r\n', CLAUDE, 'high', **args)
+
+
+class WriterContractTests(unittest.TestCase):
+    def test_exact_strings_model_effort_output_tokens_operation_id_and_door_reach_the_start(self):
+        start = Start()
+        reply = write(start, output_tokens=4096, operation_id='op-abc', door='paired:dan-iphone')
+        self.assertEqual(start.calls, [{
+            'system': 'SYSTEM\r\n  exact  ',
+            'user': 'USER  text\r\n',
+            'model': CLAUDE,
+            'effort': 'high',
+            'output_tokens': 4096,
+            'gone': None,
+            'operation_id': 'op-abc',
+            'door': 'paired:dan-iphone',
+        }])
+        self.assertEqual(reply['text'], 'written')
+        self.assertEqual(reply['model'], CLAUDE)
+        self.assertEqual(reply['effort'], 'high')
+        self.assertEqual(reply['account'], 'dan@example')
+        self.assertEqual(reply['usage'], {'input_tokens': 7, 'output_tokens': 9,
+                                          'cache_read_input_tokens': None,
+                                          'cache_creation_input_tokens': None})
+        self.assertEqual(reply['route'], {'backend': 'claude', 'admittedStart': True,
+                                          'session': 'cc-2', 'generation': 1})
+
+    def test_confirmed_canonical_model_strips_prefix_and_unconfirmed_stays_none(self):
+        canonical = Start(note_writer.AdmittedReply(
+            text='ok', session='cc-3', generation=1, model='anthropic/claude-opus-4-6', account='oauth:dan@example'))
+        self.assertEqual(write(canonical)['model'], 'claude-opus-4-6')
+
+        unconfirmed = Start(note_writer.AdmittedReply(
+            text='ok', session='cc-4', generation=1, model=None, account='oauth:dan@example'))
+        self.assertIsNone(write(unconfirmed)['model'])
+
+    def test_output_tokens_is_none_or_a_strict_positive_int(self):
+        self.assertEqual(write(Start())['text'], 'written')
+        for bad in (0, -1, True, 1.5, '5', 2**64):
+            with self.subTest(bad=bad):
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    write(Start(), output_tokens=bad)
+                self.assertEqual(caught.exception.code, 400)
+                self.assertEqual(caught.exception.status, 'schema')
+                self.assertEqual(str(caught.exception), 'output tokens must be a positive integer')
+                self.assertEqual(caught.exception.detail_code, 'writer_invalid_request')
+
+    def test_schema_refusals_are_plain_400s(self):
+        cases = [
+            ('s', 'u', CLAUDE, 'ultra', 'thinking must be one of '),
+            ('s', 'u', 'not-a-model', 'high', 'model must be a Claude model id'),
+            ('', 'u', CLAUDE, 'high', 'the system prompt must be text up to 64 KiB'),
+            ('s\0', 'u', CLAUDE, 'high', 'the system prompt must be text up to 64 KiB'),
+            ('s' * (note_writer.SYSTEM_LIMIT + 1), 'u', CLAUDE, 'high', 'the system prompt'),
+            ('s', '  ', CLAUDE, 'high', 'the prompt is empty'),
+            ('s', 5, CLAUDE, 'high', 'the prompt is empty'),
+        ]
+        for system, user, model, effort, words in cases:
+            with self.subTest(words=words):
+                with self.assertRaises(note_writer.WriterError) as caught:
+                    note_writer.write(system, user, model, effort, start=Start(), clock=Clock())
+                self.assertEqual(caught.exception.code, 400)
+                self.assertEqual(caught.exception.status, 'schema')
+                self.assertIn(words, str(caught.exception))
+
+    def test_gone_before_the_start_starts_nothing(self):
+        start = Start()
+        with self.assertRaises(note_writer.WriterError) as caught:
+            write(start, gone=lambda: True)
+        self.assertEqual((caught.exception.code, caught.exception.status), (499, 'gone'))
+        self.assertEqual(start.calls, [])
+
+    def test_gone_after_the_start_reports_the_page_gone(self):
+        start = Start()
+        with self.assertRaises(note_writer.WriterError) as caught:
+            write(start, gone=lambda: True if start.calls else False)
+        self.assertEqual((caught.exception.code, caught.exception.status), (499, 'gone'))
+        self.assertEqual(len(start.calls), 1)
+
+    def test_empty_text_is_a_plain_failure(self):
+        start = Start(note_writer.AdmittedReply(text='   '))
+        with self.assertRaises(note_writer.WriterError) as caught:
+            write(start)
+        self.assertEqual((caught.exception.code, caught.exception.status), (502, 'claude'))
+        self.assertEqual(caught.exception.detail_code, 'claude_empty_text')
+
+    def test_a_non_reply_answer_is_a_plain_failure(self):
+        with self.assertRaises(note_writer.WriterError) as caught:
+            write(lambda **kwargs: {'text': 'x'})
+        self.assertEqual((caught.exception.code, caught.exception.status), (502, 'cli'))
+
+    def test_typed_writer_result_is_additive_and_the_text_is_unchanged(self):
+        payload = {'schema_version': 1, 'outcome': 'ok',
+                   'note_parts': [{'kind': 'dan', 'authorship_source': 'human_typed',
+                                   'text': 'mine', 'source_refs': []}]}
+        text = 'prose\n' + json.dumps(payload)
+        reply = write(Start(note_writer.AdmittedReply(text=text)))
+        self.assertEqual(reply['text'], text)
+        self.assertEqual(reply['schema_version'], 1)
+        self.assertEqual(reply['note_parts'], payload['note_parts'])
+
+    def test_default_start_fails_loudly_without_engine_store_and_never_touches_live_host(self):
+        # conftest isolates OC_ENGINE_DIR to an empty tmp_path dir; Store.open() refuses store_missing.
+        with self.assertRaises(note_writer.WriterError) as caught:
+            note_writer.write('s', 'u', CLAUDE, 'high')
+        self.assertEqual(caught.exception.code, 503)
+        self.assertEqual(caught.exception.status, 'unavailable')
+        self.assertEqual(caught.exception.detail_code, 'engine_store_unavailable')
+
+
+class GrammarTests(unittest.TestCase):
+    def test_parse_choice_keeps_the_catalog_grammar(self):
+        self.assertEqual(note_writer.parse_choice('claude-opus-4-5'), (CLAUDE, 'high'))
+        self.assertEqual(note_writer.parse_choice('anthropic/claude-opus-4-5:xhigh'),
+                         (CLAUDE, 'xhigh'))
+        self.assertEqual(note_writer.parse_choice('opencode/some-model:low'),
+                         ('opencode/some-model', 'low'))
+        with self.assertRaises(ValueError):
+            note_writer.parse_choice('claude-opus-4-5:ultra')
+        with self.assertRaises(ValueError):
+            note_writer.parse_choice('opencode/some-model#high:low')
+
+    def test_no_print_transport_or_clock_constant_survives(self):
+        for gone in ('TIME_LIMIT', 'WORKDIR', 'argv', 'environment', 'capture_route', '_native_status',
+                     '_unsealed', '_write_claude', 'WriterRoute', 'OpenCodeRoute'):
+            self.assertFalse(hasattr(note_writer, gone), f'note_writer.{gone} must not exist')
+
+
+def _start_route_server(*, writer_fn, access_verifier=None):
+    httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+    httpd.note_writer = writer_fn
+    if access_verifier is not None:
+        httpd.access_verifier = access_verifier
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, thread
+
+
+def _http_post(port: int, path: str, body: dict[str, Any], headers: dict[str, str] | None = None):
+    conn = http.client.HTTPConnection('127.0.0.1', port)
+    try:
+        hdrs = {'Content-Type': 'application/json', **(headers or {})}
+        conn.request('POST', path, json.dumps(body).encode('utf-8'), hdrs)
+        resp = conn.getresponse()
+        raw = resp.read().decode('utf-8', errors='replace')
+        parsed = json.loads(raw) if raw.strip() else None
+        return resp.status, parsed
+    finally:
+        conn.close()
+
+
+def test_note_writer_route_mints_operation_id_forwards_dan_door_and_enforces_one_signature():
+    seen: list[dict[str, Any]] = []
+
+    def real_sig_writer(system, user, model, effort, *, gone=None, output_tokens=None, operation_id=None, door=None):
+        seen.append({
+            'system': system,
+            'user': user,
+            'model': model,
+            'effort': effort,
+            'gone_callable': callable(gone),
+            'output_tokens': output_tokens,
+            'operation_id': operation_id,
+            'door': door,
+        })
+        return {
+            'text': 'Polished',
+            'model': CLAUDE_46,
+            'effort': effort,
+            'account': WRITER_LOGIN,
+            'seconds': 0.1,
+            'durationMs': 100,
+            'usage': {'input_tokens': 10, 'output_tokens': 5,
+                      'cache_read_input_tokens': None, 'cache_creation_input_tokens': None},
+            'route': {'backend': 'claude', 'admittedStart': True, 'session': 'cc-r1', 'generation': 1},
+        }
+
+    httpd, thread = _start_route_server(writer_fn=real_sig_writer, access_verifier=_access_verifier())
+    try:
+        port = httpd.server_address[1]
+        payload = {
+            'schemaVersion': 1,
+            'system': 'EXACT_SYS',
+            'user': 'EXACT_USR',
+            'model': CLAUDE_46,
+            'effort': 'high',
+            'outputTokens': 2048,
+        }
+
+        # Loopback refused 403 dan_door_required with zero writer calls.
+        code, body = _http_post(port, '/api/note-writer', payload)
+        assert (code, body['status']) == (403, 'dan_door_required')
+        assert seen == []
+
+        # Extra browser fields (like operationId) remain refused: browser schema stays Refine's unchanged v1.
+        code, body = _http_post(port, '/api/note-writer', {**payload, 'operationId': 'client-injected'}, _access_headers())
+        assert (code, body['status']) == (400, 'schema')
+        assert seen == []
+
+        # Verified Dan door mints fresh UUIDv4 operation_id and forwards (operation_id, door, output_tokens).
+        code, body = _http_post(port, '/api/note-writer', payload, _access_headers())
+        assert code == 200
+        assert body['schemaVersion'] == 1
+        assert body['text'] == 'Polished'
+        assert len(seen) == 1
+        call1 = seen[0]
+        parsed_uuid = uuid.UUID(call1['operation_id'])
+        assert parsed_uuid.version == 4
+        assert call1['door'] == f'cloudflare_access:{_EMAIL}'
+        assert call1['output_tokens'] == 2048
+        assert call1['gone_callable'] is True
+
+        # Second call without outputTokens mints a distinct UUIDv4 and forwards output_tokens=None.
+        no_tok = {k: v for k, v in payload.items() if k != 'outputTokens'}
+        code2, _ = _http_post(port, '/api/note-writer', no_tok, _access_headers())
+        assert code2 == 200
+        assert len(seen) == 2
+        assert seen[1]['operation_id'] != call1['operation_id']
+        assert seen[1]['output_tokens'] is None
+        assert uuid.UUID(seen[1]['operation_id']).version == 4
+
+        # WriterError surfaces its HTTP status code and status word cleanly.
+        def failing_writer(system, user, model, effort, *, gone=None, output_tokens=None, operation_id=None, door=None):
+            raise note_writer.WriterError(503, 'unavailable', 'host exiting', detail_code='host_exiting')
+
+        httpd.note_writer = failing_writer
+        code_err, body_err = _http_post(port, '/api/note-writer', no_tok, _access_headers())
+        assert code_err == 503
+        assert body_err == {'schemaVersion': 1, 'status': 'unavailable', 'error': 'host exiting'}
+
+        # Binding overrule: no signature-tolerance probe — a legacy double omitting operation_id/door fails loudly.
+        def legacy_double(system, user, model, effort, *, gone=None, output_tokens=None):
+            return {'text': 'should never run'}
+
+        httpd.note_writer = legacy_double
+        code_bad, body_bad = _http_post(port, '/api/note-writer', no_tok, _access_headers())
+        assert code_bad == 503
+        assert body_bad['status'] == 'request_failed'
+        assert 'TypeError' in body_bad['error'] and 'operation_id' in body_bad['error']
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_output_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Real note_writer.write -> admitted_start -> oc_seat.dispatch_two_tx -> H6 Host.launch on private store."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
+
+    eng = _open_full_engine(tmp_path)
+    room = Room.over(eng)
+    record_file = tmp_path / 'child_record.json'
+    builder_calls: list[dict[str, Any]] = []
+    script = _write_fake_writer_cli(
+        tmp_path,
+        applied_model=CLAUDE_46,
+        account_email=WRITER_EMAIL,
+        org_uuid='org-uuid-c3',
+        assistant_text='Polished note.',
+        result_field='Polished note.',
+        duration_ms=321,
+        record_file=record_file,
+    )
+    h = host_mod.Host(
+        root=tmp_path / 'host-root',
+        socket_path=tmp_path / 'host.sock',
+        engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
+        launch_builder=_real_build_with_fake_cli(script, seen_builder_kwargs=builder_calls),
+    )
+    conn = _SocketpairHostConnection(h)
+    cwd = tmp_path / 'work'
+    cwd.mkdir()
+
+    try:
+        reply = note_writer.write(
+            'EXACT_SYSTEM_PROMPT',
+            'EXACT_USER_BODY',
+            CLAUDE_46,
+            'high',
+            output_tokens=4096,
+            operation_id='op-e2e-001',
+            door='paired:dan-iphone',
+            start=lambda **kw: note_writer.admitted_start(
+                **kw,
+                store=eng,
+                room=room,
+                host=conn,
+                env={},
+                cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            ),
+            clock=Clock(),
+        )
+
+        # Exactly one existing 'launch' IPC verb carrying sealed_writer + output_tokens + one_shot_user + start_key.
+        assert len(conn.calls) == 1
+        verb, rpc = conn.calls[0]
+        assert verb == 'launch'
+        assert rpc['sealed_writer'] is True
+        assert rpc['output_tokens'] == 4096
+        assert rpc['one_shot_user'] == 'EXACT_USER_BODY'
+        assert rpc['start_key'] == 'app:note-writer:op-e2e-001'
+        assert rpc['role'] == 'worker'
+        assert rpc['close_on_done'] == 1
+        assert rpc['program'] is None
+        assert rpc['parent'] is None
+        assert rpc['system_prompt'] == 'EXACT_SYSTEM_PROMPT'
+        assert 'preflight' not in rpc
+        assert 'account' not in rpc
+
+        # Launch builder always received sealed_writer=True and output_tokens=4096.
+        assert len(builder_calls) == 1
+        assert builder_calls[0]['sealed_writer'] is True
+        assert builder_calls[0]['output_tokens'] == 4096
+
+        # Reply carries single-source confirmed model, X4-verified row login, usage, and route.
+        exec_id = reply['route']['session']
+        assert reply['text'] == 'Polished note.'
+        assert reply['model'] == CLAUDE_46
+        assert reply['effort'] == 'high'
+        assert reply['account'] == WRITER_LOGIN
+        assert reply['durationMs'] == 321
+        assert reply['usage'] == {
+            'input_tokens': 120,
+            'output_tokens': 45,
+            'cache_read_input_tokens': None,
+            'cache_creation_input_tokens': None,
+        }
+        assert reply['route'] == {
+            'backend': 'claude',
+            'admittedStart': True,
+            'session': exec_id,
+            'generation': 1,
+        }
+
+        # Child env + birth snapshot proofs (output_tokens -> CLAUDE_CODE_MAX_OUTPUT_TOKENS, empty mcp.json).
+        row = eng.read('SELECT * FROM sessions WHERE id = ?', (exec_id,))[0]
+        run_dir = Path(row['run_dir'])
+        assert (run_dir / 'prompt.md').read_text(encoding='utf-8') == 'EXACT_SYSTEM_PROMPT'
+        assert json.loads((run_dir / 'mcp.json').read_text(encoding='utf-8')) == {'mcpServers': {}}
+        settings_doc = json.loads((run_dir / 'settings.json').read_text(encoding='utf-8'))
+        assert settings_doc['env']['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] == '4096'
+
+        child_rec = json.loads(record_file.read_text(encoding='utf-8'))
+        assert child_rec['max_output_tokens_env'] == '4096'
+        assert child_rec['execution_id_env'] == exec_id
+        user_frames = [m for m in child_rec['received'] if m.get('type') == 'user']
+        assert user_frames == [{'type': 'user', 'message': {'role': 'user', 'content': 'EXACT_USER_BODY'}}]
+
+        # Core row drained by H6 and closed via attested app:oc-manager-app in K2e finally; zero M1 messages.
+        assert row['engine'] == 'claude'
+        assert row['role'] == 'worker'
+        assert row['close_on_done'] == 1
+        assert row['drained_generation'] == 1
+        assert row['close_requested_at'] is not None
+        assert row['close_requested_by'] == 'app:oc-manager-app'
+        assert reply['account'] == row['login']
+        assert eng.read("SELECT id FROM messages WHERE key NOT LIKE 'deadline:%'") == []
+        assert eng.read("SELECT id FROM messages WHERE state = 'waiting'") == []
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_admitted_start_e2e_unconfirmed_model_stays_none_and_account_is_row_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """When get_settings omits applied.model, reply['model'] stays None (not known), never guessed or defaulted."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
+
+    eng = _open_full_engine(tmp_path)
+    room = Room.over(eng)
+    script = _write_fake_writer_cli(
+        tmp_path,
+        filename='fake_unconfirmed.py',
+        assistant_text='Assistant only text.',
+        result_field=None,
+        omit_get_settings_model=True,
+    )
+    h = host_mod.Host(
+        root=tmp_path / 'host-root',
+        socket_path=tmp_path / 'host.sock',
+        engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
+        launch_builder=_real_build_with_fake_cli(script),
+    )
+    conn = _SocketpairHostConnection(h)
+    cwd = tmp_path / 'work'
+    cwd.mkdir()
+
+    try:
+        reply = note_writer.write(
+            'SYS',
+            'USR',
+            CLAUDE_46,
+            'high',
+            operation_id='op-unconfirmed-1',
+            door='cloudflare_access:dan@example.test',
+            start=lambda **kw: note_writer.admitted_start(
+                **kw,
+                store=eng,
+                room=room,
+                host=conn,
+                env={},
+                cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            ),
+            clock=Clock(),
+        )
+        assert reply['text'] == 'Assistant only text.'
+        assert reply['model'] is None
+        row = eng.read('SELECT login, model, close_requested_by, drained_generation FROM sessions WHERE id = ?',
+                       (reply['route']['session'],))[0]
+        assert row['model'] is None
+        assert reply['account'] == row['login'] == WRITER_LOGIN
+        assert row['drained_generation'] == 1
+        assert row['close_requested_by'] == 'app:oc-manager-app'
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+@pytest.mark.parametrize(
+    'case,cli_kwargs,expected_http,expected_status,expected_detail',
+    [
+        ('writer_error', {'is_error': True, 'subtype': 'error_during_execution', 'result_field': 'boom'},
+         502, 'claude', 'claude_writer_error'),
+        ('empty_text', {'assistant_text': '', 'result_field': '   '},
+         502, 'claude', 'claude_empty_text'),
+        ('crash_before_result', {'crash_before_result': True},
+         502, 'claude', 'writer_exited_before_result'),
+        ('x4_org_mismatch', {'org_uuid': 'wrong-org-uuid'},
+         502, 'claude', 'initialize_org_mismatch'),
+    ],
+)
+def test_admitted_start_e2e_maps_h6_errors_by_name_and_closes_session_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    cli_kwargs: dict[str, Any],
+    expected_http: int,
+    expected_status: str,
+    expected_detail: str,
+):
+    """Every H6 post-start failure maps by exact code into WriterError and leaves the row drained & closed."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
+
+    eng = _open_full_engine(tmp_path, name=f'err_{case}.sqlite3')
+    room = Room.over(eng)
+    script = _write_fake_writer_cli(tmp_path, filename=f'fake_{case}.py', **cli_kwargs)
+    h = host_mod.Host(
+        root=tmp_path / f'host-{case}',
+        socket_path=tmp_path / f'host-{case}.sock',
+        engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
+        launch_builder=_real_build_with_fake_cli(script),
+    )
+    conn = _SocketpairHostConnection(h)
+    cwd = tmp_path / f'work-{case}'
+    cwd.mkdir()
+
+    try:
+        with pytest.raises(note_writer.WriterError) as caught:
+            note_writer.admitted_start(
+                system='SYS',
+                user='USR',
+                model=CLAUDE_46,
+                effort='high',
+                operation_id=f'op-{case}',
+                door='paired:dan-iphone',
+                store=eng,
+                room=room,
+                host=conn,
+                env={},
+                cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        err = caught.value
+        assert (err.code, err.status, err.detail_code) == (expected_http, expected_status, expected_detail)
+
+        rows = eng.read('SELECT id, drained_generation, close_requested_at, close_requested_by FROM sessions')
+        assert len(rows) == 1
+        assert rows[0]['drained_generation'] == 1
+        assert rows[0]['close_requested_at'] is not None
+        assert rows[0]['close_requested_by'] in ('app:oc-manager-app', 'claude-host')
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_admitted_start_maps_host_exiting_unassisted_gates_and_transport_errors_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Proves honest fail-closed refusal mapping across K1, Dan door, K2e<->H6 preflight, host_exiting, and transport."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
+
+    eng = _open_full_engine(tmp_path, seed_login=False)
+    room = Room.over(eng)
+    script = _write_fake_writer_cli(tmp_path, filename='fake_gates.py')
+    h = host_mod.Host(
+        root=tmp_path / 'host-gates',
+        socket_path=tmp_path / 'host-gates.sock',
+        engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
+        launch_builder=_real_build_with_fake_cli(script),
+    )
+    cwd = tmp_path / 'work-gates'
+    cwd.mkdir()
+
+    try:
+        # 1. Ownership TOML lacking 'note_writer' -> 403 act_not_listed with 0 host calls.
+        conn_prod = _SocketpairHostConnection(h)
+        with monkeypatch.context() as mp:
+            mp.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', _write_ownership_without_note_writer(tmp_path))
+            with pytest.raises(note_writer.WriterError) as exc_act:
+                note_writer.admitted_start(
+                    system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                    operation_id='op-no-act', door='paired:dan-iphone',
+                    store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
+                    catalog=oc_seat.load_provider_catalog(),
+                )
+        assert (exc_act.value.code, exc_act.value.status, exc_act.value.detail_code) == (403, 'auth', 'act_not_listed')
+        assert conn_prod.calls == []
+
+        # Remaining cases run directly against production config/field_ownership.toml (which lists 'note_writer').
+
+        # 2. Loopback door refused -> 403 dan_door_required with 0 host calls.
+        with pytest.raises(note_writer.WriterError) as exc_door:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-loopback', door='loopback',
+                store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_door.value.code, exc_door.value.status, exc_door.value.detail_code) == (
+            403, 'auth', 'dan_door_required'
+        )
+        assert conn_prod.calls == []
+
+        # 3. Missing caller identity when door=None and env={} -> 403 no_identity with 0 host calls.
+        with pytest.raises(note_writer.WriterError) as exc_caller:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-no-caller', door=None,
+                store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_caller.value.code, exc_caller.value.status, exc_caller.value.detail_code) == (
+            403, 'auth', 'no_identity'
+        )
+        assert conn_prod.calls == []
+
+        # 4. Unassisted oc_seat -> real Host.launch with no login_selection row -> fails closed
+        #    through merged first-class F1 preflight (no_claude_login_selected; zero IPC preflight).
+        conn_raw = _SocketpairHostConnection(h)
+        with pytest.raises(note_writer.WriterError) as exc_pre:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-unassisted-preflight', door='paired:dan-iphone',
+                store=eng, room=room, host=conn_raw, env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_pre.value.code, exc_pre.value.status, exc_pre.value.detail_code) == (
+            502, 'claude', 'no_claude_login_selected'
+        )
+        assert len(conn_raw.calls) == 1
+        assert 'preflight' not in conn_raw.calls[0][1]
+
+        # 5. Host exiting -> 503 host_exiting with zero rows inserted.
+        h.stopping = True
+        with pytest.raises(note_writer.WriterError) as exc_exit:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-exiting', door='paired:dan-iphone',
+                store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_exit.value.code, exc_exit.value.status, exc_exit.value.detail_code) == (
+            503, 'unavailable', 'host_exiting'
+        )
+        assert eng.read('SELECT id FROM sessions') == []
+
+        # 6. Host unreachable (EXIT_NO_HOST) and lost reply (lost=True) map cleanly by name.
+        class _UnreachableHost:
+            def call(self, method, **params):
+                raise oc_backend.SeatError('❌ no Claude host', oc_backend.EXIT_NO_HOST)
+
+        with pytest.raises(note_writer.WriterError) as exc_no_host:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-no-host', door='paired:dan-iphone',
+                store=eng, room=room, host=_UnreachableHost(), env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_no_host.value.code, exc_no_host.value.status, exc_no_host.value.detail_code) == (
+            503, 'unavailable', 'claude_host_unavailable'
+        )
+
+        class _LostHost:
+            def call(self, method, **params):
+                raise oc_backend.SeatError('❌ reply lost', oc_backend.EXIT_UNKNOWN, lost=True)
+
+        with pytest.raises(note_writer.WriterError) as exc_lost:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-lost', door='paired:dan-iphone',
+                store=eng, room=room, host=_LostHost(), env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_lost.value.code, exc_lost.value.status, exc_lost.value.detail_code) == (
+            502, 'claude', 'claude_host_reply_lost'
+        )
+
+        # 7. Invalid blank operation_id refused 400 schema before store/host touch.
+        with pytest.raises(note_writer.WriterError) as exc_op:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='   ', door='paired:dan-iphone',
+                store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
+            )
+        assert (exc_op.value.code, exc_op.value.status, exc_op.value.detail_code) == (
+            400, 'schema', 'writer_invalid_request'
+        )
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_admitted_start_e2e_gone_cancellation_before_and_after_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Pre-start gone starts zero sessions; post-start gone returns 499 while leaving the row drained and closed."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
+    monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
+
+    eng = _open_full_engine(tmp_path)
+    room = Room.over(eng)
+    script = _write_fake_writer_cli(tmp_path, filename='fake_gone.py')
+    h = host_mod.Host(
+        root=tmp_path / 'host-gone',
+        socket_path=tmp_path / 'host-gone.sock',
+        engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
+        launch_builder=_real_build_with_fake_cli(script),
+    )
+    page_left = {'gone': True}
+    conn = _SocketpairHostConnection(
+        h,
+        on_call=lambda method, params, resp: page_left.__setitem__('gone', True),
+    )
+    cwd = tmp_path / 'work-gone'
+    cwd.mkdir()
+
+    try:
+        # Pre-start gone: zero host calls, zero session rows.
+        with pytest.raises(note_writer.WriterError) as exc_pre:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-gone-pre', door='paired:dan-iphone',
+                gone=lambda: page_left['gone'],
+                store=eng, room=room, host=conn, env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_pre.value.code, exc_pre.value.status, exc_pre.value.detail_code) == (
+            499, 'gone', 'writer_cancelled_gone'
+        )
+        assert conn.calls == []
+        assert eng.read('SELECT id FROM sessions') == []
+
+        # Post-start gone: page departs while call runs -> 499 gone, row still drained and closed cleanly.
+        page_left['gone'] = False
+        with pytest.raises(note_writer.WriterError) as exc_post:
+            note_writer.admitted_start(
+                system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                operation_id='op-gone-post', door='paired:dan-iphone',
+                gone=lambda: page_left['gone'],
+                store=eng, room=room, host=conn, env={}, cwd=str(cwd),
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert (exc_post.value.code, exc_post.value.status, exc_post.value.detail_code) == (
+            499, 'gone', 'writer_cancelled_gone'
+        )
+        assert len(conn.calls) == 1
+        rows = eng.read('SELECT id, drained_generation, close_requested_by FROM sessions')
+        assert len(rows) == 1
+        assert rows[0]['drained_generation'] == 1
+        assert rows[0]['close_requested_by'] == 'app:oc-manager-app'
+    finally:
+        h.close_stores()
+        eng.close()
 
 
 if __name__ == '__main__':

@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
-"""oc.sh export: nexus-data, a readable Git history of every program in Workflowy (and of Docks tagged #git--nexus).
+"""oc.sh export: nexus-data, a readable Git history of Room programs and opted-in Docks.
 
-    oc.sh export run [--sweep]               the timer's tick: read the write journal, commit each program that has been
-                                             quiet two minutes (fifteen at most); the nightly sweep when due (--sweep: now).
-                                             Creates the repository the first time.
+    oc.sh export run [--sweep]               export every non-opted-out Room program and declared opted-in Dock;
+                                             the nightly sweep when due (--sweep: now) also rebuilds STARRED.md and
+                                             runs Git housekeeping. Creates the repository the first time.
     oc.sh export now "[ap:X]" --reason TEXT  bring the repository up to date for everything exported at, above or
-                                             beneath X, now (the checkpoint; also how a Dock tagged #git--nexus joins)
+                                             beneath X, now (the checkpoint)
     oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (found by its name when it exists,
                                              else created; printed as a WSL path)
-    oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer, E: view
+    oc.sh export dock add|remove|list        manage explicitly opted-in non-program Anchor Docks in export.json
+    oc.sh export status [--json]             set up?, the last commit, run status, the timer, E: view
     oc.sh export relocate [--to PATH] [--apply] [--allow-dirty-view] [--pause-view | --unpause-view]
-                                             crash-safe move of nexus-data to Linux ext4 with read-only E: clone (dry run by default)
+                                             crash-safe move of nexus-data to Linux ext4 with read-only E: clone
     oc.sh export timer --install | --on | --off | --status
-                                             the system timer (every minute); --install leaves it OFF; --on is Dan's word
-    oc.sh export manifest-backfill [--dry-run] one-time: build every nexus-export manifest from committed nexus-data
+                                             the system timer; --install leaves it OFF; --on is Dan's word
 
-The contract is plan.html §4 of program [ap:EU5RD2] (Leg 5, locked); the layout lives in oc_export_layout.py, Git in
-oc_export_git.py. The export reads only the daemon's cache (node.export, the composer's render to a file): it needs no
-Workflowy tab and writes nothing to Workflowy. Settings: ~/.config/opencode-companion/export.json (the repository folder,
-the cap, the quiet and the wait), written when the repository is created; without it the export is not set up, and
-`now` (the checkpoint before an archive's delete) lets everything through as before.
+The layout lives in oc_export_layout.py, manifests in oc_export_manifest.py, Git in oc_export_git.py. The export reads
+Room for program ownership/kind/card/marks, export.json Settings.docks for opted-in Docks, the cut ledger for earlier
+records, and the daemon cache (node.export, glimpse.run) for page content: it needs no Workflowy tab and writes nothing
+to Workflowy.
 
 Exit 0 done (nothing to do included) · 1 failed (nothing half-committed) · 2 not set up or busy (said plainly).
 
@@ -32,9 +31,8 @@ import argparse
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import fnmatch
-import html
 import json
 import os
 from pathlib import Path
@@ -49,11 +47,11 @@ import uuid
 import anchor_ids
 import oc_export_layout as L
 import oc_export_manifest as M
+import oc_tripwire
 from oc_export_git import Busy, GitError, Repo
 from published_source import stable_entry
 from workflowy_invocation import tool_error, tool_error_code
 
-_UNSET = object()
 METRICS_WINDOW_S = 86400.0
 METRICS_PRUNE_AGE_S = 2 * 86400.0
 CHURN_WINDOW_DAYS = 7
@@ -63,14 +61,13 @@ REPO_ROOT = HERE.parent
 BACKUP_CONFIG = REPO_ROOT / "config" / "backup.json"
 UNIT = "oc-export"
 UNIT_DIR = Path("/etc/systemd/system")
-SWEEP_HOUR = 3                   # the nightly sweep runs on the first tick at or after 03:00 Eastern
-NOW_LOCK_WAIT = 600              # `now` waits this long for a running export (a sweep can hold the lock)
-JOURNAL_NAME = re.compile(r"^activity-(\d{4})-(\d{2})\.jsonl$")
-EARLIER_NAME = re.compile(r"·\s*earlier record, cut at -(\d{3})")
-EARLIER_NOTE = re.compile(r"Moved out of (\[ap:[A-Za-z0-9]+\]|[0-9a-f]{8}-[0-9a-f-]{27})")
+SWEEP_HOUR = 3                   # the nightly sweep runs on the first run at or after 03:00 Eastern
 EARLIER_WORKING = "📁 Working notes · earlier"
 ARCHIVED_MARK = re.compile(r"^- \[.*\]\(<(.+?)>\) · archived to (.+)$", re.M)
 ARTIFACT_IDENT = re.compile(r"[A-Z0-9]{6}|[0-9a-f]{8}")   # a report's own AP-ID, or a page's uuid8
+
+EXPORT_NOTICE_SENDER = "job:oc-export"
+EXPORT_FAIL_PREFIX = "nexus:export:failed:"
 
 
 class NotSetUp(RuntimeError):
@@ -78,7 +75,7 @@ class NotSetUp(RuntimeError):
 
 
 class ExportFailed(RuntimeError):
-    """Workflowy export or render failure, preserving any structured daemon error code."""
+    """Workflowy export, Room read, or render failure, preserving any structured error code."""
 
     def __init__(self, message: str, *, code: str | None = None, error: dict | None = None):
         super().__init__(message)
@@ -95,15 +92,42 @@ class EmptyExport(ExportFailed):
 
 # ============================================================================= settings
 
+def _normalize_docks(raw) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("export.json docks must be a list of {core, root_id} objects")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("every export.json dock entry must be an object")
+        core = item.get("core")
+        root_id = item.get("root_id")
+        if not isinstance(core, str) or not core.strip():
+            raise ValueError("export.json dock entry requires a non-empty core")
+        if not isinstance(root_id, str) or not root_id.strip():
+            raise ValueError("export.json dock entry requires a non-empty root_id")
+        norm_core = L.ap_of(core) or core.strip()
+        norm_id = root_id.strip()
+        if norm_id in seen:
+            continue
+        seen.add(norm_id)
+        out.append({"core": norm_core, "root_id": norm_id})
+    return out
+
+
 @dataclass
 class Settings:
     repository: Path
     cap: int = L.CAP_BYTES
-    quiet: int = L.QUIET_SECONDS
-    wait: int = L.MAX_WAIT_SECONDS
     configured: bool = False
     view_repository: Path | None = None
     view_paused: bool = False
+    docks: list[dict[str, str]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.docks = _normalize_docks(self.docks)
 
 
 def default_repository() -> Path:
@@ -120,22 +144,22 @@ def default_view_repository() -> Path:
     return Path(roots[0]) / "nexus-data"
 
 
+DEFAULT_SETTINGS_PATH = Path.home() / ".config/opencode-companion/export.json"
+DEFAULT_STATUS_PATH = Path.home() / ".local/state/opencode-companion/export/status.json"
+
+
 def settings_path() -> Path:
-    """~/.config/opencode-companion/export.json, or OC_EXPORT_SETTINGS (read at each call: tests isolate it)."""
-    return Path(os.environ.get("OC_EXPORT_SETTINGS") or Path.home() / ".config/opencode-companion/export.json")
+    """Fixed settings location: ~/.config/opencode-companion/export.json (tests pass explicit path arguments)."""
+    return Path(DEFAULT_SETTINGS_PATH)
 
 
 def export_status_path() -> Path:
-    """~/.local/state/opencode-companion/export/status.json, or OC_EXPORT_STATUS (isolated under OC_EXPORT_SETTINGS)."""
-    if os.environ.get("OC_EXPORT_STATUS"):
-        return Path(os.environ["OC_EXPORT_STATUS"])
-    if os.environ.get("OC_EXPORT_SETTINGS"):
-        return Path(os.environ["OC_EXPORT_SETTINGS"]).parent / "status.json"
-    return Path.home() / ".local/state/opencode-companion/export/status.json"
+    """Fixed run-status location: ~/.local/state/opencode-companion/export/status.json (tests pass explicit paths)."""
+    return Path(DEFAULT_STATUS_PATH)
 
 
 def load_settings(path: Path | None = None) -> Settings:
-    path = path or settings_path()
+    path = Path(path) if path is not None else settings_path()
     if not path.exists():
         return Settings(repository=default_repository(), configured=False)
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -143,17 +167,24 @@ def load_settings(path: Path | None = None) -> Settings:
     repo = Path(raw_repo).expanduser() if raw_repo else default_repository()
     raw_view = data.get("view_repository")
     view_repo = Path(raw_view).expanduser() if raw_view else None
-    return Settings(repository=repo,
-                    cap=int(data.get("cap_bytes", L.CAP_BYTES)), quiet=int(data.get("quiet_seconds", L.QUIET_SECONDS)),
-                    wait=int(data.get("max_wait_seconds", L.MAX_WAIT_SECONDS)), configured=True,
-                    view_repository=view_repo, view_paused=bool(data.get("view_paused", False)))
+    return Settings(
+        repository=repo,
+        cap=int(data.get("cap_bytes", L.CAP_BYTES)),
+        configured=True,
+        view_repository=view_repo,
+        view_paused=bool(data.get("view_paused", False)),
+        docks=_normalize_docks(data.get("docks")),
+    )
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> None:
-    path = path or settings_path()
+    path = Path(path) if path is not None else settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data: dict = {"repository": str(settings.repository), "cap_bytes": settings.cap, "quiet_seconds": settings.quiet,
-                  "max_wait_seconds": settings.wait}
+    data: dict = {
+        "repository": str(settings.repository),
+        "cap_bytes": settings.cap,
+        "docks": _normalize_docks(settings.docks),
+    }
     if settings.view_repository is not None:
         data["view_repository"] = str(settings.view_repository)
         data["view_paused"] = bool(settings.view_paused)
@@ -170,13 +201,36 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
     os.replace(side, path)
 
 
+def carry_manifest_docks(repo: Repo, settings: Settings, *, settings_file: Path | None = None) -> list[dict[str, str]]:
+    """C7 one-time carry: copy committed unit_kind == 'dock' entries from nexus-data/manifest.json into export.json."""
+    if not (repo.path / "manifest.json").is_file():
+        return []
+    index = M.load_index_manifest(repo.path)
+    known = {entry["root_id"] for entry in settings.docks}
+    added: list[dict[str, str]] = []
+    for unit in sorted((index.get("units") or {}).values(), key=lambda u: str(u.get("unit_core") or "")):
+        if unit.get("unit_kind") != "dock":
+            continue
+        core = str(unit.get("unit_core") or "").strip()
+        root_id = str(unit.get("node_uuid") or "").strip()
+        if not core or not root_id or root_id in known:
+            continue
+        entry = {"core": core, "root_id": root_id}
+        settings.docks.append(entry)
+        known.add(root_id)
+        added.append(entry)
+    if added:
+        save_settings(settings, settings_file)
+    return added
+
+
 # ============================================================================= an artifact folder, by its name
 
 # @beacon[
 #   id=oc-export@artifact_dir,
 #   slice_labels=opc-export,opc-html-report,
 #   kind=ast,
-#   comment=Find a report folder by identifier with the standard library only: root manifest artifact lookup first then advertised unit folders then the complete artifact_globs layout set. The final lookup also finds git--none and not-yet-exported program or Dock folders when a root manifest exists. A committed artifact takes no directory walk; no Workflowy call or folder creation.,
+#   comment=Find a report folder by identifier with the standard library only: root manifest artifact lookup first then advertised unit folders then the complete artifact_globs layout set. The final lookup also finds opted-out and not-yet-exported program or Dock folders when a root manifest exists. A committed artifact takes no directory walk; no Workflowy call or folder creation.,
 # ]
 def artifact_dir(repository: Path, ident: str) -> Path | None:
     """The existing folder named `ident`: root manifest O(1) first, unit hints next, all layout globs last.
@@ -231,13 +285,12 @@ def _is_wsl_drive_mount(mount_point: Path = WSL_C_DRIVE) -> bool:
 #   id=oc-export@render_scratch_dir,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=Resolves the Windows-visible scratch folder for Workflowy daemon output_file calls (Source.records / Source.render): honors OC_EXPORT_RENDER_DIR, keeps repo.state_dir()/render when already under a /mnt/<letter>/ drive mount, otherwise uses /mnt/c/tmp/oc-export-render on WSL (when /mnt/c is a drvfs mount), falling back to repo.state_dir()/render on non-WSL hosts.,
+#   comment=Resolves the Windows-visible scratch folder for Workflowy daemon output_file calls (Source.records / Source.render): accepts an explicit scratch_dir argument for tests, keeps repo.state_dir()/render when already under a /mnt/<letter>/ drive mount, otherwise uses /mnt/c/tmp/oc-export-render on WSL (when /mnt/c is a drvfs mount), falling back to repo.state_dir()/render on non-WSL hosts.,
 # ]
-def render_scratch_dir(repo: Repo) -> Path:
+def render_scratch_dir(repo: Repo, *, scratch_dir: Path | None = None) -> Path:
     """Windows-visible scratch directory for Workflowy daemon `output_file` calls (`Source.records` / `Source.render`)."""
-    override = (os.environ.get("OC_EXPORT_RENDER_DIR") or "").strip()
-    if override:
-        return Path(override).expanduser()
+    if scratch_dir is not None:
+        return Path(scratch_dir)
     state_render = repo.git_dir / "nexus-export" / "render"
     if _is_windows_visible(state_render):
         return state_render
@@ -250,10 +303,10 @@ def render_scratch_dir(repo: Repo) -> Path:
 #   id=oc-export@Source,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The composer adapter: the daemon behind one seam. node.export's raw records (per-PID records-<pid>.json when the reply is too large) and the composer's render to a file (glimpse.run root_handle + output_file to per-PID render-<pid>.md, or one node alone), both from the cache, with no Workflowy tab; scratch lives in a Windows-visible dir chosen by render_scratch_dir (/mnt/c/tmp/oc-export-render on WSL for Linux repos) and every temp file is unlinked in finally. Tests use a fake with the same four methods.,
+#   comment=The composer adapter: the daemon behind one seam. node.export's raw records (per-PID records-<pid>.json when the reply is too large), glimpse.run's render to a file (root_handle or render_spec={'node': id} when alone=True), and node.ancestors — all from the cache with no Workflowy tab; scratch lives in a Windows-visible dir chosen by render_scratch_dir and every temp file is unlinked in finally. Tests use a fake with the same three methods.,
 # ]
 class Source:
-    """The daemon: records, renders, a root's identity and a node's ancestors. Cache only; no tab; no write."""
+    """The daemon: records, renders, and a node's ancestors. Cache only; no tab; no write."""
 
     def __init__(self, wf, scratch: Path):
         self.wf = wf
@@ -314,84 +367,159 @@ class Source:
             target.unlink(missing_ok=True)
         return text.rstrip("\n")
 
-    async def read_root(self, handle: str) -> dict:
-        import oc_seal_status
-        self.calls += 1
-        return await oc_seal_status.read_root(self.wf, handle)
-
     async def ancestors(self, handle: str) -> list[dict]:
         data = await self._json("node", "ancestors", {"node_handle": handle, "detail": "full", "metrics": False,
                                                       "markers": False})
         return data.get("rows") or []
 
 
-# ============================================================================= the write journal
-
-def journal_folder() -> Path:
-    import oc_history_settings
-    return Path(oc_history_settings.load().library_dir) / "workflowy" / "state"
-
-
-def cursor_key(cursor: str | None) -> tuple:
-    if not cursor:
-        return ("", -1)
-    name, _, offset = cursor.rpartition(":")
-    return (name, int(offset or 0))
-
-
-def format_cursor(name: str, offset: int) -> str:
-    return f"{name}:{offset}"
-
-
-class Journal:
-    """The daemon's write journal (activity-YYYY-MM.jsonl, append-only): read from a cursor, whole lines only."""
-
-    def __init__(self, folder: Path):
-        self.folder = Path(folder)
-
-    def files(self) -> list[str]:
-        try:
-            return sorted(p.name for p in self.folder.iterdir() if JOURNAL_NAME.match(p.name))
-        except FileNotFoundError:
-            return []
-
-    def end(self) -> str | None:
-        files = self.files()
-        if not files:
-            return None
-        return format_cursor(files[-1], (self.folder / files[-1]).stat().st_size)
-
-    def read(self, cursor: str | None) -> tuple[list[tuple[str, dict]], str | None]:
-        """(lines with the cursor at their start, the cursor after the last whole line)."""
-        files = self.files()
-        if not files:
-            return [], cursor
-        start_name, start_offset = cursor_key(cursor)
-        out, after = [], cursor
-        for name in files:
-            if name < start_name:
-                continue
-            offset = start_offset if name == start_name else 0
-            with open(self.folder / name, "rb") as stream:
-                stream.seek(offset)
-                data = stream.read()
-            position = offset
-            for raw in data.split(b"\n")[:-1]:
-                line_at = format_cursor(name, position)
-                position += len(raw) + 1
-                try:
-                    entry = json.loads(raw)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict):
-                    out.append((line_at, entry))
-            after = format_cursor(name, position)
-        return out, after
-
-
 def parse_trailer(message: str, key: str) -> str | None:
     match = re.search(rf"^{re.escape(key)}:\s*(.+?)\s*$", message or "", re.M)
     return match[1] if match else None
+
+
+# ============================================================================= Room & cut-ledger readers
+
+def _require_export_opt_out(row: dict, program_id: str) -> bool:
+    """Require SQLite int|None export_opt_out on Room program rows (F4 §3.14.6: NULL/0 = False, 1 = True)."""
+    if "export_opt_out" not in row:
+        raise ExportFailed(
+            f"program {program_id}: missing explicit export_opt_out fact on Room program row",
+            code="export_opt_out_not_recorded",
+        )
+    value = row["export_opt_out"]
+    if value is None:
+        return False
+    if type(value) is int and value in (0, 1):
+        return value == 1
+    raise ExportFailed(
+        f"program {program_id}: export_opt_out must be None, 0, or 1, got {value!r}",
+        code="export_opt_out_invalid",
+    )
+
+
+def _room_all_programs(room) -> dict[str, dict]:
+    """Read every program row from Room (sealed included, live=False), keyed by canonical AP core."""
+    out: dict[str, dict] = {}
+    cursor: str | None = None
+    while True:
+        ans = room.programs(include_sealed=True, live=False, limit=100, cursor=cursor)
+        if not isinstance(ans, dict) or ans.get("ok") is not True:
+            code = ans.get("code") if isinstance(ans, dict) else None
+            msg = ans.get("message") if isinstance(ans, dict) else str(ans)
+            raise ExportFailed(f"Room.programs failed: {code}: {msg}", code=code)
+        for item in ans.get("items") or ():
+            pid = item.get("id")
+            core = L.ap_of(pid)
+            if not core:
+                raise ExportFailed(f"Room.programs returned non-canonical program id: {pid!r}")
+            out[core] = item
+        if not ans.get("has_more"):
+            break
+        cursor = ans.get("next_cursor")
+        if not cursor:
+            break
+    return out
+
+
+def _room_program_kind(room, core: str) -> tuple[str | None, str | None]:
+    """Read Room.program_kind([ap:core]); returns (kind, None) or (None, 'not_recorded'|'no_program')."""
+    handle = f"[ap:{core}]"
+    ans = room.program_kind(handle)
+    if isinstance(ans, dict) and ans.get("ok") is True:
+        kind = (ans.get("data") or {}).get("kind")
+        if kind in ("quick", "full"):
+            return kind, None
+        raise ExportFailed(f"Room.program_kind({handle}) returned invalid kind: {kind!r}")
+    code = ans.get("code") if isinstance(ans, dict) else None
+    if code in ("not_recorded", "no_program"):
+        return None, code
+    msg = ans.get("message") if isinstance(ans, dict) else str(ans)
+    raise ExportFailed(f"Room.program_kind({handle}) failed: {code}: {msg}", code=code)
+
+
+def _kind_unrecorded_message(core: str, step: str, code: str) -> str:
+    handle = f"[ap:{core}]"
+    return f"skipped {step} for {handle} ({code}): declare kind with `oc.sh room declare-kind {handle} quick|full`"
+
+
+def _room_card_markdown(room, core: str) -> str | None:
+    """Read Room.card([ap:core]) and format it for CARD.md; absent card returns None, errors raise loudly."""
+    handle = f"[ap:{core}]"
+    ans = room.card(handle)
+    if isinstance(ans, dict) and ans.get("ok") is True:
+        from engine.prog.cards import CardsStore
+        data = ans["data"]
+        owed = (data.get("owed") or {}).get("items") or ()
+        reports = data.get("reports") or ()
+        return CardsStore.render_card_markdown(data, owed_items=owed, reports=reports)
+    code = ans.get("code") if isinstance(ans, dict) else None
+    if code == "not_found":
+        return None
+    msg = ans.get("message") if isinstance(ans, dict) else str(ans)
+    raise ExportFailed(f"Room.card({handle}) failed: {code}: {msg}", code=code)
+
+
+def _room_marked_program_cores(room, kind: str) -> set[str]:
+    """Read active program marks of `kind` directly from Room.marks (paged); fails loudly on error."""
+    out: set[str] = set()
+    cursor: str | None = None
+    while True:
+        ans = room.marks(kind=kind, subject_prefix="program:", limit=100, cursor=cursor)
+        if not isinstance(ans, dict) or ans.get("ok") is not True:
+            code = ans.get("code") if isinstance(ans, dict) else None
+            msg = ans.get("message") if isinstance(ans, dict) else str(ans)
+            raise ExportFailed(f"Room.marks(kind={kind!r}) failed: {code}: {msg}", code=code)
+        for item in ans.get("items") or ():
+            subject = str(item.get("subject") or "")
+            if subject.startswith("program:"):
+                core = L.ap_of(subject[len("program:"):])
+                if core:
+                    out.add(core)
+        if not ans.get("has_more"):
+            break
+        cursor = ans.get("next_cursor")
+        if not cursor:
+            break
+    return out
+
+
+def _cut_ledger_docks(ledger_path: Path | None = None) -> dict[str, dict]:
+    """Read earlier-record Dock receipts from the cut ledger loudly (zero swallow, zero regex fallback)."""
+    import oc_archive_cut
+    events = oc_archive_cut.ledger_read(ledger_path)
+    return {e["dock"]: e for e in events if e.get("event") == "cut" and e.get("dock")}
+
+
+def _cut_earlier_unit(row: dict, cuts: dict[str, dict]) -> "Unit | None":
+    """Resolve an earlier-record Dock strictly from a cut-ledger receipt (dock UUID -> program & root)."""
+    receipt = cuts.get(row.get("id"))
+    if not receipt or not receipt.get("root"):
+        return None
+    raw_prog = str(receipt.get("program") or "")
+    core = L.ap_of(raw_prog) or (re.sub(r"^\[ap:|\]$", "", raw_prog).strip().upper() or None)
+    file = re.split(r"[\\/]", str(receipt.get("file") or ""))[-1] or None
+    cut_name = str(receipt.get("name") or "").strip() or None
+    return Unit("earlier", row["id"], core, program_root=receipt["root"], archive=file, cut_name=cut_name)
+
+
+def _absent_removals(unit_manifest: dict | None, nodes: dict, *,
+                     keep_paths: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """Manifested unfrozen, unarchived records absent from a complete live subtree (`nodes` includes completed)."""
+    if unit_manifest is None:
+        return []
+    out: list[str] = []
+    for record in unit_manifest.get("records") or ():
+        path = str(record.get("path") or "")
+        if not path or path in keep_paths:
+            continue
+        if (
+            record.get("export_state") != "frozen"
+            and record.get("archived_to") is None
+            and record.get("node_uuid") not in nodes
+        ):
+            out.append(path)
+    return out
 
 
 # ============================================================================= units
@@ -404,16 +532,7 @@ class Unit:
     folder: str | None = None
     program_root: str | None = None   # an earlier-record Dock's program root
     archive: str | None = None        # the archive file a leaving unit goes to, when known
-
-
-@dataclass
-class Pending:
-    first: float
-    last: float
-    first_at: str
-    paths: list = field(default_factory=list)
-    deletes: set = field(default_factory=set)
-    writes: int = 0
+    cut_name: str | None = None       # cut ledger receipt name for earlier-record commit subjects
 
 
 @dataclass
@@ -442,17 +561,13 @@ class PreparedUnit:
     promote_from: str | None = None
     quick: bool = False
     chapters: bool = False
-    full: bool = False
+    full: bool = True
     staged_dir: Path | None = None
     staged_files: dict[str, Path] = field(default_factory=dict)
     moves: list[tuple[str, str]] = field(default_factory=list)
-    deletes: set = field(default_factory=set)
     structural_removed: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     reason: str = ""
-    journal_through: str | None = None
-    promote_journal_through: str | None = None
-    advance_cursor: str | None = None
     leaving: dict | None = None
     skipped: str | None = None
     gone: bool = False
@@ -469,20 +584,47 @@ class PreparedUnit:
 #   id=oc-export@Exporter,
 #   slice_labels=opc-export,opc-data-map,
 #   kind=ast,
-#   comment=nexus-data's engine: splits every export, sweep and checkpoint unit into Prepare (holding only run.lock: journal, Workflowy reads/renders staged under .git/nexus-export/render/<unit>/) and Apply (holding writer.lock via Repo.bulk: reconcile folder by AP-ID with HEAD, recompute removals, promote+commit under the unified Journal-Through trailer rule, advance cursor, drain pending foreground requests); releases writer.lock between units; housekeeping runs outside both locks.,
+#   comment=nexus-data's engine: selects units from Room.programs() (export_opt_out in (None, 0)) union Settings.docks, isolates nested independent roots via RootBoundaries and unbounded render_chapter, prepares each unit outside writer.lock (holding only run.lock) and applies under Repo.bulk() with fail-closed absence-based removal of unfrozen unarchived missing records, publishing closed unit and root manifests with zero write-journal reads.,
 # ]
 class Exporter:
-    def __init__(self, repo: Repo, source, settings: Settings, *, journal: Journal | None = None, clock=time.time,
-                 log=print, memory_state_dir: Path | None = None):
+    def __init__(self, repo: Repo, source, settings: Settings, *, room=None, store=None, clock=time.time,
+                 log=print, memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None):
         self.repo = repo
         self.source = source
         self.settings = settings
-        self.journal = journal
+        self.room = room
+        self.store = store
+        self._owned_store = None
         self.clock = clock
         self.log = log
         self.memory_state_dir = Path(memory_state_dir) if memory_state_dir is not None else None
+        self.cut_ledger_path = Path(cut_ledger_path) if cut_ledger_path is not None else None
         self._dirs = None
         self._housekeeping_due = False
+
+    def _room(self):
+        if self.room is not None:
+            return self.room
+        from engine.room import Room
+        if self.store is not None:
+            self.room = Room.over(self.store)
+            return self.room
+        from engine.store import Store
+        self._owned_store = Store.open()
+        self.room = Room.over(self._owned_store)
+        return self.room
+
+    def close(self) -> None:
+        if self._owned_store is not None:
+            self._owned_store.close()
+            self._owned_store = None
+            self.room = None
+
+    def __enter__(self) -> "Exporter":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # ------------------------------------------------------------------ local state, inside .git
     def _state_path(self) -> Path:
@@ -490,9 +632,13 @@ class Exporter:
 
     def state(self) -> dict:
         try:
-            return json.loads(self._state_path().read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+            raw = self._state_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ExportFailed(f"state.json must be a JSON object: {self._state_path()}")
+        return data
 
     def save_state(self, **changes) -> None:
         state = {**self.state(), **changes}
@@ -550,15 +696,41 @@ class Exporter:
 
     def forget(self, unit: Unit) -> None:
         units = self.state().get("units") or {}
-        if units.pop(unit.root_id, None) is not None:
+        changed = units.pop(unit.root_id, None) is not None
+        if unit.core:
+            for rid in [k for k, v in units.items()
+                        if isinstance(v, dict) and v.get("kind") == unit.kind and v.get("core") == unit.core]:
+                units.pop(rid, None)
+                changed = True
+        if changed:
             self.save_state(units=units)
 
-    def cursor(self) -> str | None:
-        """The journal position everything before which is committed: the newest export commit's Journal-Through
-        reachable from HEAD (request commits carry none), or the local state cursor (whichever is later)."""
-        committed = parse_trailer(self.repo.latest_export_message(), "Journal-Through")
-        local = self.state().get("cursor")
-        return max((c for c in (committed, local) if c), key=cursor_key, default=None)
+    # ------------------------------------------------------------------ selection vs boundary exclusion
+    # @beacon[
+    #   id=oc-export@exportable_units,
+    #   slice_labels=opc-export,
+    #   kind=ast,
+    #   comment=Returns the export selection set: every non-export_opt_out Room.program (by canonical AP core, requiring SQLite int|None export_opt_out: 0/1/None) union every export.json Settings.docks entry (by Workflowy UUID), with zero tag discovery.,
+    # ]
+    def exportable_units(self) -> list[Unit]:
+        """Selection set for discover()/run: non-export_opt_out Room programs union Settings.docks."""
+        programs = _room_all_programs(self._room())
+        found: list[Unit] = []
+        for core in sorted(programs):
+            row = programs[core]
+            if not _require_export_opt_out(row, f"[ap:{core}]"):
+                found.append(Unit(kind="program", root_id=f"[ap:{core}]", core=core))
+        for dock in self.settings.docks:
+            found.append(Unit(kind="dock", root_id=dock["root_id"], core=dock["core"]))
+        return found
+
+    def root_boundaries(self) -> L.RootBoundaries:
+        """Nested-root exclusion set: ALL Room.programs() AP cores (incl. export_opt_out) union ALL Settings.docks UUIDs."""
+        programs = _room_all_programs(self._room())
+        return L.RootBoundaries(
+            program_cores=frozenset(programs.keys()),
+            dock_uuids=frozenset(dock["root_id"] for dock in self.settings.docks),
+        )
 
     # ------------------------------------------------------------------ finding folders by AP-ID
     def _load_index(self) -> dict:
@@ -567,9 +739,7 @@ class Exporter:
         if (self.repo.path / "manifest.json").is_file():
             return M.load_index_manifest(self.repo.path)
         if self.repo.ls_files("programs") or self.repo.ls_files("docks") or self.repo.ls_files("reports"):
-            raise M.ManifestMissingError(
-                "Root manifest.json is missing beside committed export content; "
-                "run `oc.sh export manifest-backfill` first.")
+            raise M.ManifestMissingError("Root manifest.json is missing beside committed export content.")
         return M.empty_index_manifest(L.iso_utc(self.clock()))
 
     def _load_unit_manifest(self, folder: str | None, *, advertised: bool = False) -> dict | None:
@@ -599,17 +769,14 @@ class Exporter:
         staged_files[rel] = target
 
     # ------------------------------------------------------------------ one unit (prepare + apply)
-    async def prepare_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
-                           promote_journal_through=_UNSET, advance_cursor: str | None = None,
-                           full: bool = False, extra_files: dict[str, bytes] | None = None,
+    async def prepare_unit(self, unit: Unit, *, reason: str, full: bool = True,
+                           extra_files: dict[str, bytes] | None = None,
                            extra_records: list[dict] | None = None,
                            archived=None, leaving: dict | None = None) -> PreparedUnit:
         """Prepare one unit outside writer.lock (holding only run.lock): daemon reads/renders staged under
         .git/nexus-export/render/<unit>/; touches zero working-tree paths and makes zero Git writes."""
-        promo_through = journal_through if promote_journal_through is _UNSET else promote_journal_through
         prepared = PreparedUnit(
-            unit=unit, reason=reason, journal_through=journal_through, promote_journal_through=promo_through,
-            advance_cursor=advance_cursor, deletes=set(deletes or ()), leaving=leaving, full=full,
+            unit=unit, reason=reason, leaving=leaving, full=full,
             extra_records=[dict(record) for record in extra_records or ()],
             archived_marks=dict(archived or ()),
         )
@@ -626,14 +793,44 @@ class Exporter:
         unit.core = L.ap_of(root.name) or unit.core or root.id.replace("-", "")[:8]
         prepared.root = root
         prepared.nodes = nodes
-        if unit.kind == "program" and L.has_tag(root.name, L.OPT_OUT_TAG):
-            prepared.skipped = "#git--none"
-            return prepared
-        if unit.kind == "dock" and not L.has_tag(root.name, L.DOCK_TAG):
-            prepared.skipped = "the Dock no longer carries #git--nexus"
-            return prepared
-        quick = unit.kind == "program" and self.is_quick(root)
+
+        room = self._room()
+        if unit.kind == "program":
+            prog_ans = room.program(f"[ap:{unit.core}]", live=False)
+            if not isinstance(prog_ans, dict):
+                raise ExportFailed(f"Room.program([ap:{unit.core}]) returned invalid payload")
+            if prog_ans.get("ok") is True:
+                if _require_export_opt_out(prog_ans["data"], f"[ap:{unit.core}]"):
+                    prepared.skipped = "export_opt_out"
+                    return prepared
+            elif prog_ans.get("code") == "not_found":
+                msg = _kind_unrecorded_message(unit.core, "prepare_unit", "no_program")
+                self.log(msg)
+                prepared.skipped = msg
+                return prepared
+            else:
+                raise ExportFailed(
+                    f"Room.program([ap:{unit.core}]) failed: {prog_ans.get('code')}: {prog_ans.get('message')}",
+                    code=prog_ans.get("code"),
+                )
+            kind, missing_code = _room_program_kind(room, unit.core)
+            if kind is None:
+                msg = _kind_unrecorded_message(unit.core, "prepare_unit", missing_code or "not_recorded")
+                self.log(msg)
+                prepared.skipped = msg
+                return prepared
+            quick = kind == "quick"
+        elif unit.kind == "dock":
+            opted_in = {dock["root_id"] for dock in self.settings.docks}
+            if unit.root_id not in opted_in:
+                prepared.skipped = "dock not opted in"
+                return prepared
+            quick = False
+        else:
+            raise ExportFailed(f"unsupported unit kind for prepare_unit: {unit.kind!r}")
+
         prepared.quick = quick
+        boundaries = self.root_boundaries().excluding(core=unit.core, root_id=root.id)
         self._dirs = None
         existing_folder = self.find_folder(unit)
         prepared.folder_at_prepare = existing_folder
@@ -670,16 +867,20 @@ class Exporter:
         chapters = bool(existing_manifest and existing_manifest.get("layout_mode") == "chapters")
         structural_removed: list[str] = []
         notes: list[str] = []
-        preview_removed = self.journaled_removals(promote_from or folder, prepared.deletes, nodes)
+        keep_preview = set(archived or ()) | {r["path"] for r in prepared.extra_records}
+        preview_removed = _absent_removals(existing_manifest, nodes, keep_paths=keep_preview)
         if promote_from:
-            preview_removed = [folder + p[len(promote_from):] for p in preview_removed]
-        if not chapters and L.holds_unit(root):
-            chapters, full = True, True  # a program or tagged Dock inside keeps its own folder, never copied
+            preview_removed = [
+                folder + p[len(promote_from):] if p.startswith(promote_from + "/") else p
+                for p in preview_removed
+            ]
+        if not chapters and L.holds_unit(root, boundaries):
+            chapters, full = True, True  # an independent nested root at any depth keeps its own folder
             if f"{folder}/PROGRAM.md" in committed:
                 structural_removed.append(f"{folder}/PROGRAM.md")
         if not chapters:
             data = None
-            if L.visible_bytes(root) < 2 * self.settings.cap:  # far past the cap: no whole-program render
+            if L.visible_bytes(root, boundaries) < 2 * self.settings.cap:
                 body = await self.source.render(root.id)
                 data = L.with_header(L.header(root.id, L.ap_of(root.name), unit.core, root.created, "live"), body)
             if data is not None and len(data) < self.settings.cap:
@@ -697,20 +898,21 @@ class Exporter:
             self._stage_file(staged_dir, prepared.staged_files, rel, raw)
         if chapters:
             await self._prepare_chapters(
-                prepared, committed, paths, full, preview_removed,
+                prepared, committed, preview_removed, boundaries=boundaries,
                 archived=archived or {}, head_folder=promote_from or folder,
             )
         if unit.kind == "program":
-            card = next((c for c in root.children if not c.completed and L.has_tag(c.name, L.CARD_TAG)), None)
+            card_note = _room_card_markdown(room, unit.core)
             self._stage_file(
                 staged_dir, prepared.staged_files, f"{folder}/CARD.md",
                 L.card_text(unit.core, root.title, "quick" if quick else "full",
-                            root.created, root.id, card.note if card else None),
+                            root.created, root.id, card_note),
             )
         return prepared
 
-    async def _prepare_chapters(self, prepared: PreparedUnit, committed: set[str], paths, full: bool,
-                                preview_removed: list[str], *, archived: dict, head_folder: str) -> None:
+    async def _prepare_chapters(self, prepared: PreparedUnit, committed: set[str],
+                                preview_removed: list[str], *, boundaries: L.RootBoundaries,
+                                archived: dict, head_folder: str) -> None:
         unit, root, folder = prepared.unit, prepared.root, prepared.folder
         manifest, promote_from = prepared.existing_manifest, prepared.promote_from
         files_by_ident, dirs_by_ident = {}, {}
@@ -726,12 +928,7 @@ class Exporter:
             token = L.ap_of(dock.get("ap_id")) or str(dock.get("node_uuid") or "").replace("-", "")[:8].lower()
             if token:
                 dirs_by_ident[token] = remap(str(dock.get("path") or "")).rpartition("/")[2]
-        placement = L.place(root, folder, dirs_by_ident)
-        dirty = set()
-        for path_ids in paths or ():
-            owner = L.record_owner(list(path_ids), placement)
-            if owner:
-                dirty.add(owner)
+        placement = L.place(root, folder, dirs_by_ident, boundaries=boundaries)
         repo_windows = L.windows_path(str(self.repo.path))
         live_files, file_of = set(), {}
         moved_sources: set[str] = set()
@@ -749,22 +946,20 @@ class Exporter:
                                                            repo_windows=repo_windows)
             live_files.add(target)
             file_of[record_id] = target
+            state = "frozen" if L.is_frozen(node.name) else "live"
             prepared.manifest_records.append({
                 "path": target,
                 "node_uuid": node.id,
                 "ap_id": anchor_ids.canonical_ap(L.ap_of(node.name)),
-                "record_kind": M.infer_record_kind(node.name, node.record_kind),
-                "export_state": "frozen" if L.is_frozen(node.name) else "live",
+                "export_state": state,
                 "created_at": L.iso_utc(node.created),
                 "archived_to": None,
             })
-            if full or not current or record_id in dirty:
-                body = await self.source.render(node.id)
-                state = "frozen" if L.is_frozen(node.name) else "live"
-                self._stage_file(
-                    prepared.staged_dir, prepared.staged_files, target,
-                    L.with_header(L.header(node.id, L.ap_of(node.name), unit.core, node.created, state), body),
-                )
+            body = await L.render_chapter(node, boundaries, self.source)
+            self._stage_file(
+                prepared.staged_dir, prepared.staged_files, target,
+                L.with_header(L.header(node.id, L.ap_of(node.name), unit.core, node.created, state), body),
+            )
         artifacts_of = self.artifact_index(folder) or (
             self.artifact_index(head_folder) if head_folder != folder else [])
         present = committed | set(prepared.staged_files)
@@ -775,7 +970,7 @@ class Exporter:
             marks.update(archived or {})
             entries = []
             for child in node.children:
-                if child.completed or L.is_program_root(child.name):
+                if child.completed or L.is_boundary_root(child, boundaries):
                     continue
                 if child.id in placement.folders:
                     entries.append({"title": child.title, "path": f"{placement.folders[child.id][0][len(path) + 1:]}/README.md",
@@ -823,31 +1018,28 @@ class Exporter:
     #   id=oc-export@publish_manifests,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=Publish the unit and root manifests under writer.lock. Carry identifier-named HTML report inventories from committed HEAD only even when their working files are being revised or removed; other artifacts come from this unit apply. This also adopts a report landed before its first unit export without staging report bytes.,
+    #   comment=Publish the unit and root manifests under writer.lock using the closed 6-field record shape (path, node_uuid, ap_id, export_state, created_at, archived_to). Carry identifier-named HTML report inventories from committed HEAD only; other artifacts come from this unit apply.,
     # ]
     def publish_manifests(self, prepared: PreparedUnit, folder: str, removed, artifacts) -> list[str]:
-        """Write this unit's manifest and the root index inside the caller's writer.lock; return both paths to stage.
-        Report inventories come from HEAD, never from an unfinished or mid-revision working folder.
-        A manifest equal to the committed one ignoring updated_at keeps its stamp, so an unchanged unit writes nothing."""
+        """Write this unit's manifest and the root index inside the caller's writer.lock; return both paths to stage."""
         unit, root = prepared.unit, prepared.root
         if prepared.folder_at_prepare is None:
-            existing = None  # a genuinely brand-new unit: nothing to carry over
+            existing = None
         else:
-            # An existing — or just-promoted — unit: promote() has already committed the remapped manifest
-            # under the new folder, and it is the only source of the carried-over non-live records and docks.
             existing = self._load_unit_manifest(folder, advertised=True)
         ap = L.ap_of(root.name)
         core = ap or root.id.replace("-", "")[:8].lower()
-        live_records = [dict(record) for record in prepared.manifest_records]
+        record_keys = ("path", "node_uuid", "ap_id", "export_state", "created_at", "archived_to")
+        live_records = [{k: record.get(k) for k in record_keys} for record in prepared.manifest_records]
         live_paths = {record["path"] for record in live_records}
         extra_paths = {record["path"] for record in prepared.extra_records}
         dropped = set(removed or ()) | {src for src, _ in prepared.moves}
-        records = live_records + [dict(record) for record in prepared.extra_records]
+        records = live_records + [{k: record.get(k) for k in record_keys} for record in prepared.extra_records]
         for record in (existing or {}).get("records") or ():
             path = str(record.get("path") or "")
             if path in live_paths or path in extra_paths or path in dropped:
                 continue
-            carried = dict(record)
+            carried = {k: record.get(k) for k in record_keys}
             if path in prepared.archived_marks:
                 carried["archived_to"] = prepared.archived_marks[path]
             records.append(carried)
@@ -910,15 +1102,15 @@ class Exporter:
         return [f"{folder}/manifest.json", "manifest.json"]
 
     def _publish_earlier_manifests(self, folder: str, extra_records: list[dict], archive: str) -> None:
-        """The typed `not_found` fallback's manifests: the archived pages join the unit's records with their
-        destination, and the root index entry follows; staged under the caller's Repo.bulk()."""
+        """The typed `not_found` fallback's manifests: archived pages join the unit's records with their destination."""
         unit_manifest = self._load_unit_manifest(folder, advertised=True)
         if unit_manifest is None:
             return
+        record_keys = ("path", "node_uuid", "ap_id", "export_state", "created_at", "archived_to")
         paths = {record["path"] for record in extra_records}
-        records = [dict(record) for record in unit_manifest.get("records") or ()
+        records = [{k: record.get(k) for k in record_keys} for record in unit_manifest.get("records") or ()
                    if record.get("path") not in paths]
-        records.extend({**record, "archived_to": archive} for record in extra_records)
+        records.extend({**{k: record.get(k) for k in record_keys}, "archived_to": archive} for record in extra_records)
         unit_manifest["records"] = records
         unit_manifest["updated_at"] = L.iso_utc(self.clock())
         index = self._load_index()
@@ -928,9 +1120,7 @@ class Exporter:
         self.repo.add([f"{folder}/manifest.json", "manifest.json"])
 
     def apply_unit(self, prepared: PreparedUnit, out: Outcome) -> str:
-        """Apply one prepared unit under writer.lock (Repo.bulk()): reconcile folder with HEAD, recompute
-        removals against HEAD, promote+commit under the unified Journal-Through rule, advance cursor, drain
-        pending requests, release writer.lock. Returns 'ok' or 'reprepare'."""
+        """Apply one complete error-free prepared unit under Repo.bulk() writer.lock; returns 'ok' or 'reprepare'."""
         with self.repo.bulk():
             apply_started = time.perf_counter()
             self.repo.ensure_ref_lock_timeouts()
@@ -942,11 +1132,16 @@ class Exporter:
                 if self.repo.staged():
                     self.repo.reset_index()
                 if prepared.promote_from:
-                    self.promote(prepared.unit, prepared.promote_from, prepared.promote_journal_through, out)
+                    self.promote(prepared.unit, prepared.promote_from, out)
                 folder = prepared.folder
                 head_committed = set(self.repo.ls_files(folder))
                 removed = [p for p in prepared.structural_removed if p in head_committed]
-                removed += self.journaled_removals(folder, prepared.deletes, prepared.nodes)
+                if not prepared.gone and prepared.chapters:
+                    unit_manifest = self._load_unit_manifest(folder, advertised=prepared.folder_at_prepare is not None)
+                    keep = (set(prepared.staged_files) | set(prepared.archived_marks)
+                            | {r["path"] for r in prepared.extra_records})
+                    removed += [p for p in _absent_removals(unit_manifest, prepared.nodes, keep_paths=keep)
+                                if p in head_committed]
                 for src, dst in prepared.moves:
                     if src in head_committed:
                         self.repo.move(src, dst)
@@ -965,23 +1160,17 @@ class Exporter:
                     changes = self.repo.staged_names()
                     out.changed = len(changes)
                     message = self.message(prepared.unit, prepared.root, changes, prepared.reason,
-                                           prepared.journal_through, notes, leaving=prepared.leaving)
+                                           notes, leaving=prepared.leaving)
                     out.commit = self.repo.commit(message, allow_empty=bool(prepared.leaving))
                     out.commits += 1
                     out.lines = changes
                 self.remember(prepared.unit)
-                if prepared.advance_cursor:
-                    local = self.state().get("cursor")
-                    new_cursor = max((c for c in (local, prepared.advance_cursor) if c), key=cursor_key)
-                    self.save_state(cursor=new_cursor)
                 self._record_apply_time(time.perf_counter() - apply_started)
                 self._drain_under_writer()
                 return "ok"
             except BaseException:
-                try:
+                with contextlib.suppress(GitError):
                     self.repo.reset_index()
-                except GitError:
-                    pass
                 raise
             finally:
                 self._dirs = None
@@ -990,18 +1179,16 @@ class Exporter:
     #   id=oc-export@export_unit,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One program or tagged Dock brought up to date in two phases: prepare_unit (outside writer.lock: daemon reads/renders staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from the root manifest, re-prepare once outside writer if moved, recompute removals, publish <unit>/manifest.json and the root manifest in the same commit, promotion+unit commits under the unified Journal-Through rule, advance cursor, drain pending requests, release writer). A failed prepare writes nothing; a unit gone from Workflowy keeps its files.,
+    #   comment=One program or opted-in Dock brought up to date in two phases: prepare_unit (outside writer.lock: Room reads, daemon reads, RootBoundaries/render_chapter staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from root manifest, re-prepare once if moved, apply fail-closed absence removals on unfrozen unarchived missing records, publish unit and root manifests, commit, drain pending requests). Any prepare failure aborts before apply_unit and writes/removes nothing.,
     # ]
-    async def export_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
-                          promote_journal_through=_UNSET, advance_cursor: str | None = None,
-                          full: bool = False, extra_written=(), extra_files: dict[str, bytes] | None = None,
+    async def export_unit(self, unit: Unit, *, reason: str, full: bool = True,
+                          extra_written=(), extra_files: dict[str, bytes] | None = None,
                           extra_records: list[dict] | None = None,
                           archived=None, leaving: dict | None = None) -> Outcome:
-        """Bring one program (or tagged Dock) up to date via Prepare (no writer) -> Apply (writer.lock)."""
+        """Bring one program or opted-in Dock up to date via Prepare (no writer) -> Apply (writer.lock)."""
         started = time.perf_counter()
         out = Outcome(unit=unit.core or unit.root_id[:8])
         staged_dirs: list[Path] = []
-        # Back-compat for callers passing extra_written paths already on disk: read bytes for staging.
         merged_extra = dict(extra_files or {})
         for rel in extra_written or ():
             if rel not in merged_extra:
@@ -1011,10 +1198,8 @@ class Exporter:
         try:
             for attempt in range(2):
                 prepared = await self.prepare_unit(
-                    unit, paths=paths, deletes=deletes, reason=reason, journal_through=journal_through,
-                    promote_journal_through=promote_journal_through, advance_cursor=advance_cursor,
-                    full=full, extra_files=merged_extra, extra_records=extra_records, archived=archived,
-                    leaving=leaving,
+                    unit, reason=reason, full=full, extra_files=merged_extra,
+                    extra_records=extra_records, archived=archived, leaving=leaving,
                 )
                 if prepared.staged_dir is not None:
                     staged_dirs.append(prepared.staged_dir)
@@ -1033,7 +1218,7 @@ class Exporter:
                 if attempt == 1:
                     raise ExportFailed(f"{out.unit}: folder moved at HEAD twice during apply")
             return out
-        except Exception as error:  # noqa: BLE001 — one program's failure never commits half of it
+        except Exception as error:  # noqa: BLE001 — one unit's failure never commits half of it
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
             out.error_code = tool_error_code(error)
             return out
@@ -1047,18 +1232,13 @@ class Exporter:
         self.repo.write(rel, data)
         written.append(rel)
 
-    @staticmethod
-    def is_quick(root: L.Node) -> bool:
-        from oc_common import quick_policy
-        return quick_policy(html.unescape(root.note or "")) is not None
-
     # @beacon[
     #   id=oc-export@promote,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The one promotion move out of quick/ as a rename-only commit inside apply_unit's writer hold, carrying the two manifests changed with it (folder, program_profile "full", and every card/book/index/record/dock/artifact path remapped): its Journal-Through obeys the unified trailer rule (earliest first-write among later ripe, unripe, failed, and the promoted unit itself) so a failure before the unit's content commit leaves the cursor at or before this unit's first write.,
+    #   comment=The one promotion move out of quick/ as a rename-only commit inside apply_unit's writer hold, carrying the two manifests changed with it (folder, program_profile 'full', and every card/book/index/record/dock/artifact path remapped).,
     # ]
-    def promote(self, unit: Unit, folder: str, journal_through: str | None, out: Outcome) -> str:
+    def promote(self, unit: Unit, folder: str, out: Outcome) -> str:
         """The one move: out of quick/, as a commit that only moves (Git sees renames, byte for byte) plus manifests."""
         new = L.promoted_folder(folder)
 
@@ -1089,8 +1269,7 @@ class Exporter:
         M.atomic_write_manifest(self.repo, "manifest.json", index)
         self.repo.add([f"{new}/manifest.json", "manifest.json"])
         message = (f"{unit.core} · promoted · moved out of quick/\n\nMoved-From: {folder}\nMoved-To: {new}\n"
-                   f"Reason: promoted to the full procedure (a commit of renames only)\n"
-                   + (f"Journal-Through: {journal_through}\n" if journal_through else ""))
+                   "Reason: promoted to the full procedure (a commit of renames only)\n")
         out.commit = self.repo.commit(message)
         out.commits += 1
         self._dirs = None
@@ -1135,22 +1314,7 @@ class Exporter:
             (skipped if full.stat().st_size > L.ARTIFACT_LIMIT else keep).append(f"{folder}/{rel}")
         return keep, skipped
 
-    def journaled_removals(self, folder: str, deletes, nodes) -> list[str]:
-        """A file is removed only for a journaled delete of an unfrozen page: the unit manifest names the file the
-        page had and whether it was frozen, so no Git search or file header is read."""
-        unit_manifest = self._load_unit_manifest(folder)
-        if unit_manifest is None:
-            return []
-        out = []
-        for node_id in deletes or ():
-            if node_id in nodes:
-                continue  # still there (deleted and restored, or a different subtree)
-            for record in unit_manifest.get("records") or ():
-                if record.get("node_uuid") == node_id and record.get("export_state") != "frozen":
-                    out.append(record["path"])
-        return out
-
-    def message(self, unit, root, changes, reason, journal_through, notes, *, leaving=None) -> str:
+    def message(self, unit, root, changes, reason, notes, *, leaving=None) -> str:
         kinds = {"A": 0, "M": 0, "D": 0, "R": 0}
         for line in changes:
             kinds[line[:1]] = kinds.get(line[:1], 0) + 1
@@ -1175,124 +1339,51 @@ class Exporter:
         body += [""] + [f"Note: {n}" for n in notes] + [f"Reason: {reason}"]
         if leaving:
             body.append(f"Archive: {leaving.get('archive') or 'leaving Workflowy for an archive file'}")
-        if journal_through:
-            body.append(f"Journal-Through: {journal_through}")
         return "\n".join(body) + "\n"
 
-    # ------------------------------------------------------------------ the timer's tick
+    # ------------------------------------------------------------------ the timer's tick & nightly sweep
     # @beacon[
     #   id=oc-export@tick,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One timer tick, holding only run.lock: drains pending foreground requests first (taking writer.lock only when pending exist), reads the write journal from the cursor, marks ripe units (quiet 2 min or waiting 15 min), and exports each oldest first via Prepare (outside writer) then Apply (under Repo.bulk()); unified Journal-Through rule puts a promotion rename commit at or before the promoted unit's first write; saves cursor after each apply and at end of tick.,
+    #   comment=One scheduled run holding only run.lock: drains pending foreground requests, selects units from exportable_units() (non-export_opt_out Room.programs() union Settings.docks), exports each via Prepare (outside writer) then Apply (under Repo.bulk()), and records last_tick.,
     # ]
-    async def tick(self) -> list[Outcome]:
+    async def tick(self, reason: str = "export run") -> list[Outcome]:
         self.drain_pending()
-        if self.journal is None:
-            return []
-        cursor = self.cursor()
-        if cursor is None:
-            end = self.journal.end()
-            self.save_state(cursor=end)
-            self.log(f"journal: starting at its end {end}; the sweep covers what came before")
-            return []
-        lines, end = self.journal.read(cursor)
-        units = self.units()
-        pending: dict[str, Pending] = {}
-        now = self.clock()
-        for at, line in lines:
-            if line.get("outcome") != "accepted":
-                continue
-            target, tags = line.get("target"), line.get("tags") or []
-            when = parse_time(line.get("t")) or now
-            if target and L.ROOT_TAG in tags and target not in units and L.OPT_OUT_TAG not in tags:
-                units[target] = Unit(kind="program", root_id=target)
-            chains = [list(line.get("ancestors") or [])]
-            if line.get("parent_ancestors") is not None:
-                chains.append(list(line.get("parent_ancestors") or []) + [target])
-            for chain in chains:
-                owner = next((nid for nid in reversed(chain) if nid in units), None)
-                if owner is None:
-                    continue
-                entry = pending.get(owner)
-                if entry is None:
-                    entry = pending[owner] = Pending(first=when, last=when, first_at=at)
-                entry.last = max(entry.last, when)
-                entry.paths.append(chain)
-                entry.writes += 1
-                if line.get("kind") == "delete" and target:
-                    entry.deletes.add(target)
-        ripe = sorted((rid for rid, p in pending.items()
-                       if now - p.last >= self.settings.quiet or now - p.first >= self.settings.wait),
-                      key=lambda rid: cursor_key(pending[rid].first_at))
-        waiting = [p.first_at for rid, p in pending.items() if rid not in ripe]
-        outcomes = []
-        for index, rid in enumerate(ripe):
-            later = [pending[r].first_at for r in ripe[index + 1:]] + waiting
-            through = min(later, key=cursor_key) if later else end
-            p = pending[rid]
-            promote_through = min([p.first_at] + later, key=cursor_key)
-            outcome = await self.export_unit(
-                units[rid], paths=p.paths, deletes=p.deletes, journal_through=through,
-                promote_journal_through=promote_through, advance_cursor=through,
-                reason=f"journal: {p.writes} write{'s' if p.writes != 1 else ''}, "
-                       f"{'quiet two minutes' if now - p.last >= self.settings.quiet else 'fifteen minutes waiting'}",
-            )
-            outcomes.append(outcome)
-            if outcome.error:
-                waiting.append(p.first_at)
-        failed_at = [pending[o_rid].first_at for o_rid, o in zip(ripe, outcomes) if o.error]
-        keep = [p.first_at for rid, p in pending.items() if rid not in ripe] + failed_at
-        self.save_state(cursor=min(keep, key=cursor_key) if keep else end, last_tick=now)
+        units = self.exportable_units()
+        outcomes = [await self.export_unit(unit, reason=reason, full=True) for unit in units]
+        self.save_state(last_tick=self.clock())
         return outcomes
 
-    # ------------------------------------------------------------------ the nightly sweep
     async def discover(self) -> list[Unit]:
-        """Every live program Room's indexed inventory lists (sealed ones included: a sealed root not yet archived still
-        exports), a root tagged #git--none skipped; plus every Dock already exported."""
-        import oc_seal_status
-        found = []
-        for core in sorted(await oc_seal_status.program_cores(include_sealed=True)):
-            root = await self.source.read_root(f"[ap:{core}]")
-            if root.get("error") or root.get("archived") or not root.get("id"):
-                continue
-            name = root.get("name") or ""
-            if L.is_program_root(name) and not L.has_tag(name, L.OPT_OUT_TAG):
-                found.append(Unit(kind="program", root_id=root["id"], core=core))
-        found += [u for u in self.units().values() if u.kind == "dock"]
-        return found
+        """Every exportable unit: non-export_opt_out Room programs union declared Settings.docks."""
+        return self.exportable_units()
 
     # @beacon[
     #   id=oc-export@sweep,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The nightly sweep (the first run at or after 03:00 Eastern, or run --sweep), under run.lock: discovers and prepares/applies every live program and exported Dock unit by unit (releasing writer.lock between units), applies STARRED.md as a unit, updates sweep state, and marks housekeeping due so cmd_run spawns git gc at idle priority AFTER releasing run.lock.,
+    #   comment=The nightly sweep (first run at or after 03:00 Eastern, or run --sweep), under run.lock: exports exportable_units() unit by unit (releasing writer.lock between units), rebuilds STARRED.md from Room.marks, updates sweep state, and marks housekeeping due so cmd_run runs git gc at idle priority AFTER releasing run.lock.,
     # ]
     async def sweep(self, reason: str = "nightly sweep", only: list[Unit] | None = None) -> list[Outcome]:
-        start = self.journal.end() if self.journal else None
-        through = self.cursor()
+        self.drain_pending()
         units = only if only is not None else await self.discover()
-        outcomes = []
-        for unit in units:
-            outcomes.append(await self.export_unit(unit, reason=reason, journal_through=through, full=True))
+        outcomes = [await self.export_unit(unit, reason=reason, full=True) for unit in units]
         if only is None:
-            outcomes.append(self.write_starred(through))
+            outcomes.append(self.write_starred())
             self._housekeeping_due = True
-            changes = {"last_sweep": self.clock(), "last_sweep_day": f"{L.eastern(self.clock()):%Y-%m-%d}"}
-            if start and not any(o.error for o in outcomes):
-                changes["cursor"] = max((c for c in (start, self.state().get("cursor")) if c), key=cursor_key)
-            self.save_state(**changes)
+            now = self.clock()
+            self.save_state(last_tick=now, last_sweep=now, last_sweep_day=f"{L.eastern(now):%Y-%m-%d}")
         return outcomes
 
-    def write_starred(self, through) -> Outcome:
-        """Prepare STARRED.md outside writer.lock (under run.lock), then apply under Repo.bulk()."""
+    def write_starred(self) -> Outcome:
+        """Prepare STARRED.md from Room.marks outside writer.lock (under run.lock), then apply under Repo.bulk()."""
         out = Outcome(unit="STARRED.md")
         staged_dir = None
         try:
-            import oc_history_settings
-            settings = oc_history_settings.load()
-            stars = set(_mark_cores(settings.mark_path("stars"), "pins"))
-            pins = set(_mark_cores(settings.mark_path("showcase"), "showcase"))
+            room = self._room()
+            stars = _room_marked_program_cores(room, "star")
+            pins = _room_marked_program_cores(room, "showcase")
             rows = []
             self._dirs = None
             index = self._load_index()
@@ -1319,8 +1410,7 @@ class Exporter:
                     self.repo.add(["STARRED.md"])
                     if self.repo.staged():
                         out.commit = self.repo.commit(
-                            f"nexus-data · STARRED.md · {len(rows)} programs\n\nReason: nightly sweep\n"
-                            + (f"Journal-Through: {through}\n" if through else ""))
+                            f"nexus-data · STARRED.md · {len(rows)} programs\n\nReason: nightly sweep\n")
                         out.commits = 1
                 except BaseException:
                     with contextlib.suppress(GitError):
@@ -1340,12 +1430,38 @@ class Exporter:
         now = L.eastern(self.clock())
         return now.hour >= SWEEP_HOUR and self.state().get("last_sweep_day") != f"{now:%Y-%m-%d}"
 
+    # ------------------------------------------------------------------ dock opt-in acts
+    async def dock_add(self, handle: str, *, settings_file: Path | None = None) -> tuple[dict[str, str], Outcome]:
+        """Verify live Anchor Dock (and not a Room program) via one read, record in export.json, and export it."""
+        records = await self.source.records(handle)
+        root_id = root_id_of(records, handle)
+        root, _ = L.build_tree(records, root_id)
+        if not L.is_dock(root.name):
+            raise ExportFailed(f"{handle} is not an Anchor Dock", code="not_a_dock")
+        ap = L.ap_of(root.name)
+        if ap is not None:
+            ans = self._room().program(f"[ap:{ap}]", live=False)
+            if isinstance(ans, dict) and ans.get("ok") is True:
+                raise ExportFailed(f"[ap:{ap}] is a Room program, not a standalone Dock", code="is_a_program")
+            if not isinstance(ans, dict) or ans.get("code") != "not_found":
+                code = ans.get("code") if isinstance(ans, dict) else None
+                msg = ans.get("message") if isinstance(ans, dict) else str(ans)
+                raise ExportFailed(f"Room.program([ap:{ap}]) failed: {code}: {msg}", code=code)
+        core = ap or root.id.replace("-", "")[:8].lower()
+        entry = {"core": core, "root_id": root.id}
+        self.settings.docks = [d for d in self.settings.docks if d["root_id"] != root.id] + [entry]
+        save_settings(self.settings, settings_file)
+        outcome = await self.export_unit(Unit("dock", root.id, core), reason=f"dock add {handle}", full=True)
+        if outcome.error:
+            raise ExportFailed(outcome.error, code=outcome.error_code)
+        return entry, outcome
+
     # ------------------------------------------------------------------ now, the checkpoint, and dir
     # @beacon[
     #   id=oc-export@now,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=oc.sh export now HANDLE --reason, and the checkpoint before an archive's delete: every program (or Dock tagged #git--nexus) at, above or beneath the handle exported in full, and every earlier-record Dock beneath it rendered into its program's folder (export_earlier); leaving=True marks each commit with an Archive line, made even when nothing changed, naming the file the delete names when the checkpoint passes one (a retried piece's -retry-N export), else the cut receipt's. Raises ExportFailed when any of them fails, so the delete fails closed.,
+    #   comment=oc.sh export now HANDLE --reason, and the checkpoint before an archive's delete: exports every non-opted-out Room program or Settings.docks Dock at, above or beneath the handle (innermost-first opt-out stops immediately), plus cut-ledger earlier-record Docks beneath it; leaving=True marks each commit with an Archive line even when nothing changed. Raises ExportFailed when any fails, failing closed.,
     # ]
     async def now(self, handle: str, reason: str, *, leaving: bool = False, archive: str | None = None) -> list[Outcome]:
         units = await self.units_for(handle)
@@ -1354,43 +1470,48 @@ class Exporter:
             if unit.kind == "earlier":
                 if archive:  # the file this delete names wins over the cut receipt's first file
                     unit.archive = archive
-                outcomes.append(await self.export_earlier(unit, reason=f"now: {reason}", journal_through=self.cursor()))
+                outcomes.append(await self.export_earlier(unit, reason=f"now: {reason}"))
                 continue
             gone = {"subject": "leaves Workflowy", "archive": archive} if leaving else None
-            outcomes.append(await self.export_unit(unit, reason=f"now: {reason}", journal_through=self.cursor(),
-                                                   full=True, leaving=gone))
+            outcomes.append(await self.export_unit(unit, reason=f"now: {reason}", full=True, leaving=gone))
         failed = [o for o in outcomes if o.error]
         if failed:
             raise ExportFailed("; ".join(f"{o.unit}: {o.error}" for o in failed))
         return outcomes
 
     async def units_for(self, handle: str) -> list[Unit]:
-        """The program or tagged Dock holding a handle (the innermost one), else every program, tagged Dock and
-        earlier-record Dock at or beneath it (completed ones too: they leave with the rest)."""
+        """Innermost Room program or Settings.docks Dock holding handle (stopping immediately on export_opt_out),
+        else exportable units and cut-ledger earlier-record Docks at or beneath it."""
         rows = await self.source.ancestors(handle)
         chain = [r for r in rows if r.get("id")]
-        for row in reversed(chain):
-            name = row.get("name") or ""
-            if L.is_program_root(name):
-                return [] if L.has_tag(name, L.OPT_OUT_TAG) else [Unit("program", row["id"], L.ap_of(name))]
-            if L.is_dock(name) and L.has_tag(name, L.DOCK_TAG):
-                return [Unit("dock", row["id"], L.ap_of(name))]
         if not chain:
-            raise ExportFailed(f"{handle}: not found")
+            raise ExportFailed(f"{handle}: not found", code="not_found")
+        programs = _room_all_programs(self._room())
+        docks_by_id = {dock["root_id"]: dock["core"] for dock in self.settings.docks}
+        for row in reversed(chain):
+            ap = L.ap_of(row.get("name"))
+            if ap is not None and ap in programs:
+                if _require_export_opt_out(programs[ap], f"[ap:{ap}]"):
+                    return []
+                return [Unit("program", row["id"], ap)]
+            if row["id"] in docks_by_id:
+                return [Unit("dock", row["id"], docks_by_id[row["id"]])]
         records = await self.source.records(chain[-1]["id"])
-        cuts = earlier_index()
-        found = []
+        cuts = _cut_ledger_docks(self.cut_ledger_path)
+        exportable_cores = {
+            core for core, row in programs.items()
+            if not _require_export_opt_out(row, f"[ap:{core}]")
+        }
+        found: list[Unit] = []
         for row in records:
-            name = row.get("name") or ""
-            if L.has_tag(name, L.OPT_OUT_TAG):
-                continue
-            if L.is_program_root(name):
-                found.append(Unit("program", row["id"], L.ap_of(name)))
-            elif L.is_dock(name) and L.has_tag(name, L.DOCK_TAG):
-                found.append(Unit("dock", row["id"], L.ap_of(name)))
+            ap = L.ap_of(row.get("name"))
+            if ap is not None and ap in exportable_cores:
+                found.append(Unit("program", row["id"], ap))
+            elif row["id"] in docks_by_id:
+                found.append(Unit("dock", row["id"], docks_by_id[row["id"]]))
             else:
-                earlier = earlier_unit(row, cuts)
-                if earlier:
+                earlier = _cut_earlier_unit(row, cuts)
+                if earlier is not None:
                     found.append(earlier)
         return found
 
@@ -1398,9 +1519,9 @@ class Exporter:
     #   id=oc-export@export_earlier,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The checkpoint for an earlier-record Dock about to be archived: renders every page outside writer.lock (in-memory/render scratch), then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, a nested page gets its own file, README marks archived, the manifest records archived_to; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk() and carries them into both manifests there too.,
+    #   comment=The checkpoint for a cut-ledger earlier-record Dock about to be archived: renders every page outside writer.lock, then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, README marks archived, the manifest records archived_to; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk() and carries them into both manifests.,
     # ]
-    async def export_earlier(self, unit: Unit, *, reason: str, journal_through: str | None) -> Outcome:
+    async def export_earlier(self, unit: Unit, *, reason: str) -> Outcome:
         started = time.perf_counter()
         out = Outcome(unit=f"{unit.core} (earlier record)")
         try:
@@ -1410,7 +1531,7 @@ class Exporter:
             self._dirs = None
             folder = self.find_folder(program)
             if folder is None:
-                first = await self.export_unit(program, reason=reason, journal_through=journal_through, full=True)
+                first = await self.export_unit(program, reason=reason, full=True)
                 if first.error:
                     raise ExportFailed(f"its program {unit.core} could not be exported first: {first.error}")
                 out.commits += first.commits
@@ -1441,19 +1562,23 @@ class Exporter:
                 extra_files[target] = L.with_header(
                     L.header(page.id, L.ap_of(page.name), unit.core, page.created, state), body)
                 extra_records.append({
-                    "path": target, "node_uuid": page.id,
+                    "path": target,
+                    "node_uuid": page.id,
                     "ap_id": anchor_ids.canonical_ap(L.ap_of(page.name)),
-                    "record_kind": M.infer_record_kind(page.name, page.record_kind),
-                    "export_state": state, "created_at": L.iso_utc(page.created), "archived_to": None,
+                    "export_state": state,
+                    "created_at": L.iso_utc(page.created),
+                    "archived_to": None,
                 })
                 lines.append(target)
             archive = unit.archive or "an archive file"
-            number = EARLIER_NAME.search(L.name_text(dock.name))
-            leaving = {"subject": f"earlier record{f', cut at -{number[1]}' if number else ''} · "
-                                  f"{len(pages)} page{'s' if len(pages) != 1 else ''} archived to {archive}",
-                       "archive": archive, "lines": lines}
+            label = unit.cut_name or "earlier record"
+            leaving = {
+                "subject": f"{label} · {len(pages)} page{'s' if len(pages) != 1 else ''} archived to {archive}",
+                "archive": archive,
+                "lines": lines,
+            }
             program.folder = folder
-            result = await self.export_unit(program, reason=reason, journal_through=journal_through,
+            result = await self.export_unit(program, reason=reason,
                                             extra_files=extra_files, extra_records=extra_records,
                                             archived={p: archive for p in lines}, leaving=leaving)
             if result.error and result.error_code == "not_found":
@@ -1472,8 +1597,7 @@ class Exporter:
                         result.commit = self.repo.commit(
                             f"{unit.core} · {leaving['subject']}\n\n"
                             + "".join(f"leaving  {p}\n" for p in lines)
-                            + f"\nReason: {reason}\nArchive: {archive}\n"
-                            + (f"Journal-Through: {journal_through}\n" if journal_through else ""),
+                            + f"\nReason: {reason}\nArchive: {archive}\n",
                             allow_empty=True,
                         )
                         result.commits = 1
@@ -1501,14 +1625,10 @@ class Exporter:
     #   id=oc-export@folder_for,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=oc.sh export dir and the HTML door find an existing identifier folder first without a daemon call when token is given; otherwise create it under its program or tagged Dock or standalone reports/yyyy/mm. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
+    #   comment=oc.sh export dir and the HTML door find an existing identifier folder first without a daemon call when token is given; otherwise walk ancestors innermost-first over ALL Room programs (stopping immediately to reports/yyyy/mm on export_opt_out) and Settings.docks. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
     # ]
     async def folder_for(self, handle: str, *, token: str | None = None) -> Path:
-        """oc.sh export dir: the folder for a page's artifacts, named by `token` (a report's own AP-ID) when given,
-        else by the page's own AP-ID or uuid8. A folder of that name that already exists is the answer, wherever its
-        program's folder has moved; otherwise ‹unit folder›/artifacts/‹ident›/ for a page in a program or tagged Dock
-        (the unit's own AP for the root), else reports/‹yyyy›/‹mm›/‹ident›/. The folder is created; nothing is
-        committed until commit_artifact through oc.sh html land."""
+        """oc.sh export dir: the folder for a page's artifacts, named by `token` when given, else its AP-ID/uuid8."""
         if token is not None and (found := artifact_dir(self.repo.path, token)) is not None:
             return found
         rows = [r for r in await self.source.ancestors(handle) if r.get("id")]
@@ -1519,32 +1639,47 @@ class Exporter:
             token = L.ap_of(target.get("name")) or target["id"].replace("-", "")[:8]
             if ARTIFACT_IDENT.fullmatch(token) and (found := artifact_dir(self.repo.path, token)) is not None:
                 return found
+        room = self._room()
+        programs = _room_all_programs(room)
+        docks_by_id = {dock["root_id"]: dock["core"] for dock in self.settings.docks}
         for row in reversed(rows):
-            name = row.get("name") or ""
-            kind = "program" if L.is_program_root(name) else ("dock" if L.is_dock(name) and L.has_tag(name, L.DOCK_TAG) else None)
-            if not kind:
-                continue
-            unit = Unit(kind, row["id"], L.ap_of(name))
-            folder = self.find_folder(unit)
-            if folder is None:
-                records = await self.source.records(row["id"])
-                root, _ = L.build_tree(records, row["id"])
-                folder = (L.program_folder(root.created, unit.core, root.name, self.is_quick(root))
-                          if kind == "program" else L.dock_folder(unit.core, root.name))
-            path = self.repo.path / folder / "artifacts" / token
-            path.mkdir(parents=True, exist_ok=True)
-            return path
+            ap = L.ap_of(row.get("name"))
+            if ap is not None and ap in programs:
+                if _require_export_opt_out(programs[ap], f"[ap:{ap}]"):
+                    break  # opted-out innermost program stops immediately -> standalone reports/YYYY/MM/<token>
+                unit = Unit("program", row["id"], ap)
+                folder = self.find_folder(unit)
+                if folder is None:
+                    prog_kind, missing_code = _room_program_kind(room, ap)
+                    if prog_kind is None:
+                        raise ExportFailed(
+                            _kind_unrecorded_message(ap, "folder_for", missing_code or "not_recorded"),
+                            code=missing_code or "not_recorded",
+                        )
+                    records = await self.source.records(row["id"])
+                    root, _ = L.build_tree(records, row["id"])
+                    folder = L.program_folder(root.created, ap, root.name, prog_kind == "quick")
+                path = self.repo.path / folder / "artifacts" / token
+                path.mkdir(parents=True, exist_ok=True)
+                return path
+            if row["id"] in docks_by_id:
+                core = docks_by_id[row["id"]]
+                unit = Unit("dock", row["id"], core)
+                folder = self.find_folder(unit)
+                if folder is None:
+                    records = await self.source.records(row["id"])
+                    root, _ = L.build_tree(records, row["id"])
+                    folder = L.dock_folder(core, root.name)
+                path = self.repo.path / folder / "artifacts" / token
+                path.mkdir(parents=True, exist_ok=True)
+                return path
         day = L.eastern(self.clock())
         path = self.repo.path / "reports" / f"{day:%Y}" / f"{day:%m}" / token
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     def _publish_artifact_manifests(self, rel: Path, paths: list[str]) -> None:
-        """Carry one artifact folder into its unit's manifest and the root index (inside the caller's writer.lock);
-        the root manifest is staged only when its bytes changed. A standalone reports/ artifact carries no unit.
-        An advertised unit's manifest must exist (ManifestMissingError otherwise): a genuinely empty repository
-        bootstraps, while a pre-manifest repository with export content is refused until
-        `oc.sh export manifest-backfill` runs."""
+        """Carry one artifact folder into its unit's manifest and the root index (inside the caller's writer.lock)."""
         ident = rel.name
         prefix = rel.as_posix().rstrip("/") + "/"
         rel_files = sorted(path[len(prefix):] for path in paths if path.startswith(prefix))
@@ -1554,8 +1689,7 @@ class Exporter:
             folder = str(((index.get("units") or {}).get(unit_core) or {}).get("folder") or "")
             unit_manifest = self._load_unit_manifest(folder, advertised=True)
             if unit_manifest is None:
-                raise M.ManifestMissingError(
-                    f"the root manifest names no folder for {unit_core}; run `oc.sh export manifest-backfill` first.")
+                raise M.ManifestMissingError(f"the root manifest names no folder for {unit_core}.")
             artifacts = [artifact for artifact in unit_manifest.get("artifacts") or ()
                          if artifact.get("ident") != ident]
             if rel_files:
@@ -1583,12 +1717,11 @@ class Exporter:
     #   id=oc-export@commit_artifact,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own under the caller's writer lock (Repo.foreground() via gitwriter's artifact applier or direct caller), carrying the folder into <unit>/manifest.json and the root manifest. Request-driven commits carry Request: <id> and no Journal-Through trailer. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged.,
+    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own under the caller's writer lock, carrying the folder into <unit>/manifest.json and the root manifest. Request-driven commits carry Request: <id>. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged.,
     # ]
     def commit_artifact(self, folder: Path, *, title: str, reason: str,
-                        request_id: str | None = None, carry_journal_through: bool = True) -> str | None:
-        """One artifact folder (a report's, named by its identifier), committed now; the commit, or None when nothing
-        changed, including tracked removals inside this folder only. The caller holds writer.lock."""
+                        request_id: str | None = None) -> str | None:
+        """One artifact folder (a report's, named by its identifier), committed now under writer.lock."""
         folder = Path(folder)
         try:
             rel = folder.resolve().relative_to(self.repo.path.resolve())
@@ -1615,14 +1748,11 @@ class Exporter:
             if not self.repo.staged():
                 return None
             self._publish_artifact_manifests(rel, paths)
-            through = self.cursor() if (carry_journal_through and not request_id) else None
             body = [f"{ident} · HTML report · {' '.join(str(title).split())}", ""]
             for line in self.repo.staged_names():
                 status, _, path = line.partition("\t")
                 body.append(f"{status[:1].lower()}  {path.replace(chr(9), ' → ')}")
             body += ["", f"Reason: {' '.join(str(reason).split())}"]
-            if through:
-                body.append(f"Journal-Through: {through}")
             if request_id:
                 body.append(f"Request: {request_id}")
             return self.repo.commit("\n".join(body) + "\n")
@@ -1632,8 +1762,7 @@ class Exporter:
 
 
 def gone_error(error: Exception) -> bool:
-    """Final answers for a node no longer live in Workflowy, including an archived read-only root.
-    Its archive checkpoint already committed it; forget the watched unit without touching its files or marks."""
+    """Final answers for a node no longer live in Workflowy, including an archived read-only root."""
     return tool_error_code(error) in ("not_found", "archived_node_read_only")
 
 
@@ -1648,39 +1777,26 @@ def root_id_of(records: list[dict], handle: str) -> str:
     return tops[0]
 
 
-def earlier_index() -> dict[str, dict]:
-    """The cut ledger's earlier-record Docks: {dock uuid: its cut receipt} (program, root, file)."""
-    try:
-        import oc_archive_cut
-        events = oc_archive_cut.ledger_read()
-    except Exception:  # noqa: BLE001 — no ledger: the Dock's name and note still tie it to its program
-        return {}
-    return {e["dock"]: e for e in events if e.get("event") == "cut" and e.get("dock")}
+def dock_remove(settings: Settings, handle: str, *, settings_file: Path | None = None) -> dict[str, str] | None:
+    """Remove an opted-in Dock from export.json while leaving committed nexus-data/docks/ history untouched."""
+    raw = str(handle or "").strip()
+    core = L.ap_of(raw) or re.sub(r"^\[ap:|\]$", "", raw).strip().upper()
+    removed = None
+    kept: list[dict[str, str]] = []
+    for entry in settings.docks:
+        if removed is None and (entry["root_id"] == raw or entry["core"].upper() == core):
+            removed = dict(entry)
+        else:
+            kept.append(entry)
+    if removed is not None:
+        settings.docks = kept
+        save_settings(settings, settings_file)
+    return removed
 
 
-def earlier_unit(row: dict, cuts: dict) -> Unit | None:
-    """An earlier-record Dock tied to its program by the cut ledger's dock and root, else by its name and note."""
-    receipt = cuts.get(row.get("id"))
-    if receipt and receipt.get("root"):
-        core = re.sub(r"^\[ap:|\]$", "", str(receipt.get("program") or "")) or None
-        file = re.split(r"[\\/]", str(receipt.get("file") or ""))[-1] or None
-        return Unit("earlier", row["id"], core, program_root=receipt["root"], archive=file)
-    name, note = L.name_text(row.get("name")), html.unescape(row.get("note") or "")
-    match = EARLIER_NOTE.search(note) if EARLIER_NAME.search(name) else None
-    if not match:
-        return None
-    handle = match[1]
-    core = re.sub(r"^\[ap:|\]$", "", handle) if handle.startswith("[ap:") else None
-    return Unit("earlier", row["id"], core.upper() if core else None, program_root=handle)
-
-
-def _mark_cores(path, key) -> list[str]:
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    marks = data.get(key) if isinstance(data, dict) else None
-    return [k.split(":", 1)[1] for k in (marks or {}) if isinstance(k, str) and k.startswith("program:")]
+def dock_list(settings: Settings) -> list[dict[str, str]]:
+    """Return declared opted-in Docks from export.json."""
+    return [dict(entry) for entry in settings.docks]
 
 
 def parse_time(text) -> float | None:
@@ -1692,6 +1808,25 @@ def parse_time(text) -> float | None:
 
 # ============================================================================= the timer
 
+def _resolve_timer_manager(*, registry_path: Path | None = None) -> str:
+    row = oc_tripwire.check_timer_registry_for_enable(
+        f"{UNIT}.timer",
+        timer_path=HERE / "systemd" / f"{UNIT}.timer",
+        registry_path=registry_path,
+    )
+    return row["manager"]
+
+
+def _timer_unit_dir(manager: str, *, unit_dir: Path | None = None) -> Path:
+    if unit_dir is not None:
+        return Path(unit_dir)
+    if manager == "system":
+        return UNIT_DIR
+    if manager == "user":
+        return Path.home() / ".config" / "systemd" / "user"
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
 def render_units(user: str, home: str) -> dict[str, str]:
     launcher = str(stable_entry("scripts/oc.sh", origin=__file__)).replace("\\", "\\\\").replace('"', '\\"') \
         .replace("%", "%%").replace("$", "$$")
@@ -1701,17 +1836,51 @@ def render_units(user: str, home: str) -> dict[str, str]:
 
 
 def sudo(*command, input_text=None) -> str:
-    done = subprocess.run(["sudo", "-n", *command], input=input_text, capture_output=True, text=True, timeout=120)
+    done = subprocess.run(["sudo", "-n", *command], input=input_text, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout or '').strip()[:300]}")
     return done.stdout
 
 
-def timer_state() -> dict:
+def _run_systemctl(manager: str, *args: str) -> str:
+    if manager == "system":
+        return sudo("systemctl", *args)
+    if manager == "user":
+        done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError(f"systemctl --user {' '.join(args)}: {(done.stderr or done.stdout or '').strip()[:300]}")
+        return done.stdout
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
+def _write_user_unit(target: Path, content: str) -> None:
+    import tempfile
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content.encode("utf-8"))
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def timer_state(*, unit_dir: Path | None = None, registry_path: Path | None = None) -> dict:
+    manager = _resolve_timer_manager(registry_path=registry_path)
+    target_dir = _timer_unit_dir(manager, unit_dir=unit_dir)
+    prefix = ["systemctl"] if manager == "system" else ["systemctl", "--user"]
+
     def ask(*args):
-        done = subprocess.run(["systemctl", *args, f"{UNIT}.timer"], capture_output=True, text=True, timeout=30)
+        done = subprocess.run([*prefix, *args, f"{UNIT}.timer"], capture_output=True, text=True)
         return done.stdout.strip() or done.stderr.strip()
-    installed = (UNIT_DIR / f"{UNIT}.timer").exists()
+
+    installed = (target_dir / f"{UNIT}.timer").exists()
     return {"installed": installed, "enabled": ask("is-enabled") if installed else "not installed",
             "active": ask("is-active") if installed else "inactive"}
 
@@ -1720,34 +1889,56 @@ def timer_state() -> dict:
 #   id=oc-export@timer,
 #   slice_labels=opc-export,opc-runtime-code,
 #   kind=ast,
-#   comment=Installs export system units bound to the canonical stable_entry oc.sh path so each timer tick dispatches published origin/main; preserves reload, off-by-default install and on/off/status behavior.,
+#   comment=X-12 export timer installer: validates oc-export.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, and preserves off-by-default --install plus --on/--off/--status.,
 # ]
-def timer(action: str) -> int:
+def timer(action: str, *, unit_dir: Path | None = None, registry_path: Path | None = None) -> int:
     import pwd
+    manager = _resolve_timer_manager(registry_path=registry_path)
+    target_dir = _timer_unit_dir(manager, unit_dir=unit_dir)
+    timer_unit = f"{UNIT}.timer"
     if action == "install":
-        if os.geteuid() == 0:
+        if manager == "system" and os.geteuid() == 0:
             raise RuntimeError("run --install as the user the export runs as (it uses sudo -n itself), not as root")
         user, home = pwd.getpwuid(os.getuid()).pw_name, str(Path.home())
         for name, content in render_units(user, home).items():
-            target = UNIT_DIR / name
-            current = target.read_text(encoding="utf-8") if target.exists() else None
+            target = target_dir / name
+            current = target.read_text(encoding="utf-8") if target.exists() and not target.is_symlink() else None
             if current != content:
-                sudo("tee", str(target), input_text=content)
-                sudo("chmod", "0644", str(target))
+                if manager == "system":
+                    sudo("tee", str(target), input_text=content)
+                    sudo("chmod", "0644", str(target))
+                else:
+                    _write_user_unit(target, content)
                 print(f"installed {target}")
-        sudo("systemctl", "daemon-reload")
+        timer_target = target_dir / timer_unit
+        if timer_target.exists():
+            oc_tripwire.check_timer_registry_for_enable(
+                timer_unit,
+                manager=manager,
+                timer_path=timer_target,
+                registry_path=registry_path,
+            )
+        _run_systemctl(manager, "daemon-reload")
         print("installed; the timer is OFF until `oc.sh export timer --on` (Dan's word)")
     elif action == "on":
-        sudo("systemctl", "enable", "--now", f"{UNIT}.timer")
+        timer_target = target_dir / timer_unit
+        if timer_target.exists():
+            oc_tripwire.check_timer_registry_for_enable(
+                timer_unit,
+                manager=manager,
+                timer_path=timer_target,
+                registry_path=registry_path,
+            )
+        _run_systemctl(manager, "enable", "--now", timer_unit)
     elif action == "off":
-        sudo("systemctl", "disable", "--now", f"{UNIT}.timer")
-    state = timer_state()
-    print(f"timer {UNIT}.timer: installed {'yes' if state['installed'] else 'no'} · enabled {state['enabled']} · "
+        _run_systemctl(manager, "disable", "--now", timer_unit)
+    state = timer_state(unit_dir=target_dir, registry_path=registry_path)
+    print(f"timer {timer_unit}: installed {'yes' if state['installed'] else 'no'} · enabled {state['enabled']} · "
           f"active {state['active']}")
     return 0
 
 
-# ============================================================================= S10.6 status record & churn_7d
+# ============================================================================= S10.6 status record, churn_7d & notices
 
 def _is_record_path(path: str) -> bool:
     if M.is_manifest_path(path):
@@ -1878,16 +2069,32 @@ def _pending_request_metrics(memory_state_dir: Path | None, now: float) -> tuple
     return count, oldest_s
 
 
+def _previous_last_ok_at(target: Path) -> str | None:
+    if not target.is_file():
+        return None
+    try:
+        prev = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(prev, dict):
+        return None
+    if prev.get("last_ok_at"):
+        return str(prev["last_ok_at"])
+    if prev.get("ok") is True and prev.get("at"):
+        return str(prev["at"])
+    return None
+
+
 # @beacon[
 #   id=oc-export@write_status,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Atomically writes ~/.local/state/opencode-companion/export/status.json after every export run: folds 24h apply durations and Repo.foreground() waits, active pending request counts/age, 7-day record churn (churn_7d), and E: view publication fields (view_head, view_behind_s, view_blocked, late_e_artifacts when configured).,
+#   comment=Atomically writes export status.json after every run (last_run_at, last_ok_at, outcome, error, 24h apply/wait metrics, churn_7d, and E: view fields); raises loudly on any write failure so cmd_run exits non-zero and triggers ExecStopPost.,
 # ]
 def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None,
                  memory_state_dir: Path | None = None, status_path: Path | None = None,
                  now: float | None = None, view_status: dict | None = None) -> dict:
-    """Write S10.6/S10.5's status record atomically for S0's nexus:write, nexus:view and store:nexus-data lines."""
+    """Write run-outcome status.json atomically; any write error propagates loudly."""
     now = time.time() if now is None else float(now)
     cutoff = now - METRICS_WINDOW_S
     state_dir = repo.state_dir() if repo.exists() else None
@@ -1898,8 +2105,14 @@ def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None
                     if state_dir is not None else [])
     pending_count, oldest_s = _pending_request_metrics(memory_state_dir, now)
     churn = compute_churn_7d(repo, now=now)
+    target = Path(status_path) if status_path is not None else export_status_path()
+    at_iso = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    last_ok_at = at_iso if ok else _previous_last_ok_at(target)
     record = {
-        "at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "at": at_iso,
+        "last_run_at": at_iso,
+        "last_ok_at": last_ok_at,
+        "outcome": "ok" if ok else "error",
         "ok": bool(ok),
         "run_s": round(float(run_s), 3),
         "applies": len(apply_samples),
@@ -1916,7 +2129,6 @@ def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None
     }
     if view_status is not None:
         record["late_e_artifacts"] = list(view_status.get("late_e_artifacts") or [])
-    target = Path(status_path) if status_path is not None else export_status_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     side = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     side.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1924,22 +2136,60 @@ def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None
     return record
 
 
+def send_failure_notice(error_text: str, *, now: float | None = None, store=None,
+                        send_notice=None, env: dict | None = None) -> dict:
+    """Send an act-2 failure notice to role:inbox under job:oc-export."""
+    from engine.msg.store import Mail
+    from engine.store import Store
+
+    ts = time.time() if now is None else float(now)
+    key = f"{EXPORT_FAIL_PREFIX}{int(ts)}"
+    body = json.dumps({
+        "source": "oc-export",
+        "sender": EXPORT_NOTICE_SENDER,
+        "at": ts,
+        "error": error_text,
+    }, ensure_ascii=False)
+    owned_store = None
+    active_store = store
+    if active_store is None and send_notice is None:
+        owned_store = Store.open()
+        active_store = owned_store
+    try:
+        dispatch = send_notice if send_notice is not None else Mail(active_store).send
+        dispatch(
+            kind="notice",
+            to="role:inbox",
+            key=key,
+            body=body,
+            attested_actor=True,
+            act="notice",
+            env=env,
+            now=ts,
+        )
+        return {"sent": True, "key": key, "sender": EXPORT_NOTICE_SENDER}
+    finally:
+        if owned_store is not None:
+            owned_store.close()
+
+
 # @beacon[
 #   id=oc-export@publish_view,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Read-only E: clone fast-forward publication entry point delegating to oc_export_relocate.publish_view; takes no lock on the Linux copy, never overwrites or restores E: files, and raises/clears one nexus:view standing item on block/resume.,
+#   comment=Read-only E: clone fast-forward publication entry point delegating to oc_export_relocate.publish_view; takes no lock on the Linux copy, never overwrites or restores E: files, and sends act-2 Mail notices under job:oc-export via store/send_notice.,
 # ]
 def publish_view(repo: Repo, settings: Settings | None = None, *, view_path: Path | None = None,
-                 paused: bool | None = None, now: float | None = None, intake=None,
-                 state_path: Path | None = None) -> dict | None:
+                 paused: bool | None = None, now: float | None = None, store=None,
+                 send_notice=None, env: dict | None = None) -> dict | None:
     """Fast-forward the configured read-only E: clone from the Linux authoritative copy."""
     import oc_export_relocate as R
     if settings is None and view_path is None:
         settings = load_settings()
     target_view = view_path if view_path is not None else (settings.view_repository if settings else None)
     is_paused = paused if paused is not None else (bool(settings.view_paused) if settings else False)
-    return R.publish_view(repo, target_view, paused=is_paused, now=now, intake=intake, state_path=state_path)
+    return R.publish_view(repo, target_view, paused=is_paused, now=now,
+                          store=store, send_notice=send_notice, env=env)
 
 
 # @beacon[
@@ -1954,82 +2204,79 @@ def cmd_relocate(args) -> int:
     return R.cmd_relocate(args)
 
 
-def _memory_state_for_repo(repo: Repo) -> Path | None:
-    """Resolve the matching memory state_dir only when memory config targets this same nexus-data repo."""
-    override = os.environ.get("OC_MEMORY_STATE_DIR")
-    if override:
-        return Path(override)
-    if os.environ.get("OC_EXPORT_SETTINGS"):
-        # Isolated export settings (tests or scratch repos) must never inherit the live user's
-        # ~/.local/state/opencode-companion/memory through memory.config.load()'s settings fallback.
-        return None
+def _memory_state_for_repo(repo: Repo, *, memory_state_dir: Path | None = None,
+                           memory_config_path: Path | None = None,
+                           memory_user_path: Path | None = None) -> Path | None:
+    """Resolve the matching memory state_dir only when memory config targets this repo; reports errors by name."""
+    if memory_state_dir is not None:
+        return Path(memory_state_dir)
     try:
         from memory import config as mem_config
-        cfg = mem_config.load()
+        cfg = mem_config.load(path=memory_config_path, user_path=memory_user_path)
         nexus = Path(cfg["nexus_data"])
         if nexus.resolve() == repo.path.resolve():
             return Path(cfg["state_dir"])
-    except Exception:  # noqa: BLE001
         return None
-    return None
+    except Exception as error:  # noqa: BLE001
+        raise ExportFailed(
+            f"memory_config_unreadable: {type(error).__name__}: {error}",
+            code="memory_config_unreadable",
+        ) from None
 
 
 # ============================================================================= the CLI
 
-def open_repo(settings: Settings, *, create: bool) -> Repo:
+def open_repo(settings: Settings, *, create: bool, settings_file: Path | None = None) -> Repo:
     repo = Repo(settings.repository)
+    target_settings = settings_file if settings_file is not None else settings_path()
     if not settings.configured:
         if not create:
-            raise NotSetUp(f"the export is not set up ({settings_path()} does not exist): `oc.sh export run` creates "
+            raise NotSetUp(f"the export is not set up ({target_settings} does not exist): `oc.sh export run` creates "
                            f"the repository at {settings.repository}")
         repo.init()
         settings.configured = True
-        save_settings(settings)
-        print(f"created {settings.repository} and {settings_path()}")
+        save_settings(settings, target_settings)
+        print(f"created {settings.repository} and {target_settings}")
     elif not repo.exists():
         raise ExportFailed(f"the export is set up but its repository {settings.repository} is missing")
     return repo
 
 
 @contextlib.asynccontextmanager
-async def _run_lock_async(repo: Repo, wait: float):
-    """Acquire run.lock (never writer.lock) asynchronously up to wait seconds; fails closed with Busy."""
-    deadline = time.monotonic() + wait
-    cm = None
-    while True:
-        cm = repo.run_lock(wait=False)
-        try:
-            cm.__enter__()
-            break
-        except Busy:
-            if time.monotonic() >= deadline:
-                raise
-            await asyncio.sleep(0.1)
+async def _blocking_run_lock(repo: Repo):
+    """Acquire run.lock via direct OS blocking fcntl.flock(LOCK_EX) off the event loop (zero polling/deadline)."""
+    cm = repo.run_lock(wait=True)
+    await asyncio.to_thread(cm.__enter__)
     try:
         yield repo
     finally:
-        cm.__exit__(None, None, None)
+        await asyncio.to_thread(cm.__exit__, None, None, None)
 
 
 # @beacon[
 #   id=oc-export@checkpoint,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The delete checkpoint (one hook, fail closed): called first by oc_freeze.archive_delete with the archive's own Workflowy connection. Not set up → None. Set up → takes run.lock (never writer.lock) up to NOW_LOCK_WAIT and runs now(), which prepares each unit outside writer.lock and applies under Repo.bulk(); fails closed with ExportFailed or Busy.,
+#   comment=The delete checkpoint (one hook, fail closed): called first by oc_freeze.archive_delete with the archive's own Workflowy connection. Not set up -> None. Set up -> takes run.lock via direct OS blocking flock (asyncio.to_thread, zero polling/deadline) and runs now() over Room/Settings.docks/cut ledger; fails closed with ExportFailed or Busy.,
 # ]
-async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str | None = None):
-    if not settings_path().exists():
+async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str | None = None,
+                     settings_file: Path | None = None, store=None, room=None,
+                     memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None):
+    cfg_path = Path(settings_file) if settings_file is not None else settings_path()
+    if not cfg_path.exists():
         return None
-    settings = load_settings()
+    settings = load_settings(cfg_path)
     repo = Repo(settings.repository)
     if not repo.exists():
         raise ExportFailed(f"the export is set up but its repository {settings.repository} is missing")
-    async with _run_lock_async(repo, NOW_LOCK_WAIT):
-        exporter = Exporter(repo, Source(wf, render_scratch_dir(repo)), settings,
-                            journal=Journal(journal_folder()), log=lambda *a: None,
-                            memory_state_dir=_memory_state_for_repo(repo))
-        name = re.split(r"[\\/]", str(archive))[-1] if archive else None
-        return await exporter.now(handle, reason or f"before the archive deletes {handle}", leaving=True, archive=name)
+    mem_state = memory_state_dir if memory_state_dir is not None else _memory_state_for_repo(repo)
+    async with _blocking_run_lock(repo):
+        with Exporter(repo, Source(wf, render_scratch_dir(repo)), settings,
+                      room=room, store=store, log=lambda *a: None,
+                      memory_state_dir=mem_state, cut_ledger_path=cut_ledger_path) as exporter:
+            name = re.split(r"[\\/]", str(archive))[-1] if archive else None
+            return await exporter.now(handle, reason or f"before the archive deletes {handle}",
+                                      leaving=True, archive=name)
 
 
 def print_outcomes(outcomes: list[Outcome]) -> None:
@@ -2045,24 +2292,28 @@ def print_outcomes(outcomes: list[Outcome]) -> None:
             print(f"= {o.unit}: no change · {o.seconds}s")
 
 
-async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
+async def with_source(repo: Repo, settings: Settings, body, *, store=None, room=None,
+                      memory_state_dir: Path | None = None, cut_ledger_path: Path | None = None):
     from oc_view import Workflowy
     async with Workflowy() as wf:
         source = Source(wf, render_scratch_dir(repo))
-        exporter = Exporter(repo, source, settings, journal=Journal(journal_folder()) if journal else None)
-        return await body(exporter)
+        with Exporter(repo, source, settings, room=room, store=store,
+                      memory_state_dir=memory_state_dir, cut_ledger_path=cut_ledger_path) as exporter:
+            return await body(exporter)
 
 
 # @beacon[
 #   id=oc-export@cmd_run,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), drains pending foreground memory requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), publishes the read-only E: clone via publish_view when configured, writes S10.6/S10.5 export/status.json, releases run.lock, and after sweep spawns idle-priority git gc outside both locks: --auto for the writable repo and plain gc for the configured view clone.,
+#   comment=The timer's entry (oc-export.service): takes run.lock non-blocking (skips on Busy), drains pending foreground memory requests, runs tick() or due sweep() over exportable_units(), publishes the read-only E: clone when configured, sends act-2 failure notice on error, writes status.json loudly (raising on write failure so ExecStopPost fires), releases run.lock, and runs synchronous idle-priority git gc after sweep outside both locks (--auto for the writable repo and plain gc for the configured view clone).,
 # ]
-def cmd_run(args) -> int:
-    settings = load_settings()
+def cmd_run(args, *, settings_file: Path | None = None, status_file: Path | None = None,
+            store=None, room=None, memory_state_dir: Path | None = None,
+            send_notice=None, env: dict | None = None) -> int:
+    settings = load_settings(settings_file)
     created = not settings.configured
-    repo = open_repo(settings, create=True)
+    repo = open_repo(settings, create=True, settings_file=settings_file)
     try:
         run_cm = repo.run_lock(wait=False)
         run_cm.__enter__()
@@ -2070,101 +2321,137 @@ def cmd_run(args) -> int:
         print("another export is running: this tick skips")
         return 0
     started = time.perf_counter()
-    mem_state = _memory_state_for_repo(repo)
+    mem_state = memory_state_dir if memory_state_dir is not None else _memory_state_for_repo(repo)
     ran_sweep = False
     run_ok = True
     run_error: str | None = None
     outcomes: list[Outcome] = []
+    view_status = None
     try:
-        if mem_state is not None:
-            Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
+        try:
+            if mem_state is not None:
+                Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
 
-        async def body(exporter: Exporter):
-            nonlocal ran_sweep
-            if exporter.memory_state_dir is None and mem_state is not None:
-                exporter.memory_state_dir = mem_state
-            result = await exporter.tick()
-            if args.sweep or (exporter.sweep_due() and not created):  # the creating run only sets the cursor
-                result += await exporter.sweep("run --sweep" if args.sweep else "nightly sweep")
-                ran_sweep = True
-            return result
+            async def body(exporter: Exporter):
+                nonlocal ran_sweep
+                if args.sweep or (exporter.sweep_due() and not created):
+                    ran_sweep = True
+                    return await exporter.sweep("run --sweep" if args.sweep else "nightly sweep")
+                return await exporter.tick()
 
-        outcomes = asyncio.run(with_source(repo, settings, body))
-        if mem_state is not None:
-            Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
-        print_outcomes(outcomes)
-        failed = [o for o in outcomes if o.error]
-        if failed:
+            outcomes = asyncio.run(with_source(repo, settings, body, store=store, room=room,
+                                               memory_state_dir=mem_state))
+            if mem_state is not None:
+                Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
+            print_outcomes(outcomes)
+            failed = [o for o in outcomes if o.error]
+            if failed:
+                run_ok = False
+                run_error = "; ".join(f"{o.unit}: {o.error}" for o in failed)[:400]
+            exit_code = 1 if failed else 0
+        except Exception as error:  # noqa: BLE001
             run_ok = False
-            run_error = "; ".join(f"{o.unit}: {o.error}" for o in failed)[:400]
-        return 1 if failed else 0
-    except Exception as error:  # noqa: BLE001
-        run_ok = False
-        run_error = f"{type(error).__name__}: {str(error)[:300]}"
-        raise
-    finally:
-        view_status = None
-        if settings.view_repository is not None:
-            try:
-                view_status = publish_view(repo, settings)
-            except Exception as error:  # noqa: BLE001
-                print(f"publish_view: {error}", file=sys.stderr)
-        with contextlib.suppress(Exception):
+            run_error = f"{type(error).__name__}: {str(error)[:300]}"
+            raise
+        finally:
+            if settings.view_repository is not None:
+                try:
+                    view_status = publish_view(repo, settings, store=store, send_notice=send_notice, env=env)
+                except Exception as error:  # noqa: BLE001
+                    print(f"publish_view: {error}", file=sys.stderr)
             write_status(repo, ok=run_ok, run_s=time.perf_counter() - started, error=run_error,
-                         memory_state_dir=mem_state, view_status=view_status)
+                         memory_state_dir=mem_state, status_path=status_file, view_status=view_status)
+            if not run_ok and run_error:
+                send_failure_notice(run_error, store=store, send_notice=send_notice, env=env)
+        return exit_code
+    finally:
         run_cm.__exit__(None, None, None)
-        if ran_sweep:
+        if ran_sweep and run_ok:
             try:
-                repo.housekeeping(detach=True)
+                repo.housekeeping()
             except Exception as error:  # noqa: BLE001
                 print(f"housekeeping: {error}", file=sys.stderr)
             if settings.view_repository is not None:
                 try:
-                    Repo(settings.view_repository).housekeeping(detach=True, auto=False)
+                    Repo(settings.view_repository).housekeeping(auto=False)
                 except Exception as error:  # noqa: BLE001
                     print(f"view housekeeping: {error}", file=sys.stderr)
 
 
-def cmd_now(args) -> int:
-    settings = load_settings()
-    repo = open_repo(settings, create=False)
-    mem_state = _memory_state_for_repo(repo)
-    with repo.run_lock(wait_s=NOW_LOCK_WAIT):
+def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,
+            memory_state_dir: Path | None = None) -> int:
+    settings = load_settings(settings_file)
+    repo = open_repo(settings, create=False, settings_file=settings_file)
+    mem_state = memory_state_dir if memory_state_dir is not None else _memory_state_for_repo(repo)
+    with repo.run_lock(wait=True):
         async def body(exporter: Exporter):
-            if exporter.memory_state_dir is None and mem_state is not None:
-                exporter.memory_state_dir = mem_state
             return await exporter.now(args.handle, args.reason)
-        outcomes = asyncio.run(with_source(repo, settings, body))
+        outcomes = asyncio.run(with_source(repo, settings, body, store=store, room=room, memory_state_dir=mem_state))
         print_outcomes(outcomes)
         if not outcomes:
             print(f"nothing exported at, above or beneath {args.handle}")
         return 0
 
 
-def cmd_dir(args) -> int:
-    settings = load_settings()
-    repo = open_repo(settings, create=False)
-    path = asyncio.run(with_source(repo, settings, lambda e: e.folder_for(args.handle), journal=False))
+def cmd_dir(args, *, settings_file: Path | None = None, store=None, room=None) -> int:
+    settings = load_settings(settings_file)
+    repo = open_repo(settings, create=False, settings_file=settings_file)
+    path = asyncio.run(with_source(repo, settings, lambda e: e.folder_for(args.handle), store=store, room=room))
     print(path)
     return 0
 
 
-def cmd_status(args) -> int:
-    settings = load_settings()
-    report = {"configured": settings.configured, "repository": str(settings.repository), "settings": str(settings_path())}
+def cmd_dock(args, *, settings_file: Path | None = None, store=None, room=None,
+             memory_state_dir: Path | None = None) -> int:
+    settings = load_settings(settings_file)
+    if args.dock_verb == "list":
+        entries = dock_list(settings)
+        if getattr(args, "json", False):
+            print(json.dumps(entries, indent=2))
+            return 0
+        if not entries:
+            print("no opted-in Docks")
+            return 0
+        for entry in entries:
+            print(f"[ap:{entry['core']}] · {entry['root_id']}")
+        return 0
+    if args.dock_verb == "remove":
+        removed = dock_remove(settings, args.handle, settings_file=settings_file)
+        if removed is None:
+            print(f"{args.handle}: not in opted-in Docks")
+            return 0
+        print(f"removed opted-in Dock {removed['core']} ({removed['root_id']}); committed history kept")
+        return 0
+    if args.dock_verb == "add":
+        repo = open_repo(settings, create=False, settings_file=settings_file)
+        mem_state = memory_state_dir if memory_state_dir is not None else _memory_state_for_repo(repo)
+        with repo.run_lock(wait=True):
+            async def body(exporter: Exporter):
+                return await exporter.dock_add(args.handle, settings_file=settings_file)
+            entry, outcome = asyncio.run(with_source(repo, settings, body, store=store, room=room,
+                                                     memory_state_dir=mem_state))
+            print(f"opted in Dock {entry['core']} ({entry['root_id']})")
+            print_outcomes([outcome])
+            return 0
+    raise ExportFailed(f"unknown dock subcommand: {args.dock_verb!r}")
+
+
+def cmd_status(args, *, settings_file: Path | None = None, status_file: Path | None = None) -> int:
+    cfg_path = Path(settings_file) if settings_file is not None else settings_path()
+    settings = load_settings(cfg_path)
+    report: dict = {
+        "configured": settings.configured,
+        "repository": str(settings.repository),
+        "settings": str(cfg_path),
+        "opted_in_docks": len(settings.docks),
+    }
     repo = Repo(settings.repository)
     report["exists"] = repo.exists()
     if repo.exists():
-        exporter = Exporter(repo, None, settings, journal=Journal(journal_folder()))
+        exporter = Exporter(repo, None, settings)
         head = repo.git("log", "-1", "--format=%H%x00%cI%x00%s") if repo.head() else ""
         sha, _, rest = head.strip().partition("\x00")
         when, _, subject = rest.partition("\x00")
-        cursor, end = exporter.cursor(), exporter.journal.end()
-        behind = None
-        if cursor and end:
-            c_name, c_off = cursor_key(cursor)
-            e_name, e_off = cursor_key(end)
-            behind = (e_off - c_off) if c_name == e_name else None
         state = exporter.state()
         units = exporter.units()
         stale = []
@@ -2172,22 +2459,36 @@ def cmd_status(args) -> int:
             old = parse_trailer(message, "Moved-From")
             if old and (repo.path / old).exists():
                 stale.append(old)
-        report.update(head=sha[:12], head_time=when, head_subject=subject, cursor=cursor, journal_end=end,
-                      journal_bytes_behind=behind, last_tick=state.get("last_tick"),
-                      last_sweep=state.get("last_sweep"), programs=sum(1 for u in units.values() if u.kind == "program"),
-                      docks=sum(1 for u in units.values() if u.kind == "dock"),
-                      written_to_old_places=stale)
+        report.update(
+            head=sha[:12], head_time=when, head_subject=subject,
+            last_tick=state.get("last_tick"), last_sweep=state.get("last_sweep"),
+            programs=sum(1 for u in units.values() if u.kind == "program"),
+            docks=sum(1 for u in units.values() if u.kind == "dock"),
+            written_to_old_places=stale,
+        )
     try:
         report["timer"] = timer_state()
     except (OSError, subprocess.SubprocessError):
         report["timer"] = {"installed": None}
     status_rec = None
-    try:
-        sp = export_status_path()
-        if sp.is_file():
-            status_rec = json.loads(sp.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        status_rec = None
+    status_error: str | None = None
+    sp = Path(status_file) if status_file is not None else export_status_path()
+    if sp.is_file():
+        try:
+            parsed = json.loads(sp.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("status.json must be a JSON object")
+            status_rec = parsed
+        except (OSError, ValueError) as error:
+            status_error = f"status_unreadable: {sp}: {error}"
+            report["status_error"] = status_error
+    if isinstance(status_rec, dict):
+        report["status"] = {
+            "last_run_at": status_rec.get("last_run_at") or status_rec.get("at"),
+            "last_ok_at": status_rec.get("last_ok_at"),
+            "outcome": status_rec.get("outcome") or ("ok" if status_rec.get("ok") else "error"),
+            "error": status_rec.get("error"),
+        }
     if settings.view_repository is not None or (
         isinstance(status_rec, dict)
         and any(status_rec.get(k) is not None for k in ("view_head", "view_behind_s", "view_blocked"))
@@ -2202,21 +2503,28 @@ def cmd_status(args) -> int:
         }
     if args.json:
         print(json.dumps(report, indent=2))
+        if status_error:
+            print(status_error, file=sys.stderr)
+            return 1
         return 0
     print(f"nexus-data · {'set up' if settings.configured else 'NOT set up'} · {settings.repository}"
           + ("" if report["exists"] else " (missing)"))
     if report.get("head"):
         print(f"  last commit {report['head']} · {report['head_time']} · {report['head_subject']}")
-        lag = report["journal_bytes_behind"]
-        print(f"  journal covered through {report['cursor']} · end {report['journal_end']}"
-              + (f" · {lag:,} bytes behind" if isinstance(lag, int) else ""))
         tick = report.get("last_tick")
         sweep = report.get("last_sweep")
         print(f"  last tick {datetime.fromtimestamp(tick).isoformat(timespec='seconds') if tick else 'never'} · "
               f"last sweep {datetime.fromtimestamp(sweep).isoformat(timespec='seconds') if sweep else 'never'} · "
-              f"{report['programs']} programs, {report['docks']} Docks known")
+              f"{report['programs']} programs, {report['docks']} Docks known ({report['opted_in_docks']} opted in)")
         for old in report["written_to_old_places"]:
             print(f"  ⚠️  files written to a folder that moved out of quick/: {old}")
+    if status_error:
+        print(f"  ✗ {status_error}", file=sys.stderr)
+    elif "status" in report:
+        st = report["status"]
+        print(f"  last run {st.get('last_run_at') or 'never'} · outcome {st.get('outcome') or '?'} · "
+              f"last ok {st.get('last_ok_at') or 'never'}"
+              + (f" · error {st['error']}" if st.get("error") else ""))
     if "view" in report:
         v = report["view"]
         vh = (v.get("view_head") or "none")[:12]
@@ -2236,7 +2544,7 @@ def cmd_status(args) -> int:
     t = report["timer"]
     print(f"  timer {UNIT}.timer: installed {'yes' if t.get('installed') else 'no'} · enabled {t.get('enabled')} · "
           f"active {t.get('active')}")
-    return 0
+    return 1 if status_error else 0
 
 
 def main(argv=None) -> int:
@@ -2244,14 +2552,22 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh export", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="verb", required=True)
-    run = sub.add_parser("run", help="the timer's tick (and the nightly sweep when due)")
+    run = sub.add_parser("run", help="export non-opted-out Room programs and opted-in Docks (and sweep when due)")
     run.add_argument("--sweep", action="store_true", help="run the full sweep now")
     now = sub.add_parser("now", help="the checkpoint: export everything at, above or beneath a handle, now")
     now.add_argument("handle")
     prose_flag(now, "--reason", required=True, help="why this checkpoint runs, in your own words")
     folder = sub.add_parser("dir", help="the folder for a page's artifacts and reports")
     folder.add_argument("handle")
-    status = sub.add_parser("status", help="set up?, the last commit, the journal, the timer, E: view")
+    dock = sub.add_parser("dock", help="manage explicitly opted-in Anchor Docks in export.json")
+    dock_sub = dock.add_subparsers(dest="dock_verb", required=True)
+    dock_a = dock_sub.add_parser("add", help="opt in a live non-program Anchor Dock and export it")
+    dock_a.add_argument("handle")
+    dock_r = dock_sub.add_parser("remove", help="remove Dock opt-in while keeping committed history")
+    dock_r.add_argument("handle")
+    dock_l = dock_sub.add_parser("list", help="list opted-in Anchor Docks")
+    dock_l.add_argument("--json", action="store_true")
+    status = sub.add_parser("status", help="set up?, the last commit, run status, the timer, E: view")
     status.add_argument("--json", action="store_true")
     rel = sub.add_parser("relocate", help="crash-safe move of nexus-data to Linux ext4 with read-only E: clone (dry run by default)")
     rel.add_argument("--to", default=None, help="destination Linux repository path (default: ~/nexus-data)")
@@ -2266,9 +2582,6 @@ def main(argv=None) -> int:
     group = tm.add_mutually_exclusive_group(required=True)
     for flag in ("install", "on", "off", "status"):
         group.add_argument(f"--{flag}", action="store_const", const=flag, dest="action")
-    backfill = sub.add_parser("manifest-backfill",
-                              help="one-time: build the nexus-export manifests for committed nexus-data")
-    backfill.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.verb == "run":
@@ -2277,14 +2590,12 @@ def main(argv=None) -> int:
             return cmd_now(args)
         if args.verb == "dir":
             return cmd_dir(args)
+        if args.verb == "dock":
+            return cmd_dock(args)
         if args.verb == "status":
             return cmd_status(args)
         if args.verb == "relocate":
             return cmd_relocate(args)
-        if args.verb == "manifest-backfill":
-            summary = M.backfill_from_git(open_repo(load_settings(), create=False), dry_run=args.dry_run)
-            print(json.dumps(summary, indent=2))
-            return 0
         return timer(args.action)
     except NotSetUp as error:
         print(f"oc.sh export: {error}", file=sys.stderr)

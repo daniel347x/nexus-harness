@@ -16,7 +16,7 @@ from test_published_source_fixture import write_bound_snapshot_manifest
 from test_service_env import stage_host_launcher
 
 
-STUB = '#!/bin/sh\n# A controlled user manager for this fixture: it re-emits the fixture\'s own context, so the builder is the only thing\n# that decides what a service gets and every other name here stays behind.\nfor name in HOME PATH XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME LANG TMPDIR \\\n            OC_PROXY_PORT OC_PROXY_UPSTREAM OC_STREAM_NATIVE_ROOT OC_CLAUDE_HOST_SOCKET OC_DOORBELL_DIR \\\n            TEST_START_FAILURE TEST_LEGACY_LISTENER TEST_NO_FD_BROKER \\\n            LEGACY_FIXTURE_DIR LEGACY_HOLD_AT LEGACY_FAIL_AT LEGACY_NO_FD_BROKER \\\n            COLLECTOR_PIDS QUIET_CALLS REFUSE; do\n  eval "value=\\${$name-}"\n  [ -n "$value" ] && printf \'%s=%s\\n\' "$name" "$value"\ndone\nexit 0\n'
+STUB = '#!/bin/sh\n# Controlled systemctl fixture: serves --user show-environment for service_env.py and records unit actions.\nif [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then\n  for name in HOME PATH XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME LANG TMPDIR \\\n              OC_PROXY_PORT OC_PROXY_UPSTREAM OC_STREAM_NATIVE_ROOT OC_CLAUDE_HOST_SOCKET OC_DOORBELL_DIR \\\n              TEST_START_FAILURE TEST_LEGACY_LISTENER TEST_NO_FD_BROKER \\\n              LEGACY_FIXTURE_DIR LEGACY_HOLD_AT LEGACY_FAIL_AT LEGACY_NO_FD_BROKER \\\n              COLLECTOR_PIDS QUIET_CALLS REFUSE SERVER_LOG SERVER_PIDFILE SYSTEMCTL_CALLS; do\n    eval "value=\\${$name-}"\n    [ -n "$value" ] && printf \'%s=%s\\n\' "$name" "$value"\n  done\n  exit 0\nfi\nif [ -n "${SYSTEMCTL_CALLS:-}" ]; then\n  printf \'%s\\n\' "$*" >> "$SYSTEMCTL_CALLS"\nfi\nif [ "$1" = "status" ]; then\n  echo "active (running)"\nfi\nexit 0\n'
 
 
 def test_startup_trim_keeps_recent_lines_and_same_inode(tmp_path, monkeypatch):
@@ -127,8 +127,9 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     tools.mkdir(parents=True)
     stage_host_launcher(scripts)
     manifest = write_bound_snapshot_manifest(pane.parent)
-    shutil.copy2(repo / "scripts" / "service_env.py", scripts / "service_env.py")
-    shutil.copy2(repo / "scripts" / "native_surface.py", scripts / "native_surface.py")
+    for name in ("_published_source_prelude.sh", "published_source.py", "source_entry.sh",
+                 "service_env.py", "native_surface.py"):
+        shutil.copy2(repo / "scripts" / name, scripts / name)
     (pane.parent / "config").mkdir(exist_ok=True)
     shutil.copy2(repo / "config" / "native_surface.toml", pane.parent / "config" / "native_surface.toml")
     bin_dir = tmp_path / "bin"
@@ -142,14 +143,11 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     log = DiagnosticLog(args[-1])""")
     assert "COLLECTOR_PIDS" in logger, "fixture did not instrument the log collector"
     (scripts / "diagnostic_log.py").write_text(logger)
-    (pane / "server.py").write_text("""import argparse, os, pathlib, sys, time
+    (pane / "server.py").write_text("""import os, pathlib, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 import diagnostic_log
 
-parser = argparse.ArgumentParser()
-parser.add_argument('--log-file', required=True)
-args, _ = parser.parse_known_args()
-dlog = diagnostic_log.DiagnosticLog(pathlib.Path(args.log_file))
+dlog = diagnostic_log.DiagnosticLog(pathlib.Path(os.environ['SERVER_LOG']))
 
 def emit(text):
     stamp = time.strftime('%Y-%m-%dT%H:%M:%S%z')
@@ -159,6 +157,7 @@ emit('stdout startup')
 emit('stderr startup')
 dlog.write(b'x' * (5 * 1024 * 1024) + b'\\n')
 emit('newest server diagnostic')
+pathlib.Path(os.environ['SERVER_PIDFILE']).write_text(str(os.getpid()), encoding='utf-8')
 while True: time.sleep(.05)
 """)
     (tools / "pane_quiet.py").write_text("""import os, pathlib, sys
@@ -166,41 +165,81 @@ with open(os.environ['QUIET_CALLS'], 'a') as out: out.write(' '.join(sys.argv[1:
 sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
 """)
     home = tmp_path / "home"
-    env = dict(os.environ, HOME=str(home), QUIET_CALLS=str(tmp_path / "quiet"),
-               REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"),
-               CC_CONTEXT_BINDING="fake-cc-binding", AGY_CONTEXT_BINDING="fake-agy-binding",
-               PATH=f"{tmp_path}/bin:" + os.environ.get("PATH", "/usr/bin:/bin"))
     state = home / ".local/state/opencode-companion"
     state.mkdir(parents=True)
     log = state / "transcription-pane.log"
     log.write_bytes(b"old\n" * (D.MAX_BYTES // 2) + b"previous diagnostic\n")
     pidfile = state / "transcription-pane.pid"
+    sysctl_calls = tmp_path / "systemctl.calls"
+    env = dict(os.environ, HOME=str(home), QUIET_CALLS=str(tmp_path / "quiet"),
+               REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"),
+               SERVER_LOG=str(log), SERVER_PIDFILE=str(pidfile), SYSTEMCTL_CALLS=str(sysctl_calls),
+               OC_PY=sys.executable,
+               CC_CONTEXT_BINDING="fake-cc-binding", AGY_CONTEXT_BINDING="fake-agy-binding",
+               PATH=f"{tmp_path}/bin:" + os.environ.get("PATH", "/usr/bin:/bin"))
     lock_file = tmp_path / "caller-owner.lock"
     lock_file.write_text("lock", encoding="utf-8")
     raw_fd = os.open(str(lock_file), os.O_RDWR)
     os.set_inheritable(raw_fd, True)
-    servers, reapers = [], []
+    serve_proc = None
 
     def call(*args):
-        return subprocess.run(["bash", str(pane / "start.sh"), *args], env=env,
+        call_env = dict(env, OPC_SOURCE_ENTERED_ROOT=str(pane.parent.resolve()))
+        return subprocess.run(["bash", str(pane / "start.sh"), *args], env=call_env,
                               pass_fds=(raw_fd,), capture_output=True, text=True, timeout=15)
 
-    def adopt_server():
-        pid = int(pidfile.read_text())
-        servers.append(pid)
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-        assert b"server.py" in cmdline and b"--log-file" in cmdline
-        thread = threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True)
-        thread.start()
-        reapers.append(thread)
-        return pid
-
     try:
+        # 1. Attested systemd control actions + quiet gate (no wall-clock --max flags).
         started = call()
         assert started.returncode == 0, (started.stdout, started.stderr)
-        first = adopt_server()
         assert "running" in call("status").stdout
-        # Pipe-free detached launch: zero inherited caller FDs, zero pipe FDs, zero leaked binding env vars!
+        assert call("restart", "--max", "0").returncode == 2
+        Path(env["REFUSE"]).touch()
+        assert call("restart").returncode == 3
+        Path(env["REFUSE"]).unlink()
+        restarted = call("restart")
+        assert restarted.returncode == 0, (restarted.stdout, restarted.stderr)
+        assert call("stop").returncode == 0
+        assert sysctl_calls.read_text().splitlines() == [
+            "start oc-manager-app.service",
+            "status oc-manager-app.service",
+            "restart oc-manager-app.service",
+            "stop oc-manager-app.service",
+        ]
+        assert Path(env["QUIET_CALLS"]).read_text().splitlines() == [
+            f"--ready --expect-companion {manifest['commit']}",
+            "",
+            "",
+            f"--ready --expect-companion {manifest['commit']}",
+            "",
+        ]
+
+        # 2. ExecStart `serve` path: execs server.py through memory_cap_host + service_env with bounded log,
+        # zero leaked binding env vars, zero pipe FDs, and zero external diagnostic_log pipe collectors.
+        serve_err = tmp_path / "serve.err"
+        with serve_err.open("wb") as err_fh:
+            serve_proc = subprocess.Popen(
+                ["bash", str(pane / "start.sh"), "serve"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
+                close_fds=True,
+            )
+        deadline = time.monotonic() + 10.0
+        while not pidfile.exists() and time.monotonic() < deadline:
+            assert serve_proc.poll() is None, (
+                f"serve exited early with {serve_proc.returncode}: "
+                f"{serve_err.read_text(encoding='utf-8', errors='replace')}"
+            )
+            time.sleep(0.05)
+        assert pidfile.exists(), (
+            f"serve did not start server.py: {serve_err.read_text(encoding='utf-8', errors='replace')}"
+        )
+        first = int(pidfile.read_text())
+        assert first == serve_proc.pid
+        cmdline = Path(f"/proc/{first}/cmdline").read_bytes()
+        assert b"server.py" in cmdline
         proc_env = Path(f"/proc/{first}/environ").read_bytes()
         assert b"CC_CONTEXT_BINDING=" not in proc_env
         assert b"AGY_CONTEXT_BINDING=" not in proc_env
@@ -213,30 +252,13 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
             rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} newest server diagnostic",
             log.read_bytes().splitlines()[-1],
         )
-        Path(env["REFUSE"]).touch()
-        assert call("restart", "--max", "0").returncode == 3
-        assert int(pidfile.read_text()) == first
-        Path(env["REFUSE"]).unlink()
-        restarted = call("restart")
-        assert restarted.returncode == 0, (restarted.stdout, restarted.stderr)
-        assert adopt_server() != first
-        assert "restarted at" in restarted.stdout
-        assert Path(env["QUIET_CALLS"]).read_text().splitlines() == [
-            "--max 0",
-            "",
-            f"--ready --expect-companion {manifest['commit']}",
-        ]
-        assert call("stop").returncode == 0
-        assert not pidfile.exists()
-        # Zero external diagnostic_log pipe collectors spawned across start and restart (only --trim ran).
         assert not Path(env["COLLECTOR_PIDS"]).exists()
     finally:
         os.close(raw_fd)
-        for pid in {*servers, *(int(p) for p in ([pidfile.read_text().strip()] if pidfile.exists() else []) if p.isdigit())}:
+        if serve_proc is not None and serve_proc.poll() is None:
+            serve_proc.terminate()
             try:
-                os.kill(pid, 15)
-            except ProcessLookupError:
-                pass
-        for thread in reapers:
-            thread.join(5)
-            assert not thread.is_alive()
+                serve_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                serve_proc.kill()
+                serve_proc.wait(timeout=5)

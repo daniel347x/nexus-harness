@@ -210,34 +210,6 @@ def test_only_page_cuts_with_changed_targets_are_sent(db, cfg, clock, client):
     assert sum(p.tokens for p in changed) < sum(p.tokens for p in complete) / 2
 
 
-def test_legacy_schema_upgrade_and_legacy_vector_reuse(tmp_path, cfg, clock, client):
-    path = tmp_path / "legacy.sqlite3"
-    old = sqlite3.connect(path)
-    old.executescript(store.SCHEMA.replace("v BLOB NOT NULL,\n  page_sha TEXT", "v BLOB NOT NULL"))
-    for level in range(1, 7):
-        old.execute(f"CREATE VIRTUAL TABLE fts_l{level} USING fts5(text,heading,title)")
-    old.execute("INSERT INTO index_manifest(id,schema_version,vector_encoding,vec_generation,"
-                "embed_mode,updated_ts) VALUES(1,3,'f16',0,'not built yet',0)")
-    old.execute("PRAGMA user_version=3")
-    old.commit()
-    old.close()
-    migrated = store.open_index(path)
-    try:
-        rows = rewrite(migrated, "Legacy source.")
-        vec = np.ones(embed.DIMENSIONS, dtype="<f2").tobytes()
-        for row in rows[1:]:
-            migrated.execute("INSERT INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)",
-                (row["chunk_id"], embed.SPACE, embed.MODEL, vec))
-        migrated.commit()
-        clock[0] += 15 * 60_000
-        rewrite(migrated, "Changed legacy source.")
-        result = run(migrated, cfg)
-        assert result["deferred_documents"] == 1
-        assert migrated.execute("SELECT count(*) FROM vec").fetchone()[0] == 1
-    finally:
-        migrated.close()
-
-
 def test_duplicate_text_and_class_changes_never_reuse_another_class_vector(db, cfg, clock, client):
     texts = [{"text": "Identical words", "class": "program"}] * 2
     add(db, key="nx:duplicates", level=3, texts=texts)

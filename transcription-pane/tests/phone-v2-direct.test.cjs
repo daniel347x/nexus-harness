@@ -1,14 +1,15 @@
 'use strict';
-// Behavioral tests for Leg 10 Track 2: phone /m direct-mount V2 adoption (zero iframes,
-// zero V1 conversation*.js/item-stars.js/seen-latest.js loaded, #m-managers on /api/v2/managers,
-// on-demand GET /api/claude/target?executionId=<id>, inline <details> tool inspector,
-// #m-rounds double duty as Starred, and calm :9912 HTTP 503 bootstrap + runtime degradation).
+// Behavioral tests for Destination 2 phone /m direct-mount V2 adoption (zero iframes, zero V1
+// conversation*.js/item-stars.js/seen-latest.js loaded, #m-managers on /api/v2/managers, the selected
+// Manager read once from GET /api/v2/sessions/<sid>, inline <details> tool inspector, #m-rounds double
+// duty as Starred, and calm degradation when missing V2 modules or :9912 answers 503 at page load).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
+const { metadataApi } = require('./_app_metadata_fixture.cjs');
 
 const STATIC_DIR = path.join(__dirname, '../static');
 const V2_STATIC_DIR = path.join(__dirname, '../../manager-v2/static');
@@ -286,6 +287,7 @@ function createPhoneEnv({ withV2Scripts = true, fetchHandler }) {
     crypto: webcrypto,
     localStorage: storage,
     document: doc,
+    opcAppMetadata: metadataApi(),
     opcNoteEditor: { configure() {}, open(opts) { noteEditorCalls.push(opts); return true; } },
     innerHeight: 844,
     innerWidth: 390,
@@ -396,7 +398,7 @@ function createPhoneEnv({ withV2Scripts = true, fetchHandler }) {
   return { ctx, api: ctx.__phone, doc, byId, storage, requests, intervals, v2Mounts, noteEditorCalls };
 }
 
-test('Track 2 /m loads #m-managers exclusively from /api/v2/managers and mints :9911 targetRef strictly on demand', async () => {
+test('Track 2 /m loads #m-managers exclusively from /api/v2/managers and reads the selected Manager Room session strictly on demand', async () => {
   const nowSec = Math.floor(Date.now() / 1000);
   const managersPayload = {
     ok: true,
@@ -471,41 +473,23 @@ test('Track 2 /m loads #m-managers exclusively from /api/v2/managers and mints :
       if (url === '/api/v2/marks' && (opts?.method || 'GET').toUpperCase() === 'POST') {
         return jsonResp(200, nextMarkResp);
       }
-      if (url.startsWith('/api/claude/target?')) {
-        const u = new URL(url, 'http://127.0.0.1:9911');
-        const ex = u.searchParams.get('executionId');
-        assert.equal(ex, CC_1);
-        return jsonResp(200, {
-          schemaVersion: 1, backend: 'claude', status: 'authority', source: 'host', role: 'Manager',
-          executionId: CC_1, generation: 4,
-          targetRef: 'target_000000000000000000000001',
-          sessionRef: 'session_000000000000000000000002',
-          scopeRef: 'scope_000000000000000000000003',
-          liveState: { native_session_state: 'idle', primary_turn_open: false },
-          targetInfo: {
-            schemaVersion: 1, backend: 'claude', source: 'host', role: 'Manager',
-            executionId: CC_1, uuid: UUID_1, generation: 4, lifecycle: 'live', state: 'idle',
-            targetRef: 'target_000000000000000000000001',
-            sessionRef: 'session_000000000000000000000002',
-            scopeRef: 'scope_000000000000000000000003',
-            capabilities: { nativeInput: true, controls: true, reconnect: true },
-            liveState: { native_session_state: 'idle', primary_turn_open: false },
-            archived: false,
-          },
-        });
-      }
-      if (url.startsWith('/api/claude/state?')) {
-        return jsonResp(200, {
-          schemaVersion: 1, backend: 'claude', source: 'host', role: 'Manager',
-          executionId: CC_1, uuid: UUID_1, generation: 4,
-          targetRef: 'target_000000000000000000000001',
-          lifecycle: 'live', capabilities: { nativeInput: true, controls: true, reconnect: true },
-          liveState: { native_session_state: 'idle', primary_turn_open: false },
-        });
-      }
       if (url.startsWith('/api/v2/sessions/' + encodeURIComponent(CC_1) + '/tools/call_1')) {
         if (v2Down) return jsonResp(503, { ok: false, error: 'Manager App v2 unavailable' });
         return jsonResp(200, { ok: true, tool: { id: 'call_1', status: 'stored', input: { cmd: 'ls' }, output: 'ok\n' } });
+      }
+      if (url.startsWith('/api/v2/sessions/')) {
+        const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length).split(/[?#]/)[0]);
+        if (sid !== CC_1) return jsonResp(404, { ok: false, error: 'unknown session ' + sid });
+        return jsonResp(200, {
+          schemaVersion: 1,
+          session: {
+            id: CC_1, runtime: 'claude', role: 'manager', is_manager: true, state: 'open',
+            display_name: 'Manager-Session-318', manager_session: 'Manager-Session-318',
+            generation: 4, turn_live: false, resumable: true,
+            context: { state: 'measured', occupancy_tokens: 180000, window_tokens: 1000000, measured_at: nowSec - 10 },
+            model: 'claude-opus-5-5',
+          },
+        });
       }
       if (url === '/api/usage') return jsonResp(200, { schemaVersion: 1, backend: 'usage', now: 1790000000 });
       return jsonResp(404, { ok: false, error: 'unexpected route: ' + url });
@@ -533,12 +517,13 @@ test('Track 2 /m loads #m-managers exclusively from /api/v2/managers and mints :
   const ccChip = chips.find(c => c.dataset.executionId === CC_1);
   assert.ok(ccChip, 'Claude Manager chip rendered');
   assert.equal(ccChip.dataset.halted, 'true', 'display.quota_halt surfaced on chip');
-  assert.equal(env.api.state.contexts.get(CC_1)?.last?.occupancy_tokens, 180000);
+  assert.equal(env.api.state.managers.find(m => m.id === CC_1)?.context?.occupancy_tokens, 180000,
+    'Room context measurement carried on the mapped Manager row');
 
-  // Before selecting any Manager, zero /api/claude/target calls were made!
-  assert.equal(env.requests.filter(r => r.url.startsWith('/api/claude/target')).length, 0);
+  // Before selecting any Manager, zero session Room reads were made.
+  assert.equal(env.requests.filter(r => r.url.startsWith('/api/v2/sessions/')).length, 0);
 
-  // Tapping Manager chip binds selection, updates both V2 mounts, and mints :9911 targetRef strictly on demand!
+  // Tapping Manager chip binds selection, updates both V2 mounts, and reads its live Room session once.
   await env.api.selectManager(CC_1);
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
@@ -546,9 +531,12 @@ test('Track 2 /m loads #m-managers exclusively from /api/v2/managers and mints :
   assert.equal(env.api.state.selected, CC_1);
   assert.equal(env.v2Mounts.conv.selectedId, CC_1);
   assert.equal(env.v2Mounts.rounds.sessionId, CC_1);
-  assert.equal(env.requests.filter(r => r.url === `/api/claude/target?executionId=${CC_1}`).length, 1);
-  assert.equal(env.api.state.target.targetRef, 'target_000000000000000000000001');
-  assert.equal(env.api.state.target.capabilities.nativeInput, true);
+  assert.equal(env.requests.filter(r => r.url === `/api/v2/sessions/${encodeURIComponent(CC_1)}`).length, 1);
+  assert.equal(env.api.state.target.id, CC_1);
+  assert.equal(env.api.state.target.engine, 'claude');
+  assert.equal(env.api.state.target.generation, 4);
+  assert.equal(env.api.state.target.turnLive, false);
+  assert.equal(env.api.state.target.state, 'open');
 
   // Inline <details> tool-card inspection via onInspectTool calls /api/v2/sessions/<id>/tools/<call_id>.
   const card = makeNode('div');
@@ -636,13 +624,14 @@ test('Track 2 /m loads #m-managers exclusively from /api/v2/managers and mints :
   v2Down = true;
   env.api.state.nextList = 0;
   await env.api.loadManagers();
-  assert.equal(env.api.state.v2Unavailable, true);
   assert.equal(env.api.state.managers.length, 3, 'loaded chips retained across :9912 503');
   assert.equal(env.api.state.selected, CC_1, 'selected Manager retained across :9912 503');
-  assert.equal(env.api.state.target.targetRef, 'target_000000000000000000000001', ':9911 Send authority retained across :9912 503');
+  assert.equal(env.api.state.target.id, CC_1, 'selected Manager target retained across :9912 503');
+  assert.equal(env.api.state.target.generation, 4);
+  assert.match(env.api.state.managersError, /Manager App v2 unavailable/);
 });
 
-test('Track 2 /m bootstrap degrades calmly when :9912 returns 503 at page load (missing opcV2* globals)', async () => {
+test('Track 2 /m bootstrap degrades calmly when Manager App V2 modules are unavailable at page load (missing opcV2* globals)', async () => {
   const env = createPhoneEnv({
     withV2Scripts: false,
     fetchHandler: async (url) => {
@@ -662,5 +651,6 @@ test('Track 2 /m bootstrap degrades calmly when :9912 returns 503 at page load (
   const roundsBox = env.byId.get('m-rounds-host').querySelector('.v2-boot-unavail');
   assert.ok(convBox, '#m-messages shows calm boot unavailable notice');
   assert.ok(roundsBox, '#m-rounds-host shows calm boot unavailable notice');
-  assert.ok(env.intervals.some(i => i.ms === 3000), '3 s /api/v2/health bootstrap retry loop armed');
+  assert.equal(env.intervals.some(i => i.ms === 3000), false, 'no /api/v2/health bootstrap retry loop armed');
+  assert.equal(env.requests.some(r => r.url.includes('/api/v2/health')), false, 'no health poll fetched');
 });

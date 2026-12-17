@@ -1,26 +1,9 @@
-"""Bound context MCP stdio adapter for native Claude sessions.
+"""No-argument native context MCP adapter over Room.session and the core I-3 caller verifier.
 
-A single stdio process that exposes exactly one MCP tool, ``context_status``,
-bound at process startup to ONE native execution through three environment
-variables:
-
-- ``CC_CONTEXT_EXECUTION_ID``  host execution id, exact ``cc-<uuid>``
-- ``CC_CONTEXT_BINDING``       host generation token, 32+ URL-safe characters
-- ``CC_CONTEXT_HOST_SOCKET``   exact Unix socket of the local host
-
-The environment is the whole binding: the tool takes no arguments, top-level
-``tools/call`` params other than ``name``/``arguments``/``_meta`` are refused,
-and the adapter refuses any caller-supplied session, model or threshold
-selection before it reaches the host.  The bound values are validated once at
-startup and never echoed into logs, errors or protocol output. A new child waits
-for a missing host within the native MCP call's existing one-hour budget, only
-before connect; a possible write is never repeated. Stdout is JSON-RPC only.
-
-Host IPC is the existing host contract, not a copy: ``Client(socket).call``
-from ``claude_headless.client`` sends one length-prefixed packet and returns
-the host's ``result`` (raising ``HostError`` when the host refuses).  The host
-owns the domain answer; this adapter binds, forwards ``context_status`` with
-the bound identity, and serializes the dictionary it gets back.
+The startup environment fixes one session, generation and binding. Each call verifies
+that identity and reads Room in the same read-only snapshot. There is no host RPC,
+cached context, alternate generation, fabricated zero or model-derived window.
+The Neon entry point shares this protocol and reader; stdout is JSON-RPC only.
 """
 from __future__ import annotations
 
@@ -28,11 +11,14 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from claude_headless.client import Client, HostError  # noqa: E402
+from engine import identity  # noqa: E402
+from engine.room import Room, _SnapshotTx  # noqa: E402
+from engine.state import StateRefused, sessions  # noqa: E402
+from engine.store import StoreError  # noqa: E402
 
 MAX_LINE_BYTES = 64 * 1024 * 1024          # stdin framing bound per message
 _PROTOCOL_FALLBACK = '2025-06-18'
@@ -42,23 +28,19 @@ _SERVER_VERSION = '1.0.0'
 _TOOL_NAME = 'context_status'
 _NATIVE_TOOL_NAME = 'mcp__context__context_status'
 _EXECUTION_ID = re.compile(
-    r'cc-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z')
+    r'(?:cc|agy)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z')
 _BINDING_TOKEN = re.compile(r'[A-Za-z0-9._~-]{32,4096}\Z')
 _JSONRPC_METHOD = re.compile(r'^[A-Za-z0-9_.\-/]+$')
 _CALL_KEYS = frozenset({'name', 'arguments', '_meta'})
 
 _TOOL_DESCRIPTION = (
-    'Report the bound session\'s context status: occupancy, window, role, target and advice. '
+    'Report the bound session\'s recorded context tokens, window, timestamp, generation, model and role. '
     'This adapter is bound to exactly one native execution; the tool takes no parameters and '
-    'cannot address another session, model or threshold. Unknown/stale data is refused, never '
-    'zeroed. It measures the input of the previous completed model call, not exact tool-time '
-    'occupancy; every role (Manager, Conductor, worker, helper) measures this way.'
+    'cannot address another session, model or threshold. Missing context stays null and is marked '
+    'not_known; stale identity and Room failures are structured tool errors. The measurement is '
+    'the input of the previous completed model call, not exact tool-time occupancy.'
 )
 _TOOL_SCHEMA = {'type': 'object', 'properties': {}, 'additionalProperties': False}
-
-_HOST_UNAVAILABLE = 'context host unavailable'
-MCP_BUDGET_SECONDS = 3600.0  # launch.py's existing mcp tool timeout, not a new work deadline
-
 
 class BindingError(RuntimeError):
     """The startup environment does not name one exact, well-formed binding."""
@@ -68,43 +50,62 @@ class BindingError(RuntimeError):
 #   id=opc@context_binding_from_env,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validates the three startup bindings; values are never returned, logged or echoed.,
+#   comment=Capture one native startup identity through engine.identity.session_identity, preserving its generation and private binding for the core I-3 verifier; no socket or caller-selected session is accepted.,
 # ]
-def context_binding_from_env(environ=None):
-    """Return (execution_id, binding, socket_path) after fail-closed validation."""
+def context_binding_from_env(environ=None, *, engine='claude'):
+    """Capture one launcher identity; the core verifier checks its recorded generation and binding on each read."""
     env = os.environ if environ is None else environ
-    execution_id = env.get('CC_CONTEXT_EXECUTION_ID')
-    binding = env.get('CC_CONTEXT_BINDING')
-    socket_path = env.get('CC_CONTEXT_HOST_SOCKET')
+    execution_id = identity.session_identity(env)
+    prefix = 'CC' if engine == 'claude' else 'AGY'
+    id_key = f'{prefix}_CONTEXT_EXECUTION_ID'
+    generation_key = f'{prefix}_CONTEXT_GENERATION'
+    binding_key = f'{prefix}_CONTEXT_BINDING'
     if not isinstance(execution_id, str) or not _EXECUTION_ID.match(execution_id):
-        raise BindingError('CC_CONTEXT_EXECUTION_ID must be an exact cc-<uuid> execution id')
+        raise BindingError(f'{id_key} must name an exact native execution id')
+    if env.get(id_key) != execution_id:
+        raise BindingError(f'{id_key} must be the sole launcher identity')
+    binding = env.get(binding_key)
     if not isinstance(binding, str) or not _BINDING_TOKEN.match(binding):
-        raise BindingError(
-            'CC_CONTEXT_BINDING must be the host generation token (at least 32 URL-safe '
-            'characters); an unsubstituted or shortened value is refused')
-    if (not isinstance(socket_path, str) or not socket_path
-            or not os.path.isabs(socket_path) or not socket_path.isprintable()
-            or len(socket_path.encode('utf-8')) > 100):
-        raise BindingError('CC_CONTEXT_HOST_SOCKET must be an absolute Unix socket path')
-    return execution_id, binding, socket_path
+        raise BindingError(f'{binding_key} must be the private generation token')
+    return {id_key: execution_id, generation_key: env.get(generation_key), binding_key: binding}
 
 
 # @beacon[
 #   id=opc@bound_context_call,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=One context_status request with the original launch binding; waits only before connect within the native MCP budget, never returns a cached reading as fresh or replays a possible write. Old running children retain their old code and binding.,
+#   comment=Verify the startup identity with sessions.check_caller and read Room.session in one read-only snapshot; return only recorded context/model/role facts with honest nulls and close each owned Room handle, with no host connection, wait, retry or context cache.,
 # ]
-def bound_call(socket_path, execution_id, binding, *, budget=MCP_BUDGET_SECONDS):
-    """Wait out a host gap under the existing MCP budget, with unchanged bound identity."""
-    return Client(socket_path).request(_TOOL_NAME, connect_wait=True, deadline=time.monotonic() + budget,
-                                       execution_id=execution_id, binding=binding)
+def bound_call(bound_env, *, room=None):
+    """Read the attested session's stored context, with identity and facts from the same snapshot."""
+    session_id = identity.session_identity(bound_env)
+    owned = room is None
+    active = Room.open() if owned else room
+    try:
+        with active.store.read_snapshot() as snapshot:
+            tx = _SnapshotTx(snapshot)
+            sessions.check_caller(tx, env=bound_env)
+            answer = active.session(session_id, tx=tx, live=False)
+        if not answer['ok']:
+            return answer
+        row = answer['data']
+        fields = ('id', 'engine', 'generation', 'model', 'role', 'context_tokens', 'context_window', 'context_at')
+        report = {key: row[key] for key in fields}
+        known = all(row[key] is not None for key in ('context_tokens', 'context_window', 'context_at'))
+        return {'ok': True, 'state': 'ok' if known else 'not_known', **report}
+    finally:
+        if owned:
+            active.store.close()
 
 
-def _clean(message, binding):
-    """Never let the bound token out through an error or log surface."""
+def _clean(message, bound_env):
+    """Never let either native binding token out through an error or log surface."""
     text = str(message)
-    return text.replace(binding, '[bound binding]') if binding in text else text
+    for key in ('CC_CONTEXT_BINDING', 'AGY_CONTEXT_BINDING'):
+        binding = bound_env.get(key)
+        if isinstance(binding, str) and binding:
+            text = text.replace(binding, '[bound binding]')
+    return text
 
 
 class MessageReader:
@@ -181,9 +182,9 @@ def tool_definitions():
 #   id=opc@tool_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds the one bound tool result: no arguments accepted, host dictionary passed through as text and structuredContent.,
+#   comment=Build the no-argument Room-backed tool result as matching text and structuredContent; preserve Room failures and I-3 refusals as structured MCP errors without exposing the private binding.,
 # ]
-def tool_result(params, execution_id, binding, socket_path):
+def tool_result(params, bound_env, *, room=None):
     """Return (result, error): exactly one side is set for one tools/call."""
     if not isinstance(params, dict):
         return None, (-32602, 'tools/call params must be an object')
@@ -204,22 +205,22 @@ def tool_result(params, execution_id, binding, socket_path):
                       f'{_NATIVE_TOOL_NAME} takes no arguments; session, model and threshold are '
                       'bound at process startup')
     try:
-        result = bound_call(socket_path, execution_id, binding)
-    except HostError as exc:
-        return None, (-32001, _clean(exc, binding))
-    except (OSError, ValueError) as exc:
-        return None, (-32001, f'{_HOST_UNAVAILABLE} ({exc.__class__.__name__})')
+        result = bound_call(bound_env, room=room)
+    except (StateRefused, identity.IdentityRefused) as exc:
+        result = {'ok': False, 'code': exc.code, 'message': _clean(exc.message, bound_env)}
+    except (StoreError, OSError, sqlite3.Error) as exc:
+        result = {'ok': False, 'code': type(exc).__name__, 'message': _clean(exc, bound_env)}
     if not isinstance(result, dict):
-        return None, (-32001, 'host reply is not a JSON object')
+        return None, (-32001, 'Room reply is not a JSON object')
     try:
         text = json.dumps(result, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
         structured = json.loads(text)
     except (TypeError, ValueError):
-        return None, (-32001, 'host reply is not JSON serializable')
+        return None, (-32001, 'Room reply is not JSON serializable')
     return _text_result(text, is_error=result.get('ok') is False, structured=structured), None
 
 
-def handle_message(message, execution_id, binding, socket_path):
+def handle_message(message, bound_env, *, room=None, server_name=_SERVER_NAME):
     """Return one full JSON-RPC response object, or None for a notification."""
     if not isinstance(message, dict):
         return None
@@ -239,13 +240,13 @@ def handle_message(message, execution_id, binding, socket_path):
         return {'jsonrpc': '2.0', 'id': request_id, 'result': {
             'protocolVersion': version,
             'capabilities': {'tools': {}},
-            'serverInfo': {'name': _SERVER_NAME, 'version': _SERVER_VERSION}}}
+            'serverInfo': {'name': server_name, 'version': _SERVER_VERSION}}}
     if method == 'ping':
         return {'jsonrpc': '2.0', 'id': request_id, 'result': {}}
     if method == 'tools/list':
         return {'jsonrpc': '2.0', 'id': request_id, 'result': {'tools': tool_definitions()}}
     if method == 'tools/call':
-        result, error = tool_result(params, execution_id, binding, socket_path)
+        result, error = tool_result(params, bound_env, room=room)
         if error is not None:
             return _error(request_id, error[0], error[1])
         return {'jsonrpc': '2.0', 'id': request_id, 'result': result}
@@ -256,10 +257,10 @@ def handle_message(message, execution_id, binding, socket_path):
 #   id=opc@serve,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Runs the stdio loop: one envelope per request id, never one for a notification, stdout protocol only.,
+#   comment=Run the shared Claude and Neon stdio loop with one fixed startup identity, one envelope per request id and no notification replies; tools read the attested Room snapshot, and stdout carries protocol output only.,
 # ]
-def serve(execution_id, binding, socket_path, stdin=None, stdout=None):
-    """Run the stdio loop until EOF on stdin; ``stdout`` is a text sink."""
+def serve(bound_env, stdin=None, stdout=None, *, room=None, server_name=_SERVER_NAME):
+    """Serve one fixed native identity until stdin EOF, using the shared Room-backed tool handler."""
     stdin = sys.stdin.buffer if stdin is None else stdin
     output = sys.stdout if stdout is None else stdout
 
@@ -282,27 +283,27 @@ def serve(execution_id, binding, socket_path, stdin=None, stdout=None):
         except (UnicodeDecodeError, json.JSONDecodeError):
             write(json.dumps(_error(None, -32700, 'invalid JSON')))
             continue
-        response = handle_message(message, execution_id, binding, socket_path)
+        response = handle_message(message, bound_env, room=room, server_name=server_name)
         if response is not None:
             write(json.dumps(response, ensure_ascii=False))
 
 
-def main(argv=None):
+def main(argv=None, *, engine='claude', server_name=_SERVER_NAME):
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv != ['--version']:
-        sys.stderr.write('claude_context_mcp: no arguments accepted; bind via environment\n')
+        sys.stderr.write(f'{server_name}: no arguments accepted; bind via environment\n')
         return 2
     if argv == ['--version']:
-        sys.stderr.write(f'{_SERVER_NAME} {_SERVER_VERSION}\n')
+        sys.stderr.write(f'{server_name} {_SERVER_VERSION}\n')
         return 0
     try:
-        execution_id, binding, socket_path = context_binding_from_env()
-    except BindingError as exc:
-        sys.stderr.write(f'claude_context_mcp: {exc}\n')
+        bound_env = context_binding_from_env(engine=engine)
+    except (BindingError, identity.IdentityRefused) as exc:
+        sys.stderr.write(f'{server_name}: {exc}\n')
         return 2
     try:
-        serve(execution_id, binding, socket_path)
+        serve(bound_env, server_name=server_name)
     except KeyboardInterrupt:
         return 0
     except BrokenPipeError:

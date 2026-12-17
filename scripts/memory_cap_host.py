@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from memory_cap_exec import Profile, TOOLS, cgroup, move_to, warn
+from memory_cap_exec import Profile, TOOLS, cgroup, move_to
 
 
 TOOLS_PARENT = Profile(Path("/"), TOOLS).parent
@@ -16,9 +16,9 @@ INIT = "/init.scope"
 
 # @beacon[
 #   id=oc-memory-cap@escape_host,
-#   slice_labels=opc-basic,opc-claude-restart,
+#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
 #   kind=ast,
-#   comment=At the exec boundary only, moves a new host launcher out of the tools slice and back to the existing init scope. It never moves an incumbent or changes handoff and adoption. A failed move is logged and never prevents the original exec.,
+#   comment=At the exec boundary of host/daemon launchers, moves the current PID out of /engine-room-tools.slice back into /init.scope via sudo -n tee /sys/fs/cgroup/init.scope/cgroup.procs; fails closed on any cgroup or migration error by writing escape_failed to stderr and exiting non-zero without executing the host inside the tools slice.,
 # ]
 def escape_host(parent: str = TOOLS_PARENT) -> None:
     try:
@@ -28,15 +28,20 @@ def escape_host(parent: str = TOOLS_PARENT) -> None:
             # This narrowly scoped re-entry retains the existing host placement rather than adding new units.
             move_to(INIT, os.getpid())
     except (OSError, subprocess.SubprocessError) as error:
-        warn(f"could not place the new host outside the tools slice; starting it anyway ({error}).")
+        os.write(2, f"escape_failed: {error}\n".encode("utf-8", errors="replace"))
+        raise SystemExit(1) from error
 
 
+# @beacon[
+#   id=oc-memory-cap@host_argv,
+#   slice_labels=opc-basic,opc-runtime-code,
+#   kind=ast,
+#   comment=Checks whether the current process sits inside /engine-room-tools.slice (propagating OSError loudly on unreadable cgroup) and wraps argv through memory_cap_host.py so the child escapes to /init.scope before exec.,
+# ]
 def host_argv(args: list[str]) -> list[str]:
-    try:
-        if not cgroup().startswith(TOOLS_PARENT + "/"):
-            return args
-    except OSError:
-        pass  # let the child log an unreadable placement, without blocking a host start
+    origin = cgroup()
+    if origin != TOOLS_PARENT and not origin.startswith(TOOLS_PARENT + "/"):
+        return args
     return [sys.executable, str(Path(__file__).resolve()), *args]
 
 

@@ -1,211 +1,266 @@
-"""Backend-neutral memory seats use existing launch, identity, wait and offer owners."""
+"""Memory seats and settings: explicit launch through the injected U2-P5 dispatcher, and explicit config paths.
+
+``start_seat`` is given its backend resolver, policy check and dispatcher, so no seat is started and no live
+store, catalog or environment variable is consulted. ``config.load`` reads the committed defaults and one
+explicit user overlay: its path is an argument, never an environment variable.
+"""
 import json
 from pathlib import Path
 
 import pytest
 
 import oc_backend
-import oc_client
-import oc_desk
-import oc_seat
-from engine.seats import batch
 from memory import config, seats
-from test_oc_seat_stamp import runtime
 
 
-def test_memory_agent_keeps_doctrine_run_and_preallocated_native_input(tmp_path, monkeypatch):
-    folder = tmp_path / "agents/memory"
+class Dispatcher:
+    def __init__(self, receipt=None):
+        self.receipt = {"session": "ses_desk", "message_id": "msg_1"} if receipt is None else receipt
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return dict(self.receipt)
+
+
+def agent_file(root, kind, text):
+    folder = root / "agents" / "memory"
     folder.mkdir(parents=True)
-    (folder / "desk.md").write_text("The Desk doctrine, unchanged.")
-    monkeypatch.setattr(seats, "new_input_ids", lambda agent: ("ses_unused", "msg_unused"))
-    calls = []
-    def start(**kw):
-        calls.append(kw)
-        assert kw["first_message"]("ses_pinned") == "You are the desk (session ses_pinned).\n\nWork as ses_pinned."
-        return "ses_pinned"
-    got = seats.start_seat(
-        "desk", tmp_path, lambda sid: f"Work as {sid}.",
-        agent="quick-grok47sub-xhigh", model="anthropic/claude-opus-5-5",
-        effort="xhigh", context_target=0.9, repo_root=tmp_path,
-        extra_labels={"run": "DK-test", "desk": "Desk-001"},
-        new_execution_id=lambda: "ses_pinned", message_uuid="msg_pinned", quick_start=start)
-    assert got == {"execution_id": "ses_pinned", "message_uuid": "msg_pinned"}
-    call, = calls
-    assert call["session_id"] == "ses_pinned" and call["message_id"] == "msg_pinned"
+    (folder / f"{kind}.md").write_text(text, encoding="utf-8")
+
+
+def launch(kind="desk", *, root, run_dir=None, model="xai/grok-4.7#xhigh", **kwargs):
+    policies, backends = [], []
+
+    def check_policy(**values):
+        policies.append(values)
+
+    def resolve_backend(ref):
+        backends.append(ref)
+        return "opencode"
+
+    dispatch = kwargs.pop("dispatch", None) or Dispatcher()
+    receipt = seats.start_seat(kind, run_dir or root / "run", kwargs.pop("first_message", "Use the assignment."),
+                               model=model, repo_root=root, dispatch=dispatch, check_policy=check_policy,
+                               resolve_backend=resolve_backend, **kwargs)
+    return receipt, dispatch, policies, backends
+
+
+def test_a_memory_seat_launches_through_the_dispatcher_with_its_doctrine_and_declared_row(tmp_path):
+    agent_file(tmp_path, "desk", "The Desk doctrine, unchanged.")
+    receipt, dispatch, policies, backends = launch(root=tmp_path, run_dir=tmp_path / "run",
+                                                    first_message=lambda sid: f"Work as {sid}.")
+    assert receipt == {"execution_id": "ses_desk", "session": "ses_desk", "message_id": "msg_1",
+                       "key": dispatch.calls[0]["m1_key"], "deduped": False, "engine": "opencode"}
+    assert backends == ["xai/grok-4.7#xhigh"]
+    call, = dispatch.calls
+    assert call["body"]("ses_pinned") == "You are the desk (session ses_pinned).\n\nWork as ses_pinned."
     assert "The Desk doctrine, unchanged." in call["system_prompt"]
-    assert call["directory"] == str(tmp_path) and call["socket"] is None
-    assert call["kind"] == "desk" and call["default_row"] == "MGR_TOOL"
-    expected = {"run": "DK-test", "desk": "Desk-001", "kind": "desk", "memory_role": "desk",
-                "lifetime_class": "job", "accounting_owner": "desk", "launcher": "memory.desk",
-                "row": "MGR_TOOL", "row_by": "default"}
-    assert {key: call["extra_metadata"][key] for key in expected} == expected
+    assert "This is a memory seat, not an ordinary quick worker." in call["system_prompt"]
+    assert call["engine"] == "opencode" and call["role"] == "worker"
+    assert call["program"] is None and call["socket"] is None and call["parent"] is None
+    assert call["row"] == "MGR_TOOL.desk" and call["target"] == 0.65 and call["close_on_done"] == 1
+    assert call["cwd"] == str(tmp_path / "run") and call["title"] == "Memory desk"
+    assert call["model"] == "xai/grok-4.7#xhigh" and call["variant"] is None and call["agent"] is None
+    assert call["no_wait"] is True and call["attested_job_start"] is False
+    assert call["m1_key"].startswith("memory:desk:")
+    assert policies == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
 
 
-@pytest.mark.parametrize(("kind", "owner"), [
-    ("desk", "desk"), ("proxy", "desk"), ("claim-writer", "memory"), ("engine-daily", "engine"),
+@pytest.mark.parametrize(("kind", "row"), [
+    ("claim-writer", "MGR_TOOL"), ("desk", "MGR_TOOL.desk"), ("proxy", "MGR_TOOL"), ("engine-daily", "MGR_TOOL"),
+    ("desk_report", "MGR_TOOL.desk_report"), ("finder", "MGR_TOOL.finder"),
 ])
-def test_opencode_memory_kinds_keep_registry_birth_owner(runtime, monkeypatch, tmp_path, kind, owner):
-    folder = tmp_path / "agents/memory"
-    folder.mkdir(parents=True)
-    (folder / f"{kind}.md").write_text(f"The {kind} doctrine.")
-    monkeypatch.setattr(seats, "new_input_ids", lambda agent: ("ses_test", "msg_memory"))
-    monkeypatch.setattr(oc_seat, "seat_backend", lambda *a: "opencode")
-    monkeypatch.setattr(oc_seat, "agent_model", lambda a: "xai/grok-4.7#xhigh")
-    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda **kw: None)
-    monkeypatch.setattr(oc_seat, "oc_request", lambda *a: (204, None))
-    got = seats.start_seat(
-        kind, tmp_path, "Use the existing memory assignment.",
-        agent="quick-grok47sub-xhigh", effort="xhigh", repo_root=tmp_path,
-        extra_labels={"run": "DK-registry", "kind": "manager", "lifetime_class": "manager",
-                      "accounting_owner": "manager"})
-    assert got == {"execution_id": "ses_test", "message_uuid": "msg_memory"}
-    backend, written = runtime["stamps"][0]
-    assert backend == "opencode"
-    assert written["lifetime_class"] == "job" and written["accounting_owner"] == owner
-    assert written["accounting_owner"] != "manager"
-    assert written["kind"] == kind and written["memory_role"] == kind
-    assert written["launcher"] == f"memory.{kind}"
-    assert written["row"] == "MGR_TOOL" and written["row_by"] == "default"
-    assert written["run"] == "DK-registry"
+def test_every_memory_kind_declares_its_row_and_launcher(tmp_path, kind, row):
+    agent_file(tmp_path, kind, f"The {kind} doctrine.")
+    _, dispatch, policies, _ = launch(kind, root=tmp_path)
+    call, = dispatch.calls
+    assert (call["row"], call["title"]) == (row, f"Memory {kind}")
+    assert f"The {kind} doctrine." in call["system_prompt"]
+    assert policies == [{"backend": "opencode", "row": row, "launcher": f"memory.{kind}"}]
 
 
-@pytest.mark.parametrize("kind", ["proxy"])
-def test_memory_desk_named_model_exclusions_precede_effects(tmp_path, kind):
+def test_an_unknown_kind_needs_an_explicit_row_and_a_target_is_required(tmp_path):
+    with pytest.raises(oc_backend.SeatError, match="requires agent or model"):
+        seats.start_seat("desk", tmp_path, "Do nothing.", repo_root=tmp_path, dispatch=Dispatcher(),
+                         check_policy=lambda **kw: None, resolve_backend=lambda ref: "opencode")
+    with pytest.raises(oc_backend.SeatError, match="unknown memory seat kind"):
+        launch("mystery", root=tmp_path)
+    agent_file(tmp_path, "mystery", "The mystery doctrine.")
+    _, dispatch, policies, _ = launch("mystery", root=tmp_path, row="MGR_TOOL")
+    assert dispatch.calls[0]["row"] == "MGR_TOOL"
+    assert policies[0]["launcher"] == "memory.mystery"
+
+
+def test_a_policy_refusal_becomes_a_named_seat_error_before_any_dispatch(tmp_path):
+    dispatch = Dispatcher()
+
+    def refuse(**values):
+        raise ValueError("Dan forbids Neon backgrounds")
+
+    with pytest.raises(oc_backend.SeatError, match="Dan forbids Neon backgrounds"):
+        seats.start_seat("desk", tmp_path, "Do nothing.", model="xai/grok-4.7", repo_root=tmp_path,
+                         dispatch=dispatch, check_policy=refuse, resolve_backend=lambda ref: "opencode")
+    assert dispatch.calls == []
+
+
+@pytest.mark.parametrize("kind", ["proxy", "claim-writer", "engine-daily"])
+def test_neon_background_exclusion_precedes_dispatch(tmp_path, kind):
+    dispatch = Dispatcher()
     with pytest.raises(oc_backend.SeatError, match="Neon"):
-        seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path)
+        seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path,
+                         dispatch=dispatch, resolve_backend=lambda ref: "antigravity")
+    assert dispatch.calls == []
 
 
+def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path):
+    agent_file(tmp_path, "desk", "The Desk doctrine.")
+    dispatch = Dispatcher({"session": "agy-desk-1", "message_id": "msg_1", "engine": "antigravity"})
+    receipt = seats.start_seat(
+        "desk",
+        tmp_path / "run",
+        "Rule on batch.",
+        agent="quick-neon-xhigh",
+        model="antigravity/gemini-4-neon",
+        effort="xhigh",
+        repo_root=tmp_path,
+        dispatch=dispatch,
+        resolve_backend=lambda ref: "antigravity",
+    )
+    assert receipt["session"] == "agy-desk-1"
+    assert receipt["engine"] == "antigravity"
+    call, = dispatch.calls
+    assert call["engine"] == "antigravity"
+    assert call["row"] == "MGR_TOOL.desk"
+    assert call["agent"] == "quick-neon-xhigh"
+
+
+def test_only_desk_seat_configured_on_neon_in_memory_json():
+    committed = Path(__file__).resolve().parent.parent / "config" / "memory.json"
+    raw = json.loads(committed.read_text(encoding="utf-8"))
+    assert raw["seats"]["desk"] == {
+        "agent": "quick-neon-xhigh",
+        "model": "antigravity/gemini-4-neon",
+        "effort": "xhigh",
+        "context_target": 0.6,
+    }
+    assert raw["seats"]["proxy"] == {
+        "agent": "quick-sol61-xhigh",
+        "model": "openai/gpt-6.1-sol",
+        "effort": "xhigh",
+        "context_target": 0.6,
+    }
+    assert raw["seats"]["claim_writer"] == {
+        "agent": "quick-sol61-xhigh",
+        "model": "openai/gpt-6.1-sol",
+        "effort": "xhigh",
+        "context_target": 0.6,
+    }
+    assert raw["seats"]["company_helper_agent"] == "quick-sol61-medium"
+    assert raw["desk_reports"]["writer"] == "quick-sol61-xhigh"
+    # Joined Wave 42 seam: keep BOTH S5YJ21 seats.desk (above) AND HFYBEN DR-20261216-143 180/180 retention.
+    assert raw["claims_run_retention_days"] == 180
+    assert raw["note_record_retention_days"] == 180
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6.1-sol", "openai/o4"])
 @pytest.mark.parametrize("kind", ["desk", "proxy"])
-def test_gpt_desk_and_proxy_use_the_existing_opencode_launcher(tmp_path, monkeypatch, kind):
-    folder = tmp_path / "agents/memory"
-    folder.mkdir(parents=True)
-    (folder / f"{kind}.md").write_text(f"The {kind} doctrine.")
-    monkeypatch.setattr(seats, "new_input_ids", lambda agent: ("ses_test", "msg_memory"))
-    monkeypatch.setattr(oc_seat, "record_first_input", lambda *a, **kw: None)
-    monkeypatch.setattr(seats, "_verify_persisted_first_input", lambda *a, **kw: None)
-    calls = []
-    got = seats.start_seat(
-        kind, tmp_path, "Launch proof only.", agent="quick-sol61-xhigh",
-        effort="xhigh", repo_root=tmp_path,
-        quick_start=lambda **kw: calls.append(kw) or kw["session_id"])
-    assert got == {"execution_id": "ses_test", "message_uuid": "msg_memory"}
-    assert calls[0]["agent"] == "quick-sol61-xhigh" and calls[0]["variant"] == "xhigh"
-    assert calls[0]["kind"] == kind and calls[0]["launcher"] == f"memory.{kind}"
+def test_gpt_desk_and_proxy_launch_through_the_dispatcher(tmp_path, kind, model):
+    agent_file(tmp_path, kind, f"The {kind} doctrine.")
+    receipt, dispatch, policies, backends = launch(kind, root=tmp_path, model=model, effort="xhigh")
+    assert receipt["execution_id"] == "ses_desk"
+    assert backends == [model]
+    call, = dispatch.calls
+    assert call["engine"] == "opencode" and call["model"] == model and call["variant"] == "xhigh"
+    expected_row = "MGR_TOOL.desk" if kind == "desk" else "MGR_TOOL"
+    assert policies == [{"backend": "opencode", "row": expected_row, "launcher": f"memory.{kind}"}]
 
 
-def test_opencode_caller_uses_native_metadata_and_keeps_own_run():
-    who = {"conversation": "ses_desk", "kind": "worker", "backend": "opencode"}
-    reads = []
-    def read(backend, sid):
-        reads.append((backend, sid))
-        return {"metadata": {"kind": "desk", "memory_role": "desk", "run": "DK-own"}}
-    identity = lambda: seats.caller_details(identity_reader=lambda: who, record_reader=read)
-    assert identity()["category"] == "desk"
-    assert oc_desk.caller_allowed("DK-own", caller_details=identity) is None
-    assert "own run" in oc_desk.caller_allowed("DK-other", caller_details=identity)
-    assert set(reads) == {("opencode", "ses_desk")}
+def test_a_non_gpt_desk_model_is_allowed(tmp_path):
+    agent_file(tmp_path, "desk", "The doctrine.")
+    _, dispatch, _, _ = launch(root=tmp_path, model="xai/grok-4.7#xhigh")
+    assert dispatch.calls[0]["model"] == "xai/grok-4.7#xhigh"
 
 
-def test_ordinary_opencode_worker_keeps_other_category_for_hand_started_runs():
-    got = seats.caller_details(
-        identity_reader=lambda: {"conversation": "ses_worker", "kind": "worker", "backend": "opencode"},
-        record_reader=lambda *a: {"metadata": {"kind": "seat"}})
-    assert got["category"] == "other"
+def test_an_explicit_system_prompt_replaces_the_doctrine_file_unchanged(tmp_path):
+    _, dispatch, _, _ = launch(root=tmp_path, system_prompt="Given by the caller.")
+    assert dispatch.calls[0]["system_prompt"] == "Given by the caller."
 
 
-@pytest.mark.parametrize("extra_birth", [
-    {}, {"kind": "manager", "lifetime_class": "manager", "accounting_owner": "manager"},
-])
-def test_inline_quick_installs_doctrine_before_exact_input(runtime, monkeypatch, tmp_path, extra_birth):
-    seen = []
-    monkeypatch.setattr(oc_seat, "seat_backend", lambda *a: "opencode")
-    monkeypatch.setattr(oc_seat, "agent_model", lambda a: "xai/grok-4.7#xhigh")
-    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda **kw: seen.append(("mcp", kw)))
-    def request(method, path, body):
-        seen.append(("doctrine", body))
-        return 204, None
-    monkeypatch.setattr(oc_seat, "oc_request", request)
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **kw: seen.append(("send", sid, text, kw)))
-    sid = oc_seat.start_quick(
-        agent="quick-grok47sub-xhigh", socket=None, first_message=lambda sid: f"Batch for {sid}.",
-        system_prompt="The memory doctrine.", directory=str(tmp_path), lookup_conductor=False,
-        session_id="ses_test", message_id="msg_exact", title="Desk-001",
-        launcher="memory.desk", default_row="MGR_TOOL", kind="desk",
-        extra_metadata={"kind": "desk", "memory_role": "desk", "lifetime_class": "job", "run": "DK-own",
-                        **extra_birth})
-    assert sid == "ses_test"
-    assert [item[0] for item in seen] == ["mcp", "doctrine", "send"]
-    assert seen[-1][2] == "Batch for ses_test." and seen[-1][3]["id"] == "msg_exact"
-    written = runtime["stamps"][0][1]
-    assert written["kind"] == "desk" and written["run"] == "DK-own"
-    assert written["launcher"] == "memory.desk" and written["row"] == "MGR_TOOL"
-    assert written["accounting_owner"] == "desk" and written["lifetime_class"] == "job"
-    saved = json.loads(oc_seat.first_input_path(sid).read_text())
-    assert saved["system_prompt"] == "The memory doctrine."
-    assert saved["message_id"] == "msg_exact" and saved["directory"] == str(tmp_path)
+def test_a_dispatcher_answer_without_a_session_id_is_a_loud_error(tmp_path):
+    agent_file(tmp_path, "desk", "The doctrine.")
+    with pytest.raises(oc_backend.SeatError, match="returned no session id"):
+        launch(root=tmp_path, dispatch=Dispatcher({}))
+    receipt, _, _, _ = launch(root=tmp_path, dispatch=Dispatcher({"execution_id": "ses_only"}))
+    assert receipt["execution_id"] == receipt["session"] == "ses_only"
 
 
-@pytest.mark.parametrize(("state", "wanted"), [("pending", "accepted"), ("delivered", "accepted"),
-                                               ("missing", "absent")])
-def test_offer_reconciles_exact_opencode_input(monkeypatch, state, wanted):
-    calls = []
-    monkeypatch.setattr(oc_client, "prompt_evidence",
-                        lambda sid, mid: (calls.append((sid, mid)) or state, {"id": mid}))
-    assert batch._host_receipt("ses_desk", "msg_exact") == wanted
-    assert calls == [("ses_desk", "msg_exact")]
+def test_the_receipt_reports_the_dispatcher_key_dedup_and_engine(tmp_path):
+    agent_file(tmp_path, "desk", "The doctrine.")
+    receipt, dispatch, _, _ = launch(root=tmp_path,
+                                     dispatch=Dispatcher({"session": "ses_d", "key": "m1-fixed",
+                                                          "deduped": True, "engine": "opencode"}))
+    assert receipt == {"execution_id": "ses_d", "session": "ses_d", "message_id": None, "key": "m1-fixed",
+                       "deduped": True, "engine": "opencode"}
 
 
-def test_offer_unreadable_opencode_input_is_not_absent(monkeypatch):
-    def unread(*args):
-        raise OSError("unread")
-    monkeypatch.setattr(oc_client, "prompt_evidence", unread)
-    assert batch._host_receipt("ses_desk", "msg_exact") == "error"
+def test_a_supplied_message_key_is_used_and_default_keys_are_unique(tmp_path):
+    agent_file(tmp_path, "desk", "The doctrine.")
+    first, _, _, _ = launch(root=tmp_path)
+    second, dispatch, _, _ = launch(root=tmp_path)
+    assert first["key"] != second["key"] and first["key"].startswith("memory:desk:")
+    fixed, dispatch, _, _ = launch(root=tmp_path, m1_key="m1-exact")
+    assert fixed["key"] == "m1-exact" and dispatch.calls[0]["m1_key"] == "m1-exact"
 
 
-def test_inline_first_input_recovery_reinstalls_doctrine_before_same_id_send(monkeypatch, tmp_path):
-    seen = []
-    oc_seat.record_first_input("ses_memory", "opencode", "The first batch.", {}, socket=None,
-                              message_id="msg_first", system_prompt="The original doctrine.",
-                              directory=str(tmp_path))
-    monkeypatch.setattr(oc_seat, "oc_get", lambda *a: {"model": {"providerID": "xai", "id": "grok-4.7"}})
-    monkeypatch.setattr(oc_seat, "prompt_evidence", lambda *a: ("missing", None))
-    monkeypatch.setattr(oc_seat, "oc_inbox", lambda *a: [])
-    monkeypatch.setattr(oc_seat, "oc_recent_messages", lambda *a: [])
-    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda **kw: seen.append(("mcp", kw)))
-    monkeypatch.setattr(oc_seat, "oc_request",
-                        lambda method, path, body: (seen.append(("doctrine", body)) or 204, None))
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **kw: seen.append(("send", sid, text, kw)))
-    monkeypatch.setattr(oc_seat, "confirm_prompt", lambda *a: ("delivered", "confirmed"))
-    got = oc_seat.finish_first_input("ses_memory", out=lambda *a: None)
-    assert got["sent"] and got["message_id"] == "msg_first"
-    assert [row[0] for row in seen] == ["mcp", "doctrine", "send"]
-    assert seen[1][1] == {"value": "The original doctrine."}
-    assert seen[2][3]["id"] == "msg_first"
+def defaults_file(tmp_path, data):
+    path = tmp_path / "defaults.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
 
 
-def test_crunch_memory_choices_are_below_the_user_overlay(tmp_path, monkeypatch):
-    import claude_crunch
-    monkeypatch.setattr(claude_crunch, "_read", lambda: {
-        "memory_seats": {"desk": {"agent": "quick-grok47sub-xhigh"}}})
-    defaults = tmp_path / "defaults.json"
-    defaults.write_text(json.dumps({"seats": {"desk": {"model": "anthropic/claude-opus-5-5", "effort": "xhigh"}}}))
+BASE = {"nexus_data": "/tmp/nexus", "seats": {"desk": {"agent": "quick-desk", "model": "anthropic/claude-opus-5-5",
+                                                       "effort": "xhigh"},
+                                              "proxy": {"agent": "quick-proxy"}}}
+
+
+def test_config_reads_the_committed_defaults_and_one_explicit_user_overlay(tmp_path):
+    defaults = defaults_file(tmp_path, BASE)
     user = tmp_path / "user.json"
+    user.write_text(json.dumps({"seats": {"desk": {"effort": "high"}}}), encoding="utf-8")
     got = config.load(defaults, user_path=user)
-    assert got["seats"]["desk"]["agent"] == "quick-grok47sub-xhigh"
-    user.write_text(json.dumps({"seats": {"desk": {"agent": None, "effort": "high"}}}))
-    got = config.load(defaults, user_path=user)
-    assert got["seats"]["desk"]["agent"] is None and got["seats"]["desk"]["effort"] == "high"
-    user.write_text(json.dumps({"seats": {"desk": {"model": "anthropic/claude-opus-5-5"}}}))
+    assert got["seats"]["desk"] == {"agent": "quick-desk", "model": "anthropic/claude-opus-5-5",
+                                    "effort": "high"}
+    assert got["seats"]["proxy"] == {"agent": "quick-proxy"}
+    assert got.nexus_data == "/tmp/nexus"
+
+
+def test_a_user_model_choice_removes_the_default_agent_and_an_explicit_null_is_kept(tmp_path):
+    defaults = defaults_file(tmp_path, BASE)
+    user = tmp_path / "user.json"
+    user.write_text(json.dumps({"seats": {"desk": {"model": "anthropic/claude-opus-5-5"}}}), encoding="utf-8")
     assert "agent" not in config.load(defaults, user_path=user)["seats"]["desk"]
+    user.write_text(json.dumps({"seats": {"desk": {"agent": None}}}), encoding="utf-8")
+    got = config.load(defaults, user_path=user)
+    assert got["seats"]["desk"]["agent"] is None and got["seats"]["desk"]["effort"] == "xhigh"
 
 
-def test_explicit_overlay_environment_is_local_to_that_caller(tmp_path, monkeypatch):
-    defaults = tmp_path / "defaults.json"
-    defaults.write_text(json.dumps({"nexus_data": str(tmp_path / "normal")}))
+def test_no_user_file_means_the_committed_defaults_only(tmp_path, monkeypatch):
+    defaults = defaults_file(tmp_path, BASE)
+    monkeypatch.setenv("OC_MEMORY_CONFIG", str(tmp_path / "isolated.json"))
     isolated = tmp_path / "isolated.json"
-    isolated.write_text(json.dumps({"nexus_data": str(tmp_path / "isolated")}))
-    monkeypatch.setenv("OC_MEMORY_CONFIG", str(isolated))
-    assert config.load(defaults)["nexus_data"] == str(tmp_path / "isolated")
-    other = tmp_path / "explicit.json"
-    other.write_text(json.dumps({"nexus_data": str(tmp_path / "explicit")}))
-    assert config.load(defaults, user_path=other)["nexus_data"] == str(tmp_path / "explicit")
+    isolated.write_text(json.dumps({"nexus_data": "/tmp/isolated"}), encoding="utf-8")
+    got = config.load(defaults, user_path=tmp_path / "no-user.json")
+    assert got.nexus_data == "/tmp/nexus" and got["seats"] == BASE["seats"]   # no environment override
+
+
+def test_config_overlays_nested_tables_and_expands_path_settings(tmp_path):
+    defaults = defaults_file(tmp_path, {"seats": {"desk": {"a": 1}, "proxy": {"b": 2}},
+                                        "index_path": "~/idx.sqlite3", "cache_dir": "relative/cache",
+                                        "state_dir": str(tmp_path / "state"), "nexus_data": str(tmp_path / "n")})
+    user = tmp_path / "user.json"
+    user.write_text(json.dumps({"seats": {"desk": {"c": 3}}}), encoding="utf-8")
+    got = config.load(defaults, user_path=user)
+    assert got["seats"] == {"desk": {"a": 1, "c": 3}, "proxy": {"b": 2}}
+    assert got["index_path"] == str(Path("~/idx.sqlite3").expanduser())
+    assert got["cache_dir"] == "relative/cache" and got["state_dir"] == str(tmp_path / "state")

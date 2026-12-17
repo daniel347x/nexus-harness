@@ -1,8 +1,6 @@
 """Source-aware handles and keep-list history: isolated, inline records only."""
 import pytest
 import oc_archive_inventory as I
-import oc_archive_cut as A
-import oc_freeze_sweep as S
 
 
 def row(identifier, ap, note="", **kw):
@@ -37,12 +35,6 @@ def test_bare_ap_first_but_eight_hex_uuid_convention_ambiguity_and_missing():
     assert index.resolve("[ap:MISSING]", warnings) is None
     assert len(warnings) == 3 and all("ambiguous" in w for w in warnings[:2])
     assert "not found" in warnings[-1]
-
-
-def test_handle_field_multi_entries_and_prose_is_not_mined():
-    assert S.handles("ABC123 Ledger, [ap:DEF456] state, 01234567 notes") == ["ABC123", "[ap:DEF456]", "01234567"]
-    assert S.handles({"what": "[ap:DECOY]", "role": "7533d65f"}) == []
-    assert S.handles({"handle": "ABC123"}) == ["ABC123"]
 
 
 def test_yaml_numeric_and_octal_handles_keep_source_spelling():

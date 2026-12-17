@@ -10,10 +10,9 @@ import statistics
 from usage_db_prices import FAST_MULTIPLIER, glm_cost
 from usage_db_store import classify_quota_window
 import allocator_providers as ap
-from engine.meta.rules import program_of_row
 
 TOKENS = ("cache_read", "cache_write", "input_uncached", "output", "reasoning", "context_tokens", "total_tokens")
-# the matrix's axes: "program" is each row's program by Meta's one rule (make_report fills it: program_of_row)
+# the matrix's axes: "program" is keyed directly on sessions.program_root (from Room)
 AXES = ("program", "seat_role", "provider", "model", "thinking_level", "service_tier")
 
 
@@ -88,14 +87,12 @@ def account_terms(account):
 #   id=usage-db-report@program_sessions,
 #   slice_labels=opc-basic,opc-engine,opc-usage-store,
 #   kind=ast,
-#   comment=The ledger sessions one program owns, by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the launch stamp's program first, then a real root), so --program counts what posture and the allocator count; the SQL only narrows to the sessions either key could name.,
+#   comment=The ledger sessions one program owns, keyed directly on sessions.program_root from Room.,
 # ]
 def program_sessions(db, program) -> list[str]:
-    """The ids of the ledger sessions ``program`` owns (``rules.program_of_row``); [] when none."""
-    rows = db.execute("SELECT s.id, s.program_root, s.stamp_program, p.kind FROM sessions s "
-                      "LEFT JOIN programs p ON p.id=s.program_root WHERE s.program_root=? OR s.stamp_program=?",
-                      (program, program)).fetchall()
-    return sorted(r[0] for r in rows if program_of_row(r[2], r[1], r[3]) == program)
+    """The ids of the ledger sessions whose declared Room program_root equals ``program``."""
+    rows = db.execute("SELECT id FROM sessions WHERE program_root=?", (program,)).fetchall()
+    return sorted(r[0] for r in rows)
 
 
 def _sessions_term(where, params, sessions):
@@ -105,26 +102,15 @@ def _sessions_term(where, params, sessions):
         params.append(json.dumps(list(sessions)))
 
 
-def _stamps(db, rows) -> dict:
-    """{session id: its launch stamp's program} for the sessions these call rows name (one bound JSON list)."""
-    ids = sorted({r["session_id"] for r in rows})
-    return dict(db.execute("SELECT id, stamp_program FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
-                           (json.dumps(ids),)).fetchall()) if ids else {}
-
-
-def row_program(row, stamps) -> str | None:
-    """A call row's program by Meta's one rule for a ledger row (``rules.program_of_row``: the stamp, then a real root),
-    as --program, posture and the allocator count; a row outside any program keeps its own root. Every table of this
-    report that names a program names it so."""
-    return program_of_row(stamps.get(row["session_id"]), row["program_root"], row.get("program_kind")) \
-        or row["program_root"]
+def row_program(row, stamps=None) -> str | None:
+    """A call row's declared program_root from Room."""
+    return row.get("program_root")
 
 
 def where_clause(since, until, program=None, role=None, model=None, level=None, account=None, provider=None,
                  sessions=None):
-    """The report's filters. ``--program`` arrives as ``sessions`` (``program_sessions``, resolved once by
-    make_report): the ledger's program_root alone is never the rule."""
-    where, params = ["timestamp>=?", "timestamp<?"], [since, until]
+    """The report's filters over finalized rows, keyed directly on sessions.program_root."""
+    where, params = ["timestamp>=?", "timestamp<?", "is_final=1"], [since, until]
     _sessions_term(where, params, sessions)
     for key, value in (("seat_role", role), ("thinking_level", level), ("provider", provider), *account_terms(account)):
         if value:
@@ -384,19 +370,18 @@ def conductor_loading(db, since, until, **filters):
 #   id=usage-db-report@make_report,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; every account filter and rate meter comes from the one provider catalog (allocator_providers) onto the v6 billing_provider/billing_account_label columns, and the per-program totals and the program by role by model matrix are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; per-program totals and matrix rows are keyed directly on sessions.program_root from Room.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     asked = dict(filters)          # what the report says it was filtered by: never the resolved session list
-    if filters.get("program"):   # --program: the program's sessions by Meta's one rule, resolved once for every query
+    if filters.get("program"):
         filters = {**filters, "sessions": program_sessions(db, filters["program"])}
     where, params = where_clause(since, until, **filters)
     rows = [dict(r) for r in db.execute("SELECT * FROM call_details WHERE " + where + " ORDER BY timestamp,id", params)]
-    stamps = _stamps(db, rows)
     for row in rows:
         row["total_tokens"] = ((row["context_tokens"] or 0) + (row["output"] or 0) + (row["reasoning"] or 0)
                                if row["usage_known"] else None)
-        row["program"] = row_program(row, stamps)
+        row["program"] = row_program(row)
     window_hours = (until - since) / 3600
     matrix = aggregate(rows, window_hours=window_hours)
     role_rows = aggregate(rows, ("seat_role",), window_hours)
@@ -467,9 +452,9 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
                         "An absent boundary is not guessed. Helpers, Managers and roles without a phase reading have activity only; phase stays NULL. Unreadable sessions stay NULL. A Conductor's loading ends at its first ACT; loaded_context and act_kind are stored on the session.",
                         "Phase wall time is the span of that phase's calls inside each segment, including gaps between them, plus a recorded final duration. It is not CPU time. Context growth is last context minus first inside that segment-phase.",
                         "Conductor loading is input tokens for sessions with a loaded_context. The base is the first call. Loading calls and the later carry add; only the part above the base is caused by loading. Shares use this report's filters. Subscription-only input excludes provider openrouter.",
-                       "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours improve them. ChatGPT and Grok calls carry an account only from the billing-identity hook's record of their own request; earlier calls stay unknown and block the intervals they fall in.",
+                       "Meter fits fix public-price class ratios and fit one slope per account/window; collinear classes are not independently identified. Five-minute samples over hours improve them. ChatGPT OAuth calls carry their account from R11 proxy_exchanges; other OpenCode routes carry not recorded.",
                        "Monthly meter budgets are prorated to a week using a 30.4375-day average month, rather than spending a whole month every week. A continuous Singapore calendar week has 20 peak and 148 off-peak hours.",
-                       "A refusal is one event, loaded from the proxy's request log, OpenCode's stored error parts and the Claude quota guard's journal; a refusal two sources saw is one row. A session that makes no further call afterwards counts as a seat failed. Plain 5xx provider failures are not refusals.",
+                       "A refusal is one event, loaded from structured Room refusals_events and R11 proxy_exchanges.",
                       ]}
 
 
@@ -719,9 +704,10 @@ def _build_rate_rows(infos, fits):
 # ]
 def make_rates(db, since, until):
     rows = [dict(row) for row in db.execute(
-        "SELECT * FROM call_details WHERE timestamp>=? AND timestamp<? ORDER BY timestamp,id", (since, until))]
+        "SELECT * FROM call_details WHERE timestamp>=? AND timestamp<? AND is_final=1 ORDER BY timestamp,id",
+        (since, until))]
     sessions = {row["id"]: dict(row) for row in db.execute(
-        "SELECT * FROM sessions WHERE id IN (SELECT DISTINCT session_id FROM calls WHERE timestamp>=? AND timestamp<?)",
+        "SELECT * FROM sessions WHERE id IN (SELECT DISTINCT session_id FROM calls WHERE timestamp>=? AND timestamp<? AND is_final=1)",
         (since, until))}
     fits = _pool_fits(quota_fits(db, since, until))
     infos, coverage = _rate_sessions(rows, sessions, fits)
@@ -876,7 +862,7 @@ def activity_cut(rows):
 #   id=usage-db-report@refusals_cut,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account (its v6 billing terms mapped onto the view's provider and account columns), program (its sessions by Meta's rule, program_sessions), role and model filters through the refusal_details view.,
+#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour; honours the report's provider, account, program (keyed on sessions.program_root), role and model filters through the refusal_details view.,
 # ]
 def refusals_cut(db, since, until, **filters):
     """Which pool said no, when, and to whom: one row per refusal event, by pool, kind and hour."""
@@ -1085,13 +1071,13 @@ def _filled(value):
 
 _SPEED_COLUMNS = ("session_id", "timestamp", "provider", "model", "thinking_level", "context_tokens",
                   "output", "reasoning", "streamed_duration_ms", "first_output_ms", "duration_ms",
-                  "program_root", "program_kind", "seat_role", "agent")
+                  "program_root", "seat_role", "agent")
 
 
 def _speed_calls(db, since, until):
     rows = []
     for row in db.execute("SELECT " + ", ".join(_SPEED_COLUMNS) +
-                          " FROM call_details WHERE timestamp>=? AND timestamp<?", (since, until)):
+                          " FROM call_details WHERE timestamp>=? AND timestamp<? AND is_final=1", (since, until)):
         call = dict(zip(_SPEED_COLUMNS, row))
         stream = call["streamed_duration_ms"]
         call["timed"] = stream is not None
@@ -1141,9 +1127,8 @@ def _speed_references(calls):
     return {key: statistics.median(values) for key, values in grouped.items()}
 
 
-def _speed_running(calls, until, references, stamps=None):
-    """The running seats of the last hour, each labelled with its program by the report's one rule (``row_program``:
-    the stamp first, then a real root), as every other table of the report is."""
+def _speed_running(calls, until, references):
+    """The running seats of the last hour, each labelled with its declared program_root from Room."""
     grouped = defaultdict(list)
     cutoff = until - 3600
     for call in calls:
@@ -1160,7 +1145,7 @@ def _speed_running(calls, until, references, stamps=None):
         tokens_per_second = sum(call["tokens"] for call in timed) * 1000.0 / stream_total if stream_total else None
         reference = references.get((_filled(last["provider"]), _filled(last["model"]), band))
         rows.append({"session_id": session_id,
-                     "program": _filled(row_program(last, stamps or {})), "seat_role": _filled(last["seat_role"]),
+                     "program": _filled(row_program(last)), "seat_role": _filled(last["seat_role"]),
                      "agent": _filled(last["agent"]), "provider": _filled(last["provider"]),
                      "model": _filled(last["model"]), "thinking_level": _filled(last["thinking_level"]),
                      "context_band": band, "context_tokens": max(contexts) if contexts else None,
@@ -1179,7 +1164,7 @@ def _speed_running(calls, until, references, stamps=None):
 #   id=usage-db-report@make_speed_report,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median, each seat labelled with its program by the report's one rule (row_program: Meta's program_of_row).,
+#   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median, each seat labelled with its declared program_root from Room.,
 # ]
 def make_speed_report(db, since, until, *, by_hour=False, running=False):
     calls = _speed_calls(db, since, until)
@@ -1213,8 +1198,7 @@ def make_speed_report(db, since, until, *, by_hour=False, running=False):
                                         row["tokens_per_second"] is None, -(row["tokens_per_second"] or 0.0)))
         report["by_hour"] = hour_rows
     if running:
-        recent = [call for call in calls if call["timestamp"] >= until - 3600]
-        report["running"] = _speed_running(calls, until, _speed_references(calls), _stamps(db, recent))
+        report["running"] = _speed_running(calls, until, _speed_references(calls))
     return report
 
 

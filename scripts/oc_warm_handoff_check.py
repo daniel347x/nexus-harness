@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
 """Live check: a restart's PTY handoff keeps a session's background shell running, and the shell's completion notice
-still reaches its idle owner. Runs on a throwaway OpenCode service (its own config, data, state and cache homes, its
-own port and password); the live service, its config, its proxy and its sessions are never touched.
+still reaches its idle owner. Runs on a throwaway OpenCode service isolated under `HOME=<tempdir>` (its own config,
+data, state and cache homes, its own port and generated password); the live service, its config, its proxy and its
+sessions are never touched.
 
     python3 scripts/oc_warm_handoff_check.py              # --warm's handoff path: the shell must survive and notify
     python3 scripts/oc_warm_handoff_check.py --foreground # a foreground shell in a running turn (a busy worker's test)
-    python3 scripts/oc_warm_handoff_check.py --guarded    # the guarded (no-flag) restart: an idle owner's shell
-    python3 scripts/oc_warm_handoff_check.py --fallback   # today's path (no handoff), for comparison; with --guarded
-                                                          # too (`opencode service restart`)
-    python3 scripts/oc_warm_handoff_check.py --reload     # a config reload (--activate's POST /api/location/reload);
-                                                          # with --foreground, across a busy turn's shell call
-    OPENCODE_BIN=/path/to/opencode python3 scripts/oc_warm_handoff_check.py   # another binary (an upgrade candidate)
-
-A fake OpenAI-compatible model served here (no provider, no tokens) answers the first turn with one `shell` call,
-background=true: a sleep that writes a file when it ends. The session then goes idle, waiting for the notice. The
-restart is opencode_server.py's own replace_service (the handoff request, the stop, the settings, the ticket and the
-start, with its path line; the proxy step is a no-op here, as no provider routes through it), then report_handoff,
-aimed at the throwaway through XDG_* and OPENCODE_BASE; --guarded first makes main's busy check. Pass: the shell's
-process lives through the restart or reload, its file is written, and the fake model is called again with the
-shell's completed notice (the idle owner was woken); with --fallback, the shell must end with the old server. Every
-restart mode also checks the built environment: the throwaway is first started (by hand) carrying a fake value for one
-name of every runtime prefix and every session name in config/native_surface.toml, and the new server, read from
-/proc/‹pid›/environ, must carry none of those values (nor any undeclared marker), must keep the built PATH, HOME and XDG homes,
-and must carry the registered UV_PROJECT_ENVIRONMENT over the caller's. Prints PASS or FAIL and exits 0 or 1; --keep
-leaves the throwaway home for inspection.
+    python3 scripts/oc_warm_handoff_check.py --guarded    # the planned (warm=False) restart: an idle owner's shell
+    python3 scripts/oc_warm_handoff_check.py --fallback   # restart without a handoff, for comparison
+    python3 scripts/oc_warm_handoff_check.py --reload     # a config reload (--activate's POST /api/location/reload)
+    python3 scripts/oc_warm_handoff_check.py --opencode-bin /path/to/opencode  # test another binary
 """
 from __future__ import annotations
 
@@ -31,6 +17,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,6 +27,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from claude_headless import close_task  # noqa: E402
+from engine.state.process import capture_witness, read_process  # noqa: E402
+
 MARKER = 'HANDOFF-PROBE-START'
 SLEEP_S = 40
 
@@ -118,7 +111,6 @@ class FakeModel:
         for body in self.requests:
             for m in body.get('messages') or []:
                 text = flat(m.get('content'))
-                # `<shell id=…>` through OpenCode 2.3; 2.4 wraps it as `<background-result kind="shell" id=…>`.
                 if ('<shell id=' in text or '<background-result kind="shell" id=' in text) and text not in found:
                     found.append(text)
         return found
@@ -134,12 +126,30 @@ def port_free(port: int) -> bool:
     return not out.stdout.strip()
 
 
-def alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
+def witness_alive(witness: dict) -> bool:
+    """Judge liveness strictly via I-9 `read_process`; raises visibly on `not known`."""
+    state = read_process(witness['pid'], witness['pid_start'], witness['boot_id'])
+    if state == 'alive':
         return True
-    except ProcessLookupError:
+    if state == 'gone':
         return False
+    raise RuntimeError(f"I-9 read_process returned 'not known' for pid {witness.get('pid')}")
+
+
+def stop_witness(witness: dict | None) -> None:
+    """Terminate a probe shell via verified pidfd + SIGTERM; never sends raw PID signals."""
+    if not witness:
+        return
+    state, fd = close_task.open_verified_pidfd(witness['pid'], witness['pid_start'], witness['boot_id'])
+    if state != 'alive' or fd is None:
+        return
+    try:
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    finally:
+        os.close(fd)
 
 
 def environ_of(pid: int) -> dict[str, str]:
@@ -149,9 +159,7 @@ def environ_of(pid: int) -> dict[str, str]:
 
 def clean_environment(new_pid: int, planted: dict[str, str], keep: dict[str, str],
                       registered: tuple[str, str]) -> bool:
-    """The new server carries none of the values planted in the caller (nor the undeclared marker), keeps the built
-    values, and has the service's registered env entry over the caller's value. A planted name the service sets
-    itself (its own names, such as NO_PROXY or a restart's OPENCODE_PTY_HANDOFF) may be present with its own value."""
+    """The new server carries none of the values planted in the caller, keeps the built values, and has registered env."""
     new = environ_of(new_pid)
     leaked = sorted(name for name, value in [*planted.items(), ('OC_ENV_CHECK_KEPT', 'kept')] if new.get(name) == value)
     missing = sorted(name for name, value in keep.items() if new.get(name) != value)
@@ -176,21 +184,22 @@ def wait_for(what: str, test, timeout: float, step: float = 0.5):
 #   id=oc-warm-handoff-check@main,
 #   slice_labels=opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Run the isolated warm-handoff proof with a registry-stamped probe and the named-source environment builder; retain private homes port password fake model shell-survival completion-notice and fallback checks. Verify planted runtime and session values are absent while built and registered values survive; never touch the live service.,
+#   comment=Run the isolated warm-handoff proof under HOME=tempdir with I-9 witness liveness (capture_witness + read_process), verified pidfd cleanup, zero relationship metadata stamps, and zero forbidden env overrides; verify planted runtime/session names are absent while built and registered values survive.,
 # ]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--fallback', action='store_true', help="today's path: restart without a handoff")
+    parser.add_argument('--fallback', action='store_true', help='restart without a handoff')
     parser.add_argument('--foreground', action='store_true',
                         help='a foreground shell in a running turn instead (a test run inside a busy worker)')
-    parser.add_argument('--guarded', action='store_true', help='the guarded (no-flag) restart instead of --warm')
+    parser.add_argument('--guarded', action='store_true', help='planned (warm=False) restart instead of --warm')
     parser.add_argument('--reload', action='store_true', help='a config reload instead of a restart')
     parser.add_argument('--keep', action='store_true', help='keep the throwaway home')
     parser.add_argument('--port', type=int, default=4111)
     parser.add_argument('--model-port', type=int, default=18911)
+    parser.add_argument('--opencode-bin', default=None, help='path to an alternate opencode binary')
     args = parser.parse_args()
     if args.guarded and args.foreground:
-        parser.error('the guarded restart refuses while a turn runs: --guarded takes no --foreground')
+        parser.error('--guarded takes no --foreground')
     if args.reload and (args.guarded or args.fallback):
         parser.error('--reload restarts nothing: it takes no --guarded or --fallback')
     for port in (args.port, args.model_port):
@@ -201,7 +210,7 @@ def main() -> int:
     work.mkdir()
     done, pidfile = root / 'done.txt', root / 'shell.pid'
     command = f'echo $$ > {pidfile}; sleep {SLEEP_S}; date +%s > {done}; echo probe-finished'
-    cfg = root / 'config/opencode'
+    cfg = root / '.config' / 'opencode'
     cfg.mkdir(parents=True)
     (cfg / 'opencode.json').write_text(json.dumps({
         '$schema': 'https://opencode.ai/config.json', 'model': 'fake/m1', 'compaction': {'auto': False},
@@ -211,80 +220,107 @@ def main() -> int:
                                'models': {'m1': {'name': 'Fake M1', 'limit': {'context': 100000, 'output': 4096},
                                                  'capabilities': {'tools': True, 'input': ['text'],
                                                                   'output': ['text']}}}}}}))
-    os.environ.update(XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
-                      XDG_STATE_HOME=str(root / 'state'), XDG_CACHE_HOME=str(root / 'cache'),
-                      OPENCODE_DISABLE_MODELS_FETCH='1', OPENCODE_SERVICE_PORT=str(args.port),
-                      OPENCODE_BASE=f'http://127.0.0.1:{args.port}')
-    for name in ('OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'OPENCODE_PTY_HANDOFF'):
-        os.environ.pop(name, None)
-    sys.path.insert(0, str(HERE))
-    import opencode_server as server  # after the overrides: oc_client reads OPENCODE_BASE at import
-    if os.environ.get('OPENCODE_BIN'):
-        server.BINARY = Path(os.environ['OPENCODE_BIN'])
-    binary = str(server.BINARY)
-    # One planted name per runtime prefix and per session name of the inventory: the throwaway's first start (by hand,
-    # below) carries them all; the restart must pass none on. The build is patched here, so both the settings' env and
-    # the new server's come from one throwaway build and the live OpenCode service is never touched.
+
+    import opencode_server as server
     import service_env
     import native_surface
     import tomllib
+
+    if args.opencode_bin:
+        server.BINARY = Path(args.opencode_bin)
+    binary = str(server.BINARY)
+
+    throwaway_extra = {
+        'HOME': str(root),
+        'XDG_CONFIG_HOME': str(root / '.config'),
+        'XDG_DATA_HOME': str(root / '.local' / 'share'),
+        'XDG_CACHE_HOME': str(root / '.cache'),
+        'OPENCODE_DISABLE_MODELS_FETCH': '1',
+    }
+    server.HOME = root
+    server.CONFIG_HOME = cfg
+    server.PORT = args.port
+
     document = tomllib.loads(native_surface.CONFIG_PATH.read_text(encoding='utf-8'))
     identity = {f'{prefix}PROBE': f'fake-{prefix.lower()}probe'
                 for table in document['runtime'].values() for prefix in table['env_prefixes']}
     for runtime in native_surface.RUNTIMES:
         identity.update({name: f'fake-{name.lower()}' for name in native_surface.names(runtime, 'env', 'session')})
-    os.environ.update(identity, OC_ENV_CHECK_KEPT='kept', UV_PROJECT_ENVIRONMENT='.venv-caller')
-    server.service_built = lambda: service_env.service_environment('opencode', extra={
-        'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_DATA_HOME': str(root / 'data'),
-        'XDG_STATE_HOME': str(root / 'state'), 'XDG_CACHE_HOME': str(root / 'cache'),
-        'OPENCODE_DISABLE_MODELS_FETCH': '1', 'OPENCODE_SERVICE_PORT': str(args.port),
-        'OPENCODE_BASE': f'http://127.0.0.1:{args.port}'})
+
+    dirty_start_env = {
+        **os.environ,
+        **throwaway_extra,
+        **identity,
+        'OC_ENV_CHECK_KEPT': 'kept',
+        'UV_PROJECT_ENVIRONMENT': '.venv-caller',
+    }
+    dirty_start_env.pop('OPENCODE_PTY_HANDOFF', None)
+
+    server.service_built = lambda: service_env.service_environment('opencode', extra=throwaway_extra)
     keep = {name: value for name, value in server.service_built().env.items()
-            if name in ('PATH', 'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME')}
+            if name in ('PATH', 'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME')}
     registered = ('UV_PROJECT_ENVIRONMENT', server.SERVICE_ENV['UV_PROJECT_ENVIRONMENT'])
     env_ok = True
     fake = FakeModel(args.model_port, command, background=not args.foreground)
     ok = False
+    shell_witness: dict | None = None
+    base_url = f'http://127.0.0.1:{args.port}'
     try:
         for key, value in (('port', str(args.port)), ('hostname', '127.0.0.1')):
-            subprocess.run([binary, 'service', 'set', key, value], check=True, capture_output=True, timeout=60)
-        started = subprocess.run([binary, 'service', 'start'], capture_output=True, text=True, timeout=120)
+            subprocess.run([binary, 'service', 'set', key, value], check=True, capture_output=True,
+                           timeout=60, env=dirty_start_env)
+        started = subprocess.run([binary, 'service', 'start'], capture_output=True, text=True,
+                                 timeout=120, env=dirty_start_env)
         log(f'throwaway service: {started.stdout.strip() or started.stderr.strip()[:300]} (home {root})')
-        os.environ['OPENCODE_PASSWORD'] = json.loads((cfg / 'service.json').read_text())['password']
-        from oc_client import oc_create_session, oc_get, oc_info, oc_prompt
-        from engine.meta import vocab
-        old_pid = int(oc_info()['pid'])
-        log(f'OpenCode {oc_info().get("version")} pid {old_pid}')
-        code, session = oc_create_session(title='handoff probe', model={'providerID': 'fake', 'id': 'm1'},
-                                          directory=str(work), metadata=vocab.opencode(vocab.Start("probe")))
-        if code != 200:
-            raise RuntimeError(f'session create: HTTP {code} {session}')
+        password = json.loads((cfg / 'service.json').read_text(encoding='utf-8'))['password']
+
+        def t_get(path: str, timeout: float = 20.0):
+            return server.http_get(base_url, path, password, timeout=timeout)
+
+        def t_post(path: str, payload: dict | None = None, timeout: float = 20.0):
+            return server.http_post(base_url, path, password, payload, timeout=timeout)
+
+        def t_call(method: str, path: str, body: dict | None = None, timeout: float = 20.0):
+            if method == 'GET':
+                return t_get(path, timeout=timeout)
+            return t_post(path, body, timeout=timeout)
+
+        server.oc_info = lambda: t_get('/api/info', timeout=20.0)
+        server.oc_get = t_get
+        server.oc_call = t_call
+
+        info = t_get('/api/info')
+        old_pid = int(info['pid'])
+        log(f'OpenCode {info.get("version")} pid {old_pid}')
+        session = t_post('/api/session', {
+            'title': 'handoff probe',
+            'model': {'providerID': 'fake', 'id': 'm1'},
+            'location': {'directory': str(work)},
+        })
         sid = session['id']
-        oc_prompt(sid, MARKER)
+        t_post(f'/api/session/{sid}/prompt', {'text': MARKER})
         shell_pid = int(wait_for('the shell to start', lambda: pidfile.is_file() and pidfile.read_text().strip(), 60))
+        shell_witness = capture_witness(shell_pid)
+        if shell_witness is None:
+            raise RuntimeError(f'cannot capture I-9 process witness for probe shell pid {shell_pid}')
         shell_env = environ_of(shell_pid)
         log(f'the shell (old server) has OPENCODE_SESSION_ID={shell_env.get("OPENCODE_SESSION_ID")} (session {sid}) and '
             f'AI_AGENT={shell_env.get("AI_AGENT")}: OpenCode sets the first per shell, the second only when none is '
             'inherited')
         if args.foreground:
-            busy = sid in (oc_get('/api/session/active') or {})
+            busy = sid in (t_get('/api/session/active') or {})
             log(f'session {sid} {"busy" if busy else "NOT busy"} in a foreground shell call (pid {shell_pid})')
         else:
-            wait_for('the session to go idle', lambda: sid not in (oc_get('/api/session/active') or {}), 60)
+            wait_for('the session to go idle', lambda: sid not in (t_get('/api/session/active') or {}), 60)
             log(f'session {sid} idle; background shell pid {shell_pid} running')
         log(f'running shell jobs {sorted(server.running_shell_jobs())}')
 
         t0 = time.monotonic()
         if args.reload:
-            from oc_client import oc_call
-            oc_call('POST', '/api/location/reload')  # what --activate does when opencode.json changed
-            log(f'config reload done after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}; running '
-                f'shell jobs {sorted(server.running_shell_jobs())}')
+            t_post('/api/location/reload', {})
+            log(f'config reload done after {time.monotonic() - t0:.1f} s; shell alive: {witness_alive(shell_witness)}; '
+                f'running shell jobs {sorted(server.running_shell_jobs())}')
         else:
-            if args.guarded:  # opencode_server.main()'s refusal: the guarded restart never runs while a turn runs
-                ok_status, active = server.oc_status()
-                if not ok_status or active:
-                    raise RuntimeError(f'the guarded restart would refuse: sessions running {sorted(active or [])}')
             asked, stop = server.request_pty_handoff, server.stop_service_warm
 
             def request(pid):
@@ -296,24 +332,21 @@ def main() -> int:
 
             def stopped(pid, label):
                 stop(pid, label)
-                log(f'old server exited after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
+                log(f'old server exited after {time.monotonic() - t0:.1f} s; shell alive: {witness_alive(shell_witness)}')
+
             server.request_pty_handoff, server.stop_service_warm = request, stopped
-            # The real sequence; cfg={} keeps the proxy step a no-op (the fake provider's 127.0.0.1 baseURL would
-            # otherwise restart the LIVE payload proxy).
             new_pid, handed = server.replace_service(old_pid, warm=not args.guarded, cfg={})
-            log(f'new server pid {new_pid} after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
+            log(f'new server pid {new_pid} after {time.monotonic() - t0:.1f} s; shell alive: {witness_alive(shell_witness)}')
             env_ok = clean_environment(new_pid, identity, keep, registered)
             if handed is not None:
                 server.report_handoff(handed)
-        survived = alive(shell_pid)
+        survived = witness_alive(shell_witness)
         if args.fallback:
             ok = not survived
-            log(f'fallback: the shell was {"cancelled, as today" if ok else "NOT cancelled"}')
+            log(f'fallback: the shell was {"cancelled, as expected" if ok else "NOT cancelled"}')
         else:
             wait_for('the shell to finish', done.is_file, SLEEP_S + 60)
             log(f'the shell finished and wrote {done.name}')
-            # A background shell's (or a handed-over foreground call's) completed notice; a foreground call that ran
-            # on in its own turn (across a reload) returns its result to that turn instead.
             notice = wait_for('the completion notice to reach the model',
                               lambda: [n for n in fake.notices() if 'state="completed"' in n] or (
                                   fake.tool_results('probe-finished') if args.foreground else []), 60)
@@ -333,14 +366,10 @@ def main() -> int:
         print(f'FAIL: {e}', flush=True)
         return 1
     finally:
-        subprocess.run([binary, 'service', 'stop'], capture_output=True, timeout=60)
+        subprocess.run([binary, 'service', 'stop'], capture_output=True, timeout=60,
+                       env={**os.environ, **throwaway_extra})
         fake.server.shutdown()
-        try:
-            pid = int(pidfile.read_text().strip())
-            if alive(pid):
-                os.kill(pid, 15)
-        except (OSError, ValueError):
-            pass
+        stop_witness(shell_witness)
         if args.keep:
             log(f'kept {root}')
         else:

@@ -1,63 +1,43 @@
-"""💥 Boom in the Manager App: the off-request owner behind POST /api/boom.
+"""💥 Boom in the Manager App: POST /api/boom, served by the one core.
 
-    server.Handler._boom_route  →  BoomBridge.answer(body, gone=…)  →  AppRoomHub reads, or one `bash scripts/oc.sh view --json` child
+    server.Handler._boom_route  →  BoomBridge.answer(body)  →  Room reads + Boom's own acts, or one `oc.sh view --json` list read
 
-Every request first checks the Engine Room cutover gate (`prog_boom_meta['migrated_v2_at']`) through the Manager App's
-one Room hub; before it, every mode answers HTTP 503 with `Retry-After: 5` and `boom_migration_pending`, with no child
-and no store write. After it, `program`, `operation`, `questions` and `answer` are served strictly in-process through
-that hub's five closed reads (`boom_migrated`, `boom_program`, `boom_questions`, `boom_run`, `boom_answer_meta`), with
-zero raw `prog_boom_*` SQL and zero direct Room opens here: an answer is resolved by the hub in SQLite only and then
-verified by `Boom.verify_and_load_answer` strictly after the hub returned (its store and I/O lock already released), so
-the standing `blobs/<run_id>.md` body and cut, or the permanent `questions/<record_id>.json` history (which outlives
-reclaimed account rows), is SHA-256-checked off-lock. The durable `prog_boom_operations` mapping lets an operation id
-survive a Manager App restart. A missing, broken or unavailable hub never opens a substitute Room: it answers a typed 503. `rebuild` and `ask`
-deduplicate and conflict-check that operation id against SQLite, then run one `oc.sh view` child (fixed argv in this
-checkout, `--operation-id` included) under PaneActivity('/api/boom'); the child's JSON comes back unchanged with
-servedAt and cacheHit beside it, and an unusable answer is a plain 502. Polling a just-dispatched operation id is never
-a 404: while its child is still starting or running SQLite has no row yet and the in-flight job answers `running`, and a
-child that dies before admitting its row leaves one bounded, short-lived pre-claim fault that answers `done` with a
-plain 502. `list` keeps its `oc.sh view --json` child, now
-gated; the read-only `cast` mode answers one program's permitted question-boom cast, computed fresh per request from
-the CLI's own registry and Dan's standing model rulings — never a browser-supplied model: every registered quick agent
-that is neither GPT-6.2 ([ap:TP7NN2], through gpt62_launch_guard.gpt61_twin) nor carrying a non-active catalog status,
-with its provider/model, thinking level and non-Chinese flag (Chinese-provider entries left out for a company-facing
-program), plus each role's environment-aware resolved default and whether it may run. Every choice and every resolved
-default passes the same permitted-agent predicate before any child starts; a forbidden or retired one is refused in
-plain words, never silently swapped. Company-facing builds use the CLI's own identity rule and --no-chinese.
-Mode='answer' is the one write path: on a non-standing question account whose last open is an hour or more old, it
-dispatches ONE off-thread, debounced Boom.touch (never on the request thread, never for a standing account), so the
-question history is spared the reclaim sweep. No poller, no RAM payload cache, no deadline: a child runs to its end,
-the pane's quiet restart waits for each child, and it publishes only its own result. Detached boom owners remain the
-CLI's.
+Every read is a Room read at the request (`Room.boom`, `Room.boom_run`, `Room.boom_answer`, `Room.program`,
+`Room.resolve_boom_program`): the standing account and its verified body/cut, the permanent question history through its
+one owner (`oc_view_cache.Cache.questions`), one answer by its stored key (SHA-256 verified off the store), and one run
+by run id or operation id. `program`, `questions`, `answer`, `operation` and `cast` spawn no child. The App's Boom press
+(`ask`, `rebuild`) hands the request to Unit 8's `Boom.enqueue_run` in the request and answers the queued run's id;
+`oc-boom.service` drives it — an absent `enqueue_run` refuses by name, never a substitute owner. `list` runs one
+`oc.sh view --json` read child synchronously, because that CLI owns the list view.
+
+Every open of a non-standing answer records the use through `Boom.touch` itself, once per open, and a failed touch is
+reported by name, never swallowed. There is no worker thread, no detached Boom owner, no pre-claim fault cache, no
+deadline, no poll loop: each call ends by its own answer, its typed refusal or its transport error. A missing store, an
+absent Boom table or a corrupt blob is a typed HTTP answer, never an empty list.
 """
 from __future__ import annotations
 
 import json
-import logging
 import os
 from pathlib import Path
 import re
 import signal
 import sqlite3
 import subprocess
-import threading
 import time
+from contextlib import contextmanager
 
-import pane_room  # its import puts scripts/ on sys.path, before the engine imports below
 import agent_catalog  # the one config/agents.toml reader for registered agent identity and status
-from app_room_hub import HubUnavailableError
-from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
+import oc_view_cache  # Boom's permanent question files (questions/<record>.json), loaded by its one verifier
+from engine.prog.boom import Boom, BoomAnswerError
+from engine.room import Room
 from engine.store import StaleBuildError, Store, StoreError
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
 SCHEMA = 1
 WINDOW = '48h'               # the CLI's own default list window: no --since is passed for it
-TOUCH_SECONDS = 3600.0       # Boom.touch's own debounce: an explicit answer open bumps a non-standing row once an hour
-PRECLAIM_FAULT_TTL = 300.0   # bounded retention for a child that fails before admitting prog_boom_operations
-PRECLAIM_FAULT_LIMIT = 64    # cap on retained pre-claim child errors
 BODY_LIMIT = 8 * 1024 * 1024  # the existing pane wire convention; a dictated question is text, not a short selector
-ACTIVITY = '/api/boom'       # PaneActivity's key while a child runs: start.sh restart waits for it
 SPAN = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,3})?[mhd]?')
 PROGRAM = re.compile(r'\[ap:([A-Za-z0-9]{6})\]')
 RUN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')  # oc_view_cache.RECORD_ID
@@ -92,62 +72,29 @@ ANSWER_STATUS = {
 }
 
 
-def _answer_error(code, message):
-    """One typed Boom answer failure as this bridge's own refusal, its code kept for the page."""
-    code = code or 'store_unavailable'
-    words = message or 'The stored Boom answer could not be read and verified.'
-    if code in ('boom_not_migrated', 'boom_migration_pending'):
-        return BoomMigrationPending(words, detail_code=code)
-    return BoomError(ANSWER_STATUS.get(code, 502), words, detail_code=code)
-
-
-def _touch_bg(db_path, program_uuid, account_key, at, clock):
-    """One debounced last_used_at bump off the request thread: best-effort, never a failed request."""
-    try:
-        with Store.open(db_path) as store:
-            Boom(store, clock=clock).touch(program_uuid, account_key, at=at)
-    except StaleBuildError as error:
-        # W5-B.6: the build is older than the store's breaking epoch. Skip before the blanket handler below: the
-        # answer already stands, the touch is only a sweep hint, and the cutover order restarts this App shortly.
-        logging.getLogger(__name__).warning("boom touch skipped (stale build): %s", error)
-    except Exception:  # noqa: BLE001 — the answer already stands; a lost touch only risks one idle sweep later
-        pass
-
-
 def _agent_spec(agent):
-    """(provider/model, level) for a host-only native alias or a catalog-registered agent; never requires a .md file
+    """(provider/model, level) for a host-only native quick alias or a catalog-registered agent; never requires a .md file
     for native."""
     import oc_backend
-    import oc_seat as seat
     native = oc_backend.native_quick_worker(agent)
     if native:
         return f"{native['backend']}/{native['model']}", native.get('effort')
-    return seat.agent_model(agent), seat.agent_variant(agent)
-
-
-def _env_agent(role):
-    """Explicit registered quick agent from the role's environment override, or None when left to the run owner."""
-    from oc_view_research import BOOM_ROLES, _registered_quick
-    _, _, env_name, _ = BOOM_ROLES[role]
-    value = (os.environ.get(env_name) or '').strip()
-    return value if value and _registered_quick(value) else None
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        return None, None
+    return spec.model, spec.effort
 
 
 # @beacon[
 #   id=boom-bridge@_cast_problem,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Checks quick-agent eligibility for Boom questions via _registered_quick, gpt62_launch_guard.gpt61_twin, non-Chinese checks, and agent_catalog.is_permitted_status with its catalog status_reason — never Markdown description markers.,
+#   comment=Displays the declared quick-agent catalog status and Dan's model ruling, without deciding program admission or filtering a press; the run owner's core start owns policy.,
 # ]
-def _cast_problem(agent, *, chinese_ok=False):
-    """Why this registered quick agent may not run in the question boom, or None when it may. Only Dan's standing
-    model rulings refuse anything: GPT-6.2 for every role ([ap:TP7NN2], named by gpt62_launch_guard.gpt61_twin —
-    the guard's own function, never a re-derived pattern), a non-active catalog status (config/agents.toml's own
-    status and status_reason), and — on a company-facing program — a Chinese-provider model. Nothing else is
-    filtered and there is no second approval list; one predicate serves the offered entries, host-only native
-    aliases, and explicit overrides alike."""
+def _cast_problem(agent):
+    """Display the catalog's own reason; actual start admission belongs to the run owner."""
     from gpt62_launch_guard import gpt61_twin
-    from oc_view_research import _registered_quick, non_chinese_agent
+    from oc_view_research import _registered_quick
     if not _registered_quick(agent):
         return f'{agent} is not a registered quick agent.'
     try:
@@ -163,9 +110,6 @@ def _cast_problem(agent, *, chinese_ok=False):
         spec = agent_catalog.get_agent(agent)
         state = 'retired' if spec is not None and spec.status == 'retired' else 'not for use'
         return f'{agent} is {state}: {spec.status_reason if spec is not None else reason}'
-    if not chinese_ok and not non_chinese_agent(agent):
-        return (f'{agent} runs a Chinese-provider model ({model}); a company-facing program never runs one '
-                '(the no-Chinese rule).')
     return None
 
 
@@ -174,35 +118,19 @@ def _cast_pair(field, agent):
     return ['--answer-agent' if field == 'answerAgent' else '--research-agent', agent]
 
 
-def _ask_agent(body, field, handle):
-    """Validate one ask's optional cast choice — or, when omitted, any explicit environment override — and return the
-    CLI's flag pair, or None when the role stays on Default (deferring live ladder/posture choice to the run owner).
-    A choice is never silently dropped or swapped: a forbidden or retired explicit choice or environment override is
-    refused in plain words before any child."""
-    from oc_view_research import company_facing
-    role_key = 'answerer' if field == 'answerAgent' else 'gatherer'
-    role = 'answering agent' if field == 'answerAgent' else 'question gatherer'
-    company = company_facing(None, handle)
-    if field not in body:  # absent means Default: validate an env override if set, else defer ladder choice to the owner
-        agent = _env_agent(role_key)
-        if agent:
-            problem = _cast_problem(agent, chinese_ok=not company)
-            if problem:
-                raise BoomError(400, f'The {role} default resolves to {agent}, which is not permitted: {problem} '
-                                     'No question was started; pick a permitted agent for it in the question window.')
+def _ask_agent(body, field):
+    """Pass an explicit cast choice unchanged; the run owner alone applies admission and ladder policy."""
+    if field not in body:
         return None
     value = body[field]
     if not isinstance(value, str) or not value.strip():
         raise BoomError(400, f'{field} is a registered quick agent name, or leave it out for the boom default')
     agent = value.strip()
-    problem = _cast_problem(agent, chinese_ok=not company)
-    if problem:
-        raise BoomError(400, f'The {role} {agent} is not permitted for this question boom: {problem}')
     return _cast_pair(field, agent)
 
 
 def plan(body):
-    """Map one typed Boom request to the existing CLI: fixed argv only, agent names chosen from the CLI's own
+    """Map one typed Boom request to its key: fixed argv for the list read only, agent names chosen from the CLI's own
     registry against Dan's standing model rulings — never a browser-supplied command or model."""
     if not isinstance(body, dict) or type(body.get('schemaVersion')) is not int or body['schemaVersion'] != SCHEMA:
         raise BoomError(400, 'Boom takes schemaVersion 1')
@@ -225,7 +153,7 @@ def plan(body):
         if not match:
             raise BoomError(400, 'a Boom program handle is [ap:CORE]')
         handle = f'[ap:{match[1].upper()}]'
-        return ('program', handle), ['view', '--json', '-v', handle], mode, refresh
+        return ('program', handle), [], mode, refresh
     if mode in ('questions', 'answer', 'ask', 'rebuild', 'operation', 'cast'):
         allowed = {'schemaVersion', 'mode', 'handle'}
         allowed |= {'run'} if mode == 'answer' else \
@@ -240,26 +168,22 @@ def plan(body):
         if mode == 'cast':
             return ('cast', handle), [], mode, False
         if mode == 'questions':
-            return (mode, handle), ['view', handle, '--asked', '--limit', '0', '--json'], mode, False
+            return (mode, handle), [], mode, False
         if mode == 'answer':
             run = body.get('run')
             if not isinstance(run, str) or not RUN.fullmatch(run):
                 raise BoomError(400, 'give the stored answer’s run id')
-            return (mode, handle, run), ['view', handle, '--answer', run, '--json'], mode, False
+            return (mode, handle, run), [], mode, False
         operation = body.get('operationId')
         if not isinstance(operation, str) or not OPERATION.fullmatch(operation):
             raise BoomError(400, 'give this request’s operation id')
         if mode == 'operation':
             return (mode, handle, operation), [], mode, False
-        args = ['view', '--json', '-v', handle]
+        args = []
         if mode == 'ask':
             if not isinstance(body.get('question'), str) or not body['question'].strip():
                 raise BoomError(400, 'a question needs some words')
-            answer_pair = _ask_agent(body, 'answerAgent', handle)
-            research_pair = _ask_agent(body, 'researchAgent', handle)
-            args += (answer_pair or []) + (research_pair or []) + ['--hint-file', '-', '--operation-id', operation]
-        else:
-            args += ['--refresh', '--operation-id', operation]
+            args = (_ask_agent(body, 'answerAgent') or []) + (_ask_agent(body, 'researchAgent') or [])
         return (mode, handle, operation), args, mode, True
     raise BoomError(400, 'unknown Boom mode')
 
@@ -282,37 +206,43 @@ def run_child(argv, cwd, input_text=None):
             child.wait()
 
 
-class _Job:
-    def __init__(self):
-        self.done = threading.Event()
-        self.reply = None    # (HTTP code, payload) once the child has answered
-        self.request = None
-        self.run_id = None
-
-
 # @beacon[
 #   id=opc-pane@BoomBridge,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. Migration gates, raised stale-build errors and returned stale envelopes including tuple replies return HTTP 503 before any mode dispatch; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
+#   comment=POST /api/boom's owner: every read is a Room read at the request (standing account and verified body, permanent questions through oc_view_cache, one SHA-verified answer, one run by run id or operation id, the display-only cast), with Boom.touch recorded on each non-standing answer open and a failed touch named. ask/rebuild hand the request to Unit 8's Boom.enqueue_run in the request and answer the queued run's id, refusing by name when that producer is absent; list runs one synchronous oc.sh view --json read child. No worker thread, detached owner, pre-claim cache, poll loop or deadline.,
 # ]
 class BoomBridge:
-    def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO, hub=None):
+    def __init__(self, *, runner=None, clock=time.time, oc_sh=OC_SH, cwd=REPO, room=None, store=None):
         self.runner = runner or run_child
-        self.clock, self.activity, self.hub = clock, activity, hub
-        self.start = start or (lambda work: threading.Thread(target=work, name='boom-child', daemon=True).start())
+        self.clock = clock
         self.oc_sh, self.cwd = Path(oc_sh), Path(cwd)
-        self.lock = threading.Lock()
-        self.jobs = {}       # key → the _Job in flight for it
-        self._preclaim_faults = {}   # (handle, operation) → (recorded_at, (code, payload)) for pre-claim failures only
-        self._completed_seq = 0      # incremented under self.lock whenever a rebuild/ask job leaves self.jobs
+        self._room_source = room   # tests inject a Room (or a factory); the App passes nothing and opens one per read
+        self._store_source = store  # tests inject a Store (or a factory); the App passes nothing and opens one per act
 
     def argv(self, args):
         return ['bash', str(self.oc_sh), *args]
 
-    def answer(self, body, gone=None, wait=0.5):
-        """One request → (HTTP code, payload), or None when the page went away while it waited (its child goes on)."""
-        self._require_migrated()
+    @contextmanager
+    def _room(self):
+        """One read-only Room for this read, never shared, never kept."""
+        if self._room_source is not None:
+            yield self._room_source() if callable(self._room_source) else self._room_source
+            return
+        with Store.reader() as store:
+            yield Room.over(store, clock=self.clock)
+
+    @contextmanager
+    def _store(self):
+        """One writer Store for this act, never shared, never kept."""
+        if self._store_source is not None:
+            yield self._store_source() if callable(self._store_source) else self._store_source
+            return
+        with Store.open() as store:
+            yield store
+
+    def answer(self, body):
+        """One request → (HTTP code, payload)."""
         key, args, mode, refresh = plan(body)
         if mode == 'program':
             return 200, self._served(self._program(key[1]), False)
@@ -323,104 +253,63 @@ class BoomBridge:
         if mode == 'operation':
             return self._operation(key[1], key[2])
         if mode in ('rebuild', 'ask'):
-            return self._dispatch(body, key, args, mode)
-        with self.lock:
-            job, new = self.jobs.get(key), False
-            if job is None:
-                job, new = _Job(), True
-                self.jobs[key] = job
-        if new:  # outside the lock: the worker takes it again to publish
-            self.start(lambda: self._run(key, self.argv(args), mode, job))
-        while not job.done.wait(wait):
-            if gone is not None and gone():
-                return None
-        code, payload = job.reply
-        return code, self._served(payload, False)
+            return self._enqueue(body, key, mode)
+        if mode == 'cast':
+            return 200, self._served(self._cast(key[1]), False)
+        code, data = self._judge('list', *self.runner(self.argv(args), self.cwd))
+        return code, self._served(data, False)
 
-    # ------------------------------------------------------------------ the cutover gate
-
-    def _hub_call(self, method, *args):
-        """One AppRoomHub read: raised errors and stale envelopes, including tuple members, map to HTTP 503.
-
-        The engine's other typed Boom failures keep their codes through the same closed mapping.
-        """
-        call = getattr(self.hub, method, None)
-        if not callable(call):
-            raise BoomMigrationPending(f'The Manager App Room hub is unavailable (no {method}()); retry shortly.')
-        try:
-            result = call(*args)
-            for envelope in result if isinstance(result, tuple) else (result,):
-                if (isinstance(envelope, dict)
-                        and (envelope.get('error') or {}).get('code') == 'unknown_coverage'
-                        and (envelope.get('coverage') or {}).get('store') == 'stale_build'):
-                    self._pending(envelope)
-            return result
-        except BoomNotMigrated as error:
-            raise _answer_error('boom_not_migrated', str(error)) from None
-        except BoomAnswerError as error:
-            raise _answer_error(error.code, str(error)) from None
-        except (StoreError, sqlite3.Error) as error:
-            raise _answer_error('store_unavailable',
-                                f'The Engine Room store is unavailable. ({type(error).__name__})') from None
-        except HubUnavailableError:
-            raise BoomMigrationPending('The Manager App Room hub is unavailable; retry shortly.') from None
-
-    def _require_migrated(self):
-        """Fail closed before any mode: a readable store whose prog_boom_meta carries migrated_v2_at."""
-        try:
-            migrated = self._hub_call('boom_migrated')
-        except BoomError:
-            raise
-        except Exception as error:  # noqa: BLE001 — an unreadable gate is a pending migration, never an empty answer
-            raise BoomMigrationPending(
-                f'Boom SQLite migration is pending; retry shortly. ({type(error).__name__})') from None
-        if not migrated:
-            raise BoomMigrationPending()
+    # ------------------------------------------------------------------ Room's own typed errors
 
     @staticmethod
-    def _pending(res):
-        """Raise the typed refusal for a Room/Hub envelope that reports an error instead of usable data: either
-        cutover gate, one of the closed answer-read codes, or an untrustworthy store (unknown_coverage while the
-        store coverage is silent or stale_build). A plain not_found is left to the caller's own contract."""
-        error = res.get('error') or {}
-        code = error.get('code')
-        if code is None:
-            return
-        if code in ('boom_migration_pending', 'boom_not_migrated'):
-            raise BoomMigrationPending(
-                error.get('message') or 'Boom SQLite migration is pending; retry shortly.', detail_code=code)
-        if code == 'unknown_coverage' and (res.get('coverage') or {}).get('store') in ('silent', 'stale_build'):
-            raise _answer_error('store_unavailable',
-                                error.get('message') or 'The Engine Room store is unavailable.')
+    def _error(message):
+        text = message or 'The Boom state could not be read from the Engine Room.'
+        return BoomError(502, text)
+
+    def _refusal(self, answer):
+        """One Room envelope's typed error as this bridge's own refusal, its code kept for the page."""
+        code = (answer or {}).get('code')
+        message = (answer or {}).get('message') or 'The Boom state could not be read from the Engine Room.'
+        if code in ('boom_not_migrated', 'boom_migration_pending'):
+            return BoomMigrationPending(message, detail_code=code)
+        if code in ('unknown_coverage', 'store_unavailable'):
+            return BoomError(503, message, detail_code='store_unavailable')
         if code in ANSWER_STATUS:
-            raise _answer_error(code, error.get('message'))
+            return BoomError(ANSWER_STATUS[code], message, detail_code=code)
+        if code == 'not_found':
+            return BoomError(404, message, detail_code='not_found')
+        if code == 'invalid_argument':
+            return BoomError(400, message, detail_code='invalid_argument')
+        return BoomError(502, message, detail_code=code or 'room_error')
 
-    @staticmethod
-    def _operation_row(res):
-        """The durable run from one boom_run envelope, or None for a genuine not_found. Every other envelope error
-        is raised typed, so a poll or a dispatch never mistakes an unreadable store for a lost operation or for
-        permission to start a child."""
-        error = res.get('error') or {}
-        if res.get('ok') and res.get('data') and not error.get('code'):
-            return res['data']
-        BoomBridge._pending(res)
-        if error.get('code') in (None, 'not_found'):
-            return None
-        raise BoomError(502, 'The Boom operation state could not be read from SQLite.')
+    def _read(self, method, *args, **kwargs):
+        """One Room read's data, or its typed refusal."""
+        try:
+            with self._room() as room:
+                answer = getattr(room, method)(*args, **kwargs)
+        except StaleBuildError as error:
+            raise BoomMigrationPending(str(error), detail_code='store_unavailable') from None
+        except (StoreError, sqlite3.Error, OSError) as error:
+            raise BoomError(503, f'The Engine Room store is unavailable. ({type(error).__name__}: {error})',
+                            detail_code='store_unavailable') from None
+        if not isinstance(answer, dict) or not answer.get('ok'):
+            raise self._refusal(answer)
+        return answer
+
+    def _read_optional(self, method, *args, **kwargs):
+        """One Room read's data, or None for Room's own not_found; every other refusal is raised typed."""
+        try:
+            return self._read(method, *args, **kwargs)
+        except BoomError as error:
+            if error.code == 404:
+                return None
+            raise
 
     # ------------------------------------------------------------------ read-only modes (in-process, zero children)
 
     def _program(self, handle):
-        """One standing account, built from the hub's read-only program and verified-body reads; never a child."""
-        res, page = self._hub_call('boom_program', handle)
-        error = res.get('error') or {}
-        if not res.get('ok') or error.get('code'):
-            self._pending(res)
-            if error.get('code') == 'not_found':
-                raise BoomError(404, 'No Boom program matches this handle; fetch the latest list.')
-            if not res.get('ok'):
-                raise BoomError(502, 'The Boom state could not be read from SQLite.')
-        data = res.get('data') or {}
+        """One standing account from Room's own read (its verified body and cut included), never a child."""
+        data = self._read('boom', handle, include_runs=True, body=True).get('data') or {}
         account = data.get('account') or {}
         latest = data.get('latest_run') or None
         body_text = data.get('body')
@@ -460,234 +349,158 @@ class BoomBridge:
                     update[name] = latest[field]
             summary['update'] = update
         title = handle
-        if page.get('ok') and isinstance(page.get('data'), dict):
-            title = page['data'].get('name') or handle
+        try:
+            page = self._read('program', handle, live=False).get('data')
+        except BoomError:
+            page = None
+        if isinstance(page, dict) and page.get('title'):
+            title = page['title']
         return {'schemaVersion': SCHEMA, 'mode': 'program', 'status': 'ok', 'asOf': int(self.clock() * 1000),
                 'entries': [{'handle': handle, 'title': title, 'detail': {'summary': summary}}]}
 
     def _questions(self, handle):
-        """The program's permanent question history from the hub's read (disk records), never a child."""
-        res = self._hub_call('boom_questions', handle)
-        error = res.get('error') or {}
-        if not res.get('ok') or error.get('code'):
-            self._pending(res)
-            if error.get('code') == 'not_found':
+        """The program's permanent question history from its one owner (oc_view_cache), never a child."""
+        try:
+            data = self._read('boom', handle).get('data') or {}
+        except BoomError as error:
+            if error.code == 404:
                 return {'schemaVersion': SCHEMA, 'mode': 'questions', 'status': 'ok', 'questions': []}
-            if not res.get('ok'):
-                raise BoomError(502, 'The stored Boom questions could not be read.')
-        questions = (res.get('data') or {}).get('questions')
-        if not isinstance(questions, list):
-            questions = []
+            raise
+        program_uuid = data.get('program_uuid')
+        try:
+            questions = oc_view_cache.Cache(program_uuid).questions()
+        except BoomAnswerError as error:
+            raise BoomError(502, str(error), detail_code=error.code or 'blob_corrupt') from None
+        except (OSError, ValueError) as error:
+            raise BoomError(502, f'the permanent question history could not be read: {type(error).__name__}: {error}',
+                            detail_code='blob_corrupt') from None
         return {'schemaVersion': SCHEMA, 'mode': 'questions', 'status': 'ok', 'questions': questions}
 
     def _answer_record(self, handle, run):
-        """One SHA-256-verified permanent answer (the standing body/cut or the question record) plus the one
-        explicit-open touch of a stale non-standing account. Metadata is resolved by the hub in SQLite only; the
-        disk read and verification run strictly after the hub returned, its store and I/O lock already released."""
-        meta = self._hub_call('boom_answer_meta', handle, run)
-        try:
-            answer = Boom.verify_and_load_answer(meta)
-        except BoomAnswerError as error:
-            raise _answer_error(error.code, str(error)) from None
-        if not answer.get('is_standing'):
-            now = float(self.clock())
-            last_used_at = answer.get('last_used_at')
-            if last_used_at is None or now - float(last_used_at) >= TOUCH_SECONDS:
-                identity = pane_room.store_identity()
-                if identity is not None:
-                    db_path, account_key = identity[0], answer['account_key']
-                    program_uuid = answer['program_uuid']
-                    self.start(lambda: _touch_bg(db_path, program_uuid, account_key, now, self.clock))
+        """One SHA-256-verified permanent answer (the standing body/cut or the question record) plus the one explicit-open
+        touch of a non-standing account; Room's metadata read and store are finished before the content read."""
+        answer = self._read('boom_answer', handle, run).get('data') or {}
+        self._touch(answer)
         return {'schemaVersion': SCHEMA, 'mode': 'answer', 'status': 'ok', **answer}
 
-    def _prune_preclaim_faults(self, now):
-        """Drop expired or excess pre-claim child errors; caller holds self.lock."""
-        expired = [k for k, (at, _reply) in self._preclaim_faults.items() if now - at > PRECLAIM_FAULT_TTL]
-        for k in expired:
-            del self._preclaim_faults[k]
-        if len(self._preclaim_faults) > PRECLAIM_FAULT_LIMIT:
-            oldest = sorted(self._preclaim_faults.items(), key=lambda item: item[1][0])
-            for k, _ in oldest[:len(self._preclaim_faults) - PRECLAIM_FAULT_LIMIT]:
-                del self._preclaim_faults[k]
-
-    def _read_operation_row(self, operation):
-        """One read-only hub boom_run lookup for operation_id."""
-        return self._hub_call('boom_run', operation)
+    def _touch(self, answer):
+        """An explicit open of a non-standing answer records its use through Boom.touch at the act, once per open. A
+        standing account is never swept, so it is not touched; a failed touch is reported by name, never swallowed."""
+        if answer.get('is_standing'):
+            return
+        try:
+            with self._store() as store:
+                Boom(store, clock=self.clock).touch(answer['program_uuid'], answer['account_key'],
+                                                   at=float(self.clock()))
+        except StaleBuildError as error:
+            raise BoomError(503, f'the Boom answer was read, but Boom.touch could not run: {error}',
+                            detail_code='store_unavailable') from None
+        except (BoomAnswerError, StoreError, sqlite3.Error, OSError, RuntimeError) as error:
+            raise BoomError(502, f'the Boom answer was read, but Boom.touch failed: {type(error).__name__}: {error}',
+                            detail_code='store_unavailable') from None
 
     def _operation_payload(self, handle, operation, run):
         if run.get('program') != handle:
             raise BoomError(404, 'No Boom operation matches this operationId; fetch the latest account or question list.')
-        state = 'done' if run.get('state') in ('ready', 'failed', 'cancelled') else 'running'
+        recorded = run.get('state')
+        if recorded in ('ready', 'failed', 'cancelled'):
+            state = 'done'
+        elif isinstance(recorded, str) and recorded:
+            state = recorded          # the owner's own recorded state, never reclassified by the App
+        else:
+            state = 'not known'
         payload = {'schemaVersion': SCHEMA, 'status': 'ok', 'mode': 'operation', 'handle': handle,
-                   'operationId': operation, 'runId': run.get('run_id'), 'run_id': run.get('run_id'), 'state': state}
+                   'operationId': operation, 'runId': run.get('run_id'), 'run_id': run.get('run_id'), 'state': state,
+                   'runState': recorded}
         if state == 'done':
-            if run.get('state') == 'ready':
+            if recorded == 'ready':
                 payload['result'] = {'code': 200, 'data': self._program(handle)}
             else:
                 reason = run.get('error_detail') or (
-                    'The boom was cancelled.' if run.get('state') == 'cancelled' else 'The boom failed.')
+                    'The boom was cancelled.' if recorded == 'cancelled' else 'The boom failed.')
                 payload['result'] = {'code': 502, 'data': self._failure(run.get('mode') or 'program', reason)}
         return 200, self._served(payload, False)
 
     def _operation(self, handle, operation):
-        """One durable request by id: SQLite first, then an in-flight child or a bounded pre-claim fault; 404 last."""
-        with self.lock:
-            seq_before = self._completed_seq
-        res = self._read_operation_row(operation)
-        run = self._operation_row(res)
-        if run is not None:
-            return self._operation_payload(handle, operation, run)
-        with self.lock:
-            self._prune_preclaim_faults(float(self.clock()))
-            in_flight = (self.jobs.get(('rebuild', handle, operation))
-                         or self.jobs.get(('ask', handle, operation)))
-            if in_flight is not None:
-                payload = {'schemaVersion': SCHEMA, 'status': 'ok', 'mode': 'operation', 'handle': handle,
-                           'operationId': operation, 'runId': None, 'run_id': None, 'state': 'running'}
-                return 200, self._served(payload, False)
-            fault = self._preclaim_faults.get((handle, operation))
-            if fault is not None:
-                _, (fault_code, fault_data) = fault
-                payload = {'schemaVersion': SCHEMA, 'status': 'ok', 'mode': 'operation', 'handle': handle,
-                           'operationId': operation, 'runId': None, 'run_id': None, 'state': 'done',
-                           'result': {'code': fault_code, 'data': fault_data}}
-                return 200, self._served(payload, False)
-            seq_after = self._completed_seq
-        if seq_after != seq_before:
-            run = self._operation_row(self._read_operation_row(operation))
-            if run is not None:
-                return self._operation_payload(handle, operation, run)
-        raise BoomError(404, 'No Boom operation matches this operationId; fetch the latest account or question list.')
+        """One durable request by id, read through Room at the request; a real not_found is 404."""
+        return self._operation_payload(handle, operation, self._read('boom_run', operation).get('data') or {})
 
     # ------------------------------------------------------------------ deliberate builds
 
-    def _dispatch(self, body, key, args, mode):
-        """Join an identical operation, refuse a changed one, or start one child for a new operation id."""
+    def _enqueue(self, body, key, mode):
+        """Hand one ask or rebuild to Unit 8's Boom.enqueue_run in this request and answer the queued run.
+
+        The state in the answer is the owner's own: the row `enqueue_run` returned, else the run row Room holds, else
+        `not known`. The App never calls a queued run running by itself. An absent producer refuses by name."""
         handle, operation = key[1], key[2]
-        expected = 'summary' if mode == 'rebuild' else 'tools'
-        run = self._operation_row(self._read_operation_row(operation))
-        if run is not None:
-            if run.get('program') != handle or run.get('mode') != expected:
-                raise BoomError(400, 'this operation id already belongs to another request')
-            detail = run.get('detail') if isinstance(run.get('detail'), dict) else {}
-            if mode == 'ask':
-                if isinstance(detail.get('hint'), str):
-                    from oc_view_cache import normalize_hint
-                    if normalize_hint(detail['hint']) != normalize_hint(body.get('question')):
-                        raise BoomError(400, 'this operation id already belongs to another request')
-                for field in ('answerAgent', 'researchAgent'):
-                    if field in detail and detail.get(field) != (body.get(field) or None):
-                        raise BoomError(400, 'this operation id already belongs to another request')
-            return 202, self._served({'schemaVersion': SCHEMA, 'status': 'ok', 'mode': mode, 'handle': handle,
-                                      'operationId': operation, 'runId': run.get('run_id'), 'state': 'running'}, False)
-        request_meta = {'mode': mode, 'handle': handle, 'question': body.get('question'),
-                        'answerAgent': body.get('answerAgent') or None,
-                        'researchAgent': body.get('researchAgent') or None}
-        with self.lock:
-            for existing_key, existing_job in self.jobs.items():
-                if existing_key[0] in ('rebuild', 'ask') and existing_key[2] == operation:
-                    prior = existing_job.request or {}
-                    conflict = (existing_key[0] != mode or existing_key[1] != handle)
-                    if not conflict and mode == 'ask':
-                        from oc_view_cache import normalize_hint
-                        if normalize_hint(prior.get('question')) != normalize_hint(body.get('question')):
-                            conflict = True
-                        elif (prior.get('answerAgent') != request_meta['answerAgent']
-                              or prior.get('researchAgent') != request_meta['researchAgent']):
-                            conflict = True
-                    if conflict:
-                        raise BoomError(400, 'this operation id already belongs to another request')
-            job, new = self.jobs.get(key), False
-            if job is None:
-                job, new = _Job(), True
-                job.request = request_meta
-                self.jobs[key] = job
-                self._preclaim_faults.pop((handle, operation), None)
-        if new:
-            self.start(lambda: self._run(key, self.argv(args), mode, job, body.get('question')))
+        program = self._read('resolve_boom_program', handle).get('data') or {}
+        try:
+            with self._store() as store:
+                boom = Boom(store, clock=self.clock)
+                enqueue = getattr(boom, 'enqueue_run', None)
+                if not callable(enqueue):
+                    raise BoomError(
+                        503, 'Boom.enqueue_run is not available: Unit 8\'s producer (scripts/engine/prog/boom.py) is '
+                             'not built yet, so no question or rebuild was started.', detail_code='boom_enqueue_unavailable')
+                run = enqueue(program_uuid=program.get('program_uuid'), program=program.get('program'),
+                              mode='summary' if mode == 'rebuild' else 'tools',
+                              hint=body.get('question') if mode == 'ask' else None,
+                              answer_agent=body.get('answerAgent') or None,
+                              research_agent=body.get('researchAgent') or None,
+                              operation_id=operation)
+        except StaleBuildError as error:
+            raise BoomMigrationPending(str(error), detail_code='store_unavailable') from None
+        except (BoomAnswerError, StoreError, sqlite3.Error, OSError) as error:
+            raise BoomError(503, f'Boom could not queue this request: {type(error).__name__}: {error}',
+                            detail_code='store_unavailable') from None
+        row = dict(run) if isinstance(run, dict) else {}
+        run_id = row.get('run_id') or row.get('runId') or (run if isinstance(run, str) else None)
+        if not isinstance(run_id, str) or not run_id:
+            raise BoomError(502, 'Boom.enqueue_run answered without a run id', detail_code='boom_enqueue_unavailable')
+        if not isinstance(row.get('state'), str) or not row.get('state'):
+            found = self._read_optional('boom_run', run_id) or {}
+            data = found.get('data') if isinstance(found, dict) else None
+            row = dict(data) if isinstance(data, dict) else {}   # the owner's own run row, never an assumption
+        state = row.get('state') if isinstance(row.get('state'), str) and row.get('state') else 'not known'
         return 202, self._served({'schemaVersion': SCHEMA, 'status': 'ok', 'mode': mode, 'handle': handle,
-                                  'operationId': operation, 'state': 'running'}, False)
+                                  'operationId': operation, 'runId': run_id, 'state': state}, False)
 
     # ------------------------------------------------------------------ the cast (no child, ever)
 
     def _cast(self, handle):
-        """One program's permitted question-boom cast, computed fresh per request in its worker thread:
-        catalog-registered and host-only native quick aliases read through the same predicates that guard a start,
-        plus each role's environment override, the crunch file's first seat or built-in default without running live
-        posture or Workflowy (actual ladder selection belongs to the run owner)."""
+        """Display the static cast and declared defaults; the run owner alone applies program policy."""
         import oc_backend
-        from oc_view_research import BOOM_ROLES, _registered_quick, company_facing, crunch_first, non_chinese_agent
-        company = company_facing(None, handle)
+        from oc_view_research import STAGE_LADDERS, _registered_quick
         candidates = [spec.name for spec in agent_catalog.load_catalog().values() if spec.name.startswith('quick-')]
         for agent in sorted(oc_backend.native_quick_workers()):
             if agent not in candidates:
                 candidates.append(agent)
         entries = []
         for agent in candidates:
-            if not _registered_quick(agent) or _cast_problem(agent, chinese_ok=True):
+            if not _registered_quick(agent):
                 continue
             try:
                 model, level = _agent_spec(agent)
             except SystemExit:
                 continue
-            allowed = non_chinese_agent(agent)
-            if company and not allowed:
-                continue  # a company-facing program is offered no Chinese-provider entry at all
-            entries.append({'agent': agent, 'model': model, 'level': level, 'nonChinese': allowed})
+            problem = _cast_problem(agent)
+            entries.append({'agent': agent, 'model': model, 'level': level, 'nonChinese': None,
+                            'runnable': problem is None, 'reason': problem})
         entries.sort(key=lambda row: (row['model'], row['level'] or '', row['agent']))
         defaults = {}
         for role in ('answerer', 'gatherer'):
-            agent = _env_agent(role) or crunch_first(role, no_chinese=company) or BOOM_ROLES[role][3]
-            problem = _cast_problem(agent, chinese_ok=not company)
+            agent = STAGE_LADDERS[role][2]
+            problem = _cast_problem(agent)
             row = {'agent': agent, 'model': None, 'level': None, 'nonChinese': None,
                    'runnable': problem is None, 'reason': problem}
             if problem is None:
                 row['model'], row['level'] = _agent_spec(agent)
-                row['nonChinese'] = non_chinese_agent(agent)
             defaults[role] = row
         return {'schemaVersion': SCHEMA, 'mode': 'cast', 'status': 'ok', 'handle': handle,
-                'companyFacing': company, 'entries': entries, 'defaults': defaults}
+                 'companyFacing': None, 'entries': entries, 'defaults': defaults}
 
     def _served(self, payload, hit):
         return {**payload, 'servedAt': int(self.clock() * 1000), 'cacheHit': hit}
-
-    def _run(self, key, argv, mode, job, input_text=None):
-        reply = None
-        try:
-            if self.activity is not None:
-                self.activity.begin(ACTIVITY)
-            try:
-                if mode == 'cast':
-                    # The one mode with no child: the permitted cast, computed fresh in this worker thread.
-                    reply = (200, self._cast(key[1]))
-                else:
-                    if mode in ('ask', 'rebuild'):
-                        # Reuse the CLI's company-facing identity rule, not a title match or a second program list.
-                        from oc_view_research import company_facing
-                        if company_facing(None, key[1]):
-                            argv = [*argv, '--no-chinese']
-                    code, out, err = self.runner(argv, self.cwd, input_text) if input_text is not None else self.runner(argv, self.cwd)
-            finally:
-                if self.activity is not None:
-                    self.activity.end(ACTIVITY)
-            if mode != 'cast':
-                reply = self._judge('program' if mode in ('ask', 'rebuild') else mode, code, out, err)
-        except Exception as error:  # noqa: BLE001 — a failed child is answered, never kept
-            what = 'Boom could not build the agent list' if mode == 'cast' else 'Boom could not run oc.sh view'
-            reply = (502, self._failure(mode, f'{what}: {error}'))
-        finally:
-            final_reply = reply or (502, self._failure(mode, 'Boom stopped before oc.sh view answered'))
-            with self.lock:
-                if mode in ('ask', 'rebuild') and final_reply[0] != 200:
-                    now = float(self.clock())
-                    self._preclaim_faults[(key[1], key[2])] = (now, final_reply)
-                    self._prune_preclaim_faults(now)
-                if self.jobs.get(key) is job:
-                    del self.jobs[key]
-                    if mode in ('ask', 'rebuild'):
-                        self._completed_seq += 1
-            job.reply = final_reply
-            job.done.set()
 
     def _judge(self, mode, code, out, err):
         """The child's stdout as the one Boom JSON object: ok/partial is 200 data, its own status error or anything

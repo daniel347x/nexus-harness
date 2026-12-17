@@ -37,7 +37,6 @@
       "history",
       "doorbells",
       "meter-wake",
-      "first-inputs",
       "fork-packets",
       "conductor-loads",
       "telemetry",
@@ -46,12 +45,8 @@
       "claude-usage",
       "usage-horizon",
       "census",
-      "allocator*",
       "api-key-usage",
-      "base-warm",
       "chatgpt-usage*.json",
-      "claude-account.json",
-      "desk-wakes",
       "export",
       "manager-forks",
       "map-refresh",
@@ -198,26 +193,19 @@
     "tree_min_bytes": 268435456,
     "db_min_bytes": 1048576
   },
-  "stale_minutes": {
-    "15m": 45,
-    "6h": 420,
-    "daily": 1560,
-    "1h": 150,
-    "library": 1560,
-    "library_weekly": 11520,
-    "verify": 11520
+  "backup_due_s": {
+    "15m": 2700,
+    "1h": 9000,
+    "6h": 25200,
+    "daily": 93600,
+    "k-second": 93600,
+    "library-daily": 93600,
+    "library-memory": 93600,
+    "library-repository": 93600,
+    "library-weekly-host": 691200,
+    "library-weekly-transcripts": 691200,
+    "verify": 691200
   },
-  "busy_fail_minutes": {
-    "default": 40,
-    "6h": 120,
-    "daily": 60,
-    "library": 180,
-    "verify": 90
-  },
-  "daily_lock_wait_seconds": 900,
-  "six_hour_lock_wait_seconds": 3600,
-  "library_lock_wait_seconds": 3600,
-  "verify_lock_wait_seconds": 3600,
   "groups": {
     "A": {
       "title": "small and critical (explicit allowlist): registries, logins, account homes, dotfiles, timers, small state, proxy",
@@ -259,11 +247,8 @@
         ".bash_history",
         "AGENTS.md",
         ".local/state/opencode-companion/OC-SENTINEL-DO-NOT-DELETE",
-        ".local/state/opencode-companion/billing-identity",
         ".local/state/opencode-companion/claude-annual-enrollments",
         ".local/state/opencode-companion/transcription-pane/chatgpt-switch.sqlite3",
-        ".local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3",
-        ".local/state/opencode-companion/delete-guard/mode.json",
         ".local/state/opencode-payload-proxy",
         ".config/lazygit",
         ".config/zed"
@@ -367,7 +352,6 @@
         "units": [
           "oc-engine.service"
         ],
-        "restore_marker": ".local/state/opencode-companion/engine/restore-marker.json",
         "stop": "the Engine Room service (bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh engine stop)",
         "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh engine start"
       }
@@ -402,7 +386,7 @@
       }
     },
     "C": {
-      "title": "Claude transcripts, host run folders, and Antigravity CLI stores",
+      "title": "Claude transcripts and host run folders",
       "kind": "tree",
       "delta": true,
       "criticality": "critical",
@@ -412,10 +396,7 @@
       "full_shards": 8,
       "sources": [
         ".claude/projects",
-        ".local/state/opencode-companion/claude-headless",
-        ".gemini/antigravity-cli/conversations",
-        ".gemini/antigravity-cli/brain",
-        ".gemini/antigravity-cli/annotations"
+        ".local/state/opencode-companion/claude-headless"
       ],
       "required": [
         ".claude/projects",
@@ -429,7 +410,8 @@
         ".local/state/opencode-companion/claude-headless/antigravity-parked",
         ".local/state/opencode-companion/claude-headless/antigravity-parked/*",
         ".local/state/opencode-companion/claude-headless/antigravity-restoring",
-        ".local/state/opencode-companion/claude-headless/antigravity-restoring/*"
+        ".local/state/opencode-companion/claude-headless/antigravity-restoring/*",
+        ".local/state/opencode-companion/claude-headless/antigravity/*/hooks.bin"
       ],
       "tiers": [
         "15m",
@@ -590,7 +572,6 @@
         "daily"
       ],
       "level": 6,
-      "command_timeout": 120,
       "path": [
         "~/.local/node-v24.20.0-linux-x64/bin",
         "~/.local/bin",
@@ -645,7 +626,6 @@
         "/etc/wsl.conf"
       ],
       "repo_local": [
-        "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/seatbases.json",
         "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/packages/measure_cache.json"
       ],
       "windows_startup_links": [

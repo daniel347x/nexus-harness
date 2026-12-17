@@ -1,0 +1,11 @@
+[Unit]
+Description=Drain ready stop-gated OpenCode restart requests every minute (opencode-companion)
+
+[Timer]
+# Plain non-persistent systemd timer so ready restart requests drain without any Python poll loop.
+OnBootSec=60s
+OnUnitActiveSec=60s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

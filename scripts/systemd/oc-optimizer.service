@@ -1,23 +1,26 @@
 [Unit]
-Description=The wall-clock optimizer's doorbell (opencode-companion oc.sh optimizer sweep): overdue passes reminded, the once-over started
+Description=The wall-clock once-over across open programs (opencode-companion oc.sh optimizer once-over)
 Documentation=file:@REPO@/docs/REFERENCE.md
 After=local-fs.target network-online.target
 Wants=network-online.target
 
 [Service]
-# Reminds a running program's Conductor, once per due period, when its wall-clock optimizer pass is 30 minutes overdue
-# (after two unanswered reminders, one notice to the inbox), and starts the once-over across programs (one fresh
-# frontier seat by room through oc_seat.sh quick; its doctrine agents/memory/fleet-optimizer.md)
-# every six hours while two or more programs are active. It starts nothing inside a program, stops no running work, and
-# does nothing while the tripwire's halt stands. Design [ap:G6ZET3] §5, §7.
+# Scheduled cross-program once-over tick run as listed job:oc-optimizer (F4 §3.14.5, §16):
+# enforces Dan's 1-hour once-over cutoff ([ap:MGS0KW]) via listed-job close + act-2 notice to role:primary,
+# or starts one fresh frontier once-over seat in-process via U2-P5 attested job start when at least two
+# programs are open in Room. No doorbell, no reminders, no private state.
 Type=oneshot
 User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# The once-over starts on the wallclock_optimizers ladder by room (Sol or Opus). To switch it off (if it proves idle),
-# put --no-fleet back on this line and reinstall.
-ExecStart=/bin/bash "@OC_SH@" optimizer sweep
-TimeoutStartSec=10min
+ExecStart=/bin/bash "@OC_SH@" optimizer once-over
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T15:06:43Z
+# (215 healthy runs 2026-12-11T01:07:01Z..2026-12-15T14:37:00Z, longest 47.319 s at 2026-12-13T16:07:00Z
+# inv a4f20168efc8; max(3600, ceil(2 * 47.319)) = 3600 s).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 ProtectSystem=full

@@ -1,155 +1,55 @@
-# The delete guard: 6-step precedence, approved-decision admission, and reviewer seam
+# The delete guard: fail-closed evaluation, `N-3` mode, `O21` call-ID denial notices, `role:desk` decisions, and relay-leg separation
 
-**Beacon tag:** `opc-delete-guard` (the rule library, its shell reader, the reviewer, the
-CLI, the OpenCode plugin, and the shared decision seam in `scripts/backup/decisions.py`).
-The hooks that call it sit in the host's files and keep their own tags (`opc-claude-seats`,
-`opc-manager`).
+**Beacon tag:** `opc-delete-guard` (hooks in host files keep `opc-claude-seats` and `opc-manager`; shared decision admission in `scripts/backup/decisions.py` keeps `opc-backup`).
+**Related diagrams:** [backup and custody](opc-backup.md) (`opc-backup`), [relay series](opc-relay-series.md) (`opc-relay-series`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`), [Desk intake and rulings](opc-desk.md) (`opc-desk-delivery`).
+**Status:** Replaced whole against merged `2a578068a` source (`plugins/delete-guard.ts`, `plugins/relay-leg-guard.ts`, `scripts/claude_headless/delete_guard.py`, `scripts/claude_headless/host.py`, `scripts/oc_delete_guard.py`, `scripts/backup/decisions.py`, `config/delete-guard.json`, `scripts/engine/operations/schema.py`; `O8`, `O9`/`O10`, `H6` Claude denial sender, and Dan Cut 6 `[ap:CDRNX9]` applied). Active running-line seam held for final changed-dependency check: `H7` (`[ap:OG7C7M]`, Antigravity/Neon native denial sender & `call_id` wiring).
 
-**Scope:** the guard as shipped on v2 (MasterSpec `[ap:K22O85]` §5.9, program `[ap:64F35O]`):
-the three agent hooks (Claude Code, OpenCode, Neon), the one entry point `delete_guard.check`,
-the pure 6-step `evaluate()` policy (adding step 4 `approved_decision` strictly after
-`allowed()` while reserving step 0 `MANAGED` for P4 rev 2.9 N1.5 `[ap:AK9X3T]`), lazy
-decision-store verification and admission with zero Opus reviewer calls, the updated reviewer
-`SYSTEM` prompt, `oc.sh delete_guard check --with-decisions` and `status`, and the product-code
-delete door `oc.sh backup decide --action delete --apply`. Contract page:
-[docs/delete-guard.md](../delete-guard.md).
+The delete guard evaluates destructive shell commands across engines through one fail-closed policy library (`scripts/claude_headless/delete_guard.py`) and one shared backup decision seam (`scripts/backup/decisions.py`). Automated Opus reviewer subprocesses (`delete_guard_review.py`), `mode.json`, and ambient state-directory overrides are deleted whole: approved deletions come strictly from explicit `oc.sh backup decide` records issued by `role:desk`, denials emit call-ID-keyed `delete-guard:<session>:<call_id>` notices to `role:desk` under `I-3` attestation (`O9`/`O10` + `H6`), and relay-leg process protection is enforced separately via `I-15`.
 
-## From a shell call to a verdict
+## 1. Engine hooks, fail-closed evaluation, `N-3` mode, `O21` call-ID notices (`O9`/`O10`/`H6`), and `backup.decisions`
 
 ```mermaid
-flowchart TD
-    Hooks["Three agent hooks, one entry point<br/>Claude PreToolUse · OpenCode delete-guard.ts bridge · Neon Runtime.pre_tool"]
-    Check["delete_guard.check(command, cwd, session, backend)"]
-    Pre{"PREFILTER:<br/>a delete token in the text?"}
-    Mode{"mode.json (live switch)<br/>off / shadow / enforce"}
-    subgraph PureJudge["Pure delete_guard.judge / evaluate(finding, env, *, approved=None) — ZERO disk I/O"]
-        Judge["shell.analyze -> shell.detect<br/>(recursive everywhere; plain rm/unlink/agy clean inside MANAGED per P4 N1.5)"]
-        Step0{"0 · MANAGED (P4 N1.5):<br/>~/.gemini/antigravity-cli · claude-headless?"}
-        Step1{"1 · Unresolved:<br/>Unk target or relative w/ unknown cwd?"}
-        Step2{"2 · danger_hit:<br/>/, ~, ~/.config, ~/.local, ~/.claude, /home, /mnt, drives?<br/>(specific children INSIDE ~/.config pass!)"}
-        Step3{"3 · allowed():<br/>/tmp, oc-scratch, repo build, mktemp, worktrees, ~/.cache?"}
-        Step4{"4 · approved_decision (pure membership):<br/>not is_glob(path) and path in approved?"}
-        Step5["5 · default refuse (code='default')"]
+flowchart TB
+    subgraph HOOKS["Agent Hooks (Delete Checks Separate from Relay-Leg Protection)"]
+        H_CL["Claude Code (scripts/claude_headless/host.py · H6 landed)<br/>PreToolUse shell hook -> delete_guard.check(call_id=tool_use_id, notice_sender=...)<br/>full Claude I-3 env (EXECUTION_ID + GENERATION + BINDING) -> oc_delete_guard.send_denial_notice"]
+        H_OC["OpenCode (Effect-native plugins/delete-guard.ts · O9/O10)<br/>PREFILTER -> gatherSessionChain(ctx.session.get, cycle-checked) + call_id (event.id ?? event.callID)<br/>-> plugins/index.ts runScopedJSON('scripts/oc_delete_guard.py bridge') -> direct Tool.Error"]
+        H_AG["Antigravity (Neon)<br/>shell hook -> delete_guard.check<br/>(H7 [ap:OG7C7M] running: native denial sender & call_id wiring)"]
+        H_RL["Separate Relay-Leg Guard (plugins/relay-leg-guard.ts)<br/>execute.before Tool.Error on literal bash kill PID/PGID<br/>O(1) /proc/<id> same-UID + OPENCODE_SESSION_ID + pgrp==pgid<br/>resolved positively via I-15 Room.session_chain(ids)"]
     end
-    RuleM["refused by rule, no review:<br/>prints oc.sh history prune --key K [--now]"]
-    LazyLoad["check() lazy I/O ONLY on pass-1 code='default':<br/>backup.decisions.load_active() -> re-run pure evaluate pass 2 (approved=active_map)"]
-    Verify["verify_and_admit_for_guard:<br/>OUTSIDE lock: realpath + lstat + -shm-immune file mtime + /proc/*/fd + SingletonLock<br/>INSIDE decisions.lock (<1ms): JSON CAS + O(1) lstat -> stamp admitted_at (stays active until gone)"]
-    Reconcile["reconcile_admitted (next run_tier before shrink check, or on inode change):<br/>inode gone -> write shrink credit + mirrored receipt -> move active/ to consumed/"]
-    Mismatch["Refused without reviewer (witness_changed or held_in_use):<br/>names live PID / changed file -> oc.sh backup unaccounted (0 Opus calls)"]
-    Decide["_decide (exact-command review cache)<br/>-> spawn_review (Opus 5.5; updated SYSTEM has ZERO decision-store I/O,<br/>never bypasses step 4, never bounces to manual Dan delete, points to oc.sh backup decide --apply)"]
-    Run["command runs (0 Opus calls on approved)"]
-    Deny["denied with refusal message<br/>(shadow: logged, not stamped, not denied)"]
-    ProdDoor["Product-code door: oc.sh backup decide --action delete --apply<br/>(zero PREFILTER tokens -> backup.vault.execute_approved_delete -> receipt LAST -> consumed/)"]
 
-    Hooks --> Check --> Pre
-    Pre -->|"no (~97% of calls, incl. oc.sh backup decide)"| Run
-    Pre -->|"yes"| Mode
-    Mode -->|"off"| Run
-    Mode -->|"shadow or enforce (pass 1: approved=None)"| Judge --> Step0
-    Step0 -->|"yes (code='managed')"| RuleM --> Deny
-    Step0 -->|"no"| Step1
-    Step1 -->|"yes (code='unresolved')"| Decide
-    Step1 -->|"no"| Step2
-    Step2 -->|"yes (code='danger')"| Decide
-    Step2 -->|"no"| Step3
-    Step3 -->|"yes (all targets allowed)"| Run
-    Step3 -->|"no"| Step4
-    Step4 -->|"yes (pass 2: all targets in approved)"| Verify
-    Step4 -->|"no (pass 1: approved=None)"| Step5 --> LazyLoad
-    Step4 -->|"no (pass 2: any target unapproved)"| Decide
-    LazyLoad -->|"active_map empty"| Decide
-    LazyLoad -->|"pass 2: approved=active_map"| Step0
-    Verify -->|"pass (admitted_at stamped; retries cleanly if shell fails)"| Run
-    Verify -->|"fail (in use / swapped / changed)"| Mismatch --> Deny
-    Run -.->|"on completion / next run_tier"| Reconcile
-    Decide -->|"unused ALLOW <=15m"| Run
-    Decide -->|"DENY <=24h / pending / new"| Deny
-    ProdDoor -.->|"shares same ext4 decisions ledger"| Verify
+    subgraph EVAL["One Fail-Closed Evaluator · claude_headless/delete_guard.py + delete_guard_shell.py"]
+        CFG["Tracked config/delete-guard.json ONLY<br/>protected_abs · protected_home_rel · dangerous_abs · drive_root_pattern · managed_home_rel<br/>(zero DELETE_GUARD_STATE_DIR / OC_BACKUP_DECISIONS_DIR)"]
+        N3["Mode fact N-3 in engine.sqlite3 operations.delete_guard_mode<br/>off | shadow | enforce (absent/unreadable -> enforce fail-closed)<br/>read via delete_guard.read_mode -> Room.delete_guard_mode(); set by oc.sh delete_guard mode"]
+        CHECK["delete_guard.check + evaluate()<br/>parses shell targets -> checks protected zones & rules"]
+        DEC["scripts/backup/decisions.py (O8 · fail closed)<br/>load_active() refuses corrupt_files by name<br/>verify_and_admit_for_guard() verifies live target witness<br/>(witness read error refuses; never credits zero files/bytes)"]
+    end
+
+    subgraph OUT["Outcomes, Call-ID Keyed Denial Notice, and Desk Decision Door"]
+        ALLOW["Admit command<br/>(allowed by rule, shadow mode, or verified decision)"]
+        DENY["Fail-closed refusal -> oc_delete_guard.send_denial_notice<br/>Mail.send(to='role:desk', key='delete-guard:<session>:<call_id>')<br/>strict I-3 session attestation (refuses blank session/call_id; zero command hash; never overturns denial)"]
+        DESK["role:desk -> oc.sh backup decide (create_decision / cancel_decision)<br/>sole product-code door writing approved delete decisions"]
+        CLI["Operator CLI: scripts/oc_delete_guard.py<br/>oc.sh delete_guard mode | status | check [--with-decisions] | bridge<br/>(status reads live N-3 mode + active decisions fail-closed)"]
+    end
+
+    H_CL --> CHECK
+    H_OC --> CHECK
+    H_AG --> CHECK
+    CFG --> CHECK
+    N3 --> CHECK
+    CHECK --> DEC
+    DEC -- "admitted" --> ALLOW
+    DEC -- "refused / corrupt / witness error" --> DENY
+    DESK -- "writes verified decision" --> DEC
+    CLI --> N3
+    CLI --> CHECK
+    CLI --> DEC
 ```
 
-## The 6-step policy, exactly
+## 2. Kept verbs vs. deleted review machinery (`O9`/`O10`, `H6`)
 
-Pure `evaluate(finding, env, *, approved=None)` performs zero disk I/O and tags every refusal
-with a typed `Refusal.code` (`'managed' | 'unresolved' | 'danger' | 'default' | 'guard_error'`):
-
-0. **`MANAGED` (`code='managed'`, owned by P4 rev 2.9 N1.5 `[ap:AK9X3T]`):** Reserved in
-   `Refusal.code` and never lifted by `approved`. On the sequential host merge lane, `U5` landed
-   step 4 first with `'managed'` reserved so `[ap:AK9X3T]` N1.5 inserts step 0 cleanly ahead of
-   step 1 without conflict (refusing deletes inside `~/.gemini/antigravity-cli` or
-   `~/.local/state/opencode-companion/claude-headless` with `oc.sh history prune --key K [--now]`).
-1. **Unresolved (`code='unresolved'`):** `targets is None`, `Unk`, or a relative target with an
-   unknown `cwd`: refused, fail-closed.
-2. **Protected (`code='danger'`, `danger_hit`):** target is or contains `/`, `$HOME`,
-   `~/.config`, `~/.local`, `~/.claude`, `/home`, `/mnt`, `/mnt/<a-z>`, `/mnt/wsl`, or
-   `/mnt/wslg` (unless a same-command `mktemp`): refused even if listed in `approved`. Specific
-   child folders strictly *inside* `~/.config`, `~/.local`, or `~/.claude` pass `danger_hit`.
-3. **Allowed (`allowed`):** strictly under `/tmp`, `/mnt/c/tmp`, or `/var/tmp`; under
-   `…/__repos/oc-scratch/‹project›/‹anything›`; a build folder inside a repository; a same-command
-   `mktemp` folder; `git worktree remove`; inside `…/__repos/oc-worktrees/‹name›` or
-   `.codenomad/worktrees/‹name›`; under `~/.cache/`.
-4. **Approved decision (`approved_decision`):** literal non-glob canonical path present in the
-   caller's pure `approved` set: allowed and recorded for witness/holder admission in `check()`.
-5. **Default refuse (`code='default'`):** everything else is refused as "not provably inside a
-   scratch, temp or worktree folder".
-
-## Lazy decision admission vs. reviewer
-
-- **Pass 1 (~99%+ of calls, zero decision-store I/O):** `check()` runs pure `judge(command, cwd, env)`.
-- **Pass 2 (only on `refusal.code == 'default'`):** `check()` lazily imports `backup.decisions`,
-  loads active `delete` targets from `~/.local/state/opencode-companion/backup/decisions/active/`,
-  and re-runs `_judge_with_matches(..., approved=active.delete_paths)`. If *any* target in the
-  command still refuses (mixed approved + unapproved or `danger_hit`), nothing is admitted and
-  control falls through to `_decide`.
-- **Admission (`verify_and_admit_for_guard`):** When every target is approved, `decisions.py`
-  verifies outside `decisions.lock` (parent realpath, `lstat` inode/type, `-shm`-immune file
-  `max_data_mtime_ns`, `SingletonLock` target, zero `/proc/*/fd` open fds, dead lock PID), then
-  holds `decisions.lock` `<1 ms` strictly for JSON CAS + O(1) `lstat` re-check (refusing
-  `state == "executing"` so vault and shell never race). In `enforce` mode it stamps `admitted_at`
-  (keeping `state == "active"` so a failed or killed shell delete retries cleanly on the same
-  inode), logs `allowed_by_decision`, and returns `Decision(False, None, ...)` with **0 Opus
-  reviewer calls**. In `shadow` mode (`dry_run=True`), it logs `would_allow_by_decision` without
-  stamping. A witness or live-holder failure refuses immediately (`refused_decision_mismatch`)
-  naming the PID or changed field and pointing to `oc.sh backup unaccounted` (0 Opus calls).
-- **Reconciliation (`reconcile_admitted`):** At the start of every `backup.engine.run_tier`
-  (before shrink checks) or on guard re-entry when an admitted inode is absent or replaced,
-  `reconcile_admitted` writes the witnessed `ShrinkCredit`, writes/mirrors the completion receipt
-  (`post_state="deleted_by_shell"`), stamps `consumed_at`, and moves completed decisions
-  `active/ → consumed/`.
-- **Reviewer (`delete_guard_review.review`):** `prompt(record)` performs zero decision-store I/O
-  so the reviewer never becomes a second `ALLOW` path bypassing witness/holder checks. `SYSTEM`
-  distinguishes protected roots (`~/.config` itself) from specific child folders, explicitly
-  forbids manual-delete bounces onto Dan, and directs unapproved or unresolved non-scratch paths
-  to `oc.sh backup unaccounted` and `oc.sh backup decide --action delete --apply <canonical_path>`.
-
-## What that means for common commands
-
-| An agent's command | Verdict | Why |
+| Surface | Kept post-C7 | Deleted whole |
 |---|---|---|
-| `oc.sh backup decide --action delete --apply <canonical_path>` | **runs immediately** | zero `PREFILTER` tokens; executes directly through `backup.vault.execute_approved_delete` with witness, live-holder check, and mirrored receipt |
-| `rm -rf ~/.config/tool/stale-dir` *(with active delete decision)* | **runs (0 Opus calls)** | passes `danger_hit`, matches step 4 `approved_decision`, verified and stamped `admitted_at` in `enforce` mode without toggling `shadow` |
-| `rm -rf ~/.config` *(even if somehow in `approved`)* | refused (`code='danger'`) | step 2 `danger_hit` runs strictly before step 4 `approved_decision` |
-| `rm -rf ~/.config/tool/stale-dir` *(no decision)* | refused (`code='default'`), reviewed | default refusal names `oc.sh backup decide --action delete --apply`; reviewer never bounces manual delete to Dan |
-| `rm -r ~/.gemini/antigravity-cli/brain/‹id›` | refused (`code='managed'` once N1.5 merges; `default` until then) | step 0 `MANAGED` owned by `[ap:AK9X3T]` N1.5 (`Refusal.code='managed'` reserved; never lifted by `approved`) |
-| `rm -rf ~/oc-worktrees/‹name›` | refused (`code='default'`), reviewed | worktree allowance names the E: folder; `git worktree remove` is allowed for either |
-| `python3 cleanup.py`, a delete written to a file and run later | **runs** | the guard reads command text, not scripts (sentinel tripwire + 15-minute backups are the backstop) |
-
-## State, loading and cost
-
-- **Guard state** in `~/.local/state/opencode-companion/delete-guard/`: `mode.json` (live switch,
-  read on every delete-token call; stays in `enforce`), `events.jsonl` (rotated at 1 MB to
-  `events.1.jsonl`, now recording `allowed_by_decision`, `would_allow_by_decision`, and
-  `refused_decision_mismatch`), `reviews/RID.json`, `reviewer.log`.
-- **Shared decision ledger** in `~/.local/state/opencode-companion/backup/decisions/` (owned by
-  `scripts/backup/decisions.py`; zero second approval store under `delete-guard/`).
-- **CLI inspection:** `oc.sh delete_guard status` reports `allowed by decision` counts and the
-  live `active delete decisions` count; `oc.sh delete_guard check --with-decisions -- '<cmd>'`
-  exercises the full `check()` admission path honoring `mode.json` without executing the shell
-  command.
-- **Loading:** Claude and Neon seats load `delete_guard.py` at host startup (updated at the next
-  warm host restart); OpenCode's `plugins/delete-guard.ts` keeps `PREFILTER` byte-identical and
-  spawns `scripts/oc_delete_guard.py bridge` from its published activation commit (updated at the
-  next OpenCode activation). `mode.json` and active decision files take effect immediately with
-  zero restart.
-- **Fail-closed:** a parser failure (`guard_error`) is refused and reviewed; a broken or absent
-  decision store never allows an unapproved command (`_admit_by_decision` fails closed back to
-  the default refusal); a failed OpenCode bridge refuses in `enforce` and passes in `shadow`.
+| **CLI (`oc.sh delete_guard`)** | `mode [off\|shadow\|enforce]`, `status`, `check [--cwd DIR] [--with-decisions]`, internal `bridge` | `wait <RID>`, `review <RID>`, automated Opus reviewer subprocesses |
+| **Modules** | `claude_headless/delete_guard.py`, `claude_headless/delete_guard_shell.py`, `claude_headless/host.py` (Claude denial sender), `scripts/oc_delete_guard.py`, `plugins/delete-guard.ts`, `plugins/relay-leg-guard.ts`, `scripts/backup/decisions.py` | `claude_headless/delete_guard_review.py` |
+| **State & config** | `engine.sqlite3` `operations.delete_guard_mode` (N-3 via `Room`), tracked `config/delete-guard.json`, shared backup decisions store | `mode.json`, `DELETE_GUARD_STATE_DIR`, `OC_BACKUP_DECISIONS_DIR`, reviewer approval files, `refused` Maps in OpenCode plugins |
+| **Approval & notice path** | Explicit `role:desk` `oc.sh backup decide` verified lazily by `verify_and_admit_for_guard`; `delete-guard:<session>:<call_id>` I-3 attested notices (`H7` `[ap:OG7C7M]` running for Neon native sender/call_id) | Unbounded reviewer spawn / polling loops, command-hash fallback keys, and fail-open `except Exception` decision counts |

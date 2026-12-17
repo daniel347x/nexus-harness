@@ -57,7 +57,6 @@ QUICK_SOURCE = REPO / 'agents' / 'prompts' / 'quick_worker_doctrine.md'
 OC_SCRIPTS = _stable_entry('scripts')
 OC_SEAT = _stable_entry('scripts/oc_seat.sh')
 """The command a seat runs for helpers and waits (the doctrine's own path: the canonical stable entry)."""
-OC_SELF_RESUME = _stable_entry('scripts/oc_self_resume.sh')
 CONDUCTOR_AGENT = 'conductor'
 
 SEPARATOR = '\n\n---\n\n'

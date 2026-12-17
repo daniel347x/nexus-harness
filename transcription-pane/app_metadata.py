@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import threading
 import tomllib
 from typing import Any, Callable
 
@@ -19,18 +18,19 @@ _SCRIPTS = str(REPO / "scripts")
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import actors_vocab
 import allocator_providers
 import anchor_ids
 import manager_session_ids
 from memory import ids as memory_ids
 import model_catalog
 import note_saves
-import oc_stamp
 import marks
+import oc_standing
+import seat_roles
 import standing_agents
 import tool_diff
 import view_roots
-from engine.seats import roles as standing_roles
 
 
 class MetadataUnavailableError(Exception):
@@ -77,26 +77,16 @@ _ROLE_COLORS = (
 )
 
 _STORAGE_FAMILIES = (
-    ("phone_send_journals", "Phone Send journals", ("pane_m_v1:send:",), ()),
     ("phone_draft_mirror", "Phone draft mirror", (), ("pane_m_v1:draft",)),
     ("phone_originals", "Phone originals", (), ("pane_m_v1:original",)),
     ("main_draft_edit_records", "Main draft edit records", ("pane_m_v1:drafts", "pane_drafts_v1"), ()),
-    ("opencode_journals", "OpenCode journals",
-     ("pane_m_v1:manager:opencode:", "pane_manager_v1:opencode:"), ()),
-    ("phone_controls", "Phone controls", ("pane_m_v1:control:",), ()),
     ("note_edit_records", "Note edit records", ("opc_note_draft_v1:",), ()),
     ("reply_drafts", "Reply drafts", ("pane_reply", "pane_m_v1:reply"), ()),
-    ("desktop_send_journals", "Desktop Send journals", ("pane_claude_send_v1",), ()),
-    ("desktop_controls", "Desktop controls", ("pane_claude_control_v1",), ()),
     ("desktop_drafts_and_originals", "Desktop drafts and originals", ("pane_manager_original_v1:",),
      ("pane_draft", "pane_manager_draft_v1", "pane_last_sent", "pane_originals_v1")),
     ("view_history", "View history", ("pane_view_history_v1:",), ()),
-    ("journal_exports", "Journal exports", ("pane_claude_journal_quarantine_v1",), ()),
     ("settings_and_other", "Settings and other", (), ()),
 )
-
-_provider_lock = threading.Lock()
-_provider_source: tuple[Any, ...] | None = None
 
 
 def _source(path: Path, read: Callable[[], Any]) -> Any:
@@ -107,17 +97,10 @@ def _source(path: Path, read: Callable[[], Any]) -> Any:
         raise MetadataUnavailableError(str(path), str(error)) from error
 
 
-def _providers(path: Path) -> dict[str, Any]:
-    """Reuse the provider projection, invalidating its path-only cache when the file changes."""
-    global _provider_source
-    with _provider_lock:
-        stat = path.stat()  # A missing file must fail even when its old descriptor was cached.
-        witness = (path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-        if witness != _provider_source:
-            allocator_providers.load_provider_data.cache_clear()
-        result = allocator_providers.descriptor_dict(path=path)
-        _provider_source = witness
-        return result
+def _declared_held_roles(path: Path) -> list[str]:
+    """The recoverable standing role names in config/standing_roles.toml via oc_standing.load_standing_roles."""
+    roles = oc_standing.load_standing_roles(path)
+    return sorted(name for name, role in roles.items() if role.recoverable)
 
 
 def _pointers(path: Path) -> dict[str, dict[str, str]]:
@@ -140,8 +123,7 @@ def _pointers(path: Path) -> dict[str, dict[str, str]]:
 def _standing(config: Path) -> list[dict[str, Any]]:
     """Join validated held-role declarations to their configured App display pointers."""
     role_path, pointer_path = config / "standing_roles.toml", config / "workflowy_pointers.toml"
-    declared = _source(role_path, lambda: standing_roles.load(role_path))
-    held = sorted(name for name, role in declared.roles.items() if role.how == "held")
+    held = _source(role_path, lambda: _declared_held_roles(role_path))
     if not held:
         raise MetadataUnavailableError(str(role_path), "no held standing roles are declared")
     pointers = _source(pointer_path, lambda: _pointers(pointer_path))
@@ -158,18 +140,25 @@ def _standing(config: Path) -> list[dict[str, Any]]:
     return result
 
 
+def _providers(path: Path) -> dict[str, Any]:
+    """Read provider descriptors directly from disk per call, bypassing process-level LRU hits."""
+    allocator_providers.load_provider_data.cache_clear()
+    return allocator_providers.descriptor_dict(path=path)
+
+
 # @beacon[
 #   id=opc-pane@build_metadata,
 #   slice_labels=opc-app-surface,opc-pane,opc-marks,opc-programs,
 #   kind=ast,
-#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all six backing configuration files fail-closed with source-specific errors, and export only declarative JSON.,
+#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all backing configuration files directly per call (including config/seat_roles.toml via seat_roles.load_seat_roles, config/actors.toml via actors_vocab.load_actors_vocab, and config/standing_roles.toml via oc_standing.load_standing_roles), fail-closed with source-specific errors, and export only declarative JSON. Provider descriptors are read per call with no file-time cache witness and the commit read carries no wall-clock timeout.,
 # ]
 def build_metadata(*, config_dir: Path | None = None, commit: str | None = None) -> dict[str, Any]:
     """Build all twelve families from their authorities; any unavailable source fails the whole payload."""
     config = Path(config_dir) if config_dir is not None else REPO / "config"
     model_path = config / "models.json"
     provider_path = config / "allocator-providers.json"
-    stamp_path = config / "stamp_rows.json"
+    seat_roles_path = config / "seat_roles.toml"
+    actors_path = config / "actors.toml"
     native_path = config / "native_surface.toml"
     models = _source(
         model_path,
@@ -177,12 +166,30 @@ def build_metadata(*, config_dir: Path | None = None, commit: str | None = None)
                  else model_catalog.app_metadata_projection(path=model_path)),
     )
     providers = _source(provider_path, lambda: _providers(provider_path))
-    stamps = _source(stamp_path, lambda: oc_stamp.descriptor_dict(path=stamp_path))
+    seat_roles_doc = _source(seat_roles_path, lambda: seat_roles.load_seat_roles(path=seat_roles_path))
+    actors_doc = _source(actors_path, lambda: actors_vocab.load_actors_vocab(path=actors_path))
+    all_roles = list(seat_roles_doc["roles"]["all"])
+    owed_display = dict(actors_doc["owed_actor_display"])
+    seen_roles: set[str] = set()
+    roles_payload: list[dict[str, Any]] = []
+    for role_id in all_roles:
+        seen_roles.add(role_id)
+        roles_payload.append({
+            "seat_role_id": role_id,
+            "display_label": owed_display.get(role_id),
+        })
+    for actor_id, display_label in owed_display.items():
+        if actor_id not in seen_roles:
+            seen_roles.add(actor_id)
+            roles_payload.append({
+                "seat_role_id": actor_id,
+                "display_label": display_label,
+            })
     agents = _standing(config)
     capabilities = _source(native_path, lambda: tool_diff.capabilities_descriptor(path=native_path))
     if commit is None:
         commit = _source(REPO / ".git", lambda: subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO, text=True, timeout=10,
+            ["git", "rev-parse", "HEAD"], cwd=REPO, text=True,
         ).strip())
     if not isinstance(commit, str) or not commit.strip():
         raise MetadataUnavailableError("commit", "a nonempty companion commit is required")
@@ -197,11 +204,7 @@ def build_metadata(*, config_dir: Path | None = None, commit: str | None = None)
                            for family, info in providers["subscription_families"].items()},
         "marks": marks.Registry().descriptors(),
         "stamp_rows": {
-            "roles": [
-                {"seat_role_id": row["seat_role_id"], "display_label": row["label"],
-                 "display_group": row["display_group"], "code": row["code"], "family": row["family"]}
-                for row in stamps["rows"].values()
-            ],
+            "roles": roles_payload,
             "role_colors": {key: color for label, role_id, color in _ROLE_COLORS for key in (label, role_id)},
         },
         "identities": {

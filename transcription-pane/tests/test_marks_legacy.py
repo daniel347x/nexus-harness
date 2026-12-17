@@ -10,16 +10,22 @@ import http.client
 import json
 import tempfile
 import threading
+import time
 from http.server import ThreadingHTTPServer
 import unittest
 from pathlib import Path
 from urllib.parse import quote
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _mark_store_fixture import T0, scenario  # noqa: E402  (also sets the pane and scripts paths)
+from _mark_store_fixture import T0, scenario, sql_rows  # noqa: E402  (also sets the pane and scripts paths)
 
+from engine import identity  # noqa: E402
+from engine.mark.addresses import to_canonical, to_wire  # noqa: E402
 import marks  # noqa: E402
 import server  # noqa: E402
 from bookmarks import Bookmarks  # noqa: E402
@@ -30,10 +36,36 @@ from view_roots import ViewRoots  # noqa: E402
 
 PROGRAM, OTHER = 'program:ABC123', 'program:XYZ789'
 SESSION = 'session:claude:cc-11111111-2222-4333-8444-555555555555'
+WIRE_SESSION = to_wire(to_canonical(SESSION))
 SUBAGENT = SESSION + '/agent-a1bc_2-x'
 OPENCODE = 'session:opencode:ses_abcdef123456'
+WIRE_OPENCODE = to_wire(to_canonical(OPENCODE))
 OLD = {'stars': ('/api/pins', 'pins'), 'showcase': ('/api/showcase', 'showcase'),
        'bookmarks': ('/api/bookmarks', 'bookmarks'), 'session-notes': ('/api/session-notes', 'notes')}
+
+TEAM = 'fixture-team.cloudflareaccess.com'
+AUD = 'fixture-aud-0123456789abcdef'
+EMAIL = 'dan@example.test'  # fixture only, never Dan's configuration
+RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KID = 'fixture-kid-1'
+
+
+def _access_token():
+    now = int(time.time())
+    payload = {'aud': [AUD], 'iss': 'https://' + TEAM, 'email': EMAIL, 'iat': now, 'nbf': now,
+               'exp': now + 600, 'type': 'app', 'sub': 'fixture-user'}
+    return jwt.encode(payload, RSA_KEY, algorithm='RS256', headers={'kid': KID})
+
+
+def _verifier():
+    from cloudflare_access import AccessVerifier
+    jwks = {'keys': [{**json.loads(RSAAlgorithm.to_jwk(RSA_KEY.public_key())), 'kid': KID,
+                      'alg': 'RS256', 'use': 'sig'}]}
+    return AccessVerifier(TEAM, AUD, EMAIL, fetch=lambda url: jwks)
+
+
+def _dan_door():
+    return {'Cf-Access-Jwt-Assertion': _access_token()}
 
 
 def test_metadata_descriptors_are_fresh_and_never_construct_a_mark_store(monkeypatch):
@@ -59,8 +91,8 @@ def test_metadata_descriptors_are_fresh_and_never_construct_a_mark_store(monkeyp
 
 
 @pytest.mark.parametrize('filename', [
-    'models.json', 'allocator-providers.json', 'stamp_rows.json', 'standing_roles.toml',
-    'workflowy_pointers.toml', 'native_surface.toml',
+    'models.json', 'allocator-providers.json', 'seat_roles.toml', 'actors.toml',
+    'standing_roles.toml', 'workflowy_pointers.toml', 'native_surface.toml',
 ])
 @pytest.mark.parametrize('damage', ['missing', 'corrupt', 'invalid'])
 def test_metadata_sources_fail_closed_after_a_warm_read(tmp_path, filename, damage):
@@ -68,8 +100,8 @@ def test_metadata_sources_fail_closed_after_a_warm_read(tmp_path, filename, dama
 
     config = tmp_path / 'config'
     config.mkdir()
-    for name in ('models.json', 'allocator-providers.json', 'stamp_rows.json', 'standing_roles.toml',
-                 'workflowy_pointers.toml', 'native_surface.toml'):
+    for name in ('models.json', 'allocator-providers.json', 'seat_roles.toml', 'actors.toml',
+                 'standing_roles.toml', 'workflowy_pointers.toml', 'native_surface.toml'):
         (config / name).write_bytes((app_metadata.REPO / 'config' / name).read_bytes())
     before = app_metadata.build_metadata(config_dir=config, commit='a' * 40)
     source = config / filename
@@ -135,6 +167,31 @@ class Pane:
     def __init__(self, case, tmp_path, monkeypatch, metadata=None):
         tmp_path = Path(tmp_path)
         tmp_path.mkdir(parents=True, exist_ok=True)
+        for var in identity.SESSION_ENV_VARS:
+            monkeypatch.delenv(var, raising=False)
+        ns_link = tmp_path / 'ns_oc-manager-app'
+        if not ns_link.exists() and not ns_link.is_symlink():
+            ns_link.symlink_to('cgroup:[4026531835]')
+        cgroup = tmp_path / 'cg_oc-manager-app'
+        cgroup.write_text('0::/system.slice/oc-manager-app.service\n', encoding='utf-8')
+        ownership = tmp_path / 'f4_ownership.toml'
+        ownership.write_text(
+            'message_key_families = []\n\n'
+            '[[extension_fillers]]\n'
+            'piece = "F4"\n'
+            'factory = "engine.app.fillers:build_f4_fillers"\n'
+            'interfaces = ["X14"]\n'
+            'store_modules = []\n\n'
+            '[[non_session_actors]]\n'
+            'id = "app:oc-manager-app"\n'
+            'kind = "app"\n'
+            'unit = "oc-manager-app.service"\n'
+            'acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "resume"]\n',
+            encoding='utf-8',
+        )
+        monkeypatch.setattr(identity, 'DEFAULT_NS_LINK', ns_link)
+        monkeypatch.setattr(identity, 'DEFAULT_CGROUP_FILE', cgroup)
+        monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
         self.path, self.settings = scenario(tmp_path, monkeypatch)
         self.clock = Clock()
         self.stores = stores(self.clock)
@@ -142,6 +199,7 @@ class Pane:
         s = self.stores
         httpd.session_pins, httpd.showcase, httpd.bookmarks = s['stars'], s['showcase'], s['bookmarks']
         httpd.session_notes, httpd.view_roots = s['session-notes'], s['view-roots']
+        httpd.access_verifier = _verifier()
         httpd.marks = marks.Registry({
             'stars': marks.StarsKind(s['stars']), 'showcase': marks.ShowcaseKind(s['showcase']),
             'bookmarks': marks.BookmarksKind(s['bookmarks']), 'session-notes': marks.SessionNotesKind(s['session-notes']),
@@ -156,10 +214,13 @@ class Pane:
             thread.join()
         case.addCleanup(stop)
 
-    def request(self, route, method='GET', data=None, raw=None):
+    def request(self, route, method='GET', data=None, raw=None, *, door=None):
         payload = raw if raw is not None else json.dumps(data).encode() if data is not None else None
         conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
         conn.putrequest(method, route)
+        if method != 'GET' if door is None else door:
+            for name, value in _dan_door().items():
+                conn.putheader(name, value)
         if payload is not None:
             conn.putheader('Content-Type', 'application/json')
             conn.putheader('Content-Length', str(len(payload)))
@@ -200,16 +261,16 @@ class PinKinds(PaneCase):
 
     def test_stars_read_as_the_old_route_and_round_trip(self):
         stores = self.pane.stores['stars']
-        stores.set(PROGRAM)
-        stores.mark(PROGRAM, 'keep')
-        stores.set(SESSION)
-        stores.set(OTHER)
-        stores.set(OTHER, False)  # a retained program entry, back whole on a re-star
+        stores.set(PROGRAM, attested_actor=True)
+        stores.mark(PROGRAM, 'keep', attested_actor=True)
+        stores.set(SESSION, attested_actor=True)
+        stores.set(OTHER, attested_actor=True)
+        stores.set(OTHER, False, attested_actor=True)  # a retained program entry, back whole on a re-star
         status, reply = self.pane.kind('stars')
         old = self.pane.request('/api/pins')[1]
         assert status == 200 and reply == {'schemaVersion': 1, 'kind': 'stars', 'revision': reply['revision'],
                                            'entries': old['pins']}
-        assert set(reply['entries']) == {PROGRAM, SESSION} and reply['entries'][PROGRAM]['mark'] == 'keep'
+        assert set(reply['entries']) == {PROGRAM, WIRE_SESSION} and reply['entries'][PROGRAM]['mark'] == 'keep'
         self.drive([
             ({'key': OTHER, 'pinned': True}, {OTHER: {}}),                 # retained entry back whole
             ({'key': OTHER, 'pinned': False}, {OTHER: None}),              # retained again
@@ -223,22 +284,24 @@ class PinKinds(PaneCase):
             ({'key': OTHER, 'mark': None}, {OTHER: {'mark': None}}),
             ({'key': OTHER, 'pinned': False}, {OTHER: None}),
         ])
-        assert set(self.pane.stores['stars'].all()) == {PROGRAM, SESSION}
-        assert OTHER in self.pane.stores['stars'].retained()  # the program entry kept whole on unstar
+        assert set(self.pane.stores['stars'].all()) == {PROGRAM, WIRE_SESSION}
+        retained_rows = sql_rows(self.pane.path, "SELECT set_at, cleared_at FROM mark_marks WHERE subject=? AND kind='star'",
+                                 (to_canonical(OTHER),))
+        assert retained_rows and retained_rows[0]['cleared_at'] is not None  # the program entry kept whole on unstar
 
     def test_keep_never_invents_a_star_and_a_plain_value_keeps_keep(self):
         stores = self.pane.stores['stars']
-        stores.set(PROGRAM)
-        stores.mark(PROGRAM, 'keep')
+        stores.set(PROGRAM, attested_actor=True)
+        stores.mark(PROGRAM, 'keep', attested_actor=True)
         reply = self.pane.request('/api/marks/stars', 'POST', kind_set({OTHER: {'mark': 'keep'}}))[1]
         assert OTHER not in reply['entries']  # not active: Keep is not a star
         reply = self.pane.request('/api/marks/stars', 'POST', kind_set({OPENCODE: {'mark': 'keep'}}))[1]
-        assert OPENCODE not in reply['entries']
+        assert WIRE_OPENCODE not in reply['entries']
         reply = self.pane.request('/api/marks/stars', 'POST', kind_set({PROGRAM: {}}))[1]
         assert reply['entries'][PROGRAM]['mark'] == 'keep'  # {} on an active star changes nothing
         reply = self.pane.request('/api/marks/stars', 'POST', kind_set({PROGRAM: {'mark': None}, OPENCODE: {}}))[1]
-        assert 'mark' not in reply['entries'][PROGRAM] and OPENCODE in reply['entries']
-        assert stores.standing()['state'] == 'ok'  # R4 trusts only a fully migrated mark store
+        assert 'mark' not in reply['entries'][PROGRAM] and WIRE_OPENCODE in reply['entries']
+        assert not hasattr(stores, 'standing') and set(stores.all()) == {PROGRAM, WIRE_OPENCODE}
 
     def test_showcase_bookmarks_and_notes_round_trip(self):
         self.pane.stores['showcase'].set(PROGRAM)
@@ -264,16 +327,25 @@ class PinKinds(PaneCase):
 
     def test_a_note_set_to_empty_removes_it_and_an_edit_keeps_the_first_time(self):
         reply = self.pane.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': 'a'}}))[1]
-        first = reply['entries'][SESSION]['pinned_at']
+        first = reply['entries'][WIRE_SESSION]['pinned_at']
         reply = self.pane.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': 'b'}}))[1]
-        noted = reply['entries'][SESSION].pop('noted')  # when the text last changed: stamped by the store, additive
-        assert reply['entries'][SESSION] == {'pinned_at': first, 'note': 'b'} and noted > first
+        noted = reply['entries'][WIRE_SESSION].pop('noted')  # when the text last changed: stamped by the store, additive
+        assert reply['entries'][WIRE_SESSION] == {'pinned_at': first, 'note': 'b'} and noted > first
         reply = self.pane.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': '   '}}))[1]
         assert reply['entries'] == {}
 
+    def test_session_notes_accepts_emitted_wire_key_and_set_note_returns_entry(self):
+        status, reply = self.pane.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': 'first'}}))
+        assert status == 200 and WIRE_SESSION in reply['entries']
+        emitted_key = next(iter(reply['entries']))
+        status2, reply2 = self.pane.request('/api/marks/session-notes', 'POST', kind_set({emitted_key: {'note': 'second'}}))
+        assert status2 == 200 and reply2['entries'][WIRE_SESSION]['note'] == 'second', reply2
+        returned = self.pane.stores['session-notes'].set_note(SESSION, 'third')
+        assert returned is not None and returned['note'] == 'third'
+
     def test_keys_values_and_bodies_are_checked_before_anything_is_written(self):
         stores = self.pane.stores
-        stores['stars'].set(PROGRAM)
+        stores['stars'].set(PROGRAM, attested_actor=True)
         before = {kind: store.all() for kind, store in stores.items() if kind != 'view-roots'}
         bad = {
             'stars': [{'program:abc': {}}, {'item:' + SESSION[8:] + '@msg': {}}, {'view:node:ap:ABC': {}}, {PROGRAM: 1},
@@ -295,20 +367,20 @@ class PinKinds(PaneCase):
             assert stores[kind].all() == before[kind], kind  # nothing was written
 
     def test_rev_answers_unchanged_until_any_writer_changes_the_store(self):
-        self.pane.stores['stars'].set(PROGRAM)
+        self.pane.stores['stars'].set(PROGRAM, attested_actor=True)
         first = self.pane.kind('stars')[1]
         assert self.pane.kind('stars', first['revision']) == (200, {'schemaVersion': 1, 'kind': 'stars',
                                                                     'revision': first['revision'], 'unchanged': True})
-        # A script (oc.sh starred, star_new_program) writes through its own SessionPins: the next read sees it.
-        SessionPins(clock=Clock(1800000000)).set(OPENCODE)
+        # Another SessionPins writer mutating the same store moves the revision; the next read sees it.
+        SessionPins(clock=Clock(1800000000)).set(OPENCODE, attested_actor=True)
         status, reply = self.pane.kind('stars', first['revision'])
-        assert status == 200 and OPENCODE in reply['entries'] and reply['revision'] != first['revision']
+        assert status == 200 and WIRE_OPENCODE in reply['entries'] and reply['revision'] != first['revision']
         absent = self.pane.kind('bookmarks')[1]
         assert absent == {'schemaVersion': 1, 'kind': 'bookmarks', 'revision': '0', 'entries': {}}
 
     def test_the_server_registry_wraps_the_very_stores_the_old_routes_use(self):
         registry = server._marks
-        assert registry.kind('stars').store is server._session_universe.pins
+        assert isinstance(registry.kind('stars').store, SessionPins)
         assert registry.kind('showcase').store is server._showcase
         assert registry.kind('bookmarks').store is server._bookmarks
         assert registry.kind('session-notes').store is server._session_notes
@@ -330,11 +402,17 @@ class PromisedBatches(PaneCase):
 
     def seed_batch(self):
         stores = self.pane.stores['stars']
-        stores.set('program:BATCH1')
-        stores.mark('program:BATCH1', 'keep')
-        stores.set(SESSION)
-        stores.set('program:GONE01')
-        stores.set('program:GONE01', False)
+        stores.set('program:BATCH1', attested_actor=True)
+        stores.mark('program:BATCH1', 'keep', attested_actor=True)
+        stores.set(SESSION, attested_actor=True)
+        stores.set('program:GONE01', attested_actor=True)
+        stores.set('program:GONE01', False, attested_actor=True)
+
+    def _retained_row(self, key):
+        rows = sql_rows(self.pane.path, "SELECT set_at, cleared_at, meta_json FROM mark_marks WHERE subject=? AND kind='star'",
+                        (to_canonical(key),))
+        assert rows and rows[0]['cleared_at'] is not None
+        return rows[0]
 
     def test_a_multi_key_set_publishes_one_receipt_and_the_committed_entries(self):
         self.seed_batch()
@@ -352,7 +430,8 @@ class PromisedBatches(PaneCase):
         assert receipt['keys']['program:BATCH1']['result'] is None
         # The reply's entries and revision are the batch's own committed witness.
         assert reply['entries'] == self.pane.stores['stars'].all()
-        assert self.pane.stores['stars'].retained()['program:BATCH1']['pinned_at'] is not None
+        retained = self._retained_row('program:BATCH1')
+        assert retained['set_at'] is not None and json.loads(retained['meta_json']).get('retained_keep') is True
 
     def test_a_receipt_without_a_client_id_gets_a_server_id_and_per_key_kinds_stay_exact(self):
         self.seed_batch()
@@ -371,7 +450,7 @@ class PromisedBatches(PaneCase):
                 status, reply = self.batch_set({key: {}}, kind=kind)
                 assert status == 200, reply
                 assert reply['operation']['status'] == 'confirmed'
-                assert reply['operation']['keys'][key] == {'prior': None, 'result': reply['entries'][key], 'status': 'confirmed'}
+                assert reply['operation']['keys'][key] == {'prior': None, 'result': reply['entries'][to_wire(to_canonical(key))], 'status': 'confirmed'}
 
     def test_a_later_key_validation_failure_refuses_the_whole_batch(self):
         self.seed_batch()
@@ -389,7 +468,7 @@ class PromisedBatches(PaneCase):
         assert again['operation']['keys']['program:BATCH1']['prior'] is None  # already unstarred
         assert again['operation']['keys']['program:BATCH2']['prior'] == first['operation']['keys']['program:BATCH2']['result']
         # The resent receipt still carries the whole retained entry as evidence for an exact Undo.
-        assert self.pane.stores['stars'].retained()['program:BATCH1']['pinned_at'] is not None
+        assert self._retained_row('program:BATCH1')['set_at'] is not None
 
     def test_a_restarted_server_reads_exactly_what_the_receipt_confirmed(self):
         self.seed_batch()
@@ -397,8 +476,7 @@ class PromisedBatches(PaneCase):
         assert status == 200
         fresh = SessionPins()  # what a restarted pane server would construct
         assert fresh.all() == reply['entries']
-        assert fresh.standing()['state'] == 'ok'  # the lineage R4 trusts survived the batch
-        assert fresh.retained()['program:BATCH1']['pinned_at'] is not None
+        assert self._retained_row('program:BATCH1')['set_at'] is not None
 
     def test_a_no_effect_set_on_a_healthy_store_answers_the_same_revision(self):
         self.seed_batch()
@@ -413,7 +491,8 @@ class PromisedBatches(PaneCase):
         status, reply = self.batch_set({'program:CCCCCC': None})
         assert status == 200, reply
         assert reply['entries'] == {} and reply['operation']['status'] == 'confirmed'
-        assert reply['revision'] == '0'
+        # U7-P13 Room.mark_revisions never synthesizes '0' when no rev:stars row was written yet.
+        assert reply['revision'] is None
         assert self.pane.stores['stars'].all() == {}
 
 

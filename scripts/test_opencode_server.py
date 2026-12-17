@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from urllib.parse import urlparse
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opencode_server as s  # noqa: E402
 import agent_catalog  # noqa: E402
 import memory_cap_host  # noqa: E402
-import oc_restart  # noqa: E402
+from oc_client import OpenCodeError  # noqa: E402
 import prompt_composer  # noqa: E402
 import service_env as service_env_module  # noqa: E402
 
@@ -379,26 +380,26 @@ class ForeignPluginTests(unittest.TestCase):
 
 
 class ProxyTests(unittest.TestCase):
-    def test_the_proxy_restarts_only_when_a_provider_routes_through_it(self):
+    def test_the_proxy_reloads_only_when_a_provider_routes_through_it(self):
         routed = {'providers': {'anthropic': {'settings': {'baseURL': 'http://127.0.0.1:4097/v1'}},
                                 'openai': {'settings': {}}}}
         direct = {'providers': {'openai': {'settings': {}}}}
         with patch.object(s.subprocess, 'run') as run:
-            run.return_value.returncode, run.return_value.stdout, run.return_value.stderr = 0, 'started', ''
+            run.return_value.returncode, run.return_value.stdout, run.return_value.stderr = 0, 'reloaded', ''
             s.restart_proxy(direct)
             run.assert_not_called()
             s.restart_proxy(routed)
-            self.assertEqual(run.call_args.args[0][-1], 'restart')
+            self.assertEqual(run.call_args.args[0], ['systemctl', 'reload', 'oc-payload-proxy.service'])
 
     def test_warm_proxy_handoff_failure_is_propagated_without_a_native_service_action(self):
         routed = {'providers': {'openai': {'settings': {'baseURL': 'http://127.0.0.1:29991/openai/v1'}}}}
         with patch.object(s.subprocess, 'run') as run:
             run.return_value.returncode, run.return_value.stdout, run.return_value.stderr = 75, 'FAILED handoff; existing proxy unchanged', ''
-            with self.assertRaisesRegex(RuntimeError, 'payload proxy restart failed') as error:
+            with self.assertRaisesRegex(RuntimeError, 'payload proxy reload failed') as error:
                 s.restart_proxy(routed)
             self.assertNotIn('every proxied provider would fail', str(error.exception))
             self.assertEqual(run.call_count, 1)
-            self.assertEqual(run.call_args.args[0][-1], 'restart')
+            self.assertEqual(run.call_args.args[0], ['systemctl', 'reload', 'oc-payload-proxy.service'])
 
 
 class CleanEnvironmentTests(unittest.TestCase):
@@ -415,6 +416,8 @@ class CleanEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        fake_home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.object(s, 'HOME', fake_home))
         self.stack.enter_context(patch.dict(os.environ, {**self.IDENTITY, **self.KEPT}, clear=True))
         # The one builder, stubbed: every service command runs on exactly this environment, and the start reports it.
         self.stack.enter_context(patch.object(s, 'service_built', return_value=service_env_module.Built(
@@ -448,20 +451,20 @@ class CleanEnvironmentTests(unittest.TestCase):
                 with self.subTest(warm=warm, ticket=ticket, capped=capped), \
                      patch.object(memory_cap_host, 'cgroup', return_value=group):
                     out = self.replace(warm=warm, ticket=ticket)
-                    # The proxy shell wraps its own new listener; the settings read cannot launch a host.
-                    proxy = ['bash', str(s.REPO / 'proxy/oc_payload_proxy.sh'), 'restart']
-                    expected = ([] if warm else [proxy]) + [
+                    proxy_cmd = ['systemctl', 'reload', 'oc-payload-proxy.service']
+                    origin = urlparse(s.transport_routes.opencode_base())
+                    port = origin.port if origin.port is not None else {'http': 80, 'https': 443}[origin.scheme]
+                    expected = ([] if warm else [proxy_cmd]) + [
                         expected_service_argv('get', capped=False),
-                        expected_service_argv('set', 'hostname', s.HOSTNAME, capped=capped),
-                        expected_service_argv('set', 'port', str(s.PORT), capped=capped),
+                        expected_service_argv('set', 'hostname', origin.hostname, capped=capped),
+                        expected_service_argv('set', 'port', str(port), capped=capped),
                         expected_service_argv('set', 'env', 'UV_PROJECT_ENVIRONMENT',
                                               s.SERVICE_ENV['UV_PROJECT_ENVIRONMENT'], capped=capped),
                         expected_service_argv(last, capped=capped),
                     ]
                     self.assertEqual([cmd for cmd, _ in self.calls], expected)
                     for cmd, env in self.calls:
-                        if cmd[:1] == ['bash']:
-                            # The proxy restart hands no env: the proxy's own start line builds it.
+                        if cmd[:1] == ['systemctl']:
                             self.assertIsNone(env, cmd)
                         else:
                             self.assertEqual(env, self.KEPT, cmd)
@@ -474,7 +477,7 @@ class CleanEnvironmentTests(unittest.TestCase):
         self.assertEqual(lines, ['Environment: ' + service_env_module.summary_line(BUILT_RECORD)])
         self.assertNotIn('sk-fake', out)  # a record line carries counts, never a value
         self.assertTrue(all(env is None or env == dict(self.KEPT) for _, env in self.calls))
-        self.assertTrue(any(env == dict(self.KEPT) for cmd, env in self.calls if cmd[:1] != ['bash']))
+        self.assertTrue(any(env == dict(self.KEPT) for cmd, env in self.calls if cmd[:1] != ['systemctl']))
 
 
 def both_caller_placements(test):
@@ -533,11 +536,9 @@ class LifecycleTests(unittest.TestCase):
             'schema': 1, 'companion_source': None, 'plugin_dir': str((self.repo / 'plugins').resolve()),
             'plugins': sorted(s.COMPANION_EXPECTED_PLUGIN_IDS), 'mcp_fetch_wrapper_source': None,
         }))
-        # Unit logic never sweeps the live service; which paths sweep is asserted below.
-        self.strands = self.stack.enter_context(patch.object(s, 'sweep_strands'))
-        # Activation must never enter any of these restart-only owners, even while sessions run.
+        # Activation must never enter any of these restart-only owners.
         self.restart_only = {}
-        for name in ('service_pid', 'oc_status', 'workflowy_gate', 'ensure_service_settings', 'restart_proxy'):
+        for name in ('service_pid', 'workflowy_gate', 'ensure_service_settings', 'restart_proxy'):
             self.restart_only[name] = self.stack.enter_context(
                 patch.object(s, name, side_effect=AssertionError(f'activation called {name}')))
         self.run = self.stack.enter_context(patch.object(s.subprocess, 'run', side_effect=AssertionError('service command')))
@@ -597,7 +598,6 @@ class LifecycleTests(unittest.TestCase):
         self.probe.side_effect, self.reload.side_effect = probe, reload
         self.assertEqual(self.invoke('--activate'), 0)
         self.reload.assert_called_once_with('POST', '/api/location/reload')
-        self.strands.assert_called_once_with('config reload')
         self.verify_rpc.assert_called_once()
         self.assertEqual((self.config / 'opencode.json.bak-prev-sync').read_bytes(), self.old_config)
 
@@ -605,7 +605,6 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.invoke('--activate'), 0)
         self.assertEqual(self.invoke('--activate'), 0)
         self.reload.assert_not_called()
-        self.strands.assert_not_called()
         self.assertFalse((self.config / 'opencode.json.bak-prev-sync').exists())
 
     def test_malformed_config_is_diagnosed_by_probe_and_installs_nothing(self):
@@ -633,22 +632,6 @@ class LifecycleTests(unittest.TestCase):
         self.reload.assert_not_called()
         self.assertFalse((self.config / 'plugins').exists())
 
-    def test_default_restart_still_refuses_busy_sessions_before_install(self):
-        self.restart_only['workflowy_gate'].side_effect = None
-        self.restart_only['service_pid'].side_effect = None
-        self.restart_only['service_pid'].return_value = 123
-        self.restart_only['oc_status'].side_effect = None
-        self.restart_only['oc_status'].return_value = True, {'ses_busy': 'busy'}
-        stop = self.handoff_setup()
-        with self.assertRaisesRegex(RuntimeError, r'1 session\(s\) running: ses_busy'):
-            self.invoke()
-        self.handoff.assert_not_called()
-        stop.assert_not_called()
-        self.probe.assert_called_once_with()
-        self.reload.assert_not_called()
-        self.run.assert_not_called()
-        self.assertFalse((self.config / 'plugins').exists())
-
     def handoff_setup(self):
         """Unit logic never asks the live service for a handoff: today's path unless a test says otherwise."""
         self.handoff = self.stack.enter_context(
@@ -659,12 +642,11 @@ class LifecycleTests(unittest.TestCase):
         return self.stack.enter_context(patch.object(s, 'stop_service_warm', create=True))
 
     def guarded_setup(self, order):
-        """The guarded (no-flag) restart on an idle service, every step appended to `order`."""
+        """The planned (no-flag) restart, every step appended to `order`."""
         stop = self.handoff_setup()
         self.probe.side_effect = lambda: order.append('probe')
         self.restart_only['workflowy_gate'].side_effect = lambda cfg: order.append('daemon')
         self.restart_only['service_pid'].side_effect = [123, 456]
-        self.restart_only['oc_status'].side_effect = lambda: order.append('busy check') or (True, {})
         self.restart_only['ensure_service_settings'].side_effect = lambda: order.append('settings')
         self.restart_only['restart_proxy'].side_effect = lambda cfg: order.append('proxy')
         self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (None, 'scratch: no handoff route')
@@ -672,7 +654,6 @@ class LifecycleTests(unittest.TestCase):
         stop.side_effect = lambda pid, label: order.append(('stop', label))
         self.publish.side_effect = lambda rec: order.append(('publish', rec)) and None
         self.report.side_effect = lambda before: order.append(('report', before))
-        self.strands.side_effect = lambda what: order.append(('sweep', what))
         self.run.side_effect = lambda *a, **k: order.append(a[0][-1]) or Mock(returncode=0, stdout='ok', stderr='')
         installed = s.install_files
         self.stack.enter_context(patch.object(s, 'install_files', side_effect=lambda: order.append('install') or installed()))
@@ -695,8 +676,7 @@ class LifecycleTests(unittest.TestCase):
         order = []
         stop = self.guarded_setup(order)
         out = self.invoke_out()
-        self.assertEqual(order, ['daemon', 'probe', 'busy check', 'install', 'proxy', ('handoff', 123), 'settings',
-                                 'restart', ('sweep', 'restart')])
+        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', ('handoff', 123), 'settings', 'restart'])
         self.assert_service_argv('restart')
         stop.assert_not_called()
         self.assertIn('Restart path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled', out)
@@ -710,11 +690,9 @@ class LifecycleTests(unittest.TestCase):
         record = {'source': {'pid': 123, 'url': 'http://scratch'}, 'handoff': {}, 'expiresAt': 1}
         self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (record, 'PTY handoff prepared')
         out = self.invoke_out()
-        # The busy refusal still comes first; the proxy restarts before the ticket exists (its drain has no deadline);
-        # our SIGTERM-only stop replaces `service restart`; the ticket is published after the settings, then start.
-        self.assertEqual(order, ['daemon', 'probe', 'busy check', 'install', 'proxy', ('handoff', 123), 'jobs',
+        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', ('handoff', 123), 'jobs',
                                  ('stop', 'Restart'), 'settings', ('publish', record), 'start',
-                                 ('report', {'sh_a', 'sh_b'}), ('sweep', 'restart')])
+                                 ('report', {'sh_a', 'sh_b'})])
         self.assert_service_argv('start')
         self.assertIn('Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs '
                       '(2 background job(s) among them); they keep running.', out)
@@ -736,8 +714,8 @@ class LifecycleTests(unittest.TestCase):
     def test_default_restart_whose_proxy_restart_fails_never_asks_for_a_handoff_or_stops(self):
         order = []
         stop = self.guarded_setup(order)
-        self.restart_only['restart_proxy'].side_effect = RuntimeError('payload proxy restart failed')
-        with self.assertRaisesRegex(RuntimeError, 'payload proxy restart failed'):
+        self.restart_only['restart_proxy'].side_effect = RuntimeError('payload proxy reload failed')
+        with self.assertRaisesRegex(RuntimeError, 'payload proxy reload failed'):
             self.invoke()
         self.handoff.assert_not_called()
         stop.assert_not_called()
@@ -748,50 +726,30 @@ class LifecycleTests(unittest.TestCase):
         stop = self.guarded_setup(order)
         self.restart_only['service_pid'].side_effect = [None, 456]
         out = self.invoke_out()
-        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', 'settings', 'start', ('sweep', 'restart')])
+        self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', 'settings', 'start'])
         stop.assert_not_called()
         self.assertIn('Restart path: no service was running, so no shell to hand over.', out)
 
-    def warm_setup(self, sessions):
+    def warm_setup(self):
         self.restart_only['workflowy_gate'].side_effect = lambda cfg: None
         self.restart_only['service_pid'].side_effect = [123, 456]
         self.restart_only['ensure_service_settings'].side_effect = lambda: None
         self.run.side_effect = lambda *args, **kwargs: Mock(returncode=0, stdout='ok', stderr='')
-        def get(path, **kwargs):
-            if path == '/api/session/active':
-                return {sid: {'type': 'running'} for sid in sessions}
-            if path.startswith('/api/session/'):
-                return sessions[path.rsplit('/', 1)[-1]]
-            return [{'name': 'workflowy', 'status': {'status': 'connected'}}]
-        self.stack.enter_context(patch.object(s, 'oc_get', side_effect=get))
+        self.stack.enter_context(patch.object(s, 'oc_get', return_value=[{'name': 'workflowy', 'status': {'status': 'connected'}}]))
         self.stack.enter_context(patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}))
         return self.handoff_setup()
 
-    def test_warm_refuses_named_running_managers_before_install_or_stop(self):
-        for agent in ('manager', 'manager-gpt'):
-            with self.subTest(agent=agent):
-                stop = self.warm_setup({'ses_manager': {'agent': agent, 'title': 'Manager-Session-999'}})
-                with self.assertRaisesRegex(RuntimeError, 'Manager turn running: ses_manager.*End that Manager turn'):
-                    self.invoke('--warm')
-                stop.assert_not_called()
-                self.assertFalse((self.config / 'plugins').exists())
-
     @both_caller_placements
-    def test_warm_proceeds_with_workers_and_idle_manager_and_keeps_proxy_untouched(self):
-        sessions = {'ses_worker': {'agent': 'quick-sol61-fast-xhigh'},
-                    'ses_subagent': {'agent': 'manager-quick', 'parentID': 'ses_idle_manager'},
-                    'ses_seat': {'agent': 'manager', 'metadata': {'kind': 'seat'}}}
-        stop = self.warm_setup(sessions)  # idle Manager absent from /active; Claude Managers never appear here
+    def test_warm_proceeds_and_keeps_proxy_untouched(self):
+        stop = self.warm_setup()
         self.assertEqual(self.invoke('--warm'), 0)
         stop.assert_called_once_with(123, 'Warm')
         self.assert_service_argv('start')
-        self.restart_only['oc_status'].assert_not_called()
         self.restart_only['restart_proxy'].assert_not_called()
         self.reload.assert_not_called()
-        self.strands.assert_called_once_with('warm restart')
 
     def test_warm_handoff_is_asked_before_the_stop_and_published_after_the_service_settings(self):
-        stop = self.warm_setup({})
+        stop = self.warm_setup()
         order = []
         record = {'source': {'pid': 123, 'url': 'http://scratch'}, 'handoff': {}, 'expiresAt': 1}
         self.handoff.side_effect = lambda pid: order.append(('handoff', pid)) or (record, 'PTY handoff prepared')
@@ -801,18 +759,17 @@ class LifecycleTests(unittest.TestCase):
         self.publish.side_effect = lambda rec: order.append(('publish', rec)) and None
         self.run.side_effect = lambda *a, **k: order.append('start') or Mock(returncode=0, stdout='ok', stderr='')
         self.report.side_effect = lambda before: order.append(('report', before))
-        self.strands.side_effect = lambda what: order.append('sweep')
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(self.invoke('--warm'), 0)
         self.assertEqual(order, [('handoff', 123), 'jobs', ('stop', 'Warm'), 'settings', ('publish', record), 'start',
-                                 ('report', {'sh_a', 'sh_b'}), 'sweep'])
+                                 ('report', {'sh_a', 'sh_b'})])
         self.assertIn('Warm path: PTY handoff.', out.getvalue())
         self.assertIn('(2 background job(s) among them)', out.getvalue())
 
     @both_caller_placements
     def test_warm_without_a_handoff_takes_todays_path_and_says_why(self):
-        self.warm_setup({})
+        self.warm_setup()
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(self.invoke('--warm'), 0)
@@ -822,11 +779,10 @@ class LifecycleTests(unittest.TestCase):
         self.assert_service_argv('start')
         self.assertIn('Warm path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled',
                       out.getvalue())
-        self.strands.assert_called_once_with('warm restart')
 
     @both_caller_placements
     def test_warm_handoff_whose_ticket_cannot_be_published_falls_back(self):
-        self.warm_setup({})
+        self.warm_setup()
         self.handoff.return_value = ({'expiresAt': 1}, 'PTY handoff prepared')
         self.publish.return_value = 'the PTY handoff ticket expired before the start'
         out = io.StringIO()
@@ -836,12 +792,6 @@ class LifecycleTests(unittest.TestCase):
         self.report.assert_not_called()
         self.assert_service_argv('start')
 
-    def test_manager_check_only_never_probes_or_installs(self):
-        self.warm_setup({})
-        self.assertEqual(self.invoke('--check-managers'), 0)
-        self.probe.assert_not_called()
-        self.assertFalse((self.config / 'plugins').exists())
-
 
 class ArgumentTests(unittest.TestCase):
     """restart_oc_server.sh's flags: --help prints the usage; an unknown, abbreviated or second mode refuses (exit 2).
@@ -850,7 +800,7 @@ class ArgumentTests(unittest.TestCase):
     def invoke(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with ExitStack() as stack:
-            for name in ('open', 'check_running_managers', 'service_pid', 'probe_candidate_config', 'repo_config'):
+            for name in ('open', 'service_pid', 'probe_candidate_config', 'repo_config'):
                 stack.enter_context(patch.object(s, name, side_effect=AssertionError(name), create=name == 'open'))
             stack.enter_context(patch.object(s.fcntl, 'flock', side_effect=AssertionError('lock')))
             stack.enter_context(patch.object(sys, 'argv', ['opencode_server.py', *args]))
@@ -863,57 +813,24 @@ class ArgumentTests(unittest.TestCase):
     def test_help_prints_the_usage_and_runs_nothing(self):
         code, out, _ = self.invoke('--help')
         self.assertEqual(code, 0)
-        for text in ('restart_oc_server.sh', '--check-managers', '--activate', '--warm', '(no flag)'):
+        for text in ('restart_oc_server.sh', '--activate', '--warm', '--receipt-file', '(no flag)'):
             self.assertIn(text, out)
 
     def test_unknown_abbreviated_or_conflicting_flags_refuse_before_anything_runs(self):
-        for args in (['--bogus'], ['--warm', '--check'], ['--activate', '--check-managers'], ['--chec'], ['extra']):
+        for args in (['--bogus'], ['--warm', '--check'], ['--activate', '--warm'], ['--check-managers'], ['--chec'], ['extra']):
             code, _, err = self.invoke(*args)
             self.assertEqual(code, 2, args)
             self.assertIn('usage: restart_oc_server.sh', err)
 
 
 class PtyHandoffTests(unittest.TestCase):
-    """The capability check and the ticket, against a scratch HTTP stand-in for the old service: every way the route
-    can fail is today's path, never a refusal of the restart."""
+    """HTTP-only PTY handoff ticket acquisition and fixed-path atomic sidecar publication."""
 
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.state = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        self.stack.enter_context(patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)}))
-        self.requests = []
-        test = self
-
-        class Handler(BaseHTTPRequestHandler):
-            reply = (200, {'handoff': None})
-            delay = 0.0
-
-            def do_POST(self):
-                test.requests.append((self.path, self.headers.get('Authorization')))
-                time.sleep(Handler.delay)
-                code, body = Handler.reply
-                data = json.dumps(body).encode() if not isinstance(body, bytes) else body
-                self.send_response(code)
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, *_):
-                pass
-
-        self.handler = Handler
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.url = f'http://127.0.0.1:{self.server.server_port}'
-        self.register(pid=123)
-
-    def register(self, **fields):
-        (self.state / 'opencode').mkdir(exist_ok=True)
-        reg = {'id': 'svc-1', 'version': '2.3.0', 'url': self.url, 'pid': 123, 'password': 'pw'} | fields
-        (self.state / 'opencode/service.json').write_text(json.dumps(reg))
+        self.home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.object(s, 'HOME', self.home))
 
     def ticket(self, **fields):
         return {'directory': '/state/pty/abc', 'instanceID': 'inst', 'ticket': 't0k',
@@ -921,250 +838,98 @@ class PtyHandoffTests(unittest.TestCase):
 
     def test_a_valid_ticket_becomes_the_clients_sidecar_record(self):
         ticket = self.ticket()
-        self.handler.reply = (200, {'handoff': ticket})
-        record, why = s.request_pty_handoff(123)
+        with patch.object(s, 'oc_info', return_value={'pid': 123, 'id': 'svc-1'}), \
+             patch.object(s, 'oc_call', return_value={'handoff': ticket}) as call:
+            record, why = s.request_pty_handoff(123)
         self.assertEqual(why, 'PTY handoff prepared')
-        self.assertEqual(record, {'source': {'pid': 123, 'url': self.url, 'id': 'svc-1'}, 'handoff': ticket,
-                                  'expiresAt': ticket['expiresAt']})
-        self.assertEqual(self.requests, [(s.PTY_HANDOFF_ROUTE, 'Basic b3BlbmNvZGU6cHc=')])
+        self.assertEqual(record, {'source': {'pid': 123, 'url': s.transport_routes.opencode_base(), 'id': 'svc-1'},
+                                  'handoff': ticket, 'expiresAt': ticket['expiresAt']})
+        call.assert_called_once_with('POST', s.PTY_HANDOFF_ROUTE, {}, timeout=15)
 
     def test_every_failure_of_the_route_is_todays_path_with_a_reason(self):
-        cases = [((404, {'error': 'not found'}), 'offers no PTY handoff (HTTP 404)'),
-                 ((405, b''), 'offers no PTY handoff (HTTP 405)'),
-                 ((503, {'message': 'daemon unavailable'}), 'refused the PTY handoff (HTTP 503: {"message"'),
-                 ((200, {'handoff': None}), 'runs no process daemon'),
-                 ((200, {'data': {}}), 'has no handoff field'),
-                 ((200, b'not json'), 'request failed'),
-                 ((200, {'handoff': self.ticket(expiresAt=1000)}), 'malformed or already expired'),
-                 ((200, {'handoff': self.ticket(ticket=None)}), 'malformed or already expired'),
-                 ((200, {'handoff': self.ticket(expiresAt=True)}), 'malformed or already expired')]
+        cases = [
+            (OpenCodeError(404, 'NotFound', 'not found'), 'offers no PTY handoff (HTTP 404)'),
+            (OpenCodeError(405, 'MethodNotAllowed', ''), 'offers no PTY handoff (HTTP 405)'),
+            (OpenCodeError(503, 'Unavailable', 'daemon unavailable'), 'refused the PTY handoff (HTTP 503'),
+            ({'handoff': None}, 'runs no process daemon'),
+            ({'data': {}}, 'has no handoff field'),
+            (OSError('connection reset'), 'request failed'),
+            ({'handoff': self.ticket(expiresAt=1000)}, 'malformed or already expired'),
+            ({'handoff': self.ticket(ticket=None)}, 'malformed or already expired'),
+            ({'handoff': self.ticket(expiresAt=True)}, 'malformed or already expired'),
+        ]
         for reply, reason in cases:
             with self.subTest(reply=reply):
-                self.handler.reply = reply
-                record, why = s.request_pty_handoff(123)
+                kwargs = {'side_effect': reply} if isinstance(reply, Exception) else {'return_value': reply}
+                with patch.object(s, 'oc_info', return_value={'pid': 123}), \
+                     patch.object(s, 'oc_call', **kwargs):
+                    record, why = s.request_pty_handoff(123)
                 self.assertIsNone(record)
                 self.assertIn(reason, why)
 
-    def test_a_timeout_and_a_closed_port_fall_back(self):
-        self.handler.delay = 1.0
-        record, why = s.request_pty_handoff(123, timeout=0.2)
-        self.assertIsNone(record)
-        self.assertIn('request failed', why)
-        with socket.socket() as closed:
-            closed.bind(('127.0.0.1', 0))
-            self.register(url=f'http://127.0.0.1:{closed.getsockname()[1]}')
-            record, why = s.request_pty_handoff(123)
-        self.assertIsNone(record)
-        self.assertIn('request failed', why)
+    def test_http_info_naming_another_process_never_asks_for_handoff(self):
+        with patch.object(s, 'oc_info', return_value={'pid': 999}), \
+             patch.object(s, 'oc_call') as call:
+            self.assertEqual(s.request_pty_handoff(123), (None, 'HTTP /api/info does not name pid 123'))
+        call.assert_not_called()
 
-    def test_a_registration_naming_another_process_is_never_asked(self):
-        self.register(pid=999)
-        self.assertEqual(s.request_pty_handoff(123), (None, 'the service registration does not name pid 123'))
-        (self.state / 'opencode/service.json').unlink()
-        self.assertIn('registration is unreadable', s.request_pty_handoff(123)[1])
-        self.assertEqual(self.requests, [])
-
-    def test_publish_writes_the_owner_only_sidecar_beside_the_registration(self):
-        record = {'source': {'pid': 123, 'url': self.url}, 'handoff': self.ticket(), 'expiresAt': time.time() * 1000 + 60_000}
+    def test_publish_writes_the_owner_only_sidecar_at_fixed_state_path(self):
+        record = {'source': {'pid': 123, 'url': 'http://127.0.0.1:4096'}, 'handoff': self.ticket(),
+                  'expiresAt': time.time() * 1000 + 60_000}
         self.assertIsNone(s.publish_pty_handoff(record))
-        sidecar = self.state / 'opencode/service.json.pty-handoff'
+        sidecar = self.home / '.local/state/opencode/service.json.pty-handoff'
         self.assertEqual(json.loads(sidecar.read_text()), record)
         self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(sorted(p.name for p in (self.state / 'opencode').iterdir()),
-                         ['service.json', 'service.json.pty-handoff'])
 
     def test_an_expired_ticket_is_not_published(self):
         why = s.publish_pty_handoff({'source': {}, 'handoff': self.ticket(), 'expiresAt': time.time() * 1000 - 1})
         self.assertEqual(why, 'the PTY handoff ticket expired before the start')
-        self.assertFalse((self.state / 'opencode/service.json.pty-handoff').exists())
+        self.assertFalse((self.home / '.local/state/opencode/service.json.pty-handoff').exists())
 
 
 class HandoffReportTests(unittest.TestCase):
-    def report(self, before, listed, wait_s=0):
+    def report(self, before, listed):
         out = io.StringIO()
         with patch.object(s, 'oc_get', return_value=[{'id': i, 'status': 'running'} for i in listed]), \
-                patch.object(s.time, 'sleep'), redirect_stdout(out):
-            s.report_handoff(before, wait_s=wait_s)
+                redirect_stdout(out):
+            s.report_handoff(before)
         return out.getvalue()
 
     def test_every_handed_shell_listed_again_is_a_full_takeover(self):
         self.assertIn('took over all 2 background shell job(s)', self.report({'sh_a', 'sh_b'}, ['sh_a', 'sh_b', 'sh_c']))
 
-    def test_a_shell_not_listed_again_is_named_and_left_to_the_sweep(self):
+    def test_a_shell_not_listed_again_is_named(self):
         out = self.report({'sh_a', 'sh_b'}, ['sh_a'])
         self.assertIn('lists 1 of the 2 background shell job(s)', out)
         self.assertIn('not seen again: sh_b', out)
-        self.assertIn('strand sweep notifies any lost', out)
 
     def test_no_background_job_says_so_and_that_foreground_calls_are_handed_too(self):
         out = self.report(set(), [])
         self.assertIn('no background shell job was running', out)
         self.assertIn('foreground shell calls are handed over too', out)
 
-    def test_running_shell_jobs_reads_only_running_shell_jobs(self):
+    def test_running_shell_jobs_reads_only_running_shell_jobs_and_raises_on_error(self):
         jobs = [{'id': 'sh_a', 'status': 'running'}, {'id': 'sh_b', 'status': 'completed'}, 'junk', {'status': 'running'}]
         with patch.object(s, 'oc_get', return_value=jobs) as get:
             self.assertEqual(s.running_shell_jobs(), {'sh_a'})
         get.assert_called_once_with('/api/experimental/job?kind=shell', timeout=15)
         with patch.object(s, 'oc_get', side_effect=OSError('down')):
-            self.assertEqual(s.running_shell_jobs(), set())
+            with self.assertRaises(OSError):
+                s.running_shell_jobs()
 
 
 class WarmStopTests(unittest.TestCase):
-    def test_sigterm_only_waits_for_exact_exit_without_a_timeout(self):
-        with patch.object(s.os, 'pidfd_open', return_value=42) as opened, \
-                patch.object(s.signal, 'pidfd_send_signal') as signal, \
+    def test_sigterm_only_waits_for_exact_verified_exit_without_a_timeout(self):
+        witness = {'pid': 123, 'pid_start': 9876, 'boot_id': 'boot-1'}
+        with patch.object(s, 'capture_witness', return_value=witness), \
+                patch.object(s.close_task, 'open_verified_pidfd', return_value=('alive', 42)) as verified, \
+                patch.object(s.signal, 'pidfd_send_signal') as sig, \
                 patch.object(s.select, 'select') as wait, patch.object(s.os, 'close') as close:
             s.stop_service_warm(123)
-        opened.assert_called_once_with(123)
-        signal.assert_called_once_with(42, s.signal.SIGTERM)
+        verified.assert_called_once_with(123, 9876, 'boot-1')
+        sig.assert_called_once_with(42, s.signal.SIGTERM)
         wait.assert_called_once_with([42], [], [])
         close.assert_called_once_with(42)
-
-
-def test_manager_check_accepts_a_closed_port_but_refuses_a_running_manager_and_service_errors(tmp_path):
-    script = Path(s.__file__)
-    env = dict(os.environ, HOME=str(tmp_path), OPENCODE_PASSWORD='scratch-only')
-    with socket.socket() as closed:
-        closed.bind(('127.0.0.1', 0))  # reserved but not listening: real ECONNREFUSED
-        env.update(OPENCODE_BASE=f'http://127.0.0.1:{closed.getsockname()[1]}',
-                   OPENCODE_SERVICE_PORT=str(closed.getsockname()[1]))
-        result = subprocess.run([sys.executable, str(script), '--check-managers'], env=env,
-                                capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.splitlines() == ['No OpenCode service is running (connection refused).']
-
-    class Handler(BaseHTTPRequestHandler):
-        status = 200
-
-        def do_GET(self):
-            data = {'ses_manager': {'type': 'running'}} if self.path == '/api/session/active' else {
-                'agent': 'manager-gpt', 'title': 'Manager-Session-999'}
-            body = json.dumps({'data': data}).encode()
-            self.send_response(self.status)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_):
-            pass
-
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        env['OPENCODE_BASE'] = f'http://127.0.0.1:{server.server_port}'
-        result = subprocess.run([sys.executable, str(script), '--check-managers'], env=env,
-                                capture_output=True, text=True, timeout=10)
-        assert result.returncode != 0
-        assert 'OpenCode Manager turn running: ses_manager' in result.stdout + result.stderr
-        Handler.status = 503
-        result = subprocess.run([sys.executable, str(script), '--check-managers'], env=env,
-                                capture_output=True, text=True, timeout=10)
-        assert result.returncode != 0
-        assert 'No OpenCode service is running' not in result.stdout
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-    with patch.object(s, 'oc_get', side_effect=TimeoutError('scratch timeout')):
-        with unittest.TestCase().assertRaises(TimeoutError):
-            s.check_running_managers()
-
-
-def test_strand_sweep_failure_never_fails_the_operation(capsys):
-    import oc_strands
-    with patch.object(oc_strands, 'after_lifecycle', side_effect=RuntimeError('scratch')):
-        s.sweep_strands('config reload')
-    assert 'Strand sweep after the config reload did not run (scratch)' in capsys.readouterr().out
-
-
-class RestartQueueTests(unittest.TestCase):
-    def _receipt(self, outcome='ok', **kw):
-        import oc_receipt
-        return oc_receipt.build_receipt(outcome, **kw)
-
-    def _run_side_effect(self, result, receipt=None):
-        import oc_receipt
-
-        def _fake(cmd, **kw):
-            if receipt is not None:
-                oc_receipt.write_receipt_file(cmd[cmd.index('--receipt-file') + 1], receipt)
-            return result
-        return _fake
-
-    def warm_worker(self, managers, *, result=None, receipt=None, timeout=3600, clock=None):
-        """oc_restart.worker(warm=True) with check_running_managers answering from `managers` in turn."""
-        if result is None:
-            result = Mock(returncode=0, stdout='READY\n', stderr='')
-            if receipt is None:
-                receipt = self._receipt('ok')
-        with patch.object(oc_restart, 'oc_status', side_effect=AssertionError('quiet check')), \
-                patch.object(s, 'check_running_managers', side_effect=managers) as check, \
-                patch.object(oc_restart.time, 'sleep') as sleep, \
-                patch.object(oc_restart.time, 'time', side_effect=clock or (lambda: 0)), \
-                patch.object(oc_restart, 'popup') as popup, \
-                patch.object(oc_restart.subprocess, 'run', side_effect=self._run_side_effect(result, receipt)) as run:
-            oc_restart.worker(timeout, warm=True)
-        return check, sleep, popup, run
-
-    def test_warm_worker_waits_for_the_callers_manager_turn_then_runs_once(self):
-        turn = RuntimeError('OpenCode Manager turn running: ses_mgr (manager: Manager-Session-9).')
-        check, sleep, popup, run = self.warm_worker([turn, OSError('timed out'), None])
-        self.assertEqual(check.call_count, 3)
-        self.assertEqual(run.call_count, 1)
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[-4:-2], ['--warm', '--json'])
-        self.assertEqual(argv[-2], '--receipt-file')
-        self.assertTrue(argv[-1].endswith('/receipt.json'))
-        self.assertEqual(sleep.call_args_list, [unittest.mock.call(3), unittest.mock.call(2), unittest.mock.call(2)])
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE')
-
-    def test_warm_worker_times_out_naming_the_manager_and_never_runs(self):
-        turn = RuntimeError('OpenCode Manager turn running: ses_mgr (manager: Manager-Session-9).')
-        ticks = iter([0, 5, 11])
-        check, _, popup, run = self.warm_worker([turn, turn], timeout=10, clock=lambda: next(ticks))
-        run.assert_not_called()
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: TIMED OUT')
-        self.assertIn('ses_mgr (manager: Manager-Session-9)', popup.call_args.args[1])
-
-    def test_a_restart_that_meets_the_lock_says_so_instead_of_failed(self):
-        held = Mock(
-            returncode=1,
-            stdout='',
-            stderr='RESTART FAILED / NOT READY: reworded lock notice',
-        )
-        rec = self._receipt('not_run', error={'code': 'operation_failed', 'message': 'lock held'})
-        _, _, popup, run = self.warm_worker([None], result=held, receipt=rec)
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: NOT RUN, another restart holds the lock')
-
-    def test_degraded_restart_receipt_reports_no_workflowy_regardless_of_prose(self):
-        degraded = Mock(returncode=0, stdout='reworded degraded notice\n', stderr='')
-        _, _, popup, _ = self.warm_worker([None], result=degraded, receipt=self._receipt('degraded'))
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE, NO WORKFLOWY')
-
-    def test_prose_without_receipt_never_claims_clean_or_lock_outcome(self):
-        prose_only = Mock(returncode=0, stdout='READY WITHOUT WORKFLOWY MCP\n', stderr='')
-        _, _, popup, _ = self.warm_worker([None], result=prose_only)
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: FAILED')
-        lock_prose = Mock(returncode=1, stdout='', stderr='another restart is running (lock held)')
-        _, _, popup, _ = self.warm_worker([None], result=lock_prose)
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: FAILED')
-
-    def test_default_queue_retains_idle_wait_and_plain_restart(self):
-        path = 'Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs'
-        result = Mock(returncode=0, stdout='\n'.join([path] + [f'line {i}' for i in range(12)] + ['READY']) + '\n', stderr='')
-        with patch.object(oc_restart, 'oc_status', side_effect=[(True, {'ses_busy': 'busy'}), (True, {})]), \
-                patch.object(oc_restart.time, 'sleep'), patch.object(oc_restart, 'popup') as popup, \
-                patch.object(oc_restart.subprocess, 'run', side_effect=self._run_side_effect(result, self._receipt('ok'))) as run:
-            oc_restart.worker(3600)
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[-4:-2], [str(oc_restart.HERE / 'restart_oc_server.sh'), '--json'])
-        self.assertEqual(argv[-2], '--receipt-file')
-        self.assertTrue(argv[-1].endswith('/receipt.json'))
-        # The guarded restart's path line (were the shells handed over?) reaches the pop-up above the READY tail.
-        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE')
-        self.assertIn(path + '\nline 5', popup.call_args.args[1])
 
 
 if __name__ == '__main__':

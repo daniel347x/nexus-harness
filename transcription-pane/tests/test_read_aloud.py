@@ -23,21 +23,67 @@ import urllib.parse
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
+
 TESTS = pathlib.Path(__file__).resolve().parent
 for entry in (TESTS.parent, TESTS, TESTS.parent.parent / "scripts"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
 import model_catalog  # noqa: E402
-import opencode_managers as om  # noqa: E402
 import read_aloud as ra  # noqa: E402
-import server  # noqa: E402
-from claude_live import ClaudeFacade  # noqa: E402
-from claude_reader import ClaudeReader, ReaderError  # noqa: E402
+import server  # noqa: E402  (the real in-process App)
+from claude_reader import ReaderError  # noqa: E402
 from opencode_conversation import row_ref  # noqa: E402
-from test_claude_live import InertHost  # noqa: E402
-from test_claude_reader import SESSION, record, uid  # noqa: E402
-from test_opencode_managers import SID, Proto, assistant_message, manager_session, text_part, user_message  # noqa: E402
+
+TEAM = "fixture-team.cloudflareaccess.com"
+AUD = "fixture-aud-0123456789abcdef"
+EMAIL = "dan@example.test"  # fixture only, never Dan's configuration
+RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KID = "fixture-kid-1"
+
+
+def access_token():
+    """One locally signed RS256 Access token for the configured Dan identity, with no network."""
+    now = int(time.time())
+    payload = {"aud": [AUD], "iss": "https://" + TEAM, "email": EMAIL, "iat": now, "nbf": now,
+               "exp": now + 600, "type": "app", "sub": "fixture-user"}
+    return jwt.encode(payload, RSA_KEY, algorithm="RS256", headers={"kid": KID})
+
+
+def verifier():
+    """The real Cloudflare verifier over the fixture's own published key, no network."""
+    from cloudflare_access import AccessVerifier
+    jwks = {"keys": [{**json.loads(RSAAlgorithm.to_jwk(RSA_KEY.public_key())), "kid": KID,
+                      "alg": "RS256", "use": "sig"}]}
+    return AccessVerifier(TEAM, AUD, EMAIL, fetch=lambda url: jwks)
+
+
+def dan_door():
+    return {"Cf-Access-Jwt-Assertion": access_token()}
+
+
+class RoomDouble:
+    """Room's recorded facts for the read-aloud context route: session rows and purge facts only."""
+
+    def __init__(self, sessions=None):
+        self.sessions = dict(sessions or {})
+        self.calls = []
+
+    def session(self, sid):
+        self.calls.append(("session", sid))
+        row = self.sessions.get(sid)
+        return {"ok": True, "data": dict(row)} if row is not None else {"ok": False, "error": {"code": "not_found"}}
+
+    def purge(self, sid):
+        self.calls.append(("purge", sid))
+        return {"ok": False, "error": {"code": "not_found"}}
+
+    def messages(self, **kwargs):
+        self.calls.append(("messages", kwargs))
+        return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
 
 # Read Aloud's defaults and TTS fallback list live in config/models.json (AP-P4); these are its fixtures.
 _RA_DESCRIPTOR = model_catalog.read_aloud_descriptor()
@@ -414,7 +460,7 @@ def http_error(code, detail=None):
 
 
 class VoiceTests(unittest.TestCase):
-    """ElevenLabsVoice.synthesize against a fake opener: request shape, retries, plain-words failures."""
+    """ElevenLabsVoice.synthesize against a fake opener: request shape, one attempt, plain-words failures."""
 
     def setUp(self):
         self.config = {"api_key": "offline-fixture-not-a-key"}
@@ -423,7 +469,7 @@ class VoiceTests(unittest.TestCase):
     def opener(self, *replies):
         calls, queue = [], list(replies)
 
-        def open_(request, timeout=None):
+        def open_(request):
             calls.append(request)
             reply = queue.pop(0)
             if isinstance(reply, BaseException):
@@ -433,7 +479,7 @@ class VoiceTests(unittest.TestCase):
 
     def test_a_success_answers_the_audio_and_the_character_cost(self):
         opener, calls = self.opener(Reply(b"mp3-bytes", {"character-cost": "37"}))
-        voice = ra.ElevenLabsVoice(opener, lambda delay: self.fail("a success never sleeps"))
+        voice = ra.ElevenLabsVoice(opener)
         audio, cost = voice.synthesize(self.config, self.voice, "hello there", "before", "after")
         self.assertEqual((audio, cost), (b"mp3-bytes", 37))
         self.assertEqual(len(calls), 1)
@@ -452,7 +498,7 @@ class VoiceTests(unittest.TestCase):
 
     def test_empty_neighbours_are_not_sent_and_a_missing_cost_stays_none(self):
         opener, calls = self.opener(Reply(b"mp3-bytes"))
-        self.assertEqual(ra.ElevenLabsVoice(opener, lambda _: None).synthesize(self.config, self.voice, "solo"),
+        self.assertEqual(ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "solo"),
                          (b"mp3-bytes", None))
         body = json.loads(calls[0].data)
         self.assertNotIn("previous_text", body)
@@ -460,29 +506,26 @@ class VoiceTests(unittest.TestCase):
 
     def test_a_401_fails_fast_with_tts_key_and_no_retry(self):
         opener, calls = self.opener(http_error(401))
-        sleeps = []
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-key"))
         self.assertIn("api_key", str(error.exception))
-        self.assertEqual((len(calls), sleeps), (1, []))
+        self.assertEqual(len(calls), 1)
 
     def test_a_404_and_a_422_are_tts_voice(self):
         for code in (404, 422):
             with self.subTest(code=code):
                 opener, calls = self.opener(http_error(code, {"message": "voice not found"}))
-                sleeps = []
                 with self.assertRaises(ra.ReadAloudError) as error:
-                    ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+                    ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
                 self.assertEqual((error.exception.code, error.exception.status), (502, "tts-voice"))
                 self.assertIn("voice not found", str(error.exception))
-                self.assertEqual((len(calls), sleeps), (1, []))
+                self.assertEqual(len(calls), 1)
 
     def test_another_4xx_is_tts_refused_with_its_detail(self):
         opener, calls = self.opener(http_error(400, "bad payload"))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("a 4xx never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-refused"))
         self.assertIn("400", str(error.exception))
         self.assertIn("bad payload", str(error.exception))
@@ -491,52 +534,41 @@ class VoiceTests(unittest.TestCase):
     def test_a_quota_429_is_not_retried(self):
         opener, calls = self.opener(http_error(429, {"status": "quota_exceeded", "message": "Your quota is exhausted"}))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("a quota 429 never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-quota"))
         self.assertIn("exceeded", str(error.exception))
         self.assertEqual(len(calls), 1)
 
-    def test_a_429_with_quota_words_but_non_quota_status_still_retries(self):
-        opener, calls = self.opener(
-            http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
-            Reply(b"ok", {"character-cost": "4"}),
-        )
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", 4))
-        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
-
-    def test_a_429_then_a_200_is_retried_after_the_widgets_first_delay(self):
-        opener, calls = self.opener(http_error(429, {"message": "slow down"}), Reply(b"ok", {"character-cost": "3"}))
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", 3))
-        self.assertEqual(sleeps, [0.5])
-        self.assertEqual(len(calls), 2)
-
-    def test_a_network_failure_is_retried(self):
-        opener, calls = self.opener(urllib.error.URLError("connection reset"), Reply(b"ok"))
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", None))
-        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
-
-    def test_six_server_errors_end_in_tts_unavailable_after_the_full_backoff(self):
-        opener, calls = self.opener(*[http_error(500) for _ in range(6)])
-        sleeps = []
+    def test_a_transient_429_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
+                                     Reply(b"ok", {"character-cost": "4"}))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
+        self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
+        self.assertIn("429", str(error.exception))
+        self.assertIn("concurrent quota busy", str(error.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_network_failure_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(urllib.error.URLError("connection reset"), Reply(b"ok"))
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
+        self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
+        self.assertIn("connection reset", str(error.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_one_server_error_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(http_error(500))
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
         self.assertIn("HTTP 500", str(error.exception))
-        self.assertEqual(sleeps, list(ra.RETRY_DELAYS))
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 1)
 
     def test_empty_audio_is_tts_empty(self):
         opener, calls = self.opener(Reply(b""))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("empty audio never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-empty"))
         self.assertEqual(len(calls), 1)
 
@@ -862,30 +894,31 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.audio_bytes, 3 * len(PAYLOAD))
         self.assertEqual(store.items[other["id"]]["audio"], {0: len(PAYLOAD)})
 
-    def test_cache_hits_keep_used_at_in_memory_and_write_only_once_per_minute(self):
+    def test_each_use_is_recorded_on_the_items_own_file_at_the_act(self):
         now = [1000.0]
         store = ra.ReadAloudStore(self.root, fixed_config(), self.voice, clock=lambda: now[0])
         saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
         store.audio(saved["id"], 0)
-        before = store._item_path(saved["id"]).read_bytes()
         with patch.object(store, "_write", wraps=store._write) as write:
             for second in (1, 10, 59):
                 now[0] = 1000 + second
                 store.get(dict(KEY))
                 store.audio(saved["id"], 0)
-            self.assertEqual(write.call_count, 0)
+            self.assertEqual(write.call_count, 6, "every get and cache-hit audio records its use at the act")
             self.assertEqual(store.items[saved["id"]]["usedAt"], 1059)
-            self.assertEqual(store._item_path(saved["id"]).read_bytes(), before)
+            self.assertEqual(store._read(saved["id"])["usedAt"], 1059)
             now[0] = 1060
             store.get(dict(KEY))
-            self.assertEqual(write.call_count, 1)
+            self.assertEqual(write.call_count, 7)
             self.assertEqual(store._read(saved["id"])["usedAt"], 1060)
             now[0] = 1119
             store.audio(saved["id"], 0)
-            self.assertEqual(write.call_count, 1)
+            self.assertEqual(write.call_count, 8)
+            self.assertEqual(store._read(saved["id"])["usedAt"], 1119)
             now[0] = 1120
             store.audio(saved["id"], 0)
-            self.assertEqual(write.call_count, 2)
+            self.assertEqual(write.call_count, 9)
+            self.assertEqual(store._read(saved["id"])["usedAt"], 1120)
 
     def test_pruning_uses_unflushed_lru_and_tracks_replacement_bytes_and_item_count(self):
         store = self.store(config=fixed_config(cache_max_mb=1), voice=FakeVoice(payload=b"x" * (700 * 1024)))
@@ -1476,263 +1509,10 @@ class ExplicitVoiceTests(unittest.TestCase):
         self.assertEqual(store.audio_bytes, 0)
 
 
-class NativeContextCutTests(unittest.TestCase):
-    """ClaudeReader.context(..., before=uuid): only the records before the clicked one."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = pathlib.Path(self.temp.name)
-        self.path = self.root / "project" / (SESSION + ".jsonl")
-        self.path.parent.mkdir()
-        self.reader = ClaudeReader([{"id": "test", "root": str(self.root), "native": False}])
-
-    def write_rows(self, rows):
-        self.path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
-
-    def write(self, count=6):
-        rows = []
-        for number in range(1, count + 1):
-            kind = "user" if number % 2 else "assistant"
-            body = "turn-" + str(number) + " prose"
-            rows.append(record(number, number - 1 if number > 1 else None, kind,
-                               body if kind == "user" else [{"type": "text", "text": body}]))
-        self.write_rows(rows)
-
-    def page(self):
-        for _ in range(30):
-            sessions = self.reader.sessions()["sessions"]
-            if sessions and sessions[0]["status"] in ("complete", "incomplete-tail"):
-                main = next(scope for scope in sessions[0]["scopes"] if scope["label"] == "main")
-                page = self.reader.events(sessionRef=sessions[0]["sessionRef"], scopeRef=main["scopeRef"])
-                self.assertIsNotNone(page["targetRef"])
-                return page
-        self.fail("native index did not finish")
-
-    def test_before_excludes_the_clicked_record_and_everything_newer(self):
-        self.write()
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(4))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nturn-1 prose", "[ASSISTANT]\nturn-2 prose",
-                                                      "[USER]\nturn-3 prose"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2), uid(3)])
-        self.assertEqual((cut["turns"], cut["users"]), (3, 2))
-        for newer in ("turn-4", "turn-5", "turn-6"):
-            self.assertNotIn(newer, cut["text"])
-
-    def test_the_oldest_record_before_is_an_empty_history(self):
-        self.write()
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(1))
-        self.assertEqual((cut["text"], cut["turns"], cut["historyBoundaries"]), ("", 0, []))
-
-    def test_a_clicked_record_that_is_not_prose_still_cuts_the_history(self):
-        self.write_rows([record(1, content="turn-1 prose"),
-                         record(2, 1, kind="assistant", content=[{"type": "text", "text": "turn-2 prose"}]),
-                         record(3, 2, content=[{"type": "tool_result", "tool_use_id": "t", "content": "TOOL"}]),
-                         record(4, 3, kind="assistant", content=[{"type": "text", "text": "turn-4 prose"}])])
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(3))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nturn-1 prose", "[ASSISTANT]\nturn-2 prose"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2)])
-        self.assertNotIn("TOOL", cut["text"])
-        self.assertNotIn("turn-4", cut["text"])
-
-    def test_an_unknown_before_is_a_missing_409(self):
-        self.write()
-        page = self.page()
-        for before in (uid(99), "not-a-uuid", ""):
-            with self.subTest(before=before):
-                with self.assertRaises(ReaderError) as error:
-                    self.reader.context(page["targetRef"], 1, historyMode="whole", before=before)
-                self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-
-    def test_the_cut_composes_with_the_budgeted_mode(self):
-        self.write()
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, 5 * 1024, "budgeted", before=uid(6))
-        self.assertEqual(cut["historyMode"], "budgeted")
-        self.assertLessEqual(cut["bytes"], 5 * 1024)
-        self.assertNotIn("turn-6", cut["text"])
-        self.assertEqual(cut["historyBoundaries"][-1]["id"], uid(5))
-
-    def test_u31_p4_native_before_cut_preserved(self):
-        """P4-F: the existing before-cut matrix over the real native reader, unchanged."""
-        def prose(number):
-            return "turn-" + str(number) + " prose"
-
-        def fresh(rows):
-            self.write_rows(rows)
-            self.reader = ClaudeReader([{"id": "test", "root": str(self.root), "native": False}])
-            return self.page()
-
-        page = fresh([record(number, number - 1 if number > 1 else None, "user" if number % 2 else "assistant",
-                             prose(number) if number % 2 else [{"type": "text", "text": prose(number)}])
-                      for number in range(1, 7)])
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(4))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\n" + prose(1), "[ASSISTANT]\n" + prose(2),
-                                                      "[USER]\n" + prose(3)]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]],
-                         [uid(1), uid(2), uid(3)])
-        self.assertEqual((cut["turns"], cut["users"]), (3, 2))
-        for newer in (4, 5, 6):
-            self.assertNotIn(prose(newer), cut["text"])
-        # The oldest record before is an empty history.
-        self.assertEqual(self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(1))["text"], "")
-        # An unknown before keeps its existing missing response.
-        for before in (uid(99), "not-a-uuid", ""):
-            with self.subTest(before=before):
-                with self.assertRaises(ReaderError) as error:
-                    self.reader.context(page["targetRef"], 1, historyMode="whole", before=before)
-                self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-        # A clicked record that is not prose still cuts the history.
-        page = fresh([record(1, content=prose(1)),
-                      record(2, 1, kind="assistant", content=[{"type": "text", "text": prose(2)}]),
-                      record(3, 2, content=[{"type": "tool_result", "tool_use_id": "t", "content": "TOOL"}]),
-                      record(4, 3, kind="assistant", content=[{"type": "text", "text": prose(4)}])])
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(3))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\n" + prose(1), "[ASSISTANT]\n" + prose(2)]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2)])
-        self.assertNotIn("TOOL", cut["text"])
-        self.assertNotIn(prose(4), cut["text"])
-        # The cut composes with the budgeted mode.
-        page = fresh([record(number, number - 1 if number > 1 else None, "user" if number % 2 else "assistant",
-                             prose(number) if number % 2 else [{"type": "text", "text": prose(number)}])
-                      for number in range(1, 7)])
-        cut = self.reader.context(page["targetRef"], 1, 5 * 1024, "budgeted", before=uid(6))
-        self.assertEqual(cut["historyMode"], "budgeted")
-        self.assertLessEqual(cut["bytes"], 5 * 1024)
-        self.assertNotIn(prose(6), cut["text"])
-        self.assertEqual(cut["historyBoundaries"][-1]["id"], uid(5))
 
 
-class HostContextCutTests(unittest.TestCase):
-    """ClaudeFacade.context(..., before=uuid): the same cut on a host-run Manager."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.host = InertHost()
-        self.reader = ClaudeFacade(ClaudeReader([{"id": "fixture", "root": self.temp.name}]), self.host)
-        self.number = 0
-
-    def add_message(self, text):
-        self.number += 1
-        if self.number % 2:
-            self.host.user(text, uuid="u" + str(self.number))
-        else:
-            self.host.frame("assistant", [{"type": "text", "text": text}], "a" + str(self.number),
-                            message_id="p" + str(self.number))
-
-    def page(self):
-        row = self.reader.sessions()["sessions"][0]
-        main = next(scope for scope in row["scopes"] if scope["label"] == "main")
-        return self.reader.events(sessionRef=row["sessionRef"], scopeRef=main["scopeRef"])
-
-    def test_before_excludes_the_clicked_row_and_everything_newer(self):
-        for number in range(1, 7):
-            self.add_message("host-" + str(number))
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before="u3")
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nhost-1", "[ASSISTANT]\nhost-2"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], ["u1", "a2"])
-        for newer in ("host-3", "host-4", "host-5", "host-6"):
-            self.assertNotIn(newer, cut["text"])
-
-    def test_an_unknown_before_is_a_missing_409(self):
-        self.add_message("host only")
-        page = self.page()
-        with self.assertRaises(ReaderError) as error:
-            self.reader.context(page["targetRef"], 1, historyMode="whole", before="u404")
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-
-    def test_u31_p4_host_before_cut_preserved(self):
-        """P4-F: the existing host before cut over the real facade, unchanged."""
-        for number in range(1, 7):
-            self.add_message("host-" + str(number))
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before="u3")
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nhost-1", "[ASSISTANT]\nhost-2"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], ["u1", "a2"])
-        for newer in ("host-3", "host-4", "host-5", "host-6"):
-            self.assertNotIn(newer, cut["text"])
-        self.assertEqual(self.reader.context(page["targetRef"], 1, historyMode="whole",
-                                             before="u1")["text"], "")
-        with self.assertRaises(ReaderError) as error:
-            self.reader.context(page["targetRef"], 1, historyMode="whole", before="u404")
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
 
 
-class OpenCodeContextCutTests(unittest.TestCase):
-    """OpenCodeManagers.history(..., before=row_id): only the messages before the clicked row."""
-
-    def setUp(self):
-        self.temp = tempfile.mkdtemp(prefix="ra-om-")
-        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
-        self.proto = Proto()
-        self.proto.sessions[SID] = manager_session()
-        self.manager = om.OpenCodeManagers(path=pathlib.Path(self.temp) / "journal.sqlite3", client=self.proto,
-                                           clock=Clock(), workspace=om.WORKSPACE)
-        self.proto.history[SID] = [user_message("msg_1", "first question"),
-                                   assistant_message("msg_2", text_part("first answer")),
-                                   user_message("msg_3", "second question"),
-                                   assistant_message("msg_4", text_part("second answer"))]
-
-    def test_before_excludes_the_clicked_messages_and_everything_newer(self):
-        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_3", "m"))
-        self.assertEqual(text, SEPARATOR.join(["[USER]\nfirst question", "[ASSISTANT]\nfirst answer"]))
-        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2"])
-        self.assertEqual(users, 1)
-        self.assertNotIn("second question", text)
-        self.assertNotIn("second answer", text)
-
-    def test_every_row_of_a_message_matches_not_only_its_main_slot(self):
-        self.proto.history[SID][1] = assistant_message("msg_2", text_part("first answer"), text_part("more detail"))
-        for message, slots, expected in (("msg_3", ("m", "state", "r", "p0"), ["msg_1", "msg_2"]),
-                                         ("msg_2", ("m", "state", "r", "p0", "p1"), ["msg_1"])):
-            for slot in slots:
-                with self.subTest(message=message, slot=slot):
-                    text, boundaries, _ = self.manager.history(SID, "whole", 51200,
-                                                              before=row_ref(message, slot))
-                    self.assertEqual([boundary["id"] for boundary in boundaries], expected)
-
-    def test_the_oldest_message_before_is_an_empty_history(self):
-        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_1", "m"))
-        self.assertEqual((text, boundaries, users), ("", [], 0))
-
-    def test_an_unknown_before_is_a_missing_409(self):
-        with self.assertRaises(ReaderError) as error:
-            self.manager.history(SID, "whole", 51200, before=row_ref("msg_9", "m"))
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-
-    def test_u31_p4_opencode_before_cut_preserved(self):
-        """P4-F: the existing OpenCode before cut over real settled assistants, any slot of a message cutting it."""
-        self.assertTrue(all(message.get("finish") for message in self.proto.history[SID]
-                            if message["type"] == "assistant"),
-                        "the before-cut fixtures describe settled assistant messages")
-        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_3", "m"))
-        self.assertEqual(text, SEPARATOR.join(["[USER]\nfirst question", "[ASSISTANT]\nfirst answer"]))
-        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2"])
-        self.assertEqual(users, 1)
-        self.assertNotIn("second question", text)
-        self.assertNotIn("second answer", text)
-        self.assertEqual(self.manager.history(SID, "whole", 51200, before=row_ref("msg_1", "m")),
-                         ("", [], 0))
-        with self.assertRaises(ReaderError) as error:
-            self.manager.history(SID, "whole", 51200, before=row_ref("msg_9", "m"))
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-        # Any slot of a multipart message cuts that whole message, not only its main slot.
-        self.proto.history[SID][1] = assistant_message("msg_2", text_part("first answer"),
-                                                       text_part("more detail"))
-        for slot in ("m", "state", "r", "p0", "p1"):
-            with self.subTest(slot=slot):
-                _text, boundaries, _users = self.manager.history(SID, "whole", 51200,
-                                                                 before=row_ref("msg_2", slot))
-                self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1"])
-        # The cut composes with the budgeted mode.
-        text, boundaries, _users = self.manager.history(SID, "budgeted", 5120, before=row_ref("msg_4", "m"))
-        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2", "msg_3"])
-        self.assertNotIn("second answer", text)
 
 
 class FakeReader:
@@ -1963,13 +1743,9 @@ class RouteTests(unittest.TestCase):
         self.root = pathlib.Path(self.temp) / "state"
         self.voice = FakeVoice()
         self.store = ra.ReadAloudStore(self.root, config=fixed_config(), voice=self.voice, clock=Clock())
-        self.claude = FakeReader({"text": "[USER]\nold", "historyBoundaries": [{"id": "u1", "end": 11}],
-                                  "users": 1, "exclusions": [{"uuid": "a2", "reason": "control-or-metadata"}]})
-        self.managers = FakeManagers(("opencode prose", [{"id": "msg_1", "end": 14}], 1))
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.httpd.read_aloud = self.store
-        self.httpd.claude_reader = self.claude
-        self.httpd.opencode_managers = self.managers
+        self.httpd.access_verifier = verifier()
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop)
@@ -1980,10 +1756,13 @@ class RouteTests(unittest.TestCase):
         self.httpd.server_close()
         self.thread.join()
 
-    def request(self, method, path, body=None, headers=None):
+    def request(self, method, path, body=None, headers=None, door=False):
         raw = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
+        fields = {"Content-Type": "application/json", **(headers or {})}
+        if door:
+            fields.update(dan_door())
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
-        conn.request(method, path, raw, {"Content-Type": "application/json", **(headers or {})})
+        conn.request(method, path, raw, fields)
         response = conn.getresponse()
         data, status, reply = response.read(), response.status, dict(response.getheaders())
         conn.close()
@@ -1995,37 +1774,80 @@ class RouteTests(unittest.TestCase):
         return path + ("?" + urllib.parse.urlencode(query) if query else "")
 
     def test_the_claude_context_route_answers_the_cut_with_the_default_budget(self):
+        uuid = "9b8c7d60-1111-4222-8333-444455556666"
+        path = pathlib.Path(self.temp) / "claude.jsonl"
+        rows = [
+            {"type": "user", "uuid": "u-1", "parentUuid": None, "sessionId": uuid,
+             "timestamp": "2026-12-15T09:00:00Z", "version": "2.1.300",
+             "message": {"role": "user", "content": "hello"}},
+            {"type": "assistant", "uuid": "a-1", "parentUuid": "u-1", "sessionId": uuid,
+             "timestamp": "2026-12-15T09:00:01Z", "version": "2.1.300",
+             "message": {"id": "msg_1", "role": "assistant", "model": "claude-x",
+                         "content": [{"type": "text", "text": "hi"}]}},
+            {"type": "user", "uuid": "u-2", "parentUuid": "a-1", "sessionId": uuid,
+             "timestamp": "2026-12-15T09:00:02Z", "version": "2.1.300",
+             "message": {"role": "user", "content": "later question"}},
+        ]
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        sid = "cc-" + uuid
+        room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
+                                 "transcript_path": str(path), "close_requested_at": None}})
+        self.httpd.room = room
         code, headers, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "claude", "targetRef": "target-1", "before": "u9"}))
+            "backend": "claude", "targetRef": sid, "before": "u-2"}))
         self.assertEqual(code, 200, data)
-        self.assertEqual(self.claude.calls, [("target-1", 0, 51200, "whole", "u9")])
         self.assertEqual((data["backend"], data["source"], data["status"]), ("read-aloud", "claude", "stored"))
-        self.assertEqual(data["text"], "[USER]\nold")
-        self.assertEqual(data["historyBoundaries"], [{"id": "u1", "end": 11}])
-        self.assertEqual((data["turns"], data["users"], data["excluded"]), (1, 1, 1))
-        self.assertEqual(data["bytes"], len("[USER]\nold".encode()))
+        self.assertEqual(data["text"], "[USER]\nhello\n\n---\n\n[ASSISTANT]\nhi")
+        self.assertEqual((data["turns"], data["users"], data["excluded"]), (2, 1, 0))
         self.assertEqual(data["historyMode"], "whole")
+        self.assertEqual(data["bytes"], len(data["text"].encode("utf-8")))
+        self.assertEqual([entry["id"] for entry in data["historyBoundaries"]], ["u-1", "msg_1"])
         self.assertIsInstance(data["readAt"], int)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertNotIn("Access-Control-Allow-Origin", headers)
+        self.assertIn(("session", sid), room.calls)
 
     def test_the_opencode_context_route_answers_the_cut_and_its_budget(self):
+        sid, before = "ses_manager0001", "msg_2_m"
+        events = {
+            "schemaVersion": 1, "backend": "opencode", "copy": "live", "fileEpoch": "epoch-1",
+            "events": [
+                {"seq": 0, "uuid": "msg_1_m", "kind": "user", "partial": False, "text": "opencode prose",
+                 "star": {"key": "item:opencode:ses_manager0001@msg_1_m"}},
+                {"seq": 1, "uuid": before, "kind": "user", "partial": False, "text": "later question",
+                 "star": {"key": "item:opencode:ses_manager0001@" + before}},
+            ],
+            "hasMore": False, "nextCursor": None, "status": "complete",
+        }
+        calls = []
+
+        class ConversationDouble:
+            def events(self, *, id, fileEpoch=None, cursor=None, fromSeq=None):
+                calls.append((id, fileEpoch, cursor, fromSeq))
+                return dict(events)
+
+        self.httpd.opencode_conversation = ConversationDouble()
+        self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "opencode", "engine_session_id": sid,
+                                            "close_requested_at": None}})
         code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "opencode", "id": "ses_manager0001", "before": "msg_2_m",
+            "backend": "opencode", "id": sid, "before": before,
             "historyMode": "budgeted", "budgetBytes": "8192"}))
         self.assertEqual(code, 200, data)
-        self.assertEqual(self.managers.calls, [("ses_manager0001", "budgeted", 8192, "msg_2_m")])
+        self.assertEqual(calls, [(sid, None, None, 0), (sid, None, None, 0)])
         self.assertEqual((data["source"], data["historyMode"], data["excluded"]), ("opencode", "budgeted", 0))
-        self.assertEqual(data["text"], "opencode prose")
+        self.assertEqual(data["text"], "[USER]\nopencode prose")
+        self.assertEqual((data["turns"], data["users"]), (1, 1))
 
     def test_the_context_route_refuses_an_incomplete_or_unknown_cut(self):
-        cases = [{"backend": "claude", "targetRef": "t"},
+        uuid = "9b8c7d60-1111-4222-8333-444455556666"
+        sid = "cc-" + uuid
+        self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
+                                            "transcript_path": str(pathlib.Path(self.temp) / "none.jsonl"),
+                                            "close_requested_at": None}})
+        cases = [{"backend": "claude", "targetRef": sid},
                  {"backend": "opencode", "id": "ses_1"},
-                 {"backend": "claude", "targetRef": "t", "before": "u1", "historyMode": "recent"},
-                 {"backend": "claude", "targetRef": "t", "before": "u1", "budgetBytes": "lots"},
-                 {"backend": "claude", "targetRef": "t", "before": "u1", "extra": "x"},
-                 {"targetRef": "t", "before": "u1"},
-                 {"backend": "chatgpt", "targetRef": "t", "before": "u1"},
+                 {"backend": "claude", "targetRef": sid, "before": "u1", "historyMode": "recent"},
+                 {"backend": "claude", "targetRef": sid, "before": "u1", "budgetBytes": "lots"},
                  {"backend": "claude", "before": "u1"}]
         for query in cases:
             with self.subTest(query=query):
@@ -2033,23 +1855,52 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
         code, _, data = self.request("GET", "/api/read-aloud/context?backend=claude&backend=opencode&before=u1")
         self.assertEqual((code, data["status"]), (400, "schema"), data)
-        self.assertEqual((self.claude.calls, self.managers.calls), ([], []))
 
-    def test_the_context_route_reports_the_readers_missing_409(self):
-        self.claude.error = ReaderError(409, "missing", "that message is not on this conversation's main path")
+    def test_the_context_route_refuses_unknown_backend_or_extra_query_fields(self):
+        uuid = "9b8c7d60-1111-4222-8333-444455556666"
+        sid = "cc-" + uuid
+        path = pathlib.Path(self.temp) / "claude.jsonl"
+        path.write_text(json.dumps({
+            "type": "user", "uuid": "u-1", "parentUuid": None, "sessionId": uuid,
+            "timestamp": "2026-12-15T09:00:00Z", "version": "2.1.300",
+            "message": {"role": "user", "content": "hello"}}) + "\n", encoding="utf-8")
+        self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
+                                            "transcript_path": str(path), "close_requested_at": None}})
+        for query in ({"backend": "claude", "targetRef": sid, "before": "u-1", "extra": "x"},
+                      {"targetRef": sid, "before": "u-1"},
+                      {"backend": "chatgpt", "targetRef": sid, "before": "u-1"}):
+            with self.subTest(query=query):
+                code, _, data = self.request("GET", self.url("/api/read-aloud/context", query))
+                self.assertEqual((code, data["status"]), (400, "schema"), data)
+
+    def test_the_context_route_reports_a_missing_message_as_not_found(self):
+        uuid = "9b8c7d60-1111-4222-8333-444455556666"
+        sid = "cc-" + uuid
+        path = pathlib.Path(self.temp) / "claude.jsonl"
+        path.write_text(json.dumps({
+            "type": "user", "uuid": "u-1", "parentUuid": None, "sessionId": uuid,
+            "timestamp": "2026-12-15T09:00:00Z", "version": "2.1.300",
+            "message": {"role": "user", "content": "hello"}}) + "\n", encoding="utf-8")
+        self.httpd.room = RoomDouble({sid: {"id": sid, "engine": "claude", "engine_session_id": uuid,
+                                            "transcript_path": str(path), "close_requested_at": None}})
         code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "claude", "targetRef": "t", "before": "u9"}))
-        self.assertEqual((code, data["status"]), (409, "missing"))
-        self.assertIn("main path", data["error"])
-        self.managers.error = ReaderError(409, "missing", "that message is not in this OpenCode conversation")
+            "backend": "claude", "targetRef": sid, "before": "u-missing"}))
+        self.assertEqual((code, data["status"]), (404, "not_found"))
+
+        osid = "ses_manager0001"
+        self.httpd.opencode_conversation = type("ConversationDouble", (), {"events": lambda self, **_kw: {
+            "schemaVersion": 1, "backend": "opencode", "copy": "live", "fileEpoch": "epoch-1", "events": [],
+            "hasMore": False, "nextCursor": None, "status": "complete"}})()
+        self.httpd.room = RoomDouble({osid: {"id": osid, "engine": "opencode", "engine_session_id": osid,
+                                             "close_requested_at": None}})
         code, _, data = self.request("GET", self.url("/api/read-aloud/context", {
-            "backend": "opencode", "id": "ses_1", "before": "msg_9_m"}))
-        self.assertEqual((code, data["status"]), (409, "missing"))
+            "backend": "opencode", "id": osid, "before": "msg_9_m"}))
+        self.assertEqual((code, data["status"]), (404, "not_found"))
 
     def test_the_item_route_saves_then_finds_the_same_result(self):
         payload = {"schemaVersion": 1, "key": dict(KEY), "sourceHash": SOURCE_HASH, "text": TEXT,
                    "meta": {"provider": "anthropic"}}
-        code, _, data = self.request("POST", "/api/read-aloud/item", payload)
+        code, _, data = self.request("POST", "/api/read-aloud/item", payload, door=True)
         self.assertEqual(code, 200, data)
         self.assertIs(data["found"], True)
         ident = data["id"]
@@ -2075,26 +1926,26 @@ class RouteTests(unittest.TestCase):
                    "extra": 1}, "unknown field")]
         for body, label in cases:
             with self.subTest(label=label):
-                code, _, data = self.request("POST", "/api/read-aloud/item", body)
+                code, _, data = self.request("POST", "/api/read-aloud/item", body, door=True)
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
         self.assertFalse((self.root / "items").exists())
 
     def test_the_item_route_takes_a_long_rewrite_pass_by_pass(self):
         base = {"schemaVersion": 1, "key": dict(KEY), "sourceHash": SOURCE_HASH}
         code, _, data = self.request("POST", "/api/read-aloud/item",
-                                     {**base, "text": PARAGRAPHS[0], "run": "run-route1", "segment": 0, "done": False})
+                                     {**base, "text": PARAGRAPHS[0], "run": "run-route1", "segment": 0, "done": False}, door=True)
         self.assertEqual(code, 200, data)
         self.assertIs(data["item"]["complete"], False)
         self.assertIs(self.request("GET", self.url("/api/read-aloud/item", dict(KEY)))[2]["item"]["complete"], False)
         code, _, data = self.request("POST", "/api/read-aloud/item", {**base, "text": PARAGRAPHS[1], "run": "run-route1",
-                                                                      "segment": 1, "done": True, "meta": {"passes": 2}})
+                                                                      "segment": 1, "done": True, "meta": {"passes": 2}}, door=True)
         self.assertEqual(code, 200, data)
         self.assertEqual((data["item"]["complete"], len(data["item"]["chunks"]), data["item"]["meta"]), (True, 2, {"passes": 2}))
         code, _, data = self.request("POST", "/api/read-aloud/item",
-                                     {**base, "text": PARAGRAPHS[2], "run": "run-other", "segment": 1, "done": True})
+                                     {**base, "text": PARAGRAPHS[2], "run": "run-other", "segment": 1, "done": True}, door=True)
         self.assertEqual((code, data["status"]), (409, "replaced"))
         code, _, data = self.request("POST", "/api/read-aloud/item",
-                                     {**base, "text": TEXT, "run": "run-route1", "segment": "1", "done": True})
+                                     {**base, "text": TEXT, "run": "run-route1", "segment": "1", "done": True}, door=True)
         self.assertEqual((code, data["status"]), (400, "schema"))
 
     def test_the_item_get_needs_exactly_the_four_key_fields(self):
@@ -2107,7 +1958,7 @@ class RouteTests(unittest.TestCase):
     def test_the_audio_route_answers_mp3_bytes_with_the_cache_and_length_headers(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
         body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
-        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual(code, 200)
         self.assertEqual(data, PAYLOAD)
         self.assertEqual(headers["Content-Type"], "audio/mpeg")
@@ -2115,7 +1966,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(headers["X-Read-Aloud-Cached"], "0")
         self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(PAYLOAD), "mp3_44100_128")))
-        again = self.request("POST", "/api/read-aloud/audio", body)
+        again = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual((again[0], again[1]["X-Read-Aloud-Cached"], again[2]), (200, "1", PAYLOAD))
         self.assertEqual(len(self.voice.calls), 1)
 
@@ -2123,11 +1974,11 @@ class RouteTests(unittest.TestCase):
         key = {"backend": "view", "conversation": "doc-" + "a" * 16, "message": "sec-" + "b" * 24, "part": "text"}
         body = {"schemaVersion": 1, "key": key, "sourceHash": SOURCE_HASH, "run": "route-delta"}
         first = self.request("POST", "/api/read-aloud/item", {**body, "text": "First.", "segment": 0,
-                                                            "done": False, "since": 0})
+                                                            "done": False, "since": 0}, door=True)
         self.assertEqual(first[0], 200, first[2])
         self.assertNotIn("text", first[2]["item"])
         later = self.request("POST", "/api/read-aloud/item", {**body, "text": "Second.", "segment": 1,
-                                                            "done": True, "since": 1})
+                                                            "done": True, "since": 1}, door=True)
         self.assertEqual(later[0], 200, later[2])
         self.assertEqual([c["text"] for c in later[2]["item"]["chunks"]], ["Second."])
         code, _, data = self.request("GET", self.url("/api/read-aloud/item", {**key, "since": 2}))
@@ -2137,24 +1988,25 @@ class RouteTests(unittest.TestCase):
         for since in ("-1", "1.1", "bad", ""):
             self.assertEqual(self.request("GET", self.url("/api/read-aloud/item", {**key, "since": since}))[0], 400)
         for since in (-1, True, "1"):
-            self.assertEqual(self.request("POST", "/api/read-aloud/item", {**body, "text": "Not saved.", "since": since})[0], 400)
+            self.assertEqual(self.request("POST", "/api/read-aloud/item", {**body, "text": "Not saved.", "since": since}, door=True)[0], 400)
 
     def test_cue_route_returns_the_audio_envelope_and_uses_the_same_origin_and_restart_rules(self):
         body = {"schemaVersion": 1, "text": "Today, 4:35 PM."}
-        code, headers, data = self.request("POST", "/api/read-aloud/cue", body)
+        code, headers, data = self.request("POST", "/api/read-aloud/cue", body, door=True)
         self.assertEqual((code, data, headers["Content-Type"], headers["X-Read-Aloud-Cached"]),
                          (200, PAYLOAD, "audio/mpeg", "0"))
         self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(PAYLOAD), "mp3_44100_128")))
-        self.assertEqual(self.request("POST", "/api/read-aloud/cue", body)[1]["X-Read-Aloud-Cached"], "1")
+        self.assertEqual(self.request("POST", "/api/read-aloud/cue", body, door=True)[1]["X-Read-Aloud-Cached"], "1")
         self.assertEqual(len(self.voice.calls), 1)
         self.assertIn("/api/read-aloud/cue", server.MUTATION_PATHS)
         for bad in ({"schemaVersion": 1}, {**body, "extra": True}, {**body, "text": "a" * 241},
                     {**body, "text": ""}, {**body, "text": 2}):
-            self.assertEqual(self.request("POST", "/api/read-aloud/cue", bad)[0], 400)
+            self.assertEqual(self.request("POST", "/api/read-aloud/cue", bad, door=True)[0], 400)
         self.assertEqual(self.request("GET", "/api/read-aloud/cue")[0], 405)
-        self.assertEqual(self.request("POST", "/api/read-aloud/cue?x=1", body)[0], 403)
-        for headers in ({"Content-Type": "text/plain"}, {"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
-            self.assertEqual(self.request("POST", "/api/read-aloud/cue", body, headers=headers)[0], 403)
+        self.assertEqual(self.request("POST", "/api/read-aloud/cue?x=1", body, door=True)[0], 403)
+        self.assertEqual(self.request("POST", "/api/read-aloud/cue", body, headers={"Content-Type": "text/plain"}, door=True)[0], 403)
+        status, _, reply = self.request("POST", "/api/read-aloud/cue", body)
+        self.assertEqual((status, reply["status"]), (403, "dan_door_required"))
 
     def test_the_audio_route_reports_a_missing_item_a_bad_chunk_and_bad_fields(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
@@ -2165,7 +2017,7 @@ class RouteTests(unittest.TestCase):
                  ({"schemaVersion": 1, "id": saved["id"], "chunk": "0"}, 400, "schema")]
         for body, expected, status in cases:
             with self.subTest(body=body):
-                code, _, data = self.request("POST", "/api/read-aloud/audio", body)
+                code, _, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
                 self.assertEqual((code, data["status"]), (expected, status), data)
         self.assertEqual(self.voice.calls, [])
 
@@ -2175,7 +2027,7 @@ class RouteTests(unittest.TestCase):
         saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
         self.httpd.read_aloud = store
         code, _, data = self.request("POST", "/api/read-aloud/audio",
-                                     {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+                                     {"schemaVersion": 1, "id": saved["id"], "chunk": 0}, door=True)
         self.assertEqual((code, data["status"]), (503, "not-configured"))
         self.assertIn("ElevenLabs is not set up", data["error"])
         self.assertNotIn("offline-fixture-not-a-key", json.dumps(data))
@@ -2187,60 +2039,64 @@ class RouteTests(unittest.TestCase):
                                                               root / "read-aloud.json", root / "catalog.json")
         code, _, data = self.request("GET", "/api/read-aloud/settings")
         self.assertEqual((code, data["key"]["set"], data["voiceId"]), (200, False, RA_DEFAULTS["voice_id"]))
-        code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "apiKey": SECRET})
+        code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "apiKey": SECRET}, door=True)
         self.assertEqual((code, data["key"]["masked"]), (200, "…WXYZ"))
         self.assertNotIn(SECRET, json.dumps(data))
-        code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "rewriteThinking": "xhigh"})
+        code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "rewriteThinking": "xhigh"}, door=True)
         self.assertEqual((code, data["rewrite"]["thinking"]), (200, "xhigh"))
         self.assertEqual(account.calls, [])
-        code, _, data = self.request("POST", "/api/read-aloud/settings/catalog", {"schemaVersion": 1})
+        code, _, data = self.request("POST", "/api/read-aloud/settings/catalog", {"schemaVersion": 1}, door=True)
         self.assertEqual((code, [v["id"] for v in data["voices"]]), (200, ["v-a"]))
-        code, _, data = self.request("POST", "/api/read-aloud/settings/test", {"schemaVersion": 1})
+        code, _, data = self.request("POST", "/api/read-aloud/settings/test", {"schemaVersion": 1}, door=True)
         self.assertEqual((code, data["ok"]), (200, True))
-        self.assertEqual(self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1})[0], 400)
-        self.assertEqual(self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "api_key": "x"})[0], 400)
-        self.assertEqual(self.request("POST", "/api/read-aloud/settings/test", {"schemaVersion": 1, "x": 1})[0], 400)
+        self.assertEqual(self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1}, door=True)[0], 400)
+        self.assertEqual(self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "api_key": "x"}, door=True)[0], 400)
+        self.assertEqual(self.request("POST", "/api/read-aloud/settings/test", {"schemaVersion": 1, "x": 1}, door=True)[0], 400)
         self.assertEqual(self.request("GET", "/api/read-aloud/settings?x=1")[0], 400)
-        self.assertEqual(self.request("DELETE", "/api/read-aloud/settings")[0], 405)
+        self.assertEqual(self.request("DELETE", "/api/read-aloud/settings", door=True)[0], 405)
+        status, _, reply = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1})
+        self.assertEqual((status, reply["status"]), (403, "dan_door_required"))
 
     def test_read_aloud_routes_are_same_origin_only(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
         body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
-        for path in ("/api/read-aloud/audio", "/api/read-aloud/context", "/api/read-aloud/item"):
+        for path in ("/api/read-aloud/audio", "/api/read-aloud/context", "/api/read-aloud/item", "/api/read-aloud/settings"):
             with self.subTest(method="OPTIONS", path=path):
                 code, _, data = self.request("OPTIONS", path)
-                self.assertEqual((code, data["status"]), (403, "origin"), data)
-        for headers in ({"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"},
-                        {"Origin": "https://evil.example"}):
-            with self.subTest(headers=headers):
-                code, _, data = self.request("GET", self.url("/api/read-aloud/item", dict(KEY)), headers=headers)
-                self.assertEqual((code, data["status"]), (403, "origin"), data)
-                code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers=headers)
-                self.assertEqual((code, data["status"]), (403, "origin"), data)
-        self.assertEqual(self.voice.calls, [])
-        code = self.request("GET", self.url("/api/read-aloud/item", dict(KEY)),
-                            headers={"Sec-Fetch-Site": "same-origin"})[0]
+                self.assertEqual((code, data["status"]), (403, "preflight_not_admitted"), data)
+        # Loopback alone cannot write Class A/C read-aloud routes; a verified Dan door is required.
+        status, _, reply = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((status, reply["status"]), (403, "dan_door_required"))
+        status, _, reply = self.request("POST", "/api/read-aloud/item", {"schemaVersion": 1})
+        self.assertEqual((status, reply["status"]), (403, "dan_door_required"))
+        status, _, reply = self.request("POST", "/api/read-aloud/cue", {"schemaVersion": 1, "text": "hi"})
+        self.assertEqual((status, reply["status"]), (403, "dan_door_required"))
+        self.assertEqual(self.request("GET", self.url("/api/read-aloud/item", dict(KEY)))[0], 200)
+        # Neither Origin nor Sec-Fetch-Site grants or denies an identity; the verified door decides.
+        code = self.request("POST", "/api/read-aloud/audio", body,
+                            headers={"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, door=True)[0]
         self.assertEqual(code, 200)
+        self.assertEqual(len(self.voice.calls), 1)
 
     def test_a_post_carrying_a_query_string_or_a_non_json_type_is_refused(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
         body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
-        code, _, data = self.request("POST", "/api/read-aloud/audio?x=1", body)
+        code, _, data = self.request("POST", "/api/read-aloud/audio?x=1", body, door=True)
         self.assertEqual((code, data["status"]), (403, "origin"), data)
         code, _, data = self.request("POST", "/api/read-aloud/audio", body,
-                                     headers={"Content-Type": "text/plain"})
+                                     headers={"Content-Type": "text/plain"}, door=True)
         self.assertEqual((code, data["status"]), (403, "origin"), data)
         self.assertEqual(self.voice.calls, [])
 
     def test_an_unknown_read_aloud_path_is_404_and_a_get_on_a_post_route_is_405(self):
         self.assertEqual(self.request("GET", "/api/read-aloud/other")[0], 404)
         self.assertEqual(self.request("GET", "/api/read-aloud/audio")[0], 405)
-        self.assertEqual(self.request("DELETE", "/api/read-aloud/item")[0], 405)
+        self.assertEqual(self.request("DELETE", "/api/read-aloud/item", door=True)[0], 405)
 
     def test_u58_w2_route_pinned_audio_is_fresh_then_cached_with_the_usual_headers(self):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
         body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation_of(saved)}
-        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual(code, 200)
         self.assertEqual(data, PAYLOAD)
         self.assertEqual(headers["Content-Type"], "audio/mpeg")
@@ -2248,10 +2104,10 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(headers["X-Read-Aloud-Cached"], "0")
         self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(PAYLOAD), "mp3_44100_128")))
-        again = self.request("POST", "/api/read-aloud/audio", body)
+        again = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual((again[0], again[1]["X-Read-Aloud-Cached"], again[2]), (200, "1", PAYLOAD))
         legacy = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
-        unpinned = self.request("POST", "/api/read-aloud/audio", legacy)
+        unpinned = self.request("POST", "/api/read-aloud/audio", legacy, door=True)
         self.assertEqual((unpinned[0], unpinned[1]["X-Read-Aloud-Cached"], unpinned[2]), (200, "1", PAYLOAD))
         self.assertEqual(len(self.voice.calls), 1)
 
@@ -2259,28 +2115,28 @@ class RouteTests(unittest.TestCase):
         saved = self.store.save(dict(KEY), SOURCE_HASH, TEXT)
         generation = generation_of(saved)
         body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation}
-        first = self.request("POST", "/api/read-aloud/audio", body)
+        first = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual((first[0], first[2]), (200, PAYLOAD))
         self.voice.payload = REPLACEMENT_PAYLOAD
         replaced = self.store.save(dict(KEY), SOURCE_HASH, "The replacement generation says entirely different words.")
         self.assertEqual(replaced["item"]["sourceHash"], generation["sourceHash"])
         self.assertNotEqual(replaced["item"]["createdAt"], generation["createdAt"])
         # Uncached replacement: the old captured generation gets 409, never replacement audio.
-        code, _, data = self.request("POST", "/api/read-aloud/audio", body)
+        code, _, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertIsInstance(data, dict)
         self.assertEqual((code, data["status"]), (409, "replaced"))
         self.assertNotEqual(data, REPLACEMENT_PAYLOAD)
         self.assertEqual(len(self.voice.calls), 1, "the old pin never pays for replacement synthesis")
         # The replacement's own generation request succeeds with its bytes.
         current_body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation_of(replaced)}
-        code, headers, data = self.request("POST", "/api/read-aloud/audio", current_body)
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", current_body, door=True)
         self.assertEqual((code, headers["X-Read-Aloud-Cached"], data), (200, "0", REPLACEMENT_PAYLOAD))
         # Cached replacement: the old captured generation still gets 409, not the new MP3.
-        code, _, data = self.request("POST", "/api/read-aloud/audio", body)
+        code, _, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertIsInstance(data, dict)
         self.assertEqual((code, data["status"]), (409, "replaced"))
         self.assertEqual(len(self.voice.calls), 2)
-        legacy = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+        legacy = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0}, door=True)
         self.assertEqual((legacy[0], legacy[1]["X-Read-Aloud-Cached"], legacy[2]), (200, "1", REPLACEMENT_PAYLOAD))
         self.assertEqual(len(self.voice.calls), 2)
 
@@ -2295,7 +2151,7 @@ class RouteTests(unittest.TestCase):
 
         def fetch():
             try:
-                replies.append(self.request("POST", "/api/read-aloud/audio", body))
+                replies.append(self.request("POST", "/api/read-aloud/audio", body, door=True))
             except BaseException as exc:  # noqa: BLE001 - asserted below
                 replies.append(exc)
 
@@ -2326,7 +2182,7 @@ class RouteTests(unittest.TestCase):
         replacement = self.store.save(dict(KEY), SOURCE_HASH, "Already cached replacement words.")
         self.store.audio(replacement["id"], 0)
         code, _, data = self.request("POST", "/api/read-aloud/audio", {
-            "schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation})
+            "schemaVersion": 1, "id": saved["id"], "chunk": 0, "generation": generation}, door=True)
         self.assertIsInstance(data, dict, "cached replacement bytes are not an old-generation success")
         self.assertEqual((code, data["status"]), (409, "replaced"))
         self.assertEqual(len(self.voice.calls), 1)
@@ -2344,19 +2200,16 @@ class RouteTests(unittest.TestCase):
                            {"createdAt": generation["createdAt"], "sourceHash": 7}]
         for pinned in bad_generations:
             with self.subTest(generation=pinned):
-                code, _, data = self.request("POST", "/api/read-aloud/audio", {**body, "generation": pinned})
+                code, _, data = self.request("POST", "/api/read-aloud/audio", {**body, "generation": pinned}, door=True)
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
         self.assertEqual(self.voice.calls, [])
-        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual((code, data, headers["X-Read-Aloud-Cached"]), (200, PAYLOAD, "0"))
-        for headers in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"},
-                        {"Sec-Fetch-Site": "same-site"}):
-            with self.subTest(headers=headers):
-                code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers=headers)
-                self.assertEqual((code, data["status"]), (403, "origin"), data)
-        code, _, data = self.request("POST", "/api/read-aloud/audio?x=1", body)
+        status, _, reply = self.request("POST", "/api/read-aloud/audio", body)
+        self.assertEqual((status, reply["status"]), (403, "dan_door_required"))
+        code, _, data = self.request("POST", "/api/read-aloud/audio?x=1", body, door=True)
         self.assertEqual((code, data["status"]), (403, "origin"), data)
-        code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers={"Content-Type": "text/plain"})
+        code, _, data = self.request("POST", "/api/read-aloud/audio", body, headers={"Content-Type": "text/plain"}, door=True)
         self.assertEqual((code, data["status"]), (403, "origin"), data)
         self.assertEqual(len(self.voice.calls), 1)
 
@@ -2367,26 +2220,26 @@ class RouteTests(unittest.TestCase):
         self.httpd.read_aloud = store
         saved = store.save(dict(KEY), SOURCE_HASH, TEXT)
         body = {"schemaVersion": 1, "id": saved["id"], "chunk": 0, "voiceId": "voice-other"}
-        code, headers, data = self.request("POST", "/api/read-aloud/audio", body)
+        code, headers, data = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual((code, data, headers["X-Read-Aloud-Cached"]), (200, b"voice-other|" + PAYLOAD, "0"))
         self.assertEqual(headers["X-Read-Aloud-Seconds"], str(ra.mp3_seconds(len(b"voice-other|" + PAYLOAD),
                                                                               "mp3_44100_128")))
-        again = self.request("POST", "/api/read-aloud/audio", body)
+        again = self.request("POST", "/api/read-aloud/audio", body, door=True)
         self.assertEqual((again[0], again[1]["X-Read-Aloud-Cached"], again[2]), (200, "1", b"voice-other|" + PAYLOAD))
-        legacy = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+        legacy = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0}, door=True)
         self.assertEqual((legacy[0], legacy[1]["X-Read-Aloud-Cached"], legacy[2]),
                          (200, "0", b"voice-fixture|" + PAYLOAD))
         self.assertEqual(len(voice.calls), 2)
         found = self.request("GET", self.url("/api/read-aloud/item", dict(KEY)))[2]["item"]
         self.assertEqual((found["voice"]["voiceId"], found["text"]), ("voice-fixture", TEXT))
-        replay = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0})
+        replay = self.request("POST", "/api/read-aloud/audio", {"schemaVersion": 1, "id": saved["id"], "chunk": 0}, door=True)
         self.assertEqual((replay[0], replay[1]["X-Read-Aloud-Cached"], replay[2]), (200, "1", b"voice-fixture|" + PAYLOAD))
         self.assertEqual(len(voice.calls), 2)
         pinned = {"schemaVersion": 1, "id": saved["id"], "chunk": 1, "voiceId": "voice-other",
                   "generation": generation_of(saved)}
-        self.assertEqual(self.request("POST", "/api/read-aloud/audio", pinned)[0], 200)
+        self.assertEqual(self.request("POST", "/api/read-aloud/audio", pinned, door=True)[0], 200)
         store.save(dict(KEY), SOURCE_HASH, "Replacement words.")
-        code, _, data = self.request("POST", "/api/read-aloud/audio", pinned)
+        code, _, data = self.request("POST", "/api/read-aloud/audio", pinned, door=True)
         self.assertIsInstance(data, dict)
         self.assertEqual((code, data["status"]), (409, "replaced"), "a pinned switch still refuses a replaced generation")
 
@@ -2398,11 +2251,11 @@ class RouteTests(unittest.TestCase):
         base = {"schemaVersion": 1, "id": saved["id"], "chunk": 0}
         for bad in ("", "bad voice", "../x", "a" * 65, 3, True, None, ["voice"], {"id": "voice"}):
             with self.subTest(voiceId=bad):
-                code, _, data = self.request("POST", "/api/read-aloud/audio", {**base, "voiceId": bad})
+                code, _, data = self.request("POST", "/api/read-aloud/audio", {**base, "voiceId": bad}, door=True)
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
         for extra in ({"voice": "voice-other"}, {"generation": [], "voiceId": "voice-other"}):
             with self.subTest(extra=extra):
-                code, _, data = self.request("POST", "/api/read-aloud/audio", {**base, **extra})
+                code, _, data = self.request("POST", "/api/read-aloud/audio", {**base, **extra}, door=True)
                 self.assertEqual((code, data["status"]), (400, "schema"), data)
         self.assertEqual(voice.calls, [])
 

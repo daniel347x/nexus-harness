@@ -1,0 +1,26 @@
+[Unit]
+Description=Boom synchronous step: dead-owner reconciliation, awaited workers, and retention (opencode-companion oc.sh boom step)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
+
+[Service]
+# Unit 8 O3 Boom timer job (job:oc-boom, acts 1, 2, 7; U8-P1, U8-P14; Authority: Dan [ap:ERSQ0A]):
+# runs oc.sh boom step synchronously (I-9 dead-owner reconciliation, awaited non-detached view_run workers,
+# detail retention from config/boom.json, I-9 waiter/blob retention, inline reclaim); KillMode=control-group
+# ends any surviving child on unit stop or hung-run kill, and ExecStopPost= reports non-success stops to role:primary.
+Type=oneshot
+User=@USER@
+Group=@USER@
+KillMode=control-group
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" boom step
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# 478 ready Boom runs; 4 excluded as not healthy execution (b046994f 152755.7 s, a5e3e0c1 53834.0 s, 5a6b80cd 50068.4 s, 576b7be1 41583.7 s: waiting, not running; Desk D-782); longest healthy 10769.9 s (run 01715cc3, 2026-12-05 00:58 UTC); twice that, 21540 s > 3600 s floor; U8-P14
+TimeoutStartSec=21540
+TimeoutStopSec=21540
+Nice=10
+ProtectSystem=full

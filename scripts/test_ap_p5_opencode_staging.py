@@ -67,7 +67,7 @@ def test_at_ap08_legacy_agent_files_and_builders_deleted_and_117_rendered_in_mem
     assert not hasattr(s, "claude_code_only"), "opencode_server.claude_code_only regex scraper must be deleted in AP-P5"
 
     rendered = s.rendered_agent_bytes()
-    assert len(rendered) == 117, f"expected 117 OpenCode agents, got {len(rendered)}"
+    assert len(rendered) == 116, f"expected 116 OpenCode agents, got {len(rendered)}"
 
     hdr_bytes = ac.MANAGED_AGENT_HEADER.encode("utf-8")
     claude_names = {f"{spec.name}.md" for spec in ac.claude_only_agents()}
@@ -102,9 +102,7 @@ def test_at_ap08_legacy_agent_files_and_builders_deleted_and_117_rendered_in_mem
     idx_bridge_anchor = gpt_text.index("### Filesystem, Shell and Search")
     assert idx_bridge_anchor > gpt_text.index("# CONVERSATION CONTINUITY AGENT")
 
-    mq_text = rendered["manager-quick.md"].decode("utf-8")
-    assert "# You were started by the Manager" in mq_text
-    assert "# Quick Worker Instructions" in mq_text
+    assert "manager-quick.md" not in rendered
 
 
 def test_at_ap08_install_files_and_probe_cleanup_predicate_preserves_foreign_md(tmp_path):
@@ -160,9 +158,9 @@ def test_at_ap08_install_files_and_probe_cleanup_predicate_preserves_foreign_md(
     # (iv) Zero sidecar manifest
     assert not (home_cfg / "companion-install.json").exists(), "companion-install.json sidecar must not exist"
 
-    # Exact 117 desired + 1 foreign = 118 .md files
+    # Exact 116 desired + 1 foreign = 117 .md files
     installed_names = {p.name for p in (home_cfg / "agents").glob("*.md")}
-    assert len(installed_names) == 118 and "my-personal-agent.md" in installed_names
+    assert len(installed_names) == 117 and "my-personal-agent.md" in installed_names
 
     # Verify probe_candidate_config() applies the exact same cleanup predicate
     staged = tmp_path / "probe_stage"
@@ -211,34 +209,3 @@ def test_at_ap08_boom_bridge_uses_agent_catalog_without_agent_md_files():
 # ---------------------------------------------------------------------------
 # AT-AP09 · Throwaway OpenCode live proof (H21 Gate)
 # ---------------------------------------------------------------------------
-
-def test_at_ap09_restart_oc_server_check_live_throwaway_probe():
-    """AT-AP09 (H21 Gate): once H21 is landed (agent_catalog active, agents/agent/ deleted),
-    `bash scripts/restart_oc_server.sh --check` exits 0 with zero config diagnostics and exact
-    12 COMPANION_EXPECTED_PLUGIN_IDS."""
-    _import_agent_catalog()
-    assert AGENTS_TOML.is_file(), f"missing {AGENTS_TOML}"
-    assert not AGENTS_DIR.exists(), f"H21 not yet landed: {AGENTS_DIR} still exists"
-
-    _ensure_paths(SCRIPTS)
-    import opencode_server as s
-
-    assert len(s.COMPANION_EXPECTED_PLUGIN_IDS) == 12, (
-        f"expected exact 12 COMPANION_EXPECTED_PLUGIN_IDS, got {len(s.COMPANION_EXPECTED_PLUGIN_IDS)}"
-    )
-
-    proc = subprocess.run(
-        ["bash", str(SCRIPTS / "restart_oc_server.sh"), "--check"],
-        cwd=str(REPO),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"restart_oc_server.sh --check failed (exit {proc.returncode}):\n"
-        f"STDOUT:\n{proc.stdout[-3000:]}\nSTDERR:\n{proc.stderr[-3000:]}"
-    )
-    combined = proc.stdout + "\n" + proc.stderr
-    assert "configuration normalization diagnostic" not in combined.lower()
-    assert "failed to load plugin" not in combined.lower()

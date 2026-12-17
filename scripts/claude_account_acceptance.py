@@ -60,8 +60,12 @@ SYNTHETIC_PRIVATE = ("backups", "cache", "telemetry", "statsig")
 
 
 def _launch_account(label, config_dir, identity):
-    return {"label": label, "config_dir": str(config_dir) if config_dir else None,
-            "identity": identity, "epoch": 0}
+    return {
+        "label": label,
+        "config_dir": accounts.DEFAULT_CONFIG_DIR_TOKEN if not config_dir else str(config_dir),
+        "identity": identity,
+        "scope": f"acct-{label}/org-{label}",
+    }
 
 
 def _build(run_dir, cwd, account, role):
@@ -240,7 +244,7 @@ def run_live(label):
     except (ValueError, OSError, RuntimeError) as error:
         return None, f'cannot resolve the enrolled {label} account: {error}'
     config_dir = second.get('config_dir')
-    if not config_dir:
+    if accounts.is_default_config_dir(config_dir):
         return None, f'the {label} account is the default login; there is no second folder to compare'
     with tempfile.TemporaryDirectory(prefix='claude-account-acceptance-') as temp:
         return {

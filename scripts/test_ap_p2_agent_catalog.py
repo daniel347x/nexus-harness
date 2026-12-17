@@ -7,8 +7,8 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§0 AP-Q2, §2.1–§2.3, §4 AP-P2, §5 AT-
   on D6 or schema violations.
 - AT-AP04: Single-edit agent propagation witness — adding ONE synthetic agent `quick-synth-high`
   in a temp `agents.toml` propagates with ZERO code edits through `agent_catalog` (AP-P2 core),
-  `oc_backend.backend_for`, `oc_seat_posture.model_of_agent`, `oc_allocator.Agents.model`,
-  `oc_allocator_compile.SeatCatalog.route` (AP-P3 seams), and `oc_seat.agent_model`/`agent_variant`,
+  `oc_backend.backend_for`, `oc_seat_posture.model_of_agent`,
+  `oc_allocator_compile.SeatCatalog.route` (AP-P3 seams), and
   `oc_preflight`, `boom_bridge`, and `opencode_server.rendered_agent_bytes()` (AP-P5 seams).
 """
 from __future__ import annotations
@@ -78,7 +78,6 @@ LEGACY_144_AGENTS: tuple[tuple[str, str, str, str | None, str | None, str, str, 
     ("kimi31-high", "subagent", "opencode", "kimi-code-plan-global/k3.1-pro", "high", "worker", "cast_worker", "active", None),
     ("kimi31-max", "subagent", "opencode", "kimi-code-plan-global/k3.1-pro", "max", "worker", "cast_worker", "active", None),
     ("manager-gpt", "primary", "opencode", "openai/gpt-6.1-sol-fast", "medium", "manager", "manager_gpt", "active", None),
-    ("manager-quick", "subagent", "opencode", "openai/gpt-6.1-sol-fast", "xhigh", "worker", "manager_quick", "active", None),
     ("manager", "primary", "opencode", "openai/gpt-6.1-sol-fast", "medium", "manager", "manager", "active", None),
     ("opus5-or", "subagent", "opencode", "openrouter/anthropic/claude-opus-5", "high", "worker", "cast_worker", "active", None),
     ("opus5", "subagent", "claude-code", "anthropic/claude-opus-5", "high", "worker", "cast_worker", "active", None),
@@ -242,7 +241,7 @@ def test_at_ap03_146_agent_completeness_and_parity():
     assert ac.MANAGED_AGENT_HEADER == "---\n# managed-by: opencode-companion/agent-catalog\n"
 
     catalog = ac.load_catalog()
-    assert len(catalog) == 146, f"expected 146 agents (144 legacy + 2 antigravity), got {len(catalog)}"
+    assert len(catalog) == 145, f"expected 145 agents (143 legacy + 2 antigravity), got {len(catalog)}"
 
     expected_names = {r[0] for r in LEGACY_144_AGENTS} | set(AGY_2_AGENTS)
     assert set(catalog.keys()) == expected_names, (
@@ -250,14 +249,14 @@ def test_at_ap03_146_agent_completeness_and_parity():
         f"extra={sorted(set(catalog) - expected_names)}"
     )
 
-    assert len(ac.opencode_agents()) == 117
+    assert len(ac.opencode_agents()) == 116
     assert len(ac.claude_only_agents()) == 27
     assert len(ac.antigravity_agents()) == 2
     assert sum(1 for s in catalog.values() if s.mode == "primary") == 3
-    assert sum(1 for s in catalog.values() if s.mode == "subagent") == 143
+    assert sum(1 for s in catalog.values() if s.mode == "subagent") == 142
     assert sum(1 for s in catalog.values() if s.status == "not_for_use") == 31
     assert sum(1 for s in catalog.values() if s.status == "retired") == 2
-    assert sum(1 for s in catalog.values() if s.status == "active") == 113
+    assert sum(1 for s in catalog.values() if s.status == "active") == 112
 
     for name, mode, backend, model, effort, perm, bt, status, expected_twin in LEGACY_144_AGENTS:
         spec = catalog[name]
@@ -434,8 +433,8 @@ def test_at_ap04_single_edit_agent_catalog_and_render(tmp_path):
 
 def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeypatch):
     """AT-AP04 (AP-P3 seam): synthetic quick-synth-high propagates through oc_backend.backend_for,
-    oc_seat_posture.model_of_agent, oc_allocator.Agents.model, and oc_allocator_compile.SeatCatalog.route
-    with zero code edits (green once AP-P3 joins)."""
+    oc_seat_posture.model_of_agent, and oc_allocator_compile.SeatCatalog.route
+    with zero code edits."""
     ac = _import_agent_catalog()
     synth_path = _write_temp_catalog_with_synth(tmp_path)
     _redirect_agent_catalog(monkeypatch, ac, synth_path)
@@ -443,14 +442,10 @@ def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeyp
     _ensure_paths(SCRIPTS)
     import oc_backend
     import oc_seat_posture
-    import oc_allocator
     import oc_allocator_compile
 
     assert oc_backend.backend_for("quick-synth-high") == "opencode"
     assert oc_seat_posture.model_of_agent("quick-synth-high") == "openai/gpt-6.1-sol#high"
-
-    agents = oc_allocator.Agents()
-    assert agents.model("quick-synth-high", "at-ap04") == "openai/gpt-6.1-sol"
 
     seat_cat = oc_allocator_compile.SeatCatalog()
     route = seat_cat.route("quick-synth-high")
@@ -459,25 +454,17 @@ def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeyp
 
 
 def test_at_ap04_single_edit_cli_boom_and_staging_propagation(tmp_path, monkeypatch):
-    """AT-AP04 (AP-P5 seam): synthetic quick-synth-high propagates through oc_seat.agent_model/variant,
+    """AT-AP04 (AP-P5 seam): synthetic quick-synth-high propagates through
     oc_preflight.agent_file_variant, boom_bridge._cast_problem, and opencode_server.rendered_agent_bytes()
-    with zero code edits (green once AP-P5 joins)."""
+    with zero code edits."""
     ac = _import_agent_catalog()
     synth_path = _write_temp_catalog_with_synth(tmp_path)
     _redirect_agent_catalog(monkeypatch, ac, synth_path)
 
     _ensure_paths(SCRIPTS, PANE)
-    import oc_seat
     import oc_preflight
     import opencode_server
     import boom_bridge
-
-    model_info = oc_seat.agent_model("quick-synth-high")
-    if isinstance(model_info, dict):
-        assert model_info.get("providerID") == "openai" and model_info.get("id") == "gpt-6.1-sol"
-    else:
-        assert "openai/gpt-6.1-sol" in str(model_info)
-    assert oc_seat.agent_variant("quick-synth-high") == "high"
 
     exists, variant = oc_preflight.agent_file_variant("quick-synth-high")
     assert (exists, variant) == (True, "high")

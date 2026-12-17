@@ -1,9 +1,9 @@
 """§2.1: the six levels and the one line every hit prints.
 
-LEVELS, AUTHORS, KINDS and CLASSES are the locked vocabulary; kind_of_title is
-the level-3 kind table; label, hit_header and hit_json turn one joined index row
-(document columns plus its chunk, and any fields search computed) into the text
-header and the JSON hit object.
+LEVELS, AUTHORS, KINDS and CLASSES are the locked vocabulary; label,
+hit_header and hit_json turn one joined index row (document columns plus its
+chunk, and any fields search computed) into the text header and the JSON hit
+object without title or tag kind inference.
 
 Meta keys read here, as the readers write them:
   L2  quotes {spans, verified}       -> "v of n quotes verified → L1"
@@ -21,7 +21,6 @@ relevant). hit_json carries the same label without brackets plus full fields.
 """
 from __future__ import annotations
 
-import atexit
 from datetime import datetime, timezone
 import json
 import re
@@ -32,8 +31,6 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import record_kinds
-from anchor_ids import leading_ap, own_ap
 from memory import ids  # the one Desk/Memory id codec
 
 NY = ZoneInfo("America/New_York")
@@ -60,7 +57,7 @@ KINDS = {
     2: ("anchor-point", "forklift", "sub-session"),
     3: ("card", "for-human", "skyview", "decision", "steer", "result", "spec",
         "detail", "boom-answer", "recon", "job", "state", "root", "html-report",
-        "residue", "field-notes", "board", "sub-session-page", "other",
+        "residue", "field-notes", "board", "sub-session-page", "page", "other",
         "assistant-turn", "note-summary", "reply-context"),
     4: ("claim",),
     5: ("ruling",),
@@ -84,121 +81,6 @@ AGENT_CONTEXT_KINDS = frozenset(("note-summary", "reply-context"))
 STREAM_KINDS = frozenset(("residue", "field-notes", "board", "sub-session-page"))
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
 _AP_CORE = re.compile(r"[A-Za-z0-9]{4,8}")
-_KIND_STORE = None
-_KIND_STORE_TRIED = False
-_HTML_REPORT = re.compile(
-    r"(?:^|/)(?:artifacts/[^/]+/index\.html|reports/\d{4}/\d{2}/[^/]+/index\.html)$",
-    re.I)
-LEAD = r"^(?:[^\w]+[\s]*)?"
-
-
-def _mark(text: str) -> str:
-    """Drop the emoji variation selector so titles match the locked marks."""
-    return text.replace("\ufe0f", "")
-
-
-def _title_core(title) -> str:
-    """Remove the shared leading identity and decoration, leaving later citations."""
-    text = str(title or "")
-    own = leading_ap(text)
-    return _mark(text[own.end():] if own else text).strip()
-
-
-def _tag_set(tags) -> set[str]:
-    if isinstance(tags, str):
-        tags = re.split(r"[\s,]+", tags)
-    found = set()
-    for tag in tags or ():
-        text = str(tag).replace("<u>", "").replace("</u>", "").strip()
-        if text.startswith("#"):
-            text = text[1:]
-        if text:
-            found.add(text.casefold())
-    return found
-
-
-def _has_tag(tags: set[str], base: str) -> bool:
-    return base in tags or any(tag.startswith(base + "--") for tag in tags)
-
-
-def _prefix(title: str, *patterns: str) -> bool:
-    return any(re.match(pattern, title, re.I) for pattern in patterns)
-
-
-def _stored_kind(ap: str) -> str | None:
-    """Read through one process-scoped Store.reader, closed at exit; never cache kinds."""
-    global _KIND_STORE, _KIND_STORE_TRIED
-    try:
-        from engine.meta.records import record
-        from engine.store import Store
-        if not _KIND_STORE_TRIED:
-            _KIND_STORE_TRIED = True
-            _KIND_STORE = Store.reader()
-            atexit.register(_KIND_STORE.close)
-        row = record(_KIND_STORE, ap) if _KIND_STORE is not None else None
-        kind = row["kind"] if row is not None else None
-        return kind if isinstance(kind, str) else None
-    except Exception:  # noqa: BLE001 — the Workflowy-only fallback must always remain available
-        return None
-
-
-# @beacon[
-#   id=opc-memory@kind_of_title,
-#   slice_labels=opc-memory,opc-record-kinds,
-#   kind=ast,
-#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through record_kinds.retrieval_kind_of and a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
-# ]
-def kind_of_title(title, tags=(), path=None) -> str:
-    """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""
-    own = own_ap(title)
-    if own:
-        kind = record_kinds.retrieval_kind_of(_stored_kind(own))
-        if kind is not None:
-            return kind
-    text = _title_core(title)
-    found = _tag_set(tags)
-    path = str(path or "").replace("\\", "/")
-    name = path.rsplit("/", 1)[-1].casefold()
-
-    if _has_tag(found, "prog-card") or _prefix(text, r"📇\s*Card\b") or name == "card.md":
-        return "card"
-    if _has_tag(found, "prog-human") or _prefix(text, r"🗣\s*For the human\b"):
-        return "for-human"
-    if _prefix(text, r"🔭\s*SkyView\b"):
-        return "skyview"
-    if (_has_tag(found, "prog-result") or _has_tag(found, "prog-verdict")
-            or _prefix(text, rf"{LEAD}(?:RESULT|CONSOLIDATION|FINAL|PREFIX|GO|NO[- ]GO|AMEND)\b")):
-        return "result"
-    if _prefix(text, r"⚖", rf"{LEAD}DECISION\b", rf"{LEAD}Ruling\b"):
-        return "decision"
-    if _has_tag(found, "prog-steer") or _prefix(text, r"📨\s*Steer\b"):
-        return "steer"
-    if _prefix(text, r"📐"):
-        return "spec"
-    if _prefix(text, r"📎"):
-        return "detail"
-    if _prefix(text, r"🧾\s*Answer\b", r"💬"):
-        return "boom-answer"
-    if _has_tag(found, "prog-recon") or _prefix(text, rf"{LEAD}Pre-pass\b"):
-        return "recon"
-    if _prefix(text, r"⚡\s*(?:QUICK|HELPER)\b", rf"{LEAD}DISPATCHED\b",
-               r"🔧\s*Support\b"):
-        return "job"
-    if _has_tag(found, "prog-state") or _prefix(text, rf"{LEAD}ConductorState\b"):
-        return "state"
-    if _has_tag(found, "prog-root") or _prefix(text, rf"{LEAD}PROGRAM\b\s*·"):
-        return "root"
-    if _HTML_REPORT.search(path):
-        return "html-report"
-    if _prefix(text, rf"{LEAD}RESIDUE\b"):
-        return "residue"
-    if _prefix(text, rf"{LEAD}(?:MANAGER\s+)?FIELD NOTES\b"):
-        return "field-notes"
-    if _prefix(text, rf"{LEAD}BOARD\b"):
-        return "board"
-    if _prefix(text, rf"{LEAD}SUB-SESSIONS?\b"):
-        return "sub-session-page"
-    return "other"
 
 
 def _meta(hit: dict) -> dict:
@@ -654,8 +536,7 @@ def label(hit: dict) -> str:
                 text += " → L1"
         return text
     if level == 3:
-        kind = hit.get("kind") or kind_of_title(hit.get("title") or "",
-                                                hit.get("tags") or (), hit.get("path"))
+        kind = hit.get("kind") or "not known"
         text = f"L3·{kind}"
         if kind in AGENT_CONTEXT_KINDS:
             text += " · agent-written, not Dan"
@@ -805,12 +686,7 @@ def hit_json(hit: dict, now_ms: int | None = None) -> dict:
     meta = _meta(hit)
     ts = _event_ts(hit, meta)
     cls = hit.get("class") or hit.get("class_") or CLASSES.get(level, ("program",))[0]
-    kind = hit.get("kind")
-    if not kind and level == 3:
-        kind = kind_of_title(hit.get("title") or "", hit.get("tags") or (),
-                             hit.get("path"))
-    if not kind:
-        kind = KINDS.get(level, ("other",))[0]
+    kind = hit.get("kind") or "not known"
     kw, meaning, live = _ranks(hit)
     if live is None:
         live = hit.get("live")

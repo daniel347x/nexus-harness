@@ -5,8 +5,8 @@ daemon, the processes and sessions), so "is it the machine?" is a lookup, not an
 no alarms, no actions, never a session list through the Claude host.
 
 - **Writer:** the system timer `oc-vitals.timer` at :30 past every minute runs `oc.sh vitals --sample`
-  (`oc-vitals.service`, a oneshot from published `origin/main`). Install: `oc.sh vitals --install` (as the user; it
-  calls `sudo -n`; safe to rerun); `--status` (exit 1 unless installed, enabled and a record under 3 minutes old);
+  (`oc-vitals.service`, a oneshot from published `origin/main`). Install: `oc.sh vitals --install` (as the user; validates
+  `oc-vitals.timer` against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`, calls `sudo -n`, safe to rerun); `--status` (exit 1 unless installed, enabled and a record under 3 minutes old);
   `--uninstall` (the log stays).
 - **Log:** `~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`, one file per UTC day; the first sample of a
   day gzips every closed day (`.jsonl.gz`) and deletes days older than 120. About 2.4 KB a record (3.4 MB a day
@@ -15,9 +15,9 @@ no alarms, no actions, never a session list through the Claude host.
 - **Cost (measured):** about 0.17 s of WSL CPU a sample, launcher included (`sampler.cpu_ms`), 0.19 s by systemd's
   count with its own start, plus about 0.08 s of Windows CPU for `tasklist`: about 0.3% of one core in WSL, under
   0.5% with Windows. The first tick after `origin/main` moves pays once for the new published snapshot (its
-  materialization and bytecode: up to about 0.5 s). It imports no project module but `oc_client`. Wall time is about
-  1.25 s, most of it the Workflowy read. Each source has its own timeout (3 s local, 10 s Workflowy, 5 s `tasklist`);
-  after 12 s the sampler writes what it has and ends.
+  materialization and bytecode: up to about 0.5 s). Wall time is about 1.25 s, most of it the Workflowy read. A failed
+  source writes null and its reason (`missing`); there are no per-probe timeouts — hung scheduled runs are bounded
+  solely by `oc-vitals.service`'s systemd `TimeoutStartSec=`.
 
 ## Reading
 
@@ -72,11 +72,11 @@ or after a gap of an hour or more.
 | `claude_host.wal_mb`, `rows_behind_sets`, `reader_queued`, `health_kb` | MiB; sets; requests; KiB | `load.wal_bytes`, `load.rows_behind_sets`, `reader.queued`, the answer's size |
 | **`opencode`** `answer_ms`, `pid` | ms | `GET /api/info` on 127.0.0.1:4096 |
 | **`workflowy`** `control_ms`, `pid`, `active_work`, `active_operations`, `active_background` | ms; counts | `GET /mcp/_nexus/drain`, the daemon's read-only control snapshot (its HTTP server only, no Workflowy API) |
-| `workflowy.handshake_ms`, `read_ms` | ms | one MCP session, a single attempt with no retry (the framing of `oc_common.WorkflowyHTTP`, not its import): the handshake, then one live `node.read` of the fixed 10-byte node `bf17da7f` (daemon plus Workflowy's API) |
+| `workflowy.handshake_ms`, `read_ms` | ms | one MCP session, a single attempt with no retry (reading its endpoint via `scripts/workflowy_endpoint.py`): the handshake, then one live `node.read` of the fixed 10-byte node `bf17da7f` (daemon plus Workflowy's API) |
 | **`sessions`** `claude_processes`, `agy_processes` | count | `procs.claude.n`, `procs.agy.n` |
 | `sessions.claude_host_children` | count | native Claude processes whose parent is the host core (processes adopted after a warm restart are not) |
 | `sessions.claude_host_held`, `claude_host_running` | count | `load.sessions_held` / `sessions_running` in the host's health: sessions the core holds, and those whose native process runs (null on a host started before this count) |
-| `sessions.opencode_active` | count | entries of `GET /api/session/active` (OpenCode sessions with a turn running) |
+| `sessions.opencode_active` | count | `Room.open_sessions(engine="opencode", live=False)` (open OpenCode sessions from Room, zero `GET /api/session/active` probe) |
 | **`sampler`** `source` | commit | the published snapshot the sample ran from |
 | `sampler.start_lag_ms` | ms | from the timer's :30 slot to the sampler's first line of Python, launcher included (normally about 0.3 s) |
 | `sampler.wall_ms` | ms | from the sampler's first line of Python to the record |

@@ -1,93 +1,97 @@
-"""U-Usage acceptance & Dan's four witnesses: registry attribution, B4 rename stability, B3 isolation, pre-cutover preservation."""
+"""9d attribution witnesses on the rebuilt v7 usage ledger.
+
+Attribution is declared, never inferred. A session's program root, standing seat and role are Room's:
+`usage_db_sources` copies them, `usage_db_lines` labels one line from that program's kind (a helper inherits its parent's line),
+`usage_db_report` totals by program, and `usage_db_claude` reads a transcript only at the path Room records. A
+pre-cutover row keeps the values it already carried.
+
+The retired role ladder and `engine.meta.vocab` are not attribution sources. The standing-seat witness also
+checks the real CLI and pane usage projections against the classified private ledger."""
 from __future__ import annotations
 
-import asyncio
-from contextlib import closing
-from datetime import datetime, timezone
+import importlib.util
 import json
-import os
-from pathlib import Path
-import sqlite3
 import sys
-from types import SimpleNamespace
-
-import pytest
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from claude_headless import accounts as cc_accounts
-from claude_headless import host as cc_host
-from claude_headless import launch as cc_launch
-from engine.meta import vocab
-import oc_posture as posture
-import oc_seat
-import oc_stamp
-import oc_view_now
-import oc_view_usage as view_usage
-import program_cards
-import session_kinds
-from usage_db_claude import ingest_claude
-import usage_db_lines as db_lines
-from usage_db_report import make_report
-from usage_db_sources import (birth_lane_owner, classify_sessions, lane_display_name, role)
-from usage_db_store import connect, upsert_call, upsert_session
+import usage_db_lines as db_lines  # noqa: E402
+from usage_db_claude import ingest_claude  # noqa: E402
+from usage_db_report import make_report  # noqa: E402
+from usage_db_sources import (  # noqa: E402
+    birth_lane_owner,
+    classify_sessions,
+    lane_display_name,
+    normalize_lane_key,
+)
+from usage_db_store import connect, upsert_call, upsert_session  # noqa: E402
 
 END = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc).timestamp()
 START = END - 7200
+PROG = "[ap:PROG01]"
+PROG2 = "[ap:PROG02]"
 
 
-@pytest.fixture(autouse=True)
-def isolated_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "no-registry.json"))
-    monkeypatch.setattr(oc_view_now, "history_sources", lambda: ({}, {}, None))
-    monkeypatch.setattr(program_cards, "ProgramCards", lambda: SimpleNamespace(all=lambda cores: {}))
+def _answer(**kw):
+    """Room._answer's two shapes: a data reply and an error reply."""
+    if kw.get("data") is not None:
+        return {"ok": True, "as_of": 1_800_000_000.0, "data": kw["data"], "error": None}
+    code, message = kw["code"], kw["message"]
+    return {"ok": False, "code": code, "message": message, "as_of": 1_800_000_000.0, "data": None,
+            "items": None, "has_more": False, "next_cursor": None,
+            "error": {"code": code, "message": message}}
 
 
-def _make_opencode_db(path: Path) -> sqlite3.Connection:
-    src = sqlite3.connect(path)
-    src.row_factory = sqlite3.Row
-    src.execute(
-        "CREATE TABLE session_v2 (id TEXT, parent_id TEXT, title TEXT, agent TEXT, model TEXT, "
-        "metadata TEXT, time_created INTEGER, time_updated INTEGER, fork_session_id TEXT, fork_boundary TEXT)"
-    )
-    src.commit()
-    return src
+class Room:
+    """A Room serving session and program_kind reads in Room._answer's strict shape."""
+
+    def __init__(self, sessions=None, *, kinds=None):
+        self._sessions = sessions or {}
+        self._kinds = kinds or {}
+        self.session_reads: list[str] = []
+
+    def session(self, sid, *, live=False):
+        del live
+        self.session_reads.append(sid)
+        found = self._sessions.get(sid)
+        return _answer(data=found) if found is not None else _answer(code="not_found",
+                                                                    message=f"session not found: {sid}")
+
+    def program_kind(self, handle):
+        kind = self._kinds.get(handle)
+        if kind:
+            return _answer(data={"id": handle, "kind": kind})
+        return _answer(code="not_recorded", message=f"no program kind for {handle}")
 
 
-def _claude_record(uuid_str: str, start: vocab.Start, *, agent: str = "opus55-max", role_name: str = "worker",
-                   title: str = "Task", **own) -> dict:
-    labels, rec_fields = vocab.claude(start, title=title, **own)
-    return {
-        "execution_id": f"cc-{uuid_str}",
-        "native_uuid": uuid_str,
-        "role": role_name,
-        "agent": agent,
-        "program": rec_fields.get("program"),
-        "socket": rec_fields.get("socket"),
-        "parent": rec_fields.get("parent"),
-        "owning_conductor": rec_fields.get("owning_conductor"),
-        "requested_model": "claude-opus-5-5",
-        "requested_effort": "high",
-        "first_launched_at": START + 10,
-        "last_activity_at": START + 60,
-        "labels": labels,
-    }
+def record(sid, *, role="quick worker", program=None, **fields):
+    """One Room session record's declared fields."""
+    base = {"id": sid, "engine": "opencode", "role": role, "program": program, "agent": "quick-ds41ollama-flash",
+            "model": {"providerID": "ollama-cloud", "id": "deepseek-v4.1-flash", "variant": "max"},
+            "requested_model": None, "socket": None, "parent": None, "engine_session_id": f"native-{sid}",
+            "login": None, "started_at": START + 5, "label": sid, "row": None, "transcript_path": None}
+    base.update(fields)
+    return base
 
 
-def _add_call(db, sid: str, idx: int, *, provider: str = "anthropic", usd: float = 1.0, at: float = START + 30):
+def _add_call(db, sid, idx, *, provider="anthropic", usd=1.0, at=START + 30, tokens=1000):
     upsert_call(db, {
         "id": f"{sid}/c{idx}",
         "session_id": sid,
         "timestamp": at,
         "provider": provider,
-        "model": "claude-opus-5-5" if provider == "anthropic" else "gpt-6.1-sol",
+        "model": "claude-opus-5-5" if provider == "anthropic" else "gpt-6.2-sol",
         "api_proxy_usd": usd,
         "usage_known": 1,
         "input_uncached": 100,
         "cache_read": 900,
         "cache_write": 0,
         "output": 50,
-        "context_tokens": 1000,
+        "context_tokens": tokens,
         "billing_account": "personal" if provider == "anthropic" else "main",
     })
 
@@ -95,614 +99,350 @@ def _add_call(db, sid: str, idx: int, *, provider: str = "anthropic", usd: float
 def _seed_claude_meter(db):
     db.executemany(
         "INSERT INTO quota_readings(id, observed_at, sampled_at, provider, account, window, unit, "
-        "limit_value, used_percent, resets_at, status, raw) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(f"claude:{at}", at, at, "claude", "personal", "weekly", "percent", 100, pct, END + 36000, "ok", "{}")
-         for at, pct in ((END - 21600, 10), (END, 20))],
+        "limit_value, used_percent, resets_at, status, raw, meter_kind, rollup_kind, budget_period_kind) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(f"claude:{at}", at, at, "claude", "personal", "weekly", "percent", 100, pct, END + 36000, "ok", "{}",
+          "window", "general", "weekly") for at, pct in ((END - 21600, 10), (END, 20))],
     )
 
 
-# ---------------------------------------------------------------------------
-# Witness 1: Named lanes for every [ap:NR0CNW] kind across all four readers
-# ---------------------------------------------------------------------------
+class Lanes(unittest.TestCase):
+    """The named-lane helpers: a lane key is a lane, never a handle or a generic owner."""
 
-def test_witness1_nr0cnw_kinds_and_helpers_land_in_named_lanes(tmp_path):
-    """Every kind unattributed in [ap:NR0CNW] (desk, proxy, desk_report/MGR_TOOL.desk_report,
-    engine-daily, claim-writer + helpers + native subagent) lands in a named lane across
-    usage_db_sources, usage_db_report, oc_view_usage, oc_posture, and usage_db_lines."""
-    ledger_path = tmp_path / "usage.sqlite"
-    src = _make_opencode_db(tmp_path / "oc.sqlite")
-    try:
-        desk_rec = _claude_record("desk-1", vocab.Start("desk", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL")[0]),
-                                  title="Desk-425")
-        proxy_rec = _claude_record("proxy-1", vocab.Start("proxy", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL")[0]),
-                                   title="Desk Grill-Me proxy")
-        report_rec = _claude_record(
-            "report-1",
-            vocab.Start("desk_report", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL.desk_report")[0],
-                        quick=True, manager_session="377", socket="[ap:52E66C]"),
-            title="Desk HTML report",
-        )
-        engine_rec = _claude_record(
-            "engine-1",
-            vocab.Start("engine-daily", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL")[0]),
-            title="Engine daily pass",
-        )
-        cw_rec = _claude_record(
-            "cw-1",
-            vocab.Start("claim-writer", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL")[0]),
-            title="Claim writer",
-        )
-        # Helper 1: birth-stamped via parent_owner (W1-B path)
-        cw_helper_stamped = _claude_record(
-            "cw-help-1",
-            vocab.Start("helper", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="HELPER.quick")[0],
-                        parent="cc-cw-1", quick=True,
-                        accounting_owner=session_kinds.accounting_owner("helper", parent_owner="memory")),
-            title="Claim writer helper (birth-stamped)",
-        )
-        # Helper 2: OpenCode helper whose own accounting_owner fell back to generic "manager"
-        src.execute(
-            "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?)",
-            ("ses_cw_help", "cc-cw-1", "Claim writer helper (OC)", "quick-ds41-flash",
-             json.dumps({"providerID": "openai", "id": "gpt-6.1-sol"}),
-             json.dumps({"kind": "helper", "quick": True, "parent_seat": "cc-cw-1", "accounting_owner": "manager"}),
-             int(START * 1000), int((START + 30) * 1000), None, None),
-        )
-        src.commit()
-        boom_rec = _claude_record(
-            "boom-1",
-            vocab.Start("boom", oc_stamp.launch_stamp(launcher="oc_view.answer", row="MGR_TOOL.boom")[0], quick=True),
-            title="Boom answer",
-        )
-        finder_rec = _claude_record(
-            "finder-1",
-            vocab.Start("finder", oc_stamp.launch_stamp(launcher="oc_view_find.run", row="MGR_TOOL.finder")[0], quick=True),
-            title="Finder worker",
-        )
-        probe_rec = _claude_record(
-            "probe-1",
-            vocab.Start("probe", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="NO_NODE.probe")[0], quick=True),
-            title="Probe worker",
-        )
+    def test_a_birth_stamped_owner_is_a_lane_and_a_generic_owner_is_not(self):
+        for lane in ("memory", "engine", "finder", "desk", "probe"):
+            self.assertEqual(birth_lane_owner(lane), lane)
+            self.assertEqual(normalize_lane_key(lane), lane)
+            # The title reader takes the declared roles it is given (`roles=`), never a global sidecar.
+            self.assertEqual(lane_display_name(lane, roles={}), lane.capitalize())
+        for nothing in ("[ap:TE5SN4]", "program", "manager", "standing", "", None):
+            self.assertIsNone(birth_lane_owner(nothing), nothing)
+        self.assertEqual(birth_lane_owner("standing:inbox"), "standing:inbox")
+        self.assertEqual(normalize_lane_key("standing:inbox"), "inbox")
+        self.assertEqual(normalize_lane_key("lane:memory"), "memory")
+        # A standing lane says whose seat it is: the declared title when there is one, its own words otherwise.
+        self.assertEqual(lane_display_name("standing:inbox", roles={"inbox": {"title": "Inbox"}}), "Inbox agent")
+        self.assertEqual(lane_display_name("standing:triage", roles={}), "Triage agent")
+        self.assertEqual(lane_display_name("managers", roles={}), "Manager conversations")
+        self.assertEqual(lane_display_name("forks", roles={}), "Forks and forklifts")
+        self.assertEqual(lane_display_name("unattributed", roles={}), "Unattributed")
 
-        records = {r["native_uuid"]: r for r in (desk_rec, proxy_rec, report_rec, engine_rec, cw_rec,
-                                                  cw_helper_stamped, boom_rec, finder_rec, probe_rec)}
-        with closing(connect(ledger_path)) as db, db:
-            # Native Claude subagent of claim-writer (ingested into sessions before classify_sessions)
-            upsert_session(db, {
-                "id": "cc-cw-1/agent-sub01",
-                "backend": "claude",
-                "parent_session": "cc-cw-1",
-                "provider": "anthropic",
-                "model": "claude-haiku-5-5",
-                "metadata": json.dumps({"agent_id": "sub01", "agent_type": "Explore"}),
-            })
-            # Pre-cutover MGR_TOOL.desk_report row (no accounting_owner in metadata)
-            upsert_session(db, {
-                "id": "cc-pre-desk-report",
-                "backend": "claude",
-                "program_root": "job:manager-label:377:[ap:JUDOQW]",
-                "seat_role": "quick worker",
-                "stamp_v": 1,
-                "stamp_row": "MGR_TOOL.desk_report",
-                "stamp_launcher": "oc_seat.quick",
-                "metadata": json.dumps({"quick": True}),
-            })
-            classify_sessions(db, src, records)
+    def test_the_standing_role_reader_reads_a_role_table_of_held_roles_only(self):
+        from usage_db_sources import STANDING_ROLES_PATH, standing_roles, standing_seat_role
 
-            # Verify usage_db_sources classification
-            rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
-            assert (rows["cc-desk-1"]["program_root"], rows["cc-desk-1"]["seat_role"]) == ("lane:desk", "desk")
-            assert (rows["cc-proxy-1"]["program_root"], rows["cc-proxy-1"]["seat_role"]) == ("lane:desk", "desk")
-            assert (rows["cc-report-1"]["program_root"], rows["cc-report-1"]["seat_role"]) == ("lane:desk", "desk")
-            assert (rows["cc-engine-1"]["program_root"], rows["cc-engine-1"]["seat_role"]) == ("lane:engine", "engine")
-            assert (rows["cc-cw-1"]["program_root"], rows["cc-cw-1"]["seat_role"]) == ("lane:memory", "memory")
-            assert (rows["cc-cw-help-1"]["program_root"], rows["cc-cw-help-1"]["seat_role"]) == ("lane:memory", "helper")
-            assert (rows["ses_cw_help"]["program_root"], rows["ses_cw_help"]["seat_role"]) == ("lane:memory", "helper")
-            assert json.loads(rows["ses_cw_help"]["metadata"])["accounting_owner"] == "memory"
-            assert rows["cc-cw-1/agent-sub01"]["program_root"] == "lane:memory"
-            assert json.loads(rows["cc-cw-1/agent-sub01"]["metadata"])["accounting_owner"] == "memory"
-            assert (rows["cc-boom-1"]["program_root"], rows["cc-boom-1"]["seat_role"]) == ("lane:boom", "boom")
-            assert (rows["cc-finder-1"]["program_root"], rows["cc-finder-1"]["seat_role"]) == ("lane:finder", "finder")
-            assert (rows["cc-probe-1"]["program_root"], rows["cc-probe-1"]["seat_role"]) == ("lane:probe", "probe")
+        # Real config/standing_roles.toml declares [role.*] and resolves default lane_display_name without error.
+        shipped = standing_roles()
+        self.assertIn("inbox", shipped)
+        self.assertIn("allocator", shipped)
+        self.assertNotIn("primary", shipped)
+        self.assertNotIn("watch", shipped)
+        self.assertEqual(lane_display_name("standing:inbox"), "Inbox agent")
+        self.assertEqual(lane_display_name("standing:allocator"), "Allocator agent")
 
-            # Seed priced calls for every session
-            for i, sid in enumerate(rows, 1):
-                _add_call(db, sid, i, provider="openai" if sid == "ses_cw_help" else "anthropic", usd=2.0)
-            _seed_claude_meter(db)
-
-            # 1) usage_db_report.make_report
-            rep = make_report(db, START, END)
-            rep_progs = {r["program"]: r["sessions"] for r in rep["programs"]}
-            assert rep_progs["lane:desk"] == 3
-            assert rep_progs["lane:engine"] == 1
-            assert rep_progs["lane:memory"] == 4  # cw + birth helper + oc helper + native subagent
-            assert rep_progs["lane:boom"] == 1
-            assert rep_progs["lane:finder"] == 1
-            assert rep_progs["lane:probe"] == 1
-            assert rep["coverage"]["unknown_role_calls"] == 0
-
-            # 2) usage_db_lines.label_lines
-            db_lines.label_lines(db)
-            line_rows = {r["session_id"]: dict(r) for r in db.execute("SELECT * FROM session_lines")}
-            for sid, expected_lane in (("cc-desk-1", "lane:desk"), ("cc-cw-1", "lane:memory"),
-                                       ("cc-cw-help-1", "lane:memory"), ("ses_cw_help", "lane:memory"),
-                                       ("cc-engine-1", "lane:engine")):
-                assert line_rows[sid]["program_shape"] == "lane"
-                assert line_rows[sid]["line"] == expected_lane
-                assert line_rows[sid]["line_basis"] == "lane: one line"
-
-        # 3) oc_view_usage.build_usage (read-only ?mode=ro)
-        with closing(sqlite3.connect(ledger_path.as_uri() + "?mode=ro", uri=True)) as ro:
-            usage_rep = view_usage.build_usage(ro, START, END)
-            by_lane = {r["lane"]: r for r in usage_rep["rows"]}
-            assert "unattributed" not in by_lane
-            assert by_lane["desk"]["title"] == "Desk"
-            assert by_lane["desk"]["total"]["calls"] == 4  # desk + proxy + desk_report + pre-cutover desk_report
-            assert by_lane["engine"]["title"] == "Engine"
-            assert by_lane["memory"]["title"] == "Memory"
-            assert by_lane["memory"]["total"]["calls"] == 4
-            assert by_lane["boom"]["title"] == "Boom seats"
-            assert by_lane["finder"]["title"] == "Finder"
-            assert by_lane["probe"]["title"] == "Probe"
-
-            # 4) oc_posture.read_spend + aggregate_spend (read-only ?mode=ro)
-            spend_rows = posture.read_spend(ro, START, END)
-            agg = posture.aggregate_spend(spend_rows, now=END, family_points={"claude": 10.0})
-            claude_out = agg["outside"]["claude"]
-            assert claude_out["Desk"]["usd"] == pytest.approx(6.0)
-            assert claude_out["Engine"]["usd"] == pytest.approx(2.0)
-            assert claude_out["Memory"]["usd"] == pytest.approx(6.0)
-            assert claude_out["Boom seats"]["usd"] == pytest.approx(2.0)
-            assert claude_out["Finder"]["usd"] == pytest.approx(2.0)
-            assert claude_out["Probe"]["usd"] == pytest.approx(2.0)
-            assert agg["outside"]["chatgpt"]["Memory"]["usd"] == pytest.approx(2.0)
-    finally:
-        src.close()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "standing_roles.toml"
+        # The owner's current schema requires all four roles and their complete launch metadata.
+        path.write_text(STANDING_ROLES_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(sorted(standing_roles(path=path)), ["allocator", "desk", "inbox"])
+        self.assertEqual(standing_seat_role("inbox"), "inbox agent")
+        self.assertEqual(standing_seat_role("allocator"), "allocator")
 
 
-def test_dynamic_standing_role_from_standing_roles_toml(tmp_path, monkeypatch):
-    """Adding one held standing role to config/standing_roles.toml attributes cleanly with zero code edits."""
-    orig = (Path(__file__).resolve().parents[1] / "config" / "standing_roles.toml").read_text(encoding="utf-8")
-    extra = (
-        '\n[role.triage]\n'
-        'title = "Triage"\n'
-        'dock = "[ap:AAAAAA]"\n'
-        'template = "[ap:BBBBBB]"\n'
-        'ladder = "triage_agent"\n'
-        'row = "MGR_TOOL.watch"\n'
-        'target = 0.3\n'
-        'grace = "30m"\n'
-    )
-    roles_file = tmp_path / "standing_roles.toml"
-    roles_file.write_text(orig + extra, encoding="utf-8")
-    monkeypatch.setenv("OC_STANDING_ROLES", str(roles_file))
+class Reporting(unittest.TestCase):
+    """One ledger of lanes: classify from Room, label one line each, report by program."""
 
-    ledger_path = tmp_path / "usage.sqlite"
-    src = _make_opencode_db(tmp_path / "oc.sqlite")
-    try:
-        triage_rec = _claude_record(
-            "triage-1",
-            vocab.Start("standing", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL.watch")[0], quick=True),
-            standing_role="triage",
-            title="Triage-001",
-        )
-        inbox_rec = _claude_record(
-            "inbox-1",
-            vocab.Start("standing", oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL.inbox")[0], quick=True),
-            standing_role="inbox",
-            title="Inbox-099",
-        )
-        with closing(connect(ledger_path)) as db, db:
-            classify_sessions(db, src, {"triage-1": triage_rec, "inbox-1": inbox_rec})
-            s_triage = dict(db.execute("SELECT * FROM sessions WHERE id='cc-triage-1'").fetchone())
-            s_inbox = dict(db.execute("SELECT * FROM sessions WHERE id='cc-inbox-1'").fetchone())
-            assert (s_triage["program_root"], s_triage["seat_role"]) == ("lane:standing:triage", "triage")
-            assert (s_inbox["program_root"], s_inbox["seat_role"]) == ("lane:standing:inbox", "inbox agent")
-            _add_call(db, "cc-triage-1", 1, usd=3.0)
-            _add_call(db, "cc-inbox-1", 1, usd=1.0)
-            _seed_claude_meter(db)
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = connect(Path(self.tmp.name) / "usage.sqlite")
+        self.sessions = {
+            "ses-desk": record("ses-desk", role="desk", program="lane:desk", label="Desk-425"),
+            "ses-report": record("ses-report", role="desk report", program="lane:desk"),
+            "ses-engine": record("ses-engine", role="engine", program="lane:engine"),
+            "ses-cw": record("ses-cw", role="memory", program="lane:memory"),
+            "ses-helper": record("ses-helper", role="helper", program="lane:memory", parent="ses-cw"),
+            "ses-boom": record("ses-boom", role="boom", program="lane:boom"),
+        }
+        for sid in self.sessions:
+            self.db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                            (sid, "opencode", START))
+        self.db.commit()
 
-        with closing(sqlite3.connect(ledger_path.as_uri() + "?mode=ro", uri=True)) as ro:
-            rep = view_usage.build_usage(ro, START, END)
-            by_lane = {r["lane"]: r for r in rep["rows"]}
-            assert by_lane["triage"]["title"] == "Triage agent"
-            assert by_lane["inbox"]["title"] == "Inbox agent"
-            agg = posture.aggregate_spend(posture.read_spend(ro, START, END), now=END, family_points={"claude": 4.0})
-            assert agg["outside"]["claude"]["Triage agent"]["usd"] == pytest.approx(3.0)
-            assert agg["outside"]["claude"]["Inbox agent"]["usd"] == pytest.approx(1.0)
-    finally:
-        src.close()
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def rows(self):
+        return {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM sessions")}
+
+    def test_every_room_program_lands_on_its_own_line_and_the_report_totals_by_it(self):
+        receipt = classify_sessions(self.db, Room(self.sessions))
+        self.assertEqual(receipt["errors"], [])
+        for sid, meta in self.sessions.items():
+            row = self.rows()[sid]
+            self.assertEqual(row["program_root"], meta["program"], sid)
+            self.assertEqual(row["seat_role"], meta["role"], sid)
+        for n, sid in enumerate(self.sessions, 1):
+            _add_call(self.db, sid, n)
+        _seed_claude_meter(self.db)
+
+        labelled = db_lines.label_lines(self.db)
+        self.assertEqual((labelled["sessions"], labelled["changed"], labelled["removed"]),
+                         (len(self.sessions), len(self.sessions), 0))
+        lines = {r["session_id"]: dict(r) for r in self.db.execute("SELECT * FROM session_lines")}
+        self.assertEqual(lines["ses-desk"]["line"], "lane:desk")
+        self.assertEqual(lines["ses-desk"]["line_basis"], "room:program_kind=lane")
+        self.assertEqual(lines["ses-desk"]["kind"], "desk")
+        self.assertEqual(lines["ses-desk"]["kind_basis"], "room:role")
+        self.assertEqual(lines["ses-helper"]["line"], "lane:memory")
+        self.assertEqual(db_lines.label_lines(self.db)["changed"], 0)
+
+        rep = make_report(self.db, START, END)
+        programs = {r["program"]: r["sessions"] for r in rep["programs"]}
+        self.assertEqual(programs, {"lane:desk": 2, "lane:engine": 1, "lane:memory": 2, "lane:boom": 1})
+        self.assertEqual(rep["coverage"]["unknown_role_calls"], 0)
+
+        cov = db_lines.coverage(self.db)
+        self.assertEqual(cov["rules"], db_lines.LINES_VERSION)
+        self.assertEqual(cov["tokens"], 6 * 1050)                     # every call's tokens, one line each
+        self.assertEqual({r["program_kind"] for r in cov["program_kinds"]}, {"lane"})
+        self.assertEqual(cov["line_basis"], [{"line_basis": "room:program_kind=lane", "sessions": 6, "tokens": 6300,
+                                              "share": 1.0}])
+
+    def test_a_helpers_line_is_the_program_line_its_parent_holds(self):
+        """A one-line program gives its own line; a program-kind a `[ap:]` program reports has no line of its own, so a
+        helper inherits its parent's, and a helper whose parent sits elsewhere has none."""
+        sessions = {
+            "cc-lead": record("cc-lead", role="conductor", program=PROG, engine="claude"),
+            "cc-help": record("cc-help", role="helper", program=PROG, engine="claude", parent="cc-lead"),
+            "cc-stray": record("cc-stray", role="helper", program=PROG2, engine="claude", parent="cc-lead"),
+        }
+        for sid in sessions:
+            self.db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                            (sid, "claude", START))
+        self.db.commit()
+        classify_sessions(self.db, Room(sessions, kinds={PROG: "program", PROG2: "program"}))
+        db_lines.label_lines(self.db, room=Room(sessions, kinds={PROG: "program", PROG2: "program"}))
+        lines = {r["session_id"]: dict(r) for r in self.db.execute("SELECT * FROM session_lines")}
+        self.assertEqual((lines["cc-lead"]["line"], lines["cc-lead"]["line_basis"]), ("*", "room:conductor"))
+        self.assertEqual((lines["cc-help"]["line"], lines["cc-help"]["line_basis"]), ("*", "room:parent"))
+        self.assertEqual((lines["cc-stray"]["line"], lines["cc-stray"]["line_basis"]), (None, "not recorded"))
+        self.assertEqual(lines["cc-help"]["kind"], "helper")
+
+    def test_a_session_with_no_room_program_is_labelled_not_recorded_and_never_guessed(self):
+        self.sessions["ses-boom"] = record("ses-boom", role=None, program=None, label="Boom-001")
+        classify_sessions(self.db, Room(self.sessions))
+        db_lines.label_lines(self.db)
+        line = dict(self.db.execute("SELECT * FROM session_lines WHERE session_id='ses-boom'").fetchone())
+        self.assertEqual((line["line"], line["line_basis"]), (None, "no program"))
+        self.assertEqual((line["kind"], line["kind_basis"]), ("not recorded", "not recorded"))
 
 
-# ---------------------------------------------------------------------------
-# Witness 2: One-row synthetic extensibility + helper inheritance + B4 rename
-# ---------------------------------------------------------------------------
+def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path, monkeypatch):
+    """WO-6: program-less standing births, not synthetic lane programs, reach both spend readers."""
+    from engine.room import Room as EngineRoom
+    from engine.state import start_write_modules
+    from engine.state import schema as state_schema, sessions as state_sessions
+    from engine.store import Store
+    from engine.supervision import schema as supervision_schema
+    import oc_view_usage
 
-def test_witness2_synthetic_one_row_extensibility_helper_inheritance_and_b4_rename(tmp_path, monkeypatch):
-    """Adding one [kinds.synth_witness] row to a temp session_kinds.toml stamps parent + helper,
-    lists them under synth_lane_v1 in all four usage readers + usage_db_lines with zero code edits,
-    and renaming to synth_lane_v2 never re-attributes past rows while new rows land in synth_lane_v2."""
-    orig_toml = (Path(__file__).resolve().parents[1] / "config" / "session_kinds.toml").read_text(encoding="utf-8")
-    temp_toml = tmp_path / "session_kinds.toml"
-    row_v1 = (
-        '\n[kinds.synth_witness]\n'
-        'lifetime_class = "job"\n'
-        'accounting_owner = "synth_lane_v1"\n'
-        'default_row = "MGR_TOOL"\n'
-        'description = "Synthetic witness."\n'
-    )
-    temp_toml.write_text(orig_toml + row_v1, encoding="utf-8")
-    monkeypatch.setattr(session_kinds, "DEFAULT_PATH", temp_toml)
-    monkeypatch.setattr(session_kinds, "_cache", None)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "transcription-pane"))
+    import pane_tokens
 
-    ledger_path = tmp_path / "usage.sqlite"
-    src = _make_opencode_db(tmp_path / "oc.sqlite")
-    try:
-        # Parent launched via vocab with registered synthetic kind + quick=True
-        parent_stamp, _ = oc_stamp.launch_stamp(launcher="oc_seat.quick", row="MGR_TOOL")
-        parent_rec = _claude_record(
-            "synth-p1",
-            vocab.Start("synth_witness", parent_stamp, quick=True, manager_session="390"),
-            title="Synth parent v1",
-        )
-        assert parent_rec["labels"]["accounting_owner"] == "synth_lane_v1"
-
-        # Helper 1: birth-stamped via oc_seat's parent-owner inheritance mechanism
-        oc_seat._PARENT_OWNERS["cc-synth-p1"] = parent_rec["labels"]["accounting_owner"]
+    with Store.memory() as private:
+        state_schema.ensure(private)
+        supervision_schema.ensure(private)
+        room = EngineRoom.over(private)
+        db = connect(tmp_path / "usage.sqlite")
         try:
-            helper_owner = session_kinds.accounting_owner(
-                "helper", program=None, parent_owner=oc_seat._PARENT_OWNERS.get("cc-synth-p1")
-            )
+            for number, name in enumerate(("desk", "inbox", "allocator"), 1):
+                sid = f"ses-private-standing-{number}"
+                with private.write(start_write_modules()) as tx:
+                    state_sessions.start(tx, core_row={
+                        "id": sid, "engine": "opencode", "program": None, "program_kind": "freestanding",
+                        "seat": f"role:{name}", "role": "standing", "close_on_done": 0,
+                        "excluded_families": [], "label": f"Unrelated label {number}",
+                    }, attested_peer="job:oc-standing-recover", now=START + 5)
+                born = room.session(sid, live=False)
+                assert born["ok"] is True
+                assert born["data"]["program"] is None
+                assert born["data"]["seat"] == f"role:{name}"
+                db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                           (sid, "opencode", START))
+                _add_call(db, sid, number)
+            result = classify_sessions(db, room)
+            assert result["errors"] == []
+            db.commit()
+            rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
+            for number, name in enumerate(("desk", "inbox", "allocator"), 1):
+                row = rows[f"ses-private-standing-{number}"]
+                assert (row["program_root"], row["attribution_kind"], row["attribution_source"],
+                        row["attribution"], row["seat_role"]) == (
+                            f"lane:{name}", "lane", "room", "Room session.seat", "standing")
+                program = dict(db.execute("SELECT * FROM programs WHERE id=?", (f"lane:{name}",)).fetchone())
+                assert program["unit_kind"] == "lane"
+                assert program["name"] == f"{name.capitalize()} agent"
+
+            cli = oc_view_usage.build_usage(db, START, END, room=room)
+            lanes = {r["lane"]: r for r in cli["rows"]}
+            assert set(lanes) == {"desk", "inbox", "allocator"}
+            assert lanes["desk"]["title"] == "Desk agent"
+            assert all(r["total"]["api_proxy_usd"] == 1.0 for r in lanes.values())
+
+            pane = pane_tokens.compute(db, pane_tokens.plan({
+                "schemaVersion": 1, "from": START, "to": END, "bucket": 300,
+            }), clock=lambda: END)
+            pane_rows = {r["key"]: r for r in pane["rows"]}
+            assert set(pane_rows) == {"lane:desk", "lane:inbox", "lane:allocator"}
+            assert pane_rows["lane:desk"]["label"] == "Desk agent"
+            assert all(r["tokens"] == 1050 and r["trips"] == 1 for r in pane_rows.values())
         finally:
-            oc_seat._PARENT_OWNERS.pop("cc-synth-p1", None)
-        assert helper_owner == "synth_lane_v1"
-        helper_stamp, _ = oc_stamp.launch_stamp(launcher="oc_seat.quick", row="HELPER.quick")
-        helper_rec = _claude_record(
-            "synth-h1",
-            vocab.Start("helper", helper_stamp, parent="cc-synth-p1", quick=True, accounting_owner=helper_owner),
-            title="Synth helper v1 (birth-stamped)",
-        )
-        # Helper 2: classifier-time inheritance when helper carried generic "manager" owner
-        helper2_rec = _claude_record(
-            "synth-h2",
-            vocab.Start("helper", helper_stamp, parent="cc-synth-p1", quick=True, accounting_owner="manager"),
-            title="Synth helper v1 (classifier-inherited)",
-        )
-        # OpenCode + Neon synthetic sessions too
-        oc_md = vocab.opencode(vocab.Start("synth_witness", parent_stamp, quick=True))
-        src.execute(
-            "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?)",
-            ("ses_synth_v1", None, "Synth OC v1", "quick-ds41-flash",
-             json.dumps({"providerID": "openai", "id": "gpt-6.1-sol"}),
-             json.dumps(oc_md), int(START * 1000), int((START + 20) * 1000), None, None),
-        )
-        src.commit()
-        agy_labels, _ = vocab.antigravity(vocab.Start("synth_witness", parent_stamp, quick=True))
-        neon_session = {
-            "id": "agy-synth-v1", "backend": "antigravity", "parentID": None,
-            "title": "Synth Neon v1", "agent": "quick-neon-xhigh",
-            "model": {"providerID": "google", "id": "gemini-4-neon"},
-            "metadata": agy_labels, "time": {"created": int(START * 1000), "updated": int(START * 1000)},
-        }
-
-        records = {"synth-p1": parent_rec, "synth-h1": helper_rec, "synth-h2": helper2_rec}
-        with closing(connect(ledger_path)) as db, db:
-            classify_sessions(db, src, records, [neon_session])
-            for i, sid in enumerate(("cc-synth-p1", "cc-synth-h1", "cc-synth-h2", "ses_synth_v1", "agy-synth-v1"), 1):
-                _add_call(db, sid, i, provider="openai" if sid == "ses_synth_v1" else "anthropic", usd=1.5)
-            _seed_claude_meter(db)
-
-            # Verify all four readers + usage_db_lines under synth_lane_v1
-            s_rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
-            assert (s_rows["cc-synth-p1"]["program_root"], s_rows["cc-synth-p1"]["seat_role"]) == (
-                "lane:synth_lane_v1", "synth_lane_v1"
-            )
-            assert (s_rows["cc-synth-h1"]["program_root"], s_rows["cc-synth-h1"]["seat_role"]) == (
-                "lane:synth_lane_v1", "helper"
-            )
-            assert (s_rows["cc-synth-h2"]["program_root"], s_rows["cc-synth-h2"]["seat_role"]) == (
-                "lane:synth_lane_v1", "helper"
-            )
-            assert s_rows["ses_synth_v1"]["program_root"] == "lane:synth_lane_v1"
-            assert s_rows["agy-synth-v1"]["program_root"] == "lane:synth_lane_v1"
-
-            rep1 = make_report(db, START, END)
-            assert {r["program"]: r["sessions"] for r in rep1["programs"]}["lane:synth_lane_v1"] == 5
-
-            db_lines.label_lines(db)
-            l1 = {r["session_id"]: dict(r) for r in db.execute("SELECT * FROM session_lines")}
-            assert all(l1[sid]["program_shape"] == "lane" and l1[sid]["line"] == "lane:synth_lane_v1"
-                       for sid in s_rows)
-
-        with closing(sqlite3.connect(ledger_path.as_uri() + "?mode=ro", uri=True)) as ro:
-            vu1 = view_usage.build_usage(ro, START, END)
-            lanes1 = {r["lane"]: r for r in vu1["rows"]}
-            assert list(lanes1) == ["synth_lane_v1"]
-            assert lanes1["synth_lane_v1"]["title"] == "Synth Lane V1"
-            assert lanes1["synth_lane_v1"]["total"]["calls"] == 5
-            agg1 = posture.aggregate_spend(posture.read_spend(ro, START, END), now=END, family_points={"claude": 8.0})
-            assert agg1["outside"]["claude"]["Synth Lane V1"]["usd"] == pytest.approx(6.0)
-            assert agg1["outside"]["chatgpt"]["Synth Lane V1"]["usd"] == pytest.approx(1.5)
-
-        # ---- B4 RENAME: rename lane in temp TOML to synth_lane_v2 ----
-        row_v2 = row_v1.replace("synth_lane_v1", "synth_lane_v2") + "# renamed\n"
-        temp_toml.write_text(orig_toml + row_v2, encoding="utf-8")
-        # Reload happens automatically via stat key (size changed)
-        assert session_kinds.get_kind("synth_witness").accounting_owner == "synth_lane_v2"
-
-        parent_v2 = _claude_record(
-            "synth-p2",
-            vocab.Start("synth_witness", parent_stamp, quick=True),
-            title="Synth parent v2",
-        )
-        assert parent_v2["labels"]["accounting_owner"] == "synth_lane_v2"
-        records["synth-p2"] = parent_v2
-
-        with closing(connect(ledger_path)) as db, db:
-            classify_sessions(db, src, records, [neon_session])
-            _add_call(db, "cc-synth-p2", 1, usd=4.0)
-
-            s_rows2 = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
-            # Past sessions NEVER re-attribute!
-            for old_sid in ("cc-synth-p1", "cc-synth-h1", "cc-synth-h2", "ses_synth_v1", "agy-synth-v1"):
-                assert s_rows2[old_sid]["program_root"] == "lane:synth_lane_v1"
-            assert s_rows2["cc-synth-p1"]["seat_role"] == "synth_lane_v1"
-            assert s_rows2["cc-synth-h1"]["seat_role"] == "helper"
-            assert s_rows2["cc-synth-h2"]["seat_role"] == "helper"
-            # New session lands in synth_lane_v2!
-            assert (s_rows2["cc-synth-p2"]["program_root"], s_rows2["cc-synth-p2"]["seat_role"]) == (
-                "lane:synth_lane_v2", "synth_lane_v2"
-            )
-
-            rep2 = make_report(db, START, END)
-            progs2 = {r["program"]: r["sessions"] for r in rep2["programs"]}
-            assert progs2["lane:synth_lane_v1"] == 5
-            assert progs2["lane:synth_lane_v2"] == 1
-
-            db_lines.label_lines(db)
-            l2 = {r["session_id"]: dict(r) for r in db.execute("SELECT * FROM session_lines")}
-            assert l2["cc-synth-p1"]["line"] == "lane:synth_lane_v1"
-            assert l2["cc-synth-h2"]["line"] == "lane:synth_lane_v1"
-            assert l2["cc-synth-p2"]["line"] == "lane:synth_lane_v2"
-
-        with closing(sqlite3.connect(ledger_path.as_uri() + "?mode=ro", uri=True)) as ro:
-            vu2 = view_usage.build_usage(ro, START, END)
-            lanes2 = {r["lane"]: r for r in vu2["rows"]}
-            assert set(lanes2) == {"synth_lane_v1", "synth_lane_v2"}
-            assert lanes2["synth_lane_v1"]["title"] == "Synth Lane V1"
-            assert lanes2["synth_lane_v1"]["total"]["calls"] == 5
-            assert lanes2["synth_lane_v2"]["title"] == "Synth Lane V2"
-            assert lanes2["synth_lane_v2"]["total"]["calls"] == 1
-
-            agg2 = posture.aggregate_spend(posture.read_spend(ro, START, END), now=END, family_points={"claude": 10.0})
-            assert agg2["outside"]["claude"]["Synth Lane V1"]["usd"] == pytest.approx(6.0)
-            assert agg2["outside"]["claude"]["Synth Lane V2"]["usd"] == pytest.approx(4.0)
-    finally:
-        src.close()
+            db.close()
 
 
-def test_claude_ingest_preserves_birth_metadata_and_role_edge_cases(tmp_path):
-    """usage_db_claude._upsert_sessions preserves accounting_owner, lifetime_class, standing_role,
-    and fork_source without leaking fork_source/standing_role onto native subagents; role() honors
-    is_manager_agent (H03) and W1-B fork kinds."""
-    # Role checks for H03 and W1-B fork kinds
-    assert role({"agent": "custom-mgr", "metadata": {"kind": "manager"}})[0] == "Manager"
-    assert role({"agent": "conductor", "metadata": {"kind": "conductor_fork"}})[0] == "Conductor fork"
-    assert role({"metadata": {"kind": "manager_fork"}})[0] == "fork / forklift"
-    assert role({"metadata": {"kind": "seat_fork"}})[0] == "pre-pass fork"
-    # 6-letter lane names ("memory", "engine", "finder") must never be misclassified as AP handles!
-    for lane in ("memory", "engine", "finder", "desk", "probe"):
-        assert birth_lane_owner(lane) == lane
-        assert lane_display_name(lane) == lane.capitalize()
-    assert birth_lane_owner("[ap:TE5SN4]") is None
-    assert birth_lane_owner("program") is None
-    assert birth_lane_owner("manager") is None
-    assert birth_lane_owner("standing") is None
-    assert birth_lane_owner("standing:inbox") == "standing:inbox"
-
-    # Claude ingest metadata preservation check
-    projects = tmp_path / "projects"
-    proj_dir = projects / "-tmp-test"
-    proj_dir.mkdir(parents=True)
-    sid = "11111111-2222-3333-4444-555555555555"
-    ts = datetime.fromtimestamp(START + 20, timezone.utc).isoformat().replace("+00:00", "Z")
-    line = json.dumps({
-        "type": "assistant", "uuid": "u1", "timestamp": ts, "sessionId": sid,
-        "message": {"id": "msg_01", "role": "assistant", "model": "claude-haiku-5-5",
-                    "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0,
-                              "cache_creation_input_tokens": 0}, "stop_reason": "end_turn"},
-    })
-    (proj_dir / f"{sid}.jsonl").write_text(line + "\n", encoding="utf-8")
-    sub_dir = proj_dir / sid / "subagents"
-    sub_dir.mkdir(parents=True)
-    sub_line = json.dumps({
-        "type": "assistant", "uuid": "u2", "timestamp": ts, "sessionId": sid, "agentId": "sub1",
-        "message": {"id": "msg_02", "role": "assistant", "model": "claude-haiku-5-5",
-                    "usage": {"input_tokens": 8, "output_tokens": 4, "cache_read_input_tokens": 0,
-                              "cache_creation_input_tokens": 0}, "stop_reason": "end_turn"},
-    })
-    (sub_dir / "agent-sub1.jsonl").write_text(sub_line + "\n", encoding="utf-8")
-
-    records = {
-        sid: {
-            "execution_id": f"cc-{sid}", "native_uuid": sid, "role": "worker", "agent": "quick-haiku55-high",
-            "labels": {"kind": "standing", "standing_role": "inbox", "accounting_owner": "standing:inbox",
-                       "lifetime_class": "standing", "fork_source": "manager", "title": "Inbox-050"},
-        }
+def test_standing_lane_never_comes_from_a_title_role_or_id_prefix(tmp_path):
+    """Only an exact recoverable seat counts; a recorded program always keeps ownership."""
+    sessions = {
+        "desk-looking-id": record("desk-looking-id", role="desk", label="Desk agent"),
+        "ses-primary": record("ses-primary", role="standing", seat="role:primary", label="Desk-001"),
+        "ses-unknown": record("ses-unknown", role="standing", seat="role:desk-old", label="Desk-002"),
+        "ses-case": record("ses-case", role="standing", seat="role:Desk", label="Desk-003"),
+        "ses-program": record("ses-program", program=PROG, seat="role:desk"),
     }
-    db = connect(tmp_path / "ledger.sqlite")
+    db = connect(tmp_path / "usage.sqlite")
     try:
-        ingest_claude(db, projects, records, START, END)
-        parent_md = json.loads(db.execute("SELECT metadata FROM sessions WHERE id=?", (f"cc-{sid}",)).fetchone()[0])
-        sub_md = json.loads(db.execute("SELECT metadata FROM sessions WHERE id=?", (f"cc-{sid}/agent-sub1",)).fetchone()[0])
-        assert parent_md["accounting_owner"] == "standing:inbox"
-        assert parent_md["lifetime_class"] == "standing"
-        assert parent_md["standing_role"] == "inbox"
-        assert parent_md["fork_source"] == "manager"
-        # Native subagent inherits accounting_owner & lifetime_class, but not fork_source or standing_role
-        assert sub_md["accounting_owner"] == "standing:inbox"
-        assert sub_md["lifetime_class"] == "standing"
-        assert "fork_source" not in sub_md
-        assert "standing_role" not in sub_md
+        for sid in sessions:
+            db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                       (sid, "opencode", START))
+        assert classify_sessions(db, Room(sessions))["errors"] == []
+        rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
+        for sid in set(sessions) - {"ses-program"}:
+            assert rows[sid]["program_root"] is None
+            assert rows[sid]["attribution_kind"] == rows[sid]["attribution_source"] == "unattributed"
+        assert rows["ses-program"]["program_root"] == PROG
+        assert rows["ses-program"]["attribution"] == "Room session record"
     finally:
         db.close()
 
 
-# ---------------------------------------------------------------------------
-# Witness 3 (unit): Test-host isolation guards, sanitizer & config-dir wiring
-# ---------------------------------------------------------------------------
+class ClaudeTranscripts(unittest.TestCase):
+    """usage_db_claude reads a transcript only at the path Room records, and ingests its subagent files once."""
 
-def test_witness3_test_config_dir_guards_and_sanitizer_preserved(tmp_path):
-    """Production STATE_ROOT and ~/.claude refuse test_config_dir; launch.sanitize_environment
-    and accounts.account_environment remain strictly untouched."""
-    # Production sanitizer still strips CLAUDE_CONFIG_DIR
-    sanitized, removed = cc_launch.sanitize_environment({"PATH": "/usr/bin", "CLAUDE_CONFIG_DIR": "/tmp/evil"})
-    assert "CLAUDE_CONFIG_DIR" not in sanitized
-    assert "CLAUDE_CONFIG_DIR" in removed
-    # accounts.account_environment still sets CLAUDE_CONFIG_DIR strictly from account
-    applied = cc_accounts.account_environment({"PATH": "/usr/bin"}, {"config_dir": "/tmp/isolated"})
-    assert applied["CLAUDE_CONFIG_DIR"] == "/tmp/isolated"
-    cleared = cc_accounts.account_environment({"PATH": "/usr/bin", "CLAUDE_CONFIG_DIR": "/tmp/x"}, {"config_dir": None})
-    assert "CLAUDE_CONFIG_DIR" not in cleared
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = connect(self.root / "usage.sqlite")
+        self.sid = "11111111-2222-3333-4444-555555555555"
+        self.projects = self.root / "projects" / "-tmp-test"
+        self.projects.mkdir(parents=True)
+        self.transcript = self.projects / f"{self.sid}.jsonl"
+        ts = datetime.fromtimestamp(START + 20, timezone.utc).isoformat().replace("+00:00", "Z")
+        self.transcript.write_text(json.dumps({
+            "type": "assistant", "uuid": "u1", "timestamp": ts, "sessionId": self.sid,
+            "message": {"id": "msg_01", "role": "assistant", "model": "claude-haiku-5-5",
+                        "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0,
+                                  "cache_creation_input_tokens": 0},
+                        "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/r/a"}}],
+                        "stop_reason": "tool_use"},
+        }) + "\n", encoding="utf-8")
+        sub_dir = self.projects / self.sid / "subagents"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / "agent-sub1.jsonl").write_text(json.dumps({
+            "type": "assistant", "uuid": "u2", "timestamp": ts, "sessionId": self.sid, "agentId": "sub1",
+            "message": {"id": "msg_02", "role": "assistant", "model": "claude-haiku-5-5",
+                        "usage": {"input_tokens": 8, "output_tokens": 4, "cache_read_input_tokens": 0,
+                                  "cache_creation_input_tokens": 0},
+                        "content": [], "stop_reason": "end_turn"},
+        }) + "\n", encoding="utf-8")
+        self.db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at, transcript_path) "
+                        "VALUES (?,?,?,?)", (self.sid, "claude", START, str(self.transcript)))
+        self.db.commit()
+        self.room = Room({self.sid: record(self.sid, role="implementer", program=PROG, engine="claude",
+                                          login=None, transcript_path=str(self.transcript))})
 
-    # Production STATE_ROOT refuses test_config_dir
-    with pytest.raises(ValueError, match="isolated non-production host"):
-        cc_host.Host(root=cc_host.STATE_ROOT, socket_path=tmp_path / "host.sock",
-                     test_config_dir=tmp_path / "cfg")
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
 
-    # ~/.claude and paths inside ~/.claude are refused
-    with pytest.raises(ValueError, match="outside ~/.claude"):
-        cc_host.Host(root=tmp_path / "state", socket_path=tmp_path / "host.sock",
-                     test_config_dir=Path.home() / ".claude")
-    with pytest.raises(ValueError, match="outside ~/.claude"):
-        cc_host.Host(root=tmp_path / "state", socket_path=tmp_path / "host.sock",
-                     test_config_dir=Path.home() / ".claude" / "projects")
+    def test_the_rooms_transcript_and_its_subagent_file_ingest_once(self):
+        receipt = ingest_claude(self.db, self.room)
+        self.assertEqual((receipt["sessions"], receipt["files"], receipt["calls"]), (1, 2, 2))
+        self.assertEqual(receipt["errors"], [])
+        calls = {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM calls ORDER BY timestamp")}
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tool_calls WHERE tool='Read'").fetchone()[0], 1)
+        files = {r["path"]: dict(r) for r in self.db.execute("SELECT * FROM ingest_files")}
+        self.assertEqual(files[str(self.transcript)]["is_subagent"], 0)
+        sub = next(v for k, v in files.items() if k.endswith("agent-sub1.jsonl"))
+        self.assertEqual((sub["is_subagent"], sub["agent_id"]), (1, "sub1"))
 
-
-def test_witness3_isolated_host_prepares_private_projects_and_transcript_path(tmp_path, monkeypatch):
-    """Isolated Host prepares a private non-symlink projects/ dir, copies credentials read-only
-    for stored OAuth, refuses symlinked projects/, and sets native_transcript_path_expected there."""
-    fake_home = tmp_path / "home"
-    (fake_home / ".claude").mkdir(parents=True)
-    (fake_home / ".claude" / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"t"}}', encoding="utf-8")
-    (fake_home / ".claude.json").write_text('{"hasCompletedOnboarding":true}', encoding="utf-8")
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-    cfg_dir = tmp_path / "claude-config"
-    host = cc_host.Host(
-        root=tmp_path / "state",
-        socket_path=tmp_path / "host.sock",
-        test_config_dir=cfg_dir,
-        auth_check=lambda: asyncio.sleep(0, result={"authMethod": "claude.ai"}),
-        launch_builder=lambda *a, **kw: {},
-    )
-    try:
-        account = {"label": "personal", "config_dir": None, "identity": "id1", "epoch": 1}
-        prepared = host._prepare_test_config_dir(account, use_stored_oauth=True)
-        assert prepared == cfg_dir.resolve()
-        assert (cfg_dir / "projects").is_dir() and not (cfg_dir / "projects").is_symlink()
-        assert (cfg_dir / ".credentials.json").is_file() and not (cfg_dir / ".credentials.json").is_symlink()
-        assert (cfg_dir / ".claude.json").is_file() and not (cfg_dir / ".claude.json").is_symlink()
-
-        # Refuse symlinked projects/ inside test_config_dir
-        bad_cfg = tmp_path / "bad-cfg"
-        bad_cfg.mkdir()
-        (bad_cfg / "projects").symlink_to(fake_home / ".claude")
-        host.test_config_dir = bad_cfg
-        with pytest.raises(ValueError, match="must not be a symlink"):
-            host._prepare_test_config_dir(account, use_stored_oauth=False)
-    finally:
-        host.store.db.close()
-        os.close(host.host_lock)
+        # A second pass re-reads from the byte cursor and writes nothing new.
+        again = ingest_claude(self.db, self.room)
+        self.assertEqual((again["calls"], again["calls_changed"]), (0, 0))
 
 
-# ---------------------------------------------------------------------------
-# Witness 4: Pre-cutover preservation & read-only compatibility
-# ---------------------------------------------------------------------------
+class Witness4(unittest.TestCase):
+    """Pre-cutover rows keep their values through a classify and a labelling pass, and so does a daily fold."""
 
-def test_witness4_pre_cutover_and_folded_rows_remain_unchanged(tmp_path):
-    """Historical unstamped manager:, job:manager:, job:manager-label:, session:, and daily
-    folded rows remain completely unchanged across classify_sessions, oc_view_usage, oc_posture,
-    and usage_db_lines."""
-    ledger_path = tmp_path / "pre_cutover.sqlite"
-    src = _make_opencode_db(tmp_path / "oc.sqlite")
-    try:
-        with closing(connect(ledger_path)) as db, db:
-            db.executemany(
-                "INSERT INTO programs(id, name, kind, attribution) VALUES (?,?,?,?)",
-                [
-                    ("manager:cc-old-mgr", "Manager · conversation", "manager", "historical"),
-                    ("job:manager:cc-old-mgr:cc-old-fork", "Quick job · fork", "job", "historical"),
-                    ("job:manager-label:310:[ap:OLDJOB]", "Quick job · ad-hoc", "job", "historical"),
-                    ("session:ses_old_bare", "Session · bare", "session", "historical"),
-                ],
-            )
-            upsert_session(db, {"id": "cc-old-mgr", "backend": "claude", "program_root": "manager:cc-old-mgr",
-                                "seat_role": "Manager", "agent": "manager", "metadata": "{}"})
-            upsert_session(db, {"id": "cc-old-fork", "backend": "claude",
-                                "program_root": "job:manager:cc-old-mgr:cc-old-fork",
-                                "seat_role": "fork / forklift", "metadata": "{}"})
-            upsert_session(db, {"id": "cc-old-job", "backend": "claude",
-                                "program_root": "job:manager-label:310:[ap:OLDJOB]",
-                                "seat_role": "quick worker", "metadata": "{}"})
-            upsert_session(db, {"id": "ses_old_bare", "backend": "opencode",
-                                "program_root": "session:ses_old_bare",
-                                "seat_role": "unknown", "metadata": None})
-            # Daily folded historical row
-            db.execute(
-                "INSERT INTO daily(day, provider, model, program_root, seat_role, billing_account, calls, api_proxy_usd) "
-                "VALUES (?, 'anthropic', 'claude-opus-5-5', 'job:manager-label:300:[ap:FOLDED]', 'quick worker', 'personal', 5, 12.5)",
-                (START - 86400,),
-            )
-            for i, sid in enumerate(("cc-old-mgr", "cc-old-fork", "cc-old-job", "ses_old_bare"), 1):
-                _add_call(db, sid, i, usd=1.0)
-            _seed_claude_meter(db)
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = connect(Path(self.tmp.name) / "usage.sqlite")
 
-            before_sessions = {
-                r["id"]: dict(r) for r in db.execute("SELECT id, program_root, seat_role, metadata FROM sessions")
-            }
-            before_daily = [dict(r) for r in db.execute("SELECT * FROM daily")]
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
 
-            # Classify a brand-new unrelated post-cutover session; pre-cutover rows must stay untouched
-            new_rec = _claude_record("new-desk", vocab.Start("desk"), title="New desk")
-            classify_sessions(db, src, {"new-desk": new_rec})
+    def test_a_pre_cutover_row_and_a_daily_fold_are_not_rewritten(self):
+        for sid, program, role in (("cc-old-mgr", "manager:cc-old-mgr", "Manager"),
+                                   ("cc-old-job", "job:manager-label:310:[ap:OLDJOB]", "quick worker"),
+                                   ("ses_old_bare", "session:ses_old_bare", "unknown")):
+            upsert_session(self.db, {"id": sid, "backend": "claude" if sid.startswith("cc-") else "opencode",
+                                     "program_root": program, "seat_role": role})
+            self.db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                            (sid, "claude" if sid.startswith("cc-") else "opencode", START))
+        self.db.execute(
+            "INSERT INTO daily(day, provider, model, program_root, seat_role, billing_account, calls, api_proxy_usd) "
+            "VALUES (?, 'anthropic', 'claude-opus-5-5', 'job:manager-label:300:[ap:FOLDED]', 'quick worker', "
+            "'personal', 5, 12.5)", (START - 86400,))
+        for n, sid in enumerate(("cc-old-mgr", "cc-old-job", "ses_old_bare"), 1):
+            _add_call(self.db, sid, n)
+        self.db.commit()
+        before = {r["id"]: dict(r) for r in self.db.execute(
+            "SELECT id, program_root, seat_role FROM sessions")}
+        before_daily = [dict(r) for r in self.db.execute("SELECT * FROM daily")]
 
-            after_sessions = {
-                r["id"]: dict(r)
-                for r in db.execute("SELECT id, program_root, seat_role, metadata FROM sessions WHERE id != 'cc-new-desk'")
-            }
-            after_daily = [dict(r) for r in db.execute("SELECT * FROM daily")]
-            assert after_sessions == before_sessions
-            assert after_daily == before_daily
+        # A brand-new post-cutover session is classified; nothing pre-cutover moves.
+        new = record("ses-new", role="desk", program="lane:desk")
+        self.db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                        ("ses-new", "opencode", START))
+        self.db.commit()
+        classify_sessions(self.db, Room({"ses-new": new}))
+        after = {r["id"]: dict(r) for r in self.db.execute(
+            "SELECT id, program_root, seat_role FROM sessions WHERE id!='ses-new'")}
+        self.assertEqual(after, before)
+        self.assertEqual([dict(r) for r in self.db.execute("SELECT * FROM daily")], before_daily)
+        self.assertEqual(self.db.execute("SELECT program_root FROM sessions WHERE id='ses-new'").fetchone()[0],
+                         "lane:desk")
 
-            # usage_db_lines keeps pre-cutover shapes & lines intact
-            db_lines.label_lines(db)
-            lines = {r["session_id"]: dict(r) for r in db.execute("SELECT * FROM session_lines")}
-            assert (lines["cc-old-mgr"]["program_shape"], lines["cc-old-mgr"]["line"]) == ("manager", "manager:cc-old-mgr")
-            assert (lines["cc-old-fork"]["program_shape"], lines["cc-old-fork"]["line"]) == (
-                "job", "job:manager:cc-old-mgr:cc-old-fork"
-            )
-            assert (lines["cc-old-job"]["program_shape"], lines["cc-old-job"]["line"]) == (
-                "job", "job:manager-label:310:[ap:OLDJOB]"
-            )
-            assert (lines["ses_old_bare"]["program_shape"], lines["ses_old_bare"]["line"]) == (
-                "session", "session:ses_old_bare"
-            )
+        db_lines.label_lines(self.db)
+        lines = {r["session_id"]: dict(r) for r in self.db.execute("SELECT * FROM session_lines")}
+        self.assertEqual((lines["cc-old-mgr"]["line"], lines["cc-old-mgr"]["line_basis"]),
+                         ("manager:cc-old-mgr", "room:program_kind=manager"))
+        self.assertEqual(lines["cc-old-job"]["line"], "job:manager-label:310:[ap:OLDJOB]")
+        self.assertEqual(lines["ses_old_bare"]["line"], "session:ses_old_bare")
+        self.assertEqual(lines["ses-new"]["line"], "lane:desk")
 
-        with closing(sqlite3.connect(ledger_path.as_uri() + "?mode=ro", uri=True)) as ro:
-            vu = view_usage.build_usage(ro, START, END)
-            lanes = {r["lane"]: r for r in vu["rows"]}
-            assert lanes["managers"]["title"] == "Manager conversations"
-            assert lanes["forks"]["title"] == "Forks and forklifts"
-            assert lanes["unattributed"]["title"] == "Unattributed"
-            assert lanes["unattributed"]["total"]["calls"] == 2  # cc-old-job + ses_old_bare
 
-            agg = posture.aggregate_spend(posture.read_spend(ro, START, END), now=END, family_points={"claude": 4.0})
-            out = agg["outside"]["claude"]
-            assert out["Managers"]["usd"] == pytest.approx(1.0)
-            assert out["forks"]["usd"] == pytest.approx(1.0)
-            assert out["Manager jobs"]["usd"] == pytest.approx(1.0)
-            assert out["other"]["usd"] == pytest.approx(1.0)
-    finally:
-        src.close()
+def test_the_deleted_role_ladder_and_meta_vocabulary_are_unreachable():
+    """Attribution has one source in v7: there is no role ladder left to consult and no meta vocabulary to read."""
+    import usage_db_report
+    import usage_db_sources
+
+    assert not hasattr(usage_db_sources, "role")
+    assert not hasattr(usage_db_report, "role")
+    assert importlib.util.find_spec("engine.meta") is None, "engine.meta must not exist in the v7 tree"
+
+
+if __name__ == "__main__":
+    unittest.main()

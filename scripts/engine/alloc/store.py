@@ -1,53 +1,50 @@
-"""Whole-row allocator codecs, versioned writes and the one-time legacy cutover.
+"""Whole-row allocator codecs, versioned writes, and bounded keep operations (step 4).
 
-Steady-state reads never initialize a schema or inspect a Workflowy note or state file. Every extended write passes a
-write-admission gate (``imported_w6_at``) and the caller-scoped generation witnesses live inside the same
-``BEGIN IMMEDIATE`` transaction that writes the rows.
+Steady-state reads never initialize a schema or inspect a Workflowy note or state file. After step 4
+raises ``alloc``'s writer and reader floors to 4, admission is enforced by ``Store`` floors alone
+with zero legacy import gate, zero look tables, and zero retired ``engine_events`` writes.
 """
 from __future__ import annotations
 
-import hashlib
-import json
-import math
-import os
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace
-from pathlib import Path
+from dataclasses import dataclass, replace
+import json
+import math
 import re
 import time
 
 from ..store import Store, StoreError
-from .models import (ActuationRecord, AllocatorReport, ArtifactRecord, Cap, ConstraintRef, ConstraintRefKind,
-                     DirectiveRecord, DirectiveSeat, HoldRecord, LadderRecord, LadderRung, Lookback, NoticeRecord,
-                     PriceCell, PriceRun, QueueEntry, SpikeRecord, VariableRef, VariableRefKind, cap_limit_amount,
-                     format_lookback, parse_cap, parse_lookback)
-from .schema import (ALLOC_CORE_TABLES, ALLOC_TABLES, JSON_COLUMNS, KEY_COLUMNS, SCHEMA_NAME, TABLE_COLUMNS,
-                     VERSIONED_TABLES, ensure, missing_tables, present, present_core, present_extended)
+from .models import DirectiveRecord, DirectiveSeat, LadderRung
+from .schema import (
+    JSON_COLUMNS,
+    TABLE_COLUMNS,
+    VERSIONED_TABLES,
+    ensure,
+    present,
+)
 
 UNSET = object()
 STATES = frozenset(("active", "paused", "stopped", "halted"))
-SOURCES = frozenset(("allocator_loop", "allocator_seat", "manager", "dan", "seed"))
-FAMILIES = frozenset(("claude", "chatgpt", "grok", "kimi", "glm", "go", "ollama", "cmdcode",
-                      "opendesign", "neon", "openrouter"))
-JSON_FIELDS = frozenset(("closed_families", "role_seats", "extra_seats", "hard_accounts",
-                         "closed_routes", "watch_accounts"))
-LOOK_COLUMNS = ("scope", "hard_accounts", "closed_routes", "watch_accounts", "look_at", "version")
-VERB_POLICY_STATE = {"run": "active", "pause": "paused", "halt": "halted", "stop": "halted"}
-# The inverse of VERB_POLICY_STATE for a policy change made by state: a "paused" program is steered with verb
-# "pause", not with the default "run".
+QUEUE_CLASSES = frozenset({"critical", "important", "background"})
+QUEUE_CARES = frozenset({"strict", "careful", "flexible", "open"})
+HOLD_RELEASE_KINDS = frozenset({"resume", "manual", "sealed", "at"})
+HOLD_STATES = frozenset({"active", "released", "lifted"})
+LADDER_SCOPE_KINDS = frozenset({"global", "crunch_overlay", "program"})
+LADDER_TIERS = frozenset({"preferred", "acceptable", "last_resort"})
+FAMILIES = frozenset((
+    "claude", "chatgpt", "grok", "kimi", "glm", "go", "ollama", "cmdcode",
+    "opendesign", "neon", "openrouter",
+))
+JSON_FIELDS = frozenset(("closed_families", "role_seats"))
+VERB_POLICY_STATE = {"run": "active", "pause": "paused", "halt": "halted", "stop": "stopped"}
 POLICY_STATE_VERB = {"active": "run", "paused": "pause", "halted": "halt", "stopped": "stop"}
-SPEND_OVERLAP_SECONDS = 7200
 PRUNE_DIRECTIVE_SECONDS = 90 * 86400
-PRUNE_ACTUATION_SECONDS = 90 * 86400
-PRUNE_PRICE_SECONDS = 30 * 86400
-PRUNE_NOTICE_SECONDS = 30 * 86400
-PRUNE_PRICE_CELL_LIMIT_SECONDS = 90 * 86400
-ARTIFACT_ROOT = ("opencode-companion", "allocator")
+KEEP_JOB_ACTOR = "job:oc-allocator-loop"
 
 
 class ConflictError(StoreError):
-    """The caller's observed version or idempotency key is stale; no update or event was committed."""
+    """The caller's observed version or idempotency key is stale; nothing was committed."""
 
 
 class CoverageError(StoreError):
@@ -69,15 +66,106 @@ class PruneResult:
 
 
 def canonical_program(program):
-    text = str(program or "").strip().removeprefix("program:")
-    match = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]|([A-Za-z0-9]+)", text, re.I)
+    if not isinstance(program, str):
+        raise ValueError("expected a program AP handle")
+    text = program.strip().removeprefix("program:")
+    match = re.fullmatch(r"\[ap:([A-Za-z0-9]{3,})\]|([A-Za-z0-9]{3,})", text, re.I)
     if not match:
         raise ValueError("expected a program AP handle")
     return f"[ap:{(match[1] or match[2]).upper()}]"
 
 
-def _scope(value):
-    return "*" if value == "*" else "program:" + canonical_program(value)
+def _parse_optional_program(program) -> str | None:
+    if program is None:
+        return None
+    return canonical_program(program)
+
+
+def _try_ap_program(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.lower().startswith(("[ap:", "program:[ap:")):
+        return None
+    return canonical_program(text)
+
+
+def _normalize_role_key(value) -> str:
+    return " ".join(str(value).replace("_", " ").replace("-", " ").casefold().split())
+
+
+def _authorize_alloc_act(tx, *, allowed_seats, caller=None, env=None) -> tuple[str, str]:
+    """Attest caller inside `tx` via I-3 check_caller and verify holds(tx, caller, seat)."""
+    from ..state import StateRefused, sessions as state_sessions
+
+    caller_row = state_sessions.check_caller(tx, caller, env)
+    sid = str(caller_row["id"])
+    seats = tuple(dict.fromkeys(s for s in allowed_seats if s))
+    for seat in seats:
+        if state_sessions.holds(tx, sid, seat):
+            return sid, seat
+    raise StateRefused(
+        "no_authority",
+        f"session {sid!r} holds none of {', '.join(seats)}",
+    )
+
+
+def _program_is_sealed(store, tx, program: str) -> bool:
+    """Read Room.program(program, tx=tx, live=False); True iff lifecycle=='sealed', False on not_found, raises on error."""
+    from ..room import Room
+
+    ans = Room.over(store).program(program, tx=tx, live=False)
+    if not isinstance(ans, dict):
+        raise CoverageError(f"Room.program({program}) returned invalid envelope")
+    if ans.get("error") or ans.get("ok") is False:
+        err = ans.get("error")
+        code = err.get("code") if isinstance(err, dict) else ans.get("code")
+        if code == "not_found":
+            return False
+        raise CoverageError(f"Room.program({program}) failed: {err}")
+    data = ans.get("data")
+    if not isinstance(data, dict):
+        raise CoverageError(f"Room.program({program}) returned invalid data")
+    return data.get("lifecycle") == "sealed"
+
+
+def _check_program_not_sealed(store, tx, program: str) -> None:
+    """R6 (b): refuse program_already_sealed if Room.program(program, tx) reads sealed."""
+    from ..state import StateRefused
+
+    if _program_is_sealed(store, tx, program):
+        raise StateRefused("program_already_sealed", f"program {program} is already sealed")
+
+
+def _reject_unknown_keys(mapping, *, allowed, where: str, extra=()) -> None:
+    if not isinstance(mapping, Mapping):
+        return
+    permitted = frozenset(allowed) | frozenset(extra)
+    unknown = sorted(set(mapping) - permitted)
+    if unknown:
+        raise ValueError(f"{where}: unsupported field(s): {', '.join(unknown)}")
+
+
+def _normalize_rung_row(rung, *, ladder_id: str) -> dict:
+    if isinstance(rung, LadderRung):
+        row = rung.to_row()
+    elif isinstance(rung, Mapping):
+        _reject_unknown_keys(rung, allowed=TABLE_COLUMNS["alloc_ladder_rungs"], where="alloc_ladder_rungs")
+        row = dict(rung)
+    else:
+        raise ValueError("rung must be a LadderRung or mapping")
+    row.setdefault("ladder_id", ladder_id)
+    if row["ladder_id"] != ladder_id:
+        raise ValueError(f"rung ladder_id {row['ladder_id']!r} does not match {ladder_id!r}")
+    tier = row.get("tier")
+    if tier not in LADDER_TIERS:
+        raise ValueError(f"alloc_ladder_rungs.tier must be one of {sorted(LADDER_TIERS)}, got {tier!r}")
+    row.setdefault("model", "")
+    row.setdefault("effort", "")
+    row.setdefault("account", "")
+    row.setdefault("route_pool", "")
+    row.setdefault("banned", 0)
+    return row
 
 
 def _number(value, name):
@@ -104,14 +192,6 @@ def _seats(value):
     return {" ".join(k.lower().split()): v for k, v in value.items()}
 
 
-def _routes(value):
-    if not isinstance(value, dict) or any(not isinstance(k, str) or not k.strip() for k in value):
-        raise ValueError("closed_routes must be an account mapping")
-    # Reasons are bounded atomic JSON supplied by the look owner, not SQL selection fields.
-    json.dumps(value, allow_nan=False)
-    return value
-
-
 def _dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
@@ -121,95 +201,34 @@ def _decode(row):
         return None
     out = dict(row)
     try:
-        for key in JSON_FIELDS & out.keys():
-            out[key] = json.loads(out[key])
-        if "program" in out:
-            canonical_program(out["program"])
-            if out["state"] not in STATES or out["source"] not in SOURCES:
-                raise ValueError("unknown policy enum")
-            _strings(out["closed_families"], "closed_families", allowed=FAMILIES)
-            _seats(out["role_seats"])
-            _strings(out["extra_seats"], "extra_seats")
-        else:
-            _scope(out["scope"])
-            _strings(out["hard_accounts"], "hard_accounts")
-            _strings(out["watch_accounts"], "watch_accounts")
-            _routes(out["closed_routes"])
-            # W1-F2 readers see exactly the six columns they were built against; the extended generation is read
-            # through the raw-row helpers below, never leaked into this dict.
-            out = {key: out[key] for key in LOOK_COLUMNS}
+        canonical_program(out["program"])
+        if out["state"] not in STATES:
+            raise ValueError("unknown policy state")
+        if out.get("closed_families") is not None:
+            decoded_closed = (
+                json.loads(out["closed_families"])
+                if isinstance(out["closed_families"], str)
+                else out["closed_families"]
+            )
+            out["closed_families"] = _strings(decoded_closed, "closed_families", allowed=FAMILIES)
+        if out.get("role_seats") is not None:
+            decoded_seats = (
+                json.loads(out["role_seats"])
+                if isinstance(out["role_seats"], str)
+                else out["role_seats"]
+            )
+            out["role_seats"] = _seats(decoded_seats)
     except (ValueError, TypeError, KeyError) as error:
         raise CoverageError(f"invalid allocator row: {error}") from error
     return out
 
 
 def read_policy(store, program):
-    """Read an existing whole policy row without initializing storage."""
+    """Read an existing whole step-4 policy row without initializing storage."""
     if not present(store):
         return None
     rows = store.read("SELECT * FROM alloc_program_policy WHERE program=?", (canonical_program(program),))
     return _decode(rows[0]) if rows else None
-
-
-def read_look(store, program):
-    """Read the global and optional program look, with no schema admission."""
-    if not present(store):
-        return None, None
-    scopes = ("*", "program:" + canonical_program(program)) if program else ("*",)
-    decoded = [_decode(r) for r in store.read(
-        f"SELECT * FROM alloc_look_state WHERE scope IN ({','.join('?' for _ in scopes)})", scopes)]
-    found = {row["scope"]: row for row in decoded}
-    return found.get("*"), found.get(scopes[1]) if len(scopes) > 1 else None
-
-
-# @beacon[
-#   id=engine-alloc@preview_policy,
-#   slice_labels=opc-allocator,opc-engine,
-#   kind=ast,
-#   comment=Validate and merge one caller-input policy delta on the supplied read-only store with version CAS and no transaction or schema initialization; the writer uses this same rule inside its locked transaction.,
-# ]
-def preview_policy(store, program, *, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
-                   role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET,
-                   line_summary=UNSET, source, updated_by, expect_version=None, now=None):
-    """Validate one policy change and compute the row a write would store, with ZERO writes (the ``--dry-run`` path).
-
-    The ONE merge rule, shared with the writer: the exact validation, the ``expect_version`` ``ConflictError`` and the
-    merged next row (``version + 1``) over the admitted store. It opens no transaction and runs no schema ``ensure``, so
-    a read-only ``Store.reader()`` answers a preview. → (the stored row before, ``None`` for a program with no policy;
-    the row a write would store).
-    """
-    program = canonical_program(program)
-    if source not in SOURCES:
-        raise ValueError(f"unknown policy source: {source}")
-    if not isinstance(updated_by, str) or not updated_by.strip():
-        raise ValueError("updated_by must name the writer")
-    at = _number(time.time() if now is None else now, "now")
-    added = _strings(add_closed, "add_closed", allowed=FAMILIES)
-    removed = _strings(remove_closed, "remove_closed", allowed=FAMILIES)
-    old = read_policy(store, program)
-    version = old["version"] if old else 0
-    if expect_version is not None and expect_version != version:
-        raise ConflictError(f"{program}: expected version {expect_version}, found {version}")
-    row = dict(old or {"program": program, "state": "active", "closed_families": [], "role_seats": {},
-                       "extra_seats": [], "lines_cap": None, "line_summary": None})
-    for key, value in (("state", state), ("closed_families", closed_families), ("role_seats", role_seats),
-                       ("extra_seats", extra_seats), ("lines_cap", lines_cap), ("line_summary", line_summary)):
-        if value is not UNSET:
-            row[key] = value
-    if row["state"] not in STATES:
-        raise ValueError(f"unknown policy state: {row['state']}")
-    row["closed_families"] = sorted((set(_strings(row["closed_families"], "closed_families",
-                                                 allowed=FAMILIES)) | set(added)) - set(removed))
-    row["role_seats"] = _seats({**_seats(row["role_seats"]), **_seats(set_seats or {})})
-    row["extra_seats"] = sorted(set(_strings(row["extra_seats"], "extra_seats"))
-                                | set(_strings(add_extra, "add_extra")))
-    cap = row["lines_cap"]
-    if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
-        raise ValueError("lines_cap must be a nonnegative integer or null")
-    if row["line_summary"] is not None and not isinstance(row["line_summary"], str):
-        raise ValueError("line_summary must be text or null")
-    row.update(source=source, updated_by=updated_by, updated_at=at, version=version + 1)
-    return old, row
 
 
 def _at(now=None):
@@ -220,24 +239,11 @@ def _row_dict(row):
     return dict(row) if row is not None else None
 
 
-def _admitted(store):
-    """Whether extended ``alloc_*`` writes are open: all 17 tables and a non-null ``imported_w6_at``."""
-    if not present_extended(store):
-        return False
-    rows = store.read("SELECT imported_w6_at FROM alloc_look_state WHERE scope='*'")
-    return bool(rows) and rows[0]["imported_w6_at"] is not None
-
-
-def _require_admitted(store):
-    if not _admitted(store):
-        raise CoverageError("w6_cutover_import_required")
-
-
 _ALL_COLUMNS = frozenset(name for columns in TABLE_COLUMNS.values() for name in columns)
 
 
 def _content(row, fields):
-    """Merge an optional row mapping with flat keyword fields, keeping only real table columns."""
+    """Merge an optional row mapping with flat keyword fields, keeping only real step-4 table columns."""
     data = dict(row or {})
     for key, value in fields.items():
         if value is not UNSET and key in _ALL_COLUMNS:
@@ -246,25 +252,77 @@ def _content(row, fields):
 
 
 def _table_content(table, row, fields):
-    """Merge a record-oriented row (decoded ``*_json`` helpers included) with flat fields for ONE table.
-
-    A record-oriented caller supplies both ``x_json`` and its decoded ``x``; the decoded value wins so the
-    writer re-encodes it, exactly as it does for a flat ``x=`` keyword.
-    """
+    """Merge a record-oriented row (decoded ``*_json`` helpers included) with flat fields for ONE table."""
     allowed = TABLE_COLUMNS.get(table, ())
     json_columns = JSON_COLUMNS.get(table, ())
 
-    def pick(source, key):
-        if key in json_columns and key.removesuffix("_json") in source:
-            return source[key.removesuffix("_json")]
-        return source[key]
+    def pick(src, key):
+        if key in json_columns and key.removesuffix("_json") in src:
+            return src[key.removesuffix("_json")]
+        return src[key]
 
-    data = {key: pick(source, key) for key, source in ((k, row) for k in (row or {})) if key in allowed}
+    data = {key: pick(src, key) for key, src in ((k, row) for k in (row or {})) if key in allowed}
     for key, value in fields.items():
         if value is UNSET or key not in allowed:
             continue
         data[key] = pick(fields, key)
     return data
+
+
+def _validate_queue_fields(data: dict, *, require_declared: bool) -> None:
+    """Enforce declared class and care on alloc_queue writes with no silent defaults and no 'ordinary'."""
+    if "class" not in data:
+        if require_declared:
+            raise ValueError("alloc_queue.class is not recorded: supply critical, important, or background")
+    else:
+        raw_class = data["class"]
+        if raw_class is None or (isinstance(raw_class, str) and not raw_class.strip()):
+            if require_declared:
+                raise ValueError("alloc_queue.class is not recorded: supply critical, important, or background")
+            raise ValueError("alloc_queue.class: use critical, important, or background; 'ordinary' is refused")
+        if not isinstance(raw_class, str):
+            raise ValueError("alloc_queue.class: use critical, important, or background; 'ordinary' is refused")
+        klass = raw_class.strip().lower()
+        if klass not in QUEUE_CLASSES:
+            raise ValueError("alloc_queue.class: use critical, important, or background; 'ordinary' is refused")
+        data["class"] = klass
+
+    if "care" not in data:
+        if require_declared:
+            raise ValueError("alloc_queue.care is not recorded: supply strict, careful, flexible, or open")
+    else:
+        raw_care = data["care"]
+        if raw_care is None or (isinstance(raw_care, str) and not raw_care.strip()):
+            if require_declared:
+                raise ValueError("alloc_queue.care is not recorded: supply strict, careful, flexible, or open")
+            raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
+        if not isinstance(raw_care, str):
+            raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
+        care = raw_care.strip().lower()
+        if care not in QUEUE_CARES:
+            raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
+        data["care"] = care
+
+    for flag_col in ("unlined", "audit_final"):
+        if flag_col in data and data[flag_col] is not None:
+            raw_flag = data[flag_col]
+            if isinstance(raw_flag, bool) or not isinstance(raw_flag, int) or raw_flag not in (0, 1):
+                raise ValueError(f"alloc_queue.{flag_col} must be None, 0, or 1, got {raw_flag!r}")
+
+    for int_col in ("lines_min", "lines_max", "lines_fixed", "demand_lines"):
+        if int_col in data and data[int_col] is not None:
+            raw_int = data[int_col]
+            if isinstance(raw_int, bool) or not isinstance(raw_int, int) or raw_int < 0:
+                raise ValueError(f"alloc_queue.{int_col} must be None or a non-negative integer, got {raw_int!r}")
+
+    if "share" in data and data["share"] is not None:
+        raw_share = data["share"]
+        if isinstance(raw_share, bool) or not isinstance(raw_share, (int, float)):
+            raise ValueError(f"alloc_queue.share must be None or a finite number in (0, 1], got {raw_share!r}")
+        share_val = float(raw_share)
+        if not (math.isfinite(share_val) and 0.0 < share_val <= 1.0):
+            raise ValueError(f"alloc_queue.share must be None or a finite number in (0, 1], got {raw_share!r}")
+        data["share"] = share_val
 
 
 def _encode_row(table, data):
@@ -273,7 +331,12 @@ def _encode_row(table, data):
     for column, value in data.items():
         if column not in TABLE_COLUMNS.get(table, ()):
             raise ValueError(f"{table} has no column {column!r}")
-        row[column] = _dump(value) if column in json_columns else value
+        if value is None:
+            row[column] = None
+        elif column in json_columns:
+            row[column] = _dump(value)
+        else:
+            row[column] = value
     return row
 
 
@@ -302,123 +365,14 @@ def _update_row(tx, table, key, data, expected_version=UNSET):
         raise ConflictError(f"{table}: stale version or missing row")
 
 
-def _policy_extras(*, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(), role_seats=UNSET,
-                   set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET, line_summary=UNSET):
-    """The normalized policy deltas one commit applies, as the idempotency payload's own ``policy`` block.
-
-    An omitted delta keeps its presence flag at 0 so an identical retry hashes identically; a supplied one is
-    normalized through the same codecs the write uses, so two spellings of one change hash the same and a different
-    change under the same message key cannot.
-    """
-    if state is not UNSET and state not in STATES:
-        raise ValueError(f"unknown policy state: {state}")
-    return {
-        "has_state": 0 if state is UNSET else 1,
-        "state": None if state is UNSET else state,
-        "has_closed_families": 0 if closed_families is UNSET else 1,
-        "closed_families": (None if closed_families is UNSET
-                            else _strings(closed_families, "closed_families", allowed=FAMILIES)),
-        "add_closed": _strings(add_closed, "add_closed", allowed=FAMILIES),
-        "remove_closed": _strings(remove_closed, "remove_closed", allowed=FAMILIES),
-        "has_role_seats": 0 if role_seats is UNSET else 1,
-        "role_seats": None if role_seats is UNSET else _seats(role_seats),
-        "set_seats": None if set_seats is None else _seats(set_seats),
-        "has_extra_seats": 0 if extra_seats is UNSET else 1,
-        "extra_seats": None if extra_seats is UNSET else _strings(extra_seats, "extra_seats"),
-        "add_extra": _strings(add_extra, "add_extra"),
-        "has_lines_cap": 0 if lines_cap is UNSET else 1,
-        "lines_cap": None if lines_cap is UNSET else lines_cap,
-        "has_line_summary": 0 if line_summary is UNSET else 1,
-        "line_summary": None if line_summary is UNSET else line_summary,
-    }
-
-
-def _directive_payload(program, record: DirectiveRecord, seats, policy_extras=None) -> str:
-    """Hash only caller inputs, never an effective policy read or an automatically rendered body."""
-    payload = {
-        "program": program,
-        "verb": record.verb,
-        "has_lines": int(bool(record.has_lines)),
-        "lines": record.lines if record.has_lines else None,
-        "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
-        "has_audit_level": int(bool(record.has_audit_level)),
-        "audit_level": record.audit_level if record.has_audit_level else None,
-        "has_seats": int(bool(record.has_seats)),
-        "seats": [[str(s.role_or_ladder), int(s.rank_order), str(s.agent), str(s.account), int(s.slot_count)]
-                  for s in seats],
-        "has_closed_families": int(bool(record.has_closed_families)),
-        "closed_families": list(record.closed_families) if record.has_closed_families else None,
-        "has_wait": int(bool(record.has_wait)),
-        "wait_until": record.wait_until if record.has_wait else None,
-        "wait_reason": record.wait_reason,
-        "wait_account": record.wait_account,
-        "why": record.why,
-    }
-    if policy_extras is not None:
-        # The policy deltas the same commit applies: a differing delta under the same message key is not a retry.
-        payload["policy"] = dict(policy_extras)
-    return hashlib.sha256(_dump(payload).encode("utf-8")).hexdigest()
-
-
-def _commit_tuple(tx, program, directive_id, actuation_id, message_id):
-    """The committed four records, re-read inside the transaction so a retry returns identical values."""
-    policy = tx.execute("SELECT * FROM alloc_program_policy WHERE program=?", (program,)).fetchone()
-    directive = tx.execute("SELECT * FROM alloc_directives WHERE directive_id=?", (directive_id,)).fetchone()
-    actuation = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?", (actuation_id,)).fetchone()
-    message = None
-    if message_id is not None:
-        message = tx.execute("SELECT * FROM msg_messages WHERE id=?", (int(message_id),)).fetchone()
-    return (_decode(policy), _row_dict(directive), _row_dict(actuation), _row_dict(message))
-
-
-def _owner_witness():
-    """The calling process's own identity, recorded before an external spawn."""
-    from proc_witness import proc_witness
-
-    witness = proc_witness(os.getpid()) or {}
-    return {"owner_pid": os.getpid(), "owner_start_ticks": witness.get("start_ticks"),
-            "owner_boot_id": witness.get("boot_id") or ""}
-
-
-def _witness_alive(record, *, label: str = "process"):
-    """Whether a recorded witness still names the same live process; an unusable non-null one fails closed.
-
-    A witness with no pid is simply not alive (the unwitnessed spawn window routes to its explicit override); a
-    non-null pid whose record cannot be compared at all is the corrupt case and raises ``CoverageError`` instead of
-    being read as dead.
-    """
-    from proc_witness import witness_matches
-
-    if not isinstance(record, Mapping) or record.get("pid") is None:
-        return False
-    matched = witness_matches(record)
-    if matched is None:
-        raise CoverageError(f"corrupt_{label}_witness")
-    return bool(matched)
-
-
-def _process_group_alive(pgid, boot):
-    """Delegate process-group liveness to the shared owner, preserving the allocator's coverage errors."""
-    from proc_witness import process_group_alive
-    try:
-        return process_group_alive(pgid, boot)
-    except OSError as error:
-        raise CoverageError(str(error)) from error
-
-
-def _artifact_root() -> Path:
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(state).joinpath(*ARTIFACT_ROOT)
-
-
 # @beacon[
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Own allocator policy, look, queue, hold, spike, ladder, directive, actuation, price, artifact and notice writes with codecs, version CAS and event receipts, plus the Allocator-owned policy and message outbox in one literal ("alloc", "msg") transaction. The writer-only ensure_schema initializes the 17-table generation; File and memory factories keep engine storage opening inside this package, separate from callers' operational SQLite journals. Readers never initialize schema or scrape legacy records.,
+#   comment=Sole writer of the allocator's step-4 SQLite tables: fences all queue/hold/spike/ladder mutators and atomic compound apply_queue_edit inside Store.write('alloc') via I-3 check_caller and holds with R6 (b) sealed checks, R14 program-ladder role uniqueness, nullable unlined/audit_final, and create_hold queue-row program stamping/mismatch refusal, provides R6 (a) Allocator.on_program_sealed(tx, program, caller) and R12 Allocator.release_on_resume(tx, program, caller) for ('alloc', 'state') acts, owns directive commit on ('alloc', 'state'), and runs bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50).,
 # ]
 class Allocator:
-    """The sole writer of allocator policy and observed look closures."""
+    """The sole writer of the allocator's step-4 SQLite tables."""
 
     def __init__(self, store, *, mail=None):
         self.store = store
@@ -426,14 +380,14 @@ class Allocator:
         ensure(store)
 
     def ensure_schema(self):
-        """Idempotently apply the writer-only allocator schema; → this writer."""
+        """Idempotently apply breaking step 4; → this writer."""
         ensure(self.store)
         return self
 
     @classmethod
     @contextmanager
     def open(cls, path=None):
-        """Own one file writer's lifetime without exposing an engine file opener to a caller's journal code."""
+        """Own one file writer's lifetime."""
         with Store.open(path) as store:
             yield cls(store)
 
@@ -442,1153 +396,1039 @@ class Allocator:
         """The same writer over the Store's in-memory adapter, for isolated tests."""
         return cls(Store.memory())
 
-    # ------------------------------------------------------------------ policy and look (W1-F2)
-
-    def set_policy(self, program, *, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
-                   role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET,
-                   line_summary=UNSET, source, updated_by, expect_version=None, now=None):
-        """Write one policy change in its own ``alloc`` transaction; → the stored row."""
-        with self.store.write("alloc") as tx:
-            return self._apply_policy_in_tx(
-                tx, program, state=state, closed_families=closed_families, add_closed=add_closed,
-                remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
-                extra_seats=extra_seats, add_extra=add_extra, lines_cap=lines_cap,
-                line_summary=line_summary, source=source, updated_by=updated_by,
-                expect_version=expect_version, now=now)
-
-    def _apply_policy_in_tx(self, tx, program, *, state=UNSET, closed_families=UNSET, add_closed=(),
-                            remove_closed=(), role_seats=UNSET, set_seats=None, extra_seats=UNSET,
-                            add_extra=(), lines_cap=UNSET, line_summary=UNSET, source, updated_by,
-                            expect_version=None, now=None):
-        """Merge via the shared preview rule inside the caller's locked transaction, then write and journal."""
-        old, row = preview_policy(
-            self.store, program, state=state, closed_families=closed_families, add_closed=add_closed,
-            remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats, extra_seats=extra_seats,
-            add_extra=add_extra, lines_cap=lines_cap, line_summary=line_summary, source=source,
-            updated_by=updated_by, expect_version=expect_version, now=now)
-        program = row["program"]
-        keys = tuple(row)
-        values = tuple(_dump(row[k]) if k in JSON_FIELDS else row[k] for k in keys)
-        if old:
-            changed = tx.execute("UPDATE alloc_program_policy SET "
-                + ",".join(f"{k}=?" for k in keys if k != "program")
-                + " WHERE program=? AND version=?",
-                tuple(v for k, v in zip(keys, values) if k != "program") + (program, old["version"])).rowcount
-            if changed != 1:
-                raise ConflictError(f"{program}: policy changed before update")
-        else:
-            tx.execute(f"INSERT INTO alloc_program_policy ({','.join(keys)}) "
-                       f"VALUES ({','.join('?' for _ in keys)})", values)
-        tx.event("alloc.policy_changed", at=row["updated_at"], program=program, subject=program, before=old, policy=row,
-                 module="alloc")
-        return row
-
-    def record_look(self, scope, *, hard_accounts, closed_routes, watch_accounts, look_at, expect_version=None):
-        """Write one look's closure row with version CAS and an event receipt; never touches the spend cursor."""
-        scope = _scope(scope)
-        fields = {"hard_accounts": _strings(hard_accounts, "hard_accounts"),
-                  "closed_routes": _routes(closed_routes),
-                  "watch_accounts": _strings(watch_accounts, "watch_accounts"),
-                  "look_at": _number(look_at, "look_at")}
-        with self.store.write("alloc") as tx:
-            rows = self.store.read("SELECT * FROM alloc_look_state WHERE scope=?", (scope,))
-            old = _decode(rows[0]) if rows else None
-            version = old["version"] if old else 0
-            if expect_version is not None and expect_version != version:
-                raise ConflictError(f"{scope}: expected version {expect_version}, found {version}")
-            row = {"scope": scope, **fields, "version": version + 1}
-            tx.execute("INSERT INTO alloc_look_state "
-                       "(scope,hard_accounts,closed_routes,watch_accounts,look_at,version) VALUES (?,?,?,?,?,?) "
-                       "ON CONFLICT(scope) DO UPDATE SET hard_accounts=excluded.hard_accounts, "
-                       "closed_routes=excluded.closed_routes, watch_accounts=excluded.watch_accounts, "
-                       "look_at=excluded.look_at, version=excluded.version",
-                       (scope, _dump(fields["hard_accounts"]), _dump(fields["closed_routes"]),
-                        _dump(fields["watch_accounts"]), fields["look_at"], version + 1))
-            tx.event("alloc.look_recorded", at=fields["look_at"], subject=scope,
-                     program=scope.removeprefix("program:") if scope != "*" else None, look=row)
-        return row
-
-    # ------------------------------------------------------------------ the outbox commit
+    # ------------------------------------------------------------------ directive commit (U6-P12, R9/A16, R15 (c))
 
     # @beacon[
     #   id=engine-alloc@commit_directive_and_notify,
     #   slice_labels=opc-allocator,opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit policy first then its canonical effective directive and seat rungs, optional in-transaction compose_steer, Mail message and actuation in ONE literal ("alloc", "msg") transaction. Pure caller-input policy_extras hashing makes retries stable after intervening policy edits; idempotency precedes all C15 witnesses and the Conductor tenure fence. Explicit empty bodies still fail inside Mail.send and every failure rolls back the five tables together.,
+    #   comment=Sole directive act in one Store.write(('alloc', 'state')) transaction: attests caller via I-3 check_caller + holds for role:allocator or role:primary (refusing not_holder), enforces strict expected_version CAS (refusing stale_directive naming current_version, zero retry hashing), enforces R15 (c) alloc_queue.lines_fixed for non-primary lines changes (refusing lines_fixed), writes alloc_program_policy by exact omission/carry-forward rules (NULL vs '[]', stop->stopped vs halt->halted, _normalize_role_key rank-0 role_seats), inserts the Mail steer via core I-5 insert_message (sender=caller session, zero delivery copy), and records the effective alloc_directives + alloc_directive_seats rows.,
     # ]
-    def commit_directive_and_notify(self, *, program, directive: DirectiveRecord = DirectiveRecord(),
-                                    seats: tuple[DirectiveSeat, ...] = (),
-                                    actuation: ActuationRecord = ActuationRecord(),
-                                    directive_id=None, actuation_id=None, look_id=None, slot=None, verb=None,
-                                    lines=UNSET, has_lines=UNSET, message_body: str | None = None, message_key: str = "",
-                                    source: str = "allocator_loop", updated_by: str = "allocator", now=None,
-                                    kind: str = "steer", when: str = "now", sender: str = "role:allocator",
-                                    sender_actor: str = "allocator", sender_class: str = "standing_role",
-                                    author_kind: str = "agent_steer", authority: str = "system",
-                                    policy_kinds=(), state=UNSET, closed_families=UNSET, add_closed=(),
-                                    remove_closed=(), role_seats=UNSET, set_seats=None, extra_seats=UNSET,
-                                    add_extra=(), lines_cap=UNSET, line_summary=UNSET,
-                                    expected_policy_version=UNSET, expected_directive_id=UNSET,
-                                    expected_queue_version=UNSET, expected_hold_id=UNSET,
-                                    expected_hold_version=UNSET, expected_ladders_revision=UNSET,
-                                    expected_budget_revision=UNSET, expect_policy_version=UNSET,
-                                    caller_conductor_session=None, mail=None):
-        """Commit a pure-input delta and its effective steer atomically; render an omitted body only after the merge."""
-        _require_admitted(self.store)
+    def commit_directive_and_notify(
+        self,
+        *,
+        program,
+        expected_version: int,
+        directive: DirectiveRecord = DirectiveRecord(),
+        seats: tuple[DirectiveSeat, ...] = (),
+        verb=None,
+        lines=UNSET,
+        has_lines=UNSET,
+        closed_families=UNSET,
+        line_summary=UNSET,
+        message_body: str | None = None,
+        caller: str | None = None,
+        env: Mapping[str, object] | None = None,
+        now=None,
+    ):
+        """Commit one directive revision, policy row, and core Mail steer in one ``('alloc', 'state')`` transaction."""
+        from ..state import StateRefused, messages as state_messages, sessions as state_sessions
+
         prog = canonical_program(program)
         at = _at(now)
-        record = directive if isinstance(directive, DirectiveRecord) else DirectiveRecord(**dict(directive))
-        act = actuation if isinstance(actuation, ActuationRecord) else ActuationRecord(**dict(actuation))
-        if directive_id:
-            record = replace(record, directive_id=directive_id)
-        if look_id:
-            record = replace(record, look_id=look_id)
+        if type(expected_version) is not int or expected_version < 0:
+            raise StateRefused(
+                "invalid_argument",
+                f"expected_version must be a non-negative integer, got {expected_version!r}",
+            )
+
+        if isinstance(directive, DirectiveRecord):
+            record = directive
+        elif isinstance(directive, Mapping):
+            _reject_unknown_keys(
+                directive,
+                allowed=DirectiveRecord.__dataclass_fields__.keys(),
+                where="commit_directive_and_notify.directive",
+            )
+            record = DirectiveRecord(**dict(directive))
+        else:
+            raise ValueError("directive must be a DirectiveRecord or mapping")
+
         if verb is not None and verb is not UNSET:
             record = replace(record, verb=verb)
-        if lines is not UNSET:
-            record = replace(record, lines=int(lines), has_lines=1)
-        if has_lines is not UNSET:
-            record = replace(record, has_lines=1 if has_lines else 0,
-                             lines=(int(lines) if lines not in (UNSET, None) else record.lines)
-                             if has_lines else None)
         if record.verb not in VERB_POLICY_STATE:
             raise ValueError(f"unknown directive verb: {record.verb!r}")
-        if act.actuation_id and not actuation_id:
-            actuation_id = act.actuation_id
-        if not record.directive_id:
-            record = replace(record, directive_id=f"directive:{prog}:{at}")
-        if not actuation_id:
-            actuation_id = f"actuation:{prog}:{at}"
-        look = record.look_id or act.look_id or f"look:{at}"
-        slot = int(act.slot if slot is None else slot)
-        seat_records = tuple(seats or ())
-        policy_extras = _policy_extras(state=state, closed_families=closed_families, add_closed=add_closed,
-                                       remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
-                                       extra_seats=extra_seats, add_extra=add_extra, lines_cap=lines_cap,
-                                       line_summary=line_summary)
-        # These remain caller inputs, including omission. Never hash an effective policy or compose_steer's output.
-        policy_extras.update(message_body=message_body, look_id=record.look_id or act.look_id, slot=slot,
-                             has_expected_policy_version=int(expected_policy_version is not UNSET
-                                                             or expect_policy_version is not UNSET),
-                             expected_policy_version=(expected_policy_version
-                                                      if expected_policy_version is not UNSET
-                                                      else expect_policy_version
-                                                      if expect_policy_version is not UNSET else None))
-        payload_sha256 = _directive_payload(prog, record, seat_records, policy_extras=policy_extras)
 
-        mail_obj = mail if mail is not None else self.mail
-        if mail_obj is None:
-            from ..msg import Mail
+        if has_lines is not UNSET:
+            if has_lines:
+                raw_lines = record.lines if lines is UNSET else lines
+                if type(raw_lines) is not int or raw_lines < 0:
+                    raise ValueError("lines must be a non-negative integer when has_lines is set")
+                record = replace(record, has_lines=1, lines=raw_lines)
+            else:
+                if lines not in (UNSET, None):
+                    raise ValueError("lines must be omitted or None when has_lines=0")
+                record = replace(record, has_lines=0, lines=None)
+        elif lines is not UNSET:
+            if type(lines) is not int or lines < 0:
+                raise ValueError("lines must be a non-negative integer")
+            record = replace(record, has_lines=1, lines=lines)
+        elif record.has_lines:
+            if type(record.lines) is not int or record.lines < 0:
+                raise ValueError("directive.lines must be a non-negative integer when has_lines is set")
+            record = replace(record, has_lines=1, lines=record.lines)
+        else:
+            if record.lines is not None:
+                raise ValueError("directive.lines must be None when has_lines=0")
+            record = replace(record, has_lines=0, lines=None)
 
-            Mail.ensure(self.store)
-            mail_obj = Mail(self.store)
-        mail_obj.require_live()
+        if record.has_audit_level:
+            if record.audit_level not in ("thorough", "standard", "light"):
+                raise ValueError(f"audit_level must be thorough, standard, or light, got {record.audit_level!r}")
+            record = replace(record, has_audit_level=1)
+        else:
+            if record.audit_level is not None:
+                raise ValueError("directive.audit_level must be None when has_audit_level=0")
+            record = replace(record, has_audit_level=0, audit_level=None)
 
-        with self.store.write(("alloc", "msg")) as tx:
-            existing_d = tx.execute("SELECT * FROM alloc_directives WHERE directive_id=?",
-                                    (record.directive_id,)).fetchone()
-            existing_a = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                    (actuation_id,)).fetchone()
-            if existing_d is not None or existing_a is not None:
-                if (existing_d is None or existing_a is None
-                        or existing_d["payload_sha256"] != payload_sha256
-                        or existing_a["directive_id"] != existing_d["directive_id"]
-                        or existing_d["program"] != prog):
-                    raise ConflictError("idempotency_key_conflict")
-                return _commit_tuple(tx, prog, existing_d["directive_id"], existing_a["actuation_id"],
-                                     existing_a["message_id"])
+        if closed_families is not UNSET:
+            validated_closed = tuple(_strings(closed_families, "closed_families", allowed=FAMILIES))
+            record = replace(record, has_closed_families=1, closed_families=validated_closed)
+        elif record.has_closed_families:
+            validated_closed = tuple(_strings(record.closed_families, "closed_families", allowed=FAMILIES))
+            record = replace(record, has_closed_families=1, closed_families=validated_closed)
+        else:
+            if record.closed_families is not None:
+                raise ValueError("directive.closed_families must be None when has_closed_families=0")
+            record = replace(record, has_closed_families=0, closed_families=None)
 
-            policy_row = tx.execute("SELECT * FROM alloc_program_policy WHERE program=?", (prog,)).fetchone()
-            current_policy_version = policy_row["version"] if policy_row else 0
-            if expect_policy_version is not UNSET and expected_policy_version is UNSET:
-                expected_policy_version = expect_policy_version
-            if expected_policy_version is not UNSET and expected_policy_version != current_policy_version:
-                raise ConflictError("stale_policy_version")
-            effective = tx.execute("SELECT directive_id FROM alloc_directives WHERE program=? AND "
-                                   "disposition='effective'", (prog,)).fetchone()
-            current_directive_id = effective["directive_id"] if effective else None
-            if expected_directive_id is not UNSET and expected_directive_id != current_directive_id:
-                raise ConflictError("superseded_directive")
-            queue_row = tx.execute("SELECT queue_key, version FROM alloc_queue WHERE program=?", (prog,)).fetchone()
-            current_queue_version = queue_row["version"] if queue_row else 0
-            if expected_queue_version is not UNSET and expected_queue_version != current_queue_version:
-                raise ConflictError("stale_queue_version")
-            queue_key = queue_row["queue_key"] if queue_row else prog
-            active_hold = tx.execute("SELECT hold_id, version FROM alloc_holds WHERE queue_key=? AND state='active'",
-                                     (queue_key,)).fetchone()
-            if expected_hold_id is not UNSET:
-                if expected_hold_id is None:
-                    if active_hold is not None:
-                        raise ConflictError("stale_hold_absent_now_active")
-                elif active_hold is None or active_hold["hold_id"] != expected_hold_id:
-                    raise ConflictError("stale_hold_version")
-            if expected_hold_version is not UNSET and (
-                    active_hold is None or active_hold["version"] != expected_hold_version):
-                raise ConflictError("stale_hold_version")
-            look_row = tx.execute("SELECT ladders_revision, budget_revision FROM alloc_look_state "
-                                  "WHERE scope='*'").fetchone()
-            if expected_ladders_revision is not UNSET and (
-                    look_row is None or look_row["ladders_revision"] != expected_ladders_revision):
-                raise ConflictError("stale_ladders_or_budget_revision")
-            if expected_budget_revision is not UNSET and (
-                    look_row is None or look_row["budget_revision"] != expected_budget_revision):
-                raise ConflictError("stale_ladders_or_budget_revision")
-            if caller_conductor_session is not None:
-                self._require_live_conductor(tx, prog, caller_conductor_session)
+        if line_summary is not UNSET:
+            if not isinstance(line_summary, str):
+                raise ValueError("line_summary must be a string when supplied")
+            record = replace(record, has_line_summary=1, line_summary=line_summary)
+        elif record.has_line_summary:
+            if not isinstance(record.line_summary, str):
+                raise ValueError("directive.line_summary must be a string when has_line_summary is set")
+            record = replace(record, has_line_summary=1, line_summary=record.line_summary)
+        else:
+            if record.line_summary is not None:
+                raise ValueError("directive.line_summary must be None when has_line_summary=0")
+            record = replace(record, has_line_summary=0, line_summary=None)
 
-            # The locked policy is the authority for every effective value recorded or rendered below.
-            policy_state = VERB_POLICY_STATE[record.verb] if state is UNSET else state
-            policy_closed = (list(record.closed_families) if record.has_closed_families
-                             else UNSET) if closed_families is UNSET else closed_families
-            policy_lines = (record.lines if record.has_lines else UNSET) if lines_cap is UNSET else lines_cap
-            policy = self._apply_policy_in_tx(
-                tx, prog, state=policy_state, closed_families=policy_closed, add_closed=add_closed,
-                remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
-                extra_seats=extra_seats, add_extra=add_extra, lines_cap=policy_lines,
-                line_summary=line_summary, source=(source if source in SOURCES else "allocator_loop"),
-                updated_by=updated_by or "allocator", now=at)
-            has_closed = bool(record.has_closed_families or closed_families is not UNSET
-                              or add_closed or remove_closed)
-            has_effective_lines = bool(record.has_lines or (
-                isinstance(lines_cap, int) and not isinstance(lines_cap, bool)))
-            effective_record = replace(
-                record, program=prog, has_closed_families=int(has_closed),
-                closed_families=tuple(policy["closed_families"]) if has_closed else (),
-                has_lines=int(has_effective_lines), lines=policy["lines_cap"] if has_effective_lines else None,
-                has_seats=int(bool(record.has_seats or seat_records)))
-            if message_body is None:
+        if message_body is not None or record.has_message_body:
+            body = message_body if message_body is not None else record.message_body
+            if not isinstance(body, str) or not body.strip():
+                raise StateRefused("invalid_argument", "message_body must be non-empty when supplied")
+            record = replace(record, has_message_body=1, message_body=body)
+        else:
+            if record.message_body is not None:
+                raise StateRefused("invalid_argument", "directive.message_body must be None when has_message_body=0")
+            record = replace(record, has_message_body=0, message_body=None)
+
+        normalized_seats: list[DirectiveSeat] = []
+        for raw_seat in tuple(seats or ()):
+            if isinstance(raw_seat, DirectiveSeat):
+                seat_obj = raw_seat
+            elif isinstance(raw_seat, Mapping):
+                _reject_unknown_keys(
+                    raw_seat,
+                    allowed=DirectiveSeat.__dataclass_fields__.keys(),
+                    where="commit_directive_and_notify.seats",
+                )
+                seat_obj = DirectiveSeat(**dict(raw_seat))
+            else:
+                raise ValueError("each seat must be a DirectiveSeat or mapping")
+            if not isinstance(seat_obj.role_or_ladder, str) or not seat_obj.role_or_ladder.strip():
+                raise ValueError("seat.role_or_ladder must be a non-empty string")
+            if not isinstance(seat_obj.agent, str) or not seat_obj.agent.strip():
+                raise ValueError("seat.agent must be a non-empty string")
+            if type(seat_obj.rank_order) is not int or seat_obj.rank_order < 0:
+                raise ValueError("seat.rank_order must be a non-negative integer")
+            if type(seat_obj.slot_count) is not int or seat_obj.slot_count < 1:
+                raise ValueError("seat.slot_count must be an integer >= 1")
+            normalized_seats.append(seat_obj)
+        seat_records = tuple(normalized_seats)
+        has_seats = 1 if (record.has_seats or seat_records) else 0
+        record = replace(record, program=prog, has_seats=has_seats)
+
+        with self.store.write(("alloc", "state")) as tx:
+            # (1) I-3 caller attestation & hold check first (R9/A16: role:allocator or role:primary).
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            actor_sid = str(caller_row["id"])
+            holds_allocator = state_sessions.holds(tx, actor_sid, "role:allocator")
+            holds_primary = state_sessions.holds(tx, actor_sid, "role:primary")
+            if not (holds_allocator or holds_primary):
+                raise StateRefused(
+                    "not_holder",
+                    f"session {actor_sid!r} holds neither role:allocator nor role:primary",
+                )
+
+            # (2) Read current effective directive and current alloc_program_policy.
+            current = tx.execute(
+                "SELECT * FROM alloc_directives WHERE program=? AND disposition='effective'",
+                (prog,),
+            ).fetchone()
+            current_version = int(current["directive_version"]) if current is not None else 0
+            prev_policy_row = tx.execute(
+                "SELECT * FROM alloc_program_policy WHERE program=?",
+                (prog,),
+            ).fetchone()
+            prev_policy = _decode(prev_policy_row) if prev_policy_row is not None else None
+
+            # (3) Strict version CAS (zero retry hashing, zero idempotent replay).
+            if expected_version != current_version:
+                raise ConflictError(
+                    f"stale_directive: expected_version={expected_version}, current_version={current_version}"
+                )
+
+            # (4) R15 (c) alloc_queue.lines_fixed check before any write.
+            qrow = tx.execute(
+                "SELECT lines_fixed FROM alloc_queue WHERE program=?",
+                (prog,),
+            ).fetchone()
+            if record.has_lines and qrow is not None and qrow["lines_fixed"] is not None:
+                effective_lines = (
+                    int(current["lines"])
+                    if (current is not None and current["has_lines"] and current["lines"] is not None)
+                    else (
+                        int(prev_policy["lines_cap"])
+                        if (prev_policy is not None and prev_policy["lines_cap"] is not None)
+                        else None
+                    )
+                )
+                if record.lines != effective_lines and not holds_primary:
+                    raise StateRefused(
+                        "lines_fixed",
+                        f"program {prog} has lines_fixed={qrow['lines_fixed']}; only role:primary may change lines",
+                    )
+
+            # (5) Write alloc_program_policy by exact omission/carry-forward rules.
+            new_version = current_version + 1
+            directive_id = f"directive:{prog}:{new_version}"
+
+            policy_closed = (
+                list(record.closed_families)
+                if record.has_closed_families
+                else (prev_policy["closed_families"] if prev_policy is not None else None)
+            )
+            if has_seats:
+                projected_seats: dict[str, str] = {}
+                for seat in sorted(
+                    seat_records,
+                    key=lambda s: (_normalize_role_key(s.role_or_ladder), int(s.rank_order)),
+                ):
+                    role_key = _normalize_role_key(seat.role_or_ladder)
+                    if role_key not in projected_seats:
+                        projected_seats[role_key] = str(seat.agent)
+                policy_role_seats = projected_seats
+            else:
+                policy_role_seats = prev_policy["role_seats"] if prev_policy is not None else None
+            policy_lines = (
+                record.lines
+                if record.has_lines
+                else (prev_policy["lines_cap"] if prev_policy is not None else None)
+            )
+            policy_summary = (
+                record.line_summary
+                if record.has_line_summary
+                else (prev_policy["line_summary"] if prev_policy is not None else None)
+            )
+
+            policy_data = {
+                "program": prog,
+                "state": VERB_POLICY_STATE[record.verb],
+                "closed_families": policy_closed,
+                "role_seats": policy_role_seats,
+                "line_summary": policy_summary,
+                "lines_cap": policy_lines,
+                "updated_by": actor_sid,
+                "updated_at": at,
+                "version": new_version,
+            }
+            if prev_policy is None:
+                _insert_row(tx, "alloc_program_policy", policy_data)
+            else:
+                _update_row(
+                    tx,
+                    "alloc_program_policy",
+                    {"program": prog},
+                    {k: v for k, v in policy_data.items() if k != "program"},
+                    expected_version=prev_policy["version"],
+                )
+
+            # (6) Insert steer via core I-5 insert_message in the same ('alloc', 'state') tx.
+            if record.has_message_body:
+                effective_body = record.message_body
+            else:
                 from . import render as alloc_render
 
-                effective_body = alloc_render.compose_steer(effective_record, seats=seat_records)
-            else:
-                effective_body = message_body
+                effective_body = alloc_render.compose_steer(record, seats=seat_records)
 
-            # Only an effective directive supersedes the program's current one; a proposal leaves it standing.
-            new_disposition = "effective" if record.disposition == "effective" else record.disposition
-            if current_directive_id is not None and new_disposition == "effective":
-                tx.execute("UPDATE alloc_directives SET disposition='superseded' WHERE directive_id=?",
-                           (current_directive_id,))
-            directive_row = {"directive_id": record.directive_id, "payload_sha256": payload_sha256,
-                             "look_id": look, "program": prog, "verb": record.verb,
-                             "disposition": new_disposition,
-                             "supersedes_directive_id": current_directive_id if new_disposition == "effective" else None,
-                             "has_lines": effective_record.has_lines,
-                             "lines": effective_record.lines,
-                             "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
-                             "has_audit_level": int(bool(record.has_audit_level)),
-                             "audit_level": record.audit_level if record.has_audit_level else None,
-                             "has_seats": effective_record.has_seats,
-                             "has_closed_families": effective_record.has_closed_families,
-                             "closed_families_json": list(effective_record.closed_families),
-                             "has_wait": int(bool(record.has_wait)),
-                             "wait_until": record.wait_until if record.has_wait else None,
-                             "wait_reason": record.wait_reason, "wait_account": record.wait_account,
-                             "why": record.why, "rendered_text": effective_body,
-                             "created_at": record.created_at or at, "created_by": record.created_by or updated_by}
+            prev_msg_id = (
+                int(current["message_id"])
+                if (current is not None and str(current["message_id"]).isdigit())
+                else None
+            )
+            msg, _created = state_messages.insert_message(
+                tx,
+                key=directive_id,
+                kind="steer",
+                sender=actor_sid,
+                to=f"program:{prog}",
+                body=effective_body,
+                delivery="steer",
+                supersedes=prev_msg_id,
+                now=at,
+            )
+
+            # (7) Supersede prior effective directive and insert new alloc_directives + seats.
+            if current is not None:
+                tx.execute(
+                    "UPDATE alloc_directives SET disposition='superseded' WHERE directive_id=?",
+                    (current["directive_id"],),
+                )
+            directive_row = {
+                "directive_id": directive_id,
+                "directive_version": new_version,
+                "program": prog,
+                "verb": record.verb,
+                "disposition": "effective",
+                "supersedes_directive_id": current["directive_id"] if current is not None else None,
+                "message_id": str(msg["id"]),
+                "has_lines": int(bool(record.has_lines)),
+                "lines": record.lines if record.has_lines else None,
+                "lines_held_by_dan": int(bool(record.lines_held_by_dan)),
+                "has_audit_level": int(bool(record.has_audit_level)),
+                "audit_level": record.audit_level if record.has_audit_level else None,
+                "has_seats": has_seats,
+                "has_closed_families": int(bool(record.has_closed_families)),
+                "closed_families_json": list(record.closed_families) if record.has_closed_families else None,
+                "has_wait": int(bool(record.has_wait)),
+                "wait_until": record.wait_until if record.has_wait else None,
+                "wait_reason": str(record.wait_reason or ""),
+                "wait_account": str(record.wait_account or ""),
+                "why": str(record.why or ""),
+                "has_line_summary": int(bool(record.has_line_summary)),
+                "line_summary": record.line_summary if record.has_line_summary else None,
+                "has_message_body": int(bool(record.has_message_body)),
+                "message_body": record.message_body if record.has_message_body else None,
+                "created_at": at,
+                "created_by": actor_sid,
+            }
             _insert_row(tx, "alloc_directives", directive_row)
             for seat in seat_records:
-                _insert_row(tx, "alloc_directive_seats",
-                            {"directive_id": record.directive_id, "role_or_ladder": seat.role_or_ladder,
-                             "rank_order": int(seat.rank_order), "agent": seat.agent, "account": seat.account,
-                             "slot_count": int(seat.slot_count)})
-            message = mail_obj.send(
-                key=message_key, kind=kind, when=when, sender=sender, recipient=f"program:{prog}", program=prog,
-                body=effective_body, authority=authority, sender_actor=sender_actor, sender_class=sender_class,
-                author_kind=author_kind, policy_kinds=policy_kinds, wake_landed=False, tx=tx)
-            actuation_row = {"actuation_id": actuation_id, "look_id": look, "slot": slot,
-                             "kind": act.kind, "subject": act.subject or prog, "mode": act.mode,
-                             "submission_state": "sent", "application_state": "policy_committed",
-                             "directive_id": record.directive_id, "message_id": str(message["id"]),
-                             "policy_version": policy["version"], "at": act.at or at,
-                             # The change's own evidence rides the same row: which line and seat moved, the credit
-                             # snapshots taken at the change, the decision's place in its sequence and its detail.
-                             "line_changed": int(bool(act.line_changed)),
-                             "seat_changed": int(bool(act.seat_changed)),
-                             "credit_at_change_json": dict(act.credit_at_change or {}),
-                             "line_credit_at_change_json": dict(act.line_credit_at_change or {}),
-                             "decision_kind": str(act.decision_kind or ""),
-                             "decision_sequence": int(act.decision_sequence or 0),
-                             "batch_sequence": int(act.batch_sequence or 0),
-                             "detail_json": dict(act.detail or {})}
-            _insert_row(tx, "alloc_actuations", actuation_row)
-            tx.event("alloc.directive_committed", at=at, program=prog, subject=record.directive_id,
-                     module="alloc", verb=record.verb, look_id=look)
-            tx.event("alloc.actuation_recorded", at=at, program=prog, subject=actuation_id, module="alloc",
-                     submission_state="sent", application_state="policy_committed")
-            return _commit_tuple(tx, prog, record.directive_id, actuation_id, message["id"])
+                _insert_row(
+                    tx,
+                    "alloc_directive_seats",
+                    {
+                        "directive_id": directive_id,
+                        "role_or_ladder": seat.role_or_ladder,
+                        "rank_order": int(seat.rank_order),
+                        "agent": seat.agent,
+                        "account": str(seat.account or ""),
+                        "slot_count": int(seat.slot_count),
+                    },
+                )
+            stored_policy = _decode(
+                tx.execute("SELECT * FROM alloc_program_policy WHERE program=?", (prog,)).fetchone()
+            )
+            stored_directive = _row_dict(
+                tx.execute("SELECT * FROM alloc_directives WHERE directive_id=?", (directive_id,)).fetchone()
+            )
+            return stored_policy, stored_directive, msg
 
-    # @beacon[
-    #   id=engine-alloc@Allocator.set_policy_and_notify,
-    #   slice_labels=opc-allocator,opc-mail,opc-engine,
-    #   kind=ast,
-    #   comment=Commit one allocator policy change and its program message through commit_directive_and_notify (never bypassing directive/actuation recording), mapping a state change to its own verb, recording the closed families and normalized seat rungs it sets and forwarding mail=, and keep the live callers' exact (policy, message) two-tuple return.,
-    # ]
-    def set_policy_and_notify(self, program, *, message_body: str, message_key: str,
-                              kind: str = "steer", when: str = "now",
-                              sender: str = "role:allocator", sender_actor: str = "allocator",
-                              sender_class: str = "standing_role", author_kind: str = "agent_steer",
-                              authority: str = "system", policy_kinds=(),
-                              mail=None,
-                              state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
-                              role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(),
-                              lines_cap=UNSET, line_summary=UNSET,
-                              source, updated_by, expect_version=None, now=None) -> tuple[dict, dict]:
-        """Write one policy change and enqueue its program message atomically; → (policy row, message row)."""
-        at = _at(now)
-        prog = canonical_program(program)
-        look = f"policy:{message_key}"
-        if state is not UNSET and state not in STATES:
-            raise ValueError(f"unknown policy state: {state}")
-        verb = POLICY_STATE_VERB[state] if state is not UNSET else "run"
-        has_lines = 1 if isinstance(lines_cap, int) and not isinstance(lines_cap, bool) else 0
-        # The directive carries the whole change it steers: the closed families set and the normalized seat rungs,
-        # so the message's own record and the idempotency payload agree with the policy row it commits.
-        has_closed = 0 if closed_families is UNSET else 1
-        closed = tuple(_strings(closed_families, "closed_families", allowed=FAMILIES)) if has_closed else ()
-        seat_rows = []
-        chosen = {**(_seats(role_seats) if role_seats is not UNSET else {}),
-                  **(_seats(set_seats) if set_seats else {})}
-        for role, agent in sorted(chosen.items()):
-            seat_rows.append(DirectiveSeat(role_or_ladder=role, rank_order=0, agent=agent, account="",
-                                           slot_count=1))
-        extras = set(_strings(extra_seats, "extra_seats") if extra_seats is not UNSET else ())
-        extras |= set(_strings(add_extra, "add_extra"))
-        # Extra seats share one role_or_ladder and take the rank range, so no two rungs collide on the seat key.
-        for rank, agent in enumerate(sorted(extras)):
-            seat_rows.append(DirectiveSeat(role_or_ladder="extra_seat", rank_order=rank, agent=agent,
-                                           account="", slot_count=1))
-        has_seats = 1 if (role_seats is not UNSET or set_seats or extra_seats is not UNSET or add_extra) else 0
-        directive = DirectiveRecord(directive_id=f"policy-directive:{prog}:{message_key}", look_id=look,
-                                    program=prog, verb=verb, disposition="effective", has_lines=has_lines,
-                                    lines=lines_cap if has_lines else None, has_closed_families=has_closed,
-                                    closed_families=closed, has_seats=has_seats,
-                                    why=line_summary if isinstance(line_summary, str) else "",
-                                    created_at=at, created_by=updated_by)
-        actuation = ActuationRecord(actuation_id=f"policy-actuation:{prog}:{message_key}", look_id=look, slot=0,
-                                    kind=kind, subject=prog, mode="live", at=at)
-        policy, _directive, _actuation, message = self.commit_directive_and_notify(
-            program=prog, directive=directive, seats=tuple(seat_rows), actuation=actuation,
-            message_body=message_body, message_key=message_key, kind=kind, when=when, sender=sender,
-            sender_actor=sender_actor, sender_class=sender_class, author_kind=author_kind, authority=authority,
-            policy_kinds=policy_kinds, source=source, updated_by=updated_by, now=at, mail=mail,
-            state=state, closed_families=closed_families, add_closed=add_closed, remove_closed=remove_closed,
-            role_seats=role_seats, set_seats=set_seats, extra_seats=extra_seats, add_extra=add_extra,
-            lines_cap=lines_cap, line_summary=line_summary,
-            expected_policy_version=(UNSET if expect_version is None else expect_version))
-        return policy, message
-
-    # ------------------------------------------------------------------ checkpoint, reconcile, prune
-
-    # @beacon[
-    #   id=engine-alloc@commit_look_checkpoint,
-    #   slice_labels=opc-allocator,opc-engine,
-    #   kind=ast,
-    #   comment=Commit one look's crash-safe checkpoint in ONE alloc transaction with CAS on the look version: advance spend_cursor_at and spend_seen_json (preserving the two-hour late-priced overlap), record last_look_id, look_at and the loop's login stands and ChatGPT edge anchor, trim each program's window ledger, demand exposure, undo pin and dwell/credit stamps (stand_since, last_steer_at, line_change_at, line_credit_initialized, each written only when the caller supplies it), and register the look's notices and artifacts; record_look itself never advances spend.,
-    # ]
-    def commit_look_checkpoint(self, *, expected_look_version, look_id, now=None, spend_cursor_at=None,
-                               spend_started_at=UNSET, spend_seen=None, next_spend_seen=None,
-                               programs=None, notices=(), artifacts=(), updated_by: str = "allocator_loop",
-                               look_at=UNSET, login_stands=UNSET, chatgpt_edge_anchor=UNSET,
-                               chatgpt_edge_reset_at=UNSET):
-        """Commit one look's ledger, noting a stale version before any row changes; → the new global look row."""
-        _require_admitted(self.store)
-        at = _at(now)
-        with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone()
-            if row is None or row["version"] != expected_look_version:
-                raise ConflictError("stale_look_version")
-            clauses = ["version=?", "last_look_id=?"]
-            args = [row["version"] + 1, look_id]
-            if look_at is not UNSET and look_at is not None:
-                clauses.append("look_at=?")
-                args.append(_number(look_at, "look_at"))
-            if login_stands is not UNSET:
-                clauses.append("login_stands_json=?")
-                args.append(_dump({} if login_stands is None else login_stands))
-            # The ChatGPT period edge is loop control, not a ledger entry: it commits in this one transaction.
-            if chatgpt_edge_anchor is not UNSET:
-                clauses.append("chatgpt_edge_anchor=?")
-                args.append(None if chatgpt_edge_anchor is None
-                            else _number(chatgpt_edge_anchor, "chatgpt_edge_anchor"))
-            if chatgpt_edge_reset_at is not UNSET:
-                clauses.append("chatgpt_edge_reset_at=?")
-                args.append(None if chatgpt_edge_reset_at is None
-                            else _number(chatgpt_edge_reset_at, "chatgpt_edge_reset_at"))
-            if spend_cursor_at is not None:
-                clauses.append("spend_cursor_at=?")
-                args.append(_number(spend_cursor_at, "spend_cursor_at"))
-            if spend_started_at is not UNSET:
-                clauses.append("spend_started_at=?")
-                args.append(None if spend_started_at is None else _number(spend_started_at, "spend_started_at"))
-            seen = next_spend_seen if next_spend_seen is not None else spend_seen
-            if seen is not None:
-                if not isinstance(seen, Mapping):
-                    raise ValueError("spend_seen must be a call_id → timestamp mapping")
-                clauses.append("spend_seen_json=?")
-                args.append(_dump({str(k): float(v) for k, v in seen.items()}))
-            args.append(row["scope"])
-            tx.execute(f"UPDATE alloc_look_state SET {','.join(clauses)} WHERE scope=?", tuple(args))
-            for program, entry in (programs or {}).items():
-                self._apply_program_ledger(tx, program, entry, at=at, updated_by=updated_by)
-            for notice in notices or ():
-                self._record_notice_tx(tx, notice, now=at)
-            for artifact in artifacts or ():
-                data = artifact.to_row() if isinstance(artifact, ArtifactRecord) else _content(None, dict(artifact))
-                data.setdefault("created_at", at)
-                _insert_row(tx, "alloc_artifacts", data)
-            tx.event("alloc.look_checkpoint_committed", at=at, subject=look_id, module="alloc",
-                     spend_cursor_at=row["spend_cursor_at"] if spend_cursor_at is None else spend_cursor_at)
-            return _row_dict(tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone())
-
-    def _apply_program_ledger(self, tx, program, entry, *, at, updated_by="allocator_loop"):
-        entry = entry or {}
-        ledger = entry.get("window_ledger", entry.get("window_ledger_json"))
-        exposure = entry.get("demand_exposure", entry.get("demand_exposure_json"))
-        if program is not None and str(program).strip().startswith("[ap:"):
-            row = tx.execute("SELECT queue_key FROM alloc_queue WHERE program=? OR queue_key=?",
-                             (canonical_program(program), str(program))).fetchone()
-        else:
-            row = tx.execute("SELECT queue_key FROM alloc_queue WHERE queue_key=? OR program=?",
-                             (str(program), str(program))).fetchone()
-        if row is None:
-            return
-        clauses, args = [], []
-        if ledger is not None:
-            clauses.append("window_ledger_json=?")
-            args.append(_dump(ledger))
-        if exposure is not None:
-            clauses.append("demand_exposure_json=?")
-            args.append(_dump(list(exposure)))
-        pinned_until = entry.get("pinned_until", UNSET)
-        if pinned_until is not UNSET:
-            clauses.append("pinned_until=?")
-            args.append(None if pinned_until is None else _number(pinned_until, "pinned_until"))
-        pinned_directive = entry.get("pinned_directive_id", UNSET)
-        if pinned_directive is not UNSET:
-            clauses.append("pinned_directive_id=?")
-            args.append(pinned_directive)
-        # The program's dwell and credit stamps are part of the same ledger: an omitted key never clears one.
-        for column in ("stand_since", "last_steer_at", "line_change_at"):
-            value = entry.get(column, UNSET)
-            if value is not UNSET:
-                clauses.append(f"{column}=?")
-                args.append(None if value is None else _number(value, column))
-        initialized = entry.get("line_credit_initialized", UNSET)
-        if initialized is not UNSET:
-            clauses.append("line_credit_initialized=?")
-            args.append(1 if initialized else 0)
-        if not clauses:
-            return
-        clauses += ["version=version+1", "updated_at=?", "updated_by=?"]
-        args += [at, updated_by, row["queue_key"]]
-        tx.execute(f"UPDATE alloc_queue SET {','.join(clauses)} WHERE queue_key=?", tuple(args))
+    # ------------------------------------------------------------------ bounded keep passes (U6-P9)
 
     # @beacon[
     #   id=engine-alloc@reconcile_step,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=One quiet-system pass over indexed local SQLite only: release due 'at' holds, 'sealed' holds whose non-empty blocker set is all sealed and 'resume' holds whose card resumed after the hold, advance pending/late spikes to late/expired, settle delivered/failed steer actuations truthfully (mail_failed keeps the policy enforced and raises the steer_mail_failed notice) and clear sealed-program notices; a no-op until imported_w6_at opens write admission.,
+    #   comment=One bounded keep pass (limit=50 per family) strictly over alloc's own rows in one Store.write('alloc') transaction: releases active release_kind='at' holds whose release_at <= now and advances non-cancelled pending/late spikes to late at starts_at or expired at release_by, stamping released_by and updated_by as job:oc-allocator-loop; reads zero other subsystem tables and writes zero engine_events.,
     # ]
-    def reconcile_step(self, now=None, *, sealed_programs=(), card_resumes=None, mail_states=None):
-        """Advance every quiet-system state machine once; → a small summary of what changed."""
+    def reconcile_step(self, now=None, *, limit: int = 50) -> dict[str, int]:
+        """Advance time-based holds and spike schedules strictly over ``alloc``'s own rows."""
         at = _at(now)
-        summary = {"released_holds": 0, "advanced_spikes": 0, "settled_actuations": 0, "cleared_notices": 0}
-        if not _admitted(self.store):
-            return summary
-        sealed = set(sealed_programs or ())
-        resumes = dict(card_resumes or {})
-        states = dict(mail_states or {})
+        cap = max(0, int(limit))
+        released_holds = 0
+        advanced_spikes = 0
         with self.store.write("alloc") as tx:
-            for hold in tx.execute("SELECT * FROM alloc_holds WHERE state='active'").fetchall():
-                release = False
-                if hold["release_kind"] == "at":
-                    release = hold["release_at"] is not None and at >= hold["release_at"]
-                elif hold["release_kind"] == "sealed":
-                    blockers = [row["blocker_program"] for row in tx.execute(
-                        "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id=?",
-                        (hold["hold_id"],)).fetchall()]
-                    release = bool(blockers) and all(blocker in sealed for blocker in blockers)
-                elif hold["release_kind"] == "resume":
-                    resumed = resumes.get(hold["program"]) or resumes.get(hold["queue_key"])
-                    release = resumed is not None and math.floor(resumed) > math.floor(hold["held_at"])
-                if release:
-                    tx.execute("UPDATE alloc_holds SET state='released', released_at=?, released_by=?, "
-                               "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
-                               (at, "reconcile", at, "reconcile", hold["hold_id"]))
-                    tx.event("alloc.hold_changed", at=at, program=hold["program"], subject=hold["hold_id"],
-                             module="alloc", state="released")
-                    summary["released_holds"] += 1
-            for spike in tx.execute("SELECT * FROM alloc_spikes WHERE state IN ('pending','late')").fetchall():
-                new_state = None
-                if spike["state"] == "pending" and at >= spike["starts_at"]:
-                    new_state = "late"
-                if at >= spike["release_by"] and spike["first_spend_at"] is None:
-                    new_state = "expired"
-                if new_state and new_state != spike["state"]:
-                    tx.execute("UPDATE alloc_spikes SET state=?, updated_at=?, updated_by=? WHERE spike_id=?",
-                               (new_state, at, "reconcile", spike["spike_id"]))
-                    tx.event("alloc.spike_changed", at=at, subject=spike["spike_id"], module="alloc",
-                             state=new_state)
-                    summary["advanced_spikes"] += 1
-            rows = tx.execute(
-                "SELECT a.*, m.state AS mail_state FROM alloc_actuations a "
-                "LEFT JOIN msg_messages m ON m.id = CAST(a.message_id AS INTEGER) "
-                "WHERE a.kind='steer' AND a.submission_state='sent' "
-                "AND a.application_state='policy_committed' AND a.message_id IS NOT NULL").fetchall()
-            for row in rows:
-                message_key = row["message_id"]
-                state = (states.get(message_key) or states.get(str(message_key))
-                         or (states.get(int(message_key)) if str(message_key).isdigit() else None)
-                         or row["mail_state"])
-                if state in ("delivered", "acknowledged"):
-                    tx.execute("UPDATE alloc_actuations SET application_state='mail_delivered' "
-                               "WHERE actuation_id=?", (row["actuation_id"],))
-                    tx.event("alloc.actuation_recorded", at=at, program=row["subject"],
-                             subject=row["actuation_id"], module="alloc", state="mail_delivered")
-                    summary["settled_actuations"] += 1
-                elif state in ("returned", "withdrawn", "failed", "expired"):
-                    tx.execute("UPDATE alloc_actuations SET application_state='mail_failed' "
-                               "WHERE actuation_id=?", (row["actuation_id"],))
-                    self._record_notice_tx(tx, {
-                        "notice_id": f"steer-mail-failed:{row['actuation_id']}",
-                        "look_id": row["look_id"], "scope": "cockpit_attention", "code": "steer_mail_failed",
-                        "state": "active", "severity": "action", "subject_program": row["subject"],
-                        "signature_sha256": hashlib.sha256(
-                            f"steer-mail-failed:{row['actuation_id']}".encode()).hexdigest(),
-                        "headline": f"The steer to {row['subject']} could not be delivered; the policy stays enforced",
-                    }, now=at)
-                    summary["settled_actuations"] += 1
-            if sealed:
-                marks = ",".join("?" for _ in sealed)
-                cleared = tx.execute(
-                    f"UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
-                    f"AND scope IN ('manager_recommendation','overhead_overrun') "
-                    f"AND subject_program IN ({marks})", (at, *sorted(sealed))).rowcount
-                summary["cleared_notices"] += cleared
-            if any(summary.values()):
-                tx.event("alloc.reconciled", at=at, module="alloc", **summary)
-        return summary
+            if cap > 0:
+                due_holds = tx.execute(
+                    "SELECT hold_id FROM alloc_holds "
+                    "WHERE state = 'active' AND release_kind = 'at' AND release_at IS NOT NULL AND release_at <= ? "
+                    "ORDER BY release_at ASC, hold_id ASC LIMIT ?",
+                    (at, cap),
+                ).fetchall()
+                for row in due_holds:
+                    released_holds += tx.execute(
+                        "UPDATE alloc_holds SET state = 'released', released_at = ?, released_by = ?, "
+                        "version = version + 1, updated_at = ?, updated_by = ? WHERE hold_id = ?",
+                        (at, KEEP_JOB_ACTOR, at, KEEP_JOB_ACTOR, row["hold_id"]),
+                    ).rowcount
+
+                due_spikes = tx.execute(
+                    "SELECT spike_id, state, starts_at, release_by FROM alloc_spikes "
+                    "WHERE state IN ('pending', 'late') AND cancelled_at IS NULL "
+                    "AND ((state = 'pending' AND starts_at <= ?) OR release_by <= ?) "
+                    "ORDER BY starts_at ASC, spike_id ASC LIMIT ?",
+                    (at, at, cap),
+                ).fetchall()
+                for row in due_spikes:
+                    new_state = "expired" if at >= row["release_by"] else "late"
+                    if new_state != row["state"]:
+                        advanced_spikes += tx.execute(
+                            "UPDATE alloc_spikes SET state = ?, version = version + 1, "
+                            "updated_at = ?, updated_by = ? WHERE spike_id = ?",
+                            (new_state, at, KEEP_JOB_ACTOR, row["spike_id"]),
+                        ).rowcount
+        return {"released_holds": released_holds, "advanced_spikes": advanced_spikes}
 
     # @beacon[
     #   id=engine-alloc@prune_step,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=One bounded retention pass, at most limit rows per table: delete obsolete proposed/superseded/withdrawn directives oldest-first (ON DELETE SET NULL clears a surviving successor's back-pointer), terminal non-newest actuations, old price runs with their cells cascading, clears and marks old artifacts reclaim_eligible without unlinking anything (the eligibility batch selects only rows not already eligible, so a second pass reaches past the first limit), and drops old released holds and finished spikes; returns a frozen cursor the next pass accepts back as after. A no-op until imported_w6_at opens write admission.,
+    #   comment=One bounded 90-day retention pass (limit=50 per family) in one Store.write('alloc') transaction: deletes superseded directives older than 90d (never effective directives or alloc_program_policy), released/lifted holds older than 90d, and expired or cancelled spikes older than 90d, with child rows cascading and zero engine_events writes.,
     # ]
-    def prune_step(self, now=None, *, after=None, limit: int = 50):
-        """Delete at most ``limit`` rows of each expired family; → PruneResult(cursor, deleted, examined, exhausted)."""
+    def prune_step(self, now=None, *, after=None, limit: int = 50) -> PruneResult:
+        """Delete at most ``limit`` rows per expired (>90d) family; → PruneResult."""
         at = _at(now)
-        limit = max(0, int(limit))
-        if not _admitted(self.store):
-            return PruneResult(cursor=after, deleted=0, examined=0, exhausted=True)
-        deleted = examined = 0
+        cap = max(0, int(limit))
+        cutoff = at - PRUNE_DIRECTIVE_SECONDS
+        deleted = 0
+        examined = 0
         with self.store.write("alloc") as tx:
-            # directives: proposed/superseded/withdrawn, older than 90 days, unreferenced and unpinned
-            rows = tx.execute(
-                "SELECT directive_id FROM alloc_directives d WHERE d.disposition IN "
-                "('proposed','superseded','withdrawn') AND d.created_at < ? "
-                "AND NOT EXISTS (SELECT 1 FROM alloc_actuations a WHERE a.directive_id = d.directive_id) "
-                "AND NOT EXISTS (SELECT 1 FROM alloc_queue q WHERE q.pinned_directive_id = d.directive_id) "
-                "ORDER BY d.created_at ASC LIMIT ?", (at - PRUNE_DIRECTIVE_SECONDS, limit)).fetchall()
-            examined += len(rows)
-            for row in rows:
-                deleted += tx.execute("DELETE FROM alloc_directives WHERE directive_id=?",
-                                      (row["directive_id"],)).rowcount
-            # actuations: terminal, older than 90 days, unreferenced as a notice, never the newest per (kind, subject)
-            rows = tx.execute(
-                "SELECT a.actuation_id FROM alloc_actuations a WHERE a.at < ? "
-                "AND a.submission_state != 'submitted' AND a.application_state IN "
-                "('mail_delivered','mail_failed','applied','superseded','not_applicable','failed') "
-                "AND NOT EXISTS (SELECT 1 FROM alloc_actuations n WHERE n.notice_actuation_id = a.actuation_id) "
-                "AND EXISTS (SELECT 1 FROM alloc_actuations b WHERE b.kind = a.kind AND b.subject = a.subject "
-                "AND (b.at > a.at OR (b.at = a.at AND b.actuation_id > a.actuation_id))) "
-                "ORDER BY a.at ASC LIMIT ?", (at - PRUNE_ACTUATION_SECONDS, limit)).fetchall()
-            examined += len(rows)
-            for row in rows:
-                deleted += tx.execute("DELETE FROM alloc_actuations WHERE actuation_id=?",
-                                      (row["actuation_id"],)).rowcount
-            # price runs: older than 30 days and not the checkpoint's current look; cells cascade
-            look_row = tx.execute("SELECT last_look_id FROM alloc_look_state WHERE scope='*'").fetchone()
-            last_look = look_row["last_look_id"] if look_row is not None else None
-            if last_look is None:
-                where, args = "created_at < ?", (at - PRUNE_PRICE_SECONDS,)
-            else:
-                where, args = "created_at < ? AND (look_id IS NULL OR look_id != ?)", (
-                    at - PRUNE_PRICE_SECONDS, last_look)
-            rows = tx.execute(f"SELECT run_id FROM alloc_price_runs WHERE {where} ORDER BY created_at ASC "
-                              f"LIMIT ?", (*args, limit)).fetchall()
-            examined += len(rows)
-            for row in rows:
-                deleted += tx.execute("DELETE FROM alloc_price_runs WHERE run_id=?", (row["run_id"],)).rowcount
-            # notices: cleared/superseded and older than 30 days
-            deleted += tx.execute("DELETE FROM alloc_notices WHERE state IN ('cleared','superseded') "
-                                  "AND last_seen_at < ? LIMIT ?",
-                                  (at - PRUNE_NOTICE_SECONDS, limit)).rowcount
-            # artifacts: mark old ones reclaim-eligible in the database only; files leave in reclaim_artifacts
-            if last_look is None:
-                artifact_where, artifact_args = "created_at < ?", (at - PRUNE_PRICE_SECONDS,)
-            else:
-                artifact_where, artifact_args = ("created_at < ? AND (look_id IS NULL OR look_id != ?)",
-                                                 (at - PRUNE_PRICE_SECONDS, last_look))
-            tx.execute(f"UPDATE alloc_artifacts SET reclaim_eligible=1 WHERE reclaim_eligible=0 AND "
-                       f"{artifact_where} AND artifact_id IN (SELECT artifact_id FROM alloc_artifacts WHERE "
-                       f"reclaim_eligible=0 AND {artifact_where} ORDER BY created_at ASC LIMIT ?)",
-                       (*artifact_args, *artifact_args, limit))
-            # holds and spikes: finished long ago
-            deleted += tx.execute("DELETE FROM alloc_holds WHERE state IN ('released','lifted') "
-                                  "AND released_at IS NOT NULL AND released_at < ? LIMIT ?",
-                                  (at - PRUNE_ACTUATION_SECONDS, limit)).rowcount
-            deleted += tx.execute("DELETE FROM alloc_spikes WHERE state IN ('started','expired') "
-                                  "AND release_by < ? LIMIT ?",
-                                  (at - PRUNE_ACTUATION_SECONDS, limit)).rowcount
-            if deleted:
-                tx.event("alloc.reconciled", at=at, module="alloc", deleted=deleted, stage="retention")
-        cursor = {"pass": (after or {}).get("pass", 0) + 1 if isinstance(after, Mapping) else 1,
-                  "deleted": deleted}
+            if cap > 0:
+                dir_rows = tx.execute(
+                    "SELECT directive_id FROM alloc_directives "
+                    "WHERE disposition = 'superseded' AND created_at < ? "
+                    "ORDER BY created_at ASC, directive_id ASC LIMIT ?",
+                    (cutoff, cap),
+                ).fetchall()
+                examined += len(dir_rows)
+                for row in dir_rows:
+                    deleted += tx.execute(
+                        "DELETE FROM alloc_directives WHERE directive_id = ?",
+                        (row["directive_id"],),
+                    ).rowcount
+
+                hold_rows = tx.execute(
+                    "SELECT hold_id FROM alloc_holds "
+                    "WHERE state IN ('released', 'lifted') AND released_at IS NOT NULL AND released_at < ? "
+                    "ORDER BY released_at ASC, hold_id ASC LIMIT ?",
+                    (cutoff, cap),
+                ).fetchall()
+                examined += len(hold_rows)
+                for row in hold_rows:
+                    deleted += tx.execute(
+                        "DELETE FROM alloc_holds WHERE hold_id = ?",
+                        (row["hold_id"],),
+                    ).rowcount
+
+                spike_rows = tx.execute(
+                    "SELECT spike_id FROM alloc_spikes "
+                    "WHERE (state = 'expired' AND release_by < ?) "
+                    "OR (cancelled_at IS NOT NULL AND cancelled_at < ?) "
+                    "ORDER BY COALESCE(cancelled_at, release_by) ASC, spike_id ASC LIMIT ?",
+                    (cutoff, cutoff, cap),
+                ).fetchall()
+                examined += len(spike_rows)
+                for row in spike_rows:
+                    deleted += tx.execute(
+                        "DELETE FROM alloc_spikes WHERE spike_id = ?",
+                        (row["spike_id"],),
+                    ).rowcount
+        cursor = {
+            "pass": (after or {}).get("pass", 0) + 1 if isinstance(after, Mapping) else 1,
+            "deleted": deleted,
+        }
         return PruneResult(cursor=cursor, deleted=deleted, examined=examined, exhausted=deleted == 0)
 
-    # @beacon[
-    #   id=engine-alloc@reclaim_artifacts,
-    #   slice_labels=opc-allocator,opc-engine,
-    #   kind=ast,
-    #   comment=Unlink registered artifact files strictly beneath the allocator state directory and delete their rows, bounded by limit and budget_s; a file outside that root is left and its row kept, and no unlink ever happens inside Keeper.run_pass.,
-    # ]
-    def reclaim_artifacts(self, limit: int = 32, budget_s: float = 10.0):
-        """Delete reclaim-eligible artifact files and rows; → the number of artifacts removed."""
-        limit = max(0, int(limit))
-        deadline = time.monotonic() + max(0.0, float(budget_s))
-        root = _artifact_root().resolve()
-        removed = 0
-        with self.store.write("alloc") as tx:
-            rows = tx.execute("SELECT artifact_id, path FROM alloc_artifacts WHERE reclaim_eligible=1 "
-                              "ORDER BY created_at ASC LIMIT ?", (limit,)).fetchall()
-            for row in rows:
-                if time.monotonic() > deadline:
-                    break
-                path = Path(row["path"]).expanduser().resolve()
-                if root not in path.parents:
-                    continue
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    continue
-                removed += tx.execute("DELETE FROM alloc_artifacts WHERE artifact_id=?",
-                                      (row["artifact_id"],)).rowcount
-        return removed
-
-    # ------------------------------------------------------------------ three-phase external actuation
+    # ------------------------------------------------------------------ R6 (a) seal hook
 
     # @beacon[
-    #   id=engine-alloc@begin_external_actuation,
-    #   slice_labels=opc-allocator,opc-engine,
+    #   id=engine-alloc@on_program_sealed,
+    #   slice_labels=opc-allocator,opc-engine,opc-program-core,
     #   kind=ast,
-    #   comment=Write-ahead one external start/login_switch BEFORE the spawn, in one alloc transaction: the C15 witnesses, no live start or in-flight switch, start_attempted set, and the calling look's own proc_witness recorded with child_pid NULL so a crash leaves recoverable ownership evidence. Only a mode='live' row consumes start_attempted or is seen as an in-flight start/switch, so a dry run or rehearsal never refuses a real one. A queued start that has no program root yet resolves its row by that unrooted queue:<digest> key, so its witnesses and start_attempted apply to the row that actually exists.,
+    #   comment=R6 (a) seal-transaction act run inside a caller's Store.write(('alloc', 'state')): removes the sealed program's alloc_queue row and releases every active sealed hold naming it whose every blocker Room.program(B, tx) reads sealed (released_by=caller); any blocker read error raises to roll back the whole seal.,
     # ]
-    def begin_external_actuation(self, *, kind, subject, look_id, slot, actuation_id=None, program=None,
-                                 mode: str = "live", pool: str = "", selected_account: str = "",
-                                 target_account: str = "", decision_kind: str = "",
-                                 decision_sequence: int = 0, edge_anchor=None,
-                                 expected_queue_version=UNSET, expected_hold_id=UNSET,
-                                 expected_ladders_revision=UNSET, expected_budget_revision=UNSET,
-                                 owner_pid=None, owner_start_ticks=None, owner_boot_id=None, now=None):
-        """Write-ahead one external start/switch before the spawn; → the actuation row."""
-        _require_admitted(self.store)
-        at = _at(now)
-        ident = actuation_id or f"{kind}:{look_id}:{slot}"
-        prog_key = (canonical_program(program)
-                    if program is not None and str(program).strip().startswith("[ap:") else None)
-        with self.store.write("alloc") as tx:
-            # A queued start that has no program root yet keys its row ``queue:<digest>`` and its queue row by
-            # that same key, so the witness, the hold and start_attempted all resolve on the unrooted row.
-            if prog_key is not None:
-                queue_row = tx.execute("SELECT queue_key, start_attempted, version FROM alloc_queue "
-                                       "WHERE program=? OR queue_key=?", (prog_key, subject)).fetchone()
-            else:
-                queue_row = tx.execute("SELECT queue_key, start_attempted, version FROM alloc_queue "
-                                       "WHERE queue_key=? OR program=?", (subject, subject)).fetchone()
-            queue_key = queue_row["queue_key"] if queue_row is not None else (prog_key or subject or "")
-            if expected_queue_version is not UNSET:
-                current = queue_row["version"] if queue_row is not None else 0
-                if expected_queue_version != current:
-                    raise ConflictError("stale_queue_version")
-            active_hold = tx.execute("SELECT hold_id, version FROM alloc_holds WHERE queue_key=? "
-                                     "AND state='active'", (queue_key,)).fetchone()
-            if expected_hold_id is not UNSET:
-                if expected_hold_id is None:
-                    if active_hold is not None:
-                        raise ConflictError("stale_hold_absent_now_active")
-                elif active_hold is None or active_hold["hold_id"] != expected_hold_id:
-                    raise ConflictError("stale_hold_version")
-            look_row = tx.execute("SELECT ladders_revision, budget_revision FROM alloc_look_state "
-                                  "WHERE scope='*'").fetchone()
-            if expected_ladders_revision is not UNSET and (
-                    look_row is None or look_row["ladders_revision"] != expected_ladders_revision):
-                raise ConflictError("stale_ladders_or_budget_revision")
-            if expected_budget_revision is not UNSET and (
-                    look_row is None or look_row["budget_revision"] != expected_budget_revision):
-                raise ConflictError("stale_ladders_or_budget_revision")
-            if kind == "start":
-                if queue_row is None:
-                    raise ConflictError("stale_queue_version")
-                # Only a real start holds the queue's one attempt: a dry run or rehearsal never consumes it.
-                if mode == "live" and queue_row["start_attempted"]:
-                    raise ConflictError("start_already_attempted")
-                live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='start' AND mode='live' AND subject=? "
-                                  "AND submission_state IN ('submitted','sent','uncertain')",
-                                  (subject,)).fetchone()
-                if live is not None:
-                    raise ConflictError("start_already_attempted")
-                if mode == "live":
-                    tx.execute("UPDATE alloc_queue SET start_attempted=1, updated_at=?, updated_by=? "
-                               "WHERE queue_key=?", (at, "allocator_loop", queue_key))
-            elif kind == "login_switch":
-                live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='login_switch' AND mode='live' AND pool=? "
-                                  "AND selected_account=? AND target_account=? "
-                                  "AND submission_state IN ('submitted','sent','uncertain') "
-                                  "AND application_state NOT IN "
-                                  "('applied','failed','superseded','not_applicable')",
-                                  (pool, selected_account, target_account)).fetchone()
-                if live is not None:
-                    raise ConflictError("login_switch_in_flight")
-            witness = _owner_witness()
-            if owner_pid is not None:
-                witness = {"owner_pid": int(owner_pid), "owner_start_ticks": owner_start_ticks,
-                           "owner_boot_id": owner_boot_id or ""}
-            row = {"actuation_id": ident, "look_id": look_id, "slot": int(slot), "kind": kind, "subject": subject,
-                   "mode": mode, "submission_state": "submitted", "application_state": "pending",
-                   "pool": pool, "selected_account": selected_account, "target_account": target_account,
-                   "decision_kind": decision_kind, "decision_sequence": int(decision_sequence),
-                   "edge_anchor": edge_anchor, "at": at, **witness}
-            _insert_row(tx, "alloc_actuations", row)
-            tx.event("alloc.actuation_recorded", at=at, program=prog_key, subject=ident, module="alloc",
-                     submission_state="submitted")
-            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                        (ident,)).fetchone())
+    @staticmethod
+    def on_program_sealed(tx, program: str, caller: str, *, now=None) -> dict:
+        """Remove `program`'s queue row and release active `sealed` holds whose every blocker reads sealed."""
+        from ..state import StateRefused
 
-    # @beacon[
-    #   id=engine-alloc@attach_external_child,
-    #   slice_labels=opc-allocator,opc-engine,
-    #   kind=ast,
-    #   comment=Witness the spawned child's pid, its own process-group id, start ticks and boot id immediately after Popen(start_new_session=True) and before waiting, so a later resolve can prove the group dead rather than guess.,
-    # ]
-    def attach_external_child(self, actuation_id, *, child_pid, child_pgid, child_start_ticks=None,
-                              child_boot_id="", now=None):
-        """Witness the spawned child's identity before waiting on it; → the updated actuation row."""
-        _require_admitted(self.store)
-        at = _at(now)
-        with self.store.write("alloc") as tx:
-            if not tx.execute("SELECT 1 FROM alloc_actuations WHERE actuation_id=?",
-                              (actuation_id,)).fetchone():
-                raise ConflictError("unknown_actuation")
-            tx.execute("UPDATE alloc_actuations SET child_pid=?, child_pgid=?, child_start_ticks=?, "
-                       "child_boot_id=? WHERE actuation_id=?",
-                       (int(child_pid), int(child_pgid), child_start_ticks, child_boot_id, actuation_id))
-            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                        (actuation_id,)).fetchone())
-
-    def finish_external_actuation(self, actuation_id, *, submission_state, application_state,
-                                  started_root=None, login_stands=None, notice_actuation_id=None,
-                                  error_code: str = "", detail=None, now=None):
-        """Record the child's outcome after it exits; → the updated actuation row."""
-        _require_admitted(self.store)
-        at = _at(now)
-        with self.store.write("alloc") as tx:
-            clauses = ["submission_state=?", "application_state=?"]
-            args = [submission_state, application_state]
-            if started_root is not None:
-                clauses += ["started_root=?", "at=?"]
-                args += [started_root, at]
-            if notice_actuation_id is not None:
-                clauses.append("notice_actuation_id=?")
-                args.append(notice_actuation_id)
-            if error_code:
-                clauses.append("error_code=?")
-                args.append(error_code)
-            if detail is not None:
-                clauses.append("detail_json=?")
-                args.append(_dump(detail))
-            args.append(actuation_id)
-            cursor = tx.execute(f"UPDATE alloc_actuations SET {','.join(clauses)} WHERE actuation_id=?",
-                                tuple(args))
-            if cursor.rowcount != 1:
-                raise ConflictError("unknown_actuation")
-            row = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?", (actuation_id,)).fetchone()
-            if started_root is not None and row["subject"]:
-                tx.execute("UPDATE alloc_queue SET started_root=?, updated_at=?, updated_by=? "
-                           "WHERE queue_key=? OR program=?",
-                           (started_root, at, "allocator_loop", row["subject"], row["subject"]))
-            if login_stands is not None:
-                # The login selection is global standing state, not an actuation column.
-                current = tx.execute("SELECT login_stands_json FROM alloc_look_state WHERE scope='*'").fetchone()
-                merged = json.loads(current["login_stands_json"]) if current is not None else {}
-                merged.update(login_stands)
-                tx.execute("UPDATE alloc_look_state SET login_stands_json=? WHERE scope='*'", (_dump(merged),))
-            tx.event("alloc.actuation_recorded", at=at, subject=actuation_id, module="alloc",
-                     submission_state=submission_state, application_state=application_state)
-            return _row_dict(row)
-
-    # @beacon[
-    #   id=engine-alloc@resolve_external_actuation,
-    #   slice_labels=opc-allocator,opc-engine,
-    #   kind=ast,
-    #   comment=Resolve a crashed start/login_switch honestly: write admission first, then refuse an already-settled row, a kind its outcome cannot describe, or a fail-closed witness (an unreadable or mismatched non-null PID and an unreadable /proc both raise, while a NULL child_pid still routes to the explicit operator override); refuse while the owner look or the spawned child's process group is alive even under --override-uncertainty, verify a witnessed child group dead before unlocking, and on a confirmation require the program root to exist in meta_programs when that table exists; effect_confirmed, child_dead_verified and operator_uncertainty_override are recorded distinctly and the covering start_unconfirmed / login_switch_due notices are cleared in the same transaction, with an unrooted queue:<digest> start row matched by its own key.,
-    # ]
-    def resolve_external_actuation(self, actuation_id, *, outcome, reason, root=None,
-                                   override_uncertainty: bool = False, now=None):
-        """Settle an uncertain external actuation; → the updated row; refuses while any effect can still land."""
-        _require_admitted(self.store)
-        at = _at(now)
-        if outcome not in ("confirmed", "never-started", "not-switched"):
-            raise ValueError(f"unknown resolution outcome: {outcome!r}")
-        with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?", (actuation_id,)).fetchone()
-            if row is None:
-                raise ConflictError("unknown_actuation")
-            if row["submission_state"] not in ("submitted", "uncertain"):
-                raise ConflictError(f"actuation_already_settled: {row['submission_state']}")
-            if row["kind"] not in ("start", "login_switch"):
-                raise ValueError(f"unsupported actuation kind for resolve: {row['kind']!r}")
-            if outcome == "never-started" and row["kind"] != "start":
-                raise ValueError("outcome 'never-started' applies only to 'start' actuations")
-            if outcome == "not-switched" and row["kind"] != "login_switch":
-                raise ValueError("outcome 'not-switched' applies only to 'login_switch' actuations")
-            owner = {"pid": row["owner_pid"], "start_ticks": row["owner_start_ticks"],
-                     "boot_id": row["owner_boot_id"] or None}
-            child = {"pid": row["child_pid"], "start_ticks": row["child_start_ticks"],
-                     "boot_id": row["child_boot_id"] or None}
-            if _witness_alive(owner, label="owner"):
-                raise CoverageError("owner_look_still_alive")
-            # Every outcome, a confirmation included, is refused while the spawned child or any member of its
-            # process group is still alive: a live effect is never settled by hand.
-            if (_witness_alive(child, label="child")
-                    or _process_group_alive(row["child_pgid"], row["child_boot_id"] or None)):
-                raise CoverageError("external_child_still_alive")
-            if outcome == "confirmed":
-                started = None
-                if row["kind"] == "start":
-                    started = canonical_program(root) if root else row["started_root"]
-                    if not started:
-                        raise ConflictError("missing_root")
-                    if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                                  "name='meta_programs'").fetchone():
-                        # A real engine database knows its programs; a confirmed root it has never indexed is a
-                        # guess, not an effect. A bare store without that table keeps the confirmation.
-                        known = tx.execute("SELECT 1 FROM meta_programs WHERE handle=? OR core=? OR core=?",
-                                           (started, started, started[4:-1])).fetchone()
-                        if known is None:
-                            raise CoverageError(f"unverified_confirmed_root: {started} not found in meta_programs")
-                    tx.execute("UPDATE alloc_actuations SET submission_state='sent', "
-                               "application_state='applied', started_root=?, resolution_basis='effect_confirmed', "
-                               "at=? WHERE actuation_id=?", (started, at, actuation_id))
-                    tx.execute("UPDATE alloc_queue SET started_root=?, updated_at=?, updated_by=? "
-                               "WHERE queue_key=? OR program=?",
-                               (started, at, "manager", row["subject"], row["subject"]))
-                else:
-                    tx.execute("UPDATE alloc_actuations SET submission_state='sent', "
-                               "application_state='applied', resolution_basis='effect_confirmed', at=? "
-                               "WHERE actuation_id=?", (at, actuation_id))
-                    if row["pool"] and row["target_account"]:
-                        current = tx.execute("SELECT login_stands_json FROM alloc_look_state "
-                                             "WHERE scope='*'").fetchone()
-                        stands = json.loads(current["login_stands_json"]) if current is not None else {}
-                        stands[row["pool"]] = {"selected": row["target_account"], "since": at}
-                        tx.execute("UPDATE alloc_look_state SET login_stands_json=? WHERE scope='*'",
-                                   (_dump(stands),))
-                self._clear_actuation_notices(tx, row, at=at, started=started)
-                tx.event("alloc.actuation_resolved", at=at, subject=actuation_id, module="alloc",
-                         outcome="confirmed", basis="effect_confirmed", reason=reason)
-                return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                            (actuation_id,)).fetchone())
-            if row["child_pid"] is None:
-                if not override_uncertainty:
-                    raise CoverageError("unwitnessed_spawn_window_requires_override")
-                basis = "operator_uncertainty_override"
-            else:
-                basis = "child_dead_verified"
-            tx.execute("UPDATE alloc_actuations SET submission_state='failed', application_state='failed', "
-                       "resolution_basis=?, error_code=?, at=? WHERE actuation_id=?",
-                       (basis, f"external_{outcome}", at, actuation_id))
-            if row["kind"] == "start":
-                tx.execute("UPDATE alloc_queue SET start_attempted=0, updated_at=?, updated_by=? "
-                           "WHERE queue_key=? OR program=?",
-                           (at, "manager", row["subject"], row["subject"]))
-            self._clear_actuation_notices(tx, row, at=at)
-            tx.event("alloc.actuation_resolved", at=at, subject=actuation_id, module="alloc",
-                     outcome=outcome, basis=basis, reason=reason)
-            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                        (actuation_id,)).fetchone())
-
-    def _clear_actuation_notices(self, tx, row, *, at, started=None):
-        """Clear the notices an actuation of ``row`` kept open, inside the resolving transaction.
-
-        A start's ``start_unconfirmed`` notice and a switch's ``login_switch_due`` notice are the attention rows the
-        resolution answers, so they leave with it; matching is by program/pool, by the notice's look and by the
-        actuation id its notice_id carries, with no JSON selection over the notice detail.
-        """
-        cleared = 0
-        if row["kind"] == "start":
-            handles = []
-            for value in (row["subject"], started):
-                if value and str(value).strip().startswith(("[ap:", "program:")):
-                    handle = canonical_program(value)
-                    if handle not in handles:
-                        handles.append(handle)
-            like = f"%{row['actuation_id']}%"
-            if handles:
-                marks = ",".join("?" for _ in handles)
-                cleared += tx.execute(
-                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
-                    f"AND code='start_unconfirmed' AND (subject_program IN ({marks}) OR look_id=? "
-                    "OR notice_id LIKE ?)", (at, *handles, row["look_id"], like)).rowcount
-            else:
-                cleared += tx.execute(
-                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
-                    "AND code='start_unconfirmed' AND (look_id=? OR notice_id LIKE ? "
-                    "OR (subject_program IS NULL AND instr(headline, ?) > 0))",
-                    (at, row["look_id"], like, str(row["subject"] or ""))).rowcount
-        elif row["kind"] == "login_switch":
-            like = f"%{row['actuation_id']}%"
-            if row["pool"]:
-                cleared += tx.execute(
-                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
-                    "AND code='login_switch_due' AND (subject_pool=? OR look_id=? OR notice_id LIKE ?)",
-                    (at, row["pool"], row["look_id"], like)).rowcount
-            else:
-                cleared += tx.execute(
-                    "UPDATE alloc_notices SET state='cleared', cleared_at=? WHERE state IN ('active','pending') "
-                    "AND code='login_switch_due' AND (look_id=? OR notice_id LIKE ?)",
-                    (at, row["look_id"], like)).rowcount
-        return cleared
-
-    # @beacon[
-    #   id=engine-alloc@record_actuation,
-    #   slice_labels=opc-allocator,opc-engine,
-    #   kind=ast,
-    #   comment=Record one already-observed allocator action as an actuation row in ONE alloc transaction, idempotent on its own actuation_id: Manager, login and overhead notices, a reconciliation steer or a non-live attempt, with the credit snapshots, the decision sequence and edge anchor and, for a covering notice, the covered row's notice_actuation_id stamped in the same commit.,
-    # ]
-    def record_actuation(self, *, actuation_id, look_id, slot, kind, subject, mode: str = "live",
-                         submission_state: str = "sent", application_state: str = "applied",
-                         pool: str = "", selected_account: str = "", target_account: str = "",
-                         decision_kind: str = "", decision_sequence: int = 0, edge_anchor=None,
-                         notice_actuation_id=None, covered_actuation_id=None, batch_sequence: int = 0,
-                         line_changed: int = 0, seat_changed: int = 0, credit_at_change=None,
-                         line_credit_at_change=None, detail=None, now=None):
-        """Record one observed action; an identical retry returns the committed row unchanged."""
-        _require_admitted(self.store)
-        at = _at(now)
-        with self.store.write("alloc") as tx:
-            existing = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                  (actuation_id,)).fetchone()
-            if existing is not None:
-                return _row_dict(existing)
-            row = {"actuation_id": actuation_id, "look_id": look_id, "slot": int(slot), "kind": kind,
-                   "subject": subject, "mode": mode, "submission_state": submission_state,
-                   "application_state": application_state, "pool": pool,
-                   "selected_account": selected_account, "target_account": target_account,
-                   "decision_kind": decision_kind, "decision_sequence": int(decision_sequence),
-                   "edge_anchor": edge_anchor, "batch_sequence": int(batch_sequence),
-                   "line_changed": int(bool(line_changed)), "seat_changed": int(bool(seat_changed)),
-                   "credit_at_change_json": credit_at_change or {},
-                   "line_credit_at_change_json": line_credit_at_change or {},
-                   "detail_json": detail or {}, "at": at}
-            if notice_actuation_id is not None:
-                row["notice_actuation_id"] = notice_actuation_id
-            _insert_row(tx, "alloc_actuations", row)
-            if covered_actuation_id is not None:
-                tx.execute("UPDATE alloc_actuations SET notice_actuation_id=? WHERE actuation_id=?",
-                           (actuation_id, covered_actuation_id))
-            tx.event("alloc.actuation_recorded", at=at, subject=actuation_id, module="alloc",
-                     actuation_kind=kind, submission_state=submission_state,
-                     application_state=application_state)
-            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                        (actuation_id,)).fetchone())
-
-    # @beacon[
-    #   id=engine-alloc@mark_actuation_uncertain,
-    #   slice_labels=opc-allocator,opc-engine,
-    #   kind=ast,
-    #   comment=Turn a crashed look's own submitted external actuation into 'uncertain' with its error code in one alloc transaction, leaving every owner_* and child_* proc_witness column untouched so a later resolve still proves the process group dead.,
-    # ]
-    def mark_actuation_uncertain(self, actuation_id, *, error_code: str = "interrupted", now=None):
-        """Mark a crashed submit uncertain; → the updated row; only a still-submitted row may move."""
-        _require_admitted(self.store)
-        at = _at(now)
-        with self.store.write("alloc") as tx:
-            cursor = tx.execute("UPDATE alloc_actuations SET submission_state='uncertain', error_code=? "
-                                "WHERE actuation_id=? AND submission_state='submitted'",
-                                (error_code, actuation_id))
-            if cursor.rowcount != 1:
-                raise ConflictError("unknown_or_settled_actuation")
-            tx.event("alloc.actuation_recorded", at=at, subject=actuation_id, module="alloc",
-                     submission_state="uncertain", application_state="pending")
-            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
-                                        (actuation_id,)).fetchone())
-
-    def _require_live_conductor(self, tx, program, session):
-        """Re-verify the calling Conductor inside the open transaction; a sealed/handed-over program refuses.
-
-        Every authority table is looked up through ``sqlite_master`` first, so a store where a later unit dropped
-        ``meta_tenures`` (or an earlier one never had ``seats_tenures``) answers on what it does have instead of
-        raising ``OperationalError``: the legacy ``meta_tenures`` tenure when it exists, else the ``seats_tenures``
-        contract in either its pre-``W4-A`` (role-keyed) or widened (``scope``/``state``) shape.
-        """
+        tx_mods = getattr(tx, "modules", frozenset())
+        if not ({"alloc", "state"} <= set(tx_mods)):
+            raise StateRefused(
+                "missing_store_module",
+                f"Allocator.on_program_sealed requires ('alloc', 'state') transaction, got {sorted(tx_mods)!r}",
+            )
         prog = canonical_program(program)
-        core_bare = prog[4:-1]
-        if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                          "name='meta_programs'").fetchone():
-            raise ConductorRetiredError(f"{prog}: no program authority table")
-        row = tx.execute("SELECT status FROM meta_programs WHERE handle=? OR core=? OR core=?",
-                         (prog, prog, core_bare)).fetchone()
-        if row is None:
-            raise ConductorRetiredError(f"{prog}: no program authority row")
-        if (row["status"] or "").lower() in ("sealed", "closed"):
-            raise ConductorRetiredError(f"{prog}: sealed")
-        if tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                      "name='meta_tenures'").fetchone():
-            tenure = tx.execute("SELECT session, state, until FROM meta_tenures WHERE program=? "
-                                "ORDER BY number DESC LIMIT 1", (prog,)).fetchone()
-            if tenure is not None:
-                alive = (tenure["session"] == session and tenure["until"] is None
-                         and (tenure["state"] or "").lower() not in ("handed_over", "ended", "closed"))
-                if not alive:
-                    raise ConductorRetiredError(f"{prog}: {session} no longer holds the program")
-                return
-        if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                          "name='seats_tenures'").fetchone():
-            raise ConductorRetiredError(f"{prog}: no tenure table")
-        cols = {r["name"] for r in tx.execute("PRAGMA table_info(seats_tenures)").fetchall()}
-        if "scope" in cols:   # W4-A's widened contract: a program-scoped conductor tenure, open and not ended
-            scope_val = f"program:{prog}"
-            sql = ("SELECT session FROM seats_tenures WHERE scope=? AND role='conductor' AND session=? "
-                   "AND ended_at IS NULL")
-            if "state" in cols:
-                sql += " AND state='open'"
-            seat = tx.execute(sql, (scope_val, session)).fetchone()
-        else:   # the pre-W4-A shape keys the tenure by the program itself
-            seat = tx.execute("SELECT session FROM seats_tenures WHERE role=? AND session=? AND ended_at IS NULL",
-                              (prog, session)).fetchone()
-        if seat is None:
-            raise ConductorRetiredError(f"{prog}: {session} holds no live tenure")
+        if not isinstance(caller, str) or not caller.strip():
+            raise ValueError("on_program_sealed requires caller session id")
+        actor = caller.strip()
+        at = _at(now)
 
-    def _check_conductor_programs(self, tx, programs, caller_conductor_session):
-        """Re-verify the caller's tenure for every program a write targets, inside its own open transaction.
+        removed_queue = tx.execute(
+            "DELETE FROM alloc_queue WHERE program = ?",
+            (prog,),
+        ).rowcount
 
-        A caller that names no Conductor session (Dan, the Manager, an internal writer) is never fenced; a named one
-        is checked against each distinct program handle the write touches before anything is written.
-        """
-        if not caller_conductor_session:
-            return
-        seen = []
-        for value in programs or ():
-            if value is None:
+        hold_rows = tx.execute(
+            """
+            SELECT DISTINCT h.hold_id
+            FROM alloc_holds h
+            JOIN alloc_hold_blockers b ON b.hold_id = h.hold_id
+            WHERE h.state = 'active'
+              AND h.release_kind = 'sealed'
+              AND b.blocker_program = ?
+            ORDER BY h.hold_id ASC
+            """,
+            (prog,),
+        ).fetchall()
+
+        released_holds: list[str] = []
+        for hrow in hold_rows:
+            hold_id = hrow["hold_id"]
+            blockers = [
+                row["blocker_program"]
+                for row in tx.execute(
+                    "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id = ? ORDER BY blocker_program ASC",
+                    (hold_id,),
+                ).fetchall()
+            ]
+            if not blockers:
                 continue
-            text = str(value).strip()
-            if not text.startswith(("[ap:", "program:")):
-                continue   # an unrooted queue:<digest> key names no program authority
-            prog = canonical_program(text)
-            if prog not in seen:
-                seen.append(prog)
-        for prog in seen:
-            self._require_live_conductor(tx, prog, caller_conductor_session)
+            sealed_states = [_program_is_sealed(tx.store, tx, blocker) for blocker in blockers]
+            if all(sealed_states):
+                updated = tx.execute(
+                    """
+                    UPDATE alloc_holds
+                    SET state = 'released',
+                        released_at = ?,
+                        released_by = ?,
+                        version = version + 1,
+                        updated_at = ?,
+                        updated_by = ?
+                    WHERE hold_id = ? AND state = 'active'
+                    """,
+                    (at, actor, at, actor, hold_id),
+                ).rowcount
+                if updated == 1:
+                    released_holds.append(hold_id)
 
-    # ------------------------------------------------------------------ per-table CRUD/CAS helpers
+        return {
+            "program": prog,
+            "removed_queue": removed_queue,
+            "released_holds": released_holds,
+        }
 
-    def set_look_budget(self, *, openrouter_dollars_a_day=UNSET, claude_reserve_points_a_day=UNSET,
-                        expected_budget_revision=UNSET, now=None):
-        """Change the global standing budgets and bump ``budget_revision`` once."""
+    # ------------------------------------------------------------------ R12 resume hook
+
+    # @beacon[
+    #   id=engine-alloc@release_on_resume,
+    #   slice_labels=opc-allocator,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=R12 resume-transaction act run inside a caller's Store.write(('alloc', 'state')): releases every active resume hold for program on the single alloc_holds.program path (state='released', released_at, released_by=caller, updated_at, updated_by=caller, version=version+1); never lifts manual/sealed/at holds and refuses missing_store_module outside ('alloc', 'state').,
+    # ]
+    @staticmethod
+    def release_on_resume(tx, program: str, caller: str, *, now=None) -> dict:
+        """Release active `resume` holds for `program` inside the owning resume act's `('alloc', 'state')` transaction."""
+        from ..state import StateRefused
+
+        tx_mods = getattr(tx, "modules", frozenset())
+        if not ({"alloc", "state"} <= set(tx_mods)):
+            raise StateRefused(
+                "missing_store_module",
+                f"Allocator.release_on_resume requires ('alloc', 'state') transaction, got {sorted(tx_mods)!r}",
+            )
+        prog = canonical_program(program)
+        if not isinstance(caller, str) or not caller.strip():
+            raise ValueError("release_on_resume requires caller session id")
+        actor = caller.strip()
         at = _at(now)
-        _require_admitted(self.store)
-        with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone()
-            if row is None:
-                raise CoverageError("w6_cutover_import_required")
-            if expected_budget_revision is not UNSET and row["budget_revision"] != expected_budget_revision:
-                raise ConflictError("stale_ladders_or_budget_revision")
-            clauses, args = [], []
-            for column, value in (("openrouter_dollars_a_day", openrouter_dollars_a_day),
-                                  ("claude_reserve_points_a_day", claude_reserve_points_a_day)):
-                if value is not UNSET:
-                    clauses.append(f"{column}=?")
-                    args.append(None if value is None else _number(value, column))
-            clauses.append("budget_revision=budget_revision+1")
-            args.append(row["scope"])
-            tx.execute(f"UPDATE alloc_look_state SET {','.join(clauses)} WHERE scope=?", tuple(args))
-            tx.event("alloc.reconciled", at=at, module="alloc", stage="budget")
-            return _row_dict(tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone())
 
-    def set_loop_state(self, *, loop_mode=UNSET, loop_frozen=UNSET, acting_on=UNSET, last_look_id=UNSET,
-                       chatgpt_edge_anchor=UNSET, chatgpt_edge_reset_at=UNSET, login_stands=UNSET, now=None):
-        """Write the global deterministic-loop control fields without touching the spend cursor."""
-        at = _at(now)
-        _require_admitted(self.store)
-        with self.store.write("alloc") as tx:
-            clauses, args = [], []
-            for column, value, encode in (
-                    ("loop_mode", loop_mode, None), ("loop_frozen", loop_frozen, None),
-                    ("acting_on_json", acting_on, _dump), ("last_look_id", last_look_id, None),
-                    ("chatgpt_edge_anchor", chatgpt_edge_anchor, None),
-                    ("chatgpt_edge_reset_at", chatgpt_edge_reset_at, None),
-                    ("login_stands_json", login_stands, _dump)):
-                if value is UNSET:
-                    continue
-                clauses.append(f"{column}=?")
-                args.append(encode(value) if encode else value)
-            if not clauses:
-                return _row_dict(tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone())
-            args.append("*")
-            tx.execute(f"UPDATE alloc_look_state SET {','.join(clauses)} WHERE scope=?", tuple(args))
-            return _row_dict(tx.execute("SELECT * FROM alloc_look_state WHERE scope='*'").fetchone())
+        hold_rows = tx.execute(
+            """
+            SELECT hold_id
+            FROM alloc_holds
+            WHERE program = ?
+              AND state = 'active'
+              AND release_kind = 'resume'
+            ORDER BY hold_id ASC
+            """,
+            (prog,),
+        ).fetchall()
 
-    def create_queue_entry(self, *, row=None, now=None, updated_by: str = "allocator",
-                           caller_conductor_session=None, **fields):
-        """Insert one queue row; → the stored row mapping."""
-        _require_admitted(self.store)
+        released_holds: list[str] = []
+        for hrow in hold_rows:
+            hold_id = hrow["hold_id"]
+            updated = tx.execute(
+                """
+                UPDATE alloc_holds
+                SET state = 'released',
+                    released_at = ?,
+                    released_by = ?,
+                    version = version + 1,
+                    updated_at = ?,
+                    updated_by = ?
+                WHERE hold_id = ? AND state = 'active'
+                """,
+                (at, actor, at, actor, hold_id),
+            ).rowcount
+            if updated == 1:
+                released_holds.append(hold_id)
+
+        return {
+            "program": prog,
+            "released_holds": released_holds,
+            "changed": bool(released_holds),
+        }
+
+    # ------------------------------------------------------------------ fenced per-table CRUD/CAS mutators (U6-P3, R6 (b), R14, WO-8)
+
+    @staticmethod
+    def _prepare_create_queue_entry(row, fields, now):
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd",), where="create_queue_entry")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd", "now"), where="create_queue_entry")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_queue", row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        _validate_queue_fields(data, require_declared=True)
+        prog = _parse_optional_program(data.get("program"))
+        if prog is not None:
+            data["program"] = prog
+        if not data.get("queue_key"):
+            if prog is not None:
+                data["queue_key"] = prog
+            else:
+                raise ValueError("create_queue_entry needs a queue_key")
+        if prog is None:
+            prog_from_key = _try_ap_program(data["queue_key"])
+            if prog_from_key is not None:
+                prog = prog_from_key
+                data["program"] = prog
+                data["queue_key"] = prog
+        data.setdefault("words", "")
+        data.setdefault("note", "")
+        data.setdefault("state", "active")
+        data.setdefault("start_cmd_json", [])
+        data.setdefault("sort_order", 0)
         data.setdefault("version", 1)
-        data.setdefault("source", "allocator")
-        with self.store.write("alloc") as tx:
-            self._check_conductor_programs(tx, [data.get("program"), data.get("queue_key")],
-                                           caller_conductor_session)
-            _insert_row(tx, "alloc_queue", data)
-            tx.event("alloc.queue_changed", at=at, program=data.get("program"), subject=data["queue_key"],
-                     module="alloc", state="created")
-        return data
+        return data, prog, at
 
-    def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
-                        updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one queue row; → the row mapping written."""
-        _require_admitted(self.store)
+    def _create_queue_entry_in_tx(self, tx, data, prog, *, at, caller=None, env=None):
+        row_data = dict(data)
+        allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if prog is not None:
+            _check_program_not_sealed(self.store, tx, prog)
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _insert_row(tx, "alloc_queue", row_data)
+        return row_data
+
+    @staticmethod
+    def _prepare_set_queue_entry(queue_key, row, fields, now):
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd",), where="set_queue_entry")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd", "now"), where="set_queue_entry")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_queue", row, fields)
+        _validate_queue_fields(data, require_declared=False)
         data.pop("version", None)
         key = queue_key or data.pop("queue_key", None)
         if not key:
             raise ValueError("set_queue_entry needs a queue_key")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
-        with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
-                self._check_conductor_programs(
-                    tx, [existing["program"] if existing else None, data.get("program"), key],
-                    caller_conductor_session)
-            _update_row(tx, "alloc_queue", {"queue_key": key}, data, expected_version)
-            tx.event("alloc.queue_changed", at=at, subject=key, module="alloc", state="updated")
-        return data
+        if "program" in data:
+            data["program"] = _parse_optional_program(data["program"])
+        return key, data, at
 
-    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None,
-                           caller_conductor_session=None):
-        """Delete one queue row after its version check; → rows removed."""
-        _require_admitted(self.store)
+    def _set_queue_entry_in_tx(self, tx, key, data, *, expected_version=UNSET, at, caller=None, env=None):
+        row_data = dict(data)
+        existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
+        progs = []
+        for candidate in (
+            existing["program"] if existing is not None else None,
+            row_data.get("program"),
+            _try_ap_program(key) if existing is None else None,
+        ):
+            if candidate is not None and candidate not in progs:
+                progs.append(candidate)
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{progs[0]}")
+            if len(progs) == 1
+            else ("role:primary", "role:allocator")
+        )
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        for prog in progs:
+            _check_program_not_sealed(self.store, tx, prog)
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _update_row(tx, "alloc_queue", {"queue_key": key}, row_data, expected_version)
+        return row_data
+
+    @staticmethod
+    def _prepare_create_hold(row, fields, blockers, now):
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_holds"], extra=("blockers",), where="create_hold")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_holds"], extra=("now",), where="create_hold")
+        at = _at(fields.get("now", now))
+        data = _table_content("alloc_holds", row, fields)
+        if not data.get("hold_id"):
+            raise ValueError("create_hold needs a hold_id")
+        if not data.get("queue_key"):
+            raise ValueError("create_hold needs a queue_key")
+        release_kind = data.get("release_kind")
+        if not isinstance(release_kind, str) or release_kind not in HOLD_RELEASE_KINDS:
+            raise ValueError(f"unknown_release_kind: {release_kind!r}")
+        if release_kind == "at":
+            if data.get("release_at") is None:
+                raise ValueError("release_kind='at' requires release_at")
+            data["release_at"] = _number(data["release_at"], "release_at")
+        else:
+            if data.get("release_at") is not None:
+                raise ValueError(f"release_kind={release_kind!r} must not set release_at")
+            data["release_at"] = None
+
+        raw_blockers = (row.get("blockers") if isinstance(row, Mapping) and "blockers" in row else ()) if blockers is UNSET else (blockers or ())
+        if isinstance(raw_blockers, str):
+            raw_blockers = [raw_blockers]
+        blocker_list = list(dict.fromkeys(canonical_program(b) for b in raw_blockers))
+        if release_kind == "sealed":
+            if not blocker_list:
+                raise ValueError("sealed hold requires at least one blocker program")
+        elif blocker_list:
+            raise ValueError(f"release_kind={release_kind!r} does not take blockers")
+
+        prog = _parse_optional_program(data.get("program"))
+        if prog is not None:
+            data["program"] = prog
+        data.setdefault("state", "active")
+        if data["state"] not in HOLD_STATES:
+            raise ValueError(f"unknown hold state: {data['state']!r}")
+        data.setdefault("reason_text", "")
+        data["held_at"] = _number(data["held_at"], "held_at") if data.get("held_at") is not None else at
+        data.setdefault("version", 1)
+        return data, prog, release_kind, blocker_list, at
+
+    def _create_hold_in_tx(self, tx, data, prog, release_kind, blocker_list, *, at, caller=None, env=None):
+        from ..state import StateRefused
+
+        row_data = dict(data)
+        qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (row_data["queue_key"],)).fetchone()
+        queue_prog = qrow["program"] if qrow is not None else None
+        eff_prog = prog
+        if eff_prog is None:
+            eff_prog = queue_prog if queue_prog is not None else _try_ap_program(row_data["queue_key"])
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{eff_prog}")
+            if eff_prog
+            else ("role:primary", "role:allocator")
+        )
+        actor_sid, owner_seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if queue_prog is not None:
+            if prog is None:
+                row_data["program"] = queue_prog
+            elif prog != queue_prog:
+                raise StateRefused(
+                    "program_mismatch",
+                    f"hold program {prog} contradicts queue entry {row_data['queue_key']!r} program {queue_prog}",
+                )
+        if eff_prog is not None:
+            _check_program_not_sealed(self.store, tx, eff_prog)
+        if release_kind == "sealed" and row_data["state"] == "active":
+            sealed_flags = [_program_is_sealed(self.store, tx, b) for b in blocker_list]
+            if all(sealed_flags):
+                raise StateRefused(
+                    "all_blockers_already_sealed",
+                    f"all blockers are already sealed: {', '.join(blocker_list)}",
+                )
+        row_data["owner_seat"] = owner_seat
+        row_data["created_by"] = actor_sid
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _insert_row(tx, "alloc_holds", row_data)
+        for blocker in blocker_list:
+            _insert_row(tx, "alloc_hold_blockers", {"hold_id": row_data["hold_id"], "blocker_program": blocker})
+        return row_data
+
+    @staticmethod
+    def _prepare_set_hold(hold_id, row, fields, blockers, now):
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_holds"], where="set_hold")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_holds"], extra=("now",), where="set_hold")
+        at = _at(fields.get("now", now))
+        data = _table_content("alloc_holds", row, fields)
+        data.pop("version", None)
+        data.pop("owner_seat", None)
+        data.pop("created_by", None)
+        key = hold_id or data.pop("hold_id", None)
+        if not key:
+            raise ValueError("set_hold needs a hold_id")
+        if "program" in data:
+            data["program"] = _parse_optional_program(data["program"])
+        if "release_kind" in data:
+            rk = data["release_kind"]
+            if not isinstance(rk, str) or rk not in HOLD_RELEASE_KINDS:
+                raise ValueError(f"unknown_release_kind: {rk!r}")
+        if "state" in data and data["state"] not in HOLD_STATES:
+            raise ValueError(f"unknown hold state: {data['state']!r}")
+        if "release_at" in data and data["release_at"] is not None:
+            data["release_at"] = _number(data["release_at"], "release_at")
+
+        new_blockers: list[str] | None = None
+        if blockers is not UNSET:
+            raw_blockers = [blockers] if isinstance(blockers, str) else list(blockers or ())
+            new_blockers = list(dict.fromkeys(canonical_program(b) for b in raw_blockers))
+        return key, data, new_blockers, at
+
+    def _set_hold_in_tx(self, tx, key, data, new_blockers, *, expected_version=UNSET, at, caller=None, env=None):
+        from ..state import StateRefused
+
+        row_data = dict(data)
+        hrow = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
+        progs = []
+        if hrow is not None:
+            if hrow["program"] is not None:
+                progs.append(hrow["program"])
+            else:
+                qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (hrow["queue_key"],)).fetchone()
+                if qrow is not None and qrow["program"] is not None:
+                    progs.append(qrow["program"])
+        if row_data.get("program") is not None and row_data["program"] not in progs:
+            progs.append(row_data["program"])
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{progs[0]}")
+            if len(progs) == 1
+            else ("role:primary", "role:allocator")
+        )
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if hrow is None:
+            raise ConflictError("alloc_holds: stale version or missing row")
+        eff_prog = row_data["program"] if "program" in row_data else (progs[0] if progs else None)
+        eff_kind = row_data.get("release_kind", hrow["release_kind"])
+        eff_state = row_data.get("state", hrow["state"])
+        if new_blockers is not None:
+            eff_blockers = new_blockers
+        else:
+            eff_blockers = [
+                r["blocker_program"]
+                for r in tx.execute(
+                    "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id=? ORDER BY blocker_program",
+                    (key,),
+                ).fetchall()
+            ]
+        if eff_kind == "sealed" and not eff_blockers:
+            raise ValueError("sealed hold requires at least one blocker program")
+        if eff_kind != "sealed" and new_blockers:
+            raise ValueError(f"release_kind={eff_kind!r} does not take blockers")
+        if eff_prog is not None:
+            _check_program_not_sealed(self.store, tx, eff_prog)
+        if eff_kind == "sealed" and eff_state == "active":
+            sealed_flags = [_program_is_sealed(self.store, tx, b) for b in eff_blockers]
+            if all(sealed_flags):
+                raise StateRefused(
+                    "all_blockers_already_sealed",
+                    f"all blockers are already sealed: {', '.join(eff_blockers)}",
+                )
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _update_row(tx, "alloc_holds", {"hold_id": key}, row_data, expected_version)
+        if new_blockers is not None:
+            tx.execute("DELETE FROM alloc_hold_blockers WHERE hold_id=?", (key,))
+            for blocker in new_blockers:
+                _insert_row(tx, "alloc_hold_blockers", {"hold_id": key, "blocker_program": blocker})
+        return row_data
+
+    @staticmethod
+    def _lift_hold_in_tx(tx, *, hold_id, reason: str = "", expected_version=UNSET, at, caller=None, env=None):
+        row = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone()
+        prog = None
+        if row is not None:
+            prog = row["program"]
+            if prog is None:
+                qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (row["queue_key"],)).fetchone()
+                if qrow is not None:
+                    prog = qrow["program"]
+        allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if row is None:
+            raise ConflictError("unknown_hold")
+        if expected_version is not UNSET and row["version"] != expected_version:
+            raise ConflictError("stale_hold_version")
+        tx.execute(
+            "UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
+            "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
+            (at, actor_sid, reason or row["reason_text"], at, actor_sid, hold_id),
+        )
+        return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
+
+    # @beacon[
+    #   id=engine-alloc@apply_queue_edit,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Atomic compound queue act inside one Store.write('alloc') transaction: runs optional queue create or CAS update, optional hold create/set/lift/replace (lifting the old active hold and inserting the replacement hold with R6 (b) sealed/blocker checks in the same tx), and optional peer reorder CAS updates with per-row I-3 authorization; any refusal or CAS conflict rolls back every write completely.,
+    # ]
+    def apply_queue_edit(
+        self,
+        *,
+        create_row=None,
+        queue_update=None,
+        hold_action=None,
+        reorder_updates=(),
+        now=None,
+        caller=None,
+        env=None,
+    ) -> dict:
+        """Execute one compound queue CLI edit atomically inside a single Store.write('alloc') transaction."""
+        if create_row is not None and queue_update is not None:
+            raise ValueError("apply_queue_edit cannot take both create_row and queue_update")
         at = _at(now)
+
+        prepared_create = None
+        if create_row is not None:
+            prepared_create = self._prepare_create_queue_entry(create_row, {}, at)
+
+        prepared_update = None
+        if queue_update is not None:
+            key, upd_data, _ = self._prepare_set_queue_entry(
+                queue_update.get("queue_key"),
+                queue_update.get("row"),
+                {},
+                at,
+            )
+            prepared_update = (key, upd_data, queue_update.get("expected_version", UNSET))
+
+        prepared_hold = None
+        if hold_action is not None:
+            op = hold_action.get("op")
+            if op == "lift":
+                prepared_hold = (
+                    "lift",
+                    {
+                        "hold_id": hold_action["hold_id"],
+                        "reason": str(hold_action.get("reason") or ""),
+                        "expected_version": hold_action.get("expected_version", UNSET),
+                    },
+                )
+            elif op == "set":
+                hkey, hdata, hblockers, _ = self._prepare_set_hold(
+                    hold_action.get("hold_id"),
+                    hold_action.get("row"),
+                    {},
+                    hold_action.get("blockers", UNSET),
+                    at,
+                )
+                prepared_hold = ("set", (hkey, hdata, hblockers, hold_action.get("expected_version", UNSET)))
+            elif op == "create":
+                hdata, hprog, hkind, hblockers, _ = self._prepare_create_hold(
+                    hold_action.get("row"),
+                    {},
+                    hold_action.get("blockers", UNSET),
+                    at,
+                )
+                prepared_hold = ("create", (hdata, hprog, hkind, hblockers))
+            elif op == "replace":
+                lift_spec = hold_action["lift"]
+                create_spec = hold_action["create"]
+                hdata, hprog, hkind, hblockers, _ = self._prepare_create_hold(
+                    create_spec.get("row"),
+                    {},
+                    create_spec.get("blockers", UNSET),
+                    at,
+                )
+                prepared_hold = (
+                    "replace",
+                    (
+                        {
+                            "hold_id": lift_spec["hold_id"],
+                            "reason": str(lift_spec.get("reason") or ""),
+                            "expected_version": lift_spec.get("expected_version", UNSET),
+                        },
+                        (hdata, hprog, hkind, hblockers),
+                    ),
+                )
+            else:
+                raise ValueError(f"unknown hold_action op: {op!r}")
+
+        prepared_reorders = []
+        for item in reorder_updates or ():
+            rkey, rdata, _ = self._prepare_set_queue_entry(
+                item.get("queue_key"),
+                {"sort_order": item["sort_order"]},
+                {},
+                at,
+            )
+            prepared_reorders.append((rkey, rdata, item.get("expected_version", UNSET)))
+
+        result: dict = {"queue": None, "hold": None, "lifted_hold": None, "reordered": []}
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
-                self._check_conductor_programs(tx, [existing["program"] if existing else None, queue_key],
-                                               caller_conductor_session)
+            if prepared_create is not None:
+                data, prog, _ = prepared_create
+                result["queue"] = self._create_queue_entry_in_tx(
+                    tx, data, prog, at=at, caller=caller, env=env,
+                )
+            elif prepared_update is not None:
+                key, upd_data, exp_ver = prepared_update
+                result["queue"] = self._set_queue_entry_in_tx(
+                    tx, key, upd_data, expected_version=exp_ver, at=at, caller=caller, env=env,
+                )
+
+            if prepared_hold is not None:
+                op, payload = prepared_hold
+                if op == "lift":
+                    result["hold"] = self._lift_hold_in_tx(
+                        tx,
+                        hold_id=payload["hold_id"],
+                        reason=payload["reason"],
+                        expected_version=payload["expected_version"],
+                        at=at,
+                        caller=caller,
+                        env=env,
+                    )
+                elif op == "set":
+                    hkey, hdata, hblockers, hexp = payload
+                    result["hold"] = self._set_hold_in_tx(
+                        tx, hkey, hdata, hblockers, expected_version=hexp, at=at, caller=caller, env=env,
+                    )
+                elif op == "create":
+                    hdata, hprog, hkind, hblockers = payload
+                    result["hold"] = self._create_hold_in_tx(
+                        tx, hdata, hprog, hkind, hblockers, at=at, caller=caller, env=env,
+                    )
+                elif op == "replace":
+                    lift_info, (hdata, hprog, hkind, hblockers) = payload
+                    result["lifted_hold"] = self._lift_hold_in_tx(
+                        tx,
+                        hold_id=lift_info["hold_id"],
+                        reason=lift_info["reason"],
+                        expected_version=lift_info["expected_version"],
+                        at=at,
+                        caller=caller,
+                        env=env,
+                    )
+                    result["hold"] = self._create_hold_in_tx(
+                        tx, hdata, hprog, hkind, hblockers, at=at, caller=caller, env=env,
+                    )
+
+            for rkey, rdata, rexp in prepared_reorders:
+                updated_peer = self._set_queue_entry_in_tx(
+                    tx, rkey, rdata, expected_version=rexp, at=at, caller=caller, env=env,
+                )
+                result["reordered"].append({"queue_key": rkey, **updated_peer})
+        return result
+
+    def create_queue_entry(self, *, row=None, now=None, caller=None, env=None, **fields):
+        """Insert one step-4 queue row inside an I-3 fenced Store.write('alloc'); → the stored row mapping."""
+        data, prog, at = self._prepare_create_queue_entry(row, fields, now)
+        with self.store.write("alloc") as tx:
+            return self._create_queue_entry_in_tx(tx, data, prog, at=at, caller=caller, env=env)
+
+    def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
+                        caller=None, env=None, **fields):
+        """Version-CAS update of one queue row inside an I-3 fenced Store.write('alloc'); → the row mapping written."""
+        key, data, at = self._prepare_set_queue_entry(queue_key, row, fields, now)
+        with self.store.write("alloc") as tx:
+            return self._set_queue_entry_in_tx(
+                tx, key, data, expected_version=expected_version, at=at, caller=caller, env=env,
+            )
+
+    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None, caller=None, env=None):
+        """Delete one queue row after I-3 authorization and version check; → rows removed."""
+        _at(now)
+        if not queue_key:
+            raise ValueError("remove_queue_entry needs a queue_key")
+        with self.store.write("alloc") as tx:
+            existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
+            prog = existing["program"] if existing is not None else _try_ap_program(queue_key)
+            allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+            _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             sql = "DELETE FROM alloc_queue WHERE queue_key=?"
             args = [queue_key]
             if expected_version is not UNSET:
@@ -1597,222 +1437,254 @@ class Allocator:
             removed = tx.execute(sql, tuple(args)).rowcount
             if removed != 1:
                 raise ConflictError("alloc_queue: stale version or missing row")
-            tx.event("alloc.queue_changed", at=at, subject=queue_key, module="alloc", state="removed")
         return removed
 
-    def create_hold(self, *, row=None, now=None, updated_by: str = "allocator",
-                    caller_conductor_session=None, **fields):
-        """Insert one hold row; → the stored row mapping."""
-        _require_admitted(self.store)
-        at = _at(fields.get("now", now))
-        data = _table_content("alloc_holds", row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
-        data.setdefault("version", 1)
+    def create_hold(self, *, row=None, now=None, caller=None, env=None, blockers=UNSET, **fields):
+        """Insert one step-4 hold row with I-3 attested owner_seat/created_by and R6 (b) sealed checks."""
+        data, prog, release_kind, blocker_list, at = self._prepare_create_hold(row, fields, blockers, now)
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                program, qrow = data.get("program"), None
-                if program is None and data.get("queue_key"):
-                    # A hold on an unrooted queue:<digest> row takes its program from that queue row.
-                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?",
-                                      (data["queue_key"],)).fetchone()
-                self._check_conductor_programs(tx, [program, qrow["program"] if qrow else None,
-                                                    data.get("queue_key")], caller_conductor_session)
-            _insert_row(tx, "alloc_holds", data)
-            if "blockers" in fields and fields["blockers"] is not UNSET:
-                for blocker in fields["blockers"] or ():
-                    _insert_row(tx, "alloc_hold_blockers",
-                                {"hold_id": data["hold_id"], "blocker_program": canonical_program(blocker)})
-            tx.event("alloc.hold_changed", at=at, program=data.get("program"), subject=data["hold_id"],
-                     module="alloc", state="active")
-        return data
+            return self._create_hold_in_tx(
+                tx, data, prog, release_kind, blocker_list, at=at, caller=caller, env=env,
+            )
 
     def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
-                 updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one hold row."""
-        _require_admitted(self.store)
-        at = _at(fields.get("now", now))
-        data = _table_content("alloc_holds", row, fields)
-        data.pop("version", None)
-        key = hold_id or data.pop("hold_id", None)
-        if not key:
-            raise ValueError("set_hold needs a hold_id")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+                 caller=None, env=None, blockers=UNSET, **fields):
+        """Version-CAS update of one hold row with I-3 attestation and R6 (b) sealed checks."""
+        key, data, new_blockers, at = self._prepare_set_hold(hold_id, row, fields, blockers, now)
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                hrow = tx.execute("SELECT program, queue_key FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
-                self._check_conductor_programs(
-                    tx, [hrow["program"] if hrow else None, data.get("program"),
-                         hrow["queue_key"] if hrow else None], caller_conductor_session)
-            _update_row(tx, "alloc_holds", {"hold_id": key}, data, expected_version)
-            tx.event("alloc.hold_changed", at=at, subject=key, module="alloc", state=data.get("state", "active"))
-        return data
+            return self._set_hold_in_tx(
+                tx, key, data, new_blockers, expected_version=expected_version, at=at, caller=caller, env=env,
+            )
 
-    def lift_hold(self, *, hold_id, reason: str = "", now=None, updated_by: str = "manager",
-                  expected_version=UNSET, caller_conductor_session=None):
-        """Release one hold by hand; → the stored row mapping."""
+    def lift_hold(self, *, hold_id, reason: str = "", now=None, expected_version=UNSET, caller=None, env=None):
+        """Release one hold by hand under I-3 attestation; → the stored row mapping."""
         at = _at(now)
-        _require_admitted(self.store)
         with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone()
-            if row is None:
-                raise ConflictError("unknown_hold")
-            if expected_version is not UNSET and row["version"] != expected_version:
-                raise ConflictError("stale_hold_version")
-            if caller_conductor_session:
-                programs = [row["program"]]
-                if row["program"] is None:
-                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?",
-                                      (row["queue_key"],)).fetchone()
-                    programs.append(qrow["program"] if qrow else None)
-                self._check_conductor_programs(tx, programs, caller_conductor_session)
-            tx.execute("UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
-                       "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
-                       (at, updated_by, reason or row["reason_text"], at, updated_by, hold_id))
-            tx.event("alloc.hold_changed", at=at, program=row["program"], subject=hold_id, module="alloc",
-                     state="lifted")
-            return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
+            return self._lift_hold_in_tx(
+                tx, hold_id=hold_id, reason=reason, expected_version=expected_version, at=at, caller=caller, env=env,
+            )
 
-    def create_spike(self, *, row=None, now=None, updated_by: str = "allocator", programs=(), families=(),
-                     caller_conductor_session=None, **fields):
-        """Insert one spike with its explicit programs/families; an empty family set means every family."""
-        _require_admitted(self.store)
+    def create_spike(self, *, row=None, now=None, programs=(), families=(), caller=None, env=None, **fields):
+        """Insert one step-4 spike with its explicit programs/families under I-3 attestation."""
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_spikes"], where="create_spike")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_spikes"], extra=("now",), where="create_spike")
         at = _at(fields.get("now", now))
         data = _content(row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if not data.get("spike_id"):
+            raise ValueError("create_spike needs a spike_id")
+        progs = list(dict.fromkeys(canonical_program(p) for p in (programs or ())))
+        data.setdefault("note", "")
+        if data["note"] is None:
+            data["note"] = ""
         data.setdefault("version", 1)
         spike_id = data["spike_id"]
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{progs[0]}")
+            if len(progs) == 1
+            else ("role:primary", "role:allocator")
+        )
         with self.store.write("alloc") as tx:
-            self._check_conductor_programs(tx, list(programs or ()), caller_conductor_session)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _insert_row(tx, "alloc_spikes", data)
-            for program in programs or ():
-                _insert_row(tx, "alloc_spike_programs",
-                            {"spike_id": spike_id, "program": canonical_program(program)})
+            for program in progs:
+                _insert_row(tx, "alloc_spike_programs", {"spike_id": spike_id, "program": program})
             for family in families or ():
                 _insert_row(tx, "alloc_spike_families", {"spike_id": spike_id, "family": family})
-            tx.event("alloc.spike_changed", at=at, subject=spike_id, module="alloc", state="created")
         return data
 
     def set_spike(self, *, spike_id=None, row=None, expected_version=UNSET, now=None,
-                  updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one spike row."""
-        _require_admitted(self.store)
+                  caller=None, env=None, **fields):
+        """Version-CAS update of one spike row under I-3 attestation."""
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_spikes"], where="set_spike")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_spikes"], extra=("now",), where="set_spike")
         at = _at(fields.get("now", now))
         data = _content(row, fields)
+        data.pop("version", None)
         key = spike_id or data.pop("spike_id", None)
         if not key:
             raise ValueError("set_spike needs a spike_id")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                covered = [r["program"] for r in tx.execute(
-                    "SELECT program FROM alloc_spike_programs WHERE spike_id=?", (key,)).fetchall()]
-                self._check_conductor_programs(tx, covered, caller_conductor_session)
+            covered = [
+                r["program"]
+                for r in tx.execute("SELECT program FROM alloc_spike_programs WHERE spike_id=?", (key,)).fetchall()
+            ]
+            allowed = (
+                ("role:primary", "role:allocator", f"program:{covered[0]}")
+                if len(covered) == 1
+                else ("role:primary", "role:allocator")
+            )
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
+            if data.get("cancelled_at") is not None:
+                data["cancelled_by"] = actor_sid
             _update_row(tx, "alloc_spikes", {"spike_id": key}, data, expected_version)
-            tx.event("alloc.spike_changed", at=at, subject=key, module="alloc", state=data.get("state", "pending"))
         return data
 
-    def mark_spike_started(self, *, spike_id, first_spend_at=UNSET, expected_version=UNSET,
-                           now=None, updated_by: str = "oc_posture"):
-        """Record the first spend that moves a spike ``pending|late`` → ``started``."""
-        at = _at(now)
-        _require_admitted(self.store)
-        with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT * FROM alloc_spikes WHERE spike_id=?", (spike_id,)).fetchone()
-            if row is None:
-                raise ConflictError("unknown_spike")
-            if expected_version is not UNSET and row["version"] != expected_version:
-                raise ConflictError("stale_spike_version")
-            if row["state"] not in ("pending", "late"):
-                return _row_dict(row)
-            spent = at if first_spend_at is UNSET else _number(first_spend_at, "first_spend_at")
-            tx.execute("UPDATE alloc_spikes SET state='started', first_spend_at=?, version=version+1, "
-                       "updated_at=?, updated_by=? WHERE spike_id=?", (spent, at, updated_by, spike_id))
-            tx.event("alloc.spike_changed", at=at, subject=spike_id, module="alloc", state="started")
-            return _row_dict(tx.execute("SELECT * FROM alloc_spikes WHERE spike_id=?", (spike_id,)).fetchone())
+    def create_ladder(self, *, row=None, rungs=(), now=None, caller=None, env=None, **fields):
+        """Insert one step-4 ladder and its ordered rungs under I-3 attestation and R14 uniqueness."""
+        from ..state import StateRefused
 
-    def create_ladder(self, *, row=None, rungs=(), now=None, updated_by: str = "allocator",
-                      caller_conductor_session=None, **fields):
-        """Insert one ladder and its ordered rungs, bumping ``ladders_revision`` once."""
-        _require_admitted(self.store)
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles",), where="create_ladder")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles", "now"), where="create_ladder")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_ladders", row, fields)
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if not data.get("ladder_id"):
+            raise ValueError("create_ladder needs a ladder_id")
+        scope_kind = data.get("scope_kind")
+        if scope_kind not in LADDER_SCOPE_KINDS:
+            raise ValueError(f"alloc_ladders.scope_kind must be one of {sorted(LADDER_SCOPE_KINDS)}, got {scope_kind!r}")
+        if scope_kind == "program":
+            data["scope_key"] = canonical_program(data.get("scope_key"))
+        if "enabled" not in data or data["enabled"] is None or isinstance(data["enabled"], bool) or data["enabled"] not in (0, 1):
+            raise ValueError("alloc_ladders.enabled is required and must be 0 or 1")
+        if "pinned" not in data or data["pinned"] is None:
+            data["pinned"] = 0
+        if "roles_json" not in data or not isinstance(data["roles_json"], (list, tuple)):
+            raise ValueError("alloc_ladders.roles_json must be a list of role names")
+        roles_list = [str(r).strip() for r in data["roles_json"]]
+        if any(not r for r in roles_list):
+            raise ValueError("alloc_ladders.roles_json entries must be non-empty strings")
+        data["roles_json"] = roles_list
         data.setdefault("version", 1)
-        data.setdefault("source", "allocator")
+        normalized_rungs = [_normalize_rung_row(rung, ladder_id=data["ladder_id"]) for rung in (rungs or ())]
+
+        allowed = ("role:primary", f"program:{data['scope_key']}") if scope_kind == "program" else ("role:primary",)
         with self.store.write("alloc") as tx:
-            if data.get("scope_kind") == "program" and caller_conductor_session:
-                self._check_conductor_programs(tx, [data.get("scope_key")], caller_conductor_session)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if scope_kind == "program" and roles_list:
+                wanted_roles = {_normalize_role_key(r) for r in roles_list}
+                others = tx.execute(
+                    "SELECT ladder_id, roles_json FROM alloc_ladders WHERE scope_kind='program' AND scope_key=?",
+                    (data["scope_key"],),
+                ).fetchall()
+                for other in others:
+                    other_roles = {_normalize_role_key(r) for r in json.loads(other["roles_json"] or "[]")}
+                    overlap = sorted(wanted_roles & other_roles)
+                    if overlap:
+                        raise StateRefused(
+                            "ladder_role_taken",
+                            f"program {data['scope_key']} already has ladder {other['ladder_id']!r} covering role(s): {', '.join(overlap)}",
+                        )
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _insert_row(tx, "alloc_ladders", data)
-            for rung in rungs or ():
-                _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
-            tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=data["ladder_id"], module="alloc", state="created")
+            for rung_row in normalized_rungs:
+                _insert_row(tx, "alloc_ladder_rungs", rung_row)
         return data
 
     def set_ladder(self, *, ladder_id, row=None, expected_version=UNSET, now=None,
-                   updated_by: str = "allocator", caller_conductor_session=None, **fields):
-        """Version-CAS update of one ladder header, bumping ``ladders_revision``."""
-        _require_admitted(self.store)
+                   caller=None, env=None, **fields):
+        """Version-CAS update of one ladder header under I-3 attestation and R14 uniqueness."""
+        from ..state import StateRefused
+
+        _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles",), where="set_ladder")
+        _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_ladders"], extra=("roles", "now"), where="set_ladder")
         at = _at(fields.get("now", now))
         data = _table_content("alloc_ladders", row, fields)
         data.pop("version", None)
         key = ladder_id or data.pop("ladder_id", None)
         if not key:
             raise ValueError("set_ladder needs a ladder_id")
-        data.setdefault("updated_at", at)
-        data.setdefault("updated_by", updated_by)
+        if "scope_kind" in data and data["scope_kind"] not in LADDER_SCOPE_KINDS:
+            raise ValueError(f"alloc_ladders.scope_kind invalid: {data['scope_kind']!r}")
+        if "enabled" in data and (data["enabled"] is None or isinstance(data["enabled"], bool) or data["enabled"] not in (0, 1)):
+            raise ValueError("alloc_ladders.enabled must be 0 or 1")
+        if "roles_json" in data:
+            if not isinstance(data["roles_json"], (list, tuple)):
+                raise ValueError("alloc_ladders.roles_json must be a list of role names")
+            roles_list = [str(r).strip() for r in data["roles_json"]]
+            if any(not r for r in roles_list):
+                raise ValueError("alloc_ladders.roles_json entries must be non-empty strings")
+            data["roles_json"] = roles_list
+
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                existing = tx.execute("SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
-                                      (key,)).fetchone()
-                if (existing is not None and existing["scope_kind"] == "program") or \
-                        data.get("scope_kind") == "program":
-                    self._check_conductor_programs(
-                        tx, [existing["scope_key"] if existing else None, data.get("scope_key")],
-                        caller_conductor_session)
+            existing = tx.execute("SELECT * FROM alloc_ladders WHERE ladder_id=?", (key,)).fetchone()
+            if existing is not None:
+                existing_kind, existing_key = existing["scope_kind"], existing["scope_key"]
+                target_kind = data.get("scope_kind", existing_kind)
+                if "scope_key" in data and target_kind == "program":
+                    data["scope_key"] = canonical_program(data["scope_key"])
+                target_key = data.get("scope_key", existing_key)
+                if target_kind == "program":
+                    target_key = canonical_program(target_key)
+                    if "scope_key" in data or target_kind != existing_kind:
+                        data["scope_key"] = target_key
+                if existing_kind == "program" and target_kind == "program" and existing_key == target_key:
+                    allowed = ("role:primary", f"program:{existing_key}")
+                else:
+                    allowed = ("role:primary",)
+            else:
+                allowed = ("role:primary",)
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if existing is None:
+                raise ConflictError("alloc_ladders: stale version or missing row")
+            eff_kind = data.get("scope_kind", existing["scope_kind"])
+            eff_key = data.get("scope_key", existing["scope_key"])
+            eff_roles = data["roles_json"] if "roles_json" in data else json.loads(existing["roles_json"] or "[]")
+            if eff_kind == "program" and eff_roles:
+                wanted_roles = {_normalize_role_key(r) for r in eff_roles}
+                others = tx.execute(
+                    "SELECT ladder_id, roles_json FROM alloc_ladders WHERE scope_kind='program' AND scope_key=? AND ladder_id != ?",
+                    (eff_key, key),
+                ).fetchall()
+                for other in others:
+                    other_roles = {_normalize_role_key(r) for r in json.loads(other["roles_json"] or "[]")}
+                    overlap = sorted(wanted_roles & other_roles)
+                    if overlap:
+                        raise StateRefused(
+                            "ladder_role_taken",
+                            f"program {eff_key} already has ladder {other['ladder_id']!r} covering role(s): {', '.join(overlap)}",
+                        )
+            data["updated_at"] = at
+            data["updated_by"] = actor_sid
             _update_row(tx, "alloc_ladders", {"ladder_id": key}, data, expected_version)
-            tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=key, module="alloc", state="updated")
         return data
 
-    def set_ladder_rungs(self, *, ladder_id, rungs, expected_version=UNSET, now=None,
-                         updated_by: str = "allocator", caller_conductor_session=None):
-        """Replace one ladder's rungs and bump ``ladders_revision`` once."""
-        _require_admitted(self.store)
+    def set_ladder_rungs(self, *, ladder_id, rungs, expected_version=UNSET, now=None, caller=None, env=None):
+        """Replace one ladder's rungs under I-3 attestation and version CAS."""
         at = _at(now)
+        normalized_rungs = [_normalize_rung_row(rung, ladder_id=ladder_id) for rung in (rungs or ())]
         with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT version, scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
-                             (ladder_id,)).fetchone()
+            row = tx.execute(
+                "SELECT version, scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                (ladder_id,),
+            ).fetchone()
+            allowed = (
+                ("role:primary", f"program:{row['scope_key']}")
+                if (row is not None and row["scope_kind"] == "program")
+                else ("role:primary",)
+            )
+            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             if row is None:
                 raise ConflictError("unknown_ladder")
             if expected_version is not UNSET and row["version"] != expected_version:
                 raise ConflictError("stale_ladder_version")
-            if caller_conductor_session and row["scope_kind"] == "program":
-                self._check_conductor_programs(tx, [row["scope_key"]], caller_conductor_session)
             tx.execute("DELETE FROM alloc_ladder_rungs WHERE ladder_id=?", (ladder_id,))
-            for rung in rungs or ():
-                _insert_row(tx, "alloc_ladder_rungs", rung.to_row() if isinstance(rung, LadderRung) else dict(rung))
-            tx.execute("UPDATE alloc_ladders SET version=version+1, updated_at=?, updated_by=? "
-                       "WHERE ladder_id=?", (at, updated_by, ladder_id))
-            tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=ladder_id, module="alloc", state="rungs")
-        return {"ladder_id": ladder_id, "rungs": len(list(rungs or ()))}
+            for rung_row in normalized_rungs:
+                _insert_row(tx, "alloc_ladder_rungs", rung_row)
+            tx.execute(
+                "UPDATE alloc_ladders SET version=version+1, updated_at=?, updated_by=? WHERE ladder_id=?",
+                (at, actor_sid, ladder_id),
+            )
+        return {"ladder_id": ladder_id, "rungs": len(normalized_rungs)}
 
-    def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None, caller_conductor_session=None):
-        """Delete one ladder and its rungs, bumping ``ladders_revision``."""
-        _require_admitted(self.store)
-        at = _at(now)
+    def remove_ladder(self, *, ladder_id, expected_version=UNSET, now=None, caller=None, env=None):
+        """Delete one ladder and its rungs under I-3 attestation and version CAS."""
+        _at(now)
         with self.store.write("alloc") as tx:
-            if caller_conductor_session:
-                row = tx.execute("SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
-                                 (ladder_id,)).fetchone()
-                if row is not None and row["scope_kind"] == "program":
-                    self._check_conductor_programs(tx, [row["scope_key"]], caller_conductor_session)
+            row = tx.execute(
+                "SELECT scope_kind, scope_key FROM alloc_ladders WHERE ladder_id=?",
+                (ladder_id,),
+            ).fetchone()
+            allowed = (
+                ("role:primary", f"program:{row['scope_key']}")
+                if (row is not None and row["scope_kind"] == "program")
+                else ("role:primary",)
+            )
+            _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
             sql = "DELETE FROM alloc_ladders WHERE ladder_id=?"
             args = [ladder_id]
             if expected_version is not UNSET:
@@ -1820,208 +1692,4 @@ class Allocator:
                 args.append(expected_version)
             if tx.execute(sql, tuple(args)).rowcount != 1:
                 raise ConflictError("alloc_ladders: stale version or missing row")
-            tx.execute("UPDATE alloc_look_state SET ladders_revision=ladders_revision+1 WHERE scope='*'")
-            tx.event("alloc.ladder_changed", at=at, subject=ladder_id, module="alloc", state="removed")
         return 1
-
-    def record_price_run(self, *, run_id, look_id=None, program=None, seed: int = 1, basis_fingerprint: str = "",
-                         schema_version: str = "allocator-price-run/1", created_at=None, duration_ms: int = 0,
-                         cells=(), now=None):
-        """Persist one deterministic pricing run and its typed cells; → the run mapping."""
-        _require_admitted(self.store)
-        at = _at(created_at if created_at is not None else now)
-        run = {"run_id": run_id, "look_id": look_id, "program": canonical_program(program) if program else None,
-               "seed": int(seed), "basis_fingerprint": basis_fingerprint, "schema_version": schema_version,
-               "created_at": at, "duration_ms": int(duration_ms)}
-        with self.store.write("alloc") as tx:
-            _insert_row(tx, "alloc_price_runs", run)
-            for cell in cells or ():
-                data = cell.to_row() if isinstance(cell, PriceCell) else dict(cell)
-                data.setdefault("run_id", run_id)
-                if not data.get("cell_id"):
-                    # A supplied cell may omit its opaque id; derive the same deterministic SHA-256 prefix over its
-                    # natural key that §6.1 names, so every stored cell is identifiable and lossless.
-                    natural = [run_id, data.get("program"), data.get("ladder"), data.get("role"),
-                               data.get("agent"), data.get("account"), data.get("window_id")]
-                    data["cell_id"] = hashlib.sha256(_dump(natural).encode("utf-8")).hexdigest()[:32]
-                _insert_row(tx, "alloc_price_cells", data)
-            tx.event("alloc.price_run_recorded", at=at, subject=run_id, module="alloc")
-        return run
-
-    def register_artifact(self, *, artifact_id, look_id, artifact_kind, path, sha256, size_bytes,
-                          schema_name: str = "", reclaim_eligible: int = 0, created_at=None, now=None):
-        """Register one look/problem/cockpit artifact; → the row mapping."""
-        _require_admitted(self.store)
-        at = _at(created_at if created_at is not None else now)
-        data = {"artifact_id": artifact_id, "look_id": look_id, "artifact_kind": artifact_kind, "path": str(path),
-                "sha256": sha256, "size_bytes": int(size_bytes), "schema_name": schema_name,
-                "reclaim_eligible": int(bool(reclaim_eligible)), "created_at": at}
-        with self.store.write("alloc") as tx:
-            _insert_row(tx, "alloc_artifacts", data)
-            tx.event("alloc.artifact_registered", at=at, subject=artifact_id, module="alloc")
-        return data
-
-    def record_notice(self, *, row=None, now=None, **fields):
-        """Upsert one typed notice by its deterministic key; → the row mapping."""
-        _require_admitted(self.store)
-        at = _at(fields.get("now", now))
-        with self.store.write("alloc") as tx:
-            return self._record_notice_tx(tx, {**(row or {}), **fields}, now=at)
-
-    def _record_notice_tx(self, tx, notice, *, now):
-        data = notice.to_row() if isinstance(notice, NoticeRecord) else dict(notice)
-        data.setdefault("state", "active")
-        data.setdefault("severity", "info")
-        data.setdefault("first_seen_at", now)
-        data.setdefault("last_seen_at", now)
-        data.setdefault("signature_sha256", hashlib.sha256(
-            f"{data.get('look_id')}:{data.get('scope')}:{data.get('code')}:{data.get('notice_id')}".encode()
-        ).hexdigest())
-        if "notice_id" not in data or "look_id" not in data or "scope" not in data or "code" not in data:
-            raise ValueError("a notice needs notice_id, look_id, scope and code")
-        existing = tx.execute("SELECT 1 FROM alloc_notices WHERE notice_id=?", (data["notice_id"],)).fetchone()
-        if existing is None:
-            _insert_row(tx, "alloc_notices", data)
-            tx.event("alloc.notice_recorded", at=now, subject=data["notice_id"], module="alloc")
-        else:
-            tx.execute("UPDATE alloc_notices SET last_seen_at=?, observed_count=observed_count+1, "
-                       "state=?, severity=?, headline=? WHERE notice_id=?",
-                       (now, data["state"], data["severity"], data.get("headline", ""), data["notice_id"]))
-        return data
-
-
-def _legacy_block(note, key):
-    """Strict cutover-only parser; malformed active YAML is an error, not an empty policy."""
-    import yaml
-    blocks = re.findall(r"```ya?ml[^\n]*\n(.*?)```", str(note or ""), re.S | re.I)
-    found = []
-    for text in blocks:
-        if not re.search(rf"(?m)^{re.escape(key)}\s*:", text):
-            continue
-        body = yaml.safe_load(text)
-        value = body.get(key) if isinstance(body, dict) else None
-        if not isinstance(value, dict):
-            raise ValueError(f"{key} is not a mapping")
-        found.append(value)
-    return found[-1] if found else None
-
-
-def _legacy_policy(entry):
-    from oc_seat_posture import family_words
-    _legacy_block(entry.get("note"), "program_interface")  # Validate active root structure even when no pointer is used.
-    policy = _legacy_block(entry.get("note"), "policy") or {}
-    quick = entry.get("quick_state") or _legacy_block(entry.get("note"), "quick_state")
-    conductor = entry.get("conductor_state") or _legacy_block(
-        entry.get("state_note") or entry.get("conductor_note"), "conductor_state")
-    block = (conductor or {}).get("allocator") or (quick or {}).get("allocator") or entry.get("allocator") or {}
-    if not isinstance(block, dict):
-        raise ValueError("legacy allocator is not a mapping")
-    summary = block.get("last_line") or block.get("line_summary")
-    closed = block.get("closed")
-    if closed is None:
-        hit = re.search(r"(?:^|·)\s*closed:\s*([^·]*)", str(summary or "").split(" · why: ", 1)[0])
-        closed = hit[1] if hit else []
-    seats = block.get("seats")
-    if seats is None:
-        seats = {}
-    extra = block.get("extra_seats")
-    if extra is None:
-        extra = []
-    if not isinstance(seats, dict):
-        raise ValueError("legacy seats is not a mapping")
-    if not isinstance(extra, (list, tuple)):
-        raise ValueError("legacy extra_seats is not a list")
-    if not seats and summary:
-        hit = re.search(r"(?:^|·)\s*seats:\s*([^·]*)", str(summary).split(" · why: ", 1)[0])
-        for piece in hit[1].split(";") if hit else ():
-            match = re.fullmatch(r"\s*(.+?)\s+([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\s*", piece)
-            if match:
-                seats.update((r.strip(), match[2]) for r in match[1].split(","))
-            else:
-                extra = [*extra, *re.findall(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b", piece)]
-    state = block.get("state", "active")
-    if state == "running":
-        state = "active"
-    cap = block.get("lines_cap", block.get("lines", policy.get("hold_lines", policy.get("max_lines"))))
-    if cap is None and summary:
-        hit = re.search(r"(?:^|·)\s*lines\s+(\d+)", str(summary))
-        cap = int(hit[1]) if hit else None
-    return {"state": state, "closed_families": sorted(family_words(closed)), "role_seats": seats,
-            "extra_seats": extra, "lines_cap": cap, "line_summary": summary}
-
-
-# @beacon[
-#   id=engine-alloc@import_legacy,
-#   slice_labels=opc-allocator,opc-engine,
-#   kind=ast,
-#   comment=One-time idempotent policy and look import with a write-free dry run. Reject malformed active YAML loudly and never overwrite an existing SQLite policy or look; steady-state readers never call this cutover.,
-# ]
-def import_legacy(store, *, programs, state_json_path, dry_run=True):
-    """Programs supply already-read legacy notes; only this explicit cutover reads the legacy look file."""
-    report = {"dry_run": bool(dry_run), "policies": [], "looks": [], "skipped": [], "errors": []}
-    policies, looks = [], []
-    for entry in programs:
-        if not isinstance(entry, dict):
-            report["errors"].append("legacy program entry is not a mapping")
-            continue
-        if entry.get("status") == "sealed" or entry.get("active") is False:
-            continue
-        try:
-            program = canonical_program(entry.get("program") or entry.get("handle"))
-            if read_policy(store, program):
-                report["skipped"].append(program)
-                continue
-            if entry.get("error"):
-                raise ValueError(entry["error"])
-            policy = _legacy_policy(entry)
-            # Validate in memory through the same sole-writer codecs without touching this store.
-            from ..store import Store
-            with Store.memory() as probe:
-                Allocator(probe).set_policy(program, **policy, source="seed", updated_by="import-legacy")
-            policies.append((program, policy))
-            report["policies"].append(program)
-        except (ValueError, TypeError, StoreError) as error:
-            report["errors"].append(f"{entry.get('program') or entry.get('handle')}: {error}")
-        except Exception as error:  # YAML parser exceptions are explicit cutover errors.
-            report["errors"].append(f"{entry.get('program') or entry.get('handle')}: {error}")
-    try:
-        path = Path(state_json_path) if state_json_path else None
-        state = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else {}
-        global_rule = state.get("rule") or {}
-        if global_rule or state.get("hard_accounts"):
-            looks.append(("*", {"hard_accounts": state.get("hard_accounts") or global_rule.get("hard") or [],
-                                "closed_routes": global_rule.get("closed_routes") or {},
-                                "watch_accounts": global_rule.get("watch") or [],
-                                "look_at": state.get("last_look_at") or state.get("at") or
-                                           state.get("updated_at") or time.time()}))
-        for program, entry in (state.get("programs") or {}).items():
-            rule = entry.get("rule") or {}
-            looks.append(("program:" + canonical_program(program),
-                          {"hard_accounts": rule.get("hard") or [], "closed_routes": rule.get("closed_routes") or {},
-                           "watch_accounts": rule.get("watch") or [],
-                           "look_at": state.get("last_look_at") or state.get("at") or
-                                      state.get("updated_at") or time.time()}))
-        for scope, look in looks:
-            if isinstance(look["look_at"], str):
-                from datetime import datetime
-                look["look_at"] = datetime.fromisoformat(look["look_at"].replace("Z", "+00:00")).timestamp()
-            look["look_at"] = _number(look["look_at"], "legacy look_at")
-            _strings(look["hard_accounts"], "hard_accounts")
-            _strings(look["watch_accounts"], "watch_accounts")
-            _routes(look["closed_routes"])
-            report["looks"].append(scope)
-    except (OSError, ValueError, TypeError, AttributeError) as error:
-        report["errors"].append(f"legacy look: {error}")
-    if not dry_run and not report["errors"]:
-        writer = Allocator(store)
-        for program, policy in policies:
-            try:
-                writer.set_policy(program, **policy, source="seed", updated_by="import-legacy", expect_version=0)
-            except ConflictError:
-                report["skipped"].append(program)
-        for scope, look in looks:
-            try:
-                writer.record_look(scope, **look, expect_version=0)
-            except ConflictError:
-                report["skipped"].append(scope)
-    return report

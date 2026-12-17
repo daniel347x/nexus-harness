@@ -1,60 +1,55 @@
-"""OpenCode 2.4.2's split message parts in the usage ledger: from 2.4.2 an assistant row's parts (text, reasoning,
-tool calls) live in `session_part` and the row's own `content` is `[]`. The ledger must read them back exactly as
-OpenCode does (parts in ordinal order, ahead of any inline content), so a split session ingests to the same rows
-and fields as its inline twin (turns and tool_calls, calls' tool names and first output, telemetry's steps for the
-phase stamps); an older inline session keeps its rows and its change signature; a part added or rewritten under an
-unchanged message row is seen; calls stored blind are re-read once. Fixtures are shaped like real 2.4.2 rows."""
+"""OpenCode's message parts in the rebuilt v7 usage ledger.
+
+From v7 an OpenCode session is read over its HTTP API only: `opencode_records.read_usage_delta(request=...)` pages
+`GET /api/session/:id/message`, and each assistant message carries its parts (text, reasoning, tool) in its own
+`content` list. Three readers consume those same parts: `usage_db_sources.ingest_opencode` builds the ledger's calls,
+turns and tool_calls; `usage_db_turns.opencode_facts` builds the structural facts; `oc_telemetry.load_steps` builds the
+steps the phase stamps read. The on-disk reader (`open_source`, `session_part`, `has_parts`), `ingest_turns` and
+`oc_telemetry.probe` are gone, so this file tests the parts through the transport and those three readers.
+
+Fixtures are shaped like real 2.4.2 rows: a tool part carries its clock on the part and on its state, a synthetic
+background-result message names its run, and an assistant's parts are ordered text → reasoning → tool."""
+from __future__ import annotations
+
 import json
-import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest import mock
+from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_telemetry  # noqa: E402
+import opencode_records  # noqa: E402
 import usage_db_sources  # noqa: E402
 import usage_db_turns as T  # noqa: E402
-from usage_db_sources import ingest_opencode, open_source  # noqa: E402
+from usage_db_sources import ingest_opencode  # noqa: E402
 from usage_db_store import connect  # noqa: E402
 
-T0 = 1_796_011_427_376   # ms: 2026-11-30, after the 2.4.2 upgrade
-NEW, OLD = "ses_dd5607a3bffehybatEyIikToH0", "ses_dd7646878ffeJLKFUk6W0x4Kxs"
-
-# OpenCode 2.4.2's own DDL (packages/core/src/database/migration/20261029002625_session_part.ts and the live table).
-MESSAGE_SQL = ("CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, "
-               "seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL)")
-PART_SQL = ("CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, "
-            "type text NOT NULL, call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, "
-            "data text NOT NULL, CONSTRAINT session_part_pk PRIMARY KEY(message_id, ordinal))")
-PART_INDEX = "CREATE INDEX session_part_session_message_idx ON session_part (session_id, message_id, ordinal)"
+T0 = 1_796_011_427_376            # ms: 2026-11-30
+SID = "ses_dd5607a3bffehybatEyIikToH0"
 
 
 def assistant(created, *, finish="tool-calls", streamed=900, completed=2_200):
-    return {"time": {"created": created, "firstToken": created + 800, "streamed": created + streamed,
-                     "completed": created + completed},
-            "agent": "quick-ds41ollama-flash", "model": {"id": "deepseek-v4.1-flash", "providerID": "ollama-cloud",
-                                                        "variant": "max"},
-            "content": [], "snapshot": {"start": "792eac6f", "end": "792eac6f", "files": []},
-            "finish": finish, "rawFinish": finish.replace("-", "_"), "cost": 0.0042,
+    return {"id": None, "type": "assistant",
+            "time": {"created": created, "firstToken": created + 800,
+                     "streamed": created + streamed, "completed": created + completed},
+            "agent": "quick-ds41ollama-flash",
+            "model": {"id": "deepseek-v4.1-flash", "providerID": "ollama-cloud", "variant": "max"},
+            "content": [], "finish": finish, "cost": 0.0042,
             "tokens": {"input": 27652, "output": 105, "reasoning": 0, "cache": {"read": 0, "write": 0}}}
 
 
-def tool(call_id, name, value, created, *, status="completed", meta=None, output="ok", native=False):
-    state = {"status": status, "input": value}
+def tool(call_id, name, value, created, *, status="completed", meta=None, output="ok"):
+    clock = {"created": created, "ran": created + 50, "completed": created + 1_080}
+    state = {"status": status, "input": value, "time": clock}
     if status == "error":
         state["error"] = {"type": "tool.execution", "message": output}
     else:
         state["content"] = [{"type": "text", "text": output}]
         state["metadata"] = {"truncated": False, **(meta or {})}
-    part = {"type": "tool", "id": call_id, "name": name, "executed": False, "state": state,
-            "time": {"created": created, "ran": created + 50, "completed": created + 1_080}}
-    if native:
-        part["native"] = {"itemID": "fc_" + call_id}
-    return part
+    return {"type": "tool", "id": call_id, "name": name, "executed": False, "state": state, "time": clock}
 
 
 def reasoning(text, created):
@@ -62,263 +57,323 @@ def reasoning(text, created):
             "time": {"created": created, "completed": created + 450}}
 
 
-def leg(t0, sid):
-    """(message id, type, data, parts) of one quick worker's leg, shaped like ses_dd5607a3…'s rows."""
-    stamp = {"v": 1, "kind": "launch", "sender": "cc-71ead759-70fe-445f-b6f0-43d7d18dac42", "sender_kind": "conductor",
-             "leg": 1, "socket": "9f6728ac-7048-42f3-89a8-17a1bb8003cc"}
+def conversation(sid=SID, t0=T0):
+    """One quick worker's leg: a launch, three working messages and the background receipt, then the close."""
     p = sid[-6:]
-    return [
-        (f"msg_{p}0", "user", {"metadata": {"stamp": stamp}, "time": {"created": t0},
-                               "text": f"You are a QUICK WORKER (session {sid}) in program [ap:6MU3WV]."}, None),
-        (f"msg_{p}1", "assistant", assistant(t0 + 9), [
-            {"type": "text", "text": "I'll start by reading my socket's note — my prompt."},
+    rows = [
+        {"id": f"msg_{p}0", "type": "user", "time": {"created": t0},
+         "text": f"You are a QUICK WORKER (session {sid}) in program [ap:6MU3WV]."},
+        {**assistant(t0 + 9), "id": f"msg_{p}1", "content": [
+            {"type": "text", "text": "I'll start by reading my socket's note — my prompt.", "time": {"created": t0 + 9}},
             tool(f"call_{p}read", "workflowy_node", {"verb": "read", "params": {"node_handle": "9f6728ac"}},
-                 t0 + 1_031)]),
-        (f"msg_{p}2", "assistant", assistant(t0 + 3_000), [
+                 t0 + 1_031)]},
+        {**assistant(t0 + 3_000), "id": f"msg_{p}2", "content": [
             reasoning("Now the edit.", t0 + 3_800),
             tool(f"call_{p}edit", "edit", {"filePath": "/r/static/a.js", "oldString": "x", "newString": "y"},
-                 t0 + 3_900, meta={"files": ["/r/static/a.js"]}, native=True)]),
-        (f"msg_{p}3", "assistant", assistant(t0 + 6_000), [
+                 t0 + 3_900, meta={"files": ["/r/static/a.js"]})]},
+        {**assistant(t0 + 6_000), "id": f"msg_{p}3", "content": [
             tool(f"call_{p}test", "shell", {"command": "bash scripts/run_tests.sh scripts/test_a.py", "workdir": "/r"},
                  t0 + 6_900, meta={"exit": 1, "status": "completed"}, output="1 failed\nExit code: 1"),
             tool(f"call_{p}bg", "shell", {"command": "sleep 60 && pytest -q", "background": True},
                  t0 + 6_901, meta={"shellID": "sh_" + p, "pid": 4242}),
             tool(f"call_{p}err", "read", {"filePath": "/r/missing.txt"}, t0 + 6_902, status="error",
-                 output="File not found")]),
-        (f"msg_{p}4", "synthetic", {"metadata": {"source": "shell", "shellID": "sh_" + p, "state": "completed",
-                                                 "exit": 0}, "time": {"created": t0 + 70_000},
-                                    "text": f'<background-result kind="shell" id="sh_{p}" state="completed" '
-                                            'command="sleep 60 && pytest -q">'}, None),
-        (f"msg_{p}5", "assistant", assistant(t0 + 71_000, finish="stop"), [
-            reasoning("All done.", t0 + 71_800), {"type": "text", "text": "Done: the Result is in the socket."}]),
-        (f"msg_{p}6", "idle", {"time": {"created": t0 + 74_000}, "outcome": "succeeded"}, None),
+                 output="File not found")]},
+        {"id": f"msg_{p}4", "type": "synthetic",
+         "metadata": {"source": "shell", "shellID": "sh_" + p, "state": "completed", "exit": 0},
+         "time": {"created": t0 + 70_000},
+         "text": f'<background-result kind="shell" id="sh_{p}" state="completed" command="sleep 60 && pytest -q">'},
+        {**assistant(t0 + 71_000, finish="stop"), "id": f"msg_{p}5", "content": [
+            reasoning("All done.", t0 + 71_800),
+            {"type": "text", "text": "Done: the Result is in the socket.", "time": {"created": t0 + 71_900}}]},
+        {"id": f"msg_{p}6", "type": "idle", "time": {"created": t0 + 74_000}, "outcome": "succeeded"},
     ]
+    return rows
 
 
-def write_source(path, sessions, *, parts_table):
-    """An opencode.db: each (sid, rows, shape) session stored 'split' (2.4.2: content [] plus session_part rows) or
-    'inline' (before 2.4.2: the parts in the row's own content)."""
-    con = sqlite3.connect(path)
-    con.execute("CREATE TABLE session_v2 (id text PRIMARY KEY, metadata text, agent text, time_created integer, "
-                "time_updated integer)")
-    con.execute(MESSAGE_SQL)
-    if parts_table:
-        con.execute(PART_SQL)
-        con.execute(PART_INDEX)
-    for sid, rows, shape in sessions:
-        newest = 0
-        for seq, (mid, typ, data, parts) in enumerate(rows):
-            created = data["time"]["created"]
-            updated = data["time"].get("completed") or created
-            body = data if parts is None else {**data, "content": [] if shape == "split" else parts}
-            con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
-                        (mid, sid, typ, seq * 10 + 4, created, updated, json.dumps(body)))
-            if parts is not None and shape == "split":
-                for ordinal, part in enumerate(parts):
-                    clock = part.get("time") or {}
-                    put_part(con, mid, sid, ordinal, part, clock.get("created") or created + ordinal,
-                             clock.get("completed") or created + ordinal)
-            newest = max(newest, updated)
-        con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?)",
-                    (sid, json.dumps({"quick": True}), "quick-ds41ollama-flash", rows[0][2]["time"]["created"], newest))
-    con.commit()
-    con.close()
+class Transport:
+    """OpenCode's message API over one append-only conversation: ordered pages behind opaque cursors, single-message
+    reads.
+
+    A page answers `cursor.next`, the id of its last message (None on an empty page), so a saved mark's cursor resumes
+    the conversation after that message and a message appended later is still seen."""
+
+    def __init__(self, messages, *, sid=SID, session=None):
+        self.messages = list(messages)
+        self.sid = sid
+        self.session = session if session is not None else {"id": sid, "fork": None,
+                                                            "time": {"created": self.messages[0]["time"]["created"]}}
+        self.paths: list[str] = []
+        self.status = None
+        self.vanish: set[str] = set()
+
+    def __call__(self, path):
+        self.paths.append(path)
+        if self.status is not None:
+            return self.status, {"error": {"message": f"HTTP {self.status}"}}
+        parsed = urlparse(path)
+        parts = parsed.path.strip("/").split("/")
+        if parts == ["api", "session", unquote(self.sid)]:
+            return 200, {"data": self.session}
+        if parts[:4] != ["api", "session", unquote(self.sid), "message"]:
+            raise AssertionError(f"unexpected transport path {path}")
+        if len(parts) > 4:
+            mid = unquote(parts[4])
+            found = next((m for m in self.messages if m["id"] == mid), None)
+            if found is None or mid in self.vanish:
+                return 404, {"error": {"message": f"message not found: {mid}"}}
+            return 200, {"data": found}
+        query = parse_qs(parsed.query)
+        limit = int(query.get("limit", [str(opencode_records.DEFAULT_PAGE_LIMIT)])[0])
+        if "cursor" in query:
+            after = query["cursor"][0]
+            start = next((n + 1 for n, m in enumerate(self.messages) if m["id"] == after), len(self.messages))
+        else:
+            start = 0
+        page = self.messages[start:start + limit]
+        return 200, {"data": page, "cursor": {"next": page[-1]["id"] if page else None}}
 
 
-def put_part(con, mid, sid, ordinal, part, created, updated):
-    con.execute("INSERT OR REPLACE INTO session_part VALUES (?,?,?,?,?,?,?,?)",
-                (mid, sid, ordinal, part["type"], part.get("id") if part["type"] == "tool" else None, created, updated,
-                 json.dumps(part)))
+class Room:
+    """A Room answering this file's two reads in the strict `_answer` shape: `purge` and `proxy_exchanges`."""
+
+    def __init__(self, *, purged=False):
+        self.purged = purged
+
+    def purge(self, sid):
+        return {"ok": True, "as_of": 1_800_000_000.0, "data": {"session_id": sid,
+                                                             "state": "purged" if self.purged else "live"},
+                "error": None}
+
+    def proxy_exchanges(self, sid):
+        return {"ok": True, "as_of": 1_800_000_000.0, "items": [], "has_more": False, "next_cursor": None,
+                "data": {"count": 0, "items": []}, "error": None}
 
 
-def rows_of(db, table, sid):
-    return [tuple(r) for r in db.execute(f"SELECT * FROM {table} WHERE session_id=? ORDER BY id", (sid,))]
+def _row(db, table, id_):
+    found = db.execute(f"SELECT * FROM {table} WHERE id=?", (id_,)).fetchone()
+    return dict(found) if found is not None else None
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.split_path, self.inline_path = self.root / "oc-2.4.2.db", self.root / "oc-2.3.db"
-        # The 2.4.2 database holds a split session and an older inline one; its twin holds both inline, no table.
-        write_source(self.split_path, [(NEW, leg(T0, NEW), "split"), (OLD, leg(T0 - 40_000_000, OLD), "inline")],
-                     parts_table=True)
-        write_source(self.inline_path, [(NEW, leg(T0, NEW), "inline"), (OLD, leg(T0 - 40_000_000, OLD), "inline")],
-                     parts_table=False)
-        self.ledgers = []
+        self.messages = conversation()
+        self.transport = Transport(self.messages)
+        self.db = connect(self.root / "usage.sqlite")
+        self.db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                        (SID, "opencode", T0 / 1000 - 60))
+        self.db.commit()
 
     def tearDown(self):
-        for db in self.ledgers:
-            db.close()
+        self.db.close()
         self.tmp.cleanup()
 
-    def ledger(self, name):
-        db = connect(self.root / f"{name}.sqlite")
-        self.ledgers.append(db)
-        return db
-
-    def turns(self, db, path, since=T0 / 1000 - 86400):
-        with open_source(path) as source:
-            receipt = T.ingest_turns(db, source, {}, self.root / "no-projects", None, since, T0 / 1000 + 3600)
-        db.commit()
+    def ingest(self, transport=None, room=None):
+        receipt = ingest_opencode(self.db, room or Room(), request=transport or self.transport)
+        self.db.commit()
         return receipt
 
+    def paths(self):
+        return [urlparse(p).path + ("?" + urlparse(p).query if urlparse(p).query else "") for p in self.transport.paths]
 
-class TurnsAndToolCalls(Base):
-    def test_a_split_session_ingests_to_exactly_its_inline_twin_s_rows(self):
-        split, inline = self.ledger("split"), self.ledger("inline")
-        self.turns(split, self.split_path)
-        self.turns(inline, self.inline_path)
-        for table in ("tool_calls", "turns"):
-            self.assertEqual(rows_of(split, table, NEW), rows_of(inline, table, NEW), table)
-        calls = {r[2]: dict(zip(T.TOOL_COLUMNS, r)) for r in rows_of(split, "tool_calls", NEW)}
-        p = NEW[-6:]
-        self.assertEqual(len(calls), 5)
-        self.assertEqual(json.loads(calls[f"call_{p}test"]["input"])["command"], "bash scripts/run_tests.sh scripts/test_a.py")
+
+class LedgerRows(Base):
+    """usage_db_sources.ingest_opencode: calls, turns and tool_calls from the parts the API returns."""
+
+    def test_a_sessions_parts_ingest_into_calls_turns_and_tool_calls(self):
+        receipt = self.ingest()
+        self.assertEqual(receipt["errors"], [])
+        self.assertEqual((receipt["sessions"], receipt["calls"]), (1, 4))
+        p = SID[-6:]
+        calls = {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM calls WHERE session_id=?", (SID,))}
+        self.assertEqual(set(calls), {f"opencode:msg_{p}{n}" for n in (1, 2, 3, 5)})
+        first = calls[f"opencode:msg_{p}1"]
+        # A call's row is the assistant message's own accounting, never its parts' bodies.
+        self.assertEqual((first["provider"], first["model"], first["thinking_level"]),
+                         ("ollama-cloud", "deepseek-v4.1-flash", "max"))
+        self.assertEqual((first["input_uncached"], first["cache_read"], first["output"], first["context_tokens"]),
+                         (27652, 0, 105, 27652))
+        self.assertEqual((first["duration_ms"], first["streamed_duration_ms"], first["first_output_ms"]),
+                         (2_200, 900, 800))
+        self.assertEqual((first["call_kind"], first["is_final"], first["order_closed"]), ("assistant", 1, 1))
+
+        turns = {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM turns WHERE session_id=?", (SID,))}
+        self.assertEqual(set(turns), {f"opencode:{SID}:msg_{p}0", f"opencode:{SID}:msg_{p}4"})
+        self.assertEqual((turns[f"opencode:{SID}:msg_{p}0"]["kind"], turns[f"opencode:{SID}:msg_{p}0"]["at"]),
+                         ("user", T0 / 1000))
+        receipt_turn = turns[f"opencode:{SID}:msg_{p}4"]
+        self.assertEqual(receipt_turn["kind"], "synthetic")
+        self.assertIn('background-result kind="shell"', receipt_turn["text"])
+
+        tool_rows = {r["call_id"]: dict(r) for r in
+                     self.db.execute("SELECT * FROM tool_calls WHERE session_id=?", (SID,))}
+        self.assertEqual(set(tool_rows), {f"call_{p}{n}" for n in ("read", "edit", "test", "bg", "err")})
+        self.assertEqual(tool_rows[f"call_{p}edit"]["started_at"], (T0 + 3_950) / 1000)
+        self.assertEqual(tool_rows[f"call_{p}edit"]["ended_at"], (T0 + 4_980) / 1000)
+        self.assertEqual(json.loads(tool_rows[f"call_{p}edit"]["edited_paths"]), ["/r/static/a.js"])
+        self.assertEqual((tool_rows[f"call_{p}edit"]["call_row"], tool_rows[f"call_{p}edit"]["exit_status"]),
+                         (f"opencode:msg_{p}2", "ok"))
+
+    def test_a_failing_tool_and_a_missing_file_are_stored_as_error_rows(self):
+        self.ingest()
+        p = SID[-6:]
+        rows = {r["call_id"]: dict(r) for r in self.db.execute("SELECT * FROM tool_calls")}
+        self.assertEqual((rows[f"call_{p}test"]["exit_status"], rows[f"call_{p}test"]["exit_code"]), ("ok", 1))
+        self.assertEqual(rows[f"call_{p}err"]["exit_status"], "error")
+        self.assertIsNone(rows[f"call_{p}err"]["exit_code"])
+        self.assertEqual(rows[f"call_{p}err"]["tool"], "read")
+
+    def test_a_background_shell_is_settled_by_the_notice_that_names_its_run(self):
+        self.ingest()
+        p = SID[-6:]
+        bg = dict(self.db.execute("SELECT * FROM tool_calls WHERE call_id=?", (f"call_{p}bg",)).fetchone())
+        self.assertEqual((bg["background"], bg["run_id"], bg["notice_at"]), (1, "sh_" + p, (T0 + 70_000) / 1000))
+        self.assertEqual((bg["exit_status"], bg["exit_code"]), ("ok", 0))
+        # OpenCode's shell notice names the run; a subagent notice never settles a tool call.
+        self.assertEqual(T.OC_NOTICE_ID.match('<background-result kind="shell" id="sh_x" state="failed">').groups(),
+                         ("sh_x", "failed"))
+        self.assertIsNone(T.OC_NOTICE_ID.match('<background-result kind="subagent" sessionID="ses_C" state="x">'))
+        self.assertEqual(opencode_records.OC_NOTICE_ID.match('<shell id="sh_y" state="completed">').groups(),
+                         ("sh_y", "completed"))
+
+    def test_turns_ingest_state_is_gone_and_the_mark_is_the_only_read_position(self):
+        self.ingest()
+        names = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertNotIn("turns_ingest_state", names)
+        mark = dict(self.db.execute("SELECT * FROM ingest_sessions WHERE session_id=?", (SID,)).fetchone())
+        self.assertEqual((mark["fork_checked"], mark["mark_message_id"]),
+                         (1, f"msg_{SID[-6:]}6"))
+        self.assertEqual(mark["mark_cursor_next"], self.messages[-1]["id"])
+        self.assertIsNone(mark["fold_anchor_id"])
+
+
+class Reads(Base):
+    """The transport is the only source: pages, cursors, the saved mark, and a reverted mark."""
+
+    def test_a_second_read_resumes_from_the_saved_mark_and_changes_nothing(self):
+        self.ingest()
+        before = [tuple(r) for r in self.db.execute("SELECT * FROM calls ORDER BY id")]
+        self.transport.paths.clear()
+        again = self.ingest()
+        self.assertEqual((again["calls"], again["calls_changed"], again["turns_changed"],
+                          again["tool_calls_changed"]), (0, 0, 0, 0))
+        self.assertEqual(again["http_calls"], 2)          # the mark and the page after it
+        self.assertEqual([urlparse(p).path for p in self.transport.paths],
+                         [f"/api/session/{SID}/message/msg_{SID[-6:]}6",
+                          f"/api/session/{SID}/message"])
+        self.assertEqual(parse_qs(urlparse(self.transport.paths[1]).query)["cursor"],
+                         [self.messages[-1]["id"]])
+        self.assertNotIn("order", parse_qs(urlparse(self.transport.paths[1]).query))
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT * FROM calls ORDER BY id")], before)
+
+    def test_a_message_added_after_the_mark_is_the_only_one_ingested(self):
+        self.ingest()
+        late = assistant(T0 + 100_000, finish="stop")
+        late["id"] = f"msg_{SID[-6:]}7"
+        late["content"] = [{"type": "text", "text": "one more", "time": {"created": T0 + 100_000}}]
+        self.transport.messages.append(late)
+        again = self.ingest()
+        self.assertEqual((again["calls"], again["calls_changed"]), (1, 1))
+        self.assertEqual(_row(self.db, "calls", f"opencode:msg_{SID[-6:]}7")["timestamp"], (T0 + 100_000) / 1000)
+
+    def test_a_vanished_mark_rescans_the_whole_conversation(self):
+        self.ingest()
+        self.transport.vanish.add(f"msg_{SID[-6:]}6")          # the mark itself is gone: a revert
+        receipt = self.ingest()
+        self.assertEqual(receipt["errors"], [])
+        # The rescan re-reads every message and keeps the rows it can still see.
+        self.assertEqual(receipt["calls"], 4)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls WHERE session_id=?", (SID,)).fetchone()[0], 4)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM tool_calls WHERE session_id=?", (SID,)).fetchone()[0], 5)
+
+    def test_a_purged_session_settles_its_rows_and_says_so(self):
+        self.ingest(room=Room(purged=True))
+        rows = [dict(r) for r in self.db.execute("SELECT final_reason, is_final FROM calls WHERE session_id=?", (SID,))]
+        self.assertEqual({(r["final_reason"], r["is_final"]) for r in rows}, {("purged", 1)})
+
+    def test_a_transport_failure_is_named_and_writes_nothing(self):
+        self.transport.status = 500
+        receipt = self.ingest()
+        self.assertEqual(receipt["sessions"], 0)
+        self.assertEqual(len(receipt["errors"]), 1)
+        self.assertIn("opencode_read_failed", receipt["errors"][0]["error"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM calls").fetchone()[0], 0)
+        mark = dict(self.db.execute("SELECT * FROM ingest_sessions WHERE session_id=?", (SID,)).fetchone())
+        self.assertIsNone(mark["mark_message_id"])
+
+
+class FactsAndSteps(Base):
+    """The same parts through usage_db_turns.opencode_facts and oc_telemetry.load_steps."""
+
+    def steps(self):
+        inv = oc_telemetry.Inventory(room=Room(), request=self.transport)
+        try:
+            return oc_telemetry.load_steps(inv, {"sid": SID, "engine": "opencode"})
+        finally:
+            inv.close()
+
+    def test_opencode_facts_read_the_same_parts_as_the_ledger(self):
+        facts = T.opencode_facts(SID, {"metadata": {}, "time": {"created": T0}}, self.messages)
+        self.assertEqual([(r["kind"], r["input_id"]) for r in facts["turns"]],
+                         [("launch", f"msg_{SID[-6:]}0"), ("notice", f"msg_{SID[-6:]}4")])
+        p = SID[-6:]
+        calls = {c["call_id"]: c for c in facts["tool_calls"]}
+        self.assertEqual(set(calls), {f"call_{p}{n}" for n in ("read", "edit", "test", "bg", "err")})
+        self.assertEqual((calls[f"call_{p}edit"]["started_at"], calls[f"call_{p}edit"]["ended_at"]),
+                         (T0 + 3_950, T0 + 4_980))
+        self.assertEqual(calls[f"call_{p}edit"]["edited_paths"], json.dumps(["/r/static/a.js"]))
+        bg = calls[f"call_{p}bg"]
+        self.assertEqual((bg["background"], bg["run_id"], bg["notice_at"], bg["exit_code"]),
+                         (1, "sh_" + p, T0 + 70_000, 0))
         self.assertEqual((calls[f"call_{p}test"]["exit_status"], calls[f"call_{p}test"]["exit_code"]), ("ok", 1))
         self.assertEqual(calls[f"call_{p}err"]["exit_status"], "error")
-        self.assertEqual(json.loads(calls[f"call_{p}edit"]["edited_paths"]), ["/r/static/a.js"])
-        bg = calls[f"call_{p}bg"]
-        self.assertEqual((bg["background"], bg["run_id"], bg["notice_at"]), (1, "sh_" + p, (T0 + 70_000) / 1000))
-        self.assertTrue(all(c["started_at"] and c["ended_at"] for c in calls.values()))
-        state = split.execute("SELECT turns, tool_calls FROM turns_ingest_state WHERE session_id=?", (NEW,)).fetchone()
-        self.assertEqual(tuple(state), (len(rows_of(inline, "turns", NEW)), 5))
+        self.assertEqual(facts["warnings"], {})
 
-    def test_an_inline_session_keeps_its_rows_and_its_signature_beside_split_ones(self):
-        split, inline = self.ledger("split"), self.ledger("inline")
-        self.turns(split, self.split_path)
-        self.turns(inline, self.inline_path)
-        for table in ("tool_calls", "turns"):
-            self.assertEqual(rows_of(split, table, OLD), rows_of(inline, table, OLD), table)
-        signatures = [db.execute("SELECT signature FROM turns_ingest_state WHERE session_id=?", (OLD,)).fetchone()[0]
-                      for db in (split, inline)]
-        self.assertEqual(signatures[0], signatures[1])
-        self.assertRegex(signatures[0], r"^opencode:\d+:\d+:\d+$")
+    def test_the_facts_write_into_the_v7_ledger_as_idempotent_rows(self):
+        facts = T.opencode_facts(SID, {"metadata": {}, "time": {"created": T0}}, self.messages)
+        first = T.write_rows(self.db, SID, facts, "live")
+        self.assertEqual((first["turns"], first["tool_calls"]), (2, 5))
+        rows = {r["id"]: dict(r) for r in self.db.execute("SELECT id, kind, input_id, source FROM turns")}
+        self.assertEqual(rows[f"{SID}:turn:0"]["kind"], "launch")
+        self.assertEqual(rows[f"{SID}:turn:0"]["input_id"], f"msg_{SID[-6:]}0")
+        self.assertEqual({r["source"] for r in rows.values()}, {"live"})
+        self.assertEqual(T.write_rows(self.db, SID, facts, "live")["changed"], 0)
 
-    def test_a_part_added_or_rewritten_under_an_unchanged_row_re_ingests_the_session(self):
-        db = self.ledger("split")
-        self.turns(db, self.split_path)
-        self.assertEqual(self.turns(db, self.split_path), {})            # nothing changed: nothing rebuilt
-        p, mid = NEW[-6:], f"msg_{NEW[-6:]}5"
-        con = sqlite3.connect(self.split_path)
-        late = tool(f"call_{p}late", "shell", {"command": "git push origin usage-parts-299"}, T0 + 72_000,
-                    status="error", output="rejected")
-        put_part(con, mid, NEW, 2, late, T0 + 72_000, T0 + 72_100)       # a part added; the message row untouched
-        con.commit()
-        again = self.turns(db, self.split_path)
-        self.assertEqual((again["opencode_sessions"], again["tool_calls"]), (1, 6))
-        self.assertEqual(db.execute("SELECT exit_status FROM tool_calls WHERE call_id=?", (f"call_{p}late",)).fetchone()[0],
-                         "error")
-        late["state"] = {"status": "completed", "input": late["state"]["input"],
-                         "content": [{"type": "text", "text": "pushed"}], "metadata": {"exit": 0, "truncated": False}}
-        put_part(con, mid, NEW, 2, late, T0 + 72_000, T0 + 72_900)       # the same part rewritten
-        con.commit()
-        con.close()
-        self.assertEqual(self.turns(db, self.split_path)["opencode_sessions"], 1)
-        row = db.execute("SELECT exit_status, exit_code FROM tool_calls WHERE call_id=?", (f"call_{p}late",)).fetchone()
-        self.assertEqual(tuple(row), ("ok", 0))
-
-
-class Calls(Base):
-    def calls(self, db, path, since, until):
-        with open_source(path) as source:
-            receipt = ingest_opencode(db, source, since, until)
-        db.commit()
-        return receipt
-
-    def fields(self, db, sid):
-        return [tuple(r) for r in db.execute(
-            "SELECT id, tool_count, tool_names, first_output_ms, timestamp, duration_ms, streamed_duration_ms FROM calls "
-            "WHERE session_id=? ORDER BY id", (sid,))]
-
-    def test_tool_names_and_first_output_come_from_the_parts_as_from_inline_content(self):
-        split, inline = self.ledger("split"), self.ledger("inline")
-        window = (T0 / 1000 - 86400 * 2, T0 / 1000 + 3600)
-        self.calls(split, self.split_path, *window)
-        self.calls(inline, self.inline_path, *window)
-        for sid in (NEW, OLD):
-            self.assertEqual(self.fields(split, sid), self.fields(inline, sid), sid)
-        by_id = {r[0]: r for r in self.fields(split, NEW)}
-        p = NEW[-6:]
-        self.assertEqual(json.loads(by_id[f"opencode:msg_{p}3"][2]), ["shell", "shell", "read"])
-        self.assertEqual(by_id[f"opencode:msg_{p}2"][3], 800)            # the reasoning part's start
-        self.assertIsNone(by_id[f"opencode:msg_{p}1"][3])                # a text part first: no clock, never a guess
-
-    def test_parts_come_before_any_inline_content_as_opencode_reads_them(self):
-        con = sqlite3.connect(self.split_path)
-        mid = f"msg_{NEW[-6:]}1"
-        data = json.loads(con.execute("SELECT data FROM session_message WHERE id=?", (mid,)).fetchone()[0])
-        data["content"] = [tool("call_inline", "glob", {"pattern": "*.py"}, T0 + 2_000)]
-        con.execute("UPDATE session_message SET data=? WHERE id=?", (json.dumps(data), mid))
-        con.commit()
-        con.close()
-        db = self.ledger("split")
-        self.calls(db, self.split_path, T0 / 1000 - 60, T0 / 1000 + 3600)
-        names = db.execute("SELECT tool_names FROM calls WHERE id=?", ("opencode:" + mid,)).fetchone()[0]
-        self.assertEqual(json.loads(names), ["workflowy_node", "glob"])
-
-    def test_calls_stored_without_their_parts_are_re_read_once(self):
-        db = self.ledger("split")
-        # The build before this reader saw parts stored every split call with no tools (the parts table ignored).
-        with mock.patch.object(usage_db_sources, "has_parts", return_value=False, create=True):
-            self.calls(db, self.split_path, T0 / 1000 - 60, T0 / 1000 + 3600)
-        blind = db.execute("SELECT count(*) FROM calls WHERE session_id=? AND tool_count=0", (NEW,)).fetchone()[0]
-        self.assertEqual(blind, 4)                                       # what OpenCode 2.4.2 cost the ledger
-        later = (T0 / 1000 + 3 * 3600, T0 / 1000 + 5 * 3600)            # a window long past those calls
-        self.calls(db, self.split_path, *later)
-        p = NEW[-6:]
-        names = dict(db.execute("SELECT id, tool_names FROM calls WHERE session_id=?", (NEW,)).fetchall())
-        self.assertEqual(json.loads(names[f"opencode:msg_{p}3"]), ["shell", "shell", "read"])
-        self.assertEqual(json.loads(names[f"opencode:msg_{p}5"]), [])
-        before = [tuple(r) for r in db.execute("SELECT * FROM calls ORDER BY id")]
-        third = self.calls(db, self.split_path, T0 / 1000 + 5 * 3600, T0 / 1000 + 7 * 3600)
-        self.assertNotIn("parts_reread_since", third)                    # once only
-        self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM calls ORDER BY id")], before)
-
-
-class Telemetry(Base):
-    """The phase stamps' steps (oc_telemetry.load_opencode) and the panes' change probe."""
-
-    def steps(self, path, sid, cached=None):
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            return oc_telemetry.load_opencode(con, sid, cached)
-        finally:
-            con.close()
-
-    def test_split_steps_equal_the_inline_twin_s(self):
-        for sid in (NEW, OLD):
-            split, _how = self.steps(self.split_path, sid)
-            inline, _how = self.steps(self.inline_path, sid)
-            self.assertEqual(split["steps"], inline["steps"], sid)
-        calls = [c["tool"] for s in split["steps"] for c in s.get("calls") or ()]
-        self.assertTrue(calls)
-
-    def test_a_rewritten_part_invalidates_the_cached_parse_and_the_probe(self):
-        first, how = self.steps(self.split_path, NEW)
+    def test_load_steps_carries_the_parts_into_the_stamp_clocks(self):
+        steps, how = self.steps()
         self.assertEqual(how, "read")
-        cached = json.loads(json.dumps(first))                           # the cache's JSON round trip
-        self.assertEqual(self.steps(self.split_path, NEW, cached)[1], "cached")
-        con = sqlite3.connect(self.split_path)
-        inv = SimpleNamespace(con=con)
-        probe = oc_telemetry.probe(inv, {"sid": NEW, "backend": "opencode"})
-        p, mid = NEW[-6:], f"msg_{NEW[-6:]}3"
-        part = json.loads(con.execute("SELECT data FROM session_part WHERE message_id=? AND ordinal=0", (mid,)).fetchone()[0])
-        part["state"]["metadata"]["exit"] = 0
-        put_part(con, mid, NEW, 0, part, T0 + 6_900, T0 + 80_000)       # the message row untouched
-        con.commit()
-        self.assertNotEqual(oc_telemetry.probe(inv, {"sid": NEW, "backend": "opencode"}), probe)
-        old_probe = oc_telemetry.probe(inv, {"sid": OLD, "backend": "opencode"})
-        con.close()
-        self.assertEqual(len(old_probe), 3)                              # an inline session's probe is unchanged
-        again, how = self.steps(self.split_path, NEW, cached)
-        self.assertNotEqual(how, "cached")
-        self.assertEqual(again["steps"], self.steps(self.split_path, NEW)[0]["steps"])
-        test_call = next(c for s in again["steps"] for c in s.get("calls") or () if c.get("cmd", "").startswith("bash"))
-        self.assertNotIn("shell_exit", test_call)                        # the rewritten exit 0, not the cached 1
-        old, _how = self.steps(self.split_path, OLD)
-        self.assertNotIn("parts", old)
-        self.assertEqual(self.steps(self.split_path, OLD, json.loads(json.dumps(old)))[1], "cached")
+        self.assertEqual([s["k"] for s in steps],
+                         ["user", "assistant", "assistant", "assistant", "synthetic", "assistant", "idle"])
+        edit_step = steps[2]
+        self.assertEqual([p["type"] for p in edit_step["clock"]["parts"]], ["reasoning", "tool"])
+        reasoning_part = edit_step["clock"]["parts"][0]
+        self.assertEqual(reasoning_part["completed"] - reasoning_part["created"], 450)
+        # A reasoning part is a clock, never a body in the steps.
+        self.assertNotIn("reasoning_content", json.dumps(edit_step))
+        tests, background, missing = steps[3]["calls"]
+        self.assertEqual([c["tool"] for c in steps[3]["calls"]], ["shell", "shell", "read"])
+        self.assertEqual((tests["shell_exit"], tests["wd"]), (1, "/r"))
+        self.assertEqual(tests["cmd"], "bash scripts/run_tests.sh scripts/test_a.py")
+        self.assertEqual(background["background_job"], "sh_" + SID[-6:])
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["path"], "/r/missing.txt")
+
+    def test_the_synthetic_receipt_is_a_wake_with_its_run_state_and_exit(self):
+        steps, _how = self.steps()
+        wake = steps[4]
+        self.assertEqual(wake["k"], "synthetic")
+        self.assertEqual(wake["wake"], {"shellID": "sh_" + SID[-6:], "state": "completed", "exit": 0})
+        # The close message's text parts are clocks and prose, never tool calls.
+        self.assertEqual(steps[5]["calls"], [])
+        self.assertEqual(sum(len(s.get("calls") or ()) for s in steps), 5)
+
+    def test_the_rebuilt_readers_are_the_only_source(self):
+        for gone in ("open_source", "has_parts", "ingest_turns", "backfill_turns", "host_receipts"):
+            self.assertFalse(hasattr(usage_db_sources, gone), gone)
+            self.assertFalse(hasattr(T, gone), gone)
+        for gone in ("load_opencode", "probe", "load_claude"):
+            self.assertFalse(hasattr(oc_telemetry, gone), gone)
 
 
 if __name__ == "__main__":

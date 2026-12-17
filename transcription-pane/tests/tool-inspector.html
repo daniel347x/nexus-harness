@@ -14,7 +14,7 @@
     const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector, marked, purify, markdown] = await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const reading = await read('tool-reading.js'), [highlighter, diffView] = await Promise.all(['vendor/highlight.min.js', 'diff-view.js'].map(read));
-    const shared = await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js', base))).text();
+    const shared = await (await fetch(new URL('../static/tool-record-text.js', base))).text();
     const mock = `
       window.fixture = { revision: 1, readCount: 0, sendCalls: 0, refineCalls: 0, copied: [],
         selection: { origin: 'http://127.0.0.1:9899', instanceId: 'fixture', sessionId: 'ses_origin', messageId: 'msg_origin', partId: 'prt_origin', toolName: 'bash', sessionTitle: 'Original session' },

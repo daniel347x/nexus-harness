@@ -9,7 +9,9 @@
         "gpt-6.2-astra",
         "openai/gpt-6.2-sol",
         "openai/gpt-6.2-sol-fast",
-        "openai/gpt-6.2-astra"
+        "openai/gpt-6.2-astra",
+        "openrouter/openai/gpt-6.2-astra",
+        "openrouter/openai/gpt-6.2-sol"
       ],
       "match": "gpt-6\\.2-(sol|astra)",
       "window": 872000,
@@ -30,7 +32,9 @@
         "openai/gpt-6-sol",
         "openai/gpt-6-luna",
         "openai/gpt-6.1-sol",
-        "openai/gpt-6.1-sol-fast"
+        "openai/gpt-6.1-sol-fast",
+        "openrouter/openai/gpt-6-astra",
+        "openrouter/openai/gpt-6.1-sol"
       ],
       "match": "gpt-(6|5\\.6)",
       "conductor": 0.7,
@@ -43,7 +47,11 @@
         "grok-4.6",
         "grok-4.7",
         "x-ai/grok-4.6",
-        "x-ai/grok-4.7"
+        "x-ai/grok-4.7",
+        "xai/grok-4.6",
+        "xai/grok-4.7",
+        "openrouter/x-ai/grok-4.6",
+        "openrouter/x-ai/grok-4.7"
       ],
       "match": "grok-4",
       "window": 500000,
@@ -57,7 +65,8 @@
         "claude-opus-5-5",
         "claude-opus-5.5",
         "anthropic/claude-opus-5-5",
-        "anthropic/claude-opus-5.5"
+        "anthropic/claude-opus-5.5",
+        "openrouter/anthropic/claude-opus-5.5"
       ],
       "match": "claude-opus-5[-.]5",
       "conductor": 0.7,
@@ -68,7 +77,8 @@
       "name": "Claude Opus 5",
       "ids": [
         "claude-opus-5",
-        "anthropic/claude-opus-5"
+        "anthropic/claude-opus-5",
+        "openrouter/anthropic/claude-opus-5"
       ],
       "match": "claude-opus-5(?![-.]5)",
       "conductor": 0.7,
@@ -81,7 +91,8 @@
         "claude-fable-5-1",
         "claude-fable-5.1",
         "anthropic/claude-fable-5-1",
-        "anthropic/claude-fable-5.1"
+        "anthropic/claude-fable-5.1",
+        "openrouter/anthropic/claude-fable-5.1"
       ],
       "match": "claude-fable-5[-.]1",
       "conductor": 0.7,
@@ -98,6 +109,19 @@
       ],
       "match": "claude-fable-5[-.]2",
       "window": 1000000,
+      "conductor": 0.7,
+      "handoff": 0.6,
+      "land_by": 0.65
+    },
+    {
+      "name": "Claude Sonnet 5.5",
+      "ids": [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-sonnet-5.5"
+      ],
+      "match": "claude-sonnet-5[-.]5",
       "conductor": 0.7,
       "handoff": 0.6,
       "land_by": 0.65
@@ -120,8 +144,16 @@
       "ids": [
         "deepseek-v4.1",
         "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214",
+        "deepseek-v4.1-flash:1214",
         "deepseek/deepseek-v4.1-flash",
-        "deepseek/deepseek-v4.1-flash-1017"
+        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "commandcode/deepseek/deepseek-v4.1-flash",
+        "ollama-cloud/deepseek-v4.1-flash:1214",
+        "opencode-go/deepseek-v4.1-flash",
+        "opendesign/deepseek-v4.1-flash-1214",
+        "openrouter/deepseek/deepseek-v4.1-flash-1214"
       ],
       "match": "deepseek-v4\\.1",
       "conductor": 0.7,
@@ -129,11 +161,25 @@
       "land_by": 0.65
     },
     {
+      "name": "Gemini 4 Neon",
+      "ids": [
+        "gemini-4-neon",
+        "antigravity/gemini-4-neon"
+      ],
+      "match": "gemini-4-neon",
+      "window": 498303,
+      "conductor": 0.9,
+      "handoff": 0.9,
+      "land_by": 0.95,
+      "note": "Measured planning reference ([ap:DDJT7J] section 4), not the reported 1,048,576 native window."
+    },
+    {
       "name": "Gemini 3.8",
       "ids": [
         "gemini-3.8",
         "gemini-3.8-flash",
-        "google/gemini-3.8-flash"
+        "google/gemini-3.8-flash",
+        "openrouter/google/gemini-3.8-flash"
       ],
       "match": "gemini-3\\.8",
       "conductor": 0.7,
@@ -157,8 +203,14 @@
       "ids": [
         "glm-5.3",
         "glm-5.3-flash",
+        "glm-5.3-flashx",
+        "glm-5.3-prime",
         "z-ai/glm-5.3-flashx",
-        "z-ai/glm-5.3-prime"
+        "z-ai/glm-5.3-prime",
+        "zai-coding-plan/glm-5.3",
+        "zai-coding-plan/glm-5.3-flash",
+        "openrouter/z-ai/glm-5.3-flashx",
+        "openrouter/z-ai/glm-5.3-prime"
       ],
       "match": "glm-5\\.3",
       "conductor": 0.7,
@@ -169,7 +221,8 @@
       "name": "Kimi K3",
       "ids": [
         "kimi-k3",
-        "moonshotai/kimi-k3"
+        "moonshotai/kimi-k3",
+        "openrouter/moonshotai/kimi-k3"
       ],
       "match": "kimi-k3",
       "conductor": 0.7,
@@ -191,7 +244,9 @@
       "name": "Qwen 3.8 Max",
       "ids": [
         "qwen3.8",
-        "qwen/qwen3.8-max-0902"
+        "qwen3.8-max-0902",
+        "qwen/qwen3.8-max-0902",
+        "openrouter/qwen/qwen3.8-max-0902"
       ],
       "match": "qwen3\\.8",
       "conductor": 0.7,

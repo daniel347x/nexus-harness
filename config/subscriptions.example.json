@@ -94,13 +94,7 @@
       "plan": "Go Plus",
       "credentials": [{"kind": "ledger"}],
       "settings": {
-        "providers": ["opencode-go"],
-        "limits": {"deepseek-v4.1-flash": 200, "glm-5.3-flash": 180},
-        "windows": [
-          {"id": "5h", "seconds": 18000, "reset": "first_use", "share": 0.2},
-          {"id": "weekly", "seconds": 604800, "reset": "weekly_utc", "share": 0.5},
-          {"id": "monthly", "anchor": "2026-11-10T09:00:00-05:00", "share": 1}
-        ]
+        "providers": ["opencode-go"]
       }
     }
   ]

@@ -200,7 +200,9 @@
       node.dataset.state = 'shown'; said.textContent = note; said.hidden = !note;
       if (value.length <= DRAW_AT_ONCE) return drawMessage(shown, value, call);
       shown.textContent = 'Drawing the message…';
-      setTimeout(() => { if (!signal.aborted) drawMessage(shown, value, call); }, 40);
+      setTimeout(() => {
+        if (!signal.aborted) drawMessage(shown, value, call);
+      }, 40);
     };
     if (text) put(text, false);
     else {

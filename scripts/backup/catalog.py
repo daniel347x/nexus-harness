@@ -16,7 +16,7 @@ import json
 import os
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,7 +24,6 @@ from typing import Any
 import nexus_adapter
 
 from .decisions import (
-    DECISIONS_DIR_ENV,
     DEFAULT_DECISIONS_REL,
     GLOB_CHARS,
     SQLITE_SIDECARS,
@@ -33,9 +32,20 @@ from .decisions import (
     load_active,
 )
 
-import nexus_adapter
-
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "backup.json"
+KNOWN_BACKUP_DUE_KEYS: tuple[str, ...] = (
+    "15m",
+    "1h",
+    "6h",
+    "daily",
+    "k-second",
+    "library-daily",
+    "library-memory",
+    "library-repository",
+    "library-weekly-host",
+    "library-weekly-transcripts",
+    "verify",
+)
 VALID_KINDS = ("tree", "sqlite", "nodes", "rebuild", "git")
 VALID_CRITICALITIES = ("critical", "standard")
 VALID_SHRINK_POLICIES = ("strict", "floor_only", "off")
@@ -119,12 +129,7 @@ class Catalog:
     ladder: dict[str, int]
     max_removals_per_run: int
     shrink: dict[str, Any]
-    stale_minutes: dict[str, float]
-    busy_fail_minutes: dict[str, float]
-    daily_lock_wait_seconds: int
-    six_hour_lock_wait_seconds: int
-    library_lock_wait_seconds: int
-    verify_lock_wait_seconds: int
+    backup_due_s: dict[str, int]
     gzip_workers: int
     parallel_gzip_min_bytes: int
     stage_reserve_bytes: int
@@ -307,14 +312,10 @@ def _resolve_library_repository(
     lib_repo = dict(raw)
     if "source" in lib_repo:
         return lib_repo
-    env_settings = os.environ.get("OC_EXPORT_SETTINGS")
-    if env_settings is not None and env_settings.strip():
-        settings_path = Path(env_settings.strip()).expanduser()
-    else:
-        raw_sp = lib_repo.get("export_settings_path") or "~/.config/opencode-companion/export.json"
-        if not isinstance(raw_sp, str) or not raw_sp.strip():
-            raise GuardError(f"{config_path}: library_repository.export_settings_path must be a non-empty path")
-        settings_path = _home_relative(raw_sp.strip(), home_path)
+    raw_sp = lib_repo.get("export_settings_path") or "~/.config/opencode-companion/export.json"
+    if not isinstance(raw_sp, str) or not raw_sp.strip():
+        raise GuardError(f"{config_path}: library_repository.export_settings_path must be a non-empty path")
+    settings_path = _home_relative(raw_sp.strip(), home_path)
     try:
         text = settings_path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -345,20 +346,104 @@ def _resolve_library_repository(
     return lib_repo
 
 
+def _parse_backup_due_s(cfg: dict[str, Any], path: Path) -> dict[str, int]:
+    """Parse strict `backup_due_s` map (non-empty strings -> positive ints, never bool/float/<=0; zero defaults)."""
+    if "backup_due_s" not in cfg:
+        return {}
+    raw_due = cfg["backup_due_s"]
+    if not isinstance(raw_due, dict):
+        raise GuardError(f"{path}: backup_due_s must be an object mapping due key -> positive integer seconds")
+    out: dict[str, int] = {}
+    for key, val in raw_due.items():
+        if not isinstance(key, str) or not key.strip() or key != key.strip():
+            raise GuardError(f"{path}: backup_due_s key must be a non-empty trimmed string, got {key!r}")
+        if type(val) is not int or val <= 0:
+            raise GuardError(
+                f"{path}: backup_due_s[{key!r}] must be a positive integer (seconds), got {val!r}"
+            )
+        out[key] = val
+    return out
+
+
+# @beacon[
+#   id=backup@configured_due_keys,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Returns the exact ordered tuple of active N-10 backup-due keys configured by this Catalog (tiers present in groups, k-second when K.second_root is set, active Library sets when library_root is set, and verify) with zero hardcoded defaults.,
+# ]
+def configured_due_keys(cat: Catalog) -> tuple[str, ...]:
+    """Return the exact ordered N-10 due keys active for this Catalog configuration."""
+    keys: list[str] = []
+    group_tiers = {t for asset in cat.groups.values() for t in asset.tiers}
+    for tier in ("15m", "1h", "6h", "daily"):
+        if tier in group_tiers:
+            keys.append(tier)
+    k_asset = cat.groups.get("K")
+    if k_asset is not None:
+        second = k_asset.raw.get("second_root")
+        if isinstance(second, str) and second.strip():
+            keys.append("k-second")
+    if cat.library_root is not None:
+        keys.append("library-daily")
+        if "M" in cat.groups:
+            keys.append("library-memory")
+        if cat.library_repository:
+            keys.append("library-repository")
+        if "F" in cat.groups:
+            keys.append("library-weekly-host")
+        if "C" in cat.groups:
+            keys.append("library-weekly-transcripts")
+    keys.append("verify")
+    return tuple(keys)
+
+
+# @beacon[
+#   id=backup@validate_backup_due_s,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Validates cat.backup_due_s strictly against configured_due_keys(cat) (allowing k-second when Group K is declared even if second_root is off, while requiring it when second_root is set), refusing missing or unconfigured keys by name and returning the active key -> due_s map.,
+# ]
+def validate_backup_due_s(cat: Catalog) -> dict[str, int]:
+    """Validate cat.backup_due_s against configured_due_keys(cat); refuse missing or unconfigured keys by name."""
+    active_keys = configured_due_keys(cat)
+    required = set(active_keys)
+    allowed = set(active_keys)
+    if "K" in cat.groups:
+        allowed.add("k-second")
+    present = set(cat.backup_due_s)
+    missing = sorted(required - present)
+    if missing:
+        raise GuardError(
+            f"{cat.config_path}: backup_due_s is missing configured key(s): {', '.join(missing)}"
+        )
+    extra = sorted(present - allowed)
+    if extra:
+        raise GuardError(
+            f"{cat.config_path}: backup_due_s declares unconfigured key(s): {', '.join(extra)}"
+        )
+    out: dict[str, int] = {}
+    for key in active_keys:
+        val = cat.backup_due_s[key]
+        if type(val) is not int or val <= 0:
+            raise GuardError(
+                f"{cat.config_path}: backup_due_s[{key!r}] must be a positive integer (seconds), got {val!r}"
+            )
+        out[key] = val
+    return out
+
+
 # @beacon[
 #   id=backup@load_catalog,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Loads config/backup.json v2 merged with active allowlist decisions; refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, and retention_domains; resolves library_repository.source strictly from export.json (default_source ONLY when that file is absent; any unreadable, malformed, non-object, empty or relative repository fails closed).,
+#   comment=Loads config/backup.json v2 merged with active allowlist decisions (no env overrides); refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, retention_domains, and strict positive-int backup_due_s; resolves library_repository.source strictly from export.json (default_source ONLY when that file is absent; any unreadable, malformed, non-object, empty or relative repository fails closed).,
 # ]
 def load_catalog(
     config_path: Path | str | None = None,
     decisions_dir: Path | str | None = None,
 ) -> Catalog:
     """Load config/backup.json v2, merge active allowlist decisions, and enforce all catalog guards."""
-    resolved_cfg_path = Path(
-        config_path if config_path is not None else (os.environ.get("OC_BACKUP_CONFIG") or DEFAULT_CONFIG_PATH)
-    )
+    resolved_cfg_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     try:
         cfg = json.loads(resolved_cfg_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as err:
@@ -395,18 +480,14 @@ def load_catalog(
     if library_credentials not in ("none", "clear"):
         raise GuardError(f"{resolved_cfg_path}: library_credentials must be 'none' or 'clear'")
 
-    # Resolve decisions directory (explicit arg > OC_BACKUP_DECISIONS_DIR > config decisions_dir).
+    # Resolve decisions directory strictly from explicit arg or config decisions_dir (no env override).
     if decisions_dir is not None:
         resolved_dec_dir = Path(decisions_dir)
     else:
-        env_dec = os.environ.get(DECISIONS_DIR_ENV)
-        if env_dec and env_dec.strip():
-            resolved_dec_dir = Path(env_dec.strip())
-        else:
-            raw_dec = cfg.get("decisions_dir", DEFAULT_DECISIONS_REL)
-            if not isinstance(raw_dec, str) or not raw_dec.strip():
-                raise GuardError(f"{resolved_cfg_path}: decisions_dir must be a non-empty path")
-            resolved_dec_dir = Path(raw_dec) if os.path.isabs(raw_dec) else (home_path / raw_dec)
+        raw_dec = cfg.get("decisions_dir", DEFAULT_DECISIONS_REL)
+        if not isinstance(raw_dec, str) or not raw_dec.strip():
+            raise GuardError(f"{resolved_cfg_path}: decisions_dir must be a non-empty path")
+        resolved_dec_dir = Path(raw_dec) if os.path.isabs(raw_dec) else (home_path / raw_dec)
 
     raw_uex = cfg.get("universal_excludes", ["*.lock", "*.pid", "*.tmp", "*.part"])
     if not isinstance(raw_uex, list) or not all(isinstance(x, str) and x.strip() for x in raw_uex):
@@ -592,12 +673,7 @@ def load_catalog(
         ladder=dict(cfg.get("ladder") or {}),
         max_removals_per_run=default_max_rem,
         shrink=dict(cfg.get("shrink") or {}),
-        stale_minutes={str(k): float(v) for k, v in (cfg.get("stale_minutes") or {}).items()},
-        busy_fail_minutes={str(k): float(v) for k, v in (cfg.get("busy_fail_minutes") or {}).items()},
-        daily_lock_wait_seconds=int(cfg.get("daily_lock_wait_seconds", 900)),
-        six_hour_lock_wait_seconds=int(cfg.get("six_hour_lock_wait_seconds", 3600)),
-        library_lock_wait_seconds=int(cfg.get("library_lock_wait_seconds", 3600)),
-        verify_lock_wait_seconds=int(cfg.get("verify_lock_wait_seconds", 3600)),
+        backup_due_s=_parse_backup_due_s(cfg, resolved_cfg_path),
         gzip_workers=int(cfg.get("gzip_workers", 8)),
         parallel_gzip_min_bytes=int(cfg.get("parallel_gzip_min_bytes", 268435456)),
         stage_reserve_bytes=int(cfg.get("stage_reserve_bytes", 8589934592)),
@@ -647,6 +723,99 @@ def catalog_fingerprint(asset: Asset) -> str:
 def assets_for_tier(cat: Catalog, tier: str) -> list[Asset]:
     """Return every Asset participating in the given backup tier in catalog order."""
     return [asset for asset in cat.groups.values() if tier in asset.tiers]
+
+
+def _excluded(rel: str, patterns: Sequence[str]) -> bool:
+    for pattern in patterns:
+        pat = pattern.rstrip("/")
+        if fnmatch.fnmatchcase(rel, pat):
+            return True
+        if "/" not in pat and fnmatch.fnmatchcase(os.path.basename(rel), pat):
+            return True
+    return False
+
+
+def _normalize_scope_rel(rel: str) -> str | None:
+    if not isinstance(rel, str):
+        return None
+    parts: list[str] = []
+    for part in rel.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
+def _source_match_depth(parts: list[str], source: str) -> int | None:
+    clean = source.strip("/")
+    if not clean:
+        return None
+    if clean == ".":
+        return 0
+    src_parts = [p for p in clean.split("/") if p and p != "."]
+    if not src_parts or ".." in src_parts or len(parts) < len(src_parts):
+        return None
+    if any(ch in clean for ch in GLOB_CHARS):
+        if all(fnmatch.fnmatchcase(parts[i], src_parts[i]) for i in range(len(src_parts))):
+            return len(src_parts)
+        return None
+    if parts[: len(src_parts)] == src_parts:
+        return len(src_parts)
+    return None
+
+
+def scope_admits_member(
+    sources: Sequence[str],
+    exclude: Sequence[str] | Any,
+    rel: str,
+) -> bool:
+    """The ONE shared tree-scope membership predicate used by both walk_tree and Library projection.
+
+    Returns True iff `rel` falls under at least one entry in `sources` and neither the matched
+    source entry nor any descendant prefix through `rel` is rejected by `exclude`.
+    """
+    skip = exclude if callable(exclude) else (lambda p: _excluded(p, exclude))
+    if rel == ".":
+        return any(s.strip("/") == "." for s in sources) and not skip(".")
+    norm = _normalize_scope_rel(rel)
+    if norm is None:
+        return False
+    parts = norm.split("/")
+    for source in sources:
+        depth = _source_match_depth(parts, source)
+        if depth is None:
+            continue
+        if depth == 0:
+            if skip("."):
+                continue
+            start = 1
+        else:
+            start = depth
+        rejected = False
+        for i in range(start, len(parts) + 1):
+            if skip("/".join(parts[:i])):
+                rejected = True
+                break
+        if not rejected:
+            return True
+    return False
+
+
+# @beacon[
+#   id=backup@asset_admits_member,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Single catalog-owned tree-member scope predicate over Asset.{effective_sources,effective_excludes}, backed by the same scope_admits_member function used by walk_tree and Library projection.,
+# ]
+def asset_admits_member(asset: Asset, rel: str) -> bool:
+    """True iff POSIX relative path `rel` is admitted by `asset`'s effective sources and excludes."""
+    if _normalize_scope_rel(rel) is None:
+        return False
+    return scope_admits_member(asset.effective_sources, asset.effective_excludes, rel)
 
 
 def _source_covers_path(

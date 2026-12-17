@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import threading
+import time
 
 from memory import note_parts
 from memory.store import digest, json_text
@@ -272,9 +273,15 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
                     receipt["routes"].append(route)
                 if cache:
                     with (cache / "calls.jsonl").open("a", encoding="utf-8") as output:
-                        output.write(json.dumps({**route, "effort": note_parts.EFFORT,
-                            "seconds": answer.get("seconds"), "usage": answer.get("usage"),
-                            "notes": [r["id"] for r in batch]}, ensure_ascii=False) + "\n")
+                        output.write(json.dumps({
+                            **route,
+                            "created_at": int(time.time() * 1000),
+                            "model": answer.get("model") or note_parts.MODEL,
+                            "effort": note_parts.EFFORT,
+                            "seconds": answer.get("seconds"),
+                            "usage": answer.get("usage"),
+                            "notes": [r["id"] for r in batch],
+                        }, ensure_ascii=False) + "\n")
             rows = response_rows(answer["text"])
             wanted, duplicated, parsed = {r["id"] for r in batch}, set(), {}
             for row in rows:
@@ -288,31 +295,69 @@ def verify(requests, *, call=note_parts.sealed_call, cfg=None):
                 else:
                     parsed[ident] = row.get("candidates")
         except Exception as error:
-            parsed, failure = {}, type(error).__name__
+            parsed, failure = {}, f"verification_error: {type(error).__name__}: {error}"
         for request in batch:
             row_failure = failure
-            try:
-                decisions = decisions_for(request, parsed.get(request["id"]))
-                raw = parsed[request["id"]]
-            except (note_parts.PartitionError, KeyError, TypeError):
-                row_failure = row_failure or "PartitionError"
-                raw = [{"id": c["id"], "decision": "uncertain",
-                        "reason": "The independent check did not return a valid exact authorship decision."}
-                       for c in request["candidates"]]
-                decisions = decisions_for(request, raw)
-            result = apply(request, decisions)
-            if row_failure:
-                result["verification"]["failure"] = row_failure
+            decisions = None
+            raw = None
+            if row_failure is None:
+                try:
+                    decisions = decisions_for(request, parsed.get(request["id"]))
+                    raw = parsed[request["id"]]
+                except (note_parts.PartitionError, KeyError, TypeError) as err:
+                    row_failure = f"verification_error: {type(err).__name__}: {err}"
+            if row_failure is not None:
+                typed = note_parts.verify(
+                    request["text"],
+                    request["partition"].get("typing_spans", request["partition"]["spans"]),
+                )
+                fallback_spans = [
+                    {
+                        "kind": "summary" if s["kind"] == "dan" else s["kind"],
+                        "start": s["start"],
+                        "end": s["end"],
+                        "text": s["text"],
+                        "typed_kind": s["kind"],
+                        "authorship": {
+                            "version": VERSION,
+                            "decision": "verification_error",
+                            "reason": row_failure,
+                        },
+                    }
+                    for s in typed
+                ]
+                result = {
+                    **request["partition"],
+                    "spans": note_parts.verify(request["text"], fallback_spans),
+                    "typing_spans": typed,
+                    "verification": {
+                        "version": VERSION,
+                        "sha": digest(request["text"]),
+                        "candidates": len(request["candidates"]),
+                        "source_ref": request.get("source_ref"),
+                        "excerpt_sha": digest(request.get("source_excerpt", "")),
+                        "status": "verification_error",
+                        "failure": row_failure,
+                    },
+                }
                 with mutex:
                     receipt["failures"].append({"source": request["id"], "why": row_failure})
+            else:
+                result = apply(request, decisions)
+                result["verification"]["status"] = "verified"
             results[request["id"]] = result
             if cache:
                 path = request["cache_path"]
                 temporary = path.with_suffix(".tmp")
-                temporary.write_text(json.dumps({"key": request["cache_key"], "decisions": raw,
+                temporary.write_text(json.dumps({
+                    "key": request["cache_key"],
+                    "created_at": int(time.time() * 1000),
+                    "model": (answer.get("model") if isinstance(answer, dict) else None) or note_parts.MODEL,
+                    "status": "verification_error" if row_failure else "verified",
+                    "decisions": raw,
                     "failure": row_failure,
-                    "response": answer.get("text") if row_failure and isinstance(answer, dict) else None},
-                    ensure_ascii=False), encoding="utf-8")
+                    "response": answer.get("text") if row_failure and isinstance(answer, dict) else None,
+                }, ensure_ascii=False), encoding="utf-8")
                 temporary.replace(path)
 
     # Keep native replies to one note: a malformed JSON envelope must not defer

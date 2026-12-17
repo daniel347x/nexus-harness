@@ -1,4 +1,4 @@
-"""The one loader's defaults, override precedence and nonblocking diagnostics."""
+"""Strict fail-closed loader tests for oc_history_settings and config/session-history.json."""
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -7,6 +7,55 @@ from unittest.mock import patch
 import pytest
 
 import oc_history_settings as settings
+REPOSITORY_CONFIG = settings.CONFIG_PATH
+
+
+KEPT_KEYS = {
+    'view_window_days',
+    'view_wide_window_days',
+    'export_grain',
+    'export_dir',
+    'originals_dir',
+    'archive_path',
+    'library_dir',
+    'lock_dir',
+    'trim_enabled',
+    'measure_dir',
+    'measure_keep',
+    'trim_plans_keep',
+    'seals_dock',
+}
+RETIRED_KEYS = (
+    'idle_unsealed_days',
+    'universe_idle_scan_minutes',
+    'sweep_idle_hours',
+    'sweep_every_hours',
+    'sweep_start_delay_minutes',
+    'sweep_check_minutes',
+    'trim_sealed_days',
+    'trim_freestanding_days',
+    'trim_program_idle_days',
+    'retention_rules_enabled',
+    'seal_board',
+    'window_work_days',
+    'day_zone',
+    'release_grace_days',
+    'idle_release_after_days',
+)
+DELETED_MARK_SYMBOLS = (
+    'MARK_STORAGE',
+    'MARK_FILES',
+    'FOLDER_MARKS',
+)
+DELETED_SETTINGS_ATTRS = (
+    'problems',
+    'item_favorites_dir',
+    'app_marks_dir',
+    'mark_path',
+    'mark_lock',
+    'item_favorites_lock',
+    'cutover_dir',
+)
 
 
 def scratch_config(tmp_path, **values):
@@ -14,191 +63,189 @@ def scratch_config(tmp_path, **values):
 
 
 def expanded_defaults(home):
-    values = {key: value.replace('~/', str(home) + '/') if isinstance(value, str) else value
-              for key, value in settings.DEFAULTS.items()}
+    values = {
+        key: value.replace('~/', str(home) + '/') if isinstance(value, str) else value
+        for key, value in settings.DEFAULTS.items()
+    }
     values['originals_dir'] = values['export_dir'] + '/' + values['originals_dir']
     return values
 
 
-def test_defaults_and_repository_file(tmp_path, monkeypatch):
+def test_defaults_and_repository_file_have_exact_13_kept_keys(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.delenv('OC_SESSION_HISTORY_CONFIG', raising=False)
-    repository = json.loads(settings.CONFIG_PATH.read_text())
-    assert repository == {**settings.DEFAULTS, 'trim_enabled': True,
-                          'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
-                          'lock_dir': '~/.local/state/opencode-companion/transcription-pane'}
-    loaded = asdict(settings.load())
-    assert loaded.pop('problems') == ()
-    assert loaded == {**expanded_defaults(tmp_path), 'trim_enabled': True,
-                      'library_dir': repository['library_dir'],
-                      'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane')}
-    assert len(loaded) == 28
-    assert loaded['trim_program_idle_days'] == 7  # a program not sealed: idle this long before its newest activity
-    assert loaded['retention_rules_enabled'] is False and loaded['trim_plans_keep'] == 3
-    library = settings.load()
-    assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'
-    assert library.app_marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/app-marks'
-    assert loaded['originals_dir'] == '/mnt/e/__daniel347x/__Files/ManagerLibrary/history/full-originals'
+    repository = json.loads(REPOSITORY_CONFIG.read_text(encoding='utf-8'))
+    assert set(repository) == KEPT_KEYS
+    assert set(settings.DEFAULTS) == KEPT_KEYS
+    assert len(repository) == 13
+    assert repository['trim_enabled'] is False
+    assert settings.DEFAULTS['trim_enabled'] is False
+    # Zero §3.9.7 daily/carry retention keys added in 7a
+    assert not any('daily' in k or 'carry' in k for k in repository)
+    assert not any('daily' in k or 'carry' in k for k in settings.DEFAULTS)
+    assert repository == {
+        **settings.DEFAULTS,
+        'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
+        'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
+    }
+
+    loaded = settings.load(path=REPOSITORY_CONFIG)
+    loaded_dict = asdict(loaded)
+    assert set(loaded_dict) == KEPT_KEYS
+    assert loaded_dict == {
+        **expanded_defaults(tmp_path),
+        'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
+        'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane'),
+    }
+    assert loaded.originals_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/history/full-originals'
 
 
-@pytest.mark.parametrize('value,expected', [(None, '{export}/full-originals'), ('kept', '{export}/kept'),
-                                            ('~/elsewhere', '{home}/elsewhere'), ('/absolute/originals', '/absolute/originals')])
+def test_settings_refuses_malformed_json_and_no_env_or_mark_storage(tmp_path, monkeypatch):
+    # Deleted flat-file mark storage and retired Settings surface are gone
+    for sym in DELETED_MARK_SYMBOLS:
+        assert not hasattr(settings, sym)
+    loaded = settings.load()
+    for attr in DELETED_SETTINGS_ATTRS:
+        assert not hasattr(loaded, attr)
+    for key in RETIRED_KEYS:
+        assert key not in settings.DEFAULTS
+        assert not hasattr(loaded, key)
+
+    # Ambient OC_SESSION_HISTORY_CONFIG is completely ignored
+    alt = tmp_path / 'env-override.json'
+    alt.write_text(json.dumps(scratch_config(tmp_path, view_window_days=99)), encoding='utf-8')
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(alt))
+    repo_loaded = settings.load()
+    assert repo_loaded.view_window_days == 7
+    assert settings.load(path=alt).view_window_days == 99
+
+    # Missing file raises FileNotFoundError (no DEFAULTS fallback)
+    with pytest.raises(FileNotFoundError):
+        settings.load(path=tmp_path / 'absent.json')
+
+    # Unreadable file raises OSError (no DEFAULTS fallback)
+    with patch.object(Path, 'read_text', side_effect=PermissionError('unreadable')):
+        with pytest.raises(PermissionError):
+            settings.load(path=alt)
+
+    # Malformed JSON raises JSONDecodeError / ValueError
+    malformed = tmp_path / 'bad.json'
+    malformed.write_text('{bad json', encoding='utf-8')
+    with pytest.raises(json.JSONDecodeError):
+        settings.load(path=malformed)
+
+    # Non-dict JSON root raises ValueError
+    non_obj = tmp_path / 'array.json'
+    non_obj.write_text('[]', encoding='utf-8')
+    with pytest.raises(ValueError, match='expected a JSON object'):
+        settings.load(path=non_obj)
+
+    # Unknown typo or retired key raises ValueError (zero silent drop)
+    typo = tmp_path / 'typo.json'
+    typo.write_text(json.dumps({'view_window_dayz': 10}), encoding='utf-8')
+    with pytest.raises(ValueError, match='unknown setting key'):
+        settings.load(path=typo)
+
+    for retired in RETIRED_KEYS:
+        retired_cfg = tmp_path / f'retired-{retired}.json'
+        retired_cfg.write_text(json.dumps({retired: 1}), encoding='utf-8')
+        with pytest.raises(ValueError, match='unknown setting key'):
+            settings.load(path=retired_cfg)
+
+
+@pytest.mark.parametrize(
+    'key,value',
+    [
+        ('view_window_days', '7'),
+        ('view_window_days', True),
+        ('view_wide_window_days', False),
+        ('trim_enabled', 1),
+        ('trim_enabled', 'false'),
+        ('lock_dir', None),
+        ('export_grain', []),
+        ('measure_dir', 30),
+        ('measure_keep', True),
+        ('measure_keep', '30'),
+        ('trim_plans_keep', True),
+        ('trim_plans_keep', '3'),
+        ('seals_dock', 123),
+    ],
+)
+def test_wrong_type_raises_loudly_without_default_fallback(tmp_path, key, value):
+    config = tmp_path / 'wrong-type.json'
+    config.write_text(json.dumps(scratch_config(tmp_path, **{key: value})), encoding='utf-8')
+    with pytest.raises(ValueError, match=f'{key}: wrong type'):
+        settings.load(path=config)
+
+
+@pytest.mark.parametrize(
+    'value,expected',
+    [
+        (None, '{export}/full-originals'),
+        ('kept', '{export}/kept'),
+        ('~/elsewhere', '{home}/elsewhere'),
+        ('/absolute/originals', '/absolute/originals'),
+    ],
+)
 def test_originals_follow_export_dir_unless_absolute(tmp_path, monkeypatch, value, expected):
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, export_dir='~/exports',
-                                               **({'originals_dir': value} if value else {}))))
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    payload = scratch_config(tmp_path, export_dir='~/exports', **({'originals_dir': value} if value else {}))
+    config.write_text(json.dumps(payload), encoding='utf-8')
     monkeypatch.setenv('HOME', str(tmp_path))
-    loaded = settings.load()
+    loaded = settings.load(path=config)
     assert loaded.originals_dir == expected.format(export=tmp_path / 'exports', home=tmp_path)
-    assert not loaded.problems
 
 
-def test_repository_override(tmp_path, monkeypatch):
-    config = tmp_path / 'repository.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, view_window_days=12, trim_enabled=True)))
-    monkeypatch.delenv('OC_SESSION_HISTORY_CONFIG', raising=False)
-    monkeypatch.setattr(settings, 'CONFIG_PATH', config)
-    assert settings.load().view_window_days == 12
-    assert settings.load().trim_enabled is True
-    assert settings.load().idle_unsealed_days == settings.DEFAULTS['idle_unsealed_days']
-
-
-def test_env_file_replaces_repository_override(tmp_path, monkeypatch):
-    repository, alternate = tmp_path / 'repository.json', tmp_path / 'alternate.json'
-    repository.write_text(json.dumps(scratch_config(tmp_path, view_window_days=25)))
-    alternate.write_text(json.dumps(scratch_config(tmp_path, sweep_every_hours=3, archive_path='~/archive.sqlite3')))
-    monkeypatch.setattr(settings, 'CONFIG_PATH', repository)
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(alternate))
+def test_explicit_path_override_and_config_path_resolution(tmp_path, monkeypatch):
+    repo_cfg = tmp_path / 'repository.json'
+    repo_cfg.write_text(json.dumps(scratch_config(tmp_path, view_window_days=12, trim_enabled=True)), encoding='utf-8')
+    explicit_cfg = tmp_path / 'explicit.json'
+    explicit_cfg.write_text(json.dumps(scratch_config(tmp_path, archive_path='~/archive.sqlite3')), encoding='utf-8')
+    monkeypatch.setattr(settings, 'CONFIG_PATH', repo_cfg)
     monkeypatch.setenv('HOME', str(tmp_path))
-    loaded = settings.load()
-    assert loaded.view_window_days == settings.DEFAULTS['view_window_days']
-    assert loaded.sweep_every_hours == 3
-    assert loaded.archive_path == str(tmp_path / 'archive.sqlite3')
+
+    repo_loaded = settings.load()
+    assert repo_loaded.view_window_days == 12
+    assert repo_loaded.trim_enabled is True
+
+    explicit_loaded = settings.load(path=explicit_cfg)
+    assert explicit_loaded.view_window_days == settings.DEFAULTS['view_window_days']
+    assert explicit_loaded.archive_path == str(tmp_path / 'archive.sqlite3')
 
 
-def test_unknown_key_ignored_and_no_range_gate(tmp_path, monkeypatch):
-    config = tmp_path / 'settings.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, view_window_dayz=100, view_window_days=-1,
-                                               sweep_every_hours=0.25, export_grain='custom')))
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    loaded = settings.load()
+def test_no_numeric_range_gates_on_kept_keys(tmp_path, monkeypatch):
+    config = tmp_path / 'no-gates.json'
+    config.write_text(
+        json.dumps(
+            scratch_config(
+                tmp_path,
+                view_window_days=-1,
+                view_wide_window_days=0.5,
+                measure_dir='~/measure',
+                measure_keep=0.25,
+                trim_plans_keep=-0.25,
+                export_grain='custom',
+            )
+        ),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('HOME', str(tmp_path))
+    loaded = settings.load(path=config)
     assert loaded.view_window_days == -1
-    assert loaded.sweep_every_hours == 0.25
+    assert loaded.view_wide_window_days == 0.5
+    assert loaded.measure_dir == str(tmp_path / 'measure')
+    assert loaded.measure_keep == 0.25
+    assert loaded.trim_plans_keep == -0.25
     assert loaded.export_grain == 'custom'
-    assert not loaded.problems
-    assert not hasattr(loaded, 'view_window_dayz')
-
-
-@pytest.mark.parametrize('key,value', [('view_window_days', '7'), ('sweep_idle_hours', True),
-                                     ('trim_enabled', 1), ('lock_dir', None), ('export_grain', []),
-                                     ('measure_dir', 30), ('measure_keep', True), ('measure_keep', '30'),
-                                     ('retention_rules_enabled', 1), ('trim_plans_keep', True), ('trim_plans_keep', '3')])
-def test_wrong_type_defaults_and_records_problem(tmp_path, monkeypatch, capsys, key, value):
-    config = tmp_path / 'settings.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, **{key: value})))
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    monkeypatch.setenv('HOME', str(tmp_path))
-    loaded = settings.load()
-    assert getattr(loaded, key) == expanded_defaults(tmp_path)[key]
-    assert len(loaded.problems) == 1 and key in loaded.problems[0]
-    assert capsys.readouterr().out == ''
-
-
-@pytest.mark.parametrize('contents', [None, '{bad json', '[]'])
-def test_missing_or_malformed_file_means_defaults(tmp_path, monkeypatch, contents):
-    config = tmp_path / 'settings.json'
-    if contents is not None:
-        config.write_text(contents)
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    monkeypatch.setenv('HOME', str(tmp_path))
-    values = asdict(settings.load())
-    values.pop('problems')
-    assert values == expanded_defaults(tmp_path)
-
-
-def test_unreadable_file_means_defaults(tmp_path, monkeypatch):
-    monkeypatch.setenv('HOME', str(tmp_path))
-    with patch.object(Path, 'read_text', side_effect=PermissionError('unreadable')):
-        values = asdict(settings.load())
-    assert values.pop('problems')
-    assert values == expanded_defaults(tmp_path)
+    assert 'measure_dir' in settings._PATH_KEYS
+    assert 'measure_keep' not in settings._PATH_KEYS
+    assert 'trim_plans_keep' not in settings._PATH_KEYS
 
 
 def test_home_expands_at_load_not_import(tmp_path, monkeypatch):
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(tmp_path / 'absent.json'))
-    monkeypatch.setitem(settings.DEFAULTS, 'lock_dir', '~/.local/state/opencode-companion/transcription-pane')
+    config = tmp_path / 'partial.json'
+    config.write_text(json.dumps({'lock_dir': '~/locks'}), encoding='utf-8')
     for home in (tmp_path / 'one', tmp_path / 'two'):
         monkeypatch.setenv('HOME', str(home))
-        assert settings.load().lock_dir.startswith(str(home) + '/')
-
-
-def test_mark_paths_and_locks(tmp_path):
-    loaded = settings.load()
-    assert settings.MARK_FILES == {key: entry['file'] for key, entry in settings.MARK_STORAGE.items()}
-    assert settings.FOLDER_MARKS == frozenset(
-        key for key, entry in settings.MARK_STORAGE.items() if entry['is_folder'])
-    assert all(type(entry['is_folder']) is bool for entry in settings.MARK_STORAGE.values())
-    assert settings.MARK_FILES == {
-        'stars': 'session-pins.json', 'showcase': 'sidebar-showcase.json',
-        'bookmarks': 'program-bookmarks.json', 'session_notes': 'session-notes.json', 'names': 'session-names.json',
-        'first_messages': 'first-messages.json', 'view_roots': 'view-roots.json',
-        'cards': 'program-cards', 'seals': 'program-seals.jsonl', 'round_reads': 'round-reads',
-        'view_saved': 'view-saved.json', 'model_choices': 'model-choices.json', 'item_tags': 'item-tags.json',
-    }
-    assert settings.FOLDER_MARKS == {'cards', 'round_reads'}
-    assert loaded.app_marks_dir == str(tmp_path / 'library/app-marks')
-    for name, filename in settings.MARK_FILES.items():
-        assert loaded.mark_path(name) == str(tmp_path / 'library/app-marks' / filename)
-        folder = name in ('cards', 'round_reads')
-        assert loaded.mark_lock(name) == str(tmp_path / 'locks' / (filename if folder else filename + '.lock'))
-    assert loaded.mark_lock('round_reads') == str(tmp_path / 'locks/round-reads')
-    assert loaded.mark_lock('view_saved') == str(tmp_path / 'locks/view-saved.json.lock')
-    assert loaded.item_favorites_lock == str(tmp_path / 'locks/item-favorites.lock')
-    assert loaded.cutover_dir == str(tmp_path / 'locks/marks-cutover')
-    assert not (tmp_path / 'library').exists()  # loading has no write side effect
-    assert not (tmp_path / 'locks').exists()
-
-
-@pytest.mark.parametrize('method', ['mark_path', 'mark_lock'])
-def test_unknown_mark_name(method):
-    with pytest.raises(KeyError):
-        getattr(settings.load(), method)('unknown')
-
-
-def test_lock_dir_expands_from_config(tmp_path, monkeypatch):
-    config = tmp_path / 'history.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, lock_dir='~/locks')))
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    monkeypatch.setenv('HOME', str(tmp_path))
-    assert settings.load().lock_dir == str(tmp_path / 'locks')
-
-
-def test_removed_mark_paths_have_no_surface():
-    loaded = settings.load()
-    repository = json.loads(settings.CONFIG_PATH.read_text())
-    for name in ('pins_path', 'seal_ledger_path', 'marks_dir'):
-        assert not hasattr(loaded, name)
-        assert name not in settings.DEFAULTS and name not in settings._PATH_KEYS and name not in repository
-
-
-def test_measure_settings_share_expansion_and_no_range_gates(tmp_path, monkeypatch):
-    config = tmp_path / 'measure-settings.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, measure_dir='~/measure', measure_keep=0.25)))
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    loaded = settings.load()
-    assert loaded.measure_dir == str(tmp_path / 'measure')
-    assert loaded.measure_keep == 0.25
-    assert not loaded.problems
-    assert 'measure_dir' in settings._PATH_KEYS and 'measure_keep' not in settings._PATH_KEYS
-
-
-def test_plan_retention_settings_are_additive_and_have_no_range_gate(tmp_path, monkeypatch):
-    config = tmp_path / 'plan-settings.json'
-    config.write_text(json.dumps(scratch_config(tmp_path, retention_rules_enabled=True, trim_plans_keep=-0.25)))
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    loaded = settings.load()
-    assert loaded.retention_rules_enabled is True and loaded.trim_plans_keep == -0.25
-    assert not loaded.problems and loaded.measure_keep == 30
-    assert 'retention_rules_enabled' not in settings._PATH_KEYS and 'trim_plans_keep' not in settings._PATH_KEYS
+        assert settings.load(path=config).lock_dir == str(home / 'locks')
+    assert not (tmp_path / 'one').exists()
+    assert not (tmp_path / 'two').exists()

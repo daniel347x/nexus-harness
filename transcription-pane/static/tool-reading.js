@@ -331,18 +331,18 @@
   //   id=opc-pane@runningTools,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop and phone's current-tool strip above history: every open parallel call stays visible even above the reading window; keyed rows tick in place, source freshness stops stale timers, and terminal calls never inherit a session spinner.,
+  //   comment=The desktop and phone's unsettled-tool strip above history: every stored call whose own status is open and whose result time is missing stays visible even above the reading window, keyed rows tick in place. Its place in the strip is the record's stored status alone -- never a clock's freshness and never a liveness claim -- and a read error clears it.,
   // ]
   function runningTools(container, doc=container?.ownerDocument) {
     const rows=new Map();let title;
+    // observedAt is the read's own clock, carried by the caller; it decides nothing here.
     function update(calls,busy,observedAt,error,now=Date.now()) {
       if(!container || !doc)return;
-      const fresh=Number.isFinite(observedAt) && now-observedAt<=15000 && !error;
-      container.hidden=busy!==true || !fresh;
+      container.hidden=busy!==true || !!error;
       if(container.hidden){rows.clear();container.replaceChildren();title=null;return;}
       if(!title){title=doc.createElement('div');title.className='running-tools-title';container.append(title);}
       const known=Array.isArray(calls),open=(known?calls:[]).filter(c=>c && isRunningStatus(c.status) && c.resultTime==null);
-      const heading=!known?'Busy · running tool details unavailable':open.length?'Running tools · '+open.length:'Busy · no running tool recorded';
+      const heading=!known?'Busy · tool details unavailable':open.length?'Unsettled tool calls · '+open.length:'Busy · no unsettled tool recorded';
       if(title.textContent!==heading)title.textContent=heading;
       const keep=new Set();
       for(const c of open) {
@@ -360,9 +360,9 @@
           try{row.preview.textContent=globalThis.opcToolPreview?.preview?.(c.previewData,c.name,{descriptor:true}) || '';}
           catch(_){row.preview.textContent='Preview unavailable';}
         }
-        const start=Number.isFinite(c.time)?c.time*1000:NaN,elapsed=elapsedText(start,now),value=elapsed?elapsed+' so far':'start time unknown';
+        const start=Number.isFinite(c.time)?c.time*1000:NaN,elapsed=elapsedText(start,now),value=elapsed?elapsed+' since the call':'start time unknown';
         if(row.time.textContent!==value)row.time.textContent=value;
-        row.node.title='Current in-flight call, independent of the history scroll position. '+(elapsed?'Elapsed '+elapsed:'Start time unavailable');
+        row.node.title='Stored as unsettled (no result recorded), independent of the history scroll position. '+(elapsed?'Called '+elapsed+' ago':'Call start time unavailable')+'; a stored record is not proof of a live process.';
       }
       for(const [key,row] of rows)if(!keep.has(key)){row.node.remove();rows.delete(key);}
     }

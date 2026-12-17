@@ -1,6 +1,6 @@
 """The reloadable session-kind catalog; launchers resolve birth class and owner here.
 
-The five lifetime classes belong to session_card; row codes belong to oc_stamp.
+The five birth classes are declared locally here; default_row is any non-empty trimmed string.
 No runtime, engine, or third-party dependency is needed to read this catalog.
 """
 from __future__ import annotations
@@ -12,8 +12,9 @@ import re
 import tomllib
 from types import MappingProxyType
 
-from session_card import LIFETIME_CLASSES
 import anchor_ids  # the one AP codec
+
+LIFETIME_CLASSES: tuple[str, ...] = ("job", "conductor", "manager", "standing", "base")
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_kinds.toml"
@@ -50,9 +51,6 @@ class SessionKind:
 
 
 def _parse_and_validate(path: Path) -> dict[str, SessionKind]:
-    # Deferred: vocab imports oc_stamp, so catalog import must not import it back.
-    from oc_stamp import ROWS
-
     try:
         with path.open("rb") as stream:
             data = tomllib.load(stream)
@@ -75,8 +73,12 @@ def _parse_and_validate(path: Path) -> dict[str, SessionKind]:
                 raise InvalidSessionKindsConfig(f"{path}: kind {name!r} requires a non-empty {key}")
         if row["lifetime_class"] not in LIFETIME_CLASSES:
             raise InvalidSessionKindsConfig(f"{path}: kind {name!r} has invalid lifetime_class {row['lifetime_class']!r}")
-        if "default_row" in row and (not isinstance(row["default_row"], str) or row["default_row"] not in ROWS):
-            raise InvalidSessionKindsConfig(f"{path}: kind {name!r} has unknown default_row {row['default_row']!r}")
+        if "default_row" in row:
+            raw_default = row["default_row"]
+            if not isinstance(raw_default, str) or not raw_default.strip() or raw_default != raw_default.strip():
+                raise InvalidSessionKindsConfig(
+                    f"{path}: kind {name!r} requires a non-empty trimmed default_row, got {raw_default!r}"
+                )
         for trait in TRAITS:
             if trait in row and type(row[trait]) is not bool:
                 raise InvalidSessionKindsConfig(f"{path}: kind {name!r} requires a boolean {trait}")

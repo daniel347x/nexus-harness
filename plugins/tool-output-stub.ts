@@ -10,30 +10,15 @@
  *     keep the same 50 KB guard: saved byte-for-byte to our own file in `tool-output` with
  *     SHA-256 digest, final state, exit status (never hiding a failure or unknown status),
  *     command, and a tail sample.
- * An oversized result is saved to OpenCode's tool-output directory, under OpenCode's own
- * file naming so its 7-day cleanup removes it, and replaced by a compact stub: the totals,
- * the path, and a sample (the tail for `shell`, whose errors are at the end; the head for
- * the rest). Nothing else of it enters the agent's context.
  *
- * How it works:
- *   • Foreground tools: the `execute.after` hook receives each completed tool result, mutable,
- *     BEFORE OpenCode's own truncation (ToolOutput.truncate in session/runner/step.ts), and
- *     that truncation leaves alone any result whose `metadata.truncated` is set. The guard
- *     decides by size alone, whatever a tool reported about itself, and always sets the flag:
- *     `false` (or the tool's own value) when the result passes, `true` with `outputPath` when
- *     it stubs. OpenCode's limits in config/opencode.json (`tool_output`) are set high on
- *     purpose: they apply only where this guard does not (`read`), and to `shell`'s own capture.
- *   • Background shell completions: `ShellTool.notify` admits a `synthetic` message directly
- *     (no `execute.after` or `session.prompt` hook runs), which `SessionModelRequest.baseTranscript`
- *     exposes to `session.context`, `session.compaction` and `session.generate` hooks with its
- *     stored `metadata` attached. Those hooks replace oversized shell notices before the model
- *     request is built, writing a content-addressed `tool_<sha256>_bg_guard.txt` copy so every
- *     turn, fork and restart emits the exact same stub and keeps prompt caches hitting.
+ * Display-only artifact folder: `~/.local/share/opencode/tool-output` stores the full outputs
+ * truncated by this plugin for human/agent inspection only. It is read by no decider of session,
+ * message, or program state; retention is owned by Design §3.9.7's own-store retention acts.
  *
- * Never throws: a guard failure leaves the result or completion as OpenCode produced it.
+ * Errors propagate visibly: zero silent fail-open catches.
  */
 import { createHash, randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -49,7 +34,8 @@ const TAIL_TOOLS = new Set(["shell"])
 export const SAMPLE_CHARS = 600
 const MAX_COMMAND_DISPLAY = 400
 const MAX_COMMAND_ATTR = 500
-const TOOL_OUTPUT_DIR = join(homedir(), ".local", "share", "opencode", "tool-output")
+/** Display-only artifact folder for truncated tool outputs (never read by any state decider). */
+export const TOOL_OUTPUT_DIR = join(homedir(), ".local", "share", "opencode", "tool-output")
 const BG_SHELL_NOTICE_RE =
   /^(The following shell command was executed by the user:\n)?<(background-result kind="shell"|shell) id="([^"\n]*)" state="([^"\n]*)" command="([\s\S]*?)">\n([\s\S]*)\n<\/(background-result|shell)>$/
 
@@ -83,7 +69,7 @@ function splitContent(raw: unknown): { texts: string[]; others: Content[] } {
   return { texts, others }
 }
 
-/** Saves under OpenCode's naming (`tool_` + ≥12 hex characters), which its 7-day mtime cleanup recognizes. */
+/** Saves under OpenCode's display-only tool-output folder (`tool_` + ≥12 hex chars). */
 export function saveFull(text: string, options: SaveOptions = {}): SavedOutput {
   const dir = options.dir ?? TOOL_OUTPUT_DIR
   const buf = Buffer.from(text, "utf8")
@@ -91,15 +77,25 @@ export function saveFull(text: string, options: SaveOptions = {}): SavedOutput {
   mkdirSync(dir, { recursive: true })
   if (options.deterministic) {
     const path = join(dir, `tool_${sha256.slice(0, 32)}_bg_guard.txt`)
+    let existingSize: number | undefined
     try {
-      if (existsSync(path) && statSync(path).size === buf.length) return { path, sha256, bytes: buf.length }
-    } catch {}
+      existingSize = statSync(path).size
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error
+    }
+    if (existingSize === buf.length) return { path, sha256, bytes: buf.length }
     const tmp = join(dir, `.tmp_${process.pid}_${randomBytes(6).toString("hex")}`)
     try {
       writeFileSync(tmp, buf)
       renameSync(tmp, path)
     } catch (error) {
-      try { unlinkSync(tmp) } catch {}
+      try {
+        unlinkSync(tmp)
+      } catch (cleanupError: any) {
+        if (cleanupError?.code !== "ENOENT") {
+          console.error(`tool-output-stub: failed to remove temp file ${tmp}: ${cleanupError?.message ?? cleanupError}`)
+        }
+      }
       throw error
     }
     return { path, sha256, bytes: buf.length }
@@ -115,8 +111,9 @@ function limitFor(tool: string, input: unknown): { limit: number; why: string } 
   if (EXEMPT_TOOLS.has(tool)) return undefined
   if (!tool.startsWith(WORKFLOWY_PREFIX)) return { limit: GUARD_BYTES, why: `guard ${fmt(GUARD_BYTES)} bytes` }
   const verb = input && typeof input === "object" ? (input as Record<string, unknown>).verb : undefined
-  if (typeof verb === "string" && GUARDED_WORKFLOWY_VERBS[tool]?.has(verb))
+  if (typeof verb === "string" && GUARDED_WORKFLOWY_VERBS[tool]?.has(verb)) {
     return { limit: GUARD_BYTES, why: `${tool} ${verb} is guarded at ${fmt(GUARD_BYTES)} bytes` }
+  }
   return { limit: WORKFLOWY_BACKSTOP_BYTES, why: `Workflowy backstop ${fmt(WORKFLOWY_BACKSTOP_BYTES)} bytes` }
 }
 
@@ -212,65 +209,57 @@ function resolveShellStatus(meta: Record<string, unknown>) {
 //   id=opc-tool-output-stub@guardBackgroundShells,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Replaces oversized background shell synthetic messages in prepared session requests with a deterministic tail-sampled stub pointing at our retained tool-output copy and its SHA-256, state/exit from typed message.metadata alone (never text attributes), and command; fails open on any error.,
+//   comment=Replaces oversized background shell synthetic messages in prepared session requests with a deterministic tail-sampled stub pointing at the display-only tool-output artifact copy and its SHA-256, state/exit from typed message.metadata alone (never text attributes), and command; propagates errors visibly with zero silent catches.,
 // ]
 export function guardBackgroundShells(event: any, options: GuardOptions = {}): void {
-  try {
-    if (!Array.isArray(event?.messages)) return
-    const limit = options.limit ?? GUARD_BYTES
-    const saver = options.save ?? saveFull
-    let copied: any[] | undefined
+  if (!Array.isArray(event?.messages)) return
+  const limit = options.limit ?? GUARD_BYTES
+  const saver = options.save ?? saveFull
+  let copied: any[] | undefined
 
-    for (let i = 0; i < event.messages.length; i++) {
-      const message = event.messages[i]
-      if (message?.role !== "user" || message?.metadata?.source !== "shell") continue
-      try {
-        const { texts, others } = splitContent(message.content)
-        if (!texts.length) continue
-        const rawText = texts.join("\n")
-        const parsed = parseShellNotice(rawText)
-        const body = parsed ? parsed.body : rawText
-        if (Buffer.byteLength(body, "utf8") <= limit) continue
+  for (let i = 0; i < event.messages.length; i++) {
+    const message = event.messages[i]
+    if (message?.role !== "user" || message?.metadata?.source !== "shell") continue
+    const { texts, others } = splitContent(message.content)
+    if (!texts.length) continue
+    const rawText = texts.join("\n")
+    const parsed = parseShellNotice(rawText)
+    const body = parsed ? parsed.body : rawText
+    if (Buffer.byteLength(body, "utf8") <= limit) continue
 
-        const meta = message.metadata as Record<string, unknown>
-        const status = resolveShellStatus(meta)
-        const saved = saver(body, { dir: options.dir, deterministic: true })
-        const rawCommand =
-          typeof meta.command === "string"
-            ? meta.command
-            : typeof message.description === "string"
-              ? message.description
-              : parsed?.command
-        const command = rawCommand ? formatCommand(rawCommand) : "unknown"
-        const shellId =
-          typeof meta.jobID === "string"
-            ? meta.jobID
-            : typeof meta.shellID === "string"
-              ? meta.shellID
-              : parsed?.id ?? ""
-        const stub = stubText("shell", body, saved.bytes, `guard ${fmt(limit)} bytes`, saved.path, {
-          label: status.label,
-          tail: true,
-          details: [
-            `SHA-256: ${saved.sha256}`,
-            `State: ${status.stateLabel} | Exit: ${status.exitText}`,
-            `Command: ${command}`,
-          ],
-          rerunNote: "Do NOT re-run the background command.",
-        })
-        const replaced = parsed
-          ? `${parsed.prefix}<${parsed.tag} id="${shellId}" state="${status.finalState}" command="${formatCommand(rawCommand ?? "", MAX_COMMAND_ATTR)}">\n${stub}\n</${parsed.closeTag}>`
-          : stub
-        if (!copied) copied = event.messages.slice()
-        copied[i] = { ...message, content: [{ type: "text", text: replaced }, ...others] }
-      } catch {
-        // fail open per message: leave this completion as OpenCode produced it
-      }
-    }
-    if (copied) event.messages = copied
-  } catch {
-    // never break a session request over the guard
+    const meta = message.metadata as Record<string, unknown>
+    const status = resolveShellStatus(meta)
+    const saved = saver(body, { dir: options.dir, deterministic: true })
+    const rawCommand =
+      typeof meta.command === "string"
+        ? meta.command
+        : typeof message.description === "string"
+          ? message.description
+          : parsed?.command
+    const command = rawCommand ? formatCommand(rawCommand) : "unknown"
+    const shellId =
+      typeof meta.jobID === "string"
+        ? meta.jobID
+        : typeof meta.shellID === "string"
+          ? meta.shellID
+          : parsed?.id ?? ""
+    const stub = stubText("shell", body, saved.bytes, `guard ${fmt(limit)} bytes`, saved.path, {
+      label: status.label,
+      tail: true,
+      details: [
+        `SHA-256: ${saved.sha256}`,
+        `State: ${status.stateLabel} | Exit: ${status.exitText}`,
+        `Command: ${command}`,
+      ],
+      rerunNote: "Do NOT re-run the background command.",
+    })
+    const replaced = parsed
+      ? `${parsed.prefix}<${parsed.tag} id="${shellId}" state="${status.finalState}" command="${formatCommand(rawCommand ?? "", MAX_COMMAND_ATTR)}">\n${stub}\n</${parsed.closeTag}>`
+      : stub
+    if (!copied) copied = event.messages.slice()
+    copied[i] = { ...message, content: [{ type: "text", text: replaced }, ...others] }
   }
+  if (copied) event.messages = copied
 }
 
 export async function setupToolOutputStub(ctx: any, options: GuardOptions = {}): Promise<void> {
@@ -278,36 +267,33 @@ export async function setupToolOutputStub(ctx: any, options: GuardOptions = {}):
   const saver = options.save ?? saveFull
 
   await ctx.tool.hook("execute.after", (event: any) => {
-    try {
-      if (event?.status !== "completed" || !event.result) return
-      const tool = String(event.tool ?? "")
-      const baseRule = limitFor(tool, event.input)
-      if (!baseRule) return
-      const rule = limitOverride !== undefined ? { limit: limitOverride, why: `guard ${fmt(limitOverride)} bytes` } : baseRule
-      const result = event.result
-      const meta = (result.metadata ?? {}) as Record<string, unknown>
-      const { texts, others } = splitContent(result.content)
-      if (!texts.length && result.output !== undefined)
-        texts.push(typeof result.output === "string" ? result.output : JSON.stringify(result.output))
-      const full = texts.join("\n")
-      if (Buffer.byteLength(full, "utf8") <= rule.limit) {
-        if (meta.truncated === undefined) result.metadata = { ...meta, truncated: false }
-        return
-      }
-      const saved = saver(full, { dir: options.dir })
-      result.content = [{ type: "text", text: stubText(tool, full, saved.bytes, rule.why, saved.path) }, ...others]
-      delete result.output
-      result.metadata = {
-        ...meta,
-        truncated: true,
-        outputPath: saved.path,
-        stubbed: true,
-        stubTotalBytes: saved.bytes,
-        stubTotalLines: countLines(full),
-        stubDirection: TAIL_TOOLS.has(tool) ? "tail" : "head",
-      }
-    } catch {
-      // never break a tool call over the guard
+    if (event?.status !== "completed" || !event.result) return
+    const tool = String(event.tool ?? "")
+    const baseRule = limitFor(tool, event.input)
+    if (!baseRule) return
+    const rule = limitOverride !== undefined ? { limit: limitOverride, why: `guard ${fmt(limitOverride)} bytes` } : baseRule
+    const result = event.result
+    const meta = (result.metadata ?? {}) as Record<string, unknown>
+    const { texts, others } = splitContent(result.content)
+    if (!texts.length && result.output !== undefined) {
+      texts.push(typeof result.output === "string" ? result.output : JSON.stringify(result.output))
+    }
+    const full = texts.join("\n")
+    if (Buffer.byteLength(full, "utf8") <= rule.limit) {
+      if (meta.truncated === undefined) result.metadata = { ...meta, truncated: false }
+      return
+    }
+    const saved = saver(full, { dir: options.dir })
+    result.content = [{ type: "text", text: stubText(tool, full, saved.bytes, rule.why, saved.path) }, ...others]
+    delete result.output
+    result.metadata = {
+      ...meta,
+      truncated: true,
+      outputPath: saved.path,
+      stubbed: true,
+      stubTotalBytes: saved.bytes,
+      stubTotalLines: countLines(full),
+      stubDirection: TAIL_TOOLS.has(tool) ? "tail" : "head",
     }
   })
 
@@ -324,7 +310,7 @@ export async function setupToolOutputStub(ctx: any, options: GuardOptions = {}):
 //   role=ToolOutputStubPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Guards oversized foreground tool results (execute.after) and background shell completions (session context/compaction/generate) at 51,200 bytes, saving full bytes under tool-output and replacing with a compact stub; fails open on errors.,
+//   comment=Guards oversized foreground tool results (execute.after) and background shell completions (session context/compaction/generate) at 51,200 bytes, saving full bytes to the display-only tool-output folder and replacing with a compact stub; propagates errors visibly with zero silent catches.,
 // ]
 const ToolOutputStubPlugin = {
   id: "opencode-companion.tool-output-guard",

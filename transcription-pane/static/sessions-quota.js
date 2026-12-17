@@ -1,15 +1,15 @@
 /* Subscription allotments at a glance: one quiet row in the desktop sidebar (sessions.html, under
    ＋ New Manager, above the Show filter). It reads the pane's cached GET /api/usage, the same reading
    the phone's Context view shows: the server gives each Claude login one bounded cache (beside an
-   independent GPT cache), so this page only polls the cache (every 60 s while the page is visible,
-   sooner while a refresh is under way); clicking the row asks for a fresh reading (refresh=1, still
-   server-bounded and never before a provider's retry time). Each gauge shows the share USED (fills
-   and turns green → orange → red) and, in brackets, the time until that window resets; unknown is a
-   grey "?", never zero. The phone page never loads this file. */
+   independent GPT cache), so this page only reads that cache (every 60 s while the page is visible)
+   and asks for a fresh reading when the row is clicked (refresh=1, still server-bounded and never
+   before a provider's retry time). Each gauge shows the share USED (fills and turns green → orange →
+   red) and, in brackets, the time until that window resets, plus the reading's own recorded age;
+   unknown is a grey "?", never zero, and a failed read is shown in place by name. The phone page never
+   loads this file. */
 (() => {
   'use strict';
-  const POLL_MS = 60000, PENDING_MS = 5000, RETRY_MS = 20000, TIMEOUT_MS = 12000, STALE_SECONDS = 300;
-  const ANNUAL_SOURCE = 'native rate-limit frame · Claude Code annual OAuth', ANNUAL_MAX_AGE = 120;
+  const POLL_MS = 60000;
   // Shown as grey "?" in place while a provider has no reading, so the row keeps its shape.
   const EXPECTED = {claude: ['weekly', 'Fable weekly'], chatgpt: ['weekly']};
   const PROVIDERS = {claude: 'Claude', chatgpt: 'GPT'};
@@ -52,12 +52,11 @@
   //   id=opc-pane@quotaGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sidebar quota gauges expire an annual Claude frame at its native lifetime or window reset. Monthly stale readings and GPT provenance keep their existing presentation. Viewing or refresh never selects.,
+  //   comment=Build the sidebar gauges from one GET /api/usage answer: each window's used share, its time to reset and the reading's own recorded age; a server-declared stale reading is marked stale and a passed reset reads unknown, never zero; a failed fetch or a provider's own error reads in place by name. Viewing or refresh never selects.,
   // ]
   function quotaGauges(u, now, fetchError = null) {
     const age = u && finite(u.ageSeconds) ? u.ageSeconds : null;
     const fresh = seconds => seconds === null ? 'not read yet' : 'read ' + ago(seconds);
-    const refreshing = u?.refreshing ? ' · updating…' : '';
     const failed = u?.error || (u && fetchError) ? ' · last refresh failed: ' + String(u?.error || fetchError).slice(0, 160) : '';
     const placeholders = (provider, why) => EXPECTED[provider].map(label => ({provider, key: label, label: shortLabel(label), percent: null, left: null,
       state: 'unknown', title: PROVIDERS[provider] + ' · ' + label + '\nunknown: ' + why}));
@@ -68,17 +67,16 @@
     const gauge = (provider, w, {plan, readAge, stale, extra = []}) => {
       const label = String(w?.label || 'window'), resets = epoch(w?.resets_at);
       const head = PROVIDERS[provider] + (plan ? ' ' + plan : '') + ' · ' + label + ' window';
-      const tail = [fresh(readAge) + refreshing + failed, 'Click the row to read the providers now.'];
+      const tail = [fresh(readAge) + failed, 'Click the row to read the providers now.'];
       const base = {provider, key: label, label: shortLabel(label), left: null};
       if (!finite(w?.percent)) return {...base, percent: null, state: 'unknown', title: [head, 'unknown: the reading has no figure for this window', ...extra, ...tail].join('\n')};
       const used = Math.max(0, Math.min(100, w.percent));
       if (Number.isFinite(resets) && resets <= now)
         return {...base, percent: null, state: 'unknown', title: [head, 'unknown: this window reset after the reading (' + percentText(used) +
           ' used before the reset); a fresh figure is on its way', ...extra, ...tail].join('\n')};
-      const old = readAge !== null && readAge > STALE_SECONDS;
-      return {...base, percent: used, left: leftText(resets, now), state: stale || old ? 'stale' : 'known', title: [head,
+      return {...base, percent: used, left: leftText(resets, now), state: stale ? 'stale' : 'known', title: [head,
         percentText(100 - used) + ' left · ' + percentText(used) + ' used', resetText(resets, now), ...extra,
-        ...(stale ? ['stale: the current reading is unavailable, this is the last one'] : old ? ['stale: this reading is old'] : []), ...tail].join('\n')};
+        ...(stale ? ['stale: the current reading is unavailable, this is the last one'] : []), ...tail].join('\n')};
     };
     const out = [], claude = u.claude, chatgpt = u.chatgpt;
     const claudeNote = claude ? String(claude.note || claude.error || '').slice(0, 200) : '';
@@ -88,18 +86,6 @@
       const why = String(claude.note || claude.error || 'unknown').slice(0, 200);
       out.push(...placeholders('claude', 'Claude allotments unavailable: ' + why +
         (claudeRetry !== null ? ' · next read in ' + span(claudeRetry) : '') + failed));
-    } else if (claude.source === ANNUAL_SOURCE) {
-      const at = claude.observed_at;
-      const current = claude.ok && !claude.stale && !claude.native_quota?.stale && finite(at) && at > 0 &&
-        at <= now && now - at < ANNUAL_MAX_AGE && age !== null && age < ANNUAL_MAX_AGE;
-      const why = ['Annual fallback · Claude Code rate-limit frame' + (finite(at) ? ' · as of ' + new Date(at * 1000).toLocaleString() : '')];
-      const weekly = (claude.windows || []).find(w => w.kind === 'seven_day') || {label: 'weekly'};
-      const short = (claude.windows || []).find(w => w.kind === 'five_hour');
-      for (const w of [weekly, ...(short ? [short] : [])]) {
-        const resets = epoch(w.resets_at);
-        out.push(gauge('claude', {...w, percent: current && finite(resets) ? w.percent : null},
-          {readAge: age, stale: false, extra: why}));
-      }
     } else {
       const extra = [...(claude.stale && claudeNote ? ['stale: last good reading · ' + claudeNote] : claudeNote && !claude.ok ? [claudeNote] : []),
         ...(claudeRetry !== null ? ['rate limited: next read in ' + span(claudeRetry)] : [])];
@@ -166,7 +152,7 @@
   //   id=opc-pane@createQuotaBar,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): polls the cached GET /api/usage every 60 s while visible (5 s while the server is refreshing, 20 s after a failure), a click or Enter asks refresh=1 (server-bounded and waits out a provider backoff), repaints every 30 s so freshness, the bracketed time left and passed resets stay true.,
+  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): reads the cached GET /api/usage every 60 s while the page is visible and on a click or Enter asks refresh=1 (server-bounded and waits out a provider backoff); a failed read is painted in place by name and read again on the next 60 s display refresh; repaints every 30 s so freshness, the bracketed time left and passed resets stay true.,
   // ]
   function createQuotaBar(bar, {fetch = globalThis.fetch, doc = bar.ownerDocument} = {}) {
     const state = {usage: null, receivedAt: 0, error: null, busy: false, timer: 0, due: 0};
@@ -176,27 +162,27 @@
       const aged = u && {...u, ageSeconds: finite(u.ageSeconds) ? u.ageSeconds + drift : null,
         chatgptAgeSeconds: finite(u.chatgptAgeSeconds) ? u.chatgptAgeSeconds + drift : null};
       paint(bar, quotaGauges(aged, nowSeconds(), state.error));
-      bar.dataset.busy = String(state.busy || !!u?.refreshing);
+      bar.dataset.busy = String(state.busy);
     }
-    function schedule(ms) { clearTimeout(state.timer); state.due = Date.now() + ms; state.timer = setTimeout(() => void read(false), ms); }
+    function schedule(ms = POLL_MS) { clearTimeout(state.timer); state.due = Date.now() + ms; state.timer = setTimeout(tick, ms); }
+    function tick() { if (doc.hidden === true) { schedule(); return; } void read(false); }
     async function read(force) {
       if (state.busy) return;
-      if (!force && doc.hidden) { schedule(POLL_MS); state.due = 0; return; } // nobody is looking: no reads; read the moment the page shows
+      if (!force && doc.hidden === true) { schedule(); return; } // nobody is looking: no reads; read the moment the page shows
       state.busy = true; render();
-      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
       try {
-        const response = await fetch('/api/usage' + (force ? '?refresh=1' : ''), {cache: 'no-store', signal: controller.signal});
+        const response = await fetch('/api/usage' + (force ? '?refresh=1' : ''), {cache: 'no-store'});
         const data = JSON.parse(await response.text());
         if (!response.ok || data?.schemaVersion !== 1 || data.backend !== 'usage') throw new Error(data?.error || 'HTTP ' + response.status);
         state.usage = data; state.receivedAt = Date.now(); state.error = null;
-      } catch (e) { state.error = e.name === 'AbortError' ? 'the pane did not answer' : String(e.message || e); }
-      finally { clearTimeout(timer); state.busy = false; }
-      schedule(state.usage?.refreshing ? PENDING_MS : state.error ? RETRY_MS : POLL_MS);
+      } catch (e) { state.error = String(e.message || e); }
+      finally { state.busy = false; }
+      schedule(POLL_MS);
       render();
     }
     bar.addEventListener('click', () => void read(true));
     bar.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void read(true); } });
-    doc.addEventListener('visibilitychange', () => { if (!doc.hidden && Date.now() >= state.due) void read(false); });
+    doc.addEventListener('visibilitychange', () => { if (doc.hidden !== true && Date.now() >= state.due) void read(false); });
     setInterval(render, 30000);
     render(); void read(false);
     return {read, render};

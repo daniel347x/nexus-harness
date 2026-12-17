@@ -3,22 +3,22 @@
 Cloudflare Access forwards every request it admits with one ``Cf-Access-Jwt-Assertion`` header, an
 RS256 JWT signed by the team's rotating keys at ``https://<team domain>/cdn-cgi/access/certs``. The
 pane admits the request only after checking that token itself: the signature against the team's
-keys, ``aud`` containing the application's AUD tag, ``iss`` the team domain, ``exp``/``nbf`` with a
-small leeway, and ``email`` equal to the configured identity. ``Cf-Access-Authenticated-User-Email``
-alone proves nothing and is never read.
+keys, ``aud`` containing the application's AUD tag, ``iss`` the team domain, ``exp``/``nbf`` with the
+RFC 7519 ``60 s`` clock-skew leeway, and ``email`` equal to the configured identity.
+``Cf-Access-Authenticated-User-Email`` alone proves nothing and is never read.
+
+The team's keys are Cloudflare's own published answer: read directly from its certs endpoint when the
+verifier starts and again whenever a token names a key that the last read did not carry. There is no
+fetch timeout, no key age, no refetch interval and no last-good fallback — a keys read that fails
+refuses the request ``AccessDenied`` by name, because a stale key set is a guess dressed up as a
+verification.
 """
 from __future__ import annotations
 
 import json
-import sys
-import threading
-import time
 import urllib.request
 
 LEEWAY_SECONDS = 60
-FETCH_TIMEOUT_SECONDS = 5
-KEYS_MAX_AGE_SECONDS = 3600  # the team's keys are refetched at most hourly, by the next request after that
-REFETCH_GAP_SECONDS = 30  # and never more often than this, whatever key id a request names
 TOKEN_LIMIT = 16384
 CERTS_LIMIT = 1 << 20
 
@@ -27,9 +27,10 @@ class AccessDenied(Exception):
     """The request's token does not prove the configured Access identity."""
 
 
-def fetch_certs(url, timeout):
+def fetch_certs(url):
+    """The team's published certs document, read once the way Cloudflare serves it (no timeout, no fallback)."""
     request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "transcription-pane"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(request) as response:
         return json.loads(response.read(CERTS_LIMIT))
 
 
@@ -37,23 +38,22 @@ def fetch_certs(url, timeout):
 #   id=opc-pane@AccessVerifier,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Cloudflare Access door JWT check: RS256 against the team's cached keys (refetched hourly or on an unknown kid, at most every 30 s, 5 s timeout; the last good keys survive a failed fetch), aud/iss/exp/nbf with 60 s leeway and the configured email; any failure is AccessDenied.,
+#   comment=Cloudflare Access door JWT check: RS256 against the team's published keys, read directly from its certs endpoint and re-read when a token names a key the last read did not carry (no fetch timeout, no key age, no refetch interval, no last-good fallback: a failed read refuses AccessDenied); aud/iss/exp/nbf with 60 s leeway and the configured email; any fetch or verification failure is AccessDenied.,
 # ]
 class AccessVerifier:
-    """One Access application's token check; the team's keys are cached across requests and threads."""
+    """One Access application's token check; the team's keys are the provider's published answer."""
 
-    def __init__(self, team_domain, aud, email, *, fetch=fetch_certs, monotonic=time.monotonic):
+    def __init__(self, team_domain, aud, email, *, fetch=fetch_certs):
         import jwt  # PyJWT with cryptography's RSA support; missing either keeps the door OFF at startup
         from jwt.algorithms import RSAAlgorithm
         self._jwt, self._rsa = jwt, RSAAlgorithm
         self.issuer = "https://" + team_domain
         self.certs_url = self.issuer + "/cdn-cgi/access/certs"
         self.aud, self.email = aud, email
-        self._fetch, self._monotonic = fetch, monotonic
-        self._lock = threading.Lock()
-        self._keys = {}
-        self._fetched = self._attempted = None
-        self._failing = False
+        self._fetch = fetch
+        # The team's latest published keys. Never aged and never re-used after a failed read: the read below
+        # replaces them whole, or refuses the request by name.
+        self._keys = None
 
     def _parse(self, document):
         keys = {}
@@ -68,26 +68,26 @@ class AccessVerifier:
             raise ValueError("no RSA signing keys")
         return keys
 
+    def _read_keys(self):
+        """Read the team's published keys now; any failure refuses the request AccessDenied by name."""
+        try:
+            keys = self._parse(self._fetch(self.certs_url))
+        except Exception as error:  # noqa: BLE001 - a keys read that fails is a refusal, never a stale answer
+            raise AccessDenied(
+                f"Cloudflare Access keys could not be read from {self.certs_url}: {type(error).__name__}: {error}"
+            ) from None
+        self._keys = keys
+        return keys
+
     def _key(self, kid):
-        with self._lock:
-            now = self._monotonic()
-            stale = self._fetched is None or now - self._fetched >= KEYS_MAX_AGE_SECONDS
-            if (stale or kid not in self._keys) and (
-                    self._attempted is None or now - self._attempted >= REFETCH_GAP_SECONDS):
-                self._attempted = now
-                try:
-                    self._keys = self._parse(self._fetch(self.certs_url, FETCH_TIMEOUT_SECONDS))
-                    self._fetched, self._failing = now, False
-                except Exception as error:  # noqa: BLE001 - the last good keys stay; one line per outage
-                    if not self._failing:
-                        print(f"pane Cloudflare Access keys unavailable: {self.certs_url}: {error}",
-                              file=sys.stderr, flush=True)
-                    self._failing = True
-            return self._keys.get(kid)
+        keys = self._keys
+        if keys is None or kid not in keys:
+            keys = self._read_keys()  # an unknown kid re-reads the provider's answer directly
+        return keys.get(kid)
 
     def warm(self):
-        """Fetch the team's keys once at startup, so the first remote request does not wait for them."""
-        self._key(None)
+        """Read the team's keys once at startup so the first remote request does not pay for it; a failure is AccessDenied."""
+        self._read_keys()
 
     def verify(self, token):
         """Return the verified claims, or raise AccessDenied."""

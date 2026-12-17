@@ -8,7 +8,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 (async()=>{
@@ -22,7 +22,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       (p==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
-    const [html, conversationReader, app, defaults, core, refineSettings, refineView, ocJournal, viewer, model, sessionSource, css, order, preview]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+    const [html, conversationReader, app, defaults, core, refineSettings, refineView, ocJournal, viewer, model, sessionSource, css, order, preview]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js', '../static/tool-preview-core.js'].map(read));
     const js=model+'\n'+sessionSource.replace('wire();return {list,browse','wire();return {fixtureSelection:selection,list,browse');
     const uuid=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;
     const cc=(n,name)=>({schemaVersion:1,backend:'claude',source:'host',role:'Manager',displayRole:'manager',uuid:uuid(n),executionId:'cc-'+uuid(n),generation:1,

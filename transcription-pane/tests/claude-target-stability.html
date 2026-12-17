@@ -8,7 +8,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 (async()=>{
@@ -21,7 +21,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, model, sessionSource, viewer, css]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation.js', 'sessions.js', 'sessions.html', 'sessions.css'].map(read));
     const sessions=model+'\n'+sessionSource;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=s=>s.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=d=>({schemaVersion:1,backend:'claude',...d});
     const uuid='11111111-1111-4111-8111-111111111111';

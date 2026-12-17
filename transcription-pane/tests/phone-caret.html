@@ -8,7 +8,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);});})();
 </script>
 <script>
 // Dan: a long draft scrolled to its end; a tap at the very end of its text opened the keyboard, the thumb strip came, the
@@ -30,7 +30,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, statusToastCss, statusToast, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all([
       'm.html',cssPath,'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js',appPath,'tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
+      '../static/tool-preview-core.js','../static/tool-record-text.js','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','status-toast.css','status-toast.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     const model=await read('conversation.js'),reader=await read('conversation-reader.js'),selection=await read('conversation-selection.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
     window.caretFixture={errors:[]};

@@ -164,7 +164,7 @@
   //   id=opc-pane@retry,
   //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=The shared browser metadata fetch owner: deduplicates boot and Retry, bounds headers and body reads, validates atomically, and settles loading into ready unavailable or invalid while notifying live controls without blocking unrelated UI.,
+  //   comment=The shared browser metadata fetch owner: deduplicates boot and Retry, validates atomically, and settles loading into ready unavailable or invalid while notifying live controls without blocking unrelated UI. The one read ends by its own answer or its own transport error, never by a timer.,
   // ]
   function retry() {
     if (inFlight) return inFlight;
@@ -175,23 +175,18 @@
     state.status = 'loading'; state.models = null; state.error = null; views = null;
     if (!settle) state.promise = new Promise(resolve => { settle = resolve; });
     notify();
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = globalThis.setTimeout(() => { controller?.abort(); reject(new Error('GET /api/app/metadata timed out')); }, 10000);
-    });
-    // Race the complete read, not only the headers: a stalled JSON body must settle too.
-    inFlight = Promise.race([(async () => {
-      const response = await globalThis.fetch('/api/app/metadata', { cache: 'no-store', ...(controller ? { signal: controller.signal } : {}) });
+    // The read ends by its own response or its own transport error; no timer cuts a page's catalog off.
+    inFlight = (async () => {
+      const response = await globalThis.fetch('/api/app/metadata', { cache: 'no-store' });
       if (!response.ok) throw new Error('GET /api/app/metadata HTTP ' + response.status);
       let payload;
       try { payload = await response.json(); }
       catch (error) { return { invalid: 'Malformed /api/app/metadata payload (invalid JSON)' }; }
       return { payload };
-    })(), timeout]).then(result => {
+    })().then(result => {
       inFlight = null;
       return result.invalid ? setFailure(result.invalid, 'invalid') : hydrate(result.payload);
-    }, error => { inFlight = null; return setFailure(error); }).finally(() => { globalThis.clearTimeout(timer); });
+    }, error => { inFlight = null; return setFailure(error); });
     return state.promise;
   }
   const descriptors = Object.freeze({ state, get models() { return state.models; }, ready, subscribe, retry, validate, hydrate, setFailure });

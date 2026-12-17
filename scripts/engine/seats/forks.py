@@ -1,7 +1,6 @@
 """Manager fork reports and their reported programs, in one schema (Tail Packet 3 · `H23 / W6-Seats-Launch`).
 
-``SCHEMA_NAME = "seats.forks"`` owns two tables inside the existing ``seats`` module (zero table or schema-name
-collision with ``seats.tenures`` or the queue's Step 4):
+``SCHEMA_NAME = "seats.forks"`` owns two tables inside the ``seats`` module:
 
 - ``seats_fork_reports``: one committed report per Manager fork — the Manager-Session it belongs to, its kind, the
   six-value route, the absorbed ``RING: NOW | AT END`` doorbell fact (``ring_mode``/``ring_reason``), the receipt and
@@ -9,9 +8,9 @@ collision with ``seats.tenures`` or the queue's Step 4):
 - ``seats_fork_programs``: the ``Programs:`` rows the report named, one per ``seq``, each with its disposition.
 
 ``ForkReports.record`` is the only writer: one ``Store.write("seats")`` transaction validates every value through the
-H19 codecs and ``seat_roles``, applies the ``expected_version`` CAS, replaces the program rows, and emits the
-``fork.reported`` journal fact. ``render_report_markdown`` is the pure one-way renderer a caller writes to Workflowy:
-it never reads back, never guesses, and never emits a ``Worker:`` line.
+H19 codecs and ``seat_roles``, applies the ``expected_version`` CAS, and replaces the program rows.
+``render_report_markdown`` is the pure one-way renderer a caller writes to Workflowy: it never reads back, never
+guesses, and never emits a ``Worker:`` line.
 """
 from __future__ import annotations
 
@@ -156,7 +155,7 @@ class ForkReports:
     #   id=engine-seats@ForkReports.record,
     #   slice_labels=opc-fork-lane,opc-engine,opc-claude-seats,
     #   kind=ast,
-    #   comment=Atomic CAS writer for seats_fork_reports + seats_fork_programs + fork.reported event in one Store.write("seats") transaction.,
+    #   comment=Atomic CAS writer for seats_fork_reports and seats_fork_programs in one Store.write("seats") transaction.,
     # ]
     def record(self, fork_session: Any, *, manager_session_num: Any, manager_session_sub: Any = "",
                manager_session_id: Any, fork_kind: Any, route_kind: Any, route_summary: Any = None,
@@ -168,8 +167,8 @@ class ForkReports:
 
         Every value is validated before the transaction opens, so a refused report writes nothing. Inside one
         ``Store.write("seats")``: the existing row (if any) is compared against ``expected_version`` (``SeatsConflict``
-        on a mismatch; a missing row accepts only ``0``), ``version`` advances by one (or starts at 1), the program
-        rows are replaced 1..N, and ``fork.reported`` is emitted beside them. → the committed row plus ``programs``.
+        on a mismatch; a missing row accepts only ``0``), ``version`` advances by one (or starts at 1), and the
+        program rows are replaced 1..N. → the committed row plus ``programs``.
         """
         session = _session(fork_session, "fork_session")
         manager_id = _session(manager_session_id, "manager_session_id")
@@ -223,12 +222,6 @@ class ForkReports:
                     "VALUES (?,?,?,?,?)",
                     (session, seq, program_ap, disposition, note),
                 )
-            tx.event(
-                "fork.reported", session=session, subject=receipt or session,
-                body={"fork_session": session, "manager_session_num": num, "manager_session_sub": sub,
-                      "fork_kind": kind, "route_kind": route, "ring_mode": ring, "version": version,
-                      "source": source},
-            )
             row = tx.execute("SELECT * FROM seats_fork_reports WHERE fork_session = ?", (session,)).fetchone()
             stored = tx.execute(
                 "SELECT seq, program_ap, disposition, note FROM seats_fork_programs "
@@ -239,8 +232,6 @@ class ForkReports:
     @staticmethod
     def get(store: Store, fork_session: str) -> dict[str, Any] | None:
         """One committed report with its programs, or None; never writes."""
-        if not store.table_exists("seats_fork_reports"):
-            return None
         found = store.read("SELECT * FROM seats_fork_reports WHERE fork_session = ?", (fork_session,))
         if not found:
             return None
@@ -254,8 +245,6 @@ class ForkReports:
     def list_reports(store: Store, *, manager_session_num: int | None = None, program_ap: str | None = None,
                      limit: int = 20) -> list[dict[str, Any]]:
         """The newest reports, optionally for one Manager Session or naming one program; never writes."""
-        if not store.table_exists("seats_fork_reports"):
-            return []
         where: list[str] = []
         args: list[Any] = []
         if manager_session_num is not None:
@@ -292,7 +281,10 @@ def render_report_markdown(record: Mapping[str, Any]) -> str:
     receipt = record.get("receipt_ap")
     if receipt:
         lines.append(str(receipt))
-    route = str(record.get("route_kind") or "done")
+    raw_route = record.get("route_kind")
+    if not isinstance(raw_route, str) or not raw_route.strip():
+        raise SeatsInvalidForkReport("route_kind is required to render a fork report")
+    route = raw_route.strip()
     head = f"ROUTE: {route.upper()}"
     summary = record.get("route_summary")
     if summary:
@@ -308,7 +300,13 @@ def render_report_markdown(record: Mapping[str, Any]) -> str:
         lines.append(f"For the human → {human}")
     ring = record.get("ring_mode")
     if ring:
-        lines.append(f"RING: {'NOW' if ring == 'now' else 'AT END'}"
+        if ring == "now":
+            ring_label = "NOW"
+        elif ring == "at_end":
+            ring_label = "AT END"
+        else:
+            raise SeatsInvalidForkReport(f"ring_mode must be 'now' or 'at_end', not {ring!r}")
+        lines.append(f"RING: {ring_label}"
                      + (f" · {record['ring_reason']}" if record.get("ring_reason") else ""))
     lines.append("Programs:")
     programs = record.get("programs") or ()

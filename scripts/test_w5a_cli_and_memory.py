@@ -22,29 +22,65 @@ import pytest
 from test_w5a_mark_core import (CC, T0, UUID, scenario, seed_mark, seed_note, seed_view, sql_rows)
 
 PANE = Path(__file__).resolve().parents[1] / "transcription-pane"
+CALLER = "ses_w5acaller01"
+TRIM_UUID = "22222222-3333-4444-8555-666666666666"
+TRIM_SID = "cc-" + TRIM_UUID
+TRIM_KEY = "claude:" + TRIM_SID
+
+
+def _seed_program(path, handle, *, kind="full", lifecycle="sealed"):
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO programs(id, kind, title, lifecycle, export_opt_out) VALUES (?,?,?,?,?)",
+            (handle, kind, "W5-A fixture program", lifecycle, 0),
+        )
+
+
+def _seed_session(path, sid, *, engine, program=None, program_kind="freestanding",
+                  role="worker", close_requested_at=None, stop_kind=None,
+                  pid=None, pid_start=None, boot_id=None):
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO sessions("
+            "id, engine, program, program_kind, role, holds_seat, covered_seq, "
+            "close_requested_at, stop_kind, close_on_done, pid, pid_start, boot_id"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, engine, program, program_kind, role, 0, 0, close_requested_at,
+             stop_kind, 0, pid, pid_start, boot_id),
+        )
+
+
+def _attest_opencode_caller(path, monkeypatch, sid=CALLER):
+    _seed_session(path, sid, engine="opencode")
+    monkeypatch.delenv("CC_CONTEXT_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("AGY_CONTEXT_EXECUTION_ID", raising=False)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", sid)
 
 
 def no_legacy_files(settings):
-    for root in (Path(settings.app_marks_dir), Path(settings.item_favorites_dir)):
+    lib = Path(settings.library_dir)
+    for root in (lib / "app-marks", lib / "item-favorites"):
         assert not root.exists() or not any(p.is_file() for p in root.rglob("*")), (
             "W5-A must not read or create retired JSON/recovery/body files", root)
+    assert not (lib / "session-pins.json").exists(), "W5-A must not create session-pins.json"
 
 
-def test_oc_pins_sqlite_parity_and_retained_keep_zero_json(tmp_path, monkeypatch, capsys):
+def test_oc_pins_sqlite_parity_and_retained_keep_zero_json(tmp_path, monkeypatch):
     path, settings = scenario(tmp_path, monkeypatch)
-    from oc_pins import SessionPins, star_new_program
+    _attest_opencode_caller(path, monkeypatch)
+    _seed_session(path, CC, engine="claude")
+    from oc_pins import SessionPins
     pins = SessionPins(clock=lambda: T0)
     key, other = "program:W5AP01", "program:W5AP02"
     session = "session:claude:" + CC
     assert pins.set(key) is True
-    no_legacy_files(settings)  # Baseline fails here: SessionPins writes session-pins.json.
+    no_legacy_files(settings)
     assert pins.mark(key, "keep") is True
     original = pins.get(key)
     assert original["mark"] == "keep" and original["pinned_at"] == T0
     assert pins.mark("program:ABSENT", "keep") is False
     assert pins.get("program:ABSENT") is None
     assert pins.set(key, False) is False and pins.get(key) is None
-    assert pins.retained()[key] == original
     assert SessionPins().set(key) is True and SessionPins().get(key) == original
     pins.set(session)
     batch = pins.apply_batch([(other, pins._set_change(other, True)),
@@ -53,11 +89,7 @@ def test_oc_pins_sqlite_parity_and_retained_keep_zero_json(tmp_path, monkeypatch
     removed = pins.remove_many([key, session])
     assert removed[key] == original and session in removed
     assert pins.restore(removed) == removed
-    assert pins.all()[key] == original and pins.snapshot()["pins"] == pins.all()
-    assert pins.standing()["state"] == "ok"
-    star_new_program("[ap:W5AP03]")
-    assert "starred" in capsys.readouterr().out
-    assert SessionPins().get("program:W5AP03")
+    assert pins.all()[key] == original and pins.all()[session]["pinned_at"] == T0
     rows = sql_rows(path, "SELECT * FROM mark_marks WHERE cleared_at IS NULL")
     assert {r["kind"] for r in rows} == {"star", "keep"}
     assert {r["subject"] for r in rows} >= {"program:[ap:W5AP01]", "session:" + CC}
@@ -77,94 +109,107 @@ def _room_spies(monkeypatch):
     return calls, owner
 
 
-def _trim_fixture(tmp_path, monkeypatch, settings):
+def _trim_fixture(path, tmp_path, settings):
     import history_trim as trim
     import oc_history as history
-    row = {"key": "opencode:ses_w5atrim", "id": "ses_w5atrim", "backend": "opencode",
-           "program_core": "W5AP01", "parent_key": None, "evidence": "live",
-           "role": "worker", "kind": "worker", "title": "A completed worker"}
-    adapter = SimpleNamespace(
-        backend="opencode", initial_inventory=True, byte_stores=(), forget_capability=None,
-        can_trim_needs_health=False, inventory=lambda scope: [dict(row)],
-        labels=lambda row: {}, live=lambda row: False, ended=lambda row: True,
-        activity=lambda row: int((T0 - 20 * 86400) * 1000),
-        socket=lambda row: None, refresh_status=lambda: None,
-        can_forget=lambda caps: False)
-    monkeypatch.setattr(trim, "_trim_adapters", lambda **kwargs: {"opencode": adapter})
-    seal = {"W5AP01": {"sealed_at": int((T0 - 10 * 86400) * 1000), "seal": "[ap:SEAL01]"}}
-    monkeypatch.setattr(trim.oc_seal_ledger, "read", lambda: seal)
-    monkeypatch.setattr(trim, "_trim_program_notes", lambda *args: {
-        "W5AP01": {"sealed": True, "name": "A kept program", "seal": "[ap:SEAL01]"}})
-    monkeypatch.setattr(trim, "_write_plan", lambda report, cfg: str(tmp_path / "unused-trim-plan.json"))
-    # A keep assertion never needs a runtime deletion or a live backend.
-    host = SimpleNamespace(call=lambda *args, **kwargs: {})
-    sources = SimpleNamespace(metrics=history.Metrics())
+    _seed_program(path, "[ap:W5AP01]", kind="full", lifecycle="sealed")
+    _seed_session(
+        path,
+        TRIM_SID,
+        engine="claude",
+        program="[ap:W5AP01]",
+        program_kind="program",
+        role="worker",
+        close_requested_at=T0 - 3600,
+        stop_kind="done",
+        pid=1,
+        pid_start=1,
+        boot_id="00000000-0000-0000-0000-000000000000",
+    )
     archive = history.open_archive(settings.archive_path)
-    return trim, archive, sources, host
+    turns = [{"seq": 0, "role": "user", "ts": int(T0 * 1000), "text": "Finished worker turn."}]
+    reduced = history.Reduced(
+        turns=turns,
+        witness=json.dumps({"kind": "fixture", "id": TRIM_SID}),
+        raw_bytes=64,
+    )
+    row = {
+        "key": TRIM_KEY,
+        "unit_key": "program:W5AP01",
+        "backend": "claude",
+        "id": TRIM_SID,
+        "native_uuid": TRIM_UUID,
+        "program_core": "W5AP01",
+        "parent_key": None,
+        "kind": "session",
+        "role": "worker",
+        "title": "A completed worker",
+        "created_at": int((T0 - 20 * 86400) * 1000),
+        "last_at": int((T0 - 20 * 86400) * 1000),
+        "source_json": "{}",
+    }
+    assert history.write_session(archive, row, reduced, settings=settings) is True
+    empty_projects = tmp_path / "empty-projects"
+    empty_projects.mkdir(exist_ok=True)
+    sources = history.Sources(empty_projects)
+    return trim, archive, sources
 
 
 def _carry_fixture(tmp_path, monkeypatch):
     import oc_carry_forward as cf
-    import program_cards
-    note = ("```yaml\nprogram_interface:\n  schema_version: 1\n  seed:\n    kind: full\n"
-            "  seal: null\n  sessions:\n    - number: 1\n      opencode_session_id: ses_w5atrim\n"
-            "      report: null\n```\n")
-    records = [
-        {"id": "old", "name": "Manager-Session-100 #wfy-ns--local", "note": "", "parent_id": "archive", "modifiedAt": 1},
-        {"id": "kept", "name": "[ap:W5AP01] A kept program #prog-root", "note": note, "parent_id": "old", "modifiedAt": 1}]
+    nodes = {
+        "old": {"id": "old", "name": "Manager-Session-100 #wfy-ns--local", "note": "", "parent_id": "archive"},
+        "new": {"id": "new", "name": "Manager-Session-999 #wfy-ns--local", "note": "", "parent_id": "archive"},
+        "[ap:W5AP01]": {"id": "kept-uuid", "name": "[ap:W5AP01] A kept program #prog-root", "note": "", "parent_id": "old"},
+    }
+    chains = {
+        "old": [{"id": "archive", "name": "Archive"}, {"id": "old", "name": nodes["old"]["name"]}],
+        "new": [{"id": "archive", "name": "Archive"}, {"id": "new", "name": nodes["new"]["name"]}],
+        "[ap:W5AP01]": [
+            {"id": "archive", "name": "Archive"},
+            {"id": "old", "name": nodes["old"]["name"]},
+            {"id": "kept-uuid", "name": nodes["[ap:W5AP01]"]["name"]},
+        ],
+    }
+
     async def read_root(wf, handle):
-        return {"id": handle, "name": "Manager-Session-999" if handle == "new" else "Manager-Session-100",
-                "note": "", "parent_id": "archive", "error": None, "archived": False}
-    async def ancestors(*args, **kwargs):
-        return [cf.MANAGER_SESSIONS_DOCK]
-    async def primary():
-        return "999", "new", []
-    async def export(*args):
-        return records, {"node_count": len(records)}
-    async def checkpoint(*args):
-        return None
-    async def sealed_now(*args):
-        return "open", "The fixture is not sealed"
-    async def quiet(*args):
-        return []
+        node = nodes.get(handle)
+        if node is None:
+            return {"id": None, "name": "", "note": "", "parent_id": None, "error": "unreadable", "archived": False}
+        return {**node, "error": None, "archived": False}
+
+    async def ancestors_via_verb(wf, handle):
+        return chains[handle]
+
     monkeypatch.setattr(cf.status, "read_root", read_root)
-    monkeypatch.setattr(cf.status, "ancestors_of", ancestors)
-    monkeypatch.setattr(cf, "primary_dock", primary)
-    monkeypatch.setattr(cf, "export_records", export)
-    monkeypatch.setattr(cf, "outside_checkpoint", checkpoint)
-    monkeypatch.setattr(cf.status, "sealed_now", sealed_now)
-    monkeypatch.setattr(cf, "live_blockers", quiet)
-    monkeypatch.setattr(cf.status, "program_cores", lambda **kwargs: asyncio.sleep(0, result={"W5AP01"}))
-    monkeypatch.setattr(cf, "red_flags", lambda plan: [])
-    monkeypatch.setattr(cf, "seal_all_busy", lambda: [])
-    monkeypatch.setattr(cf, "window_problem", lambda *args: None)
-    monkeypatch.setattr(cf, "slot_state", lambda: {})
-    monkeypatch.setattr(cf, "service_active", lambda: False)
-    monkeypatch.setattr(cf, "lock_paths", lambda: [])
-    monkeypatch.setattr(program_cards, "ProgramCards", lambda: SimpleNamespace(all=lambda cores: {
-        "W5AP01": {"purpose": {"text": "The fixture purpose"},
-                   "result": {"state": "done", "at": T0, "text": "Finished work"},
-                   "owed": {"items": [], "at": T0}}}))
+    monkeypatch.setattr(cf.status, "ancestors_via_verb", ancestors_via_verb)
+
     class Workflowy:
-        async def read_note(self, handle):
-            return "An empty fixture page", ""
-        async def call(self, *args):
-            raise AssertionError("This local dry plan must not write Workflowy")
+        async def call(self, family, verb, params=None):
+            if (family, verb) == ("system", "cache.refresh"):
+                return json.dumps({"success": True})
+            if (family, verb) == ("node", "freeze.status"):
+                return json.dumps({
+                    "success": True,
+                    "register": {"readable": True},
+                    "enclosing_frozen_roots": [],
+                    "registered_without_mark": [],
+                    "frozen_roots": [],
+                })
+            raise AssertionError(f"This local dry plan must not call {family}.{verb}")
+
     def run():
-        return asyncio.run(cf.carry(SimpleNamespace(source="old", to="new", forward=[], apply=False),
-                                   Workflowy(), datetime.fromtimestamp(T0, timezone.utc), {}, out=lambda text: None))
+        return asyncio.run(cf.carry(
+            Workflowy(),
+            source="old",
+            to="new",
+            apply=False,
+            actor="session:" + CALLER,
+            carry_dir=tmp_path / "carry",
+            now_fn=lambda: T0,
+            out=lambda text: None,
+        ))
     return cf, run
-
-
-def _pending(call):
-    try:
-        result = call()
-    except Exception as error:
-        assert (type(error).__name__ == "MarkMigrationPendingError"
-                or getattr(error, "code", None) == 75
-                or "mark_migration_pending" in str(error)), repr(error)
-        return
-    pytest.fail("An unmigrated mark read must not return empty or usable state: " + repr(result))
 
 
 def test_history_trim_carry_forward_and_app_notes_read_room_zero_json(tmp_path, monkeypatch):
@@ -186,24 +231,35 @@ def test_history_trim_carry_forward_and_app_notes_read_room_zero_json(tmp_path, 
                for c in calls if c[1] == "notes")
     assert any(c[1] == "view" and c[2] == (view_id,) for c in calls)
     assert next(n for n in found if n.text == "The saved view note.").root_handle == "[ap:9VKC60]"
-    trim, archive, sources, host = _trim_fixture(tmp_path, monkeypatch, settings)
+    trim, archive, sources = _trim_fixture(path, tmp_path, settings)
     try:
         owner["name"] = "history_trim.plan"
-        plan = trim.plan(T0 * 1000, con=archive, settings=settings, sources=sources, host=host)
+        plan = trim.plan(con=archive, settings=settings, sources=sources, opencode_sessions=[])
         assert plan["eligible"] == []
-        assert plan["programs"][0]["exclusion"]["reason"] == "program is kept"
+        assert plan["sessions"][0]["rule"] == "marked"
+        assert "starred and kept" in plan["sessions"][0]["reason"]
         assert {c[3].get("kind") for c in calls if c[0] == owner["name"] and c[1] == "marks"} >= {"star", "keep"}
         owner["name"] = "history_trim.trim_one"
-        result = trim.trim_one(key="opencode:ses_w5atrim", con=archive, settings=settings,
-                               sources=sources, host=host, dry_run=True, print_report=False)
-        assert not result["deleted"] and result["plan"]["programs"][0]["exclusion"]["reason"] == "program is kept"
+        result = trim.trim_one(
+            key=TRIM_KEY,
+            con=archive,
+            settings=settings,
+            sources=sources,
+            dry_run=True,
+            print_report=False,
+            opencode_sessions=[],
+        )
+        assert not result["deleted"]
+        assert result["plan"]["sessions"][0]["rule"] == "marked"
         assert {c[3].get("kind") for c in calls if c[0] == owner["name"] and c[1] == "marks"} >= {"star", "keep"}
         cf, carry = _carry_fixture(tmp_path, monkeypatch)
         owner["name"] = "oc_carry_forward"
-        code, report = carry()
-        assert code == 0
-        assert any(row["core"] == "W5AP01" and "a Keep mark" in row["reasons"]
-                   for row in report["plan"]["forward"])
+        report = carry()
+        assert report["outcome"] == "planned"
+        assert any(
+            row["handle"] == "[ap:W5AP01]" and "Room.marks(keep)" in row["reasons"]
+            for row in report["maximal"]
+        )
         assert any(c[0] == owner["name"] and c[1] == "marks" and c[3].get("kind") == "keep" for c in calls)
         # A4: a direct MarkStore substitution cannot pass by coincidentally producing the same data.
         for function in (trim.plan, trim.trim_one, cf.carry, app_notes.read_sources):
@@ -219,29 +275,15 @@ def test_history_trim_carry_forward_and_app_notes_read_room_zero_json(tmp_path, 
         transcript.write_text(json.dumps({"type": "user", "uuid": "msg_w5a",
             "timestamp": "2026-12-10T12:00:00Z", "sessionId": UUID,
             "message": {"role": "user", "content": "A complete transcript message."}}) + "\n", encoding="utf-8")
+
         class Sources(history.Sources):
-            def host_list(self, **kwargs):
-                return []
             def opencode_sessions(self):
                 return []
-            def antigravity_list(self, *args, **kwargs):
-                return []
-        telemetry = SimpleNamespace(session=lambda sid: {}, program=lambda core: {}, close=lambda: None)
-        captured = history.capture(archive, sources=Sources(transcript.parent.parent),
-                                   telemetry=telemetry, settings=settings)
+
+        captured = history.capture(archive, settings=settings, sources=Sources(transcript.parent.parent))
         assert not captured["failed"], captured
         assert archive.execute("SELECT chosen_name FROM sessions WHERE native_uuid=?", (UUID,)).fetchone()[0] == "A SQLite display name"
         no_legacy_files(settings)
-        with sqlite3.connect(path) as db:
-            db.execute("DELETE FROM mark_meta WHERE key='migrated_at'")
-        for label, call in (
-            ("app_notes.read_sources", app_notes.read_sources),
-            ("history_trim.plan", lambda: trim.plan(T0 * 1000, con=archive, settings=settings, sources=sources, host=host)),
-            ("history_trim.trim_one", lambda: trim.trim_one(key="opencode:ses_w5atrim", con=archive,
-                settings=settings, sources=sources, host=host, dry_run=True, print_report=False)),
-            ("oc_carry_forward", carry)):
-            owner["name"] = label
-            _pending(call)
     finally:
         archive.close()
 

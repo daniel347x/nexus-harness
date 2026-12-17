@@ -22,12 +22,12 @@ bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
   (--audit "[ap:AUDIT]" --finder-agent finder --adjudicator-agent adjudicator \
     [--lump first | --lump-with "[ap:PREVIOUS]"] [--overlap] | --round) \
   [--piece-check-ruling "[ap:DECISION]" --piece-check-agent checker-one,checker-two] \
-  [--records legacy|compact] \
-  [--worktree PATH] [--scratch PATH] [--then "The next action"|--then-file F] \
-  [--stall-minutes 20] [--unknown-minutes 30]
+  [--records compact] \
+  [--worktree PATH] [--scratch PATH] [--then "The next action"|--then-file F]
 
-bash scripts/oc.sh relay wait --series "[ap:SERIES]" [--max 6900]
+bash scripts/oc.sh relay step [--series "[ap:SERIES]"] [--json]
 bash scripts/oc.sh relay status [--series "[ap:SERIES]"] [--json]
+bash scripts/oc.sh ring --on M-<n> [--note-file F] [--key K] [--json]
 bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
   [--agent LIST] [--step-up-agent LIST|none] [--piece-check-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT] \
@@ -41,7 +41,7 @@ bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--finder-agent AGENT] [--adjudicator-agent AGENT]
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
 bash scripts/oc.sh relay evidence --locator 'COMPLETE_LOCATOR_JSON'
-bash scripts/oc.sh relay artifacts [--json]
+bash scripts/oc.sh relay artifacts [--program "[ap:PROG]"] [--series "[ap:SERIES]"] [--json]
 
 bash scripts/oc.sh relay land --series "[ap:SERIES]" --leg N \
   --landing next|continues|blocked|done --confidence high|medium|low --head COMMIT \
@@ -53,36 +53,34 @@ bash scripts/oc.sh relay piece-check submit --series "[ap:SERIES]" --check-id ID
 bash scripts/oc.sh relay audit finder-complete --series "[ap:SERIES]" --audit-id ID [--json]
 bash scripts/oc.sh relay audit verdict --series "[ap:SERIES]" --audit-id ID \
   --verdict GO|AMEND|NO-GO --confidence high|med|low [--work-order-json F] [--json]
-bash scripts/oc.sh relay migrate (--dry-run | --apply) [--verify] [--json]
 ```
 
-The series' one record is `engine.sqlite3`: `relay_meta` and sixteen physical `relay_*` tables —
-the series root, standing lines, pieces, legs (their attempts and popped unstarted legs), hand-ups
-and their refs, evaluations, piece-check phases and checks, audits and Work Order items, test runs,
-acceptance recordings and series orders — written only by `RelayStore` in literal `"relay"`
-transactions with a compare-and-set `version` (`RelayConflict`). `start`, `resume`, `seats` and
-`cancel` take their facts from that record; the Workflowy sockets, pages and report stay one-way
-mirrors. The four structured verbs are how a worker, checker or auditor writes its own verdict:
-`land` commits an authored hand-up (landing, confidence, flag, head, pieces done, the open piece,
-authored `step_up`, `doubts` and `flag_detail`, typed stale-line and departure refs) and leaves it
-**held** — the owner alone credits it; `piece-check submit` records the checker's one verdict;
-`audit finder-complete` records a finished finder; `audit verdict` records the adjudicator's
-verdict, its confidence (`med` is read as `medium`) and its typed Work Order items. Each prints one
-JSON answer (`--json` makes it one compact line) and exits **75** (`relay_migration_pending`) before
-migration, with nothing written and no legacy JSON file or lock created. `migrate` is the explicit
-cutover of the quarantined `relay/*.json` folder: `--dry-run` and `--verify` read only, `--apply`
-imports in one transaction — no ordinary command runs the importer.
+The series' one record is `engine.sqlite3`: the sixteen physical `relay_*` tables (schema v2,
+carrying `attempt_num`, `m1_message_id`, and `back_message_id` on `relay_legs`,
+`relay_piece_checks`, and `relay_audits`, with no legacy cutover metadata, owner, or wait/stall
+columns) — written only by `RelayStore` in literal `"relay"` transactions with a compare-and-set
+`version` (`RelayConflict`). There is no background daemon (`--owner`), no polling wait loop, no legacy JSON
+state file, and no cutover gate. Every stage start, ring check, single keyed BACK steer, and
+release is driven explicitly by the series' Conductor seat (`program:[ap:P]`) via
+`oc.sh relay step`. `start`, `step`, `resume`, `seats` and `cancel` take their facts from that
+record; the Workflowy sockets, pages and report stay one-way mirrors. The four structured verbs
+are how a worker, checker or auditor writes its own verdict: `land` commits an authored hand-up
+(landing, confidence, flag, head, pieces done, the open piece, authored `step_up`, `doubts` and
+`flag_detail`, typed stale-line and departure refs) and leaves it **held** — `step` alone credits
+it; `piece-check submit` records the checker's one verdict; `audit finder-complete` records a
+finished finder; `audit verdict` records the adjudicator's verdict, its confidence (`med` is read
+as `medium`) and its typed Work Order items. Each prints one JSON answer (`--json` makes it one
+compact line).
 
-`start` validates the prepared first socket, standing prompt, agents and audit
-slots before starting, then detaches one owner. Exactly one of `--audit` and
-`--round` is required. P0 and `route: frontier` require `--implementer-agent`.
-It prints one warning if `series.tests.run` already names a test path or glob:
-each appended selection then reruns that lane. The warning does not stop arming.
-`--legs` is 1–16 (16 when omitted). The ordered `--agent` list is only for step-down fallback.
-Step-up legs try their own ordered list of GPT agents; neither they nor
-auditors fall back to the step-down list.
-A ladder name such as `opus55-max` may be used when its exact `quick-` twin is
-registered and agrees with any bare agent's model, effort and backend pin.
+`start` validates the prepared first socket, standing prompt, agents and audit slots, writes the
+format-3 series row (`RelayStore.create_series`) and prints the first `oc.sh relay step` command
+(it starts no background owner daemon). Exactly one of `--audit` and `--round` is required. P0 and
+`route: frontier` require `--implementer-agent`. It prints one warning if `series.tests.run`
+already names a test path or glob: each appended selection then reruns that lane. The warning does
+not stop arming. `--legs` is 1–16 (16 when omitted). The ordered `--agent` list is only for
+step-down fallback. Step-up legs try their own ordered list of GPT agents; neither they nor
+auditors fall back to the step-down list. A ladder name such as `opus55-max` may be used when its
+exact `quick-` twin is registered and agrees with any bare agent's model, effort and backend pin.
 
 `--piece-check-ruling` and `--piece-check-agent` arm the relay's own delegated
 piece check, and must be given together or not at all. The ruling names the
@@ -118,12 +116,11 @@ A selected span that is absent, ambiguous or unreadable makes no packet: the
 series stops for the Conductor naming that span. The check's sources, attempts
 and applications stay in the series state (`piece_checks`).
 
-`--records legacy|compact` (omitted: `compact`) chooses the record format only
-at `start`. Omission and `--records compact` pin format 3; explicit
-`--records legacy` pins 1. Format 2 is no longer chosen for new series.
-Stored formats 1 and 2 keep their writers, including on resume and deferred
-audit completion; a missing field still means 1. Nothing is migrated or
-rewritten. A lumped close can combine formats without upgrading a predecessor.
+New series use format 3 only (`--records compact`, the default); explicit
+`--records legacy` is refused with `legacy_format`. Terminal historical
+format-1 and format-2 series remain readable in `status`, while `step` and
+`resume` refuse them with `legacy_format`. Nothing is migrated or rewritten.
+A lumped close can still reference a historical predecessor without upgrading it.
 
 The read-only `evidence` command prints the exact value named by a file locator:
 strings as decoded UTF-8, other values as canonical JSON, with no added newline.
@@ -132,28 +129,33 @@ paths and size or hash differences are reported on stderr with a non-zero exit;
 an available value is still printed on a mismatch. It writes nothing and starts
 nothing. The selected file may be large; only the requested value is printed.
 
-Every new arming, in any format, refuses a scratch root inside a Git work tree
-before saving or running anything. It registers `SCRATCH/relay/CORE/` on the
-receiving program's `🧹 Development artifacts` list with the release field `at seal`.
-A failed list write does not stop arming: the printed exact row is added
-by hand. The existing seal cleanup deletes listed released roots; the relay adds
-no retention timer or deletion service.
+Every new arming refuses a scratch root inside a Git work tree before saving or
+running anything. It registers `SCRATCH/relay/CORE/` via `oc.sh dev_artifacts add`
+(read back through `Room.dev_roots`) with release at seal. A failed registration
+does not stop arming: the printed exact row is added by hand. The existing seal
+cleanup deletes listed released roots; the relay adds no retention timer or
+deletion service.
 
-`relay artifacts` reads the `relay_*` rows and reports every retained series
-root with its program, byte size, seal status and list membership. It writes and
-deletes nothing and exits non-zero for a root that outlived the program's seal,
-is not listed, or cannot be accounted for. P2 owns its nightly invocation.
+`relay artifacts` reads `Room.dev_roots` for relay programs (filterable by
+`--program` or `--series`) and reports each retained root with its program
+lifecycle and byte status. It writes and deletes nothing.
 
-Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
-changes the next start, not a running seat. `cancel` lets a running leg land and
-processes its landing before stopping further starts. `status` shows the last
-row reached and any command the pending evaluation is running.
+Advance the series with `oc.sh relay step --series "[ap:SERIES]"` whenever a
+stage finishes or its ring wakes the Conductor. When a stage is in flight, the
+Conductor arms one seat-addressed ring (`oc.sh ring --on M-<n>` on the active
+stage's `m1_message_id` or `back_message_id`, or `oc_relay.py`'s immediate
+ring-recording subcommand) and ends its turn — zero polling and zero sleeping.
+`seats` changes the next start, not a running seat. `cancel` lets a running leg
+land and processes its landing before stopping further starts. `status` reads
+the series snapshot plus `Room.{session,message,rings,program}` read-only and
+shows the current leg, session process state, active stage message state,
+active rings, last check, and outcome.
 
 `resume` admits a call in this order:
 
-1. The owner is stopped. After the legs are over, no orders are accepted.
-   Resume only an unfinished close, or use `--audit-deferred` for a deferred
-   pair. After `audit_partial`, resume the same auditor in place first.
+1. The series is stopped (and format 3). After the legs are over, no orders are
+   accepted. Resume only an unfinished close, or use `--audit-deferred` for a
+   deferred pair. After `audit_partial`, resume the same auditor in place first.
 2. Give `--ruling` after a stop on a landing, or with `--reopen` or
    `--acceptance-changed`. One decision covers all the stop's cause lines.
 3. The refreshed plan keeps every done and re-opened piece ID.
@@ -193,25 +195,23 @@ without consuming a leg number or cap slot.
 `--lump first` defers only a clean series. `--lump-with` requires a deferred
 first series and includes both records from its base. Completion records the
 combined verdict and a `covered_by` pointer in the first series' state;
-`status` and `wait` show that coverage without rewriting its deferral report.
+`status` and `step` show that coverage without rewriting its deferral report.
 If no second series follows, `resume --audit-deferred` runs the first series'
 own pair and supersedes its earlier report with one appended pointer line.
 The Conductor owns the placement rules; the relay adds no next-series gate.
 
 `--overlap` publishes a clean `audit_running` report before the pair. One
-`wait` consumes that return, atomically; later waits observe the final outcome.
-An unclean series gets no interim return. `--round` still builds the pre-screen
-and report, but leaves the audit to the chain's focused recheck.
+return read consumes that interim return atomically; later calls observe the
+final outcome. An unclean series gets no interim return. `--round` still builds
+the pre-screen and report, but leaves the audit to the chain's focused recheck.
 
 ## Exits and state
 
 | Exit | Meaning |
 |---|---|
-| 0 | `series_done`, or the once-only interim `audit_running` return |
-| 1 | Usage or internal error |
-| 2 | Still running at `wait --max`; re-arm |
+| 0 | `series_done`, `waiting` (ring armed; step again on wake), or the once-only interim `audit_running` return |
+| 1 | Usage, refusal (`legacy_format`, `no_active_stage`, CAS conflict), or internal error |
 | 3 | Escalation; the reason is printed first |
-| 75 | The relay's records are not migrated yet (`relay_migration_pending`): nothing was read as truth and nothing written |
 
 Escalation reasons are `crashed`, `stalled`, `blocked`, `low_confidence`,
 `stale_binding`, `check_due`, `spill_limit`, `cap_reached`, `step_up_wait`, `start_refused`,
@@ -239,31 +239,27 @@ transitive prerequisites are done or earlier in its run. A repair runs alone;
 its note names the check in `Re-opened:`. After an uncredited landing, the next
 note says `Not credited:` before the carried addenda.
 
-State is the `relay_*` rows in `engine.sqlite3` (its `relay_meta['migrated_at']` is the cutover
-gate). There is no `CORE.json`, no `CORE.lock` and no state journal any more: a short compare-and-set
-update on one series lets observers change future seats without holding a lock throughout a model
-wait, and every writer that reads a version another writer moved gets `RelayConflict`, never a
-lost update. Ownership is typed: `owner_pid`, `owner_start` and `owner_boot_id` come from
-`scripts/proc_witness.py` (`current_owner_witness()` — pid, kernel start ticks and boot id), and a
-successor asks `RelayStore.owner_is_alive` before it touches a series; a migrated legacy row with no
-`owner_boot_id` never claims a live owner, and a reused pid from before a reboot can never look
-alive. `claim_owner` / `release_owner` are the two ownership transitions.
-The record retains
-each leg's attempts, addendum, evaluations, raw F session rows and projected
-facts, pending hand-ups, the closing phase and each auditor's session, and,
-when piece checks are armed, every check record and the delegated check phase.
-A successor re-attaches with `wait`; a dead owner is continued with `resume`,
-which recovers a journaled check by its id and socket and never starts a
-replacement check for an unobserved start.
-An audit wait uses the existing seat waiter and row W: 5 is an observation gap,
-not done or an immediate crash. It has no separate audit stall deadline.
-Readers are Room's one-way projections and snapshots (`Room.relay_roots`,
-`Room.relay_status`, `Room.relay_legs`, `Room.relay_audit`, and the
-`relay_{pieces,standing_lines,handups,evaluations,piece_checks,test_runs}` readers), so the
-Switchboard's return lane and the `relay-leg-guard` plugin read the same rows: the lane routes a
-terminal stop once by `(outcome, ended)` and a dead owner once per stop generation, and the guard
-resolves a leg's `{worktree, scratch}` roots from `relay_legs` (`own_sessions_json` included,
-`scratch` nullable), failing closed when it cannot verify them.
+State is the sixteen physical `relay_*` tables (schema v2) in `engine.sqlite3`
+(no `CORE.json`, no `CORE.lock`, no state journal, no legacy cutover table, and no
+detached owner daemon). A short compare-and-set update on one series lets
+`seats` change future agents cleanly, and any writer that reads a moved version
+gets `RelayConflict`, never a lost update. Each active leg, piece check, and
+audit slot records its `attempt_num`, `m1_message_id`, and `back_message_id`,
+so crash-traced `oc.sh relay step` checks keyed Mail rows (`Room.message_by_key`)
+before starting a seat or sending a single keyed BACK steer, arms seat-addressed
+rings (`covered:<n>`) for `program:[ap:P]` via `oc_ring.ring_on`, and recovers a
+journaled check by its id and socket without ever starting a duplicate.
+The record retains each leg's attempts, addendum, evaluations, pending hand-ups,
+the closing phase and each auditor's session, and, when piece checks are armed,
+every check record and the delegated check phase.
+Readers are Room's one-way projections and snapshots (`oc.sh room relay …`:
+`Room.relay_roots`, `Room.relay_series`, `Room.relay_status`, `Room.relay_legs`,
+`Room.relay_audit`, `Room.relay_pieces`, `Room.relay_standing_lines`,
+`Room.relay_handups`, `Room.relay_evaluations`, `Room.relay_piece_checks`,
+`Room.relay_test_runs`, `Room.relay_snapshot`). The `relay-leg-guard` plugin
+resolves a leg's `{worktree, scratch}` roots from `Room.relay_roots`
+(`own_sessions_json` included, `scratch` nullable), failing closed when it
+cannot verify them.
 
 ## Forms and evidence
 

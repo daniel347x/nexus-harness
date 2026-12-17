@@ -4,8 +4,7 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§0, §5 AT-AP14, §6.4 Deletion Test, §8 T
 Exposes importable `violations(root, guard)` and per-guard `check_g01(root)`..`check_g10(root)`,
 and proves BOTH:
 1. Synthetic `tmp_path` planted-violation detection for EVERY guard `G01..G10` (clean tree -> 0
-   violations; planted violation -> >= 1 violation) PLUS explicit Tier 2 exemption proof for
-   `replay_box/kit.py` (`MAIN_AT_CUT = bc8638d9` frozen historical git-blob reader).
+   violations; planted violation -> >= 1 violation).
    All synthetic tests MUST PASS 100% even at `erd/ap-base`.
 2. Real-repository check `violations(REPO, guard) == []` for EVERY guard `G01..G10`
    (fails RED at `erd/ap-base`; passes `0` violations once Tail Packet 2 lands).
@@ -25,7 +24,6 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 
 PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"})
-EXEMPT_HISTORICAL_REPLAY = frozenset({"replay_box/kit.py"})
 
 
 def _read(path: Path) -> str:
@@ -108,7 +106,7 @@ def check_g02(root: Path) -> list[str]:
                     found.append(f"config/agents.toml [body_templates.{tname}] retains H21 interim bridge_anchor")
                 if "external_doctrine_path" in cfg:
                     found.append(f"config/agents.toml [body_templates.{tname}] retains H21 interim external_doctrine_path")
-                if tname in ("conductor", "manager", "manager_gpt", "manager_quick"):
+                if tname in ("conductor", "manager", "manager_gpt"):
                     if "path" in cfg and "prompt_profile" not in cfg:
                         found.append(f"config/agents.toml [body_templates.{tname}] retains raw path instead of prompt_profile")
 
@@ -164,7 +162,7 @@ def check_g03(root: Path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# G04: Frontmatter scrapers & live agents/agent globs (replay_box/kit.py Tier 2 exempt!)
+# G04: Frontmatter scrapers & live agents/agent globs
 # ---------------------------------------------------------------------------
 
 def _docstring_lines(tree: ast.AST | None) -> set[int]:
@@ -213,12 +211,9 @@ def check_g04(root: Path) -> list[str]:
                 found.append(f"{rel}:{lineno} retains {desc}")
 
     # Whole-repo scan for non-exempt production Python referencing live agents/agent/
-    # (replay_box/kit.py is EXPLICITLY EXEMPT as Tier 2 frozen MAIN_AT_CUT=bc8638d9 git-blob reader;
-    # oc_allocator.py keeps an optional explicit legacy-directory test parameter without defaulting to live agents/agent)
+    # (oc_allocator.py keeps an optional explicit legacy-directory test parameter without defaulting to live agents/agent)
     for p in _iter_prod_py(root):
         rel = p.relative_to(root).as_posix()
-        if rel in EXEMPT_HISTORICAL_REPLAY:
-            continue
         if rel in {t[0] for t in scraper_targets}:
             continue
         doc_lines = _docstring_lines(_parse_py(p))
@@ -566,10 +561,7 @@ def test_synthetic_planted_violation_g03(tmp_path):
     assert violations(sub2, "G03")
 
 
-def test_synthetic_planted_violation_g04_and_replay_box_exemption(tmp_path):
-    # Tier 2 exemption: replay_box/kit.py reading frozen historical git blobs MUST produce 0 violations
-    _write(tmp_path, "replay_box/kit.py", 'def build_home():\n    return _git_blob("agents/agent/foo.md")\n')
-    assert violations(tmp_path, "G04") == [], "replay_box/kit.py must be Tier-2 exempt"
+def test_synthetic_planted_violation_g04(tmp_path):
 
     sub1 = tmp_path / "scraper1"
     _write(sub1, "scripts/opencode_server.py", "def claude_code_only(path):\n    return False\n")

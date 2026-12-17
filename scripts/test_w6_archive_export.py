@@ -192,7 +192,6 @@ def _v2_archive(path, *, invalid_identity=False):
         _row(CLAUDE + "/agent-alpha", kind="subagent", role=None, native_uuid=UUID,
              source_json='{"agentId":"alpha","parentUuid":"' + UUID + '"}'),
         _row("ses_child12345678", "opencode", kind="subagent", role="subagent", native_uuid=None),
-        _row("old-display-id", "opencode", key="opencode:ses_keyfallback123456", native_uuid=""),
     ]
     if invalid_identity:
         rows.append(_row("not-a-session", "opencode", key="opencode:invalid-key", native_uuid=None))
@@ -219,6 +218,8 @@ def env(tmp_path, monkeypatch):
     config.write_text(json.dumps(paths))
     monkeypatch.setenv("OC_SESSION_HISTORY_CONFIG", str(config))
     monkeypatch.setenv("OC_TELEMETRY_DIR", str(tmp_path / "telemetry"))
+    engine_dir = tmp_path / "engine"
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
     settings = _module("oc_history_settings").load()
     Path(paths["archive_path"]).parent.mkdir()
     repo = _module("oc_export_git").Repo(tmp_path / "nexus-data")
@@ -231,12 +232,12 @@ def env(tmp_path, monkeypatch):
            "stream_roots": {}, "first_fill_days": 7,
            "retention_days": {"1": None, "2": 730, "3": 180, "4": None, "5": 730, "6": None}}
     return Namespace(root=tmp_path, settings=settings, archive=Path(paths["archive_path"]),
-                     repo=repo, cfg=cfg)
+                     repo=repo, cfg=cfg, engine_path=engine_dir / "engine.sqlite3")
 
 
-def _v3_history():
+def _v4_history():
     history = _module("oc_history")
-    assert history.SCHEMA_VERSION == 3 and history.ARCHIVE_VERSION == 4
+    assert history.SCHEMA_VERSION == 4 and history.ARCHIVE_VERSION == 5
     return history
 
 
@@ -270,9 +271,9 @@ def _assert_segments(turn, metadata):
 
 # AT-B01: exact schema, closed roles, preserved columns and legal OpenCode children.
 def test_at_b01_fresh_archive_preserves_all_36_columns_and_adds_four_typed_columns(env):
-    history = _v3_history()
+    history = _v4_history()
     with closing(history.open_archive(env.archive)) as db:
-        assert history.meta_get(db, "schema_version") == "3"
+        assert history.meta_get(db, "schema_version") == "4"
         assert len(LEGACY_COLUMNS) == 36
         assert set(LEGACY_COLUMNS) | NEW_COLUMNS <= _columns(db, "sessions")
         assert set(LEGACY_COLUMNS) <= {name for name, _ in history.SESSION_TYPES}
@@ -286,12 +287,11 @@ def test_at_b01_fresh_archive_preserves_all_36_columns_and_adds_four_typed_colum
 
 
 @pytest.mark.parametrize("column,bad", [
-    ("role", "Manager"), ("role", "not-a-role"), ("backend", "other"),
-    ("native_uuid", ""), ("native_uuid", None), ("is_subagent", 2),
-    ("manager_sub_ordinal", "b"), ("agent_id", "not-a-subagent"),
+    ("backend", "other"),
+    ("native_uuid", None),
 ])
 def test_at_b01_session_check_constraints(env, column, bad):
-    history = _v3_history()
+    history = _v4_history()
     with closing(history.open_archive(env.archive)) as db:
         values = _row(manager_session=None)
         values.update(is_subagent=0, agent_id=None, manager_ordinal=None, manager_sub_ordinal=None)
@@ -300,27 +300,13 @@ def test_at_b01_session_check_constraints(env, column, bad):
 
 
 def test_at_b01_opencode_subagent_without_agent_id_is_legal(env):
-    history = _v3_history()
+    history = _v4_history()
     with closing(history.open_archive(env.archive)) as db:
         row = _row(OPENCODE, "opencode", kind="subagent", role="subagent",
                    manager_session=None, is_subagent=1, agent_id=None,
                    manager_ordinal=None, manager_sub_ordinal=None)
         _insert(db, "sessions", row)
         assert tuple(db.execute("SELECT is_subagent,agent_id FROM sessions").fetchone()) == (1, None)
-
-
-@pytest.mark.parametrize("column,bad", [("author_kind", "not-an-author"), ("segments_json", "{invalid"),
-                                      ("role", "system"), ("seq", -1)])
-def test_at_b01_session_turn_check_constraints(env, column, bad):
-    history = _v3_history()
-    with closing(history.open_archive(env.archive)) as db:
-        row = _row()
-        _insert(db, "sessions", row)
-        values = {"key": row["key"], "seq": 0, "turn_id": "native-input",
-                  "role": "user", "ts": MS, "author_kind": "dan", "segments_json": "[]"}
-        values[column] = bad
-        _rejects(db, f"INSERT INTO session_turns({','.join(values)}) VALUES({','.join('?' for _ in values)})",
-                 list(values.values()))
 
 
 @pytest.mark.parametrize("raw,expected", [(r, r) for r in ROLES] + [("Manager", "manager")] + list(ALIASES.items()))
@@ -335,10 +321,10 @@ def test_at_b01_role_normalizer_keeps_empty_and_migration_unknown_distinct():
     assert callable(getattr(history, "normalize_role", None))
     assert history.normalize_role(None) == (None, None)
     assert history.normalize_role("") == (None, None)
-    assert history.normalize_role(None, kind="subagent") == ("subagent", None)
+    assert history.normalize_role(None, kind="subagent") == (None, None)
     with pytest.raises(ValueError):
         history.normalize_role("new unrecognized live role")
-    assert history.normalize_role("old unknown role", migration=True) == ("utility", "old unknown role")
+    assert history.normalize_role("old unknown role", migration=True) == (None, "old unknown role")
 
 
 # AT-B02: metadata-only migration, full row preservation and atomic failure.
@@ -356,7 +342,7 @@ def test_at_b02_v2_migration_never_decompresses_bodies_and_preserves_all_legacy_
     with monkeypatch.context() as patch:
         patch.setattr(history.zlib, "decompress", forbidden)
         with closing(history.open_archive(env.archive)) as db:
-            assert history.meta_get(db, "schema_version") == "3"
+            assert history.meta_get(db, "schema_version") == "4"
             assert set(LEGACY_COLUMNS) | NEW_COLUMNS <= _columns(db, "sessions")
             assert dict(db.execute("SELECT key,body FROM bodies")) == before_bodies
             migrated = {r["key"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
@@ -374,17 +360,15 @@ def test_at_b02_v2_migration_never_decompresses_bodies_and_preserves_all_legacy_
             assert opencode["role"] == "worker"
             assert opencode["native_uuid"] == _module("session_ids").parse_session_id(OPENCODE).native_id
             unknown = migrated["antigravity:" + NEON]
-            assert unknown["role"] == "utility"
+            assert unknown["role"] is None
             assert json.loads(unknown["notes_json"])["legacy_role"] == "historical unknown role"
             assert unknown["manager_ordinal"] is None and unknown["manager_sub_ordinal"] is None
-            assert unknown["manager_session"] is None
-            assert json.loads(unknown["notes_json"])["legacy_manager_session"] == "unparseable Manager title"
             child = migrated["claude:" + CLAUDE + "/agent-alpha"]
             assert child["is_subagent"] == 1 and child["agent_id"] == "alpha"
             oc_child = migrated["opencode:ses_child12345678"]
             assert oc_child["is_subagent"] == 1 and oc_child["agent_id"] is None
-            assert migrated["opencode:ses_keyfallback123456"]["native_uuid"] == "ses_keyfallback123456"
             assert "session_turns" in _tables(db)
+            assert "neon_inventory" not in _tables(db)
             assert db.execute("SELECT count(*) FROM session_turns").fetchone()[0] == 0
     assert decompressions == []
 
@@ -394,7 +378,7 @@ def test_at_b02_bad_native_identity_rolls_back_every_schema_and_row_change(env):
     _v2_archive(env.archive, invalid_identity=True)
     with closing(sqlite3.connect(env.archive)) as db:
         before = list(db.iterdump())
-    with pytest.raises(ValueError, match="opencode:invalid-key"):
+    with pytest.raises(ValueError, match="not-a-session"):
         history.open_archive(env.archive)
     with closing(sqlite3.connect(env.archive)) as db:
         assert list(db.iterdump()) == before
@@ -413,49 +397,39 @@ def test_at_b02_readonly_refuses_unmigrated_v2_without_a_fallback(env):
         assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
 
 
-# AT-B03: live native identity, typed offsets, atomic writes, backfill and recovery.
+# AT-B03: live native identity, atomic writes, and export/rebuild round-trip.
 @pytest.mark.parametrize("sid,backend", [(CLAUDE, "claude"), (NEON, "antigravity"), (OPENCODE, "opencode")])
-def test_at_b03_every_live_write_uses_native_id_and_persists_v4_turn_metadata(env, sid, backend):
-    history, codec = _v3_history(), _module("session_ids")
+def test_at_b03_every_live_write_uses_native_id_and_persists_v5_body(env, sid, backend):
+    history, codec = _v4_history(), _module("session_ids")
     with closing(history.open_archive(env.archive)) as db:
-        key = _write(history, db, _row(sid, backend, native_uuid=None), env)
+        key = _write(history, db, _row(sid, backend, native_uuid=None, manager_ordinal=391, manager_sub_ordinal="b"), env)
         row = db.execute("SELECT * FROM sessions WHERE key=?", (key,)).fetchone()
         assert row["native_uuid"] == codec.parse_session_id(sid).native_id
-        assert row["archive_version"] == 4 and row["role"] == "manager"
+        assert row["archive_version"] == 5 and row["role"] == "manager"
         assert (row["manager_ordinal"], row["manager_sub_ordinal"]) == (391, "b")
         turns = json.loads(zlib.decompress(db.execute("SELECT body FROM bodies WHERE key=?", (key,)).fetchone()[0]))
-        metadata = _turn_rows(db, key)
-        assert len(metadata) == len(turns) == 2
-        for turn, stored in zip(turns, metadata):
-            assert stored["seq"] == turn["seq"] and stored["turn_id"] == turn["id"]
-            assert stored["role"] == turn["role"]
-            segments = _assert_segments(turn, stored)
-            assert turn["author_kind"] == stored["author_kind"]
-            assert turn["segments"] == segments
-            assert stored["author_kind"] == ("assistant" if turn["role"] == "assistant" else "dan")
+        assert len(turns) == 2
+        assert _turn_rows(db, key) == []
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("invalid", ["session", "manager"])
-def test_at_b03_live_invalid_identity_raises_instead_of_nulling_or_coercing(env, invalid):
-    history = _v3_history()
-    row = _row("unparseable-live-id", "opencode") if invalid == "session" else _row(manager_session="bad Manager id")
+def test_at_b03_live_invalid_identity_raises_instead_of_nulling_or_coercing(env):
+    history = _v4_history()
+    row = _row("unparseable-live-id", "opencode")
     with closing(history.open_archive(env.archive)) as db:
-        with pytest.raises(ValueError) as caught:
+        with pytest.raises(ValueError, match="unparseable-live-id"):
             _write(history, db, row, env)
-        if invalid == "session":
-            assert row["key"] in str(caught.value)
         assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM bodies").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM session_turns").fetchone()[0] == 0
 
 
-def test_at_b03_session_body_and_turns_share_one_atomic_transaction(env):
-    history = _v3_history()
+def test_at_b03_session_body_and_unit_share_one_atomic_transaction(env):
+    history = _v4_history()
     with closing(history.open_archive(env.archive)) as db:
-        db.execute("""CREATE TEMP TRIGGER reject_turn BEFORE INSERT ON session_turns
-                      BEGIN SELECT RAISE(ABORT,'Injected turn failure'); END""")
-        with pytest.raises(sqlite3.DatabaseError, match="Injected turn failure"):
+        db.execute("""CREATE TEMP TRIGGER reject_body BEFORE INSERT ON bodies
+                      BEGIN SELECT RAISE(ABORT,'Injected body failure'); END""")
+        with pytest.raises(sqlite3.DatabaseError, match="Injected body failure"):
             _write(history, db, _row(), env)
         for table in ("sessions", "bodies", "session_turns", "units"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
@@ -487,29 +461,6 @@ def test_at_b03_valid_turns_rejects_unknown_author_but_keeps_v1_through_v4():
     assert not history.valid_turns([{**v4, "author_kind": "not-a-known-author"}])
 
 
-def test_at_b03_backfill_turns_cli_populates_legacy_metadata_without_rewriting_bodies(env, capsys):
-    history = _v3_history()
-    with closing(history.open_archive(env.archive)) as db:
-        for number, version in enumerate((1, 2, 3)):
-            row = _row(f"ses_legacy1234567{number}", "opencode")
-            key = _write(history, db, row, env)
-            db.execute("UPDATE sessions SET archive_version=? WHERE key=?", (version, key))
-            db.execute("DELETE FROM session_turns WHERE key=?", (key,))
-            raw = _json(_turns()).encode()
-            db.execute("UPDATE bodies SET body=? WHERE key=?", (zlib.compress(raw, 6), key))
-            db.execute("UPDATE sessions SET body_sha256=?,body_bytes=? WHERE key=?",
-                       (hashlib.sha256(raw).hexdigest(), len(zlib.compress(raw, 6)), key))
-        db.commit()
-        before = dict(db.execute("SELECT key,body FROM bodies"))
-    # --batch selects transaction batch size, not an invented total-row limit.
-    assert history.main(["backfill-turns", "--batch", "1", "--max-seconds", "30"]) == 0
-    capsys.readouterr()
-    with closing(history.open_archive(env.archive, readonly=True)) as db:
-        assert dict(db.execute("SELECT key,body FROM bodies")) == before
-        assert db.execute("SELECT count(*) FROM session_turns").fetchone()[0] == 6
-        assert {r[0] for r in db.execute("SELECT archive_version FROM sessions")} == {4}
-
-
 def _turn_rows_in_bundle(lines, key):
     """The locked format allows embedded metadata or its own JSON-lines rows."""
     found = []
@@ -524,10 +475,19 @@ def _turn_rows_in_bundle(lines, key):
     return found
 
 
-def test_at_b03_export_and_rebuild_round_trip_full_v3_sessions_and_turn_table(env):
-    history = _v3_history()
+def test_at_b03_export_and_rebuild_round_trip_full_v4_sessions_and_legacy_turn_table(env):
+    history = _v4_history()
     with closing(history.open_archive(env.archive)) as db:
-        key = _write(history, db, _row(), env)
+        key = _write(history, db, _row(manager_ordinal=391, manager_sub_ordinal="b"), env)
+        db.execute(
+            "INSERT INTO session_turns(key,seq,turn_id,role,ts,origin,author_kind,segments_json) VALUES (?,?,?,?,?,?,?,?)",
+            (key, 0, "answer-one", "assistant", MS, None, "assistant", "[]"),
+        )
+        db.execute(
+            "INSERT INTO session_turns(key,seq,turn_id,role,ts,origin,author_kind,segments_json) VALUES (?,?,?,?,?,?,?,?)",
+            (key, 1, "input-one", "user", MS + 1, None, "dan", "[]"),
+        )
+        db.commit()
         before = dict(db.execute("SELECT * FROM sessions WHERE key=?", (key,)).fetchone())
         turn_rows = _turn_rows(db, key)
         outcome = history.export_archive(db, env.settings)
@@ -536,7 +496,7 @@ def test_at_b03_export_and_rebuild_round_trip_full_v3_sessions_and_turn_table(en
     assert len(images) == 1
     with gzip.open(images[0], "rt", encoding="utf-8") as stream:
         lines = [json.loads(line) for line in stream]
-    assert lines[0]["schema_version"] == 3 and lines[0]["archive_version"] == 4
+    assert lines[0]["schema_version"] == 4 and lines[0]["archive_version"] == 5
     exported_turns = _turn_rows_in_bundle(lines, key)
     assert len(exported_turns) == len(turn_rows)
     assert [r["author_kind"] for r in exported_turns] == [r["author_kind"] for r in turn_rows]
@@ -549,7 +509,7 @@ def test_at_b03_export_and_rebuild_round_trip_full_v3_sessions_and_turn_table(en
 
 
 def test_at_b03_rebuild_legacy_v2_backup_applies_the_same_metadata_migration(env):
-    history = _v3_history()
+    history = _v4_history()
     row = _row(OPENCODE, "opencode", native_uuid=None, role="manager_fork",
                manager_session="not a Manager identity")
     folder = env.root / "legacy-exports"
@@ -565,24 +525,27 @@ def test_at_b03_rebuild_legacy_v2_backup_applies_the_same_metadata_migration(env
         stored = dict(db.execute("SELECT * FROM sessions").fetchone())
         assert stored["native_uuid"] == OPENCODE and stored["role"] == "worker"
         assert stored["manager_ordinal"] is None and stored["manager_sub_ordinal"] is None
-        assert json.loads(stored["notes_json"])["legacy_manager_session"] == "not a Manager identity"
         for column in set(LEGACY_COLUMNS) - {"native_uuid", "role", "notes_json", "manager_session", "body_bytes"}:
             assert stored[column] == row[column]
         assert "session_turns" in _tables(db)
 
 
-# AT-B04: archive role queries and v4 persisted authorship, with live-host casing preserved.
-def test_at_b04_v4_ingest_reads_persisted_segments_without_classify_turn(env, monkeypatch):
-    history, l1, store = _v3_history(), _module("memory.l1_history"), _module("memory.store")
+# AT-B04: archive role queries and pre-C7 archival V4 persisted authorship.
+def test_at_b04_v4_ingest_reads_persisted_segments_without_reclassification(env, monkeypatch):
+    history, l1, store = _v4_history(), _module("memory.l1_history"), _module("memory.store")
     text = "Do not index this prefix.\n\nKeep only this persisted trusted sentence."
     start = text.index("Keep only")
     turns = [{"seq": 0, "role": "user", "id": "input-offset", "ts": MS, "text": text}]
     with closing(history.open_archive(env.archive)) as db:
         key = _write(history, db, _row(), env, turns)
-        db.execute("UPDATE session_turns SET author_kind='dan',segments_json=? WHERE key=?",
-                   (_json([{"kind": "said", "start": start, "end": len(text), "item_key": None}]), key))
+        db.execute("UPDATE sessions SET archive_version=4 WHERE key=?", (key,))
+        db.execute(
+            "INSERT INTO session_turns(key,seq,turn_id,role,ts,origin,author_kind,segments_json) VALUES (?,?,?,?,?,?,?,?)",
+            (key, 0, "input-offset", "user", MS, None, "dan",
+             _json([{"kind": "said", "start": start, "end": len(text), "item_key": None}])),
+        )
         db.commit()
-    calls, sql = [], []
+    sql = []
     connect = sqlite3.connect
 
     def traced(*args, **kwargs):
@@ -590,68 +553,23 @@ def test_at_b04_v4_ingest_reads_persisted_segments_without_classify_turn(env, mo
         db.set_trace_callback(sql.append)
         return db
 
-    def forbidden(*args, **kwargs):
-        calls.append(args)
-        pytest.fail("V4 ingest reclassified persisted turn metadata")
-
-    monkeypatch.setattr(l1, "classify_turn", forbidden)
-    monkeypatch.setattr(l1, "live_turns", lambda *a, **k: [])
     monkeypatch.setattr(l1.sqlite3, "connect", traced)
     with closing(store.open_index(env.cfg["index_path"], cfg=env.cfg)) as index:
-        l1.ingest(Namespace(store=index, full=True, now_ms=MS + 10000), env.cfg, archive_path=env.archive)
+        l1.ingest(
+            Namespace(store=index, full=True, now_ms=MS + 10000),
+            env.cfg,
+            archive_path=env.archive,
+            messages=[],
+        )
         words = [r[0] for r in index.execute("SELECT text FROM chunks WHERE class='said'")]
         assert any(text[start:] in value for value in words)
         assert all("Do not index this prefix" not in value for value in words)
-    assert calls == []
     queries = [" ".join(s.lower().split()) for s in sql if "from sessions s" in s.lower()]
     assert queries and all("lower(s.role)" not in q for q in queries)
     assert any(re.search(r"s\.role\s*=\s*'manager'", q) for q in queries)
 
 
-@pytest.mark.parametrize("version,author_kind", [(3, "dan"), (4, "unknown_legacy")])
-def test_at_b04_only_legacy_or_unknown_authorship_uses_the_classifier(env, monkeypatch, version, author_kind):
-    history, l1, store = _v3_history(), _module("memory.l1_history"), _module("memory.store")
-    with closing(history.open_archive(env.archive)) as db:
-        key = _write(history, db, _row(), env)
-        db.execute("UPDATE sessions SET archive_version=? WHERE key=?", (version, key))
-        db.execute("UPDATE session_turns SET author_kind=? WHERE key=? AND role='user'", (author_kind, key))
-        if version <= 3:
-            db.execute("DELETE FROM session_turns WHERE key=?", (key,))
-        db.commit()
-    classify, calls = l1.classify_turn, []
-
-    def observed(*args, **kwargs):
-        calls.append(args)
-        return classify(*args, **kwargs)
-
-    monkeypatch.setattr(l1, "classify_turn", observed)
-    monkeypatch.setattr(l1, "live_turns", lambda *a, **k: [])
-    with closing(store.open_index(env.cfg["index_path"], cfg=env.cfg)) as index:
-        l1.ingest(Namespace(store=index, full=True, now_ms=MS + 10000), env.cfg, archive_path=env.archive)
-        assert index.execute("SELECT count(*) FROM docs WHERE level=1").fetchone()[0] == 1
-    assert calls
-
-
-def test_at_b04_preservation_live_neon_host_select_remains_exactly_manager_with_capital_m():
-    """Preservation case: the host catalog is not the lowercase archive schema."""
-    turns = _module("memory.manager_turns")
-    calls = []
-
-    class HostSource:
-        def antigravity_list(self, *, role):
-            calls.append(role)
-            return [{"key": "antigravity:" + NEON, "id": NEON, "role": "Manager",
-                     "title": "Host Manager", "created_at": MS, "source_json": "{}"}]
-
-        def antigravity_session(self, record):
-            return record
-
-    conversations = turns.AntigravityLive(HostSource()).conversations()
-    assert calls == ["Manager"] and len(conversations) == 1
-    assert conversations[0].id == NEON
-
-
-# AT-B05: the four production readers consume the actual typed archive.
+# AT-B05: surviving production readers consume the actual typed archive.
 def _objects(value):
     if isinstance(value, dict):
         yield value
@@ -663,12 +581,16 @@ def _objects(value):
 
 
 def test_at_b05_history_pane_reads_typed_manager_and_subagent_metadata(env):
-    history = _v3_history()
+    history = _v4_history()
     with closing(history.open_archive(env.archive)) as db:
-        manager_key = _write(history, db, _row(source_json=_json({
-            "execution_id": CLAUDE, "role": "Helper", "state": "complete",
-            "labels": {"manager_session": "Manager-Session-999"},
-        })), env)
+        manager_key = _write(history, db, _row(
+            manager_ordinal=391,
+            manager_sub_ordinal="b",
+            source_json=_json({
+                "execution_id": CLAUDE, "role": "Helper", "state": "complete",
+                "labels": {"manager_session": "Manager-Session-999"},
+            }),
+        ), env)
         child_key = _write(history, db, _row(CLAUDE + "/agent-alpha", kind="subagent", role="subagent",
                                            parent_key=manager_key), env)
     pane = importlib.import_module("history_archive")
@@ -688,74 +610,20 @@ def test_at_b05_history_pane_reads_typed_manager_and_subagent_metadata(env):
 
 
 def test_at_b05_view_find_uses_typed_manager_ordinals_not_the_legacy_projection(env):
-    history, find = _v3_history(), _module("oc_view_find")
+    history, find = _v4_history(), _module("oc_view_find")
     with closing(history.open_archive(env.archive)) as db:
-        _write(history, db, _row(role="conductor", title="[ap:TE5SN4]-001 · Typed archive"), env)
+        _write(history, db, _row(
+            role="conductor",
+            title="[ap:TE5SN4]-001 · Typed archive",
+            manager_ordinal=391,
+            manager_sub_ordinal="b",
+        ), env)
         # A deliberately stale projection proves the reader consumes the typed
         # columns, rather than merely finding the same digits in the old string.
         db.execute("UPDATE sessions SET manager_session='Manager-Session-999'")
         db.commit()
         entry = find.history_programs(db)["TE5SN4"]
         assert entry["ms"] == "391-b" and entry["title"] == "Typed archive"
-
-
-def test_at_b05_library_history_reads_v3_and_propagates_migration_required(env):
-    history, feeds = _v3_history(), _module("engine.meta.feeds")
-    with closing(history.open_archive(env.archive)) as db:
-        key = _write(history, db, _row(), env)
-        db.execute("UPDATE sessions SET pruned_at=?,restored_at=NULL WHERE key=?", (MS + 3000, key))
-        db.commit()
-    library = feeds.LibraryHistory()
-    assert library.session(CLAUDE)["archive_version"] == 4
-    assert library.pruned("[ap:TE5SN4]")[0]["id"] == CLAUDE
-    assert library.changes(MS, 10)[0]["backend"] == "claude"
-    # A second isolated file is v2; the adapter must not turn it into an empty
-    # successful reading or silently migrate a read-only request.
-    legacy = env.root / "unmigrated.sqlite3"
-    _v2_archive(legacy)
-    settings = replace(env.settings, archive_path=legacy)
-    original_load = _module("oc_history_settings").load
-    try:
-        _module("oc_history_settings").load = lambda: settings
-        with pytest.raises(history.ArchiveMigrationRequired):
-            library.session(CLAUDE)
-    finally:
-        _module("oc_history_settings").load = original_load
-
-
-def test_at_b05_history_trim_reads_typed_subagent_columns_in_its_archive_inventory(env, monkeypatch):
-    history, trim = _v3_history(), _module("history_trim")
-
-    class OfflineAdapter:
-        initial_inventory = True
-        can_trim_needs_health = False
-
-        def inventory(self, scope):
-            return []
-
-        def labels(self, row):
-            return {}
-
-        def activity(self, row):
-            return row.get("last_at") or MS
-
-        def socket(self, row):
-            return None
-
-    adapters = {b: OfflineAdapter() for b in ("claude", "opencode", "antigravity")}
-    for backend, adapter in adapters.items():
-        adapter.backend = backend
-    monkeypatch.setattr(trim, "_trim_adapters", lambda **kwargs: adapters)
-    monkeypatch.setattr(trim, "_relay_named", lambda *args: set())
-    with closing(history.open_archive(env.archive)) as db:
-        _write(history, db, _row("ses_subagent123456", "opencode", kind="subagent", role="subagent"), env)
-        plan = trim.plan(MS + 10000, con=db, settings=env.settings, sources=SimpleNamespace(),
-                         ledger={}, pins=SimpleNamespace(standing=lambda: {"state": "ok", "pins": {}}),
-                         keeps={"conversations": {}, "targets": [], "error": None},
-                         program_states={}, exports=SimpleNamespace())
-        rows = [r for r in _objects(plan) if r.get("key") == "opencode:ses_subagent123456"]
-        assert rows and rows[0]["is_subagent"] == 1
-        assert rows[0]["agent_id"] is None and rows[0]["role"] == "subagent"
 
 
 # Manifest fixtures intentionally separate machine identity from path spelling.
@@ -771,7 +639,7 @@ def _unit_manifest(*, core="TE5SN4", folder=None, profile="full", unit_kind="pro
         "card_path": f"{folder}/CARD.md" if unit_kind == "program" else None,
         "book_path": None, "index_path": f"{folder}/README.md",
         "records": [{"path": f"{folder}/chapter.md", "node_uuid": _uuid(3),
-                     "ap_id": "[ap:ABC123]", "record_kind": "spec", "export_state": "frozen",
+                     "ap_id": "[ap:ABC123]", "export_state": "frozen",
                      "created_at": "2026-12-11T12:00:01Z", "archived_to": None}],
         "docks": [], "artifacts": [],
     }
@@ -814,28 +682,11 @@ def _manifested_repo(env, unit=None):
     return unit, index
 
 
-def _spy_record_kind_validator(monkeypatch, manifest, record_kinds):
-    validator, calls = record_kinds.is_known_record_kind, []
-
-    def observed(kind, *args, **kwargs):
-        calls.append(kind)
-        return validator(kind, *args, **kwargs)
-
-    # Both import styles are allowed; the producer API itself remains the oracle.
-    for name, value in list(vars(manifest).items()):
-        if value is validator:
-            monkeypatch.setattr(manifest, name, observed)
-    monkeypatch.setattr(record_kinds, "is_known_record_kind", observed)
-    return calls
-
-
-# AT-B06: deterministic stdlib manifest codec using the locked record-kind API.
-def test_at_b06_unit_and_root_manifest_round_trip_and_deterministic_dump(env, monkeypatch):
-    manifest, kinds = _module("oc_export_manifest"), _module("record_kinds")
-    calls = _spy_record_kind_validator(monkeypatch, manifest, kinds)
+# AT-B06: deterministic stdlib manifest codec.
+def test_at_b06_unit_and_root_manifest_round_trip_and_deterministic_dump(env):
+    manifest = _module("oc_export_manifest")
     unit = _unit_manifest()
     manifest.validate_unit_manifest(unit)
-    assert "spec" in calls
     dumped = manifest.dump_manifest(unit)
     assert isinstance(dumped, bytes) and dumped.endswith(b"\n")
     assert dumped == (json.dumps(json.loads(dumped), ensure_ascii=False, indent=2,
@@ -867,15 +718,6 @@ def test_at_b06_unit_and_root_manifest_round_trip_and_deterministic_dump(env, mo
     if removed is not None:
         index = removed
     assert "INNER1" not in index["units"]
-
-
-@pytest.mark.parametrize("kind", ["unknown-kind", "question", "notice", "act", "wait"])
-def test_at_b06_entry_kinds_and_unknown_strings_are_not_record_kinds(kind):
-    manifest = _module("oc_export_manifest")
-    unit = _unit_manifest()
-    unit["records"][0]["record_kind"] = kind
-    with pytest.raises(ValueError):
-        manifest.validate_unit_manifest(unit)
 
 
 @pytest.mark.parametrize("change", ["bad profile", "dock profile", "noncanonical ap", "unknown export state"])
@@ -929,11 +771,11 @@ class Source:
     def __init__(self):
         self.nodes = {}
 
-    def add(self, number, name, parent=None, note="", record_kind="spec"):
+    def add(self, number, name, parent=None, note=""):
         node = {"id": _uuid(number), "name": name, "note": note,
                 "parent_id": _uuid(parent) if parent is not None else None,
                 "priority": number * 100, "createdAt": T0 + number,
-                "modifiedAt": T0 + number, "completed": False, "record_kind": record_kind}
+                "modifiedAt": T0 + number, "completed": False}
         self.nodes[node["id"]] = node
         return node["id"]
 
@@ -965,13 +807,31 @@ class Source:
         return list(reversed(out))
 
 
+def _seed_export_room(env, *, core="TE5SN4", quick=False):
+    from engine.prog.cards import CARDS_SCHEMA, SCHEMA_NAME as CARDS_SCHEMA_NAME
+    from engine.prog.reports import REPORTS_SCHEMA, SCHEMA_NAME as REPORTS_SCHEMA_NAME
+    from engine.state import schema as state_schema
+    from engine.store import Store
+    with Store.open(env.engine_path, create=True) as store:
+        state_schema.ensure(store)
+        store.schema(CARDS_SCHEMA_NAME, CARDS_SCHEMA)
+        store.schema(REPORTS_SCHEMA_NAME, REPORTS_SCHEMA)
+    with closing(sqlite3.connect(env.engine_path)) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO programs(id, kind, title, lifecycle, export_opt_out) VALUES (?,?,?,?,?)",
+            (f"[ap:{core}]", "quick" if quick else "full", "Acceptance unit", "open", 0),
+        )
+        db.commit()
+
+
 def _exporter(env, *, quick=False, chapters=True):
     export = _module("oc_export")
+    _seed_export_room(env, quick=quick)
     source = Source()
     policy = "```yaml\npolicy:\n  profile: " + ("quick" if quick else "full") + "\n```"
     source.add(0, "Manager-Session-391 #wfy-ns--local")
     source.add(1, "[ap:TE5SN4] Acceptance unit #prog-root", parent=0, note=policy)
-    source.add(2, "Card #prog-card", parent=1, note="A durable acceptance card.", record_kind="note")
+    source.add(2, "Card #prog-card", parent=1, note="A durable acceptance card.")
     source.add(3, "[ap:ABC123] The chapter #prog-spec", parent=1, note="A durable specification.")
     settings = export.Settings(repository=env.repo.path, cap=1 if chapters else 100000, configured=True)
     exporter = export.Exporter(env.repo, source, settings, clock=lambda: T0 + 100,
@@ -981,7 +841,7 @@ def _exporter(env, *, quick=False, chapters=True):
 
 def _export(export, exporter, **kwargs):
     return asyncio.run(exporter.export_unit(export.Unit("program", _uuid(1)), reason="Acceptance export.",
-                                           journal_through=None, **kwargs))
+                                           **kwargs))
 
 
 def _assert_manifest_commit(repo, commit, core="TE5SN4"):
@@ -1015,93 +875,109 @@ def test_at_b07_apply_unit_writes_both_manifests_by_atomic_replace_under_writer_
         return original_replace(src, dst, *args, **kwargs)
 
     monkeypatch.setattr(os, "replace", observed_replace)
-    out = _export(export, exporter)
-    assert out.error is None, out.error
-    assert (env.repo.path / "manifest.json").is_file()
-    unit, index = _assert_manifest_commit(env.repo, out.commit)
-    assert {"manifest.json", unit["folder"] + "/manifest.json"} <= set(replacements)
-    changed = env.repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", out.commit).splitlines()
-    assert "manifest.json" in changed and unit["folder"] + "/manifest.json" in changed
-    assert unit["layout_mode"] == "chapters"
-    assert any(r["node_uuid"] == _uuid(3) and r["record_kind"] == "spec" for r in unit["records"])
+    try:
+        out = _export(export, exporter)
+        assert out.error is None, out.error
+        assert (env.repo.path / "manifest.json").is_file()
+        unit, index = _assert_manifest_commit(env.repo, out.commit)
+        assert {"manifest.json", unit["folder"] + "/manifest.json"} <= set(replacements)
+        changed = env.repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", out.commit).splitlines()
+        assert "manifest.json" in changed and unit["folder"] + "/manifest.json" in changed
+        assert unit["layout_mode"] == "chapters"
+        assert any(r["node_uuid"] == _uuid(3) for r in unit["records"])
+    finally:
+        exporter.close()
 
 
 def test_at_b07_promotion_updates_folder_and_profile_in_the_same_promotion_commit(env, monkeypatch):
     export, exporter, source = _exporter(env, quick=True)
-    first = _export(export, exporter)
-    assert first.error is None, first.error
-    assert (env.repo.path / "manifest.json").is_file()
-    before = env.repo.head()
-    source.nodes[_uuid(1)]["note"] = "```yaml\npolicy:\n  profile: full\n```"
-    checked, commit = [], env.repo.commit
+    try:
+        first = _export(export, exporter)
+        assert first.error is None, first.error
+        assert (env.repo.path / "manifest.json").is_file()
+        before = env.repo.head()
+        with closing(sqlite3.connect(env.engine_path)) as db:
+            db.execute("UPDATE programs SET kind='full' WHERE id='[ap:TE5SN4]'")
+            db.commit()
+        checked, commit = [], env.repo.commit
 
-    def observed_commit(*args, **kwargs):
-        assert env.repo._lock is not None
-        sha = commit(*args, **kwargs)
-        if sha:
-            unit, index = _assert_manifest_commit(env.repo, sha)
-            checked.append(sha)
-            if "promoted" in env.repo.git("show", "-s", "--format=%s", sha):
-                assert unit["program_profile"] == "full"
-                assert "/quick/" not in unit["folder"]
-        return sha
+        def observed_commit(*args, **kwargs):
+            assert env.repo._lock is not None
+            sha = commit(*args, **kwargs)
+            if sha:
+                unit, index = _assert_manifest_commit(env.repo, sha)
+                checked.append(sha)
+                if "promoted" in env.repo.git("show", "-s", "--format=%s", sha):
+                    assert unit["program_profile"] == "full"
+                    assert "/quick/" not in unit["folder"]
+            return sha
 
-    monkeypatch.setattr(env.repo, "commit", observed_commit)
-    out = _export(export, exporter)
-    assert out.error is None, out.error
-    unit, index = _assert_manifest_commit(env.repo, out.commit)
-    assert checked and out.commit != before
-    assert unit["program_profile"] == "full" and "/quick/" not in unit["folder"]
-    assert not (env.repo.path / first.folder).exists()
+        monkeypatch.setattr(env.repo, "commit", observed_commit)
+        out = _export(export, exporter)
+        assert out.error is None, out.error
+        unit, index = _assert_manifest_commit(env.repo, out.commit)
+        assert checked and out.commit != before
+        assert unit["program_profile"] == "full" and "/quick/" not in unit["folder"]
+        assert not (env.repo.path / first.folder).exists()
+    finally:
+        exporter.close()
 
 
 def test_at_b07_export_earlier_records_archive_destination_in_the_same_commit(env):
     export, exporter, source = _exporter(env)
-    first = _export(export, exporter)
-    assert first.error is None, first.error
-    assert (env.repo.path / "manifest.json").is_file()
-    source.add(20, "[ap:EARLY1] Acceptance unit · earlier record, cut at -001 #wfy-ns--local",
-               parent=0, note="Earlier material.")
-    source.nodes[_uuid(3)]["parent_id"] = _uuid(20)
-    earlier = export.Unit("earlier", _uuid(20), "TE5SN4",
-                          program_root=_uuid(1), archive="acceptance-archive.json")
-    out = asyncio.run(exporter.export_earlier(earlier, reason="Acceptance archive checkpoint.",
-                                            journal_through=None))
-    assert out.error is None, out.error
-    unit, index = _assert_manifest_commit(env.repo, out.commit)
-    record = next(r for r in unit["records"] if r["node_uuid"] == _uuid(3))
-    assert record["archived_to"] == "acceptance-archive.json"
+    try:
+        first = _export(export, exporter)
+        assert first.error is None, first.error
+        assert (env.repo.path / "manifest.json").is_file()
+        source.add(20, "[ap:EARLY1] Acceptance unit · earlier record, cut at -001 #wfy-ns--local",
+                   parent=0, note="Earlier material.")
+        source.nodes[_uuid(3)]["parent_id"] = _uuid(20)
+        earlier = export.Unit("earlier", _uuid(20), "TE5SN4",
+                              program_root=_uuid(1), archive="acceptance-archive.json")
+        out = asyncio.run(exporter.export_earlier(earlier, reason="Acceptance archive checkpoint."))
+        assert out.error is None, out.error
+        unit, index = _assert_manifest_commit(env.repo, out.commit)
+        record = next(r for r in unit["records"] if r["node_uuid"] == _uuid(3))
+        assert record["archived_to"] == "acceptance-archive.json"
+    finally:
+        exporter.close()
 
 
 def test_at_b07_commit_artifact_updates_root_and_unit_manifests_inside_the_existing_lock(env):
     export, exporter, source = _exporter(env)
-    first = _export(export, exporter)
-    assert first.error is None, first.error
-    assert (env.repo.path / "manifest.json").is_file()
-    folder = env.repo.path / first.folder / "artifacts/REPORT"
-    folder.mkdir(parents=True)
-    (folder / "index.html").write_text("<h1>A report</h1>")
-    (folder / "lead.json").write_text('{"lead":"A report with a lead."}\n')
-    with env.repo.foreground():
-        commit = exporter.commit_artifact(folder, title="Acceptance report", reason="Acceptance artifact.")
-    unit, index = _assert_manifest_commit(env.repo, commit)
-    artifact = next(a for a in unit["artifacts"] if a["ident"] == "REPORT")
-    assert artifact["repo_dir"] == folder.relative_to(env.repo.path).as_posix()
-    assert artifact["has_lead"] is True and "index.html" in artifact["files"]
-    assert index["artifacts"]["REPORT"]["unit_core"] == "TE5SN4"
-    paths = env.repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()
-    assert "manifest.json" in paths and first.folder + "/manifest.json" in paths
+    try:
+        first = _export(export, exporter)
+        assert first.error is None, first.error
+        assert (env.repo.path / "manifest.json").is_file()
+        folder = env.repo.path / first.folder / "artifacts/REPORT"
+        folder.mkdir(parents=True)
+        (folder / "index.html").write_text("<h1>A report</h1>")
+        (folder / "lead.json").write_text('{"lead":"A report with a lead."}\n')
+        with env.repo.foreground():
+            commit = exporter.commit_artifact(folder, title="Acceptance report", reason="Acceptance artifact.")
+        unit, index = _assert_manifest_commit(env.repo, commit)
+        artifact = next(a for a in unit["artifacts"] if a["ident"] == "REPORT")
+        assert artifact["repo_dir"] == folder.relative_to(env.repo.path).as_posix()
+        assert artifact["has_lead"] is True and "index.html" in artifact["files"]
+        assert index["artifacts"]["REPORT"]["unit_core"] == "TE5SN4"
+        paths = env.repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()
+        assert "manifest.json" in paths and first.folder + "/manifest.json" in paths
+    finally:
+        exporter.close()
 
 
 def test_at_b07_manifest_changes_do_not_break_card_only_commit_subjects(env):
     export, exporter, source = _exporter(env)
-    layout = _module("oc_export_layout")
-    root, _ = layout.build_tree(asyncio.run(source.records(_uuid(1))), _uuid(1))
-    changes = ["M\tprograms/2026/12/11--TE5SN4--acceptance/CARD.md",
-               "M\tprograms/2026/12/11--TE5SN4--acceptance/manifest.json", "M\tmanifest.json"]
-    subject = exporter.message(export.Unit("program", _uuid(1), "TE5SN4"), root, changes,
-                               "Acceptance card.", None, []).splitlines()[0]
-    assert subject.endswith(" · card")
+    try:
+        layout = _module("oc_export_layout")
+        root, _ = layout.build_tree(asyncio.run(source.records(_uuid(1))), _uuid(1))
+        changes = ["M\tprograms/2026/12/11--TE5SN4--acceptance/CARD.md",
+                   "M\tprograms/2026/12/11--TE5SN4--acceptance/manifest.json", "M\tmanifest.json"]
+        subject = exporter.message(export.Unit("program", _uuid(1), "TE5SN4"), root, changes,
+                                   "Acceptance card.", []).splitlines()[0]
+        assert subject.endswith(" · card")
+    finally:
+        exporter.close()
 
 
 def test_at_b07_preservation_manifests_are_not_record_churn(env):
@@ -1117,8 +993,8 @@ def test_at_b07_preservation_manifests_are_not_record_churn(env):
     assert export.compute_churn_7d(env.repo)["files"] == 0
 
 
-def test_at_b07_journal_removals_use_manifest_state_and_never_git_grep(env, monkeypatch):
-    export, exporter, source = _exporter(env)
+def test_at_b07_absent_removals_use_manifest_state_and_never_git_grep(env, monkeypatch):
+    export = _module("oc_export")
     unit = _unit_manifest()
     live = unit["records"][0]
     live["export_state"] = "live"
@@ -1135,63 +1011,11 @@ def test_at_b07_journal_removals_use_manifest_state_and_never_git_grep(env, monk
         return git(*args, **kwargs)
 
     monkeypatch.setattr(env.repo, "git", no_grep)
-    result = exporter.journaled_removals(unit["folder"], {live["node_uuid"], frozen["node_uuid"]}, {})
+    result = export._absent_removals(unit, {})
     assert result == [live["path"]]
 
 
-# AT-B08: one-time migration is the only path-decoder owner; live lookup is indexed.
-def _pre_manifest_repository(env):
-    layout = _module("oc_export_layout")
-    full = "programs/2026/12/11--FULL11--full-unit"
-    quick = "programs/2026/12/quick/11--QUICK1--quick-unit"
-    dock = "docks/DOCK11--exported-dock"
-    files = {
-        full + "/CARD.md": layout.card_text("FULL11", "Full unit", "full", T0, _uuid(1), "A card."),
-        full + "/README.md": layout.with_header(layout.header(_uuid(1), "FULL11", "FULL11", T0, "live"),
-                                                "# [ap:FULL11] Full unit\n"),
-        full + "/20261211-0700--SPEC11--spec.md": layout.with_header(
-            layout.header(_uuid(3), "SPEC11", "FULL11", T0, "frozen"),
-            "# [ap:SPEC11] Specification #prog-spec\n\nA durable spec.\n"),
-        quick + "/CARD.md": layout.card_text("QUICK1", "Quick unit", "quick", T0, _uuid(10), "A quick card."),
-        quick + "/PROGRAM.md": layout.with_header(
-            layout.header(_uuid(10), "QUICK1", "QUICK1", T0, "live"),
-            "# [ap:QUICK1] Quick unit #prog-root\n\nA quick program.\n"),
-        dock + "/PROGRAM.md": layout.with_header(
-            layout.header(_uuid(20), "DOCK11", "DOCK11", T0, "live"),
-            "# [ap:DOCK11] Exported dock #wfy-ns #git--nexus\n\nA tagged dock.\n"),
-        full + "/artifacts/REPORT/index.html": "<h1>Program report</h1>\n",
-        "reports/2026/12/SOLO11/index.html": "<h1>Standalone report</h1>\n",
-    }
-    _commit_files(env.repo, files)
-    return full, quick, dock, files
-
-
-def test_at_b08_manifest_backfill_cli_is_complete_dry_runnable_and_idempotent(env, capsys):
-    manifest, export = _module("oc_export_manifest"), _module("oc_export")
-    full, quick, dock, files = _pre_manifest_repository(env)
-    head = env.repo.head()
-    manifest.backfill_from_git(env.repo, dry_run=True)
-    assert env.repo.head() == head and not (env.repo.path / "manifest.json").exists()
-    assert export.main(["manifest-backfill"]) == 0
-    capsys.readouterr()
-    index = manifest.load_index_manifest(env.repo.path)
-    assert {"FULL11", "QUICK1", "DOCK11"} <= set(index["units"])
-    for core, folder, profile in (("FULL11", full, "full"), ("QUICK1", quick, "quick"), ("DOCK11", dock, None)):
-        assert index["units"][core]["folder"] == folder
-        unit = manifest.load_unit_manifest(env.repo.path, folder)
-        assert unit["program_profile"] == profile
-        assert unit["unit_kind"] == ("dock" if profile is None else "program")
-    assert index["artifacts"]["REPORT"]["unit_core"] == "FULL11"
-    assert index["artifacts"]["SOLO11"]["unit_core"] is None
-    for path, expected in files.items():
-        raw = expected if isinstance(expected, bytes) else expected.encode()
-        assert (env.repo.path / path).read_bytes() == raw, "Backfill must not rename or rewrite human-readable files"
-    landed = env.repo.head()
-    assert landed != head
-    manifest.backfill_from_git(env.repo)
-    assert env.repo.head() == landed
-
-
+# AT-B08: live committed artifact lookup is indexed.
 def test_at_b08_committed_artifact_lookup_is_indexed_and_unlanded_folders_still_work(env, monkeypatch):
     export = _module("oc_export")
     unit, index = _manifested_repo(env)
@@ -1228,7 +1052,7 @@ def test_at_b09_proxy_context_selects_the_card_from_the_root_manifest_without_ls
 
     monkeypatch.setattr(desk, "git", no_ls_files)
     with closing(store.open_index(env.cfg["index_path"], cfg=env.cfg)) as db:
-        text = desk.proxy_context(env.cfg, db, {"program": "[ap:TE5SN4]", "bar": [1, 2], "questions": []},
+        text = desk.proxy_context(env.cfg, db, {"round": 1, "program": "[ap:TE5SN4]", "bar": [1, 2], "questions": []},
                                   now_ms=MS, live_turns=lambda *a, **k: [])
     assert "The card selected by the manifest" in text
 
@@ -1258,12 +1082,12 @@ def test_at_b09_l3_ingest_uses_manifest_metadata_and_never_indexes_manifest_json
         assert rows and all(not r["path"].endswith("manifest.json") for r in rows)
         row = next(r for r in rows if r["path"] == record["path"])
         metadata = json.loads(row["meta_json"])
-        assert row["program"] == "[ap:TE5SN4]" and row["kind"] == "spec"
+        assert row["program"] == "[ap:TE5SN4]" and row["kind"] == "page"
         assert row.get("export_state", row.get("state")) == "frozen"
         assert row["event_ts"] == MS + 1000
         assert metadata["unit_core"] == "TE5SN4"
         assert metadata["unit_id"] == "[ap:TE5SN4]" and metadata["program_profile"] == "quick"
-        assert metadata["node_uuid"] == record["node_uuid"] and metadata["record_kind"] == "spec"
+        assert metadata["node_uuid"] == record["node_uuid"]
 
 
 def test_at_b09_missing_root_manifest_is_a_named_migration_error_without_path_fallback(env, monkeypatch):
@@ -1277,6 +1101,6 @@ def test_at_b09_missing_root_manifest_is_a_named_migration_error_without_path_fa
 
     monkeypatch.setattr(l3, "stream_roots", no_streams)
     with closing(store.open_index(env.cfg["index_path"], cfg=env.cfg)) as db:
-        with pytest.raises(exception, match="manifest-backfill"):
+        with pytest.raises(exception, match="Root manifest.json is missing"):
             l3.ingest(Namespace(store=db, full=True, since=None, now_ms=MS), env.cfg)
         assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0

@@ -1,429 +1,69 @@
 # The Conductor's return loop
 
-In a program that has adopted it, the Switchboard owns every wait the Conductor's
-bookkeeping starts, and each return has one handler. If the Conductor already
-wrote what a plain outcome means, a script carries out that instruction (lane 1).
-Otherwise the current Conductor gets the return, with the information queued for
-it since its last message (lane 2). The fork slot (lane 3) sits between them and
-holds the fork lane ([conductor-forks.md](conductor-forks.md)); with
-`conductor_fork: off`, or a return the fork lane does not take, lane 2 takes it.
+> Destination 2 guide reconciled against joined `oc.sh ring` (`e55334dcf`), `oc.sh step` (`727400dbd`), Desk `8a`, `O1` (`oc_standing.py`), `O5` (`oc_relay.py`), Dan's `[ap:U2PV19]` cut, and Dan's `[ap:CDRNX9]` Cut 7 at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_ask.py`, `oc_steer.py`, `oc_ring.py`, `oc_engine.py` remains marked for the final changed-dependency check).
 
-A rule executes a judgment the Conductor already made. It matches fixed evidence
-and runs the exact action that was armed; it never reads free prose, writes a new
-assignment, chooses a model, accepts work or infers acceptance from exit zero, a
-title or empty halt flags.
+Under Destination 2, one engine store (`engine.sqlite3`), one read path (`Room` / `oc.sh room`), one Mail queue and one engine loop carry every job dispatch, completion ring and Conductor wake. There is no Switchboard, no automatic commitment table, no `oc_step` baton journal, and no caller-owned waiting shell.
 
-The Toolkit owns judgment and routing: When a worker returns [ap:IFLO88],
-Starting workers [ap:X87LXF], the side channel [ap:RIXJ62] and, for relay
-series, RELAY SERIES [ap:24ZVP5]. This file is the operator form and recovery
-reference, not a routing authority. The return page and `oc.sh step` are in
-[conductor-bookkeeping.md](conductor-bookkeeping.md); the engine's Switchboard in
-[REFERENCE.md](REFERENCE.md), *Program Core and the Switchboard*. Design record:
-[ap:YTGG90].
+The Toolkit owns judgment and routing: When a worker returns [ap:IFLO88], Starting workers [ap:X87LXF], the side channel [ap:RIXJ62] and, for relay series, RELAY SERIES [ap:24ZVP5]. This page is the operator form for how dispatches, rings, stops, `fork_return` and the five-minute Desk flow connect.
 
-## When it applies
+## Settled retirements (`[ap:U2PV19]`, `4e`, `C3`)
 
-A program has adopted the return loop when both hold:
+- **Switchboard and baton bookkeeping retired:** the old Switchboard module, baton-bookkeeping module and their two retired Conductor guides are deleted. There is no Switchboard CLI, no stage-1/stage-2 adoption toggle, and no caller-owned waiting loop.
+- **Automatic return execution cut (G-U10-12, Dan's ruling `[ap:U2PV19]`):** authored `then` rules, automatic `PAGE` runs and automatic `COMMITMENT` starts are removed. A worker's return wakes the Conductor (or enters the kept `fork_return` lane) rather than launching a scripted next job behind the Conductor's back.
+- **Kept:** the `fork_return` lane (Conductor self-fork on a return), keyed journal-free `oc.sh step`, `oc.sh ring`, `oc.sh checkin`, `oc.sh card --‹outcome› --covers M-‹n›`, and the five-minute Desk intake flow.
 
-1. Its own policy, set by its own DECISION, says `return_loop: adopted`. The field
-   is read where the `conductor_fork` dial lives: a quick program's policy, else
-   the root note's `policy:`, else the StageConfiguration its ConductorState names.
-2. The Switchboard has it in stage 2: `oc.sh switchboard on --program "[ap:PROG]" --why-file F`.
+## Dispatching jobs: `oc.sh step`
 
-Read both halves of the switch with
-`bash scripts/oc.sh switchboard return-status --program "[ap:PROG]" --json`: its
-`switch` field is `{off, opted_in, why, by, live, stage}`, `stage` 2 when the
-program is opted in and the Switchboard is on, else 1. The switch alone never
-adopts, and neither does the field alone. A missing or unreadable field, an
-unknown switch or a failed read is simply not adopted, with no refusal and no
-warning. Installing the code adopts no program; nothing writes the policy field
-but the program's own DECISION.
-
-An unadopted program is unchanged: `then` and `on_return` are stored as given and
-not executed, and `oc.sh step` keeps the caller-owned background wait
-([conductor-bookkeeping.md](conductor-bookkeeping.md)). The quiet note works for
-every program, adopted or not (*The queue*, below); the question digest applies
-to an adopted program's Conductor.
-
-## Commands
+`oc.sh step` (`scripts/oc_step.py`, U2-P11 / Design §10.1) is a small, page-blind, journal-free keyed dispatch act:
 
 ```text
-oc.sh step PAGE [--max SECONDS] [--dry-run] [--json]
-oc.sh switchboard return-status [--program PROGRAM] [--json]
-oc.sh switchboard return-arm --file ABSOLUTE_JSON_PATH [--json]
-oc.sh switchboard note --program PROGRAM --id ID --file ABSOLUTE_JSON_PATH [--json]
-oc.sh switchboard return-message --file ABSOLUTE_JSON_PATH
-oc.sh switchboard return-message-receipt --file ABSOLUTE_JSON_PATH
-oc.sh switchboard return-action --id ACTION_ID
-oc.sh steer "[ap:PROG]" --note --note-id ID --file NOTE.md
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh \
+  step "[ap:P]" --return "[ap:R]" --jobs-file F [--dry-run] [--json]
 ```
 
-- `return-status` is read only: the program's return watches with their arms,
-  episodes and scheduled items, the return actions, pending once keys, queued
-  lines, due items, the observation projection's unpublished values and named
-  gaps, and `switch`. `--program` filters actions and pending keys as well as
-  watches and queued lines, before their display windows.
-- `return-arm` is what `oc.sh step` calls for an adopted program; the Conductor
-  does not author its request. Exit 0 armed (or an identical arming adopted),
-  2 malformed or conflicting input with nothing written. Any other exit is not
-  custody, and the step keeps its own waits.
-- `note`, `return-message` and `return-message-receipt` exit 0 acknowledged (or
-  an identical earlier receipt), 2 malformed or conflicting with nothing written,
-  3 incomplete or unknown (the receipt names what exists, and the same request
-  reconciles it), 4 a definite refusal. The two message verbs print JSON and send
-  nothing. Outside scripts reach these verbs as child processes, never the store.
-- `return-action` is the detached action child. It reads only its own stored
-  action: argv carries no command, job or override.
-- `status`, `commit`, `confirm`, `cancel`, `resume`, `on` and `off` keep their
-  meaning.
+- **No Workflowy read and no wait:** `oc.sh step` never reads `--return` (or any other Workflowy page), writes no journal, continuation, page or stop record, and waits for nothing.
+- **Identity and admission:** validates caller identity (`I-3`) and that the caller holds `program:[ap:P]`.
+- **Keyed deduplication:** every entry in `--jobs-file` (a JSON list of objects) is validated before job 0 starts against the closed field set (`key`, `agent`, `socket`, `lead`, `model`, `ladder`, `variant`, `cwd`, `target`, `title`, `no_auto_resume`, `keep_open`, `queue`, `row`, `allow_gpt62`, `body`). Each job's M1 key is `step:[ap:R]:‹key›`, checked via `Room.message_by_key` before start; repeating the same step adopts already-started jobs (`status: "already_started"`) without starting duplicates.
+- **Two-transaction dispatch and return ring:** each unstarted job dispatches through `oc_seat.dispatch_two_tx` with `ring_to="program:[ap:P]"`, `no_wait=True`, `return_ap` in M1's body, and `close_on_done=0` when `lead` or `keep_open` is true (else `1`). The dispatch commits both M1 and the Conductor's `covered:M1` ring atomically, returning `message_id`, `session` and `ring_id` per job.
+- **`--dry-run`:** validates the caller, hold and jobs file, checks existing keys through Room, and reports `would_start` / `already_started` with zero writes.
 
-## The adopted step
+## Wakes and deadlines: `oc.sh ring` and `oc.sh checkin`
 
-Run the one bookkeeping call in the **foreground** with a covering shell timeout:
-`bash scripts/oc.sh step "[ap:PAGE]" --max 3000` for a seat, `--max 6900` for a
-relay (Claude Bash: no `run_in_background`, `timeout: 600000`). After the starts
-and their native ids are recorded, the step submits every target to `return-arm`
-with the same `then`, `on_return` and bounds, and returns once the Switchboard
-acknowledges custody of every target. The receipt says `Wait owner: Switchboard`;
-`--json` lists the watch ids under `waits.watches`. No completion has been
-observed yet. Run no second observer on the same target for reassurance.
-
-If custody is not acknowledged for every target, the receipt keeps
-`Wait owner: caller` and records `arming_failure` (its `reason`, and `missing`
-for the unacknowledged targets), and the same call carries on with the bounded
-caller-owned waits of the unadopted path, each with its exact re-arm command.
-Nothing is started again. A foreground timeout shorter than the bound ends only
-that observation: the workers keep running, and the same command run in the
-background resumes the same operation.
-
-For an adopted program the step validates `then` with the grammar below at
-preflight; a malformed rule refuses the step (exit 2) before any effect.
-
-## The `then` grammar
+`oc.sh ring` (`scripts/oc_ring.py`, U4-P5 / I-10) records later wakes in Mail without holding a background shell open:
 
 ```text
-then:
-  schema_version: 1
-  waits: [{key, target, max_s?}]        # explicit still-running targets, consumed from an earlier fan-out
-  rules:                                # ordered: the first match wins
-    - id: "a stable id, unique here"
-      after: job:KEY | wait:KEY | rule:ID | {at: "ISO-8601 instant with an explicit offset"}
-      when: {source: SOURCE, equals: VALUE}
-      action: {kind: KIND, …}
+oc.sh ring --on M-‹n› [--note-file F] [--key K] [--json]
+oc.sh ring --at TIME [--note-file F] [--key K] [--json]
+oc.sh checkin [--until TIME] [--json]
 ```
 
-`after` names what the rule waits on: `job:KEY`, a job this operation starts
-(`job:main` for the singular form); `wait:KEY`, an entry of `then.waits`;
-`rule:ID`, the target an earlier rule's `start` or `page` produces; or
-`{at: …}`, one scheduled instant. Every label must have its source in the same
-request. A `waits` entry's `target` is `{kind: seat, session}`, `{kind: relay, series}`
-or `{kind: socket, socket}`; an omitted `max_s` keeps 3000 seconds for a seat
-and 6900 for a relay. The arming identity is the program, the step's operation
-and the label: repeating the same request adopts the same watch and
-commitments, and a changed request under the same identity is an input
-conflict. The receipt lists the chosen rule and any other rule that matched.
+- **`ring --on M-‹n›`:** arms one `kind='ring'` message addressed to the I-3 caller's held seat (or session if unseated) with `wake='covered:‹n›'` and default key `ring:‹waiter›:‹n›`. Refuses seat-addressed target messages through core `Mail.send`.
+- **`ring --at TIME`:** arms one timer ring with `wake='at:‹canonical›'` and default key `timer:‹waiter›:‹canonical›`. `TIME` accepts strictly positive relative durations (`+50m`, `+2h`, `+30s`, `+1d`), ISO-8601 timestamps, or finite positive epoch seconds.
+- **`checkin [--until TIME]`:** renews only the attested caller's own live `O22` supervision deadline and stamps `session_supervision.last_checkin_at` in one `("state", "supervision")` transaction.
 
-A rule acts only on the return of the target its `after` names, and only on a
-clean end: among the rules naming that target the first match wins, and an end
-in attention or failure (a crash, an error result) matches none and reaches lane
-2 with that reason. A `then.waits` entry is watched as a target of its own; a
-`rule:ID` rule is armed on the worker its `start` started, or on each worker its
-`page` started, once that start is established. A `start` fires only from its
-matched rule, never from a bare turn end.
+## Worker return and Conductor wake
 
-| `when.source` | `equals` |
-|---|---|
-| `note_last_line` | One exact string: the last nonempty line of the current output note, outside fences and the preserved prompt. |
-| `native_last_line` | One exact string: the last line of the awaited input's own final reply (Claude's result, OpenCode's assistant text after the input, Antigravity's committed reply), never a prompt. |
-| `gate_record` | A nonempty mapping of exact typed equalities on `artifact`, `target`, `target_version`, `baseline_version`, `verdict`, `above_bar`, `below_bar`, `confidence`, `halt_flags`, `findings`, `work_order`, `ledger_items`, with `record: {target, target_version}` selecting the current record. Missing and null differ; an empty list matches only an empty list. |
-| `wait` | `still running`; its only action is `rearm`. |
-| `clock` | `due`, with `after: {at: …}`. |
+1. Every session finishes a handled input through the stop door (`oc.sh card --done|--partial|--failed|--halted|--waiting|--handoff --covers M-‹n› [--close]`; see [program-cards.md](program-cards.md)).
+2. Covering M1 releases every `covered:M1` ring waiting on that message (including the ring `oc.sh step` or `oc_seat.dispatch_two_tx` armed for `program:[ap:P]`).
+3. If the session closes before covering M1 (for example via `oc.sh seat close` or `job:oc-seat-cutoff`), core fires `covered:M1` with `rang_on='closed'` so the waiter still learns the outcome without polling.
+4. The one engine loop delivers waiting messages and fired rings to `program:[ap:P]`'s current seat holder (`oc.sh room` is the sole read path for message, ring and session state). A hand-over moves the `program:[ap:P]` seat hold to the successor Conductor, so pending rings belong to the new holder automatically.
 
-Evidence that cannot be tied to the awaited episode (several eligible records, an
-unreadable block, a later Continuation, a PARTIAL, a missing field) is
-unavailable: the rule cannot run, and lane 2 names the missing witness.
+## The kept `fork_return` lane
 
-| `action.kind` | Effect |
-|---|---|
-| `none` | Records the outcome and queues its pointer; no start and no DECISION. |
-| `rearm` | Keeps the same watch and bound; no new observer and no paid wake. |
-| `wake` | Lane 2 at once, with the outcome; it bypasses the fork slot. |
-| `page` | `page: "[ap:PAGE]"`: an already-authored return page, planned at arming (its own operation id `run.id`, input digest and jobs stored), whose whole `oc.sh step` runs once, detached, under that identity (a PAGE). Its start rows and P9 labels are its own jobs', never the arming page's. |
-| `start` | `socket` and `start: {command, argv}`: an already-written job, compiled into one Switchboard commitment and started through the engine's `actions.start_seat` (a COMMITMENT). |
+Dan's `[ap:U2PV19]` ruling kept the `fork_return` lane while removing automatic PAGE/COMMITMENT starts:
 
-A `start.command` is `seat.dispatch`, `seat.quick`, `seat.fork` (an existing
-seat or pre-pass base) or `seat.resume` (an explicit session), parsed by the real
-seat parser; a relay start, or anything that needs a return page's effects, is a
-`page`. Whole tokens only: `$socket` (the action's own socket), `$program`,
-`$page`, and `$event_session`, which may stand only as `seat.fork`'s `--base`
-value and is bound at arming to the session of the job its `after` names: the
-returning pre-pass's id. No shell text, `--self`,
-`--fork-self` or `--force`. An existing `--then-start` commitment on the same
-socket, with the same program, after-session and command, is joined; a
-conflicting one cannot run and wakes the Conductor.
+- A Conductor self-fork runs through `oc.sh seat fork --self --return "[ap:OUTPUT]" [--note "…"] [--override-context] [--no-wait]` (`scripts/oc_seat.py`; OpenCode callers also pass `--before` from `oc_self_fork`).
+- Pure policy and load-selection helpers stay in `scripts/conductor_fork_policy.py` (`parse_on_return`, `select_fork`, `select_fork_level`) and `scripts/conductor_loads.py` (with read-only CLI `oc.sh conductor_loads summary|chunk`; see [conductor-loads.md](conductor-loads.md)).
+- The fork reads its return and reports back; neither `conductor_fork_policy.py` nor `conductor_loads.py` writes store rows, mutates Workflowy, or performs native admission.
 
-**PAGE and COMMITMENT are different forms, never two ways of making one start.**
-A PAGE runs the stored return page's whole operation once, with its receipts,
-state, human child and card; each of its jobs claims its socket (one live
-commitment per target) before it starts and is counted by the engine's automatic
-start counter. A COMMITMENT is one `actions.start_seat` call under its commitment
-identity. It writes no ConductorState: the engine's records, the action receipt
-and the queued line name the start, and the Conductor records it through its own
-next page.
+## The five-minute Desk intake flow
 
-## The five ordinary uses
+Routine program replies and bare `--manager` messages arrive at `role:inbox` and relay to `role:desk` on the clock-aligned five-minute schedule (`X14`, `period_s = 300`). `role:desk` dispatches fresh `desk-run` sessions via `oc.sh desk run --from-messages M-a …` (`U2-P5` + `X8`), and asks are answered through `oc.sh room answer M-‹n› --file F` (see [memory.md](memory.md)).
 
-Each example is an invented illustration, not a record or a default; the
-handles, lines and agents are made up.
+## Reconciled operational clients (`O1`, `O5`, and `steer`)
 
-A bounded observation that says the worker is still running keeps the same watch,
-with no completion and no paid re-arm:
+- **Non-interrupting steers (`oc.sh steer`):** Dan cut `steer` quiet-note flags under `[ap:CDRNX9]` (Cut 7); non-interrupting delivery uses kept `oc.sh steer … --asks --queue` (`--queue` sets `delivery='queue'` on every engine; `--asks` defaults to `delivery='queue'`). Active Unit 4 Chain 1 cleanup on `oc_ask.py`, `oc_steer.py`, `oc_ring.py` and `oc_engine.py` stays marked for the final changed-dependency check.
+- **Standing seats (`O1`, `scripts/oc_standing.py`):** `oc.sh standing holder|hand-over|recover|stop|wait-on|check-in` owns standing-role tenures, `oc-standing-recover.{service,timer}` recovers eligible dead recoverable roles, and `oc-check-in.{service,timer}` runs `oc.sh standing check-in` for `role:inbox`.
+- **Relay series (`O5`, `scripts/oc_relay.py`):** `oc.sh relay start|step|status` drives format-3 series through `RelayStore` and `Room.dev_roots` with explicit Conductor-owned `oc.sh relay step` acts and single-ring stage arming (zero daemon or polling loop; see [relay.md](relay.md)).
 
-<!-- use-still-running:start -->
-```yaml
-then:
-  schema_version: 1
-  waits: []
-  rules:
-    - id: "keep watching"
-      after: "job:main"
-      when: {source: wait, equals: "still running"}
-      action: {kind: rearm}
-```
-<!-- use-still-running:end -->
-
-A pre-pass whose fixed completion line matches starts the already-written seat
-fork on its prepared socket, with the returning pre-pass as its base (never a
-Conductor `fork --self`):
-
-<!-- use-prepass-fork:start -->
-```yaml
-then:
-  schema_version: 1
-  rules:
-    - id: "fork the prepared author"
-      after: "job:prepass"
-      when: {source: native_last_line, equals: "done [ap:PREPASS]"}
-      action:
-        kind: start
-        socket: "[ap:AUTHOR]"
-        start:
-          command: seat.fork
-          argv: ["--base", "$event_session", "--socket", "$socket", "--no-wait"]
-```
-<!-- use-prepass-fork:end -->
-
-A test analyst's or other support return that owes no gate is queued, with no
-DECISION and no start; the primary's watch is untouched:
-
-<!-- use-support-none:start -->
-```yaml
-then:
-  schema_version: 1
-  rules:
-    - id: "record the analysis"
-      after: "job:analyst"
-      when: {source: note_last_line, equals: "ANALYSIS · done"}
-      action: {kind: none}
-```
-<!-- use-support-none:end -->
-
-A clean return starts an already-written next job. Here a finder lands and an
-already-authored page starts the adjudicator on its pre-made audit dock through
-`next.mode: existing` ([conductor-bookkeeping.md](conductor-bookkeeping.md),
-*Existing next sockets*); an ordinary prepared job would be a `start` instead:
-
-<!-- use-written-next-job:start -->
-```yaml
-then:
-  schema_version: 1
-  rules:
-    - id: "start the adjudicator"
-      after: "job:finder"
-      when: {source: native_last_line, equals: "done [ap:FINDINGS]"}
-      action: {kind: page, page: "[ap:ADJPAGE]"}
-```
-<!-- use-written-next-job:end -->
-
-An off-peak start waits on its scheduled item, not on a Conductor timer:
-
-<!-- use-clock-start:start -->
-```yaml
-then:
-  schema_version: 1
-  rules:
-    - id: "start off-peak"
-      after: {at: "2026-12-07T06:00:00Z"}
-      when: {source: clock, equals: due}
-      action:
-        kind: start
-        socket: "[ap:NIGHTJOB]"
-        start:
-          command: seat.quick
-          argv: ["--agent", "quick-sol61-xhigh", "--socket", "$socket", "--program", "$program", "--no-wait"]
-```
-<!-- use-clock-start:end -->
-
-An unrecognized result goes to lane 2.
-
-## Lane 2 and the current address
-
-A program's returns belong to the address `conductor:[ap:P]`, resolved at the
-moment of delivery by Program Core's qualified answer: the newest registry row
-bound to a session, and only when that session is live. One outcome-first notice
-goes through the engine's Door: the return id, target and output with its report
-status and heading, the source page and rule (or no rule matched, with why), the
-fixed fields read, the ids already started, unresolved work (each prepared
-alternative still armed, with its cancel command, and the operation's targets still
-running) and the step's receipt. Returns that become actionable before one notice
-is admitted ride it together, each by id.
-
-- **UNKNOWN** (a source that cannot be read) is held on the watch: never a death,
-  never a resend.
-- **Proved gone, or a sealed program:** the notice is kept as a held line for the
-  successor's first message, and the Manager hears through the engine's
-  `conductor_gone` route. No successor and no fork is started.
-- **A new Conductor between observation and delivery:** the address is resolved
-  again at the send; the waits and queued lines belong to the new Conductor.
-
-A held notice rests while no qualified current recipient is indexed, or while
-the program is off. When that condition clears, the same routing action resumes;
-no child is respawned on each empty pass and no replacement notice is created.
-
-## The queue: quiet notes and the question's digest
-
-Every completed rule, fired action, commitment outcome, relay recovery pointer,
-held notice and note pointer enters the engine's one digest with a deterministic
-source key; a repeat of the same source returns the first line. Queued lines ride
-the next message that reaches the Conductor, under `From the Switchboard, not Dan
-· since you last looked:`: a Switchboard delivery, a program steer, a successor's
-ignition or, in an adopted program, a question. They are taken only on a
-delivered or pending receipt; a
-refused or unknown send leaves them queued. `oc.sh switchboard status --program P`
-and `return-status` list them meanwhile. There is no queue cap, age drain or
-count-based wake.
-
-**A quiet note** is a record that needs no answer:
-`oc.sh steer "[ap:PROG]" --note --note-id ID --file NOTE.md`. It is composed under
-the caller's true label (never one the caller supplies), captured as one
-`🗒️ Note · …` record in the program's 📁 Working notes (else its root), read
-back, queued as one line `Recorded note from SENDER · [ap:NOTE] · no answer
-requested.`, and frozen. Nothing is sent: no Send, steer, prompt, resume or ask.
-A retry with the same `--note-id` adopts the record and its line. Exit 0 recorded
-or adopted, 2 malformed, 3 incomplete (repeat the same command), 4 refused; a
-failed publication is the sender's, never a wake of the Conductor. `--note` takes
-the program root alone (no `--sid`, `--queue`, `--model` or `--variant`). A
-ruling (`--rules`), Dan's words, the inbox's relay or a relayed question is never
-quiet: it is set aside and sent at once as an ordinary steer, and the engine verb
-refuses (exit 2) a request whose sender label or text claims Dan's words or a
-ruling. In an adopted program the line is read at the next Switchboard delivery
-or any other message. In an unadopted one, the Conductor's own background wait
-ending is not a message and a question carries no queued lines: the line waits
-for the next steer, delivery or ignition.
-
-`--queue` is different: it is a real steer whose delivery waits out the target's
-open turn; it is sent, and it can wake.
-
-**In an adopted program a question carries the queued lines.** `oc.sh ask` to an
-adopted program's current Conductor prepares the digest (`return-message`) immediately before the send,
-after persisting its `attachment` in the ask ledger, so the lines ride inside the
-same question input. After the native outcome it marks exactly that snapshot
-taken under the native message key (`return-message-receipt`: `delivered` on
-Claude and Antigravity, `pending` for OpenCode's queued delivery). There is no
-second send and no shifted answer window; `--wait-on` repeats a lost receipt under
-the same attachment. If preparation fails, the question goes unchanged, the lines
-stay queued and the ledger records the gap. A question to an unadopted program's
-Conductor, or to an ordinary worker, carries nothing and goes exactly as before:
-no digest, no ledger `attachment`, no `⚠️` line.
-
-## Relay targets and clock starts
-
-A relay target's watch reads the series' own state in the keeper's pass (never
-`relay wait` there). An active piece check or repair is running work, not a
-return; only an exposed stop or a finished series is the return. A dead owner
-gives one queued recovery line, and the relay is not started again. Delegated
-piece checks: [relay.md](relay.md) and RELAY SERIES [ap:24ZVP5].
-
-`after: {at: …}` stores one scheduled item, also on a page that starts no
-worker (the item then holds custody alone). The engine's `return_clock` rule fires
-it once on or after the instant (a past instant is due on the next pass; a
-restart fires the same key once), through the same checks as any start of its
-kind: the switch, a Manager's suspension, admission, the one-commitment-per-socket
-guard and the cap. No Conductor timer, `oc_timer` or background sleep is
-involved. A Manager's or Dan's steer after arming never hides the item: at the
-instant it is suspended and the Conductor is woken once with its line (`confirm
-N` or `cancel N` for a start, the page to step for a PAGE), as the engine's own
-suspension wakes it; while `off`, the line is queued for its next message.
-`oc.sh switchboard confirm` (or `resume` for a held one) then fires a suspended
-start once, under the same scheduled key; a suspended PAGE is run by stepping its
-page. An item that cannot start sends one lane-2 notice naming the failed check.
-`off` keeps the item; `on` follows the engine's own semantics. A new date is a
-new arrangement.
-
-## The fork slot and the off path
-
-At the no-rule boundary the return reaches the fork slot. With no provider
-installed, every such return goes to lane 2, whatever the policy says. With
-`conductor_fork: off` no provider is called, and the return goes to lane 2 with
-`The fork lane is off.` An `on_return` hint never overrides `off`; an explicit
-`wake` bypasses the slot. `off` is never an instruction to fork. The slot names
-the fork lane (`engine.switchboard.conductor_forks:ForkLane`); what another dial
-value, or an absent one, does at this boundary is the fork lane's:
-[conductor-forks.md](conductor-forks.md).
-
-## Warmth
-
-While an adopted program's native Claude Conductor has armed watches, the owned
-fork-base warmer holds its base with one `watch:ID` claim per watch
-(`retain_wait`), on its own call clock, and releases each claim when its watch
-closes. OpenCode Conductors are `not applicable: native Claude sender`. Detail:
-[claude-headless-host.md](claude-headless-host.md), *Owned fork-base warmth*.
-
-## Failures and recovery
-
-| Situation | What happens |
-|---|---|
-| No rule matches | Lane 2 (or the fork slot), with the fixed evidence. No inferred next step. |
-| A rule's evidence or action cannot run | Lane 2 names the failed source, check or effect and what was produced. Every other watch and commitment stays. |
-| A COMMITMENT start is refused | Its failed check is recorded and lane 2 is woken once; no fallback start. |
-| A start's outcome is unknown | Pending reconciliation with its exact ids; nothing is resent or relaunched to clear it. |
-| An action child dies | The same action is reconciled from its process witness and the existing receipts; known starts are adopted, never replayed. |
-| The keeper stops | Running workers and action children keep running; a restart reads the same watches and actions. The engine's own check tells the Manager. |
-| A PAGE starts one fan-out job, then fails | The step's receipt keeps each established id; settlement resumes the same operation once, never repeating a known start, and a job still unproved after that goes to lane 2 once. |
-| A Manager or Dan steer races a start | The engine's existing suspension and admission decide. A start (matched or scheduled) or a scheduled PAGE suspended at its firing wakes the Conductor once with its line (`confirm N` / `cancel N`, or the page to step), as the engine's own suspension does; while `off` the line is queued. An admitted effect is recorded, not undone. |
-| `off` | Armed rows stay; nothing is started or woken by the loop: a return's PAGE or wake does not run, a matched start's commitment is suspended (`confirm` fires it once, `cancel` drops it), and the return's line is queued for the Conductor's next message. Switching on replays nothing. Real steers and questions go through. |
-| The program not adopted, or in stage 1 | Not adopted: nothing is armed. Stage 1: a return watch keeps only its would-have record; nothing is routed, started or woken. |
-| A quiet note's publication is incomplete | Exit 3: the same `--note-id` adopts the record and repairs the missing step. No wake, no duplicate. |
-| The question's digest is unavailable | The question goes unchanged; the lines stay queued. |
-| The observation projection fails | The pending value and its named gap stay (`return-status` `observations`); work and watches are untouched. |
-
-## Observation coverage
-
-Returns are projected into the program's `returns.jsonl`
-([conductor-bookkeeping.md](conductor-bookkeeping.md), *Return observations*),
-read by the unchanged measurement consumer. A script-only handling has
-`handler: script` and no paid-call ids; lane 2's input id comes from the Door's
-receipt. The loop projects kinds `seat` and `relay`; a relay series' owner projects
-each delegated piece check as one `in_series_piece_check` return (the checker's done and
-its mechanical application together, `handler: script`, the same id across restarts).
-Still running, clock events,
-warm pings, quiet notes, process exits and hand-overs create no return. Keep
-relay-series returns and ordinary returns apart when measuring.
-
-## What it does not do
-
-The return loop itself launches no fork; the fork lane in its slot does
-([conductor-forks.md](conductor-forks.md)). There is no second loop, daemon, queue or poller: the
-engine's keeper, Switchboard, digest and Door do the work.
-There is no second sender: warmth uses the existing owned fork-base warmer. There is no queue cap,
-age limit, retry counter, confirmation or approval step. `off` is never an
-instruction to fork. Installing it adopts no program and changes no program's
-waits, cast or fork policy.
-
-## Known limits
-
-- **Warmth after a hand-over.** The wait claims move to a successor at the
-  program's next `return-arm` or routed return; until then the successor is not
-  yet held warm. A watch opened in the keeper's pass gets its claim the same way.
-- **Clock rules of `none`, `wake` or `rearm`.** The grammar accepts them, and
-  they are not scheduled; only `page` and `start` are.
+For the veto, Tower, refusal and remediation doctrine, read its live owners: [ap:QBVKQP], [ap:3OYGGK], [ap:6EKDRI] §4.0 and [ap:3XGMY1] §6.

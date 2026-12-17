@@ -1,21 +1,22 @@
-/* The two headers consume the account controller's ordered status reads. No network timer here. */
+/* The Claude sign-in warning and renewal surface: a stateless display over the one GET /api/claude/accounts
+   answer (account-switch.js reads it) plus the one monthly renewal press. Nothing is remembered between reads:
+   a box is recomputed from the current login rows, the recorded thresholds and the clock, so a reload never
+   changes what is shown. A signed-out, expired or unknown login shows at once; a recorded login_expires_at
+   inside Dan's configured lead shows an advance renewal box, and with no recorded expiry a recorded
+   signed_in_at older than Dan's configured reminder shows a sign-in age reminder (never an expiry claim). A
+   failed status read shows its own visible App read error, distinct from Claude login health 'unknown'. */
 'use strict';
 
 (function () {
   const RENEWAL_URL = '/api/claude/account-renewal';
   const RUNBOOK_URL = 'https://workflowy.com/#/a1b2c3d4e5f6'; // [ap:MKM0TW], including when status cannot answer.
-  const ALERT_KEY = 'pane_claude_login_alerts_v1';
-  const ANNUAL_ALERT_KEY = 'pane_claude_annual_alerts_v1';
   const DAY_MS = 24 * 60 * 60 * 1000;
-  const MONTHLY_LEAD_MS = 3 * DAY_MS;
-  const ANNUAL_FLASH_MS = 2 * DAY_MS;
-  // Dan (Manager-Session-322): "Don't pop it up the moment there's a problem. Wait five minutes." A box
-  // appears once its condition has held this long; a fresh reading of an unusable credential shows at once.
-  const GRACE_MS = 5 * 60 * 1000;
-  const URGENT = ['expiring', 'end_window', 'expired', 'signed_out'];
   const labelOK = label => typeof label === 'string' && /^[a-z0-9-]+$/.test(label);
-  const stamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
-  const utc = ms => Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 19).replace('T', ' ') + ' UTC' : 'unknown';
+  // A recorded instant in epoch milliseconds: epoch seconds, epoch milliseconds and ISO-8601 text are each the
+  // same owner-recorded fact; anything else is not a time and stays unknown.
+  const msOf = value => typeof value === 'number' && Number.isFinite(value) ? (value < 1e12 ? value * 1000 : value)
+    : typeof value === 'string' && value.trim() ? Date.parse(value) : NaN;
+  const countOf = value => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -39,64 +40,32 @@
     return node;
   }
 
-  function restoreAlerts() {
-    const result = new Map();
-    try {
-      for (const row of JSON.parse(sessionStorage.getItem(ALERT_KEY) || '[]')) {
-        if (labelOK(row?.label) && Number.isFinite(row.observed)) {
-          result.set(row.label, { label: row.label, observed: row.observed, early: row.early ?? NaN,
-            final: row.final ?? NaN });
-        }
-      }
-    } catch (_) { /* The warning still works in memory without browser storage. */ }
-    return result;
-  }
-
-  function annualEvidence(row) {
-    const { revision, minted, deadline, warnAt, observed } = row;
-    const revoked = row.revoked === true;
-    if (typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision) ||
-        ![minted, deadline, observed].every(Number.isFinite) || minted >= deadline ||
-        (!revoked && (!Number.isFinite(warnAt) || warnAt >= deadline))) return null;
-    // The stored v1 `flashing` flag latches visibility, not the current visual phase.
-    return { revision, minted, deadline, warnAt, observed, flashing: row.flashing === true, revoked,
-      warning: typeof row.warning === 'string' && row.warning.trim() ? row.warning : '' };
-  }
-
-  function restoreAnnualAlerts() {
-    const result = new Map();
-    try {
-      for (const row of JSON.parse(sessionStorage.getItem(ANNUAL_ALERT_KEY) || '[]')) {
-        const evidence = row && annualEvidence(row);
-        if (evidence && labelOK(row.label)) result.set(row.label, evidence);
-      }
-    } catch (_) { /* The warning still works in memory without browser storage. */ }
-    return result;
+  // What the login's own row recorded about its last check, in its own words, or 'not recorded'.
+  function checkedText(login) {
+    const parts = [];
+    parts.push(login && login.checked_at != null ? 'Recorded check ' + String(login.checked_at) : 'Check time not recorded');
+    if (login && typeof login.detail === 'string' && login.detail.trim()) parts.push(login.detail.trim().slice(0, 300));
+    return parts.join(' · ');
   }
 
   // @beacon[
   //   id=opc-pane@mountLoginRenewal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Paint amber monthly warnings three days before the unchanged cutoff and violet annual warnings with a daily glow and a final 48-hour flash. A fresh revoked annual reading shows a steady violet box at once, naming the monthly fallback and the setup-token command; only a newer revision clears it. Each box otherwise waits until its condition has held five minutes (a fresh reading of a signed-out or ended credential, or a past deadline, shows at once) and goes as soon as it clears. One clock and ordered reads preserve separate date and revision clearance. The private action remains bound to the named account.,
+  //   comment=Paint the Claude sign-in warnings and the private monthly renewal surface as a stateless function of the one GET /api/claude/accounts answer: signed_out/expired/unknown show at once; Ready shows an amber advance renewal box when the recorded login_expires_at is inside the recorded claude_login_warn_lead_s, or a sign-in age reminder (never an expiry claim) when no expiry is recorded and the recorded signed_in_at is older than claude_signin_reminder_days; a failed status read shows its own visible read error distinct from 'unknown'; the watch's not_recorded state pops nothing. The private action remains bound to the named account and posts one monthly renewal.,
   // ]
-  function mountLoginRenewal(root, { readJson, refresh, newId, freshnessMs, caption = label => label }) {
+  function mountLoginRenewal(root, { readJson, newId, caption = label => label, refresh }) {
     const header = document.querySelector('[data-claude-login-header]');
     if (!header) return null;
     const controls = root.querySelector('[data-account-renewal-controls]');
     const details = root.querySelector('[data-account-details]');
-    const alerts = restoreAlerts();
-    const annualAlerts = restoreAnnualAlerts();
-    let annualRead = new Set();
-    let labels = [], readings = new Map(), fresh = false, observed = -Infinity, offset = 0;
-    let clockTimer, paintKey, active = null, shown = null, stepsURL = RUNBOOK_URL;
-    let held = new Map(); // box key -> { since, shown } while that box's condition holds, on this page only
+    let shown = null, state = null, clockTimer = null, paintKey = '', active = null, stepsURL = RUNBOOK_URL;
     const warnings = element('div', 'claude-login-warnings');
     warnings.setAttribute('aria-live', 'polite');
     const panel = element('section', 'claude-renewal-panel');
     panel.setAttribute('aria-label', 'Private Claude sign-in');
     const title = element('strong');
-    const closeButton = button('Close', () => close());
+    const closeButton = button('Close', () => { void close(false, true); });
     const message = element('div');
     message.setAttribute('role', 'status');
     const authorize = link('');
@@ -118,27 +87,13 @@
     panel.append(top, message, authorize, form);
     header.append(warnings, panel);
     const renew = button('', () => fromControls('monthly'));
-    const annualStart = button('', () => fromControls('annual'));
-    const annualStatus = element('div', 'claude-annual-status');
-    controls?.append(renew, annualStart, annualStatus);
+    controls?.append(renew);
 
-    function show(label, annual) {
+    function show(label) {
       shown = labelOK(label) ? label : null;
       if (controls) {
         controls.hidden = !shown;
         renew.textContent = shown ? 'Renew sign-in · ' + caption(shown) : '';
-        annualStart.textContent = shown ? 'Set up annual token · ' + caption(shown) : '';
-        const retired = annual?.phase === 'revoked' || (annualAlerts.get(shown)?.revoked === true &&
-          annualAlerts.get(shown).revision === annual?.revision);
-        annualStatus.textContent = retired
-          ? 'Annual token revoked · New work uses this account\'s verified monthly sign-in · Re-mint with ' +
-            'oc.sh claude_accounts setup-token ' + shown + ' · Minted ' + utc(stamp(annual.minted_at)) +
-            ' · Estimated end ' + utc(stamp(annual.deadline))
-          : annual?.phase === 'stored' || annual?.phase === 'expired'
-          ? 'Annual token ' + (annual.phase === 'expired' ? 'past its estimated deadline' : 'stored locally') +
-            ' · Minted ' + utc(stamp(annual.minted_at)) + ' · Estimated end ' + utc(stamp(annual.deadline)) +
-            ' · Account and model access not verified.'
-          : annual?.phase === 'not_enrolled' ? 'No annual token stored.' : 'Annual enrollment status unknown.';
       }
     }
 
@@ -147,180 +102,119 @@
       return start(shown, mode);
     }
 
-    function acceptAnnual(label, annual, at) {
-      const row = annualEvidence({ revision: annual?.revision, minted: stamp(annual?.minted_at),
-        deadline: stamp(annual?.deadline), warnAt: stamp(annual?.warn_at), observed: at,
-        revoked: annual?.phase === 'revoked', warning: annual?.warning });
-      if (!row || !['stored', 'expired', 'revoked'].includes(annual?.phase)) return false;
-      const prior = annualAlerts.get(label);
-      if (prior) {
-        if (at < prior.observed) return false;
-        if (row.revision === prior.revision) {
-          if (row.minted !== prior.minted || row.deadline !== prior.deadline) return false;
-          row.flashing = prior.flashing;
-          // A revocation belongs to that credential, not one reading: the same revision cannot clear it.
-          row.revoked = row.revoked || prior.revoked === true;
-          row.warning = row.warning || prior.warning;
-        } else if (at <= prior.observed || row.minted <= prior.minted || row.deadline <= prior.deadline) {
-          return false;
+    // The boxes the current answer supports at `now`; a stateless recomputation, never a stored verdict.
+    function boxes(now) {
+      const out = [];
+      if (!state) return out;
+      if (state.error) {
+        out.push({ key: 'read-error', mode: 'read-error', action: false,
+          headline: 'Claude accounts · read failed',
+          dates: state.error + ' · this is the App failing to read its own account status, not a sign-in verdict.' });
+        return out;
+      }
+      const status = state.status;
+      if (!status) return out;
+      const overall = status.login_overall;
+      if (overall === 'unknown') {
+        out.push({ key: 'registry', mode: 'monthly', action: false,
+          headline: 'Claude sign-in health unknown',
+          dates: 'The login watch could not read the enrolled logins; nothing is claimed about any sign-in.' });
+        return out;
+      }
+      if (overall === 'not_recorded') return out; // before the watch's first run nothing is known, so nothing pops
+      // Any other answer (including an aggregate the server did not name) is read per login below: a recorded
+      // signed-out, expired or unknown login is never hidden by a missing aggregate.
+      const lead = countOf(status.claude_login_warn_lead_s);
+      const days = countOf(status.claude_signin_reminder_days);
+      for (const row of Array.isArray(status.accounts) ? status.accounts : []) {
+        const label = row && row.label, login = row && row.login;
+        if (!labelOK(label) || !login) continue;
+        const health = login.status;
+        if (health === 'signed_out' || health === 'expired') {
+          out.push({ key: label, label, mode: 'monthly', action: true,
+            headline: 'Claude ' + label + (health === 'signed_out' ? ' · signed out' : ' · sign-in expired'),
+            dates: checkedText(login) + ' · renew ' + caption(label) + ' to sign in again.' });
+          continue;
+        }
+        if (health === 'unknown') {
+          out.push({ key: label, label, mode: 'monthly', action: true,
+            headline: 'Claude ' + label + ' · sign-in health unknown',
+            dates: checkedText(login) + ' · the login watch did not get a usable answer for this login.' });
+          continue;
+        }
+        if (health !== 'ready') continue;
+        const expiresRaw = login.login_expires_at, expires = msOf(expiresRaw);
+        if (expiresRaw != null && lead !== null && Number.isFinite(expires) && now >= expires - lead * 1000) {
+          out.push({ key: label, label, mode: 'monthly', action: true,
+            headline: 'Claude ' + label + ' · renew sign-in ahead of expiry',
+            dates: 'Recorded login expires at ' + String(expiresRaw) + ' · renewal lead ' + lead + ' s · ' +
+              checkedText(login) });
+          continue;
+        }
+        if (expiresRaw == null && login.signed_in_at != null && days !== null) {
+          const signed = msOf(login.signed_in_at);
+          if (Number.isFinite(signed) && now >= signed + days * DAY_MS) {
+            const ageDays = Math.floor((now - signed) / DAY_MS);
+            out.push({ key: label, label, mode: 'monthly', action: true,
+              headline: 'Claude ' + label + ' · sign-in age reminder',
+              dates: 'Recorded signed_in_at ' + String(login.signed_in_at) + ' · ' + ageDays +
+                ' days ago · this is sign-in age, not an expiry date.' });
+          }
         }
       }
-      annualAlerts.set(label, row);
-      return true;
+      return out;
     }
 
-    function observe(status, reported, startedAt) {
-      labels = reported.filter(labelOK);
-      const now = status?.now, at = status?.login_observed_at;
-      const age = (now - at) * 1000 + Date.now() - startedAt;
-      fresh = status?.available === true && Number.isFinite(now) && Number.isFinite(at) &&
-        at >= observed && at <= now && age <= freshnessMs;
-      if (fresh) {
-        offset = now * 1000 - Date.now();
-        observed = at;
-        annualRead = new Set();
-        const next = new Map();
-        for (const row of Array.isArray(status.accounts) ? status.accounts : []) {
-          const label = row?.label, login = row?.login;
-          if (!labelOK(label)) continue;
-          if (acceptAnnual(label, row.annual_enrollment, at)) annualRead.add(label);
-          if (!login) continue;
-          if (login.runbook_url === RUNBOOK_URL) stepsURL = login.runbook_url;
-          const early = stamp(login.window_start_at), final = stamp(login.expires_at);
-          const state = login.state;
-          const old = alerts.get(label);
-          if (old && at > old.observed && login.verified === true && state === 'ready' &&
-              early > now * 1000 + MONTHLY_LEAD_MS && final >= early &&
-              (!Number.isFinite(old.early) || early > old.early) && (!Number.isFinite(old.final) || final > old.final)) {
-            alerts.delete(label);
-          }
-          next.set(label, { label, observed: at, early, final, state, verified: login.verified === true });
-        }
-        readings = next;
+    // The next instant one of these boxes could appear from the same answer alone, or Infinity.
+    function nextBoundary(now) {
+      if (!state || state.error || !state.status || state.status.login_overall === 'not_recorded') return Infinity;
+      const lead = countOf(state.status.claude_login_warn_lead_s);
+      const days = countOf(state.status.claude_signin_reminder_days);
+      let next = Infinity;
+      for (const row of state.status.accounts || []) {
+        const login = row && row.login;
+        if (!login || login.status !== 'ready') continue;
+        const expiresRaw = login.login_expires_at;
+        let at = Infinity;
+        if (expiresRaw != null && lead !== null) at = msOf(expiresRaw) - lead * 1000;
+        else if (expiresRaw == null && login.signed_in_at != null && days !== null) at = msOf(login.signed_in_at) + days * DAY_MS;
+        if (Number.isFinite(at) && at > now) next = Math.min(next, at);
       }
-      paintWarnings();
+      return next;
     }
 
     function paintWarnings() {
       clearTimeout(clockTimer);
-      const now = Date.now() + offset;
-      let next = Infinity;
-      for (const row of readings.values()) {
-        const old = alerts.get(row.label);
-        const warnAt = row.early - MONTHLY_LEAD_MS;
-        if (URGENT.includes(row.state) || warnAt <= now) {
-          if (!old || row.observed >= old.observed) {
-            alerts.set(row.label, { label: row.label, observed: row.observed,
-              early: Number.isFinite(row.early) ? row.early : old?.early,
-              final: Number.isFinite(row.final) ? row.final : old?.final });
-          }
-        } else if (warnAt > now) next = Math.min(next, warnAt);
-      }
-      const annualDisplay = [], annualGlow = new Map();
-      for (const [label, row] of annualAlerts) {
-        const revoked = row.revoked === true;
-        let flashing = false;
-        if (revoked) {
-          // A revoked token is a settled fact, not a date: steady and immediate until a newer revision.
-          row.flashing = false;
-          annualGlow.set(label, '0.66');
-        } else {
-          if (row.warnAt <= now) row.flashing = true;
-          if (!row.flashing) {
-            next = Math.min(next, row.warnAt);
-            continue;
-          }
-          const flashAt = row.deadline - ANNUAL_FLASH_MS;
-          flashing = now >= flashAt;
-          if (flashing) {
-            if (row.deadline > now) next = Math.min(next, row.deadline);
-          } else {
-            const day = Math.max(0, Math.floor((now - row.warnAt) / DAY_MS));
-            annualGlow.set(label, Math.min(0.78, 0.12 + day * 0.06).toFixed(2));
-            next = Math.min(next, flashAt, row.warnAt + (day + 1) * DAY_MS);
-          }
-        }
-        const unknown = !fresh || !annualRead.has(label);
-        const headline = 'Claude ' + label + (revoked ? ' · annual token revoked' :
-          unknown ? ' · annual token status unknown' :
-          now >= row.deadline ? ' · annual token past its estimated deadline' : ' · renew annual token');
-        const dates = revoked
-          ? (unknown ? 'Last known · ' : '') + (row.warning ||
-            'New work uses this account\'s verified monthly sign-in. Re-mint with ' +
-              'oc.sh claude_accounts setup-token ' + label + '. Estimated deadline ' + utc(row.deadline))
-          : (unknown ? 'Last known · ' : '') + 'Estimated deadline ' + utc(row.deadline);
-        annualDisplay.push({ label, mode: 'annual', flashing, headline, dates,
-          certain: !unknown && (revoked || now >= row.deadline) });
-      }
-      try {
-        for (const [key, rows] of [[ALERT_KEY, [...alerts.values()]], [ANNUAL_ALERT_KEY,
-          [...annualAlerts].map(([label, row]) => ({ label, ...row }))]]) {
-          if (rows.length) {
-            const saved = JSON.stringify(rows);
-            if (sessionStorage.getItem(key) !== saved) sessionStorage.setItem(key, saved);
-          } else sessionStorage.removeItem(key);
-        }
-      } catch (_) { /* Only public warning facts, and never required for the action. */ }
-
-      const display = [];
-      for (const label of new Set([...alerts.keys(), ...labels])) {
-        const alert = alerts.get(label), row = fresh ? readings.get(label) : null;
-        const unknown = !row || row.state === 'unknown' || row.state === 'ready' && !row.verified;
-        if (!alert && !unknown) continue;
-        const headline = 'Claude ' + label + (unknown ? ' · sign-in health unknown' :
-          row.state === 'signed_out' ? ' · signed out' : row.state === 'expired' ? ' · sign-in expired' : ' · renew sign-in');
-        const early = alert?.early ?? row?.early, final = alert?.final ?? row?.final;
-        const dates = Number.isFinite(early) || Number.isFinite(final) ?
-          (unknown && alert ? 'Last known · ' : '') + 'Early cutoff ' + utc(early) + ' · Final ' + utc(final) : 'Deadline unknown';
-        display.push({ label, flashing: !!alert, headline, dates,
-          certain: !unknown && (row.state === 'signed_out' || row.state === 'expired') });
-      }
-      display.push(...annualDisplay);
-      if (!fresh && !display.length && !labels.length) {
-        display.push({ headline: 'Claude sign-in health unknown', dates: 'Deadline unknown', flashing: false });
-      }
-      // Grace: a box shows once its condition (any warning for that label and credential) has held
-      // GRACE_MS without a break, and stays while it holds; one unread or late status read never shows one.
-      // A fresh reading that the credential is already signed out, ended or past its deadline shows at once.
-      const holding = new Map(), visible = [];
-      for (const { certain, ...item } of display) {
-        const key = (item.label || '') + '|' + (item.mode || 'monthly');
-        const prior = held.get(key), since = prior ? prior.since : now;
-        const show = prior?.shown || certain === true || now - since >= GRACE_MS;
-        holding.set(key, { since, shown: show });
-        if (show) visible.push(item);
-        else next = Math.min(next, since + GRACE_MS);
-      }
-      held = holding; // a condition that cleared starts its five minutes again next time
+      const now = Date.now();
+      const items = boxes(now);
+      const next = nextBoundary(now);
       if (Number.isFinite(next)) clockTimer = setTimeout(paintWarnings, Math.min(0x7fffffff, Math.max(0, Math.ceil(next - now))));
-      const key = JSON.stringify(visible);
+      const key = JSON.stringify(items.map(item => [item.key, item.headline, item.dates]));
       if (key !== paintKey) {
         paintKey = key;
-        warnings.replaceChildren(...visible.map(({ label, mode = 'monthly', flashing, headline, dates }) => {
+        warnings.replaceChildren(...items.map(item => {
           const row = element('div', 'claude-login-warning');
-          if (label) row.setAttribute('data-login-label', label);
-          row.setAttribute('data-login-mode', mode);
-          row.setAttribute('data-flashing', String(flashing));
+          if (item.label) row.setAttribute('data-login-label', item.label);
+          row.setAttribute('data-login-mode', item.mode);
+          row.setAttribute('data-flashing', 'false');
+          if (item.mode === 'read-error') row.setAttribute('data-read-error', 'true');
           const words = element('div');
-          words.append(element('strong', '', headline), element('div', 'claude-login-dates', dates));
+          words.append(element('strong', '', item.headline), element('div', 'claude-login-dates', item.dates));
           const actions = element('div', 'claude-login-actions');
-          if (label) {
-            const action = button(mode === 'annual' ? 'Renew annual token' : 'Renew ' + label, () => start(label, mode));
-            if (mode === 'annual') action.setAttribute('aria-label', 'Renew annual token for ' + label);
-            actions.append(action);
-          }
+          if (item.action && item.label) actions.append(button('Renew ' + item.label, () => start(item.label, 'monthly')));
           actions.append(link('Steps', stepsURL));
           row.append(words, actions);
           return row;
         }));
       }
-      // Daily glow changes only style, leaving the action and live-region text in place.
-      visible.forEach(({ label, mode, flashing }, i) => {
-        if (mode === 'annual' && !flashing) {
-          warnings.children[i].style.setProperty('--claude-annual-glow', annualGlow.get(label));
-        }
-      });
       paintPanel();
+    }
+
+    // The one ordered status read feeds this surface: status is the live answer (or a placeholder while a read
+    // failed), readError is the App's own read failure and never a login verdict.
+    function observe(status, readError) {
+      state = { status: status || null, error: readError ? String(readError) : null };
+      paintWarnings();
     }
 
     function paintPanel() {
@@ -332,9 +226,9 @@
       const result = await readJson(RENEWAL_URL, { method: 'POST', keepalive,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ schemaVersion: 1, backend: 'claude', account: attempt.label,
-          mode: attempt.mode, flowId: attempt.id, action, ...extras }) });
+          mode: 'monthly', flowId: attempt.id, action, ...extras }) });
       const body = result.body;
-      return result.ok && body?.flowId === attempt.id && body.label === attempt.label && body.mode === attempt.mode ? body : null;
+      return result.ok && body?.flowId === attempt.id && body.label === attempt.label && body.mode === 'monthly' ? body : null;
     }
 
     function hideInput() {
@@ -345,24 +239,33 @@
     }
 
     function release(attempt, keepalive = false) {
-      return post(attempt, 'close', {}, keepalive).catch(() => {}); // No code in close, including on page exit.
+      return post(attempt, 'close', {}, keepalive).catch(error => {
+        console.error('Claude renewal close was not confirmed', error);
+        return null;
+      });
     }
 
-    function close(keepalive = false) {
+    async function close(keepalive = false, report = false) {
       const attempt = active;
       active = null;
       hideInput();
       paintPanel();
-      if (attempt?.phase === 'starting' || attempt?.phase === 'awaiting_code') void release(attempt, keepalive);
+      if (attempt?.phase === 'starting' || attempt?.phase === 'awaiting_code') {
+        const reply = await release(attempt, keepalive);
+        if (!reply && report) {
+          message.textContent = 'The open sign-in handoff was not confirmed closed; it closes when the App restarts.';
+          paintPanel();
+        }
+      }
     }
 
     async function start(label, mode = 'monthly') {
       if (!label) return;
-      if (active?.label === label && active.mode === mode && ['starting', 'awaiting_code', 'completing'].includes(active.phase)) return;
-      close();
-      const attempt = active = { id: newId(), label, mode, phase: 'starting' };
+      if (active?.label === label && ['starting', 'awaiting_code', 'completing'].includes(active.phase)) return;
+      await close();
+      const attempt = active = { id: newId(), label, phase: 'starting' };
       const named = caption(label); // Keep the display bound to this attempt, not to a later viewing choice.
-      title.textContent = (mode === 'monthly' ? 'Renew Claude sign-in · ' : 'Set up annual Claude token · ') + named;
+      title.textContent = 'Renew Claude sign-in · ' + named;
       message.textContent = 'Opening the private authorization link…';
       paintPanel();
       panel.scrollIntoView?.({ block: 'nearest' });
@@ -371,7 +274,8 @@
       if (reply?.phase !== 'awaiting_code' || typeof reply.authorization_url !== 'string' ||
           !reply.authorization_url.startsWith('https://')) {
         attempt.phase = 'failed';
-        message.textContent = 'Could not open the sign-in link. Check the named account and try again.';
+        message.textContent = 'Could not open the sign-in link. Check the named account and try again.' +
+          (reply?.error ? ' ' + reply.error : '');
         void release(attempt);
         return;
       }
@@ -387,22 +291,17 @@
       if (attempt?.phase !== 'awaiting_code' || typeof code !== 'string' || !code.trim()) return;
       attempt.phase = 'completing';
       hideInput();
-      const annual = attempt.mode === 'annual';
-      message.textContent = annual ? 'Waiting for annual capture…' : 'Verifying the stored Max login…';
-      const pending = post(attempt, 'paste', { code }).catch(() => null);
+      message.textContent = 'Verifying the stored Max login…';
+      const pending = post(attempt, 'paste', { code }).catch(error => ({ phase: 'failed', error: String(error.message || error) }));
       code = '';
       const reply = await pending;
-      const verified = !annual && reply?.phase === 'verified' && reply.login?.verified === true;
-      const stored = annual && reply?.phase === 'stored';
-      if (verified || stored) void refresh();  // Annual metadata and monthly health remain separate.
-      else void release(attempt);  // A lost paste might have left the server waiting, even after Close.
+      const verified = reply?.phase === 'verified';
+      if (verified) void refresh?.(); // The header checks the new recorded login health on its next read.
+      else void release(attempt);  // A lost paste might have left the server waiting.
       if (active !== attempt) return;
-      attempt.phase = verified ? 'verified' : stored ? 'stored' : 'failed';
-      message.textContent = verified ? 'Stored Max login verified. The header checks whether its date moved.' : stored ?
-        'Annual token stored locally · Estimated end ' + utc(stamp(reply.deadline)) +
-          '. This did not verify the account or model access, or renew the monthly sign-in.' :
-        (annual ? 'Annual capture not confirmed.' : 'Renewal not verified.') +
-          ' Check the intended browser account and try again. The code was not resent.';
+      attempt.phase = verified ? 'verified' : 'failed';
+      message.textContent = verified ? 'Stored Max login verified. The header checks whether its date moved.' :
+        'Renewal not verified.' + (reply?.error ? ' ' + reply.error : ' Check the intended browser account and try again. The code was not resent.');
     }
 
     field.addEventListener('paste', event => {
@@ -415,7 +314,7 @@
       event.preventDefault();
       void paste(field.value);
     });
-    window.addEventListener('pagehide', () => close(true));
+    window.addEventListener('pagehide', () => { void close(true); });
     hideInput();
     paintPanel();
     return { observe, show };

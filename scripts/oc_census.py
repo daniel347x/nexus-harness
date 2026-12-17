@@ -28,6 +28,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+
+
+class SourceError(RuntimeError):
+    """Loud failure reading a census source, config pointer, or stored report."""
 
 
 HERE = Path(__file__).resolve().parent
@@ -68,12 +73,49 @@ def load_table(path=None):
 
 
 def _json(path):
+    path = Path(path)
     try:
         with open(path, encoding="utf-8") as stream:
             value = json.load(stream)
-        return value if isinstance(value, dict) else None
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise SourceError(f"json_unreadable: {path}: {error}") from None
+    if not isinstance(value, dict):
+        raise SourceError(f"json_unreadable: {path}: expected JSON object, got {type(value).__name__}")
+    return value
+
+
+def _workflowy_daemon_dir(spec, *, pointers_path=None) -> Path:
+    """Resolve the declared [nexus] state_dir path whole from config/workflowy_pointers.toml; never glob."""
+    if pointers_path is not None:
+        path = Path(pointers_path)
+    else:
+        raw_ptr = spec.get("pointers", "config/workflowy_pointers.toml")
+        cand = Path(raw_ptr)
+        path = cand if cand.is_absolute() else (HERE.parent / cand)
+    try:
+        with open(path, "rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, tomllib.TOMLDecodeError, ValueError) as error:
+        raise SourceError(f"pointers_unreadable: {path}: {error}") from None
+    if not isinstance(data, dict):
+        raise SourceError(f"pointers_unreadable: {path}: expected TOML table")
+    section_name = spec.get("section", "nexus")
+    key_name = spec.get("key", "state_dir")
+    section = data.get(section_name)
+    if not isinstance(section, dict) or key_name not in section:
+        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} missing [{section_name}].{key_name}")
+    raw_dir = section.get(key_name)
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} [{section_name}].{key_name} must be a non-empty string")
+    text = raw_dir.strip()
+    if "*" in text or glob.has_magic(text):
+        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} [{section_name}].{key_name} must not contain glob wildcards: {text!r}")
+    resolved = Path(text)
+    if not resolved.is_absolute():
+        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} [{section_name}].{key_name} must be absolute: {text!r}")
+    return resolved
 
 
 def _path(value, home):
@@ -95,10 +137,9 @@ def _under(path, root):
 def idle_io():
     """The unit is idle already; hand calls put their walks and inherited children at the same I/O priority."""
     try:
-        done = subprocess.run(["ionice", "-c", "3", "-p", str(os.getpid())], capture_output=True,
-                              text=True, timeout=5)
+        done = subprocess.run(["ionice", "-c", "3", "-p", str(os.getpid())], capture_output=True, text=True)
         return "idle" if done.returncode == 0 else "idle I/O priority could not be set"
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return "idle I/O priority is unavailable"
 
 
@@ -130,10 +171,10 @@ def _is_slow_9p(path):
 
 
 def _nexus_repo_path(spec, home):
-    """The one strict export.json predicate: default_path only when the relocation file does not exist.
+    """The one strict export.json predicate: default_path only when export.json does not exist.
 
     An existing export.json that is unreadable, malformed, non-object, or carries an empty, non-string or
-    relative repository fails closed with None instead of silently pinning the old repository.
+    relative repository raises a named SourceError instead of returning None or falling back.
     """
     settings_path = spec.get("settings_path")
     if settings_path:
@@ -143,20 +184,22 @@ def _nexus_repo_path(spec, home):
         except FileNotFoundError:
             default = spec.get("default_path")
             return _path(default, home) if default else None
-        except OSError:
-            return None
+        except (OSError, UnicodeDecodeError) as error:
+            raise SourceError(f"export_settings_unreadable: {path}: {error}") from None
         try:
             data = json.loads(raw_text)
-        except ValueError:
-            return None
+        except ValueError as error:
+            raise SourceError(f"export_settings_unreadable: {path}: {error}") from None
         if not isinstance(data, dict):
-            return None
+            raise SourceError(f"export_settings_unreadable: {path}: expected JSON object")
         repository = data.get("repository")
         if not isinstance(repository, str) or not repository.strip():
-            return None
+            raise SourceError(f"export_settings_unreadable: {path}: missing or non-string repository")
         from nexus_adapter import windows_to_wsl
         resolved = windows_to_wsl(Path(repository.strip()).expanduser())
-        return resolved if resolved.is_absolute() else None
+        if not resolved.is_absolute():
+            raise SourceError(f"export_settings_unreadable: {path}: repository path is relative: {repository!r}")
+        return resolved
     default = spec.get("default_path")
     return _path(default, home) if default else None
 
@@ -181,7 +224,7 @@ def _journal_usage():
     out = {}
     for key, argv in (("system", ["journalctl", "--disk-usage"]),
                       ("user", ["journalctl", "--user", "--disk-usage"])):
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        done = subprocess.run(argv, capture_output=True, text=True)
         if done.returncode:
             raise RuntimeError(done.stderr.strip() or f"{' '.join(argv)} exited with {done.returncode}")
         text = (done.stdout or done.stderr).strip()
@@ -376,52 +419,10 @@ def _process_reading(source, rows, home):
 
 def _vitals():
     done = subprocess.run(["/bin/bash", str(HERE / "oc.sh"), "vitals", "--since", "24h", "--json"],
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError(done.stderr.strip() or "vitals could not be read")
     return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
-
-
-def _host_health():
-    """The read-only host projection: `Room.health()["host"]` plus its close receipts; never a host RPC."""
-    import oc_meta
-    unavailable = {
-        "status": "missing",
-        "present": False,
-        "stale": True,
-        "polled_at": None,
-        "age_s": None,
-        "observer_active": False,
-        "lifecycle_active": False,
-        "forget_neon": False,
-        "antigravity_native": None,
-        "lifecycle": None,
-        "lifecycle_memory": None,
-        "lifecycle_memory_at": None,
-        "lifecycle_memory_stale": True,
-        "closes": [],
-    }
-    try:
-        with oc_meta.open_room() as room:
-            ans = room.health()
-            closes_ans = room.closes(limit=100)
-    except Exception:
-        return unavailable
-    if not isinstance(ans, dict) or ans.get("ok") is not True:
-        return unavailable
-    cov = ans.get("coverage") or {}
-    if not isinstance(cov, Mapping) or cov.get("store") != "ok":
-        return unavailable
-    data = ans.get("data") or {}
-    keeper = data.get("keeper") or {}
-    if isinstance(keeper, Mapping) and keeper.get("stale") is True:
-        return unavailable
-    host = data.get("host")
-    if not isinstance(host, dict) or host.get("present") is not True:
-        status = host.get("status", "missing") if isinstance(host, dict) else "missing"
-        return {**unavailable, "status": status}
-    closes_items = closes_ans.get("items") if isinstance(closes_ans, dict) and closes_ans.get("ok") else []
-    return {**host, "present": True, "closes": list(closes_items or ())}
 
 
 def _memory_reading(records, line):
@@ -473,7 +474,7 @@ def _loop_reading(records):
 def _unit_rows(now):
     # A wildcard show sees only loaded units. Successful inactive units may already be unloaded.
     listed = subprocess.run(["systemctl", "list-unit-files", "wsl-backup-*.service", "--no-legend", "--no-pager"],
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True)
     if listed.returncode:
         raise RuntimeError(listed.stderr.strip() or "backup unit files could not be listed")
     names = [line.split()[0] for line in listed.stdout.splitlines()
@@ -483,7 +484,7 @@ def _unit_rows(now):
     properties = ("Id,LoadState,Result,ActiveState,ExecMainStartTimestampMonotonic,"
                   "ExecMainExitTimestampMonotonic,MemoryPeak")
     done = subprocess.run(["systemctl", "show", "--property=" + properties, *names],
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError(done.stderr.strip() or "backup units could not be read")
     rows = []
@@ -509,23 +510,23 @@ def _backup_config():
 def _backup_success(config):
     """Only the existing backup truth: strict `backup-health/2` receipts/health.json, no legacy fallback.
 
-    Its tiers carry the run of each tier that last ended ok or degraded; a newer successful run clears a failed
-    unit result. A missing, corrupt, wrong-schema or legacy-schema health file contributes nothing.
+    An absent health.json returns {}; an unreadable, malformed, or wrong-schema file raises SourceError loudly.
     """
     local_root = config["local_root"] if isinstance(config, Mapping) else getattr(config, "local_root", None)
     if not local_root:
         return {}
-    health = _json(Path(local_root) / "receipts" / "health.json")
-    if not isinstance(health, dict):
+    path = Path(local_root) / "receipts" / "health.json"
+    health = _json(path)
+    if health is None:
         return {}
     if "schema" in health:
         if health["schema"] != "backup-health/2":
-            return {}
+            raise SourceError(f"json_unreadable: {path}: unsupported backup health schema {health['schema']!r}")
         if "schema_version" in health and not (
                 type(health["schema_version"]) is int and health["schema_version"] == 2):
-            return {}
+            raise SourceError(f"json_unreadable: {path}: unsupported backup health schema_version {health['schema_version']!r}")
     elif not (type(health.get("schema_version")) is int and health["schema_version"] == 2):
-        return {}
+        raise SourceError(f"json_unreadable: {path}: missing or invalid backup health schema_version")
     successes = {}
     tiers = health.get("tiers")
     for tier, info in (tiers.items() if isinstance(tiers, dict) else ()):
@@ -543,7 +544,7 @@ def map_reading(record, repo, now):
         return {"value": None, "missing": "map has no refreshed-through mark", "record": record}
 
     def git(*args):
-        done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=10)
+        done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
         if done.returncode:
             raise RuntimeError(done.stderr.strip() or "map commit range could not be read")
         return done.stdout.strip()
@@ -558,35 +559,46 @@ def map_reading(record, repo, now):
 
 def _workflowy_inventory(status_path):
     """The nightly report already owns all text sizes and derived root facts."""
-    status = _json(status_path)
-    if not status or not isinstance(status.get("report"), str):
+    status_path = Path(status_path)
+    status_rec = _json(status_path)
+    if status_rec is None:
         return None
-    report = _json(Path(status["report"]))
-    if report is None or "programs" not in report or "manager_sessions" not in report:
+    report_ref = status_rec.get("report")
+    if not isinstance(report_ref, str) or not report_ref.strip():
+        raise SourceError(f"json_unreadable: {status_path}: missing report path")
+    report_path = Path(report_ref)
+    report = _json(report_path)
+    if report is None:
         return None
+    if "programs" not in report or "manager_sessions" not in report:
+        raise SourceError(f"json_unreadable: {report_path}: missing programs or manager_sessions")
     return report
 
 
-def _workflowy_releases(folder):
-    """Release is the archive owner's existing freeze fact, not another release register.
-
-    The newest `archive-daily-receipt/1` report decides; unclear holds stay unknown, and indexed Room program
-    facts join in only where the receipt neither resolved nor held a program.
-    """
-    reports = sorted(Path(folder).glob("daily-*.json"))
+def _latest_archive_daily_receipt(folder):
+    """Read Unit 7's newest archive-daily-receipt/1 JSON via loud _json; None only when no receipt exists."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    reports = sorted(folder.glob("daily-*.json"))
     if not reports:
         return None
-    try:
-        report = json.loads(reports[-1].read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(report, dict):
+    path = reports[-1]
+    report = _json(path)
+    if report is None:
         return None
     if "schema" in report and report["schema"] != "archive-daily-receipt/1":
+        raise SourceError(f"json_unreadable: {path}: unexpected archive receipt schema {report['schema']!r}")
+    return report
+
+
+def _receipt_releases(receipt):
+    """Extract per-program release booleans from Unit 7's archive-daily-receipt/1; unclear holds stay unknown."""
+    if receipt is None:
         return None
-    result, unclear_handles = {}, set()
+    result = {}
     unclear = {"freeze_unavailable", "freeze_facts_unread", "freeze_register_malformed"}
-    rows = report.get("programs")
+    rows = receipt.get("programs")
     for row in (rows if isinstance(rows, list) else ()):
         if not isinstance(row, Mapping):
             continue
@@ -597,130 +609,169 @@ def _workflowy_releases(folder):
         facts = facts if isinstance(facts, Mapping) else {}
         kinds = {hold.get("kind") for hold in (row.get("hold_records") or ()) if isinstance(hold, Mapping)}
         if kinds & unclear:
-            unclear_handles.add(handle)
-        elif "release" in facts:
+            continue
+        if "release" in facts:
             result[handle] = bool(facts["release"])
-    # Join indexed Room program facts; a receipt row or an unclear hold always stays authoritative.
-    import oc_meta
-    try:
-        with oc_meta.open_room() as room:
-            cursor = None
-            while True:
-                kwargs = {"include_sealed": True, "limit": 500}
-                if cursor is not None:
-                    kwargs["cursor"] = cursor
-                ans = room.programs(**kwargs)
-                if not isinstance(ans, dict) or ans.get("ok") is not True:
-                    break
-                for item in ans.get("items") or ():
-                    if not isinstance(item, Mapping):
-                        continue
-                    handle = item.get("program")
-                    if not isinstance(handle, str) or not handle or handle in result or handle in unclear_handles:
-                        continue
-                    lifecycle = item.get("lifecycle")
-                    lifecycle = lifecycle if isinstance(lifecycle, Mapping) else {}
-                    for fact in ("release", "released"):
-                        if fact in lifecycle:
-                            result[handle] = bool(lifecycle[fact])
-                            break
-                        if fact in item:
-                            result[handle] = bool(item[fact])
-                            break
-                if not ans.get("has_more") or not ans.get("next_cursor"):
-                    break
-                cursor = ans["next_cursor"]
-    except Exception:
-        pass  # A census read without an engine store keeps the receipt's own facts.
     return result
 
 
-def _workflowy_statuses(inventory):
-    """Room's indexed program facts over the nightly inventory's handles; fail closed to unknown."""
-    import anchor_ids
-    import oc_meta
-    programs = inventory.get("programs") or ()
-    by_core = {}
-    try:
-        with oc_meta.open_room() as room:
-            cursor = None
-            while True:
-                kwargs = {"include_sealed": True, "limit": 500}
-                if cursor is not None:
-                    kwargs["cursor"] = cursor
-                ans = room.programs(**kwargs)
-                if not isinstance(ans, dict) or ans.get("ok") is not True:
-                    return None
-                cov = ans.get("coverage") or {}
-                if (not isinstance(cov, Mapping)
-                        or cov.get("store") != "ok"
-                        or cov.get("index") not in (None, "ok")
-                        or cov.get("workflowy") not in (None, "ok")):
-                    return None
-                for item in ans.get("items") or ():
-                    if not isinstance(item, Mapping):
-                        continue
-                    core = anchor_ids.ap_core(item.get("program"))
-                    if not core:
-                        continue
-                    lifecycle = item.get("lifecycle") if isinstance(item.get("lifecycle"), dict) else {}
-                    pause = item.get("pause") if isinstance(item.get("pause"), dict) else {}
-                    status_val = item.get("status")
-                    status_norm = status_val.strip().lower() if isinstance(status_val, str) else None
-                    by_core[core] = {
-                        "kind": item.get("kind"),
-                        "finished": status_norm in ("done", "finished"),
-                        "sealed": bool(lifecycle.get("sealed")) or status_norm == "sealed",
-                        "unknown": bool(status_norm in (None, "", "unknown", "unreadable") or pause.get("unknown")),
-                    }
-                if not ans.get("has_more") or not ans.get("next_cursor"):
-                    break
-                cursor = ans["next_cursor"]
-    except Exception:
+def _receipt_holds(receipt):
+    """Extract held programs from Unit 7's archive-daily-receipt/1 hold_records."""
+    if receipt is None:
         return None
-    result = {}
-    for row in (programs if isinstance(programs, (list, tuple)) else ()):
+    holds = {}
+    rows = receipt.get("programs")
+    for row in (rows if isinstance(rows, list) else ()):
         if not isinstance(row, Mapping):
             continue
-        core = anchor_ids.ap_core(row.get("handle"))
-        if core and core in by_core:
-            result[core] = by_core[core]
-    return result
+        handle = row.get("program")
+        if not isinstance(handle, str) or not handle:
+            continue
+        hold_records = [h for h in (row.get("hold_records") or ()) if isinstance(h, Mapping)]
+        if not hold_records and row.get("outcome") != "held":
+            continue
+        first_held = row.get("first_held")
+        if epoch(first_held) is None:
+            candidates = []
+            for rec in hold_records:
+                raw_ts = rec.get("first_held") if rec.get("first_held") is not None else rec.get("since")
+                parsed = epoch(raw_ts)
+                if parsed is not None:
+                    candidates.append((parsed, raw_ts))
+            if candidates:
+                candidates.sort(key=lambda pair: pair[0])
+                first_held = candidates[0][1]
+            else:
+                first_held = None
+        reasons = [str(rec.get("detail") or rec.get("kind")) for rec in hold_records if rec.get("detail") or rec.get("kind")]
+        if not reasons and isinstance(row.get("holds"), list):
+            reasons = [str(h) for h in row["holds"] if h]
+        holds[handle] = {
+            "first_held": first_held,
+            "why": "; ".join(reasons) if reasons else None,
+            "hold_records": [dict(rec) for rec in hold_records],
+        }
+    return holds
 
 
-def _primary_manager_stamp() -> str | None:
-    """The primary Manager's Room stamp ('NNN' or 'NNN-x'), or None; delegates to oc_common."""
-    from oc_common import primary_manager_session
-    return primary_manager_session()
+def _open_census_room(*, room=None, store=None):
+    """Return (room, owned_store_to_close) using Room.over(store) or Store.reader() via Room.open()."""
+    from engine.room import Room
+    if room is not None:
+        return room, None
+    if store is not None:
+        return Room.over(store), None
+    opened = Room.open()
+    return opened, opened.store
 
 
-def _workflowy_primary():
-    """The primary Manager's Room stamp through the shared codec, never .oc_config.json."""
-    return _primary_manager_stamp()
+def _room_program_states(*, room=None, store=None):
+    """Read core Room.programs(include_sealed=True, live=False) facts; fail loudly on store/Room error."""
+    import anchor_ids
+    reader, owned = _open_census_room(room=room, store=store)
+    by_core = {}
+    try:
+        cursor = None
+        while True:
+            kwargs = {"include_sealed": True, "limit": 500, "live": False}
+            if cursor is not None:
+                kwargs["cursor"] = cursor
+            ans = reader.programs(**kwargs)
+            if not isinstance(ans, dict) or ans.get("ok") is not True:
+                err = ans.get("error") if isinstance(ans, dict) else ans
+                raise SourceError(f"room_programs_failed: {err}")
+            for item in ans.get("items") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                core = anchor_ids.ap_core(item.get("id"))
+                if not core:
+                    continue
+                lifecycle = item.get("lifecycle")
+                kind = item.get("kind")
+                stance = item.get("stance")
+                sealed = lifecycle == "sealed"
+                unknown = lifecycle is None or kind is None
+                finished = (not sealed) and (not unknown) and (stance == "done")
+                by_core[core] = {
+                    "kind": kind,
+                    "lifecycle": lifecycle,
+                    "stance": stance,
+                    "finished": finished,
+                    "sealed": sealed,
+                    "unknown": unknown,
+                }
+            if not ans.get("has_more") or not ans.get("next_cursor"):
+                break
+            cursor = ans["next_cursor"]
+    finally:
+        if owned is not None:
+            owned.close()
+    return by_core
+
+
+def _room_primary_manager(*, room=None, store=None) -> str | None:
+    """Read the current primary Manager number via Room.seat('role:primary') -> Room.session(holder)."""
+    reader, owned = _open_census_room(room=room, store=store)
+    try:
+        ans = reader.seat("role:primary")
+        if not isinstance(ans, dict) or ans.get("ok") is not True:
+            err = ans.get("error") if isinstance(ans, dict) else ans
+            raise SourceError(f"room_seat_failed: {err}")
+        data = ans.get("data") if isinstance(ans.get("data"), Mapping) else {}
+        if data.get("status") != "held" or not data.get("holder"):
+            return None
+        holder = data["holder"]
+        seat_num = data.get("seat_number")
+        if isinstance(seat_num, int) and not isinstance(seat_num, bool):
+            return str(seat_num)
+        sess_ans = reader.session(holder, live=False)
+        if not isinstance(sess_ans, dict) or sess_ans.get("ok") is not True:
+            err = sess_ans.get("error") if isinstance(sess_ans, dict) else sess_ans
+            raise SourceError(f"room_session_failed: {err}")
+        sdata = sess_ans.get("data") if isinstance(sess_ans.get("data"), Mapping) else {}
+        snum = sdata.get("seat_number")
+        if isinstance(snum, int) and not isinstance(snum, bool):
+            return str(snum)
+        label = sdata.get("label")
+        if isinstance(label, str) and label.strip():
+            match = re.search(r"(\d+)", label)
+            if match:
+                return match.group(1)
+        return None
+    finally:
+        if owned is not None:
+            owned.close()
+
+
+_FAILED = object()
 
 
 # @beacon[
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,opc-backup,
 #   kind=ast,
-#   comment=Measure the limits table (config/census.json) at idle I/O priority: SQLite 100-byte headers (including store:neon-index with saved .db count and Room.health()['host'].antigravity_native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS through adapters.os_probes.list_processes, journalctl disk usage, owners' status records, backup units and vitals, strict backup-health/2 receipts/health.json unaccounted count (backup:unaccounted; missing/unreadable reads unknown), and store:backup-decisions. Program statuses and the primary seat read through Room.programs and Room.holder; host health and lifecycle through Room.health()['host'] and Room.closes, whose read-time staleness keeps a quiet keeper unknown instead of green. Slow 9P outside-root lines report cached weekly figures with dates instead of stalling the daily run.,
+#   comment=Measure config/census.json with zero timeouts and zero silent default swallows: SQLite 100-byte headers (store:neon-index header + saved .db count only), hardlink-deduped folder walks, declared [nexus] state_dir for store:workflowy-daemon, process RSS via adapters.os_probes, journalctl disk usage, owners' JSON status records (loud SourceError on unreadable/malformed files), backup units/health, vitals, and core Room.programs + Room.seat('role:primary') + Unit 7 archive-daily-receipt/1 facts. Every loader or config error records a named source_error on the report and affected line.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
-            walk_ceiling=WALK_ENTRY_CEILING):
-    """Measure read-only inputs and S6's program lines; latch only observed activation in the existing report."""
+            walk_ceiling=WALK_ENTRY_CEILING, room=None, store=None, pointers_path=None):
+    """Measure read-only inputs and S6's program lines; every loader/file failure records a named source_error."""
     home, proc, now = Path(home or Path.home()), Path(proc or "/proc"), time.time() if now is None else now
     previous = previous or {}
     supplied = sources is not None
     cache = dict(sources or {})
     errors = {}
 
-    def source(name, load, default):
+    def source(name, load):
         if name not in cache:
+            if supplied:
+                return None
             try:
-                cache[name] = default if supplied else load()
+                cache[name] = load()
             except Exception as error:
-                cache[name] = default
+                cache[name] = _FAILED
                 errors[name] = f"{type(error).__name__}: {error}"
+        if cache[name] is _FAILED:
+            raise SourceError(errors[name])
         return cache[name]
 
     lines = config["lines"]
@@ -728,23 +779,39 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     class_paths = {line["id"]: _paths(line, home) for line in lines}
     class_excludes = {line["id"]: _paths(line, home, "exclude") for line in lines}
     nexus_paths = {}
+    nexus_errors = {}
+    daemon_paths = {}
+    daemon_errors = {}
     for line in lines:
         spec = line.get("source") or {}
+        spec_type = spec.get("type")
         if line["kind"] == "sqlite":
             class_paths[line["id"]] += [Path(str(path) + suffix) for path in class_paths[line["id"]]
                                         for suffix in ("-wal", "-shm")]
-        elif spec.get("type") == "nexus_data":
-            repo_path = _nexus_repo_path(spec, home)
-            nexus_paths[line["id"]] = repo_path
-            if repo_path is not None:
-                class_paths[line["id"]] = [repo_path]
+        elif spec_type == "nexus_data":
+            try:
+                repo_path = _nexus_repo_path(spec, home)
+                nexus_paths[line["id"]] = repo_path
+                if repo_path is not None:
+                    class_paths[line["id"]] = [repo_path]
+            except SourceError as error:
+                nexus_errors[line["id"]] = str(error)
+                errors[line["id"]] = str(error)
+        elif spec_type == "workflowy_daemon_dir":
+            try:
+                dpath = _workflowy_daemon_dir(spec, pointers_path=pointers_path)
+                daemon_paths[line["id"]] = dpath
+                class_paths[line["id"]] = [dpath]
+            except SourceError as error:
+                daemon_errors[line["id"]] = str(error)
+                errors[line["id"]] = str(error)
     targets = []
     path_ceilings = {}
     for line in lines:
         if line["kind"] != "tree":
             continue
         spec_type = (line.get("source") or {}).get("type")
-        if spec_type == "weekly_tree":
+        if spec_type in {"weekly_tree", "workflowy_daemon_dir"}:
             continue
         line_ceiling = line.get("ceiling")
         has_custom_ceiling = isinstance(line_ceiling, int) and not isinstance(line_ceiling, bool) and line_ceiling > 0
@@ -763,47 +830,19 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     trees = _Trees(roots, targets, walk_ceiling=walk_ceiling, path_ceilings=path_ceilings)
     activations = dict(previous.get("activations") or {})
     activations.update(cache.get("activations") or {})
-    activation_names = {(line.get("judged_from") or {}).get("activation") for line in lines
-                        if isinstance(line.get("judged_from"), dict)}
-    if "N1" in activation_names or any(
-            (line.get("source") or {}).get("type") in {"lifecycle", "vitals_loop", "neon_index"} for line in lines):
-        health = source("health", _host_health, {})
-        health = health if isinstance(health, Mapping) else {}
-        if "present" in health:
-            # The Room host projection: stale, error or missing host facts activate nothing at all.
-            if health.get("present") is True:
-                if health.get("observer_active") is True:
-                    activations.setdefault("H1", stamp(now))
-                if health.get("lifecycle_active") is True:
-                    activations.setdefault("H2", stamp(now))
-                if health.get("forget_neon") is True:
-                    activations.setdefault("N1", stamp(now))
-        else:
-            # Explicit caller-supplied fixtures keep the direct host payload shape (no "present" key).
-            antigravity = health.get("antigravity")
-            if isinstance(antigravity, dict) and isinstance(antigravity.get("observer"), dict):
-                activations.setdefault("H1", stamp(now))
-            if isinstance(health.get("lifecycle"), dict):
-                activations.setdefault("H2", stamp(now))
-            if "forget_neon" in (health.get("implemented") or []):
-                activations.setdefault("N1", stamp(now))
-    if "S3" in activation_names:
-        published = source("opencode_config", lambda: _json(HERE.parent / "config/opencode.json"), {})
-        if isinstance(published, dict) and published.get("snapshots") is False:
-            snapshot = home / ".local/share/opencode/snapshot"
-            try:
-                snapshot.lstat()
-            except FileNotFoundError:
-                activations.setdefault("S3", stamp(now))
-            except OSError as error:
-                errors["S3"] = f"{type(error).__name__}: {error}"
     # A path is a status source, not a second registry. The first observed activation stays in the reports.
     records = {}
+    record_errors = {}
     for line in lines:
         spec = line.get("source") or {}
         spec_type = spec.get("type")
-        if spec.get("path") and spec_type in {"daily_record", "runtime_prune", "map", "workflowy", "nexus_write", "nexus_view"}:
-            record = _json(_path(spec["path"], home))
+        if spec.get("path") and spec_type in {"daily_record", "map", "workflowy", "nexus_write", "nexus_view"}:
+            try:
+                record = _json(_path(spec["path"], home))
+            except SourceError as error:
+                record_errors[line["id"]] = str(error)
+                errors[line["id"]] = str(error)
+                continue
             records[line["id"]] = record
             if record and epoch(record.get("at")) is not None:
                 if spec_type in {"nexus_write", "nexus_view"}:
@@ -823,6 +862,8 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
         kind = spec.get("type")
         try:
             paths = _paths(line, home)
+            if line["id"] in record_errors:
+                raise SourceError(record_errors[line["id"]])
             if kind == "weekly_table":
                 weekly = (previous.get("weekly") or {}).get(line["id"])
                 reading.update(weekly or {"value": None, "missing": "no weekly backup table reading yet"})
@@ -833,6 +874,18 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                     reading["weekly_measured_at"] = weekly.get("measured_at")
                 else:
                     reading.update(value=None, paths=[str(p) for p in paths],
+                                   missing="no weekly outside-root reading yet")
+            elif kind == "workflowy_daemon_dir":
+                if line["id"] in daemon_errors:
+                    raise SourceError(daemon_errors[line["id"]])
+                dpath = daemon_paths[line["id"]]
+                weekly = (previous.get("weekly") or {}).get(line["id"])
+                if weekly:
+                    reading.update(weekly)
+                    reading["weekly_measured_at"] = weekly.get("measured_at")
+                    reading.setdefault("paths", [str(dpath)])
+                else:
+                    reading.update(value=None, paths=[str(dpath)],
                                    missing="no weekly outside-root reading yet")
             elif kind == "hybrid_tree":
                 excludes = _paths(line, home, "exclude")
@@ -864,6 +917,8 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 else:
                     reading["weekly_missing"] = "no weekly E: worktrees reading yet"
             elif kind == "nexus_data":
+                if line["id"] in nexus_errors:
+                    raise SourceError(nexus_errors[line["id"]])
                 repo_path = nexus_paths.get(line["id"])
                 status_record = _json(_path(spec["status_path"], home)) if spec.get("status_path") else None
                 if status_record and "churn_7d" in status_record:
@@ -906,21 +961,14 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
             elif kind == "neon_index":
                 if spec.get("conversations_path"):
                     reading["saved_conversations"] = _saved_conversations(_path(spec["conversations_path"], home))
-                health = source("health", _host_health, {})
-                health = health if isinstance(health, Mapping) else {}
-                if "present" in health:
-                    native = health.get("antigravity_native") if health.get("present") is True else None
-                else:
-                    antigravity = health.get("antigravity")
-                    native = antigravity.get("native") if isinstance(antigravity, dict) else None
-                if isinstance(native, dict):
-                    reading["native"] = native
                 reading.update(sqlite_header(paths[0]))
                 reading["paths"] = [str(p) for p in paths]
             elif kind == "journal_usage":
-                reading.update(source("journal_usage", _journal_usage, {}))
+                jdata = source("journal_usage", _journal_usage)
+                if isinstance(jdata, Mapping):
+                    reading.update(jdata)
                 if reading.get("value") is None:
-                    reading["missing"] = errors.get("journal_usage", "journal disk usage is unavailable")
+                    reading["missing"] = "journal disk usage is unavailable"
             elif kind == "daily_record":
                 record = records.get(line["id"])
                 reading.update(value=epoch((record or {}).get("at")), record=record,
@@ -928,23 +976,20 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 if record is None:
                     reading["missing"] = "owner has not published its status record"
             elif kind == "runtime_prune":
-                record = records.get(line["id"])
-                reading.update(value=epoch((record or {}).get("at")), record=record,
-                               rule={**(record or {}), "daily": True})
-                if record is None:
-                    reading["missing"] = "owner has not published its status record"
+                record = cache.get("runtime_prune")
+                if not isinstance(record, Mapping):
+                    reading.update(value=None, record=None, rule=None,
+                                   worktrees_unknown_since="not recorded", missing="not recorded")
                 else:
-                    unknown_wt = record.get("worktrees_unknown")
-                    if isinstance(unknown_wt, int) and unknown_wt > 0:
-                        prev_line = next((r for r in (previous.get("lines") or []) if r.get("id") == line["id"]), None)
-                        prev_since = (prev_line or {}).get("worktrees_unknown_since")
-                        reading["worktrees_unknown_since"] = prev_since if epoch(prev_since) is not None else stamp(now)
-                        reading["worktrees_unknown"] = unknown_wt
-                    else:
-                        reading["worktrees_unknown_since"] = None
-                        reading["worktrees_unknown"] = unknown_wt if isinstance(unknown_wt, int) else 0
-                    if record.get("worktrees_unknown_largest"):
-                        reading["largest_folders"] = record["worktrees_unknown_largest"]
+                    rec_dict = dict(record)
+                    reading.update(value=epoch(rec_dict.get("at")), record=rec_dict,
+                                   rule={**rec_dict, "daily": True})
+                    unknown_wt = rec_dict.get("worktrees_unknown")
+                    reading["worktrees_unknown"] = unknown_wt if isinstance(unknown_wt, int) else 0
+                    raw_since = rec_dict.get("worktrees_unknown_since")
+                    reading["worktrees_unknown_since"] = raw_since if epoch(raw_since) is not None else "not recorded"
+                    if rec_dict.get("worktrees_unknown_largest"):
+                        reading["largest_folders"] = rec_dict["worktrees_unknown_largest"]
             elif kind == "workflowy":
                 record = records.get(line["id"])
                 reading.update(value=(record or {}).get("text_bytes"), record=record)
@@ -952,26 +997,33 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                     reading["missing"] = "no nightly Workflowy status record"
             elif kind in {"workflowy_finished", "workflowy_manager_sessions", "workflowy_held"}:
                 inventory = source("workflowy_inventory",
-                                   lambda: _workflowy_inventory(_path(spec["path"], home)), None)
+                                   lambda: _workflowy_inventory(_path(spec["path"], home)))
                 matches, unknown = [], []
                 reading.update(value=None, matches=matches)
                 if inventory is None:
                     reading["missing"] = "the nightly Workflowy census inventory is unavailable"
                 elif kind == "workflowy_finished":
-                    statuses = source("workflowy_statuses", lambda: _workflowy_statuses(inventory), None)
-                    releases = source("workflowy_releases",
-                                      lambda: _workflowy_releases(_path(spec["daily_path"], home)), None)
-                    if statuses is None or releases is None:
-                        reading["missing"] = "seal status or the archive's Release facts are unavailable"
+                    statuses = source("workflowy_statuses", lambda: _room_program_states(room=room, store=store))
+                    releases = source(
+                        "workflowy_releases",
+                        lambda: _receipt_releases(
+                            source("archive_daily_receipt",
+                                   lambda: _latest_archive_daily_receipt(_path(spec["daily_path"], home)))
+                        ),
+                    )
+                    if statuses is None:
+                        reading["missing"] = "Room program states are unavailable"
+                    elif releases is None:
+                        reading["missing"] = "archive daily receipt not published"
                     else:
                         import anchor_ids
                         for program in inventory["programs"]:
                             core = anchor_ids.ap_core(program["handle"])
-                            status = statuses.get(core)
-                            if status is None or status.get("unknown"):
+                            pstatus = statuses.get(core)
+                            if pstatus is None or pstatus.get("unknown"):
                                 if program["bytes"] > line["line"]:
                                     unknown.append(program["handle"])
-                            elif status.get("kind") == "full" and status.get("finished") and not status.get("sealed"):
+                            elif pstatus.get("kind") == "full" and pstatus.get("finished") and not pstatus.get("sealed"):
                                 released = releases.get(program["handle"])
                                 if released is False:
                                     matches.append(program)
@@ -980,17 +1032,24 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                         value = max((row["bytes"] for row in matches), default=0)
                         reading["value"] = None if unknown and value <= line["line"] else value
                 elif kind == "workflowy_manager_sessions":
-                    primary = source("primary_manager", _workflowy_primary, None)
-                    if not str(primary).isdigit():
+                    primary = source("primary_manager", lambda: _room_primary_manager(room=room, store=store))
+                    primary_num = str(primary).split("-", 1)[0] if primary is not None else ""
+                    if not primary_num.isdigit():
                         reading["missing"] = "the current primary Manager Session number is unavailable"
                     else:
                         matches.extend(row for row in inventory["manager_sessions"]
-                                       if row["newest_session"] < int(primary))
-                        reading.update(value=max((row["bytes"] for row in matches), default=0), primary=int(primary))
+                                       if row["newest_session"] < int(primary_num))
+                        reading.update(value=max((row["bytes"] for row in matches), default=0), primary=int(primary_num))
                 else:
-                    holds = source("workflowy_holds", lambda: _json(_path(spec["holds_path"], home)), None)
+                    holds = source(
+                        "workflowy_holds",
+                        lambda: _receipt_holds(
+                            source("archive_daily_receipt",
+                                   lambda: _latest_archive_daily_receipt(_path(spec["daily_path"], home)))
+                        ),
+                    )
                     if holds is None:
-                        reading["missing"] = "the archive's current held list is unavailable"
+                        reading["missing"] = "archive daily receipt not published"
                     else:
                         programs = {row["handle"]: row for row in inventory["programs"]}
                         for handle, held in holds.items():
@@ -1018,30 +1077,18 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 else:
                     reading.update(value=None, missing="map owner has not published its status record")
             elif kind in {"vitals_memory", "vitals_loop"}:
-                samples = [r for r in source("vitals", _vitals, []) if now - DAY <= r.get("t", 0) <= now]
+                raw_vitals = source("vitals", _vitals)
+                samples = [r for r in (raw_vitals or []) if now - DAY <= r.get("t", 0) <= now]
                 reading.update(_memory_reading(samples, line) if kind == "vitals_memory" else _loop_reading(samples))
-            elif kind == "lifecycle":
-                health = source("health", _host_health, {})
-                health = health if isinstance(health, Mapping) else {}
-                if "present" in health and health.get("present") is not True:
-                    reading.update(value=None, lifecycle=None, lifecycle_memory=None,
-                                   missing="host health or lifecycle_memory is stale/unavailable")
-                else:
-                    lifecycle, memory = health.get("lifecycle"), health.get("lifecycle_memory")
-                    if health.get("lifecycle_active") is True or isinstance(lifecycle, dict):
-                        activations.setdefault("H2", stamp(now))
-                    past_grace = memory.get("past_grace") if isinstance(memory, dict) else None
-                    reading.update(value=past_grace.get("rss_bytes") if isinstance(past_grace, dict) else None,
-                                   lifecycle=lifecycle, lifecycle_memory=memory)
-                    if reading["value"] is None:
-                        reading["missing"] = "host health or lifecycle_memory is stale/unavailable"
             elif kind == "backup_units":
-                units = source("units", lambda: _unit_rows(now), [])
-                successes = source("backup_success", lambda: _backup_success(_backup_config()), {})
+                units = source("units", lambda: _unit_rows(now))
+                successes = source("backup_success", lambda: _backup_success(_backup_config()))
+                successes = successes if isinstance(successes, Mapping) else {}
                 if not units:
                     reading.update(id=line["id"].replace("{unit}", "units"), value=None,
-                                   missing=errors.get("units", "no backup unit records"))
+                                   missing="no backup unit records")
                     result.append(reading)
+                    continue
                 for unit in units:
                     name = unit["Id"].removesuffix(".service")
                     tier = name.removeprefix("wsl-backup-")
@@ -1055,7 +1102,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 continue
             elif kind == "backup_unaccounted":
                 # The backup's one health truth: its own live unaccounted count, never a copy.
-                data = source("backup_health", lambda: _json(_path(spec["path"], home)), None)
+                data = source("backup_health", lambda: _json(_path(spec["path"], home)))
                 if isinstance(data, dict):
                     rows = data.get("unaccounted")
                     rows = rows if isinstance(rows, list) else []
@@ -1067,8 +1114,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                     reading.update(value=value, unaccounted=rows, state=data.get("state"))
                 else:
                     reading.update(value=None, state=None,
-                                   missing=errors.get("backup_health")
-                                   or "receipts/health.json is missing or unreadable")
+                                   missing="receipts/health.json is absent")
             elif kind == "disk_free":
                 reading["value"] = shutil.disk_usage(_path(spec["path"], home)).free
             elif line["kind"] == "sqlite":
@@ -1092,9 +1138,14 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 reading.update(value=None, missing="source has not been built yet")
             if line.get("rule"):
                 owner = records.get(line["rule"])
+                if line["rule"] == "runtime:prune" and isinstance(cache.get("runtime_prune"), Mapping):
+                    owner = dict(cache["runtime_prune"])
                 reading["rule"] = {**(owner or {}), "daily": True} if owner else None
                 if owner is None:
                     reading["rule_missing"] = "delete-rule owner has not published a status record"
+        except SourceError as error:
+            reading.update(value=None, source_error=str(error), missing=str(error))
+            errors.setdefault(line["id"], str(error))
         except (OSError, ValueError, RuntimeError, IndexError, TypeError) as error:
             reading.update(value=None, missing=f"{type(error).__name__}: {error}")
         result.append(reading)
@@ -1155,10 +1206,10 @@ def _causes(line, now, baseline):
         detail["after_arrival"] = True
     if line["kind"] == "sqlite":
         detail["tables_command"] = f"oc.sh census --tables {line['id']}"
-    for key in ("rule", "record", "missing", "rule_missing", "duration_seconds", "memory_peak",
-                "oldest_unrefreshed", "refreshed_through", "main", "lifecycle", "lifecycle_memory",
+    for key in ("rule", "record", "missing", "source_error", "rule_missing", "duration_seconds", "memory_peak",
+                "oldest_unrefreshed", "refreshed_through", "main",
                 "matches", "unknown", "primary", "wal_bytes", "page_count", "live_pages",
-                "freelist_count", "free_bytes", "saved_conversations", "native", "partial",
+                "freelist_count", "free_bytes", "saved_conversations", "partial",
                 "entry_count", "walk_ceiling", "churn_7d", "largest_folders", "daily_bytes",
                 "weekly_bytes", "weekly_measured_at", "measured_mode", "system_bytes", "user_bytes",
                 "worktrees_unknown", "worktrees_unknown_since", "state"):
@@ -1268,7 +1319,7 @@ def _causes(line, now, baseline):
 #   id=oc-census@judge,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report while unobserved legs read pending activation. Folders past their walk ceiling read partial and raise walk_ceiling once; export lines check nexus:write/nexus:view and temporary_in_git; runtime:prune checks staleness, failure, and week-long worktrees_unknown. Windowed stores check their rule, slow stores check growth and projection, and unknown never clears an open cause; only literal after_arrival true enters item detail.,
+#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report while unobserved legs read pending activation. Folders past their walk ceiling read partial and raise walk_ceiling once; export lines check nexus:write/nexus:view and temporary_in_git; runtime:prune checks staleness, failure, and week-long worktrees_unknown strictly from the record's own timestamp (zero backward inference). Windowed stores check their rule, slow stores check growth and projection, and unknown never clears an open cause; only literal after_arrival true enters item detail.,
 # ]
 def judge(config, measured, *, previous=None, history=(), now=None):
     """Derive keyed causes and the intake detail, including only an explicitly declared arrival flag."""
@@ -1286,26 +1337,6 @@ def judge(config, measured, *, previous=None, history=(), now=None):
     items, lines = [], []
     for raw in measured["lines"]:
         line = dict(raw)
-        if (line.get("source") or {}).get("type") == "runtime_prune":
-            rec = line.get("record") or {}
-            unknown_wt = rec.get("worktrees_unknown")
-            if isinstance(unknown_wt, int) and unknown_wt > 0 and epoch(line.get("worktrees_unknown_since")) is None:
-                prev_row = next((r for r in (previous.get("lines") or []) if r.get("id") == line["id"]), None)
-                inferred = (prev_row or {}).get("worktrees_unknown_since")
-                if epoch(inferred) is None:
-                    for h_report in reversed(sorted_history):
-                        h_at = epoch(h_report.get("at"))
-                        if h_at is None or h_at > now:
-                            continue
-                        h_row = next((r for r in (h_report.get("lines") or []) if r.get("id") == line["id"]), None)
-                        if h_row is None:
-                            continue
-                        h_unknown = (h_row.get("record") or {}).get("worktrees_unknown")
-                        if isinstance(h_unknown, int) and h_unknown > 0:
-                            inferred = h_row.get("worktrees_unknown_since") or h_report.get("at")
-                        else:
-                            break
-                line["worktrees_unknown_since"] = inferred if epoch(inferred) is not None else stamp(now)
         start = _judged_at(line, measured.get("activations") or {})
         line["judged_at"] = stamp(start) if start else None
         if start is None:
@@ -1337,43 +1368,59 @@ def judge(config, measured, *, previous=None, history=(), now=None):
             "cleared": [list(key) for key in old_items if key not in active]}
 
 
-def intake_available():
-    """Probe the published verb each run, without writing anything or inventing another intake."""
-    try:
-        done = subprocess.run(["/bin/bash", str(HERE / "oc.sh"), "standing", "item", "raise", "--help"],
-                              capture_output=True, text=True, timeout=30)
-        return done.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def _item_key_slug(key) -> str:
+    return ":".join(str(part) for part in key)
 
 
-def publish_items(report, *, available, previous=None):
-    """One raise array and one clear array; the queue's key index owns disposal and retry idempotence."""
+def publish_items(report, *, previous=None, store=None, send_notice=None, env=None):
+    """Send act-2 Mail notices to role:inbox under job:oc-census for each raised/cleared item; never swallow errors."""
     previous = previous or {}
     published = {tuple(key) for key in (previous.get("intake") or {}).get("published_keys", [])}
     active = {tuple(item["key"]): item for item in report["items"]}
-    state = {"mode": "intake" if available else "report only", "published_keys": [list(k) for k in sorted(
-        published, key=lambda key: json.dumps(key))], "error": None}
+    to_raise = [item for key, item in active.items() if key not in published]
+    to_clear = [list(key) for key in sorted(published, key=lambda k: json.dumps(k)) if key not in active]
+    sent = []
+    state = {
+        "mode": "mail",
+        "published_keys": [list(k) for k in sorted(published, key=lambda key: json.dumps(key))],
+        "sent": sent,
+    }
     report["intake"] = state
-    if not available:
+    if not to_raise and not to_clear:
         return
-    for verb, payload in (("raise", [item for key, item in active.items() if key not in published]),
-                          ("clear", [list(key) for key in published if key not in active])):
-        if not payload:
-            continue
-        try:
-            done = subprocess.run(["/bin/bash", str(HERE / "oc.sh"), "standing", "item", verb, "--json", "-"],
-                                  input=json.dumps(payload), capture_output=True, text=True, timeout=60)
-            if done.returncode:
-                raise RuntimeError(done.stderr.strip() or f"standing item {verb} exited with {done.returncode}")
-            if verb == "raise":
-                published.update(tuple(item["key"]) for item in payload)
+    report_at = str(report.get("at") or "")
+    owned_store = None
+    try:
+        if send_notice is None:
+            from engine.msg.store import Mail
+            from engine.store import Store
+            if store is None:
+                owned_store = Store.open()
+                active_store = owned_store
             else:
-                published.difference_update(tuple(key) for key in payload)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-            state["error"] = f"{type(error).__name__}: {error}"
-            break
-    state["published_keys"] = [list(k) for k in sorted(published, key=lambda key: json.dumps(key))]
+                active_store = store
+            mail = Mail(active_store)
+            dispatch = mail.send
+        else:
+            dispatch = send_notice
+
+        for item in to_raise:
+            key_str = f"census:raise:{_item_key_slug(item['key'])}:{report_at}"
+            body = json.dumps({"action": "raise", "source": "census", "item": item}, ensure_ascii=False)
+            dispatch(kind="notice", to="role:inbox", key=key_str, body=body, attested_actor=True, act="notice", env=env)
+            published.add(tuple(item["key"]))
+            sent.append({"action": "raise", "key": key_str})
+            state["published_keys"] = [list(k) for k in sorted(published, key=lambda k: json.dumps(k))]
+        for key in to_clear:
+            key_str = f"census:clear:{_item_key_slug(key)}:{report_at}"
+            body = json.dumps({"action": "clear", "source": "census", "key": key}, ensure_ascii=False)
+            dispatch(kind="notice", to="role:inbox", key=key_str, body=body, attested_actor=True, act="notice", env=env)
+            published.discard(tuple(key))
+            sent.append({"action": "clear", "key": key_str})
+            state["published_keys"] = [list(k) for k in sorted(published, key=lambda k: json.dumps(k))]
+    finally:
+        if owned_store is not None:
+            owned_store.close()
 
 
 def _report_paths(folder):
@@ -1419,7 +1466,16 @@ def save_report(report, folder=None, *, prune=True):
 
 def _latest(folder):
     paths = _report_paths(folder)
-    return _json(paths[-1]) if paths else None
+    if not paths:
+        return None
+    path = paths[-1]
+    try:
+        report = _json(path)
+    except SourceError as error:
+        raise SourceError(f"census report unreadable: {path}: {error}") from None
+    if report is None or epoch(report.get("at")) is None:
+        raise SourceError(f"census report unreadable: {path}: missing or invalid 'at' timestamp")
+    return report
 
 
 def _age(seconds):
@@ -1433,10 +1489,13 @@ def _age(seconds):
 
 
 def status(folder=None, *, now=None):
-    """Only the newest small report, including its measured values and open causes."""
+    """Only the newest small report; answers 'not measured yet' only when no report exists, failing visibly on corrupt files."""
     now = time.time() if now is None else now
-    report = _latest(Path(folder or report_dir()))
-    if report is None or epoch(report.get("at")) is None:
+    try:
+        report = _latest(Path(folder or report_dir()))
+    except SourceError as error:
+        return {"line": str(error), "error": str(error), "source_error": str(error), "lines": [], "items": []}
+    if report is None:
         return {"line": "Stores: not measured yet", "lines": [], "items": []}
     age = now - epoch(report["at"])
     if age > DAILY_STALE:
@@ -1529,9 +1588,9 @@ def tables(line, *, backup_config=None, cache=None):
 #   id=oc-census@weekly_outside,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure weekly outside-root 9P folders (oc-scratch, E: worktrees, C:\tmp, Workflowy daemon, and E: nexus-data when configured on E:) at idle priority under the 200,000-entry walk ceiling, outside the daily census run.,
+#   comment=Measure weekly outside-root 9P folders (oc-scratch, E: worktrees, C:\tmp, Workflowy daemon from [nexus] state_dir, and E: nexus-data when configured on E:) at idle priority under the 200,000-entry walk ceiling, outside the daily census run; config errors surface loudly as source_error.,
 # ]
-def weekly_outside(config, *, home=None, now=None, walk_ceiling=WALK_ENTRY_CEILING):
+def weekly_outside(config, *, home=None, now=None, walk_ceiling=WALK_ENTRY_CEILING, pointers_path=None):
     home = Path(home or Path.home())
     now = time.time() if now is None else now
     measured_at = stamp(now)
@@ -1539,14 +1598,22 @@ def weekly_outside(config, *, home=None, now=None, walk_ceiling=WALK_ENTRY_CEILI
     for line in config["lines"]:
         spec = line.get("source") or {}
         kind = spec.get("type")
-        if kind == "weekly_tree":
-            paths = _paths(line, home)
-        elif kind == "hybrid_tree":
-            paths = _paths(line, home, "weekly_paths")
-        elif kind == "nexus_data":
-            repo_path = _nexus_repo_path(spec, home)
-            paths = [repo_path] if repo_path is not None and _is_slow_9p(repo_path) else []
-        else:
+        try:
+            if kind == "weekly_tree":
+                paths = _paths(line, home)
+            elif kind == "workflowy_daemon_dir":
+                paths = [_workflowy_daemon_dir(spec, pointers_path=pointers_path)]
+            elif kind == "hybrid_tree":
+                paths = _paths(line, home, "weekly_paths")
+            elif kind == "nexus_data":
+                repo_path = _nexus_repo_path(spec, home)
+                paths = [repo_path] if repo_path is not None and _is_slow_9p(repo_path) else []
+            else:
+                continue
+        except SourceError as error:
+            results[line["id"]] = {
+                "value": None, "source_error": str(error), "missing": str(error), "measured_at": measured_at,
+            }
             continue
         if not paths:
             continue
@@ -1678,7 +1745,6 @@ def _fmt_item(item):
 
 
 def _text(report, *, show_all=False):
-    from oc_common import cap_line
     head = report.get("line", f"Census at {report.get('at', 'unknown time')} · revision {report.get('revision')}")
     if report.get("at") and report["at"] not in head:
         head += f" · {report['at']}"
@@ -1708,8 +1774,8 @@ def _text(report, *, show_all=False):
         for row in sorted(shown, key=lambda r: (attention.index(r.get("judgment")), r["id"])):
             lines.append(_fmt_line(row))
         omitted = len(rows) - len(shown)
-        if cap := cap_line(omitted, flag="--all", noun="clear/pending lines"):
-            lines.append("  " + cap)
+        if omitted > 0:
+            lines.append(f"  +{omitted} more clear/pending lines · --all")
     for item in items:
         lines.append(_fmt_item(item))
     return "\n".join(lines)
@@ -1719,38 +1785,75 @@ def _text(report, *, show_all=False):
 #   id=oc-census@main,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=oc.sh census: measure and judge once, use the standing-item intake when available, and atomically keep 60 daily reports. --status only reads; default text shows summary counts, crossed/partial/unknown lines (clear/pending capped via oc_common.cap_line; --all lists every line) and concise open items without raw filesystem entry dumps (--json keeps the full report); --tables only opens a temporary backup copy; --weekly measures slow 9P outside-root lines on Sundays outside the daily run; --report-only prints acceptance evidence without intake or report writes.,
+#   comment=oc.sh census: measure and judge once, send act-2 Mail notices to role:inbox under job:oc-census (failing non-zero on Mail or probe source_errors), and atomically keep 60 daily reports. --status fails visibly on corrupt reports; --tables accepts 0 args (every surviving backup_group SQLite line on a temporary backup copy) or 1 LINE; --weekly measures slow 9P outside-root lines on Sundays; --report-only skips notices and report writes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="oc.sh census", description=__doc__)
     parser.add_argument("--status", action="store_true", help="read the newest report without measuring")
     parser.add_argument("--all", action="store_true", help="include clear and pending store lines in text output")
     parser.add_argument("--json", action="store_true", help="print the full report as JSON")
-    parser.add_argument("--tables", metavar="LINE", help="table and index bytes on this line's newest backup copy")
+    parser.add_argument("--tables", nargs="?", const="__ALL__", default=None, metavar="LINE",
+                        help="table and index bytes on the newest backup copy of LINE (or all backup-grouped SQLite lines when omitted)")
     parser.add_argument("--weekly", action="store_true", help="measure slow 9P outside-root lines into the weekly store")
-    parser.add_argument("--report-only", action="store_true", help="measure and judge without intake or report writes")
+    parser.add_argument("--report-only", action="store_true", help="measure and judge without notices or report writes")
     args = parser.parse_args(argv)
     if args.status:
         report = status()
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _text(report, show_all=args.all))
-        return 0
+        return 1 if (report.get("error") or report.get("source_error")) else 0
     priority = idle_io()
     config, folder, now = load_table(), report_dir(), time.time()
-    previous = _latest(folder) or {}
+    try:
+        previous = _latest(folder) or {}
+    except SourceError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     if args.weekly:
         results = weekly_outside(config, now=now)
+        weekly_errors = {lid: row["source_error"] for lid, row in results.items() if row.get("source_error")}
         if previous and not args.report_only:
             report = _apply_weekly_trees(previous, results, config, time.time())
-            publish_items(report, available=intake_available(), previous=previous)
+            try:
+                publish_items(report, previous=previous)
+            except Exception as error:
+                print(f"Census notice publication failed: {error}", file=sys.stderr)
+                return 1
             save_report(report)
         payload = {"at": stamp(now), "io_priority": priority,
-                   "wall_seconds": round(time.time() - now, 3), "weekly": results}
+                   "wall_seconds": round(time.time() - now, 3), "weekly": results,
+                   "source_errors": weekly_errors}
         print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else
               "\n".join(f"{line_id}: {json.dumps(row.get('value'))} · {row.get('measured_at')}"
                         + (" · partial" if row.get("partial") else "")
+                        + (f" · ERROR {row['source_error']}" if row.get("source_error") else "")
                         for line_id, row in results.items()))
+        if weekly_errors:
+            for lid, err in weekly_errors.items():
+                print(f"Census weekly error ({lid}): {err}", file=sys.stderr)
+            return 1
         return 0
-    if args.tables:
+    if args.tables is not None:
+        if args.tables == "__ALL__":
+            selected = [r for r in config["lines"] if r.get("kind") == "sqlite" and r.get("backup_group")]
+            results, table_errors = [], {}
+            for line in selected:
+                try:
+                    results.append(tables(line))
+                except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as error:
+                    table_errors[line["id"]] = str(error)
+            if args.json:
+                print(json.dumps({"at": stamp(now), "lines": results, "errors": table_errors},
+                                 ensure_ascii=False, indent=2))
+            else:
+                for res in results:
+                    print(f"{res['id']} · backup {res['backup']}\n" +
+                          "\n".join(f"{row['name']}: {row['bytes']} table bytes · {row['index_bytes']} index bytes · "
+                                    f"{row['total_bytes']} total bytes" for row in res["tables"]))
+            if table_errors:
+                for lid, err in table_errors.items():
+                    print(f"Census table read failed ({lid}): {err}", file=sys.stderr)
+                return 1
+            return 0
         line = next((r for r in config["lines"] if r["id"] == args.tables), None)
         if line is None:
             parser.error(f"no line {args.tables} in config/census.json")
@@ -1758,26 +1861,38 @@ def main(argv=None):
             result = tables(line)
             if (line.get("source") or {}).get("type") == "weekly_table" and previous and not args.report_only:
                 report = _weekly(previous, result, config, time.time())
-                publish_items(report, available=intake_available(), previous=previous)
+                publish_items(report, previous=previous)
                 save_report(report)
             print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else
                   f"{result['id']} · backup {result['backup']}\n" +
                   "\n".join(f"{row['name']}: {row['bytes']} table bytes · {row['index_bytes']} index bytes · "
                             f"{row['total_bytes']} total bytes" for row in result["tables"]))
             return 0
-        except (OSError, ValueError, sqlite3.DatabaseError) as error:
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as error:
             print(f"Census table read failed: {error}", file=sys.stderr)
             return 1
-    history = [r for path in _report_paths(folder) if (r := _json(path)) is not None]
+    try:
+        history = [r for path in _report_paths(folder) if (r := _json(path)) is not None]
+    except SourceError as error:
+        print(f"census report unreadable: {error}", file=sys.stderr)
+        return 1
     data = measure(config, previous=previous, now=now)
     report = judge(config, data, previous=previous, history=history, now=now)
     report.update(io_priority=priority, wall_seconds=round(time.time() - now, 3))
     if args.report_only:
-        report["intake"] = {"mode": "report only", "published_keys": [], "error": None}
+        report["intake"] = {"mode": "report only", "published_keys": [], "sent": []}
     else:
-        publish_items(report, available=intake_available(), previous=previous)
+        try:
+            publish_items(report, previous=previous)
+        except Exception as error:
+            print(f"Census notice publication failed: {error}", file=sys.stderr)
+            return 1
         save_report(report)
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _text(report, show_all=args.all))
+    if report.get("source_errors"):
+        for src, err in report["source_errors"].items():
+            print(f"Census source_error ({src}): {err}", file=sys.stderr)
+        return 1
     return 0
 
 

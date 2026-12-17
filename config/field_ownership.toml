@@ -1,0 +1,5135 @@
+# Destination 2 I-13 non-session actor registry (P1 foundation).
+# Governed by MigrationSpec §6 I-13 [ap:VY8SGP], P1 scoped LOCK [ap:FMJDSQ] B4,
+# LOCK amendment [ap:4L7HL7] A3, and Conductor CQ-1 ruling [ap:IEYPRD] option (a).
+#
+# Structured field rows and retired blocks arrive with Unit 2 checkpoint 2a's DDL.
+# Only units passing the ExecStart-to-children cgroup exclusivity witness at
+# d2/part2 67e2f55d23 are listed here. app:oc-manager-app is excluded at P1 as a
+# blocking C7 hold routed to Units 3 and 9 (never a cut) because its current
+# entrypoints spawn claude_host.py serve and claude -p inside its own cgroup.
+
+# F6 Desk-flow extension filler (LOCK [ap:HFMW0X], Design §5.4 rev 37c, zero message_key_families).
+[[extension_fillers]]
+piece = "F6"
+factory = "engine.desk.fillers:build_f6_fillers"
+interfaces = ["X8", "X14", "X18"]
+store_modules = ["desk"]
+
+[[extension_fillers]]
+piece = "F2"
+factory = "engine.purge.fillers:build_f2_fillers"
+interfaces = ["X6", "X12"]
+store_modules = ["purge"]
+
+[[extension_fillers]]
+piece = "F5"
+factory = "engine.supervision.hooks:build_f5_fillers"
+interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]
+store_modules = ["supervision"]
+
+[[extension_fillers]]
+piece = "F1"
+factory = "engine.login.fillers:build_fillers"
+interfaces = ["X1", "X3", "X4", "X13", "X15"]
+store_modules = []
+
+[[extension_fillers]]
+piece = "F4"
+factory = "engine.app.fillers:build_f4_fillers"
+interfaces = ["X14"]
+store_modules = []
+
+[[extension_fillers]]
+piece = "F8"
+factory = "engine.operations.fillers:build_f8_fillers"
+interfaces = ["X1", "X5", "X7", "X21"]
+store_modules = ["operations"]
+
+[[extension_fillers]]
+piece = "F3"
+factory = "engine.alloc.fillers:build_f3_fillers"
+interfaces = ["X1", "X7"]
+store_modules = ["alloc"]
+
+[[message_key_families]]
+piece = "F5"
+prefixes = ["deadline:", "base-gone:"]
+
+[[message_key_families]]
+piece = "F1"
+prefixes = ["login-expiring:", "signin-age:", "login-config-missing:", "login-recover:", "claude-refusal:"]
+
+[[non_session_actors]]
+id = "job:oc-boom"
+kind = "job"
+unit = "oc-boom.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-allocator-loop"
+kind = "job"
+unit = "oc-allocator-loop.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-memory-cap-watch"
+kind = "job"
+unit = "oc-memory-cap-watch.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-tripwire"
+kind = "job"
+unit = "oc-tripwire.service"
+acts = ["own_failure", "notice", "interrupt_all"]
+
+[[non_session_actors]]
+id = "job:usage-db-build"
+kind = "job"
+unit = "usage-db-build.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-upgrade-watch"
+kind = "job"
+unit = "oc-upgrade-watch.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-base-warm"
+kind = "job"
+unit = "oc-base-warm.service"
+acts = ["own_failure", "warm_prompt"]
+
+[[non_session_actors]]
+id = "job:oc-engine-daily"
+kind = "job"
+unit = "oc-engine-daily.service"
+acts = ["own_failure", "scheduled_start", "close"]
+
+[[non_session_actors]]
+id = "job:oc-mem-claims"
+kind = "job"
+unit = "oc-mem-claims.service"
+acts = ["own_failure", "notice", "scheduled_start", "close"]
+
+# Optimizer declarations and ownership: F4 LOCK [ap:Q3ACVR], §3.14.5 and §3.14.9.
+[[non_session_actors]]
+id = "job:oc-optimizer"
+kind = "job"
+unit = "oc-optimizer.service"
+acts = ["own_failure", "notice", "scheduled_start", "close"]
+
+[[non_session_actors]]
+id = "job:oc-engine-alert"
+kind = "job"
+unit = "oc-engine-alert.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-infra-watch"
+kind = "job"
+unit = "oc-infra-watch.service"
+acts = ["own_failure", "notice"]
+
+# F2 garbage-collection and daily dev-artifact cleanup actors (F2 LOCK [ap:ZY46P7], §3.9.1:72, SE-D2D3-37/41).
+[[non_session_actors]]
+id = "job:oc-history-sweep"
+kind = "job"
+unit = "oc-history-sweep.service"
+acts = ["own_failure", "notice", "purge_sweep"]
+
+[[non_session_actors]]
+id = "job:oc-history-capture"
+kind = "job"
+unit = "oc-history-capture.service"
+acts = ["own_failure", "history_capture"]
+
+[[non_session_actors]]
+id = "job:oc-engine-retention"
+kind = "job"
+unit = "oc-engine-retention.service"
+acts = ["own_failure", "drop_body"]
+
+[[non_session_actors]]
+id = "job:oc-archive-daily"
+kind = "job"
+unit = "oc-archive-daily.service"
+acts = ["own_failure", "notice", "dev_artifacts_clean", "archive_target", "archive_program"]
+
+[[non_session_actors]]
+id = "job:oc-phone-links"
+kind = "job"
+unit = "oc-phone-links.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-login-watch"
+kind = "job"
+unit = "oc-login-watch.service"
+acts = ["own_failure", "notice", "login_resume", "use_account"]
+
+[[non_session_actors]]
+id = "job:oc-session-recover"
+kind = "job"
+unit = "oc-session-recover.service"
+acts = ["own_failure", "notice", "session_recover"]
+
+[[non_session_actors]]
+id = "job:oc-mem-ingest"
+kind = "job"
+unit = "oc-mem-ingest.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:usage-db-sample"
+kind = "job"
+unit = "usage-db-sample.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:usage-db-backup"
+kind = "job"
+unit = "usage-db-backup.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-payload-proxy"
+kind = "job"
+unit = "oc-payload-proxy.service"
+acts = []
+
+[[non_session_actors]]
+id = "job:oc-standing-recover"
+kind = "job"
+unit = "oc-standing-recover.service"
+acts = ["own_failure", "notice", "standing_recover", "close"]
+
+[[non_session_actors]]
+id = "job:oc-check-in"
+kind = "job"
+unit = "oc-check-in.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-seat-cutoff"
+kind = "job"
+unit = "oc-seat-cutoff.service"
+acts = ["own_failure", "notice", "seat_cutoff_close"]
+
+[[non_session_actors]]
+id = "job:oc-access-heal"
+kind = "job"
+unit = "oc-access-heal.service"
+acts = ["own_failure", "notice", "access_heal"]
+
+[[non_session_actors]]
+id = "job:oc-workflowy-tab"
+kind = "job"
+unit = "oc-workflowy-tab.service"
+acts = ["own_failure", "notice", "workflowy_tab"]
+
+[[non_session_actors]]
+id = "job:oc-windows-watch"
+kind = "job"
+unit = "oc-windows-watch.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "app:oc-manager-app"
+kind = "app"
+unit = "oc-manager-app.service"
+acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer"]
+
+[[non_session_actors]]
+id = "job:oc-opencode-restart"
+kind = "job"
+unit = "oc-opencode-restart.service"
+acts = ["own_failure", "notice", "opencode_restart"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-15m"
+kind = "job"
+unit = "wsl-backup-15m.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-1h"
+kind = "job"
+unit = "wsl-backup-1h.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-6h"
+kind = "job"
+unit = "wsl-backup-6h.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-daily"
+kind = "job"
+unit = "wsl-backup-daily.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-library"
+kind = "job"
+unit = "wsl-backup-library.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-weekly"
+kind = "job"
+unit = "wsl-backup-weekly.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+# Unit 9 system job actors (16-s16-X4XSGN.md:301-311; K1 central residual)
+[[non_session_actors]]
+id = "job:oc-census"
+kind = "job"
+unit = "oc-census.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-export"
+kind = "job"
+unit = "oc-export.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-vitals"
+kind = "job"
+unit = "oc-vitals.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-wfsize"
+kind = "job"
+unit = "oc-wfsize.service"
+acts = ["own_failure", "notice"]
+
+[[units]]
+unit = "oc-optimizer.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-optimizer.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-phone-links.service"
+owner_unit = "unit9"
+manager = "system"
+class = "continuous_service"
+
+[[units]]
+unit = "oc-login-watch.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-login-watch.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-upgrade-watch.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-upgrade-watch.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-base-warm.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-base-warm.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-payload-proxy.service"
+owner_unit = "unit3"
+manager = "system"
+class = "continuous_service"
+
+[[units]]
+unit = "oc-session-recover.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-session-recover.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "usage-db-sample.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-sample.timer"
+# U6-P15 satisfied: Unit 6 A3 (51ce10863) deleted oc_usage_wake.py, codex_login, and read-time renewals (15-s15:161).
+halt_class = "run"
+
+[[units]]
+unit = "usage-db-backup.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-backup.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-standing-recover.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-standing-recover.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-check-in.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-check-in.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-seat-cutoff.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-seat-cutoff.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-engine.service"
+owner_unit = "unit4"
+manager = "system"
+class = "watchdog_daemon"
+
+[[units]]
+unit = "oc-infra-watch.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-infra-watch.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-engine-daily.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-engine-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-access-heal.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-access-heal.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-workflowy-tab.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-workflowy-tab.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-windows-watch.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-windows-watch.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-boom.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-boom.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-manager-app.service"
+owner_unit = "unit9"
+manager = "system"
+class = "continuous_service"
+
+[[units]]
+unit = "oc-engine-retention.service"
+owner_unit = "unit2"
+manager = "system"
+class = "timer_job"
+timer = "oc-engine-retention.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-tripwire.service"
+owner_unit = "unit8"
+manager = "system"
+class = "watchdog_daemon"
+
+[[units]]
+unit = "oc-opencode-restart.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-opencode-restart.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-memory-cap-watch.service"
+owner_unit = "unit8"
+manager = "system"
+class = "watchdog_daemon"
+
+[[units]]
+unit = "wsl-backup-15m.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-15m.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-1h.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-1h.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-6h.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-6h.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-daily.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-library.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-library.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-weekly.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-weekly.timer"
+halt_class = "pause"
+
+# Final X-12 C7 timer_job units (15-s15-FFE6L8.md:160, 16-s16-X4XSGN.md:301-311; K1 central residual)
+[[units]]
+unit = "usage-db-build.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-build.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-allocator-loop.service"
+owner_unit = "unit6"
+manager = "system"
+class = "timer_job"
+timer = "oc-allocator-loop.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-archive-daily.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-archive-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-census.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-census.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-export.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-export.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-history-capture.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-history-capture.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-history-sweep.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-history-sweep.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-mem-claims.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-mem-claims.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-mem-ingest.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-mem-ingest.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-vitals.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-vitals.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-wfsize.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-wfsize.timer"
+halt_class = "pause"
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "program"
+plane = "managed"
+table = "optimizer_passes"
+column = "program"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the program inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "kind"
+plane = "managed"
+table = "optimizer_passes"
+column = "kind"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the declaration kind inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "session"
+plane = "managed"
+table = "optimizer_passes"
+column = "session"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the named clock pass inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "hot_list"
+plane = "managed"
+table = "optimizer_passes"
+column = "hot_list"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the supplied hot list inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "next_at"
+plane = "managed"
+table = "optimizer_passes"
+column = "next_at"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the declared next epoch inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "skip_until"
+plane = "managed"
+table = "optimizer_passes"
+column = "skip_until"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the declared skip epoch inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "why"
+plane = "managed"
+table = "optimizer_passes"
+column = "why"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the supplied reason inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "at"
+plane = "managed"
+table = "optimizer_passes"
+column = "at"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records its epoch inside Store.write(\"optimizer\")."
+
+[[fields]]
+block = "engine.optimizer.optimizer_passes"
+field = "by"
+plane = "managed"
+table = "optimizer_passes"
+column = "by"
+owner_script = "engine.optimizer.store.record_pass_event"
+moment = "At the declaring act, records the attested caller inside Store.write(\"optimizer\")."
+
+# ------------------------------------------------------------------------------
+# Destination 2 I-13 core managed field ownership rows (P2 B3 reconciliation).
+# Governed by Core LOCK [ap:ZOOST3], P2 scoped LOCK [ap:2ESIGD] (B1-B6, B3),
+# and locked packet-d33 rev 33 §12.3:85, §2.1, §3.1, §5.1, §8
+# (SHA256SUMS c406a21fee486fc943102933a928ca8926f40386d5a6caadfc31e3370ff809e6).
+#
+# 102 static plane = "managed" fact rows (21 programs + 48 sessions [41 core +
+# 7 locked F1/F3 cols from STATE_SCHEMA step 2] + 31 messages + 2 cutover).
+# Structural key cutover.id carries no domain fact and is intentionally
+# excluded. Zero records table (Dan [ap:ERM79I]). Read by ZERO runtime code;
+# verified strictly at test time against SQLite PRAGMA table_info.
+# ------------------------------------------------------------------------------
+
+# --- programs (21 rows) ---
+
+[[fields]]
+block = "engine.state.programs"
+field = "id"
+plane = "managed"
+table = "programs"
+column = "id"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth"
+moment = "at program birth when creating the root"
+
+[[fields]]
+block = "engine.state.programs"
+field = "kind"
+plane = "managed"
+table = "programs"
+column = "kind"
+owner_script = "oc_quick.seed_program_birth; oc_launch.seed_program_birth; oc_room._program_meta_set; oc_promote"
+moment = "at birth from --full/--quick; once from null by role:primary declaring act; once from quick to full by lead promotion"
+
+[[fields]]
+block = "engine.state.programs"
+field = "title"
+plane = "managed"
+table = "programs"
+column = "title"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_promote"
+moment = "at program birth; updated when promotion passes --title"
+
+[[fields]]
+block = "engine.state.programs"
+field = "started_at"
+plane = "managed"
+table = "programs"
+column = "started_at"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth"
+moment = "at program birth"
+
+[[fields]]
+block = "engine.state.programs"
+field = "started_by"
+plane = "managed"
+table = "programs"
+column = "started_by"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth"
+moment = "at program birth from caller session identity"
+
+[[fields]]
+block = "engine.state.programs"
+field = "excluded_families"
+plane = "managed"
+table = "programs"
+column = "excluded_families"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_room._program_meta_set"
+moment = "at birth from --exclusions; replaced whole by role:primary --exclusions act"
+
+[[fields]]
+block = "engine.state.programs"
+field = "paused_until"
+plane = "managed"
+table = "programs"
+column = "paused_until"
+owner_script = "oc_pause.main"
+moment = "when setting or clearing a display-only program pause"
+
+[[fields]]
+block = "engine.state.programs"
+field = "stance"
+plane = "managed"
+table = "programs"
+column = "stance"
+owner_script = "oc_card.main"
+moment = "at program lead stop while caller holds program:[ap:CORE]"
+
+[[fields]]
+block = "engine.state.programs"
+field = "stance_note"
+plane = "managed"
+table = "programs"
+column = "stance_note"
+owner_script = "oc_card.main"
+moment = "at program lead stop alongside stance (null with null stance)"
+
+[[fields]]
+block = "engine.state.programs"
+field = "stance_until"
+plane = "managed"
+table = "programs"
+column = "stance_until"
+owner_script = "oc_card.main"
+moment = "at program lead stop alongside stance (null with null stance)"
+
+[[fields]]
+block = "engine.state.programs"
+field = "stance_at"
+plane = "managed"
+table = "programs"
+column = "stance_at"
+owner_script = "oc_card.main"
+moment = "at program lead stop while caller holds program:[ap:CORE]"
+
+[[fields]]
+block = "engine.state.programs"
+field = "stance_by"
+plane = "managed"
+table = "programs"
+column = "stance_by"
+owner_script = "oc_card.main"
+moment = "at program lead stop from caller session identity"
+
+[[fields]]
+block = "engine.state.programs"
+field = "lifecycle"
+plane = "managed"
+table = "programs"
+column = "lifecycle"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_seal.main; oc_card.main; oc_room reopen"
+moment = "open at birth; CAS to sealed at oc.sh seal or quick-lead --done stop; CAS to open at role:primary reopen"
+
+[[fields]]
+block = "engine.state.programs"
+field = "sealed_at"
+plane = "managed"
+table = "programs"
+column = "sealed_at"
+owner_script = "oc_seal.main; oc_card.main; oc_room reopen"
+moment = "written in seal transaction (display only); cleared in reopen transaction"
+
+[[fields]]
+block = "engine.state.programs"
+field = "sealed_by"
+plane = "managed"
+table = "programs"
+column = "sealed_by"
+owner_script = "oc_seal.main; oc_card.main; oc_room reopen"
+moment = "written from caller session identity in seal transaction (display only); cleared in reopen transaction"
+
+[[fields]]
+block = "engine.state.programs"
+field = "pause_why"
+plane = "managed"
+table = "programs"
+column = "pause_why"
+owner_script = "oc_pause.main"
+moment = "in same transaction as paused_until from --why; cleared by --clear (display only)"
+
+[[fields]]
+block = "engine.state.programs"
+field = "pause_ref"
+plane = "managed"
+table = "programs"
+column = "pause_ref"
+owner_script = "oc_pause.main"
+moment = "in same transaction as paused_until from --ref; cleared by --clear (display only)"
+
+[[fields]]
+block = "engine.state.programs"
+field = "notes_ap"
+plane = "managed"
+table = "programs"
+column = "notes_ap"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_room._program_meta_set"
+moment = "once at birth from created notes page; once CAS WHERE notes_ap IS NULL by lead or role:primary for carried program"
+
+[[fields]]
+block = "engine.state.programs"
+field = "skyview"
+plane = "managed"
+table = "programs"
+column = "skyview"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_room._program_meta_set"
+moment = "at birth from --skyview; updated by lead or role:primary (display only)"
+
+[[fields]]
+block = "engine.state.programs"
+field = "brief"
+plane = "managed"
+table = "programs"
+column = "brief"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_room._program_meta_set"
+moment = "at birth from --brief; updated by lead or role:primary (display only)"
+
+[[fields]]
+block = "engine.state.programs"
+field = "project_map"
+plane = "managed"
+table = "programs"
+column = "project_map"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_room._program_meta_set"
+moment = "at birth from --project-map; updated by lead or role:primary (display only)"
+
+# --- sessions (41 rows) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "id"
+plane = "managed"
+table = "sessions"
+column = "id"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth from engine-returned id"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "engine"
+plane = "managed"
+table = "sessions"
+column = "engine"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "program"
+plane = "managed"
+table = "sessions"
+column = "program"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth from explicit program launch argument"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "socket"
+plane = "managed"
+table = "sessions"
+column = "socket"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main; oc_room session-meta set"
+moment = "at birth from --socket; once CAS WHERE socket IS NULL by session or role:primary"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "parent"
+plane = "managed"
+table = "sessions"
+column = "parent"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth from --parent-seat launch argument"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "role"
+plane = "managed"
+table = "sessions"
+column = "role"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth fixed by the launch verb"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "model"
+plane = "managed"
+table = "sessions"
+column = "model"
+owner_script = "claude_headless.host"
+moment = "null at generation write; once per generation CAS WHERE generation = g AND model IS NULL from engine readback (Claude get_settings applied.model, nulled on mismatch or unsupported protected route; Neon immutable setup receipt from set_config_option currentValue required equal to request by ensure_choices — later config_option_update writes nothing and holds nothing, failed/mismatched setup leaves null, refuses readiness and closes failed new start as claude-host); Claude/Neon resume without --model requests current generation's sessions.model (never requested_model); always null on OpenCode"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "requested_model"
+plane = "managed"
+table = "sessions"
+column = "requested_model"
+owner_script = "claude_headless.host; oc_seat; oc_launch.main; opencode_managers; transcription-pane/server.py; C7 transfer"
+moment = "Claude/Neon: in generation-write transaction before spawn from start args; OpenCode birth (POST /session): resolved catalog id (--model else agent_model(agent) else ladder) in row transaction after create; later OpenCode model-naming acts (fork post-fork switch, oc_seat.cmd_resume, App opencode_managers.py:522, App server.py:2844, C7 transfer): two transactions without switch witness/clock — Tx1 (BEGIN IMMEDIATE before POST /api/session/:id/model) checks engine='opencode', close_requested_at IS NULL, X11 admission and sets requested_model/requested_ladder/requested_rung null, Tx2 writes requested_model on 2xx reply and leaves null on any other outcome or crash between"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "requested_ladder"
+plane = "managed"
+table = "sessions"
+column = "requested_ladder"
+owner_script = "claude_headless.host; oc_seat; oc_launch.main; opencode_managers; transcription-pane/server.py; C7 transfer"
+moment = "Claude/Neon: in generation-write transaction before spawn from ladder walked by start act (null when model named directly); OpenCode birth: in row transaction when a ladder chose it; later OpenCode model-naming acts: cleared null in Tx1 before POST /api/session/:id/model and written in Tx2 on 2xx reply if applicable (null on error/crash or direct model)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "requested_rung"
+plane = "managed"
+table = "sessions"
+column = "requested_rung"
+owner_script = "claude_headless.host; oc_seat; oc_launch.main; opencode_managers; transcription-pane/server.py; C7 transfer"
+moment = "Claude/Neon: in generation-write transaction before spawn from rung chosen by start act (null when model named directly or rung left to provider); OpenCode birth: in row transaction when a ladder chose the rung; later OpenCode model-naming acts: cleared null in Tx1 before POST /api/session/:id/model and written in Tx2 on 2xx reply if applicable (null on error/crash or direct model)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "generation"
+plane = "managed"
+table = "sessions"
+column = "generation"
+owner_script = "claude_headless.host"
+moment = "incremented before spawning each new Claude/Neon process in generation-write transaction, resetting pid, pid_start, and model null, leaving spool/read_offset untouched as g - 1's, and on Neon clearing run_scope null only once previous generation ended (in generation-write if already drained or ended on a later boot_id, else after drained_generation = g - 1 with close_requested_at IS NULL before spawning g); null for OpenCode"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "pid"
+plane = "managed"
+table = "sessions"
+column = "pid"
+owner_script = "claude_headless.host"
+moment = "once per generation WHERE generation = g AND pid IS NULL when spawned process runs (null for OpenCode)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "pid_start"
+plane = "managed"
+table = "sessions"
+column = "pid_start"
+owner_script = "claude_headless.host"
+moment = "with pid once the generation's process runs (null for OpenCode)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "boot_id"
+plane = "managed"
+table = "sessions"
+column = "boot_id"
+owner_script = "claude_headless.host"
+moment = "from /proc/sys/kernel/random/boot_id in generation transaction before spawn (null for OpenCode)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "binding_sha256"
+plane = "managed"
+table = "sessions"
+column = "binding_sha256"
+owner_script = "claude_headless.host"
+moment = "at spawn in generation transaction from minted CC_CONTEXT_BINDING/AGY_CONTEXT_BINDING secret (null for OpenCode)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "spool"
+plane = "managed"
+table = "sessions"
+column = "spool"
+owner_script = "claude_headless.host"
+moment = "remains g - 1's through generation-write transaction; g's spawn writes g's new spool and initializes read_offset = 0 in that same transaction (null for OpenCode)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "read_offset"
+plane = "managed"
+table = "sessions"
+column = "read_offset"
+owner_script = "claude_headless.host"
+moment = "remains g - 1's through generation-write transaction; initialized to 0 in g's spawn transaction with g's new spool; advanced in same transaction as usage report or Neon reply strictly under §3.1's two-case output-commit fence (active k: WHERE generation = k AND pid IS NOT NULL AND (drained_generation IS NULL OR drained_generation < k) AND spool = s; pre-spawn drain k = g - 1: WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = s); null for OpenCode"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "seat"
+plane = "managed"
+table = "sessions"
+column = "seat"
+owner_script = "engine.state.sessions; starting scripts"
+moment = "in seating transaction; also at birth with holds_seat = 0 when started to take a seat"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "seat_number"
+plane = "managed"
+table = "sessions"
+column = "seat_number"
+owner_script = "engine.state.sessions"
+moment = "in seating transaction (max + 1, 1 at birth, or required --number on first bind after cutover)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "holds_seat"
+plane = "managed"
+table = "sessions"
+column = "holds_seat"
+owner_script = "engine.state.sessions; oc_seal.main; oc_card.main"
+moment = "0 at birth; 1 on new holder and 0 on prior holder in seating CAS; 0 on program seal"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "seat_input"
+plane = "managed"
+table = "sessions"
+column = "seat_input"
+owner_script = "engine.state.sessions"
+moment = "in seating transaction with the holder's first input message id"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "covered_seq"
+plane = "managed"
+table = "sessions"
+column = "covered_seq"
+owner_script = "oc_card.main"
+moment = "0 at birth; raised monotonically to max(covered_seq, M.passed_seq) in stop verb transaction"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "stop_kind"
+plane = "managed"
+table = "sessions"
+column = "stop_kind"
+owner_script = "oc_card.main"
+moment = "in stop verb transaction"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "stopped_at"
+plane = "managed"
+table = "sessions"
+column = "stopped_at"
+owner_script = "oc_card.main"
+moment = "in stop verb transaction"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "context_tokens"
+plane = "managed"
+table = "sessions"
+column = "context_tokens"
+owner_script = "claude_headless.host"
+moment = "when reading completed model call usage report on Claude/Neon spool"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "context_window"
+plane = "managed"
+table = "sessions"
+column = "context_window"
+owner_script = "claude_headless.host"
+moment = "when reading completed model call usage report on Claude/Neon spool"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "context_at"
+plane = "managed"
+table = "sessions"
+column = "context_at"
+owner_script = "claude_headless.host"
+moment = "when reading completed model call usage report on Claude/Neon spool"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "started_at"
+plane = "managed"
+table = "sessions"
+column = "started_at"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "started_by_job"
+plane = "managed"
+table = "sessions"
+column = "started_by_job"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth, immutable: written only when the start act's caller is attested as a listed system unit job:‹unit›; null otherwise and for carried rows at C7 (never duplicates parent)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "close_requested_at"
+plane = "managed"
+table = "sessions"
+column = "close_requested_at"
+owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed)"
+moment = "once WHERE close_requested_at IS NULL when close is requested (for attested listed job:‹unit› listing \"close\" in config/field_ownership.toml, admitted strictly WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›' for its [ap:MGS0KW] cutoff)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "close_requested_by"
+plane = "managed"
+table = "sessions"
+column = "close_requested_by"
+owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed)"
+moment = "with close_requested_at from attested session caller, claude-host on failed start, app:oc-manager-app, or attested listed job:‹unit› listing \"close\" in config/field_ownership.toml (WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›')"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "engine_session_id"
+plane = "managed"
+table = "sessions"
+column = "engine_session_id"
+owner_script = "claude_headless.host; C7 transfer"
+moment = "once CAS WHERE engine_session_id IS NULL from Antigravity session/new or session/fork reply (or copied 1:1 from agy_sessions at C7)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "program_kind"
+plane = "managed"
+table = "sessions"
+column = "program_kind"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth from explicit program argument (program or freestanding; null on carried rows without program stamp)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "transcript_path"
+plane = "managed"
+table = "sessions"
+column = "transcript_path"
+owner_script = "claude_headless.host"
+moment = "once CAS per generation from engine hook input before first model call"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "run_dir"
+plane = "managed"
+table = "sessions"
+column = "run_dir"
+owner_script = "claude_headless.host; C7 transfer"
+moment = "once CAS WHERE run_dir IS NULL at first spawn (or copied 1:1 from host record at C7)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "run_scope"
+plane = "managed"
+table = "sessions"
+column = "run_scope"
+owner_script = "claude_headless.host"
+moment = "cleared null once previous generation ended and before spawning g (in generation-write transaction when drained_generation = g - 1 or g - 1 ended on a later boot_id; during live same-boot replacement, left intact through generation-write and cleared after drained_generation reaches g - 1 by CAS WHERE generation = g AND pid IS NULL AND drained_generation = g - 1 AND close_requested_at IS NULL before spawning g); written once after kernel attestation of entry (/proc/<pid>/cgroup path, pid_start, boot_id, cgroup.events present) via CAS WHERE generation = g AND pid IS NULL AND run_scope IS NULL; null = not attested"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "drained_generation"
+plane = "managed"
+table = "sessions"
+column = "drained_generation"
+owner_script = "claude_headless.host"
+moment = "CAS WHERE drained_generation IS NULL OR drained_generation < g in host end-of-process act after reap/gone, EOF, final read_offset/context_* and coupled Neon replies (pre-spawn drain of replaced live k = g - 1 commits final output strictly under WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = <g - 1's spool> before drained_generation = g - 1 commits), lock close, and Neon pgid/scope empty"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "close_on_done"
+plane = "managed"
+table = "sessions"
+column = "close_on_done"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at session birth from launch arguments (1 ends at --done stop, 0 stays open)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "label"
+plane = "managed"
+table = "sessions"
+column = "label"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main; oc_session.cmd_sub (engine.state.sessions.declare_label)"
+moment = "at session birth from --label; once CAS WHERE label IS NULL by the manager_sub session itself at oc.sh session sub (A1 of [ap:UUSVSN])"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "excluded_families"
+plane = "managed"
+table = "sessions"
+column = "excluded_families"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at birth of programless session from --exclusions or --no-chinese; immutable"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "prompt_source"
+plane = "managed"
+table = "sessions"
+column = "prompt_source"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
+moment = "at start/fork/resume act that composes a prompt (CAS on generation)"
+
+# --- messages (31 rows) ---
+
+[[fields]]
+block = "engine.state.messages"
+field = "id"
+plane = "managed"
+table = "messages"
+column = "id"
+owner_script = "Mail.send (engine.state.messages)"
+moment = "assigned on insert in Mail.send transaction"
+
+[[fields]]
+block = "engine.state.messages"
+field = "key"
+plane = "managed"
+table = "messages"
+column = "key"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert from producer's idempotent operation key"
+
+[[fields]]
+block = "engine.state.messages"
+field = "kind"
+plane = "managed"
+table = "messages"
+column = "kind"
+owner_script = "Mail.send (sending script; seating script; pass/settler)"
+moment = "at message insert"
+
+[[fields]]
+block = "engine.state.messages"
+field = "sender"
+plane = "managed"
+table = "messages"
+column = "sender"
+owner_script = "Mail.send"
+moment = "at message insert from attested caller identity, root's sender for carry, or named no-caller writer (null on carried rows)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "to"
+plane = "managed"
+table = "messages"
+column = "to"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert (session id or seat)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "body"
+plane = "managed"
+table = "messages"
+column = "body"
+owner_script = "Mail.send; Mail.drop_body"
+moment = "written at message insert; set null only by Mail.drop_body CAS"
+
+[[fields]]
+block = "engine.state.messages"
+field = "record"
+plane = "managed"
+table = "messages"
+column = "record"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert from Workflowy record handle created in same call"
+
+[[fields]]
+block = "engine.state.messages"
+field = "reply_to"
+plane = "managed"
+table = "messages"
+column = "reply_to"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert for an answer"
+
+[[fields]]
+block = "engine.state.messages"
+field = "supersedes"
+plane = "managed"
+table = "messages"
+column = "supersedes"
+owner_script = "Mail.send (replacing sender)"
+moment = "at message insert naming replaced root message id"
+
+[[fields]]
+block = "engine.state.messages"
+field = "carry_of"
+plane = "managed"
+table = "messages"
+column = "carry_of"
+owner_script = "engine.state.messages.carry"
+moment = "at carry insert naming root message id"
+
+[[fields]]
+block = "engine.state.messages"
+field = "wake"
+plane = "managed"
+table = "messages"
+column = "wake"
+owner_script = "Mail.send (sending script; ring/dispatch/seating; X14)"
+moment = "at message insert"
+
+[[fields]]
+block = "engine.state.messages"
+field = "delivery"
+plane = "managed"
+table = "messages"
+column = "delivery"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert (immutable): 'steer' for steer, answer, ring, ordinary notice; 'queue' for ask and warm prompt (job:oc-base-warm); 'queue' with --queue on steer/ask; copied from root on carry rows"
+
+[[fields]]
+block = "engine.state.messages"
+field = "created_at"
+plane = "managed"
+table = "messages"
+column = "created_at"
+owner_script = "Mail.send"
+moment = "at message insert (display only, never age order)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "state"
+plane = "managed"
+table = "messages"
+column = "state"
+owner_script = "Mail.send; pass process; engine loop; OpenCode settler; drop/seal/return_waiting; seating transaction; oc_room mail resolve"
+moment = "waiting (or returned if sealed) at insert; passing on claim; passed/not known/waiting on outcome or loop settle; returned on seal/drop/return_waiting/seating; not known resolved only by sender or a person via oc.sh room mail resolve enforcing core's Neon hold and calling resolve gate §12 X15 in its BEGIN IMMEDIATE transaction before dropping or resending"
+
+[[fields]]
+block = "engine.state.messages"
+field = "passed_to"
+plane = "managed"
+table = "messages"
+column = "passed_to"
+owner_script = "pass process"
+moment = "in claim transaction (cleared on return to waiting)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "native_id"
+plane = "managed"
+table = "messages"
+column = "native_id"
+owner_script = "pass process"
+moment = "in claim transaction (cleared on return to waiting)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "generation"
+plane = "managed"
+table = "messages"
+column = "generation"
+owner_script = "pass process"
+moment = "in claim transaction from target session's current generation (null for OpenCode)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "claim_pid"
+plane = "managed"
+table = "messages"
+column = "claim_pid"
+owner_script = "pass process"
+moment = "in claim transaction from claiming pass process witness"
+
+[[fields]]
+block = "engine.state.messages"
+field = "claim_start"
+plane = "managed"
+table = "messages"
+column = "claim_start"
+owner_script = "pass process"
+moment = "in claim transaction from claiming pass process witness"
+
+[[fields]]
+block = "engine.state.messages"
+field = "claim_boot"
+plane = "managed"
+table = "messages"
+column = "claim_boot"
+owner_script = "pass process"
+moment = "in claim transaction from claiming pass process witness"
+
+[[fields]]
+block = "engine.state.messages"
+field = "claims"
+plane = "managed"
+table = "messages"
+column = "claims"
+owner_script = "Mail.send; pass process"
+moment = "0 at insert (and carried rows); incremented monotonically by 1 in each claim CAS, never cleared"
+
+[[fields]]
+block = "engine.state.messages"
+field = "rang_on"
+plane = "managed"
+table = "messages"
+column = "rang_on"
+owner_script = "pass process"
+moment = "written in each ring claim transaction; cleared on return to waiting; final when state = passed"
+
+[[fields]]
+block = "engine.state.messages"
+field = "marked_at"
+plane = "managed"
+table = "messages"
+column = "marked_at"
+owner_script = "pass process"
+moment = "CAS on claim witness immediately before calling adapter"
+
+[[fields]]
+block = "engine.state.messages"
+field = "passed_at"
+plane = "managed"
+table = "messages"
+column = "passed_at"
+owner_script = "pass process; OpenCode settler"
+moment = "in transaction recording state = passed"
+
+[[fields]]
+block = "engine.state.messages"
+field = "passed_seq"
+plane = "managed"
+table = "messages"
+column = "passed_seq"
+owner_script = "pass process; OpenCode settler"
+moment = "in transaction recording state = passed (max + 1 per target session)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "replied_at"
+plane = "managed"
+table = "messages"
+column = "replied_at"
+owner_script = "claude_headless.host"
+moment = "on Neon when reading prompt reply on spool in read_offset transaction under §3.1's active or pre-spawn drain output-commit fence (case (a): WHERE generation = k AND pid IS NOT NULL AND (drained_generation IS NULL OR drained_generation < k) AND spool = s; case (b): WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = s; Neon replies pinned by WHERE native_id = <rpc id> AND generation = k)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "reply_error"
+plane = "managed"
+table = "messages"
+column = "reply_error"
+owner_script = "claude_headless.host"
+moment = "on Neon when reading prompt error reply on spool in read_offset transaction under §3.1's active or pre-spawn drain output-commit fence (case (a): WHERE generation = k AND pid IS NOT NULL AND (drained_generation IS NULL OR drained_generation < k) AND spool = s; case (b): WHERE generation = g AND pid IS NULL AND (drained_generation IS NULL OR drained_generation < g - 1) AND spool = s; Neon replies pinned by WHERE native_id = <rpc id> AND generation = k)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "refused_at"
+plane = "managed"
+table = "messages"
+column = "refused_at"
+owner_script = "pass process"
+moment = "in CAS returning row from passing to waiting on proved pre-write refusal"
+
+[[fields]]
+block = "engine.state.messages"
+field = "refused_why"
+plane = "managed"
+table = "messages"
+column = "refused_why"
+owner_script = "pass process"
+moment = "in CAS returning row from passing to waiting on proved pre-write refusal"
+
+[[fields]]
+block = "engine.state.messages"
+field = "returned_why"
+plane = "managed"
+table = "messages"
+column = "returned_why"
+owner_script = "oc_seal.main; Mail.send; engine loop; seating transaction; drop verb; C7 cutover; Mail.return_waiting"
+moment = "when state transitions to returned (sealed, session_closed, superseded — including seating transaction returning an outgoing Claude/Neon holder's waiting gone: ring when an OpenCode successor takes the seat — dropped, covered, retired; never excluded)"
+
+[[fields]]
+block = "engine.state.messages"
+field = "body_dropped_at"
+plane = "managed"
+table = "messages"
+column = "body_dropped_at"
+owner_script = "Mail.drop_body (called by job:oc-engine-retention)"
+moment = "in Mail.drop_body BEGIN IMMEDIATE CAS when setting body null on eligible passed/returned row"
+
+[[fields]]
+block = "engine.state.messages"
+field = "door"
+plane = "managed"
+table = "messages"
+column = "door"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: verified App door ('cloudflare_access:*', 'paired:*', or 'loopback') for non-carry app: sends; NULL for non-app senders and carry rows"
+
+[[fields]]
+block = "engine.state.messages"
+field = "original_text"
+plane = "managed"
+table = "messages"
+column = "original_text"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: Dan's original dictation/text exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "reply_segments_json"
+plane = "managed"
+table = "messages"
+column = "reply_segments_json"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: validated JSON array of quote/dan segments exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "author_kind"
+plane = "managed"
+table = "messages"
+column = "author_kind"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: derived strictly from attested (sender, kind, door) ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'); NULL on carry rows"
+
+[[fields]]
+block = "engine.state.messages"
+field = "ref"
+plane = "managed"
+table = "messages"
+column = "ref"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert from sender's own --about REF argument (D4-12, CQ-2); free sender reference, NULL when omitted"
+
+# --- cutover (2 rows; structural key cutover.id excluded) ---
+
+[[fields]]
+block = "engine.state.cutover"
+field = "boot_id"
+plane = "managed"
+table = "cutover"
+column = "boot_id"
+owner_script = "C7 cutover act"
+moment = "once at C7 cutover from /proc/sys/kernel/random/boot_id"
+
+[[fields]]
+block = "engine.state.cutover"
+field = "recorded_at"
+plane = "managed"
+table = "cutover"
+column = "recorded_at"
+owner_script = "C7 cutover act"
+moment = "once at C7 cutover alongside boot_id"
+
+# --- sessions F1/F3 additive locked columns (7 rows, STATE_SCHEMA step 2, CH-F1-1 / [ap:8F4HCI]) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "row"
+plane = "managed"
+table = "sessions"
+column = "row"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "context_target"
+plane = "managed"
+table = "sessions"
+column = "context_target"
+owner_script = "F1 X1(phase='record')"
+moment = "once at session birth inside sessions.start state transaction from launch --target / context_target (nullable REAL CHECK > 0 AND <= 1, zero SQL default, CH-F1-1)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "login"
+plane = "managed"
+table = "sessions"
+column = "login"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction from preflight Room.login_selection (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "login_dir"
+plane = "managed"
+table = "sessions"
+column = "login_dir"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction alongside login (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "login_scope"
+plane = "managed"
+table = "sessions"
+column = "login_scope"
+owner_script = "F1 X1(phase='record')"
+moment = "at Claude session start or resume inside sessions.start or next_generation state transaction alongside login (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "pool"
+plane = "managed"
+table = "sessions"
+column = "pool"
+owner_script = "F3 X1(phase='record')"
+moment = "at session start or resume inside sessions.start or next_generation state transaction from allocator pool selection (nullable, zero SQL default)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "pool_read"
+plane = "managed"
+table = "sessions"
+column = "pool_read"
+owner_script = "F3 X1(phase='record')"
+moment = "at session start or resume inside sessions.start or next_generation state transaction recording pool-read evidence alongside pool (nullable, zero SQL default)"
+
+# ------------------------------------------------------------------------------
+# F6 Desk-flow managed table ownership rows (LOCK [ap:HFMW0X], Design §5.4 rev 37c, U8-P8).
+# Module "desk" v4 tables: desk_relays, desk_runs, desk_run_items, desk_rulings,
+# desk_ruling_bodies, desk_ruling_notes, desk_ruling_evidence, desk_ruling_fates,
+# desk_modes, desk_counters, desk_seq_log. Zero core tables/columns/indexes added.
+# ------------------------------------------------------------------------------
+
+# --- desk_relays ---
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "id"
+plane = "managed"
+table = "desk_relays"
+column = "id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "assigned on insert in atomic (desk, state) custody transfer transaction"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "root_message_id"
+plane = "managed"
+table = "desk_relays"
+column = "root_message_id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from root_of(source)"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "source_message_id"
+plane = "managed"
+table = "desk_relays"
+column = "source_message_id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert naming the delivered message being relayed or transferred"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "relay_message_id"
+plane = "managed"
+table = "desk_relays"
+column = "relay_message_id"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from the Mail.send row committed in the same (desk, state) transaction"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "from_seat"
+plane = "managed"
+table = "desk_relays"
+column = "from_seat"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert naming the prior custodian seat"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "to_seat"
+plane = "managed"
+table = "desk_relays"
+column = "to_seat"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert naming the new custodian seat"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "transfer_kind"
+plane = "managed"
+table = "desk_relays"
+column = "transfer_kind"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from closed six-value set (inbox_relay, escalate, ruling_to_manager, ruling_to_program, primary_relay, primary_revision)"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "relayed_by"
+plane = "managed"
+table = "desk_relays"
+column = "relayed_by"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert from attested I-3 caller session id"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "relayed_at"
+plane = "managed"
+table = "desk_relays"
+column = "relayed_at"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert as epoch seconds"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "run_id"
+plane = "managed"
+table = "desk_relays"
+column = "run_id"
+owner_script = "engine.desk.store.Desk.{commit_ruling,finish_run}"
+moment = "set for Desk-run transfers (ruling_to_manager, ruling_to_program, escalate); null for inbox_relay/primary_relay/primary_revision"
+
+[[fields]]
+block = "engine.desk.desk_relays"
+field = "seq"
+plane = "managed"
+table = "desk_relays"
+column = "seq"
+owner_script = "engine.desk.store.Desk.{record_inbox_relay,commit_ruling,finish_run,relay_from_primary}"
+moment = "at custody transfer insert as COALESCE(MAX(seq), 0) + 1 per root_message_id"
+
+# --- desk_runs ---
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "run_id"
+plane = "managed"
+table = "desk_runs"
+column = "run_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start (or carried at v4 migration)"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "desk_label"
+plane = "managed"
+table = "desk_runs"
+column = "desk_label"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from allocated Desk-NNN counter"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "desk_session"
+plane = "managed"
+table = "desk_runs"
+column = "desk_session"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start naming the fresh desk-run session W"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "dispatcher"
+plane = "managed"
+table = "desk_runs"
+column = "dispatcher"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from attested role:desk/role:primary caller"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "state"
+plane = "managed"
+table = "desk_runs"
+column = "state"
+owner_script = "F6 X8; engine.desk.store.Desk.{finish_run,close_run}"
+moment = "open at X8 start; finished at finish_run; superseded at close_run"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "m1_message_id"
+plane = "managed"
+table = "desk_runs"
+column = "m1_message_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from the M1 message id inserted in the same tx"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "escalate_message_id"
+plane = "managed"
+table = "desk_runs"
+column = "escalate_message_id"
+owner_script = "engine.desk.store.Desk.finish_run"
+moment = "at finish_run when escalations or for_dan items send desk-escalate:<run_id>"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "card_notice_message_id"
+plane = "managed"
+table = "desk_runs"
+column = "card_notice_message_id"
+owner_script = "engine.desk.store.Desk.{finish_run,close_run}"
+moment = "at finish_run or close_run when CARDS_OR_SHOWN_SQL matches and desk-cards:<run_id> is sent"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "for_dan_json"
+plane = "managed"
+table = "desk_runs"
+column = "for_dan_json"
+owner_script = "engine.desk.store.Desk.finish_run"
+moment = "at finish_run from declared --for-dan ids"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "started_at"
+plane = "managed"
+table = "desk_runs"
+column = "started_at"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start as epoch seconds"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "finished_at"
+plane = "managed"
+table = "desk_runs"
+column = "finished_at"
+owner_script = "engine.desk.store.Desk.{finish_run,close_run}"
+moment = "at finish_run or close_run as epoch seconds"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "why"
+plane = "managed"
+table = "desk_runs"
+column = "why"
+owner_script = "engine.desk.store.Desk.close_run"
+moment = "at close_run recording timed_out or superseded (or pre_c7 migration reason)"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "mode_by_program_json"
+plane = "managed"
+table = "desk_runs"
+column = "mode_by_program_json"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start recording snapshot of program modes"
+
+[[fields]]
+block = "engine.desk.desk_runs"
+field = "legacy_imported"
+plane = "managed"
+table = "desk_runs"
+column = "legacy_imported"
+owner_script = "F6 X8; engine.desk.schema"
+moment = "0 for live v4 runs; 1 for pre-C7 terminal history migrated by schema step 4"
+
+# --- desk_run_items ---
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "run_id"
+plane = "managed"
+table = "desk_run_items"
+column = "run_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "root_message_id"
+plane = "managed"
+table = "desk_run_items"
+column = "root_message_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start (unique while state='open')"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "source_message_id"
+plane = "managed"
+table = "desk_run_items"
+column = "source_message_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start naming root_of(M-i) delivered to role:desk"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "state"
+plane = "managed"
+table = "desk_run_items"
+column = "state"
+owner_script = "F6 X8; engine.desk.store.Desk.{finish_run,close_run}"
+moment = "open at X8 start; done at finish_run or close_run (when exited); released at close_run (when unexited)"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "exit"
+plane = "managed"
+table = "desk_run_items"
+column = "exit"
+owner_script = "engine.desk.store.Desk.{commit_ruling,finish_run}"
+moment = "null at start; ruled at commit_ruling; escalated at finish_run"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "ruling_id"
+plane = "managed"
+table = "desk_run_items"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling binding the item to its committed DR ruling id"
+
+[[fields]]
+block = "engine.desk.desk_run_items"
+field = "prior_released_run_id"
+plane = "managed"
+table = "desk_run_items"
+column = "prior_released_run_id"
+owner_script = "F6 X8 (engine.desk.fillers.x8_start_run)"
+moment = "at U2-P5 Tx2 Desk run start from desk_run_items_root_released"
+
+# --- desk_rulings ---
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "ruling_id"
+plane = "managed"
+table = "desk_rulings"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "allocated at commit_ruling after delivery succeeds"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "run_id"
+plane = "managed"
+table = "desk_rulings"
+column = "run_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "item_ref"
+plane = "managed"
+table = "desk_rulings"
+column = "item_ref"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "inbox_n"
+plane = "managed"
+table = "desk_rulings"
+column = "inbox_n"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling (nullable)"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "program_ap"
+plane = "managed"
+table = "desk_rulings"
+column = "program_ap"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "outcome"
+plane = "managed"
+table = "desk_rulings"
+column = "outcome"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "state"
+plane = "managed"
+table = "desk_rulings"
+column = "state"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate}"
+moment = "active at commit_ruling; answered/confirmed/overruled/wiped at record_fate"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "authority_rev"
+plane = "managed"
+table = "desk_rulings"
+column = "authority_rev"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate}"
+moment = "1 at commit_ruling; incremented at record_fate"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "authority_actor"
+plane = "managed"
+table = "desk_rulings"
+column = "authority_actor"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate}"
+moment = "explicitly written at commit_ruling and record_fate (no SQL default)"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "bar_json"
+plane = "managed"
+table = "desk_rulings"
+column = "bar_json"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "bar_met"
+plane = "managed"
+table = "desk_rulings"
+column = "bar_met"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "undoable"
+plane = "managed"
+table = "desk_rulings"
+column = "undoable"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "show_dan"
+plane = "managed"
+table = "desk_rulings"
+column = "show_dan"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "attention"
+plane = "managed"
+table = "desk_rulings"
+column = "attention"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "desk_label"
+plane = "managed"
+table = "desk_rulings"
+column = "desk_label"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "written_by"
+plane = "managed"
+table = "desk_rulings"
+column = "written_by"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling from attested desk-run caller session id"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "written_at_ms"
+plane = "managed"
+table = "desk_rulings"
+column = "written_at_ms"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling in epoch milliseconds"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "written_day"
+plane = "managed"
+table = "desk_rulings"
+column = "written_day"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling as UTC YYYY-MM-DD"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "root_message_id"
+plane = "managed"
+table = "desk_rulings"
+column = "root_message_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling naming the claimed item's root message id"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "deliver"
+plane = "managed"
+table = "desk_rulings"
+column = "deliver"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling from explicit --deliver (answer, to-program, to-manager, recorded)"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "answer_message_id"
+plane = "managed"
+table = "desk_rulings"
+column = "answer_message_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when deliver='answer' commits its answer/revision message"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "found_answer_id"
+plane = "managed"
+table = "desk_rulings"
+column = "found_answer_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when deliver='recorded' on an ask names verified --answer-found"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "revises"
+plane = "managed"
+table = "desk_rulings"
+column = "revises"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when --revises DR-prior is supplied"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "ruling_message_id"
+plane = "managed"
+table = "desk_rulings"
+column = "ruling_message_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling when deliver='to-program' or 'to-manager' sends its steer/notice message"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "report_ap"
+plane = "managed"
+table = "desk_rulings"
+column = "report_ap"
+owner_script = "engine.desk.store.Desk.record_report_ap"
+moment = "sole writer at oc.sh desk explain --write-report after point.capture returns handle"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "grill_json"
+plane = "managed"
+table = "desk_rulings"
+column = "grill_json"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling recording {used, proxy_session, rounds}"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "pre_c7_report"
+plane = "managed"
+table = "desk_rulings"
+column = "pre_c7_report"
+owner_script = "engine.desk.schema"
+moment = "populated once read-only at schema step 4 from pre-C7 report columns; never written post-C7"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "legacy_imported"
+plane = "managed"
+table = "desk_rulings"
+column = "legacy_imported"
+owner_script = "engine.desk.store.Desk.commit_ruling; engine.desk.schema"
+moment = "0 for live v4 rulings; 1 for pre-C7 migrated rulings"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "updated_seq"
+plane = "managed"
+table = "desk_rulings"
+column = "updated_seq"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
+moment = "monotonically assigned from desk_counters.ruling_seq on every ruling mutation"
+
+[[fields]]
+block = "engine.desk.desk_rulings"
+field = "updated_at_ms"
+plane = "managed"
+table = "desk_rulings"
+column = "updated_at_ms"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
+moment = "epoch milliseconds updated alongside updated_seq"
+
+# --- desk_ruling_bodies / notes / evidence / fates / modes / counters / seq_log ---
+
+[[fields]]
+block = "engine.desk.desk_ruling_bodies"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_bodies"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling alongside desk_rulings body fields"
+
+[[fields]]
+block = "engine.desk.desk_ruling_notes"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_notes"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling alongside normalized ruling notes"
+
+[[fields]]
+block = "engine.desk.desk_ruling_evidence"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_evidence"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.commit_ruling"
+moment = "at commit_ruling alongside normalized ruling evidence rows"
+
+[[fields]]
+block = "engine.desk.desk_ruling_fates"
+field = "ruling_id"
+plane = "managed"
+table = "desk_ruling_fates"
+column = "ruling_id"
+owner_script = "engine.desk.store.Desk.record_fate"
+moment = "at record_fate appending immutable fate audit rows"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "scope"
+plane = "managed"
+table = "desk_modes"
+column = "scope"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested role:primary/role:desk set_mode (no 'schema' seed row)"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "bar_json"
+plane = "managed"
+table = "desk_modes"
+column = "bar_json"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "grill_mode"
+plane = "managed"
+table = "desk_modes"
+column = "grill_mode"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode (auto, required, off)"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "set_by"
+plane = "managed"
+table = "desk_modes"
+column = "set_by"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode from caller session id"
+
+[[fields]]
+block = "engine.desk.desk_modes"
+field = "set_at_ms"
+plane = "managed"
+table = "desk_modes"
+column = "set_at_ms"
+owner_script = "engine.desk.store.Desk.set_mode"
+moment = "at attested set_mode in epoch milliseconds"
+
+[[fields]]
+block = "engine.desk.desk_counters"
+field = "key"
+plane = "managed"
+table = "desk_counters"
+column = "key"
+owner_script = "engine.desk.schema.ensure; engine.desk.store.Desk"
+moment = "seeded/updated for store_id, ruling_seq, ruling_chain_hash, desk_label, and DR-* counters"
+
+[[fields]]
+block = "engine.desk.desk_seq_log"
+field = "seq"
+plane = "managed"
+table = "desk_seq_log"
+column = "seq"
+owner_script = "engine.desk.store.Desk.{commit_ruling,record_fate,record_report_ap}"
+moment = "append-only witness log paired with ruling_chain_hash"
+
+# --- F2 garbage-collection, dev_roots, and snapshots fields (54 rows, F2 LOCK [ap:ZY46P7], §3.9.1 & §3.9.10) ---
+
+[[fields]]
+block = "engine.purge.purges"
+field = "target"
+plane = "managed"
+table = "purges"
+column = "target"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "at core close (X6) or explicit foreign purge act, naming session id or foreign:<engine>:<native_id>"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "engine"
+plane = "managed"
+table = "purges"
+column = "engine"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "at insert alongside target (claude, opencode, or antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "engine_session_id"
+plane = "managed"
+table = "purges"
+column = "engine_session_id"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "at insert (sessions.engine_session_id on antigravity or sessions.id on claude/opencode, or foreign native id) or updated once from NULL before plan/purge"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "state"
+plane = "managed"
+table = "purges"
+column = "state"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "pending at core close (X6) or --replan; planned/plan_returned/deleting/withdrawn/purged/restored by CAS in history_trim.py"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "plan_count"
+plane = "managed"
+table = "purges"
+column = "plan_count"
+owner_script = "F2 X6(on_session_close) / history_trim.py"
+moment = "0 at insert and incremented by +1 on each transition into planned"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "planned_at"
+plane = "managed"
+table = "purges"
+column = "planned_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded in the sweep plan step transaction"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "plan_notice_key"
+plane = "managed"
+table = "purges"
+column = "plan_notice_key"
+owner_script = "history_trim.py"
+moment = "purge-plan:<sha256_16> written in the plan step alongside its Mail.send notice and cleared on withdrawn/purged"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "archive_path"
+plane = "managed"
+table = "purges"
+column = "archive_path"
+owner_script = "history_trim.py"
+moment = "verified .tar.gz path recorded in the deleting tombstone transaction on archived Claude/OpenCode (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "archive_sha256"
+plane = "managed"
+table = "purges"
+column = "archive_sha256"
+owner_script = "history_trim.py"
+moment = "verified .tar.gz SHA-256 recorded in the deleting tombstone transaction alongside archive_path (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "members_json"
+plane = "managed"
+table = "purges"
+column = "members_json"
+owner_script = "history_trim.py"
+moment = "canonical JSON array of resolved target paths/ids recorded in the deleting tombstone transaction and kept through purged"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "started_at"
+plane = "managed"
+table = "purges"
+column = "started_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded in the deleting tombstone transaction"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "started_by"
+plane = "managed"
+table = "purges"
+column = "started_by"
+owner_script = "history_trim.py"
+moment = "attested caller (job:oc-history-sweep or session id) recorded in the deleting tombstone transaction"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "ended_at"
+plane = "managed"
+table = "purges"
+column = "ended_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded on withdrawn, plan_returned, or purged transition"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "why"
+plane = "managed"
+table = "purges"
+column = "why"
+owner_script = "history_trim.py"
+moment = "holding fact or purge outcome note recorded on withdrawn, plan_returned, or purged transition"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "restored_at"
+plane = "managed"
+table = "purges"
+column = "restored_at"
+owner_script = "history_trim.py"
+moment = "UTC timestamp recorded by the restore act on archived Claude/OpenCode (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purges"
+field = "restored_by"
+plane = "managed"
+table = "purges"
+column = "restored_by"
+owner_script = "history_trim.py"
+moment = "attested session caller recorded by the restore act on archived Claude/OpenCode (always NULL on antigravity)"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "use_id"
+plane = "managed"
+table = "purge_uses"
+column = "use_id"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at load/fork pre_effect (start_key) or start (<session>:<generation>) inside ('purge','state') transaction"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "engine"
+plane = "managed"
+table = "purge_uses"
+column = "engine"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at insert alongside use_id"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "source_native_id"
+plane = "managed"
+table = "purge_uses"
+column = "source_native_id"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at insert naming the source native conversation id guarded against deletion"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "started_session"
+plane = "managed"
+table = "purge_uses"
+column = "started_session"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "at Claude/Neon start insert or populated via COALESCE at OpenCode outcome transition"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "started_generation"
+plane = "managed"
+table = "purge_uses"
+column = "started_generation"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "explicit integer generation at Claude/Neon start insert (NULL on OpenCode)"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "boot_id"
+plane = "managed"
+table = "purge_uses"
+column = "boot_id"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "kernel /proc/sys/kernel/random/boot_id read at insert"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "state"
+plane = "managed"
+table = "purge_uses"
+column = "state"
+owner_script = "F2 X12(on_purge_fence) / reconcile_purge_uses_for_boot"
+moment = "active at insert; ended at act-time outcome (drained/failed_start/engine_replied/gate_refused) or boot_id mismatch reboot reconciliation"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "created_at"
+plane = "managed"
+table = "purge_uses"
+column = "created_at"
+owner_script = "F2 X12(on_purge_fence)"
+moment = "UTC timestamp recorded at insert"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "ended_at"
+plane = "managed"
+table = "purge_uses"
+column = "ended_at"
+owner_script = "F2 X12(on_purge_fence) / reconcile_purge_uses_for_boot"
+moment = "UTC timestamp recorded on transition from active to ended (NULL while active)"
+
+[[fields]]
+block = "engine.purge.purge_uses"
+field = "ended_why"
+plane = "managed"
+table = "purge_uses"
+column = "ended_why"
+owner_script = "F2 X12(on_purge_fence) / reconcile_purge_uses_for_boot"
+moment = "exact ending reason (drained, failed_start, engine_replied, gate_refused, or reboot) set alongside ended_at"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "session_id"
+plane = "managed"
+table = "history_captures"
+column = "session_id"
+owner_script = "oc_history.py / history_trim.py"
+moment = "at reduced-History capture commit (oc_history.py) or explicit --no-transcript waiver (history_trim.py)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "engine"
+plane = "managed"
+table = "history_captures"
+column = "engine"
+owner_script = "oc_history.py / history_trim.py"
+moment = "at capture or operator waiver commit alongside session_id"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "engine_session_id"
+plane = "managed"
+table = "history_captures"
+column = "engine_session_id"
+owner_script = "oc_history.py / history_trim.py"
+moment = "at capture or operator waiver commit (NULL only when sessions.engine_session_id IS NULL)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "status"
+plane = "managed"
+table = "history_captures"
+column = "status"
+owner_script = "oc_history.py / history_trim.py"
+moment = "captured by oc_history.py after archive.sqlite3 commit or operator_waived by history_trim.py on explicit --no-transcript --apply"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "source_path"
+plane = "managed"
+table = "history_captures"
+column = "source_path"
+owner_script = "oc_history.py"
+moment = "live verified transcript path recorded iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "source_sha256"
+plane = "managed"
+table = "history_captures"
+column = "source_sha256"
+owner_script = "oc_history.py"
+moment = "live verified transcript SHA-256 recorded iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "source_size"
+plane = "managed"
+table = "history_captures"
+column = "source_size"
+owner_script = "oc_history.py"
+moment = "live verified transcript byte length recorded iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "archive_key"
+plane = "managed"
+table = "history_captures"
+column = "archive_key"
+owner_script = "oc_history.py"
+moment = "archive.sqlite3 sessions.key recorded after archive commit iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "body_sha256"
+plane = "managed"
+table = "history_captures"
+column = "body_sha256"
+owner_script = "oc_history.py"
+moment = "verified archive.sqlite3 sessions.body_sha256 recorded after archive commit iff status='captured' (NULL iff operator_waived)"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "recorded_at"
+plane = "managed"
+table = "history_captures"
+column = "recorded_at"
+owner_script = "oc_history.py / history_trim.py"
+moment = "UTC timestamp recorded at capture or operator waiver commit"
+
+[[fields]]
+block = "engine.purge.history_captures"
+field = "recorded_by"
+plane = "managed"
+table = "history_captures"
+column = "recorded_by"
+owner_script = "oc_history.py / history_trim.py"
+moment = "attested caller (job:oc-history-capture, job:oc-history-sweep, or session id) at capture or waiver commit"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "root_path"
+plane = "managed"
+table = "dev_roots"
+column = "root_path"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "canonical realpath inserted on creating act success inside Store.write('dev_roots')"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "program"
+plane = "managed"
+table = "dev_roots"
+column = "program"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "owning program [ap:CORE] from --program at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "kind"
+plane = "managed"
+table = "dev_roots"
+column = "kind"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "worktree, scratch, or clone recorded at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "repo_path"
+plane = "managed"
+table = "dev_roots"
+column = "repo_path"
+owner_script = "oc_worktree.py"
+moment = "canonical primary checkout path recorded iff kind='worktree' (NULL for scratch/clone)"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "state"
+plane = "managed"
+table = "dev_roots"
+column = "state"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "active on creating act success; removed on removal act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "created_by"
+plane = "managed"
+table = "dev_roots"
+column = "created_by"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "attested session caller recorded at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "created_at"
+plane = "managed"
+table = "dev_roots"
+column = "created_at"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "UTC timestamp recorded at creating act"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "removed_at"
+plane = "managed"
+table = "dev_roots"
+column = "removed_at"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "UTC timestamp recorded on transition to removed (NULL while active)"
+
+[[fields]]
+block = "engine.dev_roots.dev_roots"
+field = "removed_by"
+plane = "managed"
+table = "dev_roots"
+column = "removed_by"
+owner_script = "oc_worktree.py / oc_dev_artifacts.py"
+moment = "attested session caller or job:oc-archive-daily recorded on transition to removed (NULL while active)"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "handle"
+plane = "managed"
+table = "snapshots"
+column = "handle"
+owner_script = "oc_sessions.py"
+moment = "fresh [ap:CORE] minted and inserted before calling NEXUS capture inside Store.write('snapshots')"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "dock"
+plane = "managed"
+table = "snapshots"
+column = "dock"
+owner_script = "oc_sessions.py"
+moment = "target Workflowy Dock handle recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "mode"
+plane = "managed"
+table = "snapshots"
+column = "mode"
+owner_script = "oc_sessions.py"
+moment = "program, shelves, or scoped recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "scope_key"
+plane = "managed"
+table = "snapshots"
+column = "scope_key"
+owner_script = "oc_sessions.py"
+moment = "empty string for program/shelves or sorted comma-joined program AP-IDs for scoped recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "root_uuid"
+plane = "managed"
+table = "snapshots"
+column = "root_uuid"
+owner_script = "oc_sessions.py"
+moment = "Workflowy UUID returned by anchor.point.capture on acknowledgement (NULL until reply)"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "created_at"
+plane = "managed"
+table = "snapshots"
+column = "created_at"
+owner_script = "oc_sessions.py"
+moment = "UTC timestamp recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "created_by"
+plane = "managed"
+table = "snapshots"
+column = "created_by"
+owner_script = "oc_sessions.py"
+moment = "attested session caller recorded at insert"
+
+[[fields]]
+block = "engine.snapshots.snapshots"
+field = "etched_at"
+plane = "managed"
+table = "snapshots"
+column = "etched_at"
+owner_script = "oc_sessions.py"
+moment = "UTC timestamp recorded once snapshot etch completes"
+
+# ------------------------------------------------------------------------------
+# F5 supervision managed field ownership rows (Unit 4 4c-f5, Design §3.15).
+# 24 static plane = "managed" rows (6 session_supervision + 3 recovered_generations + 15 unit_notices).
+# ------------------------------------------------------------------------------
+
+# --- session_supervision (6 rows) ---
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "session"
+plane = "managed"
+table = "session_supervision"
+column = "session"
+owner_script = "engine.supervision.hooks; engine.supervision.deadlines"
+moment = "at session birth (X1) or first supervision act inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "deadline_n"
+plane = "managed"
+table = "session_supervision"
+column = "deadline_n"
+owner_script = "engine.supervision.deadlines.Deadlines.issue"
+moment = "0 at row creation; incremented monotonically at every issued work deadline inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "deadline_id"
+plane = "managed"
+table = "session_supervision"
+column = "deadline_id"
+owner_script = "engine.supervision.deadlines.Deadlines.issue"
+moment = "NULL when deadline_n = 0; set to the issued messages.id at every Deadlines.issue inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "base_gone_id"
+plane = "managed"
+table = "session_supervision"
+column = "base_gone_id"
+owner_script = "engine.supervision.deadlines.Deadlines.issue_base_gone"
+moment = "set to the issued base-gone messages.id on Claude role='base' birth or resume inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "auto_resume_on_mail"
+plane = "managed"
+table = "session_supervision"
+column = "auto_resume_on_mail"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "at session birth from explicit start_args or Desk D-711/M-208 default, or on explicit resume flag (NULL means not recorded)"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "last_checkin_at"
+plane = "managed"
+table = "session_supervision"
+column = "last_checkin_at"
+owner_script = "engine.supervision.deadlines.Deadlines.checkin"
+moment = "solely written by oc.sh checkin in its own deadline renewal transaction; never written by X1/X2/X3/X5/X6"
+
+# --- recovered_generations (3 rows) ---
+
+[[fields]]
+block = "engine.supervision.recovered_generations"
+field = "session"
+plane = "managed"
+table = "recovered_generations"
+column = "session"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "in X1(phase='record') strictly after X20 admission and UPDATE sessions for attested job:oc-session-recover"
+
+[[fields]]
+block = "engine.supervision.recovered_generations"
+field = "generation"
+plane = "managed"
+table = "recovered_generations"
+column = "generation"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "in X1(phase='record') strictly after X20 admission and UPDATE sessions for attested job:oc-session-recover"
+
+[[fields]]
+block = "engine.supervision.recovered_generations"
+field = "source_generation"
+plane = "managed"
+table = "recovered_generations"
+column = "source_generation"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "in X1(phase='record') strictly after X20 admission and UPDATE sessions (generation - 1)"
+
+# --- unit_notices (15 rows) ---
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "manager"
+plane = "managed"
+table = "unit_notices"
+column = "manager"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "at unit outage fault or all-clear publication inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "unit"
+plane = "managed"
+table = "unit_notices"
+column = "unit"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "at unit outage fault or all-clear publication inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "message_id"
+plane = "managed"
+table = "unit_notices"
+column = "message_id"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "paired atomically with the inserted messages.id for the current outage head"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "meaning"
+plane = "managed"
+table = "unit_notices"
+column = "meaning"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "set to 'fault' or 'all_clear' at publication inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "reason"
+plane = "managed"
+table = "unit_notices"
+column = "reason"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "set to the closed-vocabulary fault or all-clear reason at publication"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "source"
+plane = "managed"
+table = "unit_notices"
+column = "source"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "set to 'stop', 'watch', 'completed_run', or 'completed_pass' at publication"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "invocation_id"
+plane = "managed"
+table = "unit_notices"
+column = "invocation_id"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded as evidence from native INVOCATION_ID/InvocationID (nullable; never part of fault identity)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "service_result"
+plane = "managed"
+table = "unit_notices"
+column = "service_result"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from native SERVICE_RESULT/Result at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "exit_code"
+plane = "managed"
+table = "unit_notices"
+column = "exit_code"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from normalized EXIT_CODE/ExecMainCode at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "exit_status"
+plane = "managed"
+table = "unit_notices"
+column = "exit_status"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from normalized EXIT_STATUS/ExecMainStatus at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "active_state"
+plane = "managed"
+table = "unit_notices"
+column = "active_state"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from native ActiveState at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "sub_state"
+plane = "managed"
+table = "unit_notices"
+column = "sub_state"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from native SubState at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "error_code"
+plane = "managed"
+table = "unit_notices"
+column = "error_code"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded for read_unavailable faults at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "native_facts_json"
+plane = "managed"
+table = "unit_notices"
+column = "native_facts_json"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded as original typed JSON for infrastructure_failed watch observations (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "observed_at"
+plane = "managed"
+table = "unit_notices"
+column = "observed_at"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded as the observing act's epoch timestamp at publication"
+
+# --- sessions D-3 additive core columns (2 rows, STATE_SCHEMA step 3, packet-d2d3-e / [ap:VU743F]) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "cwd"
+plane = "managed"
+table = "sessions"
+column = "cwd"
+owner_script = "claude_headless.host; claude_headless.antigravity; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from start act cwd (absolute path; inherited on fork unless overridden; immutable; null on OpenCode; copied 1:1 from host record at C7)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "effort"
+plane = "managed"
+table = "sessions"
+column = "effort"
+owner_script = "claude_headless.host; claude_headless.antigravity; engine.state.sessions.next_generation; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from validated canonical effort (inherited on fork unless overridden; updated only by explicit operator resume in next_generation; null on OpenCode; copied 1:1 from host record at C7)"
+
+# --- programs F4 additive column (1 row, STATE_SCHEMA step 4, F4 LOCK [ap:Q3ACVR] §3.14.6) ---
+
+[[fields]]
+block = "engine.state.programs"
+field = "export_opt_out"
+plane = "managed"
+table = "programs"
+column = "export_opt_out"
+owner_script = "engine.state.programs.set_export_opt_out; oc_room._program_meta_set"
+moment = "explicitly declared by role:primary or program:[ap:CORE] holder inside Store.write('state') (NULL/0 exportable, 1 excluded from oc.sh export; NULL at birth and C7)"
+
+# --- F1 login module single-owner tables (Design §3.8, Store.write("login")) ---
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "engine"
+plane = "managed"
+table = "login_selection"
+column = "engine"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "singleton primary key ('claude') written inside Store.write('login') on selection commit"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "label"
+plane = "managed"
+table = "login_selection"
+column = "label"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "enrolled Claude login label committed inside Store.write('login')"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "config_dir"
+plane = "managed"
+table = "login_selection"
+column = "config_dir"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "enrolled login directory path or 'default' verified at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "identity"
+plane = "managed"
+table = "login_selection"
+column = "identity"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "SHA-256 of casefolded engine-reported email recorded at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "scope"
+plane = "managed"
+table = "login_selection"
+column = "scope"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "provider profile account.uuid/organization.uuid scope verified at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "version"
+plane = "managed"
+table = "login_selection"
+column = "version"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "monotonic CAS version incremented only on selection change"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "selected_at"
+plane = "managed"
+table = "login_selection"
+column = "selected_at"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "ISO-8601 UTC timestamp of the selection commit"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "label"
+plane = "managed"
+table = "login_signins"
+column = "label"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "enrolled Claude login label written at oc.sh claude_accounts login"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "signed_in_at"
+plane = "managed"
+table = "login_signins"
+column = "signed_in_at"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "ISO-8601 UTC timestamp recorded immediately after interactive browser sign-in succeeds"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "id"
+plane = "managed"
+table = "login_watch_registry"
+column = "id"
+owner_script = "oc_login_watch.run_once"
+moment = "singleton primary key (1) written inside Store.write('login') at each login-watch check"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "status"
+plane = "managed"
+table = "login_watch_registry"
+column = "status"
+owner_script = "oc_login_watch.run_once"
+moment = "'ready' on clean enrollment registry read or 'unknown' with atomic DELETE FROM login_watch_health on read/parse error"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "checked_at"
+plane = "managed"
+table = "login_watch_registry"
+column = "checked_at"
+owner_script = "oc_login_watch.run_once"
+moment = "ISO-8601 UTC timestamp of the login-watch check"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "detail"
+plane = "managed"
+table = "login_watch_registry"
+column = "detail"
+owner_script = "oc_login_watch.run_once"
+moment = "error text on status='unknown' or NULL on status='ready'"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "label"
+plane = "managed"
+table = "login_watch_health"
+column = "label"
+owner_script = "oc_login_watch.run_once"
+moment = "enrolled Claude login label written inside Store.write('login') at each clean registry check"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "status"
+plane = "managed"
+table = "login_watch_health"
+column = "status"
+owner_script = "oc_login_watch.run_once"
+moment = "4-state observed check outcome ('ready', 'signed_out', 'expired', 'unknown'); zero problem_started_at"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "checked_at"
+plane = "managed"
+table = "login_watch_health"
+column = "checked_at"
+owner_script = "oc_login_watch.run_once"
+moment = "ISO-8601 UTC timestamp of the per-login check"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "login_expires_at"
+plane = "managed"
+table = "login_watch_health"
+column = "login_expires_at"
+owner_script = "oc_login_watch.run_once"
+moment = "verbatim ISO-8601 loginExpiresAt from claude auth status --json or NULL when absent/unparsable"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "detail"
+plane = "managed"
+table = "login_watch_health"
+column = "detail"
+owner_script = "oc_login_watch.run_once"
+moment = "optional error or summary detail for this per-login watch check"
+
+# --- F4 app_pairings (13 rows; Store module 'app', Design §3.14.2) ---
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "id"
+plane = "managed"
+table = "app_pairings"
+column = "id"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "random pairing identifier generated inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "device_label"
+plane = "managed"
+table = "app_pairings"
+column = "device_label"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "non-empty trimmed device label recorded inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "state"
+plane = "managed"
+table = "app_pairings"
+column = "state"
+owner_script = "engine.app.pairings.request_pairing; engine.app.pairings.approve_pairing; engine.app.pairings.finish_pairing; engine.app.pairings.revoke_pairing"
+moment = "pairing lifecycle state ('requested', 'approved', 'issued', 'revoked') updated via CAS inside Store.write('app')"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "code_sha256"
+plane = "managed"
+table = "app_pairings"
+column = "code_sha256"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "lowercase 64-hex SHA-256 digest of the one-time pairing code written at request; never returned by Room"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "credential_id"
+plane = "managed"
+table = "app_pairings"
+column = "credential_id"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "minted credential identifier recorded inside Store.write('app') on approved -> issued CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "credential_sha256"
+plane = "managed"
+table = "app_pairings"
+column = "credential_sha256"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "lowercase 64-hex SHA-256 digest of the 256-bit device credential secret written on approved -> issued CAS; returned solely by Room.app_pairing_by_credential"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "requested_at"
+plane = "managed"
+table = "app_pairings"
+column = "requested_at"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "requested_door"
+plane = "managed"
+table = "app_pairings"
+column = "requested_door"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "declared App door ('cloudflare_access:*', 'paired:*', or 'loopback') verified at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "approved_at"
+plane = "managed"
+table = "app_pairings"
+column = "approved_at"
+owner_script = "engine.app.pairings.approve_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on Cloudflare-authenticated approval"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "approved_by"
+plane = "managed"
+table = "app_pairings"
+column = "approved_by"
+owner_script = "engine.app.pairings.approve_pairing"
+moment = "verified Cloudflare Access door 1 ('cloudflare_access:<email>') recorded on requested -> approved CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "issued_at"
+plane = "managed"
+table = "app_pairings"
+column = "issued_at"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on approved -> issued CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "revoked_at"
+plane = "managed"
+table = "app_pairings"
+column = "revoked_at"
+owner_script = "engine.app.pairings.revoke_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on Dan-door revocation"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "revoked_by"
+plane = "managed"
+table = "app_pairings"
+column = "revoked_by"
+owner_script = "engine.app.pairings.revoke_pairing"
+moment = "verified Dan door 1 or 2 ('cloudflare_access:*' or 'paired:*') recorded on revocation"
+
+# --- F4 refusals_events (13 rows; Store module 'refusals', Design §3.14.6) ---
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "id"
+plane = "managed"
+table = "refusals_events"
+column = "id"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "monotonic AUTOINCREMENT primary key assigned inside Store.write('refusals') post-rollback"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "at"
+plane = "managed"
+table = "refusals_events"
+column = "at"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "epoch timestamp recorded inside Store.write('refusals') when a local start/admission/dispatch act refuses"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "act"
+plane = "managed"
+table = "refusals_events"
+column = "act"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "refusing act name recorded inside Store.write('refusals') post-rollback"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "code"
+plane = "managed"
+table = "refusals_events"
+column = "code"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "named refusal error code recorded inside Store.write('refusals') post-rollback"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "engine"
+plane = "managed"
+table = "refusals_events"
+column = "engine"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known target engine ('claude', 'opencode', or 'antigravity'), or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "provider"
+plane = "managed"
+table = "refusals_events"
+column = "provider"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known provider segment of the requested/target model, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "pool"
+plane = "managed"
+table = "refusals_events"
+column = "pool"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known pool recorded on the refusing target, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "login"
+plane = "managed"
+table = "refusals_events"
+column = "login"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known login recorded on the refusing target, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "model"
+plane = "managed"
+table = "refusals_events"
+column = "model"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known requested or recorded model on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "program"
+plane = "managed"
+table = "refusals_events"
+column = "program"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known program AP handle on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "session"
+plane = "managed"
+table = "refusals_events"
+column = "session"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known session id on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "caller"
+plane = "managed"
+table = "refusals_events"
+column = "caller"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "known attested caller or session id on the refusing act, or NULL when not known"
+
+[[fields]]
+block = "engine.refusals.refusals_events"
+field = "detail"
+plane = "managed"
+table = "refusals_events"
+column = "detail"
+owner_script = "engine.refusals.store.record_refusal"
+moment = "refusal detail message recorded inside Store.write('refusals') post-rollback"
+
+# --- F8 operations (45 rows across 9 tables; Store module 'operations', Design §5.1 & §11.5) ---
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "id"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "id"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "unit INVOCATION_ID written inside Store.write('operations') when claiming a ready restart cohort"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "boot_id"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "boot_id"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "kernel boot_id captured at the cohort-claim act inside Store.write('operations')"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "state"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "state"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "'started' at cohort claim, then CAS to 'completed'|'refused'|'not known' via finish_opencode_restart_run, mark_interrupted_opencode_restart_runs, or recover_opencode_restart_run"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "started_at"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "started_at"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "epoch timestamp recorded inside Store.write('operations') when the restart run starts"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "finished_at"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "finished_at"
+owner_script = "engine.operations.store.finish_opencode_restart_run"
+moment = "epoch timestamp recorded on transition from 'started' to terminal state (NULL while started)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "answer_json"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "answer_json"
+owner_script = "engine.operations.store.finish_opencode_restart_run"
+moment = "JSON-encoded native/script outcome or interruption/recovery record written on terminal transition (NULL while started)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "id"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "id"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "caller-supplied stable idempotency key written inside Store.write('operations') by role:primary"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "requested_by"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "requested_by"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "attested role:primary session id recorded at waiting request creation"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "requested_at"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "requested_at"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "epoch timestamp recorded at waiting request creation"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "admission_state"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "admission_state"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "'waiting' at creation, 'ready' on requester's own F8 X5 stop, 'assigned' at cohort claim, or 'cancelled' on explicit or unrunnable-waiting cancel"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "ready_at"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "ready_at"
+owner_script = "engine.operations.fillers.x5_stop_operations"
+moment = "epoch timestamp recorded inside requester's own stop transaction when admission_state moves waiting -> ready"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "stop_generation"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "stop_generation"
+owner_script = "engine.operations.fillers.x5_stop_operations"
+moment = "requester's recorded sessions.generation at its own X5 stop (NULL for OpenCode requesters)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "run_id"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "run_id"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "opencode_restart_runs.id written atomically when ready requests are assigned to one restart run"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "cancelled_at"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "cancelled_at"
+owner_script = "engine.operations.store.cancel_opencode_restart_request"
+moment = "epoch timestamp recorded on explicit or unrunnable-waiting cancellation (NULL unless cancelled)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "cancelled_by"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "cancelled_by"
+owner_script = "engine.operations.store.cancel_opencode_restart_request"
+moment = "attested requester/role:primary session id or restart unit actor recorded on cancellation"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "cancel_reason"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "cancel_reason"
+owner_script = "engine.operations.store.cancel_opencode_restart_request"
+moment = "explicit cancel reason or 'requester_closed'|'requester_gone' recorded on cancellation"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "seat"
+plane = "managed"
+table = "standing_stand_downs"
+column = "seat"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "canonical standing seat ('role:inbox'|'role:desk'|'role:allocator') upserted inside the atomic stand-down close transaction"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "seat_number"
+plane = "managed"
+table = "standing_stand_downs"
+column = "seat_number"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "held session's recorded sessions.seat_number scoping the stand-down declaration until a higher seating supersedes it"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "stood_down_at"
+plane = "managed"
+table = "standing_stand_downs"
+column = "stood_down_at"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "epoch timestamp recorded inside the atomic stand-down close transaction"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "stood_down_by"
+plane = "managed"
+table = "standing_stand_downs"
+column = "stood_down_by"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "attested role:primary or seat-holder session id recorded inside the atomic stand-down close transaction"
+
+[[fields]]
+block = "engine.operations.program_waits"
+field = "program"
+plane = "managed"
+table = "program_waits"
+column = "program"
+owner_script = "engine.operations.store.set_program_wait"
+moment = "canonical [ap:CORE] program id upserted by role:primary and deleted by clear_program_wait, F8 X7 seal, or F8 X5 non-sealing lead done stop"
+
+[[fields]]
+block = "engine.operations.program_waits"
+field = "waited_on_at"
+plane = "managed"
+table = "program_waits"
+column = "waited_on_at"
+owner_script = "engine.operations.store.set_program_wait"
+moment = "epoch timestamp recorded inside Store.write('operations') when role:primary sets program_waits"
+
+[[fields]]
+block = "engine.operations.program_waits"
+field = "waited_on_by"
+plane = "managed"
+table = "program_waits"
+column = "waited_on_by"
+owner_script = "engine.operations.store.set_program_wait"
+moment = "attested role:primary session id recorded when program_waits is set"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "id"
+plane = "managed"
+table = "delete_guard_mode"
+column = "id"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "singleton primary key (1) written inside Store.write('operations') at initial delete_guard_mode insert"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "mode"
+plane = "managed"
+table = "delete_guard_mode"
+column = "mode"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "explicit 'enforce'|'shadow'|'off' value written by role:primary under version CAS"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "version"
+plane = "managed"
+table = "delete_guard_mode"
+column = "version"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "monotonic CAS version starting at 1 on initial insert and incremented on each exact-version update"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "set_at"
+plane = "managed"
+table = "delete_guard_mode"
+column = "set_at"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "epoch timestamp recorded inside Store.write('operations') on each mode update"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "set_by"
+plane = "managed"
+table = "delete_guard_mode"
+column = "set_by"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "attested role:primary session id recorded on each mode update"
+
+[[fields]]
+block = "engine.operations.backup_deadlines"
+field = "key"
+plane = "managed"
+table = "backup_deadlines"
+column = "key"
+owner_script = "engine.operations.store.issue_first_backup_deadline"
+moment = "configured backup deadline key written in ('operations','state') at initial issuance or attested renewal"
+
+[[fields]]
+block = "engine.operations.backup_deadlines"
+field = "n"
+plane = "managed"
+table = "backup_deadlines"
+column = "n"
+owner_script = "engine.operations.store.renew_backup_deadline"
+moment = "monotonic ring sequence number (1 on first issuance, head+1 on each post-receipt renewal)"
+
+[[fields]]
+block = "engine.operations.backup_deadlines"
+field = "message_id"
+plane = "managed"
+table = "backup_deadlines"
+column = "message_id"
+owner_script = "engine.operations.store.renew_backup_deadline"
+moment = "core messages.id of the current backup-due:<key>:<n> ring written atomically with Mail insert"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "program"
+plane = "managed"
+table = "archive_targets"
+column = "program"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "canonical [ap:CORE] program id recorded inside Store.write('operations') by program holder or role:primary"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "dock"
+plane = "managed"
+table = "archive_targets"
+column = "dock"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "earlier-record Anchor Dock handle recorded after live NEXUS handle/ancestry verification outside SQLite"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "set_by"
+plane = "managed"
+table = "archive_targets"
+column = "set_by"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "attested program:<P> holder or role:primary session id recorded when setting archive_targets"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "set_at"
+plane = "managed"
+table = "archive_targets"
+column = "set_at"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "epoch timestamp recorded when setting archive_targets"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "program"
+plane = "managed"
+table = "program_archives"
+column = "program"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "canonical [ap:CORE] sealed program id (0 open sessions verified) recorded after confirmed delete or operator observation"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "archive_path"
+plane = "managed"
+table = "program_archives"
+column = "archive_path"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "verified export archive file path written inside short Store.write('operations') after external export/hash work"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "archive_sha256"
+plane = "managed"
+table = "program_archives"
+column = "archive_sha256"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "64-hex lowercase SHA-256 of the verified archive file computed outside SQLite"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "observed_by"
+plane = "managed"
+table = "program_archives"
+column = "observed_by"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "attested role:primary session id or kernel-attested archival job unit id (confirmed_delete only)"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "observed_at"
+plane = "managed"
+table = "program_archives"
+column = "observed_at"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "epoch timestamp recorded inside short Store.write('operations') when recording the archive fact"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "basis"
+plane = "managed"
+table = "program_archives"
+column = "basis"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "'confirmed_delete' after confirmed whole-program delete or 'operator_observed' for explicit primary observation"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "incident_id"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "incident_id"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "active halt.lock incident id read in outside-SQLite preflight and written in F8 X1(phase='record')"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "session_id"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "session_id"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "new recovery manager_fork or inherited child session id written inside sessions.start F8 X1(phase='record')"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "granted_by"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "granted_by"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "attested role:primary or registered halt-recovery parent caller id written inside F8 X1(phase='record')"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "granted_at"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "granted_at"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "epoch timestamp recorded inside sessions.start F8 X1(phase='record')"
+
+# --- F3 neon_gate single-owner table (Design §3.11, Store.write("neon_gate")) ---
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "state"
+plane = "managed"
+table = "neon_gate"
+column = "state"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "explicitly written ('open' or 'closed') by §3.1-attested role:primary or role:allocator via oc.sh neon_gate / neon_switch gate inside Store.write('neon_gate')"
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "set_at"
+plane = "managed"
+table = "neon_gate"
+column = "set_at"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "ISO-8601 UTC timestamp recorded at the operator neon_gate write act inside Store.write('neon_gate')"
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "set_by"
+plane = "managed"
+table = "neon_gate"
+column = "set_by"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "§3.1-attested session id (holding role:primary or role:allocator) recorded at the operator neon_gate write act inside Store.write('neon_gate')"
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "version"
+plane = "managed"
+table = "neon_gate"
+column = "version"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "monotonic compare-and-set integer version (>= 1, expected_version = 0 for first row) advanced at each neon_gate write act inside Store.write('neon_gate')"
+
+# --- F3 proxy_exchanges (13 rows; Store module 'proxy', Design §3.10.5) ---
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "exchange_id"
+plane = "managed"
+table = "proxy_exchanges"
+column = "exchange_id"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "unique per-attempt key '<proxy_epoch>:<request_seq>:<attempt>' inserted before upstream connect"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "session_id"
+plane = "managed"
+table = "proxy_exchanges"
+column = "session_id"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "x-opencode-session-id request header at the act, or NULL when absent (never '-')"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "route"
+plane = "managed"
+table = "proxy_exchanges"
+column = "route"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "transport route id from config/transport_routes.json inserted before upstream connect"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "requested_model"
+plane = "managed"
+table = "proxy_exchanges"
+column = "requested_model"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "catalog '<provider>/<body.model>' resolved from route and request JSON body, or NULL when absent"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "response_model"
+plane = "managed"
+table = "proxy_exchanges"
+column = "response_model"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "upstream response JSON/SSE model recorded on completion CAS, or NULL when absent"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "wire_account_id"
+plane = "managed"
+table = "proxy_exchanges"
+column = "wire_account_id"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "non-secret wire identity from chatgpt-account-id (openai) or stripped x-opencode-credential-id, else NULL"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "wire_account_kind"
+plane = "managed"
+table = "proxy_exchanges"
+column = "wire_account_kind"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "'chatgpt_account_id' or 'opencode_credential_id' paired with wire_account_id, else NULL"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "state"
+plane = "managed"
+table = "proxy_exchanges"
+column = "state"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "'forwarded' on insert before connect, then CAS to 'completed' or 'failed'"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "http_status"
+plane = "managed"
+table = "proxy_exchanges"
+column = "http_status"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "upstream HTTP status integer recorded on 'completed' CAS, NULL otherwise"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "stream_outcome"
+plane = "managed"
+table = "proxy_exchanges"
+column = "stream_outcome"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "'normal_end', 'read_error', 'write_error', or 'unknown' recorded on 'completed' CAS, NULL otherwise"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "error_type"
+plane = "managed"
+table = "proxy_exchanges"
+column = "error_type"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "connect/transport exception type recorded on 'failed' CAS, NULL otherwise"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "forwarded_at"
+plane = "managed"
+table = "proxy_exchanges"
+column = "forwarded_at"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "fixed-width UTC ISO-8601 timestamp recorded when the attempt is inserted before connect"
+
+[[fields]]
+block = "engine.proxy.proxy_exchanges"
+field = "ended_at"
+plane = "managed"
+table = "proxy_exchanges"
+column = "ended_at"
+owner_script = "engine.proxy.store.ProxyStore"
+moment = "fixed-width UTC ISO-8601 timestamp recorded on 'completed' or 'failed' CAS, NULL while 'forwarded'"
+
+# --- Unit 6 engine.alloc.* (11 kept step-4 tables, 117 cols; A5/C0 hand-off) ---
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "program"
+plane = "managed"
+table = "alloc_program_policy"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "canonical [ap:XXXXXX] program handle written at directive commit inside Store.write(('alloc', 'state'))"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "state"
+plane = "managed"
+table = "alloc_program_policy"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "effective policy state ('active', 'paused', 'stopped', or 'halted') mapped from the committed directive verb"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "closed_families"
+plane = "managed"
+table = "alloc_program_policy"
+column = "closed_families"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "JSON array of closed model families written when the directive sets has_closed_families, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "role_seats"
+plane = "managed"
+table = "alloc_program_policy"
+column = "role_seats"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "JSON object mapping normalized role keys to rank-0 agents when the directive sets has_seats, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "line_summary"
+plane = "managed"
+table = "alloc_program_policy"
+column = "line_summary"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "line summary text written when the directive sets has_line_summary, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "lines_cap"
+plane = "managed"
+table = "alloc_program_policy"
+column = "lines_cap"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-negative integer lines cap written when the directive sets has_lines, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "updated_by"
+plane = "managed"
+table = "alloc_program_policy"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "I-3 attested role:allocator or role:primary session id recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "updated_at"
+plane = "managed"
+table = "alloc_program_policy"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "Unix epoch seconds timestamp recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "version"
+plane = "managed"
+table = "alloc_program_policy"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "monotonic integer revision (>= 1) matching the committed directive_version"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "queue_key"
+plane = "managed"
+table = "alloc_queue"
+column = "queue_key"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry"
+moment = "primary queue key (canonical [ap:XXXXXX] handle or pre-birth key) set on queue row creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "program"
+plane = "managed"
+table = "alloc_queue"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "unique canonical [ap:XXXXXX] program handle recorded on queue create or CAS update (nullable before birth)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "words"
+plane = "managed"
+table = "alloc_queue"
+column = "words"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "short description of the queued program or work recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "note"
+plane = "managed"
+table = "alloc_queue"
+column = "note"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "allocator/operator note text recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "class"
+plane = "managed"
+table = "alloc_queue"
+column = "class"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "queue priority class ('critical', 'important', or 'background') recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "care"
+plane = "managed"
+table = "alloc_queue"
+column = "care"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "normalized non-empty lowercase care-tier label recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "state"
+plane = "managed"
+table = "alloc_queue"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "queue lifecycle state ('active', 'queued', 'paused', 'halted', or 'removed') recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "unlined"
+plane = "managed"
+table = "alloc_queue"
+column = "unlined"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "binary flag (0 or 1) marking whether the entry runs outside line-cap budgeting, recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "lines_min"
+plane = "managed"
+table = "alloc_queue"
+column = "lines_min"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative minimum line floor recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "lines_max"
+plane = "managed"
+table = "alloc_queue"
+column = "lines_max"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative maximum line ceiling recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "lines_fixed"
+plane = "managed"
+table = "alloc_queue"
+column = "lines_fixed"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative fixed line count gating non-primary directive line changes under R15(c), recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "demand_lines"
+plane = "managed"
+table = "alloc_queue"
+column = "demand_lines"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative requested line demand recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "share"
+plane = "managed"
+table = "alloc_queue"
+column = "share"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional relative capacity share in (0.0, 1.0] recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "audit_level"
+plane = "managed"
+table = "alloc_queue"
+column = "audit_level"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional audit thoroughness ('thorough', 'standard', or 'light') recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "audit_final"
+plane = "managed"
+table = "alloc_queue"
+column = "audit_final"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "binary flag (0 or 1) marking whether final audit is required, recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_pool"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_pool"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional provider pool identifier paired with cap_kind and cap_value, recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_kind"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_kind"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional cap mode ('fraction_of_limit' or 'absolute') paired with cap_value and cap_pool, recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_value"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_value"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative numeric cap magnitude paired with cap_kind and cap_pool, recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_unit"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_unit"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional cap unit ('fraction', 'percent', 'usd', 'tokens', 'hours', or 'points') recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "start_cmd_json"
+plane = "managed"
+table = "alloc_queue"
+column = "start_cmd_json"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "JSON array of start command tokens recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "sort_order"
+plane = "managed"
+table = "alloc_queue"
+column = "sort_order"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "integer ordering rank recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "version"
+plane = "managed"
+table = "alloc_queue"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on each update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "updated_at"
+plane = "managed"
+table = "alloc_queue"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "Unix epoch seconds timestamp stamped on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "updated_by"
+plane = "managed"
+table = "alloc_queue"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "I-3 attested session id recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "hold_id"
+plane = "managed"
+table = "alloc_holds"
+column = "hold_id"
+owner_script = "engine.alloc.store.Allocator.create_hold"
+moment = "primary hold identifier set on hold creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "queue_key"
+plane = "managed"
+table = "alloc_holds"
+column = "queue_key"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "referenced alloc_queue.queue_key set on hold creation or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "program"
+plane = "managed"
+table = "alloc_holds"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "optional canonical [ap:XXXXXX] program handle stamped from explicit input or linked queue row on create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "state"
+plane = "managed"
+table = "alloc_holds"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "hold lifecycle state ('active', 'released', or 'lifted') updated at create, edit, manual lift, time reconcile, seal release, or resume release"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "owner_seat"
+plane = "managed"
+table = "alloc_holds"
+column = "owner_seat"
+owner_script = "engine.alloc.store.Allocator.create_hold"
+moment = "immutable I-3 attested holding seat ('role:primary', 'role:allocator', or 'program:[ap:XXXXXX]') stamped once at hold creation"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "created_by"
+plane = "managed"
+table = "alloc_holds"
+column = "created_by"
+owner_script = "engine.alloc.store.Allocator.create_hold"
+moment = "immutable I-3 attested creator session id stamped once at hold creation"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "held_at"
+plane = "managed"
+table = "alloc_holds"
+column = "held_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "Unix epoch seconds timestamp when the hold began, recorded on hold create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "release_kind"
+plane = "managed"
+table = "alloc_holds"
+column = "release_kind"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "hold release trigger ('resume', 'manual', 'sealed', or 'at') recorded on hold create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "release_at"
+plane = "managed"
+table = "alloc_holds"
+column = "release_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "Unix epoch seconds release time required when release_kind='at' and NULL otherwise, recorded on hold create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "reason_text"
+plane = "managed"
+table = "alloc_holds"
+column = "reason_text"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold"
+moment = "human reason text recorded on hold create, CAS update, or manual lift"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "released_at"
+plane = "managed"
+table = "alloc_holds"
+column = "released_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "Unix epoch seconds timestamp recorded when the hold transitions to 'released' or 'lifted' (nullable while active)"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "released_by"
+plane = "managed"
+table = "alloc_holds"
+column = "released_by"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "attested actor id (session id or job:oc-allocator-loop) recorded when the hold is released or lifted (nullable while active)"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "version"
+plane = "managed"
+table = "alloc_holds"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on every hold transition"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "updated_at"
+plane = "managed"
+table = "alloc_holds"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "Unix epoch seconds timestamp stamped on every hold create, edit, lift, or release"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "updated_by"
+plane = "managed"
+table = "alloc_holds"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "attested actor id (session id or job:oc-allocator-loop) stamped on every hold create, edit, lift, or release"
+
+[[fields]]
+block = "engine.alloc.alloc_hold_blockers"
+field = "hold_id"
+plane = "managed"
+table = "alloc_hold_blockers"
+column = "hold_id"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "parent alloc_holds.hold_id written when a release_kind='sealed' hold creates or replaces its blocker set"
+
+[[fields]]
+block = "engine.alloc.alloc_hold_blockers"
+field = "blocker_program"
+plane = "managed"
+table = "alloc_hold_blockers"
+column = "blocker_program"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "canonical [ap:XXXXXX] blocking program handle written when a release_kind='sealed' hold creates or replaces its blocker set"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "spike_id"
+plane = "managed"
+table = "alloc_spikes"
+column = "spike_id"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "primary spike identifier set on spike creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "label"
+plane = "managed"
+table = "alloc_spikes"
+column = "label"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "human spike label recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "starts_at"
+plane = "managed"
+table = "alloc_spikes"
+column = "starts_at"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "Unix epoch seconds window start time recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "release_by"
+plane = "managed"
+table = "alloc_spikes"
+column = "release_by"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "Unix epoch seconds expiry boundary (> starts_at) recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "pace"
+plane = "managed"
+table = "alloc_spikes"
+column = "pace"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "capacity pace fraction in (0.0, 1.0] recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "state"
+plane = "managed"
+table = "alloc_spikes"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "spike lifecycle state ('pending', 'late', or 'expired') written at create, CAS update, or reconcile_step clock transition"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "cancelled_at"
+plane = "managed"
+table = "alloc_spikes"
+column = "cancelled_at"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "optional Unix epoch seconds timestamp recorded when a spike is cancelled (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "cancelled_by"
+plane = "managed"
+table = "alloc_spikes"
+column = "cancelled_by"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "optional I-3 attested session id stamped when cancelled_at is set on a spike (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "note"
+plane = "managed"
+table = "alloc_spikes"
+column = "note"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "operator/allocator note text recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "version"
+plane = "managed"
+table = "alloc_spikes"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on edit or reconcile_step"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "updated_at"
+plane = "managed"
+table = "alloc_spikes"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "Unix epoch seconds timestamp stamped on spike create, CAS update, or reconcile_step"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "updated_by"
+plane = "managed"
+table = "alloc_spikes"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "attested actor id (session id or job:oc-allocator-loop) stamped on spike create, CAS update, or reconcile_step"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_programs"
+field = "spike_id"
+plane = "managed"
+table = "alloc_spike_programs"
+column = "spike_id"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "parent alloc_spikes.spike_id written with its program membership rows on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_programs"
+field = "program"
+plane = "managed"
+table = "alloc_spike_programs"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "canonical [ap:XXXXXX] program handle covered by the spike, written on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_families"
+field = "spike_id"
+plane = "managed"
+table = "alloc_spike_families"
+column = "spike_id"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "parent alloc_spikes.spike_id written with its model-family membership rows on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_families"
+field = "family"
+plane = "managed"
+table = "alloc_spike_families"
+column = "family"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "non-empty model family name covered by the spike, written on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "ladder_id"
+plane = "managed"
+table = "alloc_ladders"
+column = "ladder_id"
+owner_script = "engine.alloc.store.Allocator.create_ladder"
+moment = "primary ladder identifier set on ladder creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "scope_kind"
+plane = "managed"
+table = "alloc_ladders"
+column = "scope_kind"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "ladder scope kind ('global', 'crunch_overlay', or 'program') recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "scope_key"
+plane = "managed"
+table = "alloc_ladders"
+column = "scope_key"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "scope identifier (canonical [ap:XXXXXX] handle for scope_kind='program' or global/overlay key) recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "ladder_name"
+plane = "managed"
+table = "alloc_ladders"
+column = "ladder_name"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "non-empty ladder name unique within (scope_kind, scope_key), recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "roles_json"
+plane = "managed"
+table = "alloc_ladders"
+column = "roles_json"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "JSON array of role names covered by the ladder (enforcing R14 program-role uniqueness), recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "enabled"
+plane = "managed"
+table = "alloc_ladders"
+column = "enabled"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "binary flag (0 or 1) marking whether the ladder is active for seat selection, recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "pinned"
+plane = "managed"
+table = "alloc_ladders"
+column = "pinned"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "binary flag (0 or 1) marking whether the ladder is pinned, recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "version"
+plane = "managed"
+table = "alloc_ladders"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on ladder header or rung replacement"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "updated_at"
+plane = "managed"
+table = "alloc_ladders"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "Unix epoch seconds timestamp stamped on ladder create, header update, or rung replacement"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "updated_by"
+plane = "managed"
+table = "alloc_ladders"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "I-3 attested session id stamped on ladder create, header update, or rung replacement"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "ladder_id"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "ladder_id"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "parent alloc_ladders.ladder_id written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "tier"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "tier"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "rung preference tier ('preferred', 'acceptable', or 'last_resort') written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "ordinal"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "ordinal"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "non-negative zero-based rung order within (ladder_id, tier), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "agent"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "agent"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "non-empty agent name for the rung, written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "model"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "model"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "explicit catalog model identifier for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "effort"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "effort"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "reasoning effort level for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "account"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "account"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "optional account binding for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "route_pool"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "route_pool"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "provider route pool key for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "banned"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "banned"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "binary flag (0 or 1) marking whether the rung is banned from selection, written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "directive_id"
+plane = "managed"
+table = "alloc_directives"
+column = "directive_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "primary directive key ('directive:<program>:<version>') assigned at directive commit inside Store.write(('alloc', 'state'))"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "directive_version"
+plane = "managed"
+table = "alloc_directives"
+column = "directive_version"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "strict CAS monotonic per-program directive revision (>= 1) assigned at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "program"
+plane = "managed"
+table = "alloc_directives"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "canonical [ap:XXXXXX] target program handle recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "verb"
+plane = "managed"
+table = "alloc_directives"
+column = "verb"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "directive action verb ('run', 'pause', 'halt', or 'stop') recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "disposition"
+plane = "managed"
+table = "alloc_directives"
+column = "disposition"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "'effective' on insert, updated to 'superseded' in the same transaction when a newer directive revision commits"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "supersedes_directive_id"
+plane = "managed"
+table = "alloc_directives"
+column = "supersedes_directive_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "prior effective directive_id replaced by this revision at commit, NULL for revision 1"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "message_id"
+plane = "managed"
+table = "alloc_directives"
+column = "message_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "stringified core messages.id of the steer inserted in the same ('alloc', 'state') transaction"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_lines"
+plane = "managed"
+table = "alloc_directives"
+column = "has_lines"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets lines, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "lines"
+plane = "managed"
+table = "alloc_directives"
+column = "lines"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-negative integer line cap when has_lines=1 and NULL when has_lines=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "lines_held_by_dan"
+plane = "managed"
+table = "alloc_directives"
+column = "lines_held_by_dan"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) recording whether Dan holds line-count authority on this directive, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_audit_level"
+plane = "managed"
+table = "alloc_directives"
+column = "has_audit_level"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets audit_level, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "audit_level"
+plane = "managed"
+table = "alloc_directives"
+column = "audit_level"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "audit thoroughness ('thorough', 'standard', or 'light') when has_audit_level=1 and NULL when has_audit_level=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_seats"
+plane = "managed"
+table = "alloc_directives"
+column = "has_seats"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive specifies role seat assignments, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_closed_families"
+plane = "managed"
+table = "alloc_directives"
+column = "has_closed_families"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets closed_families_json, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "closed_families_json"
+plane = "managed"
+table = "alloc_directives"
+column = "closed_families_json"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "JSON array of closed model families when has_closed_families=1 and NULL when has_closed_families=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_wait"
+plane = "managed"
+table = "alloc_directives"
+column = "has_wait"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive declares a wait window, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "wait_until"
+plane = "managed"
+table = "alloc_directives"
+column = "wait_until"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "optional Unix epoch seconds wait deadline allowed when has_wait=1 and NULL when has_wait=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "wait_reason"
+plane = "managed"
+table = "alloc_directives"
+column = "wait_reason"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "wait reason string (empty string when unset) recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "wait_account"
+plane = "managed"
+table = "alloc_directives"
+column = "wait_account"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "account label associated with a wait (empty string when unset) recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "why"
+plane = "managed"
+table = "alloc_directives"
+column = "why"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "human rationale text (empty string when unset) recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_line_summary"
+plane = "managed"
+table = "alloc_directives"
+column = "has_line_summary"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets line_summary, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "line_summary"
+plane = "managed"
+table = "alloc_directives"
+column = "line_summary"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "line summary string when has_line_summary=1 and NULL when has_line_summary=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_message_body"
+plane = "managed"
+table = "alloc_directives"
+column = "has_message_body"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether an explicit custom steer body was supplied, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "message_body"
+plane = "managed"
+table = "alloc_directives"
+column = "message_body"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "explicit non-empty steer body text when has_message_body=1 and NULL when has_message_body=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "created_at"
+plane = "managed"
+table = "alloc_directives"
+column = "created_at"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "Unix epoch seconds timestamp stamped when the directive row is inserted"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "created_by"
+plane = "managed"
+table = "alloc_directives"
+column = "created_by"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "I-3 attested role:allocator or role:primary session id stamped when the directive row is inserted"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "directive_id"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "directive_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "parent alloc_directives.directive_id written with each seat assignment row at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "role_or_ladder"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "role_or_ladder"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-empty role or ladder key for the seat assignment row, written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "rank_order"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "rank_order"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-negative preference rank order within (directive_id, role_or_ladder), written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "agent"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "agent"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-empty assigned agent name written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "account"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "account"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "optional assigned account label (empty string when unset) written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "slot_count"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "slot_count"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "positive integer seat slot count (>= 1) written at directive commit"

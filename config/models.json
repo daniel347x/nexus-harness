@@ -3,8 +3,7 @@
   "efforts": {
     "canonical": ["low", "medium", "high", "xhigh", "max"],
     "labels": {"low": "low", "medium": "medium", "high": "high", "xhigh": "extra high", "max": "max"},
-    "costly_reminder": {"xhigh": "extra high", "max": "max"},
-    "manager_quick_variants": ["medium", "high", "xhigh", "max"]
+    "costly_reminder": {"xhigh": "extra high", "max": "max"}
   },
   "claude_max": {
     "families": ["haiku", "sonnet", "opus", "fable"],

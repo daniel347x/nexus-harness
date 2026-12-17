@@ -1,153 +1,86 @@
 # Agents, Models, Capabilities, and Three-Runtime Prompt Assembly
 
 **Beacon tag:** `opc-agents-prompts`.
-Related tags: `opc-basic`, `opc-claude-seats`, `opc-manager`, `opc-pane`, `opc-runtime-code`,
-`opc-allocator`, `opc-neon-usage`, `opc-neon-host`, `opc-boom`, `opc-claude-host-sessions`.
-Neighbouring diagrams keep their own depth: [runtime code](opc-runtime-code.md),
-[Manager launch](opc-manager.md), [Claude host sessions](opc-claude-host-sessions.md),
-[Neon host](opc-neon-host.md), [seat allocator](opc-allocator.md), and
-[data map](opc-data-map.md).
+**Related diagrams:** [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [Manager](opc-manager.md) (`opc-manager`), [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [seat allocator](opc-allocator.md) (`opc-allocator`), [data map](opc-data-map.md) (`opc-data-map`).
+**Status:** Replaced whole against merged `2a578068a` source (`config/models.json`, `config/agents.toml`, `config/prompt_slots.toml`, `scripts/model_catalog.py`, `scripts/agent_catalog.py`, `scripts/prompt_composer.py`, `scripts/opencode_server.py`, `scripts/claude_headless/{manager,seat_prompt,launch,antigravity}.py`, `scripts/oc_fork_packet.py`, `scripts/oc_pocock.py`; Dan's cuts `[ap:U2PV19]` applied — zero native-subagent Manager quick route and zero retired replay kit). Seam `pending final changed-dependency check`: `B1 C3` (`transcription-pane/note_writer.py`).
 
-The Tail Packet 2 architecture has one owner for each truth: `config/models.json` is read by
-`scripts/model_catalog.py` and `plugins/companion-schema.ts`; `config/agents.toml` is read by
-`scripts/agent_catalog.py` and rendered in memory for OpenCode's D6 staging; and
-`config/prompt_slots.toml` plus `agents/prompts/**` feed `scripts/prompt_composer.py`.
-The composer supports 14 profiles, inline and block slots, and bounded depth-2 nesting.
-These are the three After-Diagram panels from the locked contract [ap:TYHEJP] §6.2.
+One owner exists for each catalog and prompt authority: `config/models.json` (read by `scripts/model_catalog.py` and `plugins/companion-schema.ts`), `config/agents.toml` (145 agents, 2 permission profiles `manager`/`worker`, 5 body templates, read by `scripts/agent_catalog.py`), and `config/prompt_slots.toml` + `agents/prompts/**` (12 declarative profiles across OpenCode, Claude Code, and Antigravity, composed by `scripts/prompt_composer.py`).
 
 ## 1. Unified model, effort, Refine, and Read-Aloud catalog
 
 ```mermaid
 flowchart LR
-    subgraph CFG1["Single-Source Model & Capability Catalog (Zero Twins)"]
-        MOD["config/models.json<br/>(models-catalog/1 · Python + Bun/Node TS:<br/>efforts, Claude Max, Neon + context_reference,<br/>ChatGPT public_models, gpt_readable_prose,<br/>Refine & Read-Aloud descriptors)"]
+    subgraph CFG["Single-Source Model & Capability Catalog"]
+        MOD["config/models.json (models-catalog/1)<br/>efforts · claude_max · antigravity (+ context_reference)<br/>chatgpt_login · gpt_readable_prose · refine · read_aloud"]
         ML["scripts/model_catalog.py<br/>stat-cached stdlib json · fail-closed<br/>app_metadata_projection() · neon_context_reference()"]
-        TS["plugins/companion-schema.ts<br/>loadModelsCatalog() (Bun + Node v24)"]
-        PR["config/prompt_rules.json<br/>rule & reminder ONLY (gpt_match deleted in AP-P4<br/>after [ap:98DI74] amendment)"]
+        TS["plugins/companion-schema.ts<br/>loadModelsCatalog() (Bun + Node)"]
+        PR["config/prompt_rules.json<br/>rule & reminder only"]
     end
 
-    subgraph PY_CLI["CLI and Usage Python Readers (Zero Hardcoded Lists)"]
-        UDL["scripts/usage_db_login.py<br/>model_catalog.chatgpt_public_models()<br/>(PUBLIC_MODELS deleted)"]
-        CGA["scripts/chatgpt_accounts.py<br/>login_evidence reads model_catalog"]
-        UNN["scripts/oc_usage_neon.py<br/>_call & calibrate_reading read<br/>model_catalog.neon_transcript_models() (MODELS deleted)"]
-        CH_L["scripts/claude_headless/launch.py<br/>model_catalog.{claude_max_families, canonical_efforts,<br/>is_valid_claude_max_model} (ultracode intentionally dropped)"]
-        PF["oc_preflight.thinking_level_check<br/>model_catalog.canonical_efforts() · no local VARIANTS"]
-        AG_C["scripts/claude_headless/agy_context.py<br/>context_report missing-label fallback wired to<br/>model_catalog.neon_context_reference() (literals deleted)"]
+    subgraph PY_CLI["Python CLI, Host & Usage Readers"]
+        UDL["scripts/usage_db_login.py · chatgpt_accounts.py<br/>chatgpt_public_models()"]
+        UNN["scripts/oc_usage_neon.py · agy_context.py<br/>neon_transcript_models() · neon_context_reference()"]
+        CH_L["scripts/claude_headless/launch.py · oc_preflight.py<br/>claude_max_families · canonical_efforts · is_valid_claude_max_model"]
+        ALLOC["scripts/oc_seat_posture.py · background_seat_policy.py<br/>oc_allocator_compile.py · oc_backend.py · oc_provider_check.py"]
     end
 
-    subgraph TS_PLG["OpenCode TS Plugin"]
-        RP["plugins/readable-prose.ts<br/>isGptModel reads gpt_readable_prose from loadModelsCatalog()<br/>+ rule/reminder from loadPromptRules()"]
+    subgraph TS_PLG["OpenCode Plugin"]
+        RP["plugins/readable-prose.ts<br/>gpt_readable_prose + prompt_rules.json"]
     end
 
-    subgraph PANE_PY["Manager App Python Descriptors (:9911)"]
-        CL["transcription-pane/claude_launch.py<br/>launch_defaults_payload() from model_catalog<br/>(hardcoded Claude/AGY tuples deleted)"]
-        SRV["transcription-pane/server.py<br/>GET /api/app/metadata (schema_version=1, ETag, models)<br/>+ GET /api/claude/launch-defaults from claude_launch"]
-        NW["transcription-pane/note_writer.py<br/>parse_choice via model_catalog<br/>(_write_opencode cold-404 replay preserved)"]
-        RA["transcription-pane/read_aloud.py<br/>ReadAloudSettings via model_catalog.read_aloud_descriptor()<br/>(hardcoded DEFAULTS/MP3_BITRATE/FALLBACK deleted)"]
-    end
-
-    subgraph PANE_JS["Manager App Browser JS (Server-Projected, Zero Regexes or Parse-Time Captures)"]
-        RS["static/refine-settings.js<br/>owns opcModelDescriptors 4-state boot + live getters<br/>(PROVIDERS / WRITER_* / inline fallbacks deleted)"]
-        RC["static/refine-core.js<br/>live THINK_LEVELS getter · data-driven policies/clamps/pricing<br/>(Trigger (d) Anthropic refuse / router omit max_tokens)"]
-        RAJ["static/read-aloud.js<br/>live getters + subscribe() (PROVIDER_LABEL deleted)"]
-        NER["static/note-editor.js · static/reply.js<br/>live writer/thinking getters + subscribe() + degraded guard"]
-        APPJS["static/app.js · static/m.js<br/>live getters + subscribe() · applyNativeRuntimeChoices /<br/>applyPhoneNativeChoices (inline arrays deleted)"]
+    subgraph PANE["Manager App (:9911) Descriptors & Browser JS"]
+        PANE_PY["transcription-pane/{claude_launch,server,note_writer,read_aloud,app_metadata}.py<br/>GET /api/app/metadata · GET /api/claude/launch-defaults<br/>(note_writer.py: B1 C3 pending final changed-dependency check)"]
+        PANE_JS["transcription-pane/static/{refine-settings,refine-core,read-aloud,note-editor,app,m}.js<br/>server-projected live getters"]
     end
 
     MOD --> ML & TS
-    ML --> UDL & CGA & UNN & CH_L & AG_C & CL & SRV & NW & RA & PF
+    ML --> UDL & UNN & CH_L & ALLOC & PANE_PY
     TS --> RP
     PR --> RP
-    CL --> SRV
-    SRV -.->|"GET /api/app/metadata (models) · /api/claude/launch-defaults"| RS & RC & RAJ & NER & APPJS
-    RA -.->|"GET /api/read-aloud/settings"| RAJ
-    RS --> RAJ & NER & APPJS
-    RC --> RAJ & NER & APPJS
+    PANE_PY --> PANE_JS
 ```
 
-## 2. Unified agent catalog, in-memory OpenCode staging, and zero scrapers
+## 2. Declarative agent catalog (`config/agents.toml`) and 12-profile prompt assembly (`config/prompt_slots.toml`)
 
 ```mermaid
-flowchart LR
-    subgraph SRC["Unified Agent & Prompt Sources (146 Agents · Zero Split Registry)"]
-        AGT["config/agents.toml (schema_version=1 · 146 agents)<br/>117 OpenCode · 27 claude-code · 2 antigravity<br/>143 subagent · 3 primary · typed status/twin_agent<br/>(144 agents/agent/*.md & native-quick-workers.json DELETED)"]
-        PRM["agents/prompts/** (100% frontmatter-free)<br/>cast_worker · quick_worker · conductor · manager<br/>manager_gpt/{opening,bridge,closing}.md"]
-        MOD2["config/models.json<br/>antigravity quota_note & context_reference (once)"]
-        AL["scripts/agent_catalog.py<br/>stat-cached tomllib · fail-closed D6 invariants<br/>render_opencode_agent_md() · native_quick_workers_projection()<br/>shared prompt_composer.LEAK_RE (worker-only with or without colon)"]
+flowchart TB
+    subgraph SRC["Declarative Prompt & Agent Sources (Published Snapshot)"]
+        DOC["agents/prompts/{worker_doctrine,quick_worker_doctrine,conductor,manager}.md<br/>+ fragments/{claude,antigravity}/*.md + overlays/*.md<br/>(@slot / @end spans, bounded depth-2 nesting)"]
+        SLOTS["config/prompt_slots.toml (12 profiles · 0 native-subagent profiles)<br/>OpenCode (5): worker_doctrine · quick_doctrine · conductor · manager · manager_gpt<br/>Claude (4): quick_worker · cast_worker · conductor · manager<br/>Antigravity (3): quick_worker · conductor · manager"]
+        AGT["config/agents.toml<br/>2 permission_profiles (manager, worker)<br/>5 body_templates · 145 agent entries"]
+        POC["scripts/oc_pocock.py -> agents/pocock/** (6 generated upstream skills)"]
     end
 
-    subgraph STAGE["OpenCode In-Memory Staging & Install (D6 Enforced)"]
-        OCS["scripts/opencode_server.py<br/>rendered_agent_bytes() renders 117 OpenCode agents in memory<br/>claude_only_agents() from agent_catalog (claude_code_only regex DELETED)<br/>probe_candidate_config() · install_files()<br/>(build_manager_gpt_agent.py & build_manager_quick_agent.py DELETED)"]
-        OC_DISK["~/.config/opencode/agents/*.md (117 · atomic write_if_changed)<br/>MANAGED_AGENT_HEADER YAML comment (zero sidecar manifest)<br/>unlinks D6 excluded unconditionally + removed managed copies;<br/>preserves foreign .md untouched · stages ~/AGENTS.md & managed quick-worker dir"]
+    subgraph COMP["In-Memory Composition & Validation"]
+        PC["scripts/prompt_composer.py<br/>compose_profile(name, strict=True|False) · check_all_profiles()"]
+        AC["scripts/agent_catalog.py<br/>render_agents_in_memory() (zero tracked-file writes)"]
     end
 
-    subgraph ROUTE["Routing, Guards & Catalog Readers (Zero Frontmatter Scrapers)"]
-        OCB["scripts/oc_backend.py<br/>agent_front_matter() · native_quick_workers() (8 keys preserved; A4)<br/>backend_for() · claude_launch_choice() · agy_launch_choice()"]
-        GRD["scripts/gpt62_launch_guard.py (agent_catalog.twin_agent)<br/>scripts/background_seat_policy.py (Neon standing refusal preserved)"]
-        CLI["CLI Readers (via agent_catalog)<br/>oc_seat (agent_model / agent_variant) · oc_seat_posture<br/>oc_preflight · oc_provider_check · oc_view_research"]
-        ALL["Allocator Readers (via agent_catalog)<br/>allocator_providers.agent_model · oc_allocator.Agents<br/>oc_allocator_compile.SeatCatalog · allocator_status"]
-        APP["Manager App & Host Readers (via agent_catalog)<br/>boom_bridge._cast_problem (spec.status; _description_pointer DELETED)<br/>claude_headless/{seat_prompt,manager}.py (_FRONTMATTER DELETED)<br/>claude_manager_interim.sh (awk deleted; H22 routes via prompt_composer)"]
+    subgraph CONSUMERS["Three-Runtime Prompt Consumers"]
+        OC_SRV["scripts/opencode_server.py<br/>probe_candidate_config() (strict=True) -> install_files()<br/>writes ~/.config/opencode/{opencode.json,agents/*.md} & ~/AGENTS.md"]
+        CL_SP["scripts/claude_headless/{seat_prompt,manager,launch}.py<br/>compose_{quick,cast_worker,conductor,manager}_prompt()<br/>writes session prompt.md (no manager subagent agents.json)"]
+        AGY_P["scripts/claude_headless/{seat_prompt,manager,antigravity}.py<br/>compose_agy_{quick,conductor,manager}_prompt()<br/>passes systemPrompt.append & records doctrine_source on fork"]
+        FORK["scripts/oc_fork_packet.py<br/>QUICK_RULES_REL = agents/prompts/quick_worker_doctrine.md<br/>resolved via published_source.latest_published_root()"]
+        MEM["scripts/memory/seats.py + agents/memory/*.md<br/>act-5 job seats (engine-daily, claim-writer, fleet-optimizer, desk, proxy)"]
     end
 
-    AGT --> AL
-    PRM --> AL
-    MOD2 --> AL
-    AL --> OCS & OCB & GRD & CLI & ALL & APP
-    OCS --> OC_DISK
-    OCB --> GRD & CLI & ALL & APP
+    DOC & SLOTS --> PC
+    AGT --> AC
+    PC --> AC
+    AC --> OC_SRV
+    PC --> OC_SRV & CL_SP & AGY_P
+    DOC --> FORK
+    POC -. "read by skill loaders" .-> OC_SRV
+    MEM -. "launched via oc_seat" .-> CL_SP
 ```
 
-*(Tier 2 frozen historical reference: `replay_box/kit.py:L223` reads git blobs at frozen commit `MAIN_AT_CUT = bc8638d9` via `git show`, never live `agents/agent/`, so it remains untouched and unbroken.)*
+## 3. Profile inventory (`config/prompt_slots.toml` at `2a578068a`)
 
-## 3. Three-runtime `@slot` prompt assembly and external adapter isolation
+| Runtime | Profiles (`12` total) | Documents / overlays | Consumer |
+|---|---|---|---|
+| **OpenCode** (`5`) | `opencode_worker_doctrine`, `opencode_quick_doctrine`, `opencode_conductor`, `opencode_manager`, `opencode_manager_gpt` | `worker_doctrine`, `quick_worker_doctrine`, `conductor`, `manager` (+ GPT bridge for `manager_gpt`) | `scripts/agent_catalog.py` → `scripts/opencode_server.py::install_files` |
+| **Claude Code** (`4`) | `claude_quick_worker`, `claude_cast_worker`, `claude_conductor`, `claude_manager` | Base doctrine + `fragments/claude/*` + `overlays/claude_*_runtime.md` (zero deleted `context.py` runtime parts) | `scripts/claude_headless/{seat_prompt,manager,launch}.py` |
+| **Antigravity** (`3`) | `agy_quick_worker`, `agy_conductor`, `agy_manager` | Base doctrine + `fragments/antigravity/*` + `overlays/agy_*_runtime.md` | `scripts/claude_headless/{seat_prompt,manager,antigravity}.py` |
 
-```mermaid
-flowchart TD
-    subgraph DOCTRINE["Frontmatter-Free Dual-Form & Bounded Depth-2 Slot-Marked Prompt Sources (H22)"]
-        SLT["config/prompt_slots.toml (schema_version=1)<br/>14 declared profiles across opencode (6) · claude (5) · antigravity (3)<br/>block & inline @slot · bounded depth-2 allow_inner_slots on worker_only_*<br/>actions: keep_default · omit · replace + {{OC_*}}"]
-        WD["agents/prompts/worker_doctrine.md<br/>(replaces agents/AGENTS.md; 6 block worker_only_* [allow_inner_slots=true]<br/>enclosing 2 inline + 1 block runtime slots + 1 top-level inline native_context)"]
-        QWD["agents/prompts/quick_worker_doctrine.md<br/>(Option A inside opencode-companion; 5 inline + 1 block @slot)"]
-        MGD["agents/prompts/manager.md<br/>(2 inline + 3 block @slot + manager_gpt_bridge; zero opencode-only)"]
-        CND["agents/prompts/conductor.md<br/>(2 inline @slot spans: native_context, native_conductor_wait)"]
-        OVR["agents/prompts/{cast_worker,quick_worker}.md<br/>manager_gpt/ · overlays/*.md · fragments/{claude,antigravity}/*.md"]
-    end
-
-    subgraph COMP["Single Symmetric Slot Composer"]
-        PC["scripts/prompt_composer.py<br/>resolve_slots(..., strict=True) · compose() · check_all_profiles() [14]<br/>CRLF/LF-safe · 2-frame stack parser · typed PromptSlotError (strict=True)<br/>strict=False 9-fault + outer/inner/illegal-nesting recovery · zero leaked @slot/@end"]
-    end
-
-    subgraph OC_PATH["OpenCode Runtime Assembly (6 Profiles)"]
-        OC_INST["opencode_server.install_files() + probe_candidate_config()<br/>stages ~/AGENTS.md + ~/.local/share/opencode-companion/quick-worker/AGENTS.md<br/>renders conductor, manager, manager-gpt, manager-quick via agent_catalog → prompt_composer"]
-        OC_CWD["oc_seat.py<br/>points OpenCode quick cwd at managed runtime quick-worker dir"]
-    end
-
-    subgraph CC_PATH["Claude Code Runtime Assembly (5 Profiles)"]
-        SP_CC["seat_prompt.py → prompt_composer.compose()<br/>claude_quick_worker · claude_cast_worker · claude_conductor<br/>(all *_OVERRIDES, strip_worker_only_spans, apply_overrides DELETED)"]
-        MG_CC["manager.py → prompt_composer.compose('claude_manager')<br/>(BODY_OVERRIDES, OPENCODE_ONLY_MARKER DELETED)"]
-        QA_CC["quick_agent.py → prompt_composer.compose('claude_manager_quick')<br/>(keep_default on all 6 slots; zero QUICK_OVERRIDES; strips markers only)"]
-        INT_SH["claude_manager_interim.sh<br/>python3 -I prompt_composer.compose('opencode_manager') + claude-runtime-wsl.md<br/>(zero raw @slot/@end markers)"]
-    end
-
-    subgraph AGY_PATH["Antigravity / Neon Runtime Assembly (3 Profiles)"]
-        AG_Q["antigravity.py → prompt_composer.compose('agy_quick_worker')<br/>(OVERRIDES / _REPLACEMENTS DELETED; doctrine_source → managed file in AP-P7)"]
-        AG_C["antigravity.py → seat_prompt.compose_agy_conductor_prompt<br/>→ prompt_composer.compose('agy_conductor')"]
-        AG_M["manager.py → prompt_composer.compose('agy_manager')"]
-    end
-
-    subgraph EXT_CPL["Isolated External Skill Adapter"]
-        POC["scripts/oc_pocock.py: build()<br/>self-contained inline adapter for mattpocock-skills<br/>(zero import from seat_prompt.py)"]
-    end
-
-    SLT & WD & QWD & MGD & CND & OVR --> PC
-    PC --> OC_INST & SP_CC & MG_CC & QA_CC & INT_SH & AG_Q & AG_C & AG_M
-    OC_INST --> OC_CWD
-```
-
-## Preserved deliberate policies
-
-Calibrated subscription pricing stays separate from launch eligibility; Refine API prices are
-display-only. Neon standing-role exclusions, the GPT-6.2 warning/override policy, D6 host-only
-isolation, startup-pinned host policies, and the note writer's cold-404 replay remain with
-their existing owners. Strict composition checks fail loudly; live `strict=False` composition
-warns and records `prompt_drift` without blocking emergency launches. The exact ownership and
-activation record is [ap:TYHEJP] §§0 and 7; this diagram does not claim live activation.
+- **Prompt source attestation:** every fresh launch composes from the running published snapshot (`published_source.latest_published_root`) and records its commit on `sessions.prompt_source` (written solely by the act that composed the prompt; routes that reuse loaded bytes keep the prior value).
+- **Retirements applied (`[ap:U2PV19]`):** native Manager subagent profiles and helpers are deleted whole; `oc_fork_packet.py` reads `agents/prompts/quick_worker_doctrine.md` via `latest_published_root`.

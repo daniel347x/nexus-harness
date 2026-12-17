@@ -144,7 +144,10 @@ test('P3.17 the ledger version changes only when the listed rounds change', () =
   const newWindow = f.call(f.items.slice());
   assert.equal(newWindow.version, marked.version + 1, 'a new window is not an exact repeat');
   const lastGood = newWindow.rounds.map(entry => entry.read);
-  f.reads.available = false; f.reads.status = () => 'unavailable';
+  f.reads.available = false; f.reads.status = () => 'error';
+  const warmError = f.call(f.items.slice());
+  assert.deepEqual(warmError.rounds.map(entry => entry.read), lastGood, 'a warm marks read error keeps last-good marks');
+  f.reads.status = () => 'unavailable';
   const warmFailure = f.call(f.items.slice());
   assert.deepEqual(warmFailure.rounds.map(entry => entry.read), lastGood, 'a warm failed read keeps last-good marks');
   const sameWindow = f.items.slice(), usable = f.call(sameWindow);

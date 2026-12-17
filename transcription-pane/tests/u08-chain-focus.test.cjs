@@ -87,37 +87,24 @@ test('untouched openNewSub still fills and focuses', async () => {
   assert.equal(box.selectionStart, 'Saved opening'.length);
 });
 
-test('legacy Send keeps a passed chain witness and still returns focus for an ordinary click', async () => {
-  const appSend = owner('send');
-  function harness(chainFocus) {
-    const box = {value: 'hello\n\nworld', focuses: 0, focus() { this.focuses++; }};
-    const witness = {id: 'ras-button'}, newer = {id: 'part-text'};
-    const ctx = {
-      document: {activeElement: chainFocus === undefined ? box : newer},
-      state: {draftRevision: 0, target: {id: 'ses_fixture', title: 'fixture', agent: 'manager'}, targetSource: 'manual', watcher: {revision: 3}, backend: 'opencode'},
-      $: id => id === 'transcript' ? box : {},
-      status() {}, confirm: () => true,
-      ls: {get: () => 'manual', set() {}},
-      K: {targetMode: 'mode', lastSent: 'last', draft: 'draft'}, draftTimer: null,
-      oc: async () => ({data: {}}),
-      fetch: async () => ({ok: true, json: async () => ({data: {id: 'fixture-id'}, thinking: 'unchanged'})}),
-      navigator: {clipboard: {writeText: async () => {}}},
-      retainOriginal: () => true, copyText: async () => true, setTimeout() {}, clearTimeout() {}, refreshContext() {},
-      drafts: null, replySends: new Set(), replySendWaiters: new Set(), windowOverBox: () => false,
-      draftChanged() {}, saveDraft: () => true, clearSavedDraft() {}, draftText: () => box.value, draftWho: () => '',
-      clearSentDraft() { box.value = ''; return true; }, freezeRefineTarget: () => ({draftId: null}),
-    };
-    vm.createContext(ctx);
-    vm.runInContext(__u13Reader+'\n'+appSend, ctx);
-    return {ctx, box, witness, newer};
-  }
-  const chained = harness(true);
-  await chained.ctx.send(undefined, false, chained.witness);
-  assert.equal(chained.box.focuses, 0, 'a later phase must not treat the newer field as fresh permission');
+test('Send keeps a passed chain witness and still returns focus for an ordinary click', async () => {
+  const chained = pane(); chained.box.value = 'hello\n\nworld';
+  let chainedFocus = 0; chained.box.focus = () => { chainedFocus++; };
+  const newer = { id: 'part-text' };
+  chained.ctx.document.activeElement = newer;
+  await chained.api.send(undefined, false, { id: 'ras-button' });
+  const sent = chained.requests.find(row => row[0] === '/api/send');
+  assert.ok(sent, 'one explicit POST /api/send');
+  assert.equal(sent[1].submitted, 'hello\n\nworld');
   assert.equal(chained.box.value, '', 'the ordinary Send still completes');
-  const ordinary = harness(undefined);
-  await ordinary.ctx.send();
-  assert.equal(ordinary.box.focuses, 1, 'an ordinary uncovered Send still returns focus');
+  assert.equal(chainedFocus, 0, 'a later phase must not treat the newer field as fresh permission');
+
+  const ordinary = pane(); ordinary.box.value = 'hello\n\nworld';
+  let ordinaryFocus = 0; ordinary.box.focus = () => { ordinaryFocus++; };
+  ordinary.ctx.document.activeElement = ordinary.box;
+  await ordinary.api.send();
+  assert.ok(ordinary.requests.find(row => row[0] === '/api/send'));
+  assert.equal(ordinaryFocus, 1, 'an ordinary uncovered Send still returns focus');
 });
 
 test('RA&S passes Refine\'s captured focus into Send so a newer field is not recaptured', async () => {
@@ -126,30 +113,32 @@ test('RA&S passes Refine\'s captured focus into Send so a newer field is not rec
   const f = pane({responseHook: async () => {
     entered = true;
     await pending.promise;
-    return {ok: true, json: async () => ({schemaVersion: 1, text: 'Cleaned words.'})};
+    return {ok: true, json: async () => ({schemaVersion: 1, text: 'Cleaned words.'}), text: async () => JSON.stringify({schemaVersion: 1, text: 'Cleaned words.'})};
   }});
+  // Claude Refine requires an explicit context choice; with a selected host Manager target, RA&S sends to session:<targetRef>.
+  f.storage.set('pane_claude_no_context_v1', 'true');
+  const uuid = '11111111-1111-4111-8111-111111111111', ref = c => c.repeat(32);
+  f.api.state.claudeTarget = { schemaVersion: 1, backend: 'claude', source: 'host', scope: 'main',
+    targetRef: ref('T'), storeRef: ref('S'), sessionRef: ref('J'), scopeRef: ref('M'), leafRef: ref('L'), fileEpoch: ref('E'),
+    uuid, leafUuid: null, executionId: 'cc-' + uuid, generation: 1, role: 'Manager', title: 'Registered Manager',
+    capabilities: { nativeInput: true, controls: true } };
   f.box.value = 'Original words';
   f.box.selectionEnd = f.box.value.length;
   const started = {id: 'ras-button'};
   f.ctx.document.activeElement = started;
   let focuses = 0;
   f.box.focus = () => { focuses++; f.ctx.document.activeElement = f.box; };
-  f.api.state.target = {id: 'ses_fixture', title: 'fixture', agent: 'manager'};
-  f.api.state.targetSource = 'manual';
-  f.api.state.watcher = {revision: 3};
-  const originalFetch = f.ctx.fetch;
-  f.ctx.fetch = async (url, options) => {
-    if (String(url).includes('/api/session/') && String(url).includes('/message')) return {ok: true, json: async () => ({data: []})};
-    return originalFetch(url, options);
-  };
   const done = f.ctx.refineAndSend('refine');
-  while (!entered) await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 200 && !entered; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(entered, 'Refine reached the provider call');
   const newer = {id: 'part-text', value: 'before after'};
   f.ctx.document.activeElement = newer;
   pending.release();
-  await done;
+  await done; await tick();
   assert.equal(focuses, 0, 'Send must not focus the transcript from a field chosen during Refine');
   assert.ok(f.requests.some(row => row[0] === '/api/send'), 'the chain still performs one ordinary Send');
   const body = f.requests.find(row => row[0] === '/api/send')[1];
-  assert.equal(body.text, 'Cleaned words.');
+  assert.equal(body.submitted, 'Cleaned words.');
+  assert.equal(body.target, 'session:' + ref('T'));
 });
+const tick = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };

@@ -156,7 +156,7 @@ call:
 - **deny ignored:** a call the hook denied ran anyway.
 
 Each is flagged once per generation as a `root_search_hook` incident with an escalation (to Dan for
-a Manager, to the owning Conductor for a seat, so `oc_seat wait` reports it as needing attention),
+a Manager, to the owning Conductor for a seat, recorded in host state and surfaced to the owner),
 naming the Claude Code version; nothing is refused, delayed or held because of it. The session's
 `state` carries the counts (`root_search_hook`: `seen_answering`, `answered`, `denied`,
 `results_checked`, the three conditions and `flags`).

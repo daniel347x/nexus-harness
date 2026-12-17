@@ -70,23 +70,10 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
                     match it, a URI if it looks like one (`scheme://…`), otherwise a file path
            expected: --attachments (bare, kind inferred, or 'node:…' / 'dock:…' / 'slice_group:…' / 'file:…' / 'uri:…'),
              else the StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
-  program  root resolves and carries a program_interface block · StageConfiguration handle resolves
-           brief / authority handles resolve (--brief/--authority, else those named on the newest registry row);
-             authority given as words is a note, never resolved
-  shape    NOTES only, never ❌ (the Universal Brief Template [ap:CDRDBM] is every program's default shape): no Brief
-             cites it · `prompt_author` empty or no `test_analyst` cast row, reported as support the Conductor supplies
-             by default. A Pieces line (`Prompt author: …`, `Test analyst: …`) or a planner line (`Spine planner:
-              first|check`, `Support planner: check`) covers it; a plain spine needs no planner line.
-             A policy naming working_directory with tests absent gets a note; tests: null is explicit prose work.
-  prior   the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
-             on either backend (a Claude Code row is asked on the Claude host: busy, background waits, a scheduled
-              recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running;
-              a stopped Claude predecessor with only background tasks warns instead (its successor owns its workers).
-             The caller's own live Conductor row is a note, not counted; every other row still counts.
-  claude   when the Conductor (--model, else a Claude Code newest registry row) or any cast/seats row runs on Claude
-             Code (anthropic/*): the Claude host answers with the seat interface, the Max quota guard would admit a
-             launch now, busy seats vs the cap (a note); each Claude row names its level (❌ if not: fixed at launch)
-             and is admitted by the Claude launch (haiku/sonnet/opus/fable model names)
+  program  Room.program (lifecycle, excluded_families) and Room.seat (active holder), plus optional root/brief handles
+  claude   when the Conductor (--model) or any cast/seats row runs on Claude Code (anthropic/*): the Claude host
+             answers with the seat interface; each Claude row names its level (❌ if not: fixed at launch) and is
+             admitted by oc_backend.claude_launch_choice (host owns quota/cap admission at start)
 
 Read-only. Never sends, never writes.
 """
@@ -104,26 +91,48 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from oc_common import (
-    Workflowy,
-    all_tenures,
-    ap_core,
-    find_yaml_key,
-    row_backend,
-    row_session_id,
-    note_json,
-    oc_request,
-    oc_sessions,
-    oc_status,
-    row_binding,
-    sessions_by_id,
-)
 from engine.room import Room
 import agent_catalog
 import model_catalog
 import oc_backend
-import oc_claude
-import oc_managers
+from oc_backend import ap_core
+from oc_client import oc_request
+
+Workflowy = None
+
+
+def note_json(txt: str) -> dict | None:
+    """Parse a Workflowy tool's text reply as JSON if it is JSON, else None."""
+    try:
+        j = json.loads(txt)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return j if isinstance(j, dict) else None
+
+
+def find_yaml_key(obj, key: str):
+    """Depth-first search for `key` anywhere inside parsed YAML."""
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            hit = find_yaml_key(v, key)
+            if hit is not None:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj:
+            hit = find_yaml_key(v, key)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _workflowy_cls():
+    if Workflowy is not None:
+        return Workflowy
+    from oc_view import Workflowy as _WF
+
+    return _WF
 
 REQUIRED_TAB = "Load GLIMPSE"   # no longer required (Load GLIMPSE retired, Manager-Session-060); reported as a note when present
 # Worker clauses addressed to the CONDUCTOR that every program must list in StageConfiguration
@@ -169,9 +178,9 @@ def infer_mode(url: str) -> str:
 
 # @beacon[
 #   id=auto-beacon@probe_mode-92wu,
-#   role=probe_mode,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Settle a Workflowy tab mode (modal or live) by performing a headings-only read when the URL carries no fragment signal.,
 # ]
 async def probe_mode(wf: "Workflowy", alias: str, mode: str) -> tuple[bool, str]:
     """Settle a tab's declared mode by READING it that way, rather than by guessing from its URL.
@@ -493,34 +502,23 @@ def shape_notes(r: Report, brief_texts: list[str], prompt_author: list | None, c
 
 
 def claude_route(agent: str) -> tuple[str, str]:
-    """('claude' | 'opencode' | 'error', why) for a registered agent, by oc_backend.backend_for (decision D1: anthropic/*
-    → Claude Code on Max, everything else and the -or twins → OpenCode; the global switch printed loudly). An agent that
-    cannot be routed (no `model:` line) is left to OpenCode's checks; a Claude-only file under the switch is an error."""
+    """('claude' | 'antigravity' | 'opencode' | 'error', why) from one oc_backend.backend_for call.
+    Any SeatError is returned as ('error', why) — never coerced to 'opencode'."""
     try:
         return oc_backend.backend_for(agent), ""
     except oc_backend.SeatError as e:
         text = str(e).lstrip("❌ ").splitlines()[0]
-        if isinstance(e, oc_backend.ClaudeOnlyBackendError) or getattr(e, "backend", None) == "claude":
-            return "error", text[:220]
-        return "opencode", text
+        return "error", text[:220]
 
 
 # @beacon[
 #   id=oc-preflight@thinking_level_check,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate each cast or seat level on its existing backend against its config/agents.toml entry (agent_file_variant, the model catalog's canonical efforts) or the catalog's host-only native quick projection; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
+#   comment=Validate each cast or seat level through one oc_backend.backend_for route and strict claude_launch_choice or agy_launch_choice (refusing SeatError or omitted/unsupported Antigravity variants as failed lines, never defaulting to opencode).,
 # ]
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool, model: str = "") -> None:
-    """One cast/seat row's thinking level against its config/agents.toml entry or a registered host-only native quick
-    alias (agent_catalog.native_quick_workers_projection). Never fatal unless registration is missing or the
-    model/level is invalid: a defaulted OpenCode level is a NOTE (Dan: defaults only when it obviously does not
-    matter). A row whose agent runs on CLAUDE CODE (anthropic/*) is recorded in r.claude (the host and quota are then
-    checked), and its level must be named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the
-    Claude launch. A registered host-only native quick alias (e.g. quick-neon-xhigh) requires no separate agent entry:
-    it is recorded in r.antigravity (so the Antigravity host capability is checked) and its model and level are
-    validated through oc_backend.agy_launch_choice against the alias's registered pair, inheriting its effort when no
-    level is named. Accepted levels are model_catalog.canonical_efforts(), never a local tuple."""
+    """Validate one cast/seat row's backend route and thinking level strictly through oc_backend."""
     levels = model_catalog.canonical_efforts()
     try:
         native = oc_backend.native_quick_worker(agent)
@@ -568,6 +566,15 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
     if route == "error":
         r.bad(f"{label} backend", why)
         return
+    if route == "antigravity":
+        r.antigravity.append(label)
+        try:
+            choice = oc_backend.agy_launch_choice(model or agent, variant or None, inherited_variant=fv or None)
+        except oc_backend.SeatError as e:
+            r.bad(f"{label} Antigravity launch", str(e).lstrip("❌ ").splitlines()[0][:220])
+            return
+        r.ok(f"{label} → Antigravity", f"{choice['model']} · {choice['effort']}")
+        return
     if route == "claude":
         r.claude.append(f"{label}")
         if not variant:
@@ -599,9 +606,9 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
 
 # @beacon[
 #   id=auto-beacon@split_view_entry-nq4g,
-#   role=split_view_entry,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Parse one standing_estates or standing_attachments entry into parcel and settings under the shared estate/attachment grammar.,
 # ]
 def split_view_entry(e, field: str) -> dict:
     """THE one grammar for a `standing_estates` / `standing_attachments` entry — the two fields are essentially
@@ -816,9 +823,9 @@ def _local_path(path: str) -> str:
 
 # @beacon[
 #   id=auto-beacon@check_estate-zxcm,
-#   role=check_estate,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Render one estate entry headings-only to a temporary file and judge success strictly from the compact acknowledgement.,
 # ]
 async def check_estate(wf: "Workflowy", handle, entries: list | None, display: str | None = None,
                        error: str | None = None) -> tuple[bool, str]:
@@ -928,8 +935,8 @@ def check_file(path: str) -> tuple[str, str]:
             local = path
         elif path.startswith("/"):
             try:
-                cp = subprocess.run(["wsl.exe", "-e", "test", "-f", path], capture_output=True, timeout=30)
-            except (OSError, subprocess.TimeoutExpired) as e:
+                cp = subprocess.run(["wsl.exe", "-e", "test", "-f", path], capture_output=True)
+            except OSError as e:
                 return "note", f"Linux-only path; could not ask WSL ({str(e)[:80]}) — check it there by hand"
             if cp.returncode == 0:
                 return "ok", "exists in WSL (Linux-only path; checked with wsl.exe test -f)"
@@ -973,9 +980,9 @@ async def check_dock(wf: "Workflowy", ref: str, descend: bool = False) -> tuple[
 
 # @beacon[
 #   id=auto-beacon@check_attachment-spjn,
-#   role=check_attachment,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Validate one attachment entry (estate parcel, node, dock, slice_group, file, or URI shape) without fetching external URIs.,
 # ]
 async def check_attachment(wf: "Workflowy", a: dict) -> tuple[str, str]:
     """('ok'|'bad'|'note', detail) for one normalized attachment (attachment_entry). One grammar with
@@ -1022,9 +1029,9 @@ async def check_attachment(wf: "Workflowy", a: dict) -> tuple[str, str]:
 
 # @beacon[
 #   id=auto-beacon@check_seats-v5qd,
-#   role=check_seats,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Verify every declared StageConfiguration seat clause resolves and every helper block names a registered agent and valid thinking level.,
 # ]
 async def check_seats(wf: "Workflowy", r: Report, cfg: dict) -> None:
     """The StageConfiguration's declared `seats` ([ap:QZHOPS]; a list since Manager-Session-095): every seat clause
@@ -1105,8 +1112,7 @@ def judge_server(r: Report) -> None:
 
 
 def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
-    """--model (as oc_launch takes it): a Claude Code Conductor is recorded in r.claude and an Antigravity Conductor
-    in r.antigravity, with their launch choice validated before any reservation is written."""
+    """Validate --model and --variant from one oc_backend.backend_for call; never guesses from string prefixes."""
     if not model:
         return
     backend = None
@@ -1123,8 +1129,10 @@ def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
             return
         choice = oc_backend.claude_launch_choice(model=model, variant=variant)
     except oc_backend.SeatError as e:
-        (r.antigravity if backend == "antigravity" or str(model).startswith("antigravity/") else r.claude).append(
-            f"Conductor --model {model}")
+        if backend == "antigravity":
+            r.antigravity.append(f"Conductor --model {model}")
+        elif backend == "claude":
+            r.claude.append(f"Conductor --model {model}")
         r.bad(f"Conductor --model {model}", str(e).lstrip("❌ ").splitlines()[0][:220])
         return
     r.claude.append(f"Conductor --model {model}")
@@ -1133,14 +1141,16 @@ def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
 
 def check_agy_host(r: Report) -> None:
     """Read-only Antigravity host capability check when the program routes to Antigravity (r.antigravity)."""
-    import oc_agy
     r.note("Antigravity in this program", "; ".join(r.antigravity)[:300])
     try:
-        host = oc_agy.connect(wait=False)
+        host = oc_backend.connect(require_seats=False, wait=False)
     except oc_backend.SeatError as e:
         r.bad("Antigravity host", str(e).lstrip("❌ ").splitlines()[0][:240])
         return
     h = host.health or {}
+    if (h.get("antigravity_interface") or 0) < 1:
+        r.bad("Antigravity host", f"{host.socket_path} lacks antigravity_interface capability")
+        return
     r.ok("Antigravity host", f"{host.socket_path} · antigravity interface {h.get('antigravity_interface')} · host pid {h.get('host_pid', '?')}")
 
 
@@ -1148,125 +1158,103 @@ def check_agy_host(r: Report) -> None:
 #   id=oc_preflight@check_claude_host,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=When the Conductor or any cast/seats row runs on Claude Code: the Claude host answers with the seat interface, and the Max quota guard would admit a launch now (exit-6 lines); busy seats against the cap is a note. A report: one fast attempt, never a host restart's wait; an unreachable or missing host is a printed bad line.,
+#   comment=Read-only Claude host readiness check via oc_backend.connect(require_seats=True, wait=False); host owns quota and cap admission at start; an unreachable or missing host is a printed bad line.,
 # ]
 def check_claude_host(r: Report) -> None:
-    """The Claude half of `server`, run only when something in the program routes to Claude Code (r.claude). A report:
-    one fast attempt, never a host restart's wait; an unreachable host is a printed bad line, not a retry."""
+    """Read-only Claude host readiness check when something in the program routes to Claude Code."""
     r.note("Claude Code in this program", "; ".join(r.claude)[:300])
     try:
-        host = oc_claude.connect(require_seats=True, wait=False)   # a report: one fast attempt, never a wait
+        host = oc_backend.connect(require_seats=True, wait=False)
     except oc_backend.SeatError as e:
         r.bad("Claude host", str(e).lstrip("❌ ").splitlines()[0][:240])
         return
     h = host.health or {}
     r.ok("Claude host", f"{host.socket_path} · seat interface {h.get('seat_interface')} · host pid {h.get('host_pid', '?')}")
-    lines: list[str] = []
+
+
+def check_program_room(r: Report, program: str, *, room: Room | None = None) -> dict | None:
+    """Report program row, lifecycle, excluded_families (Room.program) and seat holder (Room.seat)."""
+    opened = None
     try:
-        guard = oc_backend.quota_guard(host, role="conductor", out=lines.append)
-    except oc_backend.SeatError as e:
-        r.bad("Max quota guard", str(e).lstrip("❌ ").splitlines()[0][:220] + (f" · {lines[0]}" if lines else ""))
-        return
-    r.ok("Max quota guard admits a launch", lines[0] if lines else "")
-    r.note(f"Claude seats busy now: {guard['busy_seats']} (cap {guard['cap']})",
-           "⚠️ at the cap: a new Claude seat is refused (exit 7) until one finishes" if guard["busy_seats"] >= guard["cap"]
-           else "a new Claude seat is refused at the cap (exit 7) until one finishes")
-
-
-# @beacon[
-#   id=oc-preflight@prior_session,
-#   slice_labels=opc-basic,opc-engine,opc-room-api,
-#   kind=ast,
-#   comment=Ask Room.active_conductor_blocker once, off-loop and fresh, for the one active-Conductor verdict: a retired tenure is a non-blocking drain, an active or socket-occupied holder (or unreadable coverage) refuses, and the calling Conductor of this program is not counted. No private Claude, Antigravity or OpenCode busy probe remains.,
-# ]
-async def prior_session(r: Report, program: str, rows: list[dict], *, model: str | None, oc_up: bool, by_id: dict,
-                        sessions: list[dict], status_ok: bool, status: dict) -> None:
-    """The prior Conductor session and the one-active rule, using fresh Room holder and phase evidence.
-    The live row is set aside only for this program's own Conductor, identified from its environment, not a flag."""
-    if not rows:
-        r.ok("prior conductor session", "none registered — a fresh -001")
-    else:
-        bound = sorted((x for x in rows if row_binding(x)), key=lambda x: int(x.get("number") or 0))
-        if not oc_up:
-            # Without OpenCode an OpenCode-bound row that is not marked stopped cannot be told idle: the
-            # server problems above then count as failures (the one-active rule needs OpenCode).
-            r.opencode += [f"registry -{int(x.get('number') or 0):03d} (OpenCode)" for x in bound
-                           if row_backend(x) == "opencode" and str(x.get("state") or "").strip() != "stopped"]
-        if not model and bound and row_backend(bound[-1]) == "claude":
-            r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
-                            "(a successor presumably too: pass --model to say otherwise)")
-        elif not model and bound and row_backend(bound[-1]) == "antigravity":
-            r.antigravity.append(f"registry -{int(bound[-1].get('number') or 0):03d} is an Antigravity Conductor "
-                                 "(a successor presumably too: pass --model to say otherwise)")
-        # One active-Conductor rule (W1-F3 §6.2.2): Room owns the predicate; a retired tenure only drains, an active
-        # or occupied holder blocks, and unknown coverage refuses. No private Claude/Antigravity/OpenCode probe remains.
-        who = oc_managers.caller_identity()
-        caller_sid = (who.get("conversation")
-                      if who.get("kind") == "conductor"
-                      and str(who.get("program") or "").strip().casefold() == program.strip().casefold()
-                      else None)
-
-        def read_active_blocker() -> dict:
-            from engine.room import Room
-            room = Room.open()
+        target = room
+        if target is None:
+            opened = Room.open()
+            target = opened
+        prog_ans = target.program(program, live=False)
+        seat_ans = target.seat(f"program:{program}")
+    except Exception as e:  # noqa: BLE001 — unreadable Room is a failed line, never a pass
+        r.bad("Room program/seat read", str(e).splitlines()[0][:200])
+        return None
+    finally:
+        if opened is not None:
             try:
-                return room.active_conductor_blocker(program, caller_session=caller_sid, fresh=True)
-            finally:
-                room.store.close()
-        try:
-            ans = await asyncio.to_thread(read_active_blocker)
-        except Exception as e:  # noqa: BLE001 — an unreadable guard is a failure, never a pass
-            r.bad("prior conductor session",
-                  f"Room active_conductor_blocker could not be read: {str(e).splitlines()[0][:160]}")
-            return
-        bdata = (ans.get("data") or {}) if isinstance(ans, dict) else {}
-        blocked = bdata.get("blocked")
-        code = bdata.get("code") or "unknown_coverage"
-        why = bdata.get("reason") or (ans.get("error") or {}).get("message") or code
-        holder = bdata.get("holder") or {}
-        label = (f"prior conductor -{int(holder.get('number') or 0):03d} {holder['session']} [{code}]"
-                 if holder.get("session") else f"prior conductor session [{code}]")
-        for draining in bdata.get("retired_draining") or ():
-            r.note(f"retired conductor {draining.get('session')} draining "
-                   f"({draining.get('state')}/{draining.get('phase')})",
-                   "retired tenure does not block launch")
-        if blocked is True or blocked is None:
-            r.bad(label, f"{why[:160]} — no second active Conductor")
-        elif code == "caller_is_holder":
-            r.note(label, "(this program's own Conductor): not counted")
+                opened.store.close()
+            except Exception:
+                pass
+
+    prog_data = None
+    if not isinstance(prog_ans, dict) or prog_ans.get("ok") is not True:
+        err = (prog_ans or {}).get("error") if isinstance(prog_ans, dict) else {}
+        code = (err or {}).get("code") or "room_error"
+        msg = (err or {}).get("message") or "program row unreadable"
+        r.bad(f"Room.program {program}", f"{code}: {msg}"[:200])
+    else:
+        prog_data = prog_ans.get("data") or {}
+        lifecycle = prog_data.get("lifecycle")
+        if lifecycle == "open":
+            r.ok("program lifecycle", "open")
+        elif lifecycle is None:
+            r.bad("program lifecycle", "not recorded — run oc.sh room reopen")
         else:
-            r.ok(label, why[:160])
+            r.bad("program lifecycle", str(lifecycle))
+        exclusions = prog_data.get("excluded_families")
+        if exclusions is None:
+            r.bad("program excluded_families", "not recorded")
+        else:
+            r.ok("program excluded_families", json.dumps(exclusions))
+
+    if not isinstance(seat_ans, dict) or seat_ans.get("ok") is not True:
+        err = (seat_ans or {}).get("error") if isinstance(seat_ans, dict) else {}
+        code = (err or {}).get("code") or "room_error"
+        msg = (err or {}).get("message") or "seat answer unreadable"
+        r.bad(f"Room.seat program:{program}", f"{code}: {msg}"[:200])
+    else:
+        sdata = seat_ans.get("data") or {}
+        if sdata.get("status") == "no_holder":
+            r.ok("program seat", "no active holder")
+        elif sdata.get("status") == "held":
+            detail = f"{sdata.get('holder')} · seat #{sdata.get('seat_number')} · engine={sdata.get('engine')}"
+            if sdata.get("close_requested_at") is not None:
+                detail += f" · close_requested_at={sdata.get('close_requested_at')}"
+            r.note("program seat holder", detail)
+        else:
+            r.bad("program seat", f"unexpected status {sdata.get('status')!r}")
+    return prog_data
 
 
 # @beacon[
 #   id=auto-beacon@run-gg6s,
-#   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Report launch readiness without writes: retain existing checks, resolve only handle-shaped authority, take the authoritative policy and StageConfiguration handle from one fresh Room.policy read (never the root seed pointer) and note a superseded root stub, validate cast rows including registered host-only native quick aliases against the Antigravity host, and let the current Conductor preflight its own program without counting itself.,
+#   comment=Report launch readiness without writes: checks Room.program (lifecycle, excluded_families), Room.seat (holder), one backend_for conductor route, OpenCode/Claude/Antigravity readiness, and optional Workflowy tabs/estates/clauses/briefs with every failed read reported as a named failed line.,
 # ]
-async def run(args: argparse.Namespace) -> int:
+async def run(args: argparse.Namespace, *, room: Room | None = None) -> int:
     r = Report()
     program = args.program
     print("=" * 96)
     print(f"PREFLIGHT · {program}")
     print("-" * 96)
 
-    # ---- server (OpenCode). Its problems are judged at the end, once the routes are known: a failure only when
-    # something in this program runs on OpenCode (or nothing is known to run on Claude Code); an all-Claude program
-    # gets a warning instead.
+    # ---- server (OpenCode). Its problems are judged at the end, once the routes are known (zero sleep/retry).
     try:
-        code, info = oc_request("GET", "/api/info", timeout=20)
+        code, info = oc_request("GET", "/api/info")
     except Exception as e:  # noqa: BLE001  — refused / unreachable
         code, info = 0, str(e)
     oc_up = code == 200 and isinstance(info, dict) and bool(info.get("version"))
     if oc_up:
         r.ok("server /api/info", f"v{info.get('version')} · pid {info.get('pid')}")
         try:
-            code, mcp = oc_request("GET", "/api/mcp", timeout=60)
-            if code == 200 and not mcp:            # a location boots lazily: the first answer after a start can be empty
-                time.sleep(2)
-                code, mcp = oc_request("GET", "/api/mcp", timeout=60)
+            code, mcp = oc_request("GET", "/api/mcp")
         except Exception as e:  # noqa: BLE001
             code, mcp = 0, str(e)
         if code == 200 and isinstance(mcp, list):
@@ -1278,16 +1266,9 @@ async def run(args: argparse.Namespace) -> int:
                 r.server.append(("server /api/mcp", summary or "(no MCP servers)"))
         else:
             r.server.append(("server /api/mcp", f"{code} {str(mcp)[:120]}"))
-        try:
-            sessions = oc_sessions()
-        except Exception as e:  # noqa: BLE001
-            r.server.append(("server /api/session", str(e)[:120]))
-            sessions = []
-        status_ok, status = oc_status()
     else:
         r.server.append(("server /api/info", f"{code} {str(info)[:120]}"))
-        sessions, status_ok, status = [], False, {}
-    by_id = sessions_by_id(sessions)
+    prog_data = check_program_room(r, program, room=room)
     conductor_route(r, args.model, args.variant)
 
     expected = parse_expected_tabs(args.tabs)
@@ -1303,7 +1284,7 @@ async def run(args: argparse.Namespace) -> int:
 
     # ---- Workflowy: tabs, program, handles, prior session
     try:
-        async with Workflowy() as wf:
+        async with _workflowy_cls()() as wf:
             # tabs
             txt = await wf.call("system", "broker.status", {})
             bs = note_json(txt) or {}
@@ -1318,9 +1299,7 @@ async def run(args: argparse.Namespace) -> int:
             r.note(f"tabs connected: {len(endpoints)}",
                    ", ".join(f"{a} [{infer_mode(e.get('url', ''))}]" for a, e in live_tabs.items()) or "(none with an alias)")
 
-            # program root + StageConfiguration
-            root_note = ""
-            rows: list[dict] = []
+            # program root handle check (Room.program and Room.seat only)
             def cli_estate(arg: str) -> dict:
                 try:
                     return estate_entry(_cli_estate(arg))
@@ -1356,134 +1335,8 @@ async def run(args: argparse.Namespace) -> int:
                 else ([cli_attachment(a) for a in args.attachments] if args.attachments else None)
             )
             attachments_source = "--attachments" if args.attachments else ""
-            try:
-                root_name, root_note = await wf.read_note(program)
-                from oc_common import extract_yaml_block
-                _block = extract_yaml_block(root_note, "program_interface")
-                iface = (_block if isinstance(_block, dict) else {}).get("program_interface")
-                rows, rows_error = [], None
-                try:
-                    room = Room.open()
-                    try:
-                        rows = all_tenures(room, program)
-                    finally:
-                        room.store.close()
-                except Exception as error:  # noqa: BLE001 — a tenure read failure is a reported blocker, never a fallback
-                    rows_error = str(error) or type(error).__name__
-                if rows_error:
-                    r.bad("seats_tenures readable", rows_error[:200])
-                # W1-F3 §6.1.4: Room is the one policy authority; the root's `seed.stage_configuration` pointer is
-                # not read as authority here. A fresh read is explicit so preflight judges the live answer.
-                def read_room_policy() -> dict:
-                    from engine.room import Room
-                    room = Room.open()
-                    try:
-                        return room.policy(program, fresh=True)
-                    finally:
-                        room.store.close()
-                try:
-                    pol_ans = await asyncio.to_thread(read_room_policy)
-                except Exception as error:  # noqa: BLE001 — an unreadable authority is reported, never a fallback
-                    pol_ans = {"ok": False, "data": {},
-                               "error": {"code": "unknown_coverage",
-                                         "message": str(error).splitlines()[0][:160]}}
-                pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
-                pre_seed = iface.get("seed") if isinstance(iface, dict) and isinstance(iface.get("seed"), dict) else {}
-                quick_seed = str(pre_seed.get("kind") or "").strip().lower() in ("job", "quick")
-                if pol_ans.get("ok") is False:
-                    if quick_seed and (pdata.get("policy_coverage") or "") in ("stage_config_missing", "not_indexed"):
-                        # A quick job carries no StageConfiguration policy: nothing is wrong when it names none.
-                        r.note("program policy", "a quick job carries no StageConfiguration policy")
-                    else:
-                        r.bad("program policy", f"{pdata.get('policy_coverage') or 'unknown'}: "
-                                                f"{pdata.get('policy_last_error') or (pol_ans.get('error') or {}).get('message') or 'unreadable'}")
-                if pdata.get("superseded_root_policy_present"):
-                    r.note("superseded root policy stub present",
-                           f"authoritative StageConfiguration is {pdata.get('stage_config_handle')}; the next "
-                           "launch, bookkeeping step or policy-set strips the root stub")
-                if iface is None:
-                    r.bad("program root resolves", f"{root_name[:80]} — no program_interface block (legacy / not seeded)")
-                else:
-                    seed = iface.get("seed") if isinstance(iface.get("seed"), dict) else {}
-                    r.ok("program root resolves", f"{root_name[:80]} · seed.state={seed.get('state')} · {len(rows)} registry rows")
-                    sc_handle = pdata.get("stage_config_handle")
-                    if sc_handle:
-                        ok, detail = await resolve_handle(wf, str(sc_handle))
-                        (r.ok if ok else r.bad)(f"StageConfiguration {sc_handle} resolves", detail)
-                        sc_note = ""
-                        if ok:
-                            _, sc_note = await wf.read_note(str(sc_handle))
-                        if ok and not expected:
-                            st = standing_tabs_from_note(sc_note)
-                            if st is not None:
-                                expected = st
-                                r.note("expected tabs from StageConfiguration.standing_tabs",
-                                       ", ".join(f"{a}:{m}" for a, m in expected) or "(empty list)")
-                            else:
-                                r.note("StageConfiguration has no readable standing_tabs", "listing live tabs only")
-                        if ok and estates is None and not args.no_estates:
-                            se = standing_estates_from_note(sc_note)
-                            if se:
-                                estates = se
-                                estates_source = "StageConfiguration.standing_estates"
-                            else:
-                                r.note("StageConfiguration declares no standing_estates", "no estates to check")
-                        if ok and clauses is None and not args.no_worker_clauses:
-                            try:
-                                sw = standing_list_from_note(sc_note, "standing_worker_clauses")
-                            except ValueError as e:
-                                sw = None
-                                r.bad("StageConfiguration standing_worker_clauses readable", str(e))
-                            else:
-                                if not sw:
-                                    r.note("StageConfiguration declares no standing_worker_clauses", "no worker clauses to check")
-                            if sw:
-                                clauses = [_handle_str(c.get("handle")) for c in sw]
-                                # a paired conductor guidance page (Manager-Session-076) must resolve too
-                                clauses += [_handle_str(c.get("guidance")) for c in sw if c.get("guidance")]
-                                clauses_source = "StageConfiguration.standing_worker_clauses"
-                        if ok and conductor_clauses is None and not args.no_conductor_clauses:
-                            try:
-                                cc = conductor_clauses_from_note(sc_note)
-                            except ValueError as e:
-                                r.bad("StageConfiguration required_conductor_worker_clauses readable", str(e))
-                            else:
-                                conductor_clauses = cc if cc is not None else []
-                                conductor_source = ("StageConfiguration.required_conductor_worker_clauses"
-                                                    if cc is not None else
-                                                    "the StageConfiguration (field ABSENT)")
-                        if ok and not getattr(args, "no_seats", False):
-                            try:
-                                seats_cfg = seats_from_note(sc_note)
-                                seats_read = True
-                            except ValueError as e:
-                                r.bad("StageConfiguration seats readable", str(e))
-                        if ok:
-                            sc_read = True
-                            policy = pdata.get("policy")
-                            if isinstance(policy, dict) and policy.get("working_directory") and "tests" not in policy:
-                                r.note("tests absent: a code program needs tests; prose work writes tests: null")
-                            prompt_author_sel = selection_from_note(sc_note, "prompt_author")
-                            try:
-                                cast_rows = cast_from_note(sc_note)
-                            except ValueError as e:
-                                r.bad("StageConfiguration cast readable", str(e))
-                        if ok and attachments is None and not args.no_attachments:
-                            try:
-                                sa = attachments_from_note(sc_note)
-                            except ValueError as e:
-                                sa = None
-                                r.bad("StageConfiguration standing_attachments readable", str(e))
-                            else:
-                                if not sa:
-                                    r.note("StageConfiguration declares no standing_attachments", "no attachments to check")
-                            if sa:
-                                attachments = sa
-                                attachments_source = "StageConfiguration.standing_attachments"
-                    else:
-                        r.note("no StageConfiguration handle in the program policy", "skipping standing_tabs")
-            except Exception as e:  # noqa: BLE001
-                r.bad("program root resolves", str(e)[:160])
+            ok_root, root_detail = await resolve_handle(wf, program)
+            (r.ok if ok_root else r.bad)("program root resolves", root_detail)
 
             # expected tabs vs live
             for alias, mode in expected:
@@ -1583,20 +1436,11 @@ async def run(args: argparse.Namespace) -> int:
                     r.note(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]",
                            "not required since Manager-Session-060")
 
-            # brief / authority handles
-            newest = None
-            if rows:
-                newest = sorted(rows, key=lambda x: int(x.get("number") or 0), reverse=True)[0]
+            # brief / authority handles (CLI args or Room.program.brief — never registry rows)
             briefs = list(args.brief or [])
+            if not briefs and isinstance(prog_data, dict) and prog_data.get("brief"):
+                briefs = [str(prog_data["brief"])]
             authority = args.authority
-            if not briefs and newest:
-                b = newest.get("briefs")
-                briefs = [b] if isinstance(b, str) else list(b or [])
-                if briefs:
-                    r.note(f"briefs taken from registry row -{int(newest.get('number') or 0):03d}", ", ".join(briefs))
-            if not authority and newest and newest.get("authority"):
-                authority = str(newest["authority"])
-                r.note(f"authority taken from registry row -{int(newest.get('number') or 0):03d}", authority)
             brief_texts: list[str] = []
             for h in briefs:
                 ok, detail = await resolve_handle(wf, h)
@@ -1604,8 +1448,8 @@ async def run(args: argparse.Namespace) -> int:
                 if ok:
                     try:
                         brief_texts.append((await wf.read_note(h))[1])
-                    except Exception:  # noqa: BLE001 — the shape notes below then say less, never more
-                        pass
+                    except Exception as err:  # noqa: BLE001 — failed brief read is a named failed line, never a pass
+                        r.bad(f"brief {h} readable", str(err).splitlines()[0][:160])
             if brief_texts:
                 shape_notes(r, brief_texts, prompt_author_sel, cast_rows, sc_read)
             if authority:
@@ -1616,11 +1460,7 @@ async def run(args: argparse.Namespace) -> int:
                 else:
                     r.note("authority is quoted words, not a handle: not resolved")
             elif not briefs:
-                r.note("no brief/authority handles given or on the registry", "pass --brief / --authority to check them")
-
-            if rows_error is None:
-                await prior_session(r, program, rows, model=args.model, oc_up=oc_up, by_id=by_id, sessions=sessions,
-                                    status_ok=status_ok, status=status)
+                r.note("no brief/authority handles given", "pass --brief / --authority to check them")
     except Exception as e:  # noqa: BLE001
         r.bad("Workflowy daemon", str(e)[:200])
 

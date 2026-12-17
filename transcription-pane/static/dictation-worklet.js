@@ -3,7 +3,8 @@
 // as 16-bit PCM, posted to the page a quarter of a second at a time. The page's own work (a long conversation drawing,
 // a scroll) cannot drop samples here: they wait in the port until the page reads them. The microphone stays open
 // between recordings (one stream per page session), so the node starts paused and records only between 'resume' and
-// 'pause'; 'flush' posts what is buffered, then 'done', which is where one chunk ends and the next begins, with no gap.
+// 'pause'; a flush ({type: 'flush', id}) posts what is buffered, then {type: 'done', id} with that same id, which is
+// where one chunk ends and the next begins, with no gap.
 // The first message names the rate actually recorded (the input's own when it is already 16 kHz or less).
 class OpcDictationCapture extends AudioWorkletProcessor {
   constructor(options) {
@@ -15,9 +16,12 @@ class OpcDictationCapture extends AudioWorkletProcessor {
     this.reset(); this.on = false;
     this.port.postMessage({ rate: this.rate });
     this.port.onmessage = event => {
-      if (event.data === 'flush') { this.post(); this.port.postMessage('done'); }
-      else if (event.data === 'resume') { this.reset(); this.on = true; }
-      else if (event.data === 'pause') { this.on = false; this.reset(); }
+      const data = event.data;
+      if (data === 'resume') { this.reset(); this.on = true; }
+      else if (data === 'pause') { this.on = false; this.reset(); }
+      else if (data === 'flush' || (data && typeof data === 'object' && data.type === 'flush')) {
+        this.post(); this.port.postMessage({ type: 'done', id: data?.id });
+      }
     };
   }
   reset() { this.edge = this.step; this.index = 0; this.sum = 0; this.count = 0; this.filled = 0; }

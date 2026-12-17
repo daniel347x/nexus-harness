@@ -53,11 +53,15 @@ def run(home: Path, *args: str, extra_env: dict | None = None, bound: Path | Non
 
 
 def test_status_names_the_hash_the_host_version_and_the_last_verdict(home, tmp_path):
+    import hashlib
     binary = fixture_binary(home / ".local/bin/agy")
-    done = run(home, "status", "--binary", str(binary))
+    expected = hashlib.sha256(binary.read_bytes()).hexdigest()
+    done = run(home, "status", "--binary", str(binary),
+               "--state-root", str(tmp_path / "state"),
+               "--copies-dir", str(tmp_path / "copies"))
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "sha12 " in done.stdout
-    assert "version (host last read): unknown" in done.stdout
+    assert f"installed: sha256 {expected}" in done.stdout
+    assert "kept copies (0): none" in done.stdout
     assert "last verdict: none" in done.stdout
 
 
@@ -71,12 +75,13 @@ def test_check_writes_a_post_install_verdict_and_never_starts_agy(home, tmp_path
     trap_agy = trap / "agy"
     trap_agy.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 99\n")
     trap_agy.chmod(0o755)
-    login = tmp_path / "login.json"
+    login = home / ".gemini/antigravity-cli/antigravity-oauth-token"
+    login.parent.mkdir(parents=True, exist_ok=True)
     login.write_text(json.dumps({"id_token_email": "agy-fixture-9f3c@example.invalid",
                                  "refresh_token": "NP8-SENTINEL-VALUE-never-printed"}))
     state = tmp_path / "xdg" / STATE
-    done = run(home, "check", "--binary", str(binary), extra_env={
-        "PATH": f"{trap}:{os.environ['PATH']}", "OC_NEON_LOGIN_PATH": str(login)}, bound=bound)
+    done = run(home, "check", "--binary", str(binary), "--state-root", str(state), extra_env={
+        "PATH": f"{trap}:{os.environ['PATH']}"}, bound=bound)
     assert done.returncode == 0, done.stdout + done.stderr
     assert not marker.exists(), "the check started agy"
     (verdict_path,) = state.glob("check-antigravity-*.json")
@@ -92,8 +97,8 @@ def test_check_writes_a_post_install_verdict_and_never_starts_agy(home, tmp_path
     written = verdict_path.read_text() + "".join(p.read_text() for p in state.glob("names-*.txt"))
     assert sentinel not in written
     binary.write_bytes(binary.read_bytes().replace(b"overwriteResult", b"renamedResult"))
-    done = run(home, "check", "--binary", str(binary), extra_env={
-        "PATH": f"{trap}:{os.environ['PATH']}", "OC_NEON_LOGIN_PATH": str(login)}, bound=bound)
+    done = run(home, "check", "--binary", str(binary), "--state-root", str(state), extra_env={
+        "PATH": f"{trap}:{os.environ['PATH']}"}, bound=bound)
     assert done.returncode == 0 and not marker.exists(), done.stdout + done.stderr
     assert "overwriteResult" in done.stdout  # Existing wrapper remains advisory and names the failure.
     import hashlib
@@ -107,24 +112,29 @@ def test_mark_good_keeps_two_copies_and_rollback_restores_the_bytes(home, tmp_pa
     binary = fixture_binary(home / ".local/bin/agy")
     original = binary.read_bytes()
     copies = tmp_path / "copies"
-    assert run(home, "mark-good", "--binary", str(binary), "--copies-dir", str(copies)).returncode == 0
-    assert len(list(copies.iterdir())) == 1
+    state = tmp_path / "state"
+    assert run(home, "mark-good", "--binary", str(binary), "--copies-dir", str(copies),
+               "--state-root", str(state)).returncode == 0
+    assert len([p for p in copies.iterdir() if p.name != "index.json"]) == 1
+    assert len(json.loads((copies / "index.json").read_text())["copies"]) == 1
     binary.write_bytes(b"#!/bin/sh\necho replaced\n")
     done = run(home, "rollback", "--binary", str(binary), "--copies-dir", str(copies))
     assert done.returncode == 0, done.stdout + done.stderr
     assert binary.read_bytes() == original
-    # At most two copies are kept, newest by mtime.
+    # At most two copies are kept, newest first in index.json.
     for index in range(3):
         binary.write_bytes(f"#!/bin/sh\n# build {index}\nANTIGRAVITY_AGENT=1\n".encode())
-        assert run(home, "mark-good", "--binary", str(binary), "--copies-dir", str(copies)).returncode == 0
-    assert len(list(copies.iterdir())) == 2
+        assert run(home, "mark-good", "--binary", str(binary), "--copies-dir", str(copies),
+                   "--state-root", str(state)).returncode == 0
+    assert len([p for p in copies.iterdir() if p.name != "index.json"]) == 2
+    assert len(json.loads((copies / "index.json").read_text())["copies"]) == 2
 
 
 def test_rollback_with_no_kept_copy_exits_one(home, tmp_path):
     binary = fixture_binary(home / ".local/bin/agy")
     done = run(home, "rollback", "--binary", str(binary), "--copies-dir", str(tmp_path / "empty"))
     assert done.returncode == 1
-    assert "no kept copy" in done.stdout + done.stderr
+    assert "no_kept_copy" in done.stdout + done.stderr
 
 
 def test_there_is_no_update_verb_and_no_agy_invocation_in_the_sources(home):

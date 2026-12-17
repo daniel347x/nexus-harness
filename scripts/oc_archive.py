@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only archive measurement, contract [ap:MZD2GT] rev 4 gate a.
+"""Read-only archive measurement and retained-store census.
 
 Only write_result publishes/retains its own measurement JSON. No source cleanup,
 refresh, checkpoint, host call or network operation belongs to this module.
@@ -25,10 +25,12 @@ import time
 
 # Also on the real CLI: imported owners must not leave bytecode in their checkout.
 sys.dont_write_bytecode = True
-import oc_history_settings
-import record_kinds
-from claude_headless.store import FORGET_TABLES
+from engine.room import Room
+from engine.store import StoreError, default_path as default_engine_path
+import manager_session_ids
 from nexus_adapter import NexusAdapterError, read_manifest_snapshot
+import oc_archive_inventory
+import oc_history_settings
 from sqlite_errors import is_sqlite_notadb
 
 RESULT_SCHEMA = 'oc-archive-measure'
@@ -40,19 +42,61 @@ MANAGER_SESSIONS_DOCK = 'adee3c89-5cf4-4c77-8887-a7c08b28f5cf'
 # oc_archive_cut.SCRY_DIR; do not import its Workflowy client/planner to stat files.
 SCRY_DIR = Path('/mnt/c/tmp')
 CLAUDE_TASK_OUTPUT_ROOT = Path('/tmp/claude-1000')
+OPENCODE_NATIVE_DIR_REL = Path('.local/share/opencode')
+OPENCODE_DB_NAME = 'opencode.db'
 UTC = timezone.utc
 RESULT_RE = re.compile(r'^measure-\d{8}T\d{6}\.\d{6}Z\.json$')
-TEMP_RE = re.compile(r'^\.measure-\d{8}T\d{6}\.\d{6}Z\.json\.[0-9a-f]+\.tmp$')
 LOG_RE = re.compile(r'^workflowy-mcp-server-(\d+)\.log$')
 TIME_RE = re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]')
 SYNC_RE = re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] .*?\[CACHE_SYNC\] (.*)$')
 START_RE = re.compile(r'^Starting /nodes-export cache refresh \(reasons=(.*)\)$')
+
+# Declared kept table inventories (read through dbstat + direct COUNT(*), zero catalog-table probing).
+# Exact-table modules (`state`, `engine`, `seats`, `warm`) plus `<module>_`-prefixed modules (`store.py` ownership).
+_ENGINE_PREFIXED_TABLES: dict[str, tuple[str, ...]] = {
+    'alloc': (
+        'program_policy', 'look_state', 'queue', 'holds', 'hold_blockers',
+        'spikes', 'spike_programs', 'spike_families', 'ladders', 'ladder_rungs',
+        'directives', 'directive_seats', 'actuations', 'price_runs', 'price_cells',
+        'artifacts', 'notices',
+    ),
+    # desk (excluding retired desk_deliveries)
+    'desk': (
+        'counters', 'modes', 'runs', 'run_items', 'rulings', 'ruling_bodies',
+        'ruling_notes', 'ruling_evidence', 'ruling_fates', 'import_errors',
+        'seq_log', 'proxy_rounds', 'proxy_answers',
+    ),
+    'mark': ('meta', 'marks', 'tag_defs', 'notes', 'note_parts', 'views', 'history'),
+    # prog (kept records, boom, cards, reports)
+    'prog': (
+        'meta', 'records',
+        'boom_meta', 'boom_programs', 'boom_aliases', 'boom_runs',
+        'boom_accounts', 'boom_operations', 'boom_waiters', 'boom_reclaim',
+        'cards_meta', 'cards', 'owed', 'owed_owners',
+        'reports', 'report_links', 'report_briefs',
+    ),
+    'relay': (
+        'meta', 'series', 'standing_lines', 'pieces', 'legs', 'leg_attempts',
+        'unstarted_legs', 'leg_handups', 'leg_refs', 'evaluations',
+        'piece_check_phases', 'piece_checks', 'audits', 'work_order_items',
+        'test_runs', 'acceptance_recordings', 'series_orders',
+    ),
+}
+ENGINE_DECLARED_TABLES: tuple[str, ...] = (
+    'programs', 'sessions', 'messages', 'cutover', 'engine_schema',
+    'seats_fork_reports', 'seats_fork_programs', 'warm_bases',
+    *(f'{prefix}_{suffix}' for prefix, suffixes in _ENGINE_PREFIXED_TABLES.items() for suffix in suffixes),
+)
+ARCHIVE_DECLARED_TABLES: tuple[str, ...] = ('sessions', 'bodies', 'session_turns', 'facts', 'units')
+ARCHIVE_BACKENDS: tuple[str, ...] = ('claude', 'opencode', 'antigravity')
+HOST_DECLARED_TABLES: tuple[str, ...] = ('restart_operations', 'restart_drained_streams', 'quota_frames')
+
 METHODS = {
-    'cache': 'Manifest-named base snapshot parsed once and classified by iterative parent ancestry; journals are stat-only, not replayed.',
+    'cache': 'Manifest-named base snapshot parsed once and classified by iterative parent ancestry using locked Room.programs(include_sealed=True, live=False) + leading_ap; journals are stat-only, not replayed.',
     'downloads': 'Daemon local log start-to-first-end refresh cycles include joins, waits, publication and result sending, not standalone HTTP downloads.',
     'archive': 'Stat-only admission of immediate non-hidden regular JSON files, with all other regular files counted recursively.',
-    'watch': 'Recursive regular-file lstat totals without symlink following for 21 fixed locations; totals include rows 1–20, not the tool-results subset.',
-    'trimming': 'Four separate read-only WAL-aware transactions measure host/History facts; no VACUUM exists in claude_headless at verified pin 23ca850, and freed pages are reused, not shrunk.',
+    'watch': 'Recursive regular-file lstat totals without symlink following for 23 fixed locations (including archive daily/carry/cuts.jsonl/measure); totals sum top-level rows, excluding subsets marked included_in.',
+    'trimming': 'Read-only WAL-aware SQLite page/freelist and dbstat per-table measurements for engine.sqlite3, archive.sqlite3 (claude/opencode/antigravity), and remaining host.sqlite3 tables, plus recursive lstat sizes of the Claude, OpenCode, and Antigravity native stores.',
 }
 
 
@@ -70,7 +114,7 @@ def short(value, limit=300):
 
 def section(name, source, **values):
     return {'status': 'ok', 'method': {'id': name + ('.v2' if name == 'watch' else '.v1'),
-                                    'text': METHODS[name]},
+                                       'text': METHODS[name]},
             'source': source, 'detail': None, **values}
 
 
@@ -191,19 +235,66 @@ def selected_paths(base, predicate, *, nofollow=False):
         raise SourceError('unreadable', error) from error
 
 
+def _room_program_cores(room=None):
+    """Read uppercase AP cores of all programs from locked Room.programs(include_sealed=True, live=False).
+
+    Returns ``(set_of_cores, None)`` on success or ``(None, error_detail)`` on any Room/store failure.
+    Never falls back to Workflowy tag scraping.
+    """
+    opened = None
+    try:
+        active = room
+        if active is None:
+            opened = Room.open()
+            active = opened
+        cores = set()
+        cursor = None
+        seen_cursors = set()
+        while True:
+            ans = active.programs(include_sealed=True, live=False, cursor=cursor)
+            if not isinstance(ans, dict) or not ans.get('ok'):
+                code = ans.get('code') if isinstance(ans, dict) else 'invalid_response'
+                msg = ans.get('message') if isinstance(ans, dict) else f'unexpected Room answer: {type(ans).__name__}'
+                return None, f'Room programs ({code}): {short(msg)}'
+            items = ans.get('items')
+            if not isinstance(items, list):
+                return None, f'Room programs: non-list items ({type(items).__name__})'
+            for item in items:
+                pid = item.get('id') if isinstance(item, dict) else None
+                match = oc_archive_inventory.leading_ap(pid) if isinstance(pid, str) else None
+                if match is None:
+                    return None, f'Room programs: malformed program id {pid!r}'
+                cores.add(match.group(1).upper())
+            if not ans.get('has_more'):
+                break
+            next_cursor = ans.get('next_cursor')
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                return None, f'Room programs: invalid or repeating cursor {next_cursor!r}'
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return cores, None
+    except (OSError, sqlite3.Error, StoreError, ValueError, RuntimeError) as error:
+        return None, f'Room programs: {short(error)}'
+    finally:
+        if opened is not None:
+            opened.store.close()
+
+
 # @beacon[
 #   id=oc-archive@measure_cache,
-#   slice_labels=opc-workflowy-size,
+#   slice_labels=opc-workflowy-size,opc-archive,
 #   kind=ast,
-#   comment=Read the coherence manifest's base snapshot and classify compact record bytes for archive measurement. include_nodes lends the same parsed records to the nightly text-size reader without another cache parse; it is never part of the default published result.,
+#   comment=Read the coherence manifest's base snapshot and classify compact record bytes using locked Room.programs(include_sealed=True, live=False) matched by oc_archive_inventory.leading_ap (zero Workflowy tag scraping). Room errors degrade visibly to partial with unknown program/session/static totals while include_nodes=True still returns epoch-checked node_records for oc_map_refresh and oc_wfsize.,
 # ]
-def measure_cache(runtime, *, include_nodes=False):
+def measure_cache(runtime, *, include_nodes=False, room=None):
     """Measure the manifest-named snapshot; include_nodes lends its parsed records to local text-size readers.
 
-    The default result and record-byte metric are unchanged. Consumers must not publish node_records as a report.
+    Programs are identified strictly from locked ``Room.programs(include_sealed=True, live=False)``
+    matched against each node's leading AP handle via ``oc_archive_inventory.leading_ap``. A Room
+    failure is reported visibly as ``partial`` with unknown program/session/static breakdowns while
+    still returning epoch-checked ``node_records`` when ``include_nodes=True``.
     """
     root = runtime / 'cartographer_jobs/.coherence' if runtime else None
-    prog_re = re.compile(rf'(?:^|\s)#{re.escape(record_kinds.program_root_tag())}(?:\s|$)')
     result = section('cache', {'coherence': str(root) if root else None},
         file_bytes=None, nodes=None, epoch_number=None, snapshot_timestamp=None,
         manifest_updated_at=None, journal={'files': None, 'bytes': None},
@@ -239,14 +330,24 @@ def measure_cache(runtime, *, include_nodes=False):
             sizes = {key: len(compact(row).encode('utf-8')) for key, row in rows.items()}
         except (ValueError, UnicodeError) as error:
             raise SourceError('unexpected_format', 'Node record cannot be represented as compact UTF-8 JSON: ' + str(error)) from error
+
         parents = {key: row.get('parent_id') for key, row in rows.items()}
         children = defaultdict(list)
         roots = []
         for key, parent in parents.items():
             (children[parent] if parent in rows else roots).append(key)
+
+        node_ap = {}
+        for key, row in rows.items():
+            match = oc_archive_inventory.leading_ap(row.get('name', ''))
+            if match is not None:
+                node_ap[key] = match.group(1).upper()
+
+        program_cores, room_error = _room_program_cores(room=room)
+
         kinds, unreachable, order = {}, set(), []
         # Every chain is visited once. Cycles and all descendants depending on
-        # them are static/unreachable, even when their own title is classifying.
+        # them are unreachable, even when their own title/AP matches a container.
         for key in rows:
             chain, active, current = [], set(), key
             while current in rows and current not in kinds and current not in active:
@@ -256,42 +357,81 @@ def measure_cache(runtime, *, include_nodes=False):
             broken = current in active or current in unreachable
             for item in reversed(chain):
                 if broken:
-                    kinds[item] = 'static'
+                    kinds[item] = 'static' if program_cores is not None else 'unknown'
                     unreachable.add(item)
-                else:
-                    row = rows[item]
-                    kinds[item] = ('programs' if prog_re.search(row.get('name', '')) else
+                elif program_cores is not None:
+                    kinds[item] = ('programs' if node_ap.get(item) in program_cores else
                                    'maps' if item == SOURCE_MAPS_ROOT else
                                    'manager_sessions' if item == MANAGER_SESSIONS_DOCK else
                                    kinds.get(parents[item], 'static'))
+                else:
+                    kinds[item] = ('maps' if item == SOURCE_MAPS_ROOT else
+                                   'maps' if kinds.get(parents[item]) == 'maps' else
+                                   'unknown')
                 order.append(item)
+
         totals = {key: [1, sizes[key]] for key in rows}
-        no_program = {key: [int(kinds[key] != 'programs'), sizes[key] if kinds[key] != 'programs' else 0] for key in rows}
         for key in reversed(order):
             parent = parents[key]
             if key not in unreachable and parent in rows:
-                for index in (0, 1):
-                    totals[parent][index] += totals[key][index]
-                    no_program[parent][index] += no_program[key][index]
+                totals[parent][0] += totals[key][0]
+                totals[parent][1] += totals[key][1]
 
         def largest(keys, limit, values=totals):
             answer = []
             for key in sorted(keys, key=lambda k: (-values[k][1], k))[:limit]:
                 name = rows[key].get('name', '')
-                ap = re.match(r'^\[ap:([A-Za-z0-9]{3,})\]', name)
-                answer.append({'uuid8': key[:8], 'ap_id': ap[1] if ap else None,
+                ap = oc_archive_inventory.leading_ap(name)
+                answer.append({'uuid8': key[:8], 'ap_id': ap.group(1) if ap else None,
                                'name': short(name, 80), 'nodes': values[key][0], 'record_bytes': values[key][1]})
             return answer
 
-        programs = [key for key, row in rows.items() if prog_re.search(row.get('name', ''))]
-        kind_totals = {kind: {'nodes': 0, 'record_bytes': 0} for kind in result['kinds']}
-        for key, kind in kinds.items():
-            kind_totals[kind]['nodes'] += 1
-            kind_totals[kind]['record_bytes'] += sizes[key]
-        kind_totals['programs']['roots'] = len(programs)
+        top_level_keys = children[roots[0]] if len(roots) == 1 else roots
+        if program_cores is not None:
+            no_program = {key: [int(kinds[key] != 'programs'), sizes[key] if kinds[key] != 'programs' else 0]
+                          for key in rows}
+            for key in reversed(order):
+                parent = parents[key]
+                if key not in unreachable and parent in rows:
+                    no_program[parent][0] += no_program[key][0]
+                    no_program[parent][1] += no_program[key][1]
+            programs = [key for key in rows if key not in unreachable and node_ap.get(key) in program_cores]
+            kind_totals = {kind: {'nodes': 0, 'record_bytes': 0} for kind in result['kinds']}
+            for key, kind in kinds.items():
+                kind_totals[kind]['nodes'] += 1
+                kind_totals[kind]['record_bytes'] += sizes[key]
+            kind_totals['programs']['roots'] = len(programs)
+            manager_session_keys = [
+                key for key in children[MANAGER_SESSIONS_DOCK]
+                if manager_session_ids.extract_from_dock_name(oc_archive_inventory.title(rows[key])) is not None
+            ]
+            largest_map = {
+                'programs': largest(programs, 10),
+                'top_level': largest(top_level_keys, 10),
+                'manager_sessions': largest(manager_session_keys, 5, no_program),
+            }
+        else:
+            maps_nodes = sum(1 for kind in kinds.values() if kind == 'maps')
+            maps_bytes = sum(sizes[key] for key, kind in kinds.items() if kind == 'maps')
+            kind_totals = {
+                'programs': {'nodes': None, 'record_bytes': None, 'roots': None},
+                'manager_sessions': {'nodes': None, 'record_bytes': None},
+                'maps': {'nodes': maps_nodes, 'record_bytes': maps_bytes},
+                'static': {'nodes': None, 'record_bytes': None},
+            }
+            largest_map = {
+                'programs': [],
+                'top_level': largest(top_level_keys, 10),
+                'manager_sessions': [],
+            }
+
         journal = walk_files([manifest.manifest_path.parent / 'journal'])
         missing = [name for name, key in (('Manager Sessions', MANAGER_SESSIONS_DOCK), ('SOURCE MAPS', SOURCE_MAPS_ROOT)) if key not in rows]
-        details = (['Absent container: ' + ', '.join(missing)] if missing else [])
+        details = []
+        if room_error:
+            details.append(room_error)
+        if missing:
+            details.append('Absent container: ' + ', '.join(missing))
         if journal['status'] not in ('ok', 'missing'):
             details.append('Journal stat: ' + str(journal['detail']))
         result.update(file_bytes=snap.file_bytes if snap.file_bytes is not None else info.st_size, nodes=len(nodes),
@@ -301,10 +441,7 @@ def measure_cache(runtime, *, include_nodes=False):
                                'bytes': 0 if journal['status'] == 'missing' else journal['bytes']},
                       kinds=kind_totals, record_bytes_total=sum(sizes.values()), unreachable_nodes=len(unreachable),
                       kinds_detail=short('; '.join(details)) if details else None,
-                      largest={'programs': largest(programs, 10),
-                               'top_level': largest(children[roots[0]] if len(roots) == 1 else roots, 10),
-                               'manager_sessions': largest([key for key in children[MANAGER_SESSIONS_DOCK]
-                                   if re.match(r'^(?:\[ap:[A-Za-z0-9]+\]\s*)?Manager-Session-\d+', rows[key].get('name', ''))], 5, no_program)})
+                      largest=largest_map)
         if details:
             result.update(status='partial', detail=short('; '.join(details)))
         result['source'].update(snapshot_mtime=info.st_mtime, observed_at=iso(datetime.now(UTC)))
@@ -491,17 +628,23 @@ def measure_archive(runtime):
     return result
 
 
-def owner_paths():
+def opencode_native_paths(home=None) -> tuple[Path, Path]:
+    """Return OpenCode's native store root and DB path under home (stat-only; never opened)."""
+    root = (Path(home) if home is not None else Path.home()) / OPENCODE_NATIVE_DIR_REL
+    return root, root / OPENCODE_DB_NAME
+
+
+def owner_paths(home=None):
     # These modules define paths at import, but start no owner/service or writer.
     from claude_headless import host
-    import oc_search
-    import oc_telemetry
-    return Path(host.STATE_ROOT), Path(oc_search.DB), Path(oc_telemetry.CACHE_DIR)
+    _, opencode_db = opencode_native_paths(home)
+    return Path(host.STATE_ROOT), opencode_db
 
 
-def measure_watch(settings, runtime, owners):
-    host, db, telemetry = owners
-    home, state = Path.home(), Path.home() / '.local/state/opencode-companion'
+def measure_watch(settings, runtime, owners, *, home=None):
+    host, db = owners
+    home_dir = Path(home) if home is not None else Path.home()
+    state = home_dir / '.local/state/opencode-companion'
     history, measure_dir = Path(settings.archive_path), Path(settings.measure_dir)
     entries, covered, timings = [], set(), {}
 
@@ -532,8 +675,8 @@ def measure_watch(settings, runtime, owners):
              r'^prune-plan-\d{8}T\d{6}\.\d{6}Z\.json$', lambda n: re.fullmatch(r'prune-plan-\d{8}T\d{6}\.\d{6}Z\.json', n))
     add('history_db', 'oc_history.open_archive', [history, Path(str(history) + '-wal'), Path(str(history) + '-shm')])
     add('history_backups', 'oc_history exports/full originals', [Path(settings.export_dir)])
-    scry = Path(os.environ.get('OC_ARCHIVE_CUT_SCRY_DIR') or SCRY_DIR)
-    selected('cut_scry', 'oc_archive_cut.ScryArtifacts', scry, 'oc-archive-cut-*', lambda n: n.startswith('oc-archive-cut-'))
+    selected('cut_scry', 'oc_archive_cut.ScryArtifacts', Path(SCRY_DIR), 'oc-archive-cut-*', lambda n: n.startswith('oc-archive-cut-'))
+
     # Runtime not found is data, not an invented fallback path to walk.
     def runtime_row(name, owner, relative, selector=None):
         if runtime is None:
@@ -550,31 +693,35 @@ def measure_watch(settings, runtime, owners):
     runtime_row('daemon_logs', 'NEXUS daemon logger', 'logs')
     row = add('host_store', 'claude_headless.host.STATE_ROOT', [host])
     row['parts'] = {name: walk_files([host / name]) for name in ('host.sqlite3', 'host.sqlite3-wal')}
-    add('claude_projects', 'Claude Code native transcripts/tool-results', [home / '.claude/projects'])
-    row = add('opencode_db', 'oc_search.DB', [db, Path(str(db) + '-wal'), Path(str(db) + '-shm')])
+    add('claude_projects', 'Claude Code native transcripts/tool-results', [home_dir / '.claude/projects'])
+    row = add('opencode_db', 'OpenCode native store', [db, Path(str(db) + '-wal'), Path(str(db) + '-shm')])
     row['parts'] = {suffix or 'main': walk_files([Path(str(db) + suffix)]) for suffix in ('', '-wal', '-shm')}
     add('opencode_tool_output', 'OpenCode tool-output', [db.parent / 'tool-output'])
-    add('telemetry', 'oc_telemetry.CACHE_DIR', [telemetry])
     # proxy/stream_observation.py: usage_dir default, not a second usage writer.
     from usage_db_sources import tap_files
     add('openai_usage_log', 'proxy.stream_observation usage_dir default', tap_files(state))
+    add('archive_daily', 'oc_archive_daily', [state / 'archive/daily'])
+    add('archive_carry', 'oc_carry_forward', [state / 'archive/carry'])
+    add('archive_cuts_ledger', 'oc_archive_cut ledger', [state / 'archive/cuts.jsonl'])
     add('measure_results', 'oc_archive.write_result', [measure_dir])
     # Lexical containment is enough for a no-follow walk. Do not construct every
     # path's ancestors once per excluded root (or rescan for largest children).
     excluded = {os.path.abspath(p) for p in covered}
     prefixes = tuple(root.rstrip(os.sep) + os.sep for root in excluded)
+
     def is_covered(path):
         value = os.path.abspath(path)
         return value in excluded or value.startswith(prefixes)
+
     uncovered = {}
     row = add('companion_state_other', 'existing companion state owners', [state],
-              descriptions=[str(state) + ' minus watch rows 1–15 paths inside it'],
+              descriptions=[str(state) + ' minus covered watch paths inside it'],
               exclude=is_covered, child_bytes=(state, uncovered))
     row['largest_uncovered'] = [{'name': name, 'bytes': size}
         for name, size in sorted(uncovered.items(), key=lambda v: (-v[1], v[0]))[:3]]
     runtime_row('daemon_invocations', 'NEXUS invocation records', 'cartographer_jobs/.invocations')
     runtime_row('daemon_generic_jobs', 'NEXUS generic jobs', 'cartographer_jobs/.generic-jobs')
-    env_root = home / '.claude/session-env'
+    env_root = home_dir / '.claude/session-env'
     row = add('claude_session_env', 'Claude Code session environment', [env_root], directories=None, empty_directories=None)
     if row['status'] in ('ok', 'partial'):
         dirs, empty = 0, 0
@@ -594,7 +741,7 @@ def measure_watch(settings, runtime, owners):
     add('claude_task_outputs', 'Claude Code task output', [CLAUDE_TASK_OUTPUT_ROOT],
         descriptions=[str(CLAUDE_TASK_OUTPUT_ROOT), 'recursive regular basenames ending .output only'],
         accept=lambda p: p.name.endswith('.output'))
-    projects = home / '.claude/projects'
+    projects = home_dir / '.claude/projects'
     # Match exactly projects/<cwd>/<id>/tool-results; do not follow symlink dirs.
     tool_paths, tool_error = [], None
     try:
@@ -621,9 +768,10 @@ def measure_watch(settings, runtime, owners):
               descriptions=[str(projects) + '/<cwd>/<id>/tool-results/ (recursive regular files)'], included_in='claude_projects')
     if tool_error:
         row.update(status='partial' if row['bytes'] is not None else 'unreadable', detail=tool_error)
-    known = [row for row in entries[:20] if row['bytes'] is not None]
+    top_level = [row for row in entries if not row.get('included_in')]
+    known = [row for row in top_level if row['bytes'] is not None]
     biggest = max(known, key=lambda row: row['bytes']) if known else None
-    complete = all(row['status'] == 'ok' for row in entries[:20])
+    complete = all(row['status'] == 'ok' for row in top_level)
     observed_bytes = sum(r['bytes'] for r in known) if known else None
     return section('watch', {'observed_at': iso(datetime.now(UTC)), 'row_seconds': timings},
                    status='partial' if any(r['status'] != 'ok' for r in entries) else 'ok',
@@ -633,113 +781,8 @@ def measure_watch(settings, runtime, owners):
                    largest={'name': biggest['name'], 'bytes': biggest['bytes']} if complete and biggest else {'name': None, 'bytes': None})
 
 
-def columns(con, table):
-    return {row[1] for row in con.execute(f'PRAGMA table_info("{table}")')}
-
-
-def require_columns(con, table, needed):
-    actual = columns(con, table)
-    if not set(needed) <= actual:
-        raise SourceError('unexpected_format', f'{table}: missing table or needed columns {sorted(set(needed) - actual)}')
-    return actual
-
-
-def host_records(con):
-    require_columns(con, 'sessions', ('sid', 'record'))
-    for sid, text in con.execute('SELECT sid, record FROM sessions'):
-        try:
-            record = json.loads(text)
-        except (TypeError, ValueError) as error:
-            raise SourceError('malformed', 'Undecodable host session record: ' + str(error)) from error
-        if not isinstance(record, dict):
-            raise SourceError('unexpected_format', 'Host session record is not an object')
-        yield sid, record
-
-
-PAYLOAD_COLUMNS = {'background_task_inputs': ('input_raw',),
-                   'workflowy_invocations': ('input_raw', 'outcomes_json'),
-                   'escalations': ('detail_json',),
-                   'stream_ends': ()}
-
-
-def table_totals(con, sids, *, payload):
-    """Each surviving Claude host table's row count (and the bytes of its own payload columns when ``payload``): the
-    forget set, never the Neon agy tables Phase 4 keeps. Tables not named in ``PAYLOAD_COLUMNS`` carry ``body``;
-    ``stream_ends`` is counted by rows only."""
-    totals, missing = {}, []
-    for table in FORGET_TABLES:
-        cols = columns(con, table)
-        if not cols:
-            totals[table] = None
-            missing.append(table)
-            continue
-        payload_cols = PAYLOAD_COLUMNS.get(table, ('body',)) if payload else ()
-        require_columns(con, table, ('sid', *payload_cols))
-        count, size = 0, 0
-        schema = con.execute('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone()
-        physical_order = bool(payload_cols) and schema and not re.search(r'\bWITHOUT\s+ROWID\b', schema[0] or '', re.I)
-        row_ids = []
-        for offset in range(0, len(sids), 500):
-            batch = sids[offset:offset + 500]
-            if physical_order:
-                row_ids.extend(row[0] for row in con.execute(
-                    f'SELECT _rowid_ FROM "{table}" WHERE sid IN ({",".join("?" for _ in batch)})', batch))
-                continue
-            expression = ''.join(f',coalesce(sum(length(CAST("{col}" AS BLOB))),0)' for col in payload_cols)
-            row = con.execute(f'SELECT count(*){expression} FROM "{table}" WHERE sid IN ({",".join("?" for _ in batch)})', batch).fetchone()
-            count += row[0]
-            size += sum(row[1:])
-        if physical_order:
-            # The sid index locates exactly the same rows; visit their payloads
-            # in physical order rather than rereading interleaved pages per sid.
-            # Sort in Python, not an unbounded SQLite temp btree that may spill
-            # to disk. Each SQL IN list stays small; no temp-store PRAGMA/write.
-            row_ids.sort()
-            expression = ''.join(f',coalesce(sum(length(CAST("{col}" AS BLOB))),0)' for col in payload_cols)
-            for offset in range(0, len(row_ids), 500):
-                batch = row_ids[offset:offset + 500]
-                row = con.execute(f'SELECT count(*){expression} '
-                    f'FROM "{table}" WHERE _rowid_ IN ({",".join("?" for _ in batch)})', batch).fetchone()
-                count += row[0]
-                size += sum(row[1:])
-        totals[table] = {'rows': count, 'bytes': size if payload_cols else None} if payload else count
-    return totals, missing
-
-
-def record_paths(record, root):
-    # Exactly Host.remove_forget_files, not run_dir (which names one generation).
-    native = record.get('native_uuid')
-    if not isinstance(native, str) or not native:
-        raise SourceError('unexpected_format', 'Measured host record has no string native_uuid for its residue paths')
-    run = root / native
-    transcript = record.get('native_transcript_path_expected')
-    if transcript is not None and not isinstance(transcript, str):
-        raise SourceError('unexpected_format', 'Host native_transcript_path_expected must be a string or null')
-    transcript = local_path(transcript) if isinstance(transcript, str) and transcript else None
-    return run, transcript, transcript.parent / native if transcript and run else None
-
-
-def file_facts(records, root, *, count):
-    values = [0, 0, 0]
-    for _, record in records:
-        for index, path in enumerate(record_paths(record, root)):
-            if path is None:
-                continue
-            if count:
-                try:
-                    path.lstat()
-                    values[index] += 1
-                except FileNotFoundError:
-                    pass
-            else:
-                stats = walk_files([path])
-                if stats['status'] not in ('ok', 'missing'):
-                    raise SourceError('unreadable', stats['detail'])
-                values[index] += stats['bytes'] or 0
-    return values
-
-
-def read_db_part(path, query, defaults, *, history=False):
+def read_db_part(path, query, defaults):
+    """Open one SQLite store read-only (WAL-aware, with explicit main-file-only fallback) and run query(con)."""
     result = section('trimming', {'path': str(path), 'observed_at': iso(datetime.now(UTC))},
                      path=str(path), main_file_only=False, wal_bytes=None, **defaults)
     con, opened, fallback_error = None, False, None
@@ -753,13 +796,7 @@ def read_db_part(path, query, defaults, *, history=False):
         except FileNotFoundError:
             wal_bytes = 0
         try:
-            if history:
-                from oc_history import open_archive
-                con = open_archive(path, readonly=True)
-                if con is None:
-                    raise SourceError('missing', 'History disappeared before read-only open')
-            else:
-                con = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, isolation_level=None)
+            con = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, isolation_level=None)
             con.execute('BEGIN')
             con.execute('PRAGMA schema_version').fetchone()  # force the WAL-aware open before queries
         except (OSError, sqlite3.OperationalError) as error:
@@ -792,61 +829,142 @@ def read_db_part(path, query, defaults, *, history=False):
     return result
 
 
-def measure_trimming(settings, root):
-    path = root / 'host.sqlite3'
+def _measure_sqlite_tables(con, path, declared_tables):
+    """Measure SQLite page/freelist stats and per-table dbstat bytes + row counts over declared tables."""
+    pragmas = {
+        key: con.execute('PRAGMA ' + key).fetchone()[0]
+        for key in ('page_size', 'page_count', 'freelist_count', 'auto_vacuum')
+    }
+    btrees = {
+        name: int(size)
+        for name, size in con.execute('SELECT name, SUM(pgsize) FROM dbstat GROUP BY name')
+    }
+    declared_set = set(declared_tables)
+    tables = {}
+    for table in declared_tables:
+        if table in btrees:
+            count = con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+            tables[table] = {'rows': int(count), 'bytes': btrees[table]}
+        else:
+            tables[table] = {'rows': None, 'bytes': None, 'status': 'absent'}
+    other_btree_bytes = sum(size for name, size in btrees.items() if name not in declared_set)
+    return {
+        **pragmas,
+        'file_bytes': path.stat().st_size,
+        'free_bytes': pragmas['freelist_count'] * pragmas['page_size'],
+        'tables': tables,
+        'other_btree_bytes': other_btree_bytes,
+    }
 
-    def db_query(con):
-        values = {key: con.execute('PRAGMA ' + key).fetchone()[0]
-                  for key in ('page_size', 'page_count', 'freelist_count', 'auto_vacuum')}
-        return {**values, 'file_bytes': path.stat().st_size, 'free_bytes': values['freelist_count'] * values['page_size']}
 
-    def forget_query(con):
-        records = [(sid, r) for sid, r in host_records(con) if r.get('archived')]
-        tables, missing = table_totals(con, [sid for sid, _ in records], payload=False)
-        files = file_facts(records, root, count=True)
-        return {'tombstoned': len(records), 'forget_pending': sum(bool(r.get('forget_pending')) for _, r in records),
-                'tables': tables, 'residual_rows': sum(v for v in tables.values() if v is not None) if not missing else None,
-                **dict(zip(('residual_run_dirs', 'residual_transcripts', 'residual_subagent_dirs'), files)),
-                **({'status': 'partial', 'detail': short('Missing FORGET tables: ' + ', '.join(missing))} if missing else {})}
+def _measure_native_stores(opencode_root, home_dir):
+    """Measure recursive lstat bytes of the three native engine store directories without symlink following."""
+    locations = {
+        'claude': home_dir / '.claude/projects',
+        'opencode': opencode_root,
+        'antigravity': home_dir / '.gemini/antigravity-cli',
+    }
+    stores = {
+        engine: {'path': str(folder), **walk_files([folder])}
+        for engine, folder in locations.items()
+    }
+    ok_all = all(s['status'] == 'ok' for s in stores.values())
+    any_known = any(s['bytes'] is not None for s in stores.values())
+    total_bytes = sum(s['bytes'] for s in stores.values() if s['bytes'] is not None) if ok_all else None
+    observed_bytes = sum(s['bytes'] for s in stores.values() if s['bytes'] is not None) if any_known else None
+    if ok_all:
+        status, detail = 'ok', None
+    elif any_known:
+        bad = [f"{k}: {v['status']}" for k, v in stores.items() if v['status'] != 'ok']
+        status, detail = 'partial', short('; '.join(bad))
+    else:
+        statuses = {s['status'] for s in stores.values()}
+        status = 'missing' if statuses == {'missing'} else 'unreadable'
+        detail = short('; '.join(f"{k}: {v['detail']}" for k, v in stores.items() if v.get('detail')))
+    return section(
+        'trimming',
+        {'observed_at': iso(datetime.now(UTC))},
+        status=status,
+        detail=detail,
+        stores=stores,
+        total_bytes=total_bytes,
+        observed_bytes=observed_bytes,
+    )
 
-    rule = "str(record.get('role') or '').lower() == 'manager'"
 
-    def managers_query(con):
-        records = [(sid, r) for sid, r in host_records(con) if str(r.get('role') or '').lower() == 'manager']
-        tables, missing = table_totals(con, [sid for sid, _ in records], payload=True)
-        db_bytes = sum(v['bytes'] or 0 for v in tables.values() if v is not None) if not missing else None
-        files = file_facts(records, root, count=False)
-        return {'conversations': len(records), 'db_bytes': tables, 'db_bytes_total': db_bytes,
-                **dict(zip(('run_dir_bytes', 'transcript_bytes', 'subagent_bytes'), files)),
-                'total_bytes': db_bytes + sum(files) if db_bytes is not None else None,
-                **({'status': 'partial', 'detail': short('Missing FORGET tables: ' + ', '.join(missing))} if missing else {})}
+_SQLITE_DEFAULTS = {
+    'file_bytes': None,
+    'page_size': None,
+    'page_count': None,
+    'freelist_count': None,
+    'free_bytes': None,
+    'auto_vacuum': None,
+    'tables': None,
+    'other_btree_bytes': None,
+}
 
-    def history_query(con):
-        require_columns(con, 'sessions', ('backend', 'role', 'raw_bytes', 'pruned_at'))
-        conversations, trimmed = 0, {'claude': 0, 'opencode': 0}
-        managers = {'by_backend': {}, 'raw_bytes_by_backend': {}, 'trimmed': {}}
-        for backend, role, raw, pruned in con.execute('SELECT backend,role,raw_bytes,pruned_at FROM sessions'):
-            if backend not in ('claude', 'opencode') or type(raw) is not int:
-                raise SourceError('unexpected_format', 'History backend/raw_bytes do not match the archive schema')
-            conversations += 1
+
+# @beacon[
+#   id=opc-archive@oc_archive.measure_trimming,
+#   slice_labels=opc-archive,opc-basic,
+#   kind=ast,
+#   comment=Read-only retained-store census using WAL-aware SQLite dbstat and declared-table row queries across engine.sqlite3, archive.sqlite3 (claude, opencode, antigravity + archival-legacy session_turns), and remaining host.sqlite3 tables, plus recursive lstat sizes of all three native engine store directories; never probes catalog tables or fabricates zeroes.,
+# ]
+def measure_trimming(settings, host_root, *, engine_path=None, opencode_db=None, home=None):
+    """Measure every retained SQLite store via dbstat + declared tables and all three native store dirs."""
+    home_dir = Path(home) if home is not None else Path.home()
+    eng_path = Path(engine_path) if engine_path is not None else default_engine_path()
+    archive_path = Path(settings.archive_path)
+    host_path = Path(host_root) / 'host.sqlite3'
+    if opencode_db is None:
+        opencode_root, _ = opencode_native_paths(home_dir)
+    else:
+        opencode_root = Path(opencode_db).parent
+
+    def engine_query(con):
+        return _measure_sqlite_tables(con, eng_path, ENGINE_DECLARED_TABLES)
+
+    def archive_query(con):
+        stats = _measure_sqlite_tables(con, archive_path, ARCHIVE_DECLARED_TABLES)
+        stats['archival_legacy_tables'] = ['session_turns']
+        if stats['tables']['sessions'].get('status') == 'absent':
+            stats['conversations'] = None
+            stats['by_backend'] = None
+            return stats
+        try:
+            rows = con.execute('SELECT backend, raw_bytes, pruned_at FROM sessions')
+        except sqlite3.OperationalError as error:
+            raise SourceError('unexpected_format', f'Archive sessions schema mismatch: {error}') from error
+        by_backend = {backend: {'conversations': 0, 'trimmed': 0, 'raw_bytes': 0} for backend in ARCHIVE_BACKENDS}
+        total_conversations = 0
+        for backend, raw, pruned in rows:
+            if backend not in by_backend or type(raw) is not int:
+                raise SourceError(
+                    'unexpected_format',
+                    f'Archive sessions row has unsupported backend/raw_bytes: {backend!r}/{type(raw).__name__}',
+                )
+            entry = by_backend[backend]
+            entry['conversations'] += 1
             if pruned is not None:
-                trimmed[backend] = trimmed.get(backend, 0) + 1
-            if str(role or '').lower() == 'manager':
-                for kind, value in (('by_backend', 1), ('raw_bytes_by_backend', raw or 0), ('trimmed', int(pruned is not None))):
-                    managers[kind][backend] = managers[kind].get(backend, 0) + value
-        return {'conversations': conversations, 'trimmed': trimmed, 'managers': managers}
+                entry['trimmed'] += 1
+            entry['raw_bytes'] += raw
+            total_conversations += 1
+        stats['conversations'] = total_conversations
+        stats['by_backend'] = by_backend
+        return stats
+
+    def host_query(con):
+        return _measure_sqlite_tables(con, host_path, HOST_DECLARED_TABLES)
 
     parts = {
-        'host_db': read_db_part(path, db_query, {key: None for key in ('file_bytes', 'page_size', 'page_count', 'freelist_count', 'free_bytes', 'auto_vacuum')}),
-        'forget_check': read_db_part(path, forget_query, {'tombstoned': None, 'forget_pending': None,
-            'tables': {t: None for t in FORGET_TABLES}, 'residual_rows': None,
-            'residual_run_dirs': None, 'residual_transcripts': None, 'residual_subagent_dirs': None}),
-        'managers': read_db_part(path, managers_query, {'rule': rule, 'conversations': None,
-            'db_bytes': {t: None for t in FORGET_TABLES}, 'db_bytes_total': None,
-            'run_dir_bytes': None, 'transcript_bytes': None, 'subagent_bytes': None, 'total_bytes': None}),
-        'history': read_db_part(Path(settings.archive_path), history_query, {'conversations': None,
-            'trimmed': {'claude': None, 'opencode': None},
-            'managers': {'by_backend': None, 'raw_bytes_by_backend': None, 'trimmed': None}}, history=True),
+        'engine_db': read_db_part(eng_path, engine_query, dict(_SQLITE_DEFAULTS)),
+        'archive_db': read_db_part(
+            archive_path,
+            archive_query,
+            {**_SQLITE_DEFAULTS, 'archival_legacy_tables': ['session_turns'], 'conversations': None, 'by_backend': None},
+        ),
+        'host_db': read_db_part(host_path, host_query, dict(_SQLITE_DEFAULTS)),
+        'native_stores': _measure_native_stores(opencode_root, home_dir),
     }
     return section('trimming', {'observed_at': iso(datetime.now(UTC))},
                    status='ok' if all(p['status'] == 'ok' for p in parts.values()) else 'partial',
@@ -885,15 +1003,14 @@ def summary_line(result, path):
 
 # @beacon[
 #   id=opc-archive@oc_archive.measure,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Read-only gate-a census with per-section costs: manifest base cache, whole refresh cycles, archive files, a single-pass fixed 21-row disk watch and four WAL-aware trimming facts; source failures remain independent data and no source is refreshed or cleaned.,
+#   comment=Read-only storage and cache census with per-section costs: Room-backed manifest base cache, daemon refresh cycles, archive files, 23-row disk watch (including archive daily/carry/cuts.jsonl/measure), and dbstat retained-store/native-store trimming measurements; zero subprocess timeouts, zero source mutations.,
 # ]
-def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
+def measure(settings=None, *, runtime_dir=None, now=None, room=None, engine_path=None, home=None) -> dict:
     """Measure original local sources without writing (SQLite's read index excepted).
 
-    runtime_dir and now are import/test seams, not CLI flags. Reuse the settings,
-    host path, table list, History reader and log markers owned by existing code.
+    runtime_dir, now, room, engine_path, and home are import/test seams, not CLI flags.
     Section timings expose the real cost without sampling or caching any source.
     """
     started = time.monotonic()
@@ -909,24 +1026,29 @@ def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
     except OSError as error:
         problems.append({'section': 'code', 'status': 'unreadable', 'detail': short(error)})
     try:
-        code['companion_commit'] = subprocess.run(['git', '-C', str(Path(__file__).resolve().parents[1]), 'rev-parse', 'HEAD'],
-            check=True, capture_output=True, text=True, timeout=10).stdout.strip() or None
+        code['companion_commit'] = subprocess.run(
+            ['git', '-C', str(Path(__file__).resolve().parents[1]), 'rev-parse', 'HEAD'],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip() or None
         if code['companion_commit'] is None:
             raise ValueError('git HEAD was empty')
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         problems.append({'section': 'code', 'status': 'unreadable', 'detail': short(error)})
-    owners = owner_paths()
+    owners = owner_paths(home=home)
     result = {'schema': RESULT_SCHEMA, 'version': RESULT_VERSION, 'measured_at': iso(now),
               'finished_at': None, 'line': None, 'code': code,
               'zone': {'name': local.tzname(), 'utc_offset_seconds': int(local.utcoffset().total_seconds())},
               'cost': {}, 'settings': {k: getattr(settings, k) for k in ('measure_dir', 'measure_keep', 'archive_path', 'export_dir')},
               'problems': problems}
     timings = {}
-    for key, read in (('cache', lambda: measure_cache(runtime)),
+    for key, read in (('cache', lambda: measure_cache(runtime, room=room)),
                       ('downloads', lambda: measure_downloads(runtime, now)),
                       ('archive', lambda: measure_archive(runtime)),
-                      ('watch', lambda: measure_watch(settings, runtime, owners)),
-                      ('trimming', lambda: measure_trimming(settings, owners[0]))):
+                      ('watch', lambda: measure_watch(settings, runtime, owners, home=home)),
+                      ('trimming', lambda: measure_trimming(settings, owners[0], engine_path=engine_path,
+                                                            opencode_db=owners[1], home=home))):
         part_started = time.monotonic()
         result[key] = read()
         timings[key] = round(time.monotonic() - part_started, 6)
@@ -937,12 +1059,12 @@ def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
     for row in result['watch']['entries']:
         if row['status'] != 'ok':
             problems.append({'section': 'watch.' + row['name'], 'status': row['status'], 'detail': row['detail']})
-    for key in ('host_db', 'forget_check', 'managers', 'history'):
+    for key in ('engine_db', 'archive_db', 'host_db', 'native_stores'):
         part = result['trimming'][key]
         if part['status'] != 'ok':
             problems.append({'section': 'trimming.' + key, 'status': part['status'], 'detail': part['detail']})
     problems.append({'section': 'archive.memory', 'status': 'not_observed', 'detail': result['archive']['memory']['detail']})
-    # At most 2 code + 5 section + 21 row + 4 part + 1 memory problems = 33;
+    # At most 2 code + 5 section + 23 row + 4 part + 1 memory problems = 35;
     # the fixed vocabulary fits the <=40 contract without dropping any problem.
     result['line'] = summary_line(result, None)
     result['finished_at'] = iso(datetime.now(UTC))
@@ -953,21 +1075,12 @@ def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
 
 
 def cleanup_results(folder, current, keep):
-    """Only the two owned filename grammars; always retain this publication."""
+    """Count-only retention over published measurement JSON files; always retain this publication."""
     errors = []
     try:
-        names = selected_paths(folder, lambda n: RESULT_RE.fullmatch(n) or TEMP_RE.fullmatch(n))
-        results = sorted((p for p in names if RESULT_RE.fullmatch(p.name) and p != current), reverse=True)
+        names = selected_paths(folder, lambda n: RESULT_RE.fullmatch(n) is not None)
+        results = sorted((p for p in names if p != current), reverse=True)
         remove = results[max(1, int(keep)) - 1:]
-        for path in names:
-            if TEMP_RE.fullmatch(path.name):
-                try:
-                    if path.lstat().st_mtime < time.time() - 3600:
-                        remove.append(path)
-                except FileNotFoundError:
-                    pass
-                except OSError as error:
-                    errors.append(short(error))
         for path in remove:
             try:
                 path.unlink()
@@ -982,7 +1095,7 @@ def cleanup_results(folder, current, keep):
 
 
 def write_result(result, settings=None) -> Path:
-    """Publish one compact private JSON with fsync/replace/equality, then its rule."""
+    """Publish one compact private JSON with fsync/replace/equality, then apply count retention."""
     settings = settings or oc_history_settings.load()
     folder = Path(settings.measure_dir)
     stamp = datetime.fromisoformat(result['measured_at'].replace('Z', '+00:00')).astimezone(UTC).strftime('%Y%m%dT%H%M%S.%fZ')
@@ -1026,13 +1139,13 @@ def write_result(result, settings=None) -> Path:
 
 # @beacon[
 #   id=opc-archive@oc_archive.main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The optionless archive measure command publishes/read-backs one bounded private result, prints its single stable line and retains only measurement outputs; source failures are data rather than CLI failures.,
+#   comment=The optionless archive measure command (allow_abbrev=False) publishes and reads back one bounded private JSON result, prints its single stable line, and applies count-only retention over published results; source failures remain data rather than CLI failures.,
 # ]
 def main(argv=None) -> int:
     """Exit 0 for verified publication, 1 for no successful result, 2 for usage."""
-    parser = argparse.ArgumentParser(prog='oc.sh archive')
+    parser = argparse.ArgumentParser(prog='oc.sh archive', allow_abbrev=False)
     parser.add_subparsers(dest='command', required=True).add_parser('measure', help='read-only local census')
     parser.parse_args(argv)
     try:
