@@ -214,13 +214,35 @@ def rendered_opencode_config(plugin_dir: Path) -> bytes:
     return (json.dumps(cfg, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
 
 
+def while_opencode_loads(read: Callable[[], Any], loaded: Callable[[Any], bool], *, seconds: float = 60.0) -> Any:
+    """Read again while OpenCode 2.5.1 is still loading after it announced readiness (agents, then plugins, arrive
+    within about a second); return the first read that `loaded` accepts, or the last one at the deadline.
+    An exception from `read` that is not a loading answer propagates at once."""
+    deadline = time.monotonic() + seconds
+    while True:
+        value = read()
+        if loaded(value) or time.monotonic() >= deadline:
+            return value
+        time.sleep(0.25)
+
+
 def fetch_plugin_source_rpc(*, base: str | None = None, password: str | None = None, timeout: float = 5.0) -> dict:
-    """Query POST /api/rpc/opencode-companion.source/status on a throwaway probe or live OpenCode server."""
-    if base is not None and password is not None:
-        result = http_post(base, '/api/rpc/opencode-companion.source/status', password, {'input': {}}, timeout=timeout)
-    else:
-        raw = oc_call('POST', '/api/rpc/opencode-companion.source/status', {'input': {}}, timeout=int(max(1, round(timeout))))
-        result = raw['output'] if isinstance(raw, dict) and 'output' in raw else raw
+    """Query POST /api/rpc/opencode-companion.source/status on a throwaway probe or live OpenCode server. Right after a
+    start the plugins are still loading and OpenCode answers "RPC is unavailable"; that answer is read again."""
+    def read() -> Any:
+        try:
+            if base is not None and password is not None:
+                return http_post(base, '/api/rpc/opencode-companion.source/status', password, {'input': {}}, timeout=timeout)
+            raw = oc_call('POST', '/api/rpc/opencode-companion.source/status', {'input': {}}, timeout=int(max(1, round(timeout))))
+            return raw['output'] if isinstance(raw, dict) and 'output' in raw else raw
+        except (RuntimeError, OpenCodeError) as exc:
+            if 'RPC is unavailable' in str(exc):
+                return exc
+            raise
+
+    result = while_opencode_loads(read, lambda value: not isinstance(value, Exception), seconds=30)
+    if isinstance(result, Exception):
+        raise result
     if not isinstance(result, dict):
         raise RuntimeError(f'opencode-companion.source/status returned non-object payload: {result!r}')
     return result
@@ -563,18 +585,15 @@ def probe_candidate_config(*, port: int | None = None) -> str | None:
             # 0 → 7 → 123 within ~0.65 s). Read again until every repo agent is listed, or 60 s pass, then judge
             # (C7 fix-forward: the one-shot read refused every restart with all 116 repo agents "not loaded").
             expected_agents = set(repo_agents())
-            deadline = time.monotonic() + 60
-            while True:
-                try:
-                    agents = http_get(base, '/api/agent', password, timeout=120) or []
-                except RuntimeError as e:
-                    return str(e).replace(str(cfg), '~/.config/opencode')
-                except (OSError, ValueError) as e:
-                    return f'candidate_not_ready: /api/agent failed ({e})'
-                listed = {a.get('id') for a in agents if isinstance(a, dict)}
-                if expected_agents <= listed or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.25)
+            try:
+                agents = while_opencode_loads(
+                    lambda: http_get(base, '/api/agent', password, timeout=120) or [],
+                    lambda listed: expected_agents <= {a.get('id') for a in listed if isinstance(a, dict)},
+                )
+            except RuntimeError as e:
+                return str(e).replace(str(cfg), '~/.config/opencode')
+            except (OSError, ValueError) as e:
+                return f'candidate_not_ready: /api/agent failed ({e})'
             loaded = {a.get('id') for a in agents if isinstance(a, dict)}
             problems = [f'agent file(s) not loaded by OpenCode: {", ".join(m)} (check their frontmatter and model line)'
                         for m in [[a for a in repo_agents() if a not in loaded]] if m]

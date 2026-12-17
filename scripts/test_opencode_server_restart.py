@@ -151,8 +151,8 @@ def test_no_active_list_refusal_or_60s_sleep_poll(tmp_path, monkeypatch):
     assert "--check-managers" not in sh_source
     assert "oc_status" not in source
     assert "/api/session/active" not in source
-    # The one wait allowed: probe_candidate_config re-reads /api/agent while OpenCode 2.5.1 is still loading agents.
-    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def probe_candidate_config", 1)[1].split("\ndef ", 1)[0]
+    # The one wait allowed: while_opencode_loads, the re-read while OpenCode 2.5.1 is still loading agents and plugins.
+    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def while_opencode_loads", 1)[1].split("\ndef ", 1)[0]
 
     # replace_service calls service_pid ONCE after opencode service start and raises immediately if PID did not change.
     monkeypatch.setattr(s, "HOME", tmp_path)
@@ -199,8 +199,8 @@ def test_no_plugin_source_or_mcp_poll_loops(tmp_path, monkeypatch):
     """Plugin RPC, handoff report, running_shell_jobs, and MCP status each read ONCE with zero swallows; explicit --receipt-file works."""
     source = SERVER_PY.read_text(encoding="utf-8")
     sh_source = RESTART_SH.read_text(encoding="utf-8")
-    # The one wait allowed: probe_candidate_config re-reads /api/agent while OpenCode 2.5.1 is still loading agents.
-    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def probe_candidate_config", 1)[1].split("\ndef ", 1)[0]
+    # The one wait allowed: while_opencode_loads, the re-read while OpenCode 2.5.1 is still loading agents and plugins.
+    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def while_opencode_loads", 1)[1].split("\ndef ", 1)[0]
     assert "except Exception" not in source
     for removed in (
         "billing-identity",
