@@ -463,11 +463,24 @@ def stamp_seconds(value):
 # ------------------------------------------------------------------ recorded facts
 
 
+_AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
+
+
+def _subagent_id(session_id):
+    """Canonical subagent id from ``<parent>/agent-<agent_id>``, or None for a main session."""
+    parent, sep, agent = session_id.partition("/agent-")
+    if not sep:
+        return None
+    if not parent or not _AGENT_ID.fullmatch(agent):
+        raise ReaderError(400, "schema", "malformed subagent session id")
+    return agent
+
+
 def recorded_session(session):
     """Normalize the recorded facts one read is addressed by.
 
     The caller passes Room's own row data (`Room.session(S)`'s data, or `trim_facts`): the recorded ``id``
-    (Room's session id, for the page's refs and item addresses), the engine's exact bare session UUID in
+    (Room's session id, or ``<parent>/agent-<agent_id>`` for a subagent), the engine's exact bare session UUID in
     ``engine_session_id`` (for stable item keys), the engine's recorded ``transcript_path``, and the one
     recorded ``copy`` decision ('live' | 'historical', `history_archive.select_copy`). Every one of them is a
     recorded fact: a missing id or engine session id is named as missing, and nothing here is derived from a
@@ -484,6 +497,8 @@ def recorded_session(session):
     session_id = session.get("id")
     if not isinstance(session_id, str) or not session_id.strip():
         raise ReaderError(400, "schema", "the recorded session id is required")
+    clean_id = session_id.strip()
+    agent_id = _subagent_id(clean_id)
     native = session.get("engine_session_id")
     if not isinstance(native, str) or not UUID.fullmatch(native):
         raise ReaderError(400, "schema", "the recorded engine_session_id must be the engine's exact session UUID")
@@ -493,13 +508,15 @@ def recorded_session(session):
     sender = session.get("sender")
     if sender is not None and not callable(sender):
         raise ReaderError(400, "schema", "sender must be a callable or None")
-    return {"id": session_id.strip(), "native_id": native, "transcript_path": path, "copy": "live", "sender": sender}
+    return {"id": clean_id, "native_id": native, "transcript_path": path, "copy": "live",
+            "sender": sender, "agent_id": agent_id}
 
 
 def _read_items(facts):
     """The session's whole conversation through the one decoder: (records, merged items)."""
     records = claude_records.read_records(facts["transcript_path"])
-    return records, claude_records.merge_answer(records)
+    agent_id = facts["agent_id"] if "agent_id" in facts else _subagent_id(facts["id"])
+    return records, claude_records.merge_answer(records, include_sidechain=agent_id is not None)
 
 
 def _epoch(records):
@@ -666,7 +683,7 @@ class ClaudeReader:
     @staticmethod
     def _facts_of(recorded):
         return {"id": recorded[0], "native_id": recorded[1], "transcript_path": recorded[2],
-                "copy": "live", "sender": None}
+                "copy": "live", "sender": None, "agent_id": _subagent_id(recorded[0])}
 
     # -- the one projection
 
@@ -735,7 +752,8 @@ class ClaudeReader:
         return row
 
     def _rows(self, facts, items, epoch):
-        session_key = item_keys.claude_session(facts["native_id"]) if facts["native_id"] else None
+        agent_id = facts["agent_id"] if "agent_id" in facts else _subagent_id(facts["id"])
+        session_key = item_keys.claude_session(facts["native_id"], agent_id) if facts["native_id"] else None
         rows = []
         for item in items:
             row = self._row(facts, item, epoch, session_key)
@@ -756,7 +774,7 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.events,
     #   slice_labels=opc-pane,opc-conversation,
     #   kind=ast,
-    #   comment=One whole read of the recorded transcript, projected onto the App's conversation rows and paged from fromSeq or the cursor's position; rows carry each record's own model/effort/time, calls carry their stored results, mid-turn queued inputs are the sender's user rows, and the page names its copy (live) and its own opaque refs. No index, cache, discovery or wall clock.,
+    #   comment=One whole read of the recorded transcript (with include_sidechain=True and targetRef=None for /agent-<id> subagent sessions), projected onto the App's conversation rows and paged from fromSeq or the cursor's position; rows carry each record's own model/effort/time, calls carry their stored results, mid-turn queued inputs are the sender's user rows, and the page names its copy (live) and its own opaque refs. No index, cache, discovery or wall clock.,
     # ]
     def events(self, session, *, scope=None, cursor=None, from_seq=None, leaf=None, target=None, settle=False):
         """The session's conversation page; `settle` is accepted because every read here is already whole."""
@@ -814,7 +832,7 @@ class ClaudeReader:
             deltaCursor=self._ref("event-cursor", (identity, len(rows), epoch)) if rows else None,
             change="snapshot",
             leafRef=self._ref("leaf", (identity, last_uuid)) if last_uuid else None,
-            targetRef=self._ref("target", (identity, epoch, last_uuid)) if last_uuid else None,
+            targetRef=self._ref("target", (identity, epoch, last_uuid)) if last_uuid and not facts["agent_id"] else None,
             rowsAhead=len(rows) - end,
             sourceProgress={"status": "complete", "kind": "native-transcript", "indexedRecords": len(records)},
         )
@@ -824,26 +842,41 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.subagents,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The one session's own subagent transcripts from claude_records.list_subagents beside its recorded path, each labelled by the engine's own .meta.json sidecar (an unreadable one reads label not known); no folder search, no glob and no process or Send authority.,
+    #   comment=The one session's own subagent transcripts from claude_records.list_subagents beside its recorded path, normalized through recorded_session with canonical /agent-<id> session ids and labelled by the engine's own .meta.json sidecar (an unreadable one reads label not known); no folder search, no glob and no process or Send authority.,
     # ]
     def subagents(self, session, *, parent_title=None):
         """The one session's own subagent transcripts, labelled by their engine sidecars (never a search)."""
         facts = recorded_session(session)
-        entries = claude_records.list_subagents(facts["transcript_path"]) if facts["transcript_path"] else []
+        entries = ([] if (facts["agent_id"] or not facts["transcript_path"])
+                   else claude_records.list_subagents(facts["transcript_path"]))
+        heading = parent_title
+        if not heading:
+            for key in ("label", "title"):
+                candidate = session.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    heading = candidate.strip()
+                    break
+        heading = heading or facts["native_id"] or "session"
         rows = []
         for entry in entries:
             agent = entry.get("agent_file_id")
             # The child's address is the parent's recorded id plus the engine's own agent id from the decoder's listing;
             # its transcript path is that listing's path, never a derived one.
-            child = {"id": facts["id"] + "/agent-" + str(agent), "engine_session_id": facts["native_id"],
-                     "transcript_path": entry.get("path"), "copy": "live", "sender": None}
+            child = recorded_session({
+                "id": facts["id"] + "/agent-" + str(agent),
+                "engine_session_id": facts["native_id"],
+                "transcript_path": entry.get("path"),
+                "copy": "live",
+                "sender": None,
+            })
             identity = self._identity(child)
             label = entry.get("label") if isinstance(entry.get("label"), str) else ("agent-" + str(agent))
             rows.append({
+                "id": child["id"],
                 "sessionRef": self._ref("session", identity),
                 "scopeRef": self._ref("scope", identity + ("main",)),
                 "uuid": facts["native_id"], "copy": "live",
-                "title": (parent_title or facts["native_id"] or "session") + " ▸ " + label,
+                "title": heading + " ▸ " + label,
                 "status": "complete", "source": "native", "state": "transcript-observed",
                 "agentId": agent, "agentType": entry.get("agent_type"), "description": entry.get("description"),
                 "labelStatus": entry.get("status"), "labelError": entry.get("error"),
@@ -870,7 +903,7 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.context,
     #   slice_labels=opc-pane,opc-conversation,
     #   kind=ast,
-    #   comment=Frozen Refine history, admitted through conversation_rows.context_prose from the rows' own facts (genuine user/assistant prose, settled and stored), newest first back from the pinned leaf with whole/budgeted HistoryBlocks; a target older than the current read answers stale-epoch and a message not on the path answers missing.,
+    #   comment=Frozen Refine history, admitted through conversation_rows.context_prose from the rows' own facts (genuine user/assistant prose, settled and stored), newest first back from the pinned leaf with whole/budgeted HistoryBlocks; subagent targets are refused as read-only, a target older than the current read answers stale-epoch, and a message not on the path answers missing.,
     # ]
     def context(self, target, target_revision, budget_bytes=50 * 1024, history_mode="budgeted", before=None):
         """Build the pinned conversation's frozen history for Refine from the same one whole read."""
@@ -881,6 +914,8 @@ class ClaudeReader:
             raise ReaderError(400, "schema", "invalid targetRevision")
         recorded, epoch, leaf_uuid = self._get(target, "target")
         facts = self._facts_of(recorded)
+        if facts["agent_id"] is not None:
+            raise ReaderError(409, "ambiguous", "subagents are read-only and never a Refine context target")
         records, items = _read_items(facts)
         if _epoch(records) != epoch:
             raise ReaderError(409, "stale-epoch", "target epoch changed; reselect")
@@ -924,6 +959,8 @@ class ClaudeReader:
         """Whether a pinned target is still exactly the conversation this read names."""
         recorded, epoch, leaf_uuid = self._get(target, "target")
         facts = self._facts_of(recorded)
+        if facts["agent_id"] is not None:
+            raise ReaderError(409, "ambiguous", "subagents are read-only and never a Refine context target")
         records, items = _read_items(facts)
         if _epoch(records) != epoch:
             raise ReaderError(409, "stale-epoch", "target epoch changed; reselect")
