@@ -300,6 +300,9 @@ def _validate_settings_readback(record: Any) -> ProtectedReadbackResult:
     # Server-managed settings exist only for Claude for Teams/Enterprise organizations; a Max login is
     # "ineligible" and is served none, which is what this route check wants. "ok" (served settings applied)
     # also passes; pending, stale_cache, failed or anything else could hide settings that were not applied.
+    # Why both occur: an injected token (the retired annual CLAUDE_CODE_OAUTH_TOKEN route) carries no
+    # subscription type, so Claude Code asks the server and reads "ok" with nothing served; a signed-in
+    # monthly login knows it is `max` and answers "ineligible" without asking (every start since C7).
     if body.get("served_settings_state") not in ("ok", "ineligible"):
         return ProtectedReadbackResult(
             False,
