@@ -120,6 +120,11 @@ def _notify_terminal_outcome(
         show_restart_popup(title, text, env=env)
 
 
+# The new host provably never came up (it could not be spawned, or exited before its ready line) after
+# the old one was stopped: the only RestartError codes after which no host is running.
+_NEW_HOST_DIED_CODES: frozenset[str] = frozenset({"spawn_failed", "ready_pipe_eof"})
+
+
 class RestartRefused(RuntimeError):
     """Pre-effect or admission refusal carrying a semantic code and optional report."""
 
@@ -419,7 +424,7 @@ def _verify_account_target(
 #   id=opc@run_restart,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Sole Claude host lifecycle driver (start, warm, account, compact [--warm]) over restart_record.py under restart.lock: for account holds exclusive account-transition.lock, checks pre-stop Room.login_selection CAS and accounts.resolve_account before stopping, commits login_selection once at old_stopped recording selection_answer, and unconditionally starts the replacement host so no selection outcome leaves the host down; verified pidfd SIGTERM + kernel exit + I-9 gone, offline compaction under host.lock, single ready-pipe spawn with whole capture_witness committed before blocking ready read.,
+#   comment=Sole Claude host lifecycle driver (start, warm, account, compact [--warm]) over restart_record.py under restart.lock: for account holds exclusive account-transition.lock, checks pre-stop Room.login_selection CAS and accounts.resolve_account before stopping, commits login_selection once at old_stopped recording selection_answer, and unconditionally starts the replacement host so no selection outcome leaves the host down; verified pidfd SIGTERM + kernel exit + I-9 gone, offline compaction under host.lock, single ready-pipe spawn with whole capture_witness committed before blocking ready read. When the new host provably died at start (spawn_failed, ready_pipe_eof) after the old one stopped, main runs one plain start as its own operation and says in the pop-up whether a host is running.,
 # ]
 def run_restart(
     kind: str,
@@ -1116,6 +1121,27 @@ def main(
             if exc.report is not None
             else f"FAILED ({exc.code}): {exc}"
         )
+        if exc.code in _NEW_HOST_DIED_CODES and (kind != "compact" or args.warm):
+            # The old host is gone and the new one died at start: leave no host down. One plain start,
+            # its own restart_operations row; adopted sessions come back without input either way.
+            print("Old host stopped and the new host died at start; running one plain host start.", file=sys.stderr)
+            try:
+                fallback = start_host(root=root, socket_path=socket_path)
+            except (RestartRefused, RestartError) as fb_exc:
+                print(f"PLAIN START FAILED ({fb_exc.code}): {fb_exc}", file=sys.stderr)
+                body += f"\n\nPlain start FAILED ({fb_exc.code}): {fb_exc}\nNO CLAUDE HOST IS RUNNING."
+            except Exception as fb_exc:  # noqa: BLE001 - reported, never swallowed
+                print(f"PLAIN START FAILED: {type(fb_exc).__name__}: {fb_exc}", file=sys.stderr)
+                body += f"\n\nPlain start FAILED: {type(fb_exc).__name__}: {fb_exc}\nNO CLAUDE HOST IS RUNNING."
+            else:
+                print(json.dumps(fallback, ensure_ascii=False))
+                up = fallback.get("phase") == "completed"
+                body += (
+                    "\n\nPlain start DONE: the host is up; sessions it adopted have no input stream (resume them)."
+                    if up
+                    else f"\n\nPlain start ended in phase {fallback.get('phase')!r}: check the host."
+                )
+                title = "Claude host restart: FAILED, host restarted plain" if up else title
         _notify_terminal_outcome(title, body, notifier=notifier, env=env)
         return ERROR_EXIT
     except KeyboardInterrupt:
