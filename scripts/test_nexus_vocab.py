@@ -397,7 +397,8 @@ def test_at10_two_hundred_nodes_share_one_snapshot_without_rpc(monkeypatch, oper
         elif operation == "place":
             result = layout.place(root, "programs/fixture", **({"vocab": vocabulary} if supplied else {}))
         else:
-            result = layout.holds_unit(root, **({"vocab": vocabulary} if supplied else {}))
+            # U9I-1 (fde0b1693): holds_unit uses declared RootBoundaries, not Dock vocabulary tags.
+            result = layout.holds_unit(root)
     if operation in ("scry", "snapshot"):
         assert len(result["rows"]) == 200
         assert sum(row["is_dock"] for row in result["rows"]) == 100

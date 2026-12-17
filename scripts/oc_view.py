@@ -51,6 +51,7 @@ from workflowy_invocation import (  # noqa: E402
     connect_with_retry,
     reply_too_large_message,
     result_text,
+    transport_loss,
 )
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
@@ -214,7 +215,7 @@ def _lift_sse_limit() -> None:
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared SDK Workflowy client reading the single declared endpoint via workflowy_endpoint.endpoint(config_path) with invocation recovery, 16 MiB SSE limit, and zero caller-imposed pass deadlines or environment/glob fallbacks.,
+#   comment=Shared SDK Workflowy client (call, read_note_text, read_note, children) reading the single declared endpoint via workflowy_endpoint.endpoint(config_path) with invocation recovery, 16 MiB SSE limit, and zero caller-imposed pass deadlines or environment/glob fallbacks.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False, *, config_path: str | Path | None = None) -> None:
@@ -295,6 +296,10 @@ class Workflowy:
                 await self._session_task
             elif self._client:
                 await self._client.__aexit__(None, None, None)
+        except Exception as exc:
+            # Tearing down a session whose transport already dropped must not abort reopening or mask a reply.
+            if not transport_loss(exc):
+                raise
         finally:
             self._client, self._session_task = None, None
             self._invocation_capable = False
@@ -303,12 +308,12 @@ class Workflowy:
         async with self._reconnect_lock:
             pass
 
-    async def _reopen(self, generation=None, *, until=None) -> None:
+    async def _reopen(self, generation=None) -> None:
         async with self._reconnect_lock:
             if generation is not None and generation != self._session_generation:
                 return
             await self._close_session()
-            await connect_with_retry(self._open_once, client=self, until=until)
+            await connect_with_retry(self._open_once, client=self)
 
     async def __aexit__(self, *exc: Any) -> None:
         await self._close_session()
@@ -344,12 +349,70 @@ class Workflowy:
                 call.cancel()
             await asyncio.gather(call, return_exceptions=True)
 
+    async def call(self, family: str, verb: str, params: dict | None = None, *, invocation_id=None) -> str:
+        self.calls += 1
+        return result_text(await call_with_recovery(self, family, verb, params, invocation_id=invocation_id))
+
+    async def read_note_text(self, handle: str) -> str:
+        """One exact whole-note node.read.
+
+        Passes the server's read-guard opt-out (``max_lines: 0``, the guarded
+        read's whole-note escape) so the note comes back byte-exact even when
+        the daemon clamps long notes; on a daemon that predates the flag the
+        opt-out is rejected with ``forbidden_parameter`` and the read is
+        retried without it, so this is safe on both sides of the rollout.
+        """
+        plain: dict = {"node_handle": handle}
+        txt = await self.call("node", "read", {**plain, "max_lines": 0})
+        if _is_forbidden_parameter(txt):
+            txt = await self.call("node", "read", plain)
+        return txt
+
+    async def read_note(self, handle: str) -> tuple[str, str]:
+        """(name_line, note_body), with only recognized leading daemon banners removed."""
+        from workflowy_invocation import WorkflowyToolError, tool_error
+        from workflowy_read import split_node_read
+
+        txt = await self.read_note_text(handle)
+        try:
+            j = json.loads(txt)
+            if isinstance(j, dict) and j.get("error"):
+                raise WorkflowyToolError(json.dumps(j["error"])[:300], error=tool_error(j))
+        except json.JSONDecodeError:
+            pass
+        _, first, rest = split_node_read(txt)
+        return first, rest
+
+    async def children(self, handle: str) -> list[dict]:
+        """Direct children as [{uuid,name}], whether the node is a Dock or a plain node."""
+        txt = await self.call("anchor", "dock.peek", {"dock_handle": handle, "detail": "full"})
+        try:
+            j = json.loads(txt)
+        except json.JSONDecodeError:
+            j = {}
+        if isinstance(j, dict) and j.get("success") and "rows" in j:
+            return [{"uuid": r.get("uuid"), "name": r.get("name", "")} for r in j["rows"]]
+        # not a Dock: fall back to a headings-only glimpse and parse "## [uuid] name" lines
+        txt = await self.call(
+            "glimpse", "run",
+            {"root_handle": handle, "headings_only": True, "descend_policy": "stop_at_child_anchors"},
+        )
+        rows = []
+        for line in txt.splitlines():
+            # Heading ids are SHORT by default ([ap:0M6VP8]): 8-hex, lengthened
+            # just enough to be unique; full_uuids renders print the full 36.
+            # Accept 8-36 hex (never 8-only literals), pass back as a handle.
+            m = re.match(r"^##\s+\[([0-9a-f-]{8,36})\]\s+(.*)$", line)
+            if m:
+                rows.append({"uuid": m.group(1), "name": m.group(2)})
+        return rows
+
 
 # @beacon[
 #   id=oc-view@WorkflowyHTTP,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stdlib Streamable-HTTP Workflowy MCP client wired onto workflowy_endpoint.endpoint(config_path) with serialized JSON/SSE framing, invocation recovery, and zero caller-imposed deadlines or env fallbacks.,
+#   comment=Stdlib Streamable-HTTP Workflowy MCP client inheriting read_note_text/read_note/children from Workflowy, serializing call() via _call_lock over workflowy_endpoint.endpoint(config_path) with JSON/SSE framing, invocation recovery, and zero caller-imposed deadlines or env fallbacks.,
 # ]
 class WorkflowyHTTP(Workflowy):
     """Stdlib Streamable-HTTP MCP client avoiding FastMCP import overhead on short CLI calls."""
@@ -489,64 +552,6 @@ class WorkflowyHTTP(Workflowy):
                 self._http.close()
 
         await asyncio.to_thread(close)
-
-    async def call(self, family: str, verb: str, params: dict | None = None, *, invocation_id=None) -> str:
-        self.calls += 1
-        return result_text(await call_with_recovery(self, family, verb, params, invocation_id=invocation_id))
-
-    async def read_note_text(self, handle: str) -> str:
-        """One exact whole-note node.read.
-
-        Passes the server's read-guard opt-out (``max_lines: 0``, the guarded
-        read's whole-note escape) so the note comes back byte-exact even when
-        the daemon clamps long notes; on a daemon that predates the flag the
-        opt-out is rejected with ``forbidden_parameter`` and the read is
-        retried without it, so this is safe on both sides of the rollout.
-        """
-        plain: dict = {"node_handle": handle}
-        txt = await self.call("node", "read", {**plain, "max_lines": 0})
-        if _is_forbidden_parameter(txt):
-            txt = await self.call("node", "read", plain)
-        return txt
-
-    async def read_note(self, handle: str) -> tuple[str, str]:
-        """(name_line, note_body), with only recognized leading daemon banners removed."""
-        from workflowy_invocation import WorkflowyToolError, tool_error
-        from workflowy_read import split_node_read
-
-        txt = await self.read_note_text(handle)
-        try:
-            j = json.loads(txt)
-            if isinstance(j, dict) and j.get("error"):
-                raise WorkflowyToolError(json.dumps(j["error"])[:300], error=tool_error(j))
-        except json.JSONDecodeError:
-            pass
-        _, first, rest = split_node_read(txt)
-        return first, rest
-
-    async def children(self, handle: str) -> list[dict]:
-        """Direct children as [{uuid,name}], whether the node is a Dock or a plain node."""
-        txt = await self.call("anchor", "dock.peek", {"dock_handle": handle, "detail": "full"})
-        try:
-            j = json.loads(txt)
-        except json.JSONDecodeError:
-            j = {}
-        if isinstance(j, dict) and j.get("success") and "rows" in j:
-            return [{"uuid": r.get("uuid"), "name": r.get("name", "")} for r in j["rows"]]
-        # not a Dock: fall back to a headings-only glimpse and parse "## [uuid] name" lines
-        txt = await self.call(
-            "glimpse", "run",
-            {"root_handle": handle, "headings_only": True, "descend_policy": "stop_at_child_anchors"},
-        )
-        rows = []
-        for line in txt.splitlines():
-            # Heading ids are SHORT by default ([ap:0M6VP8]): 8-hex, lengthened
-            # just enough to be unique; full_uuids renders print the full 36.
-            # Accept 8-36 hex (never 8-only literals), pass back as a handle.
-            m = re.match(r"^##\s+\[([0-9a-f-]{8,36})\]\s+(.*)$", line)
-            if m:
-                rows.append({"uuid": m.group(1), "name": m.group(2)})
-        return rows
 
 
 def extract_yaml_block_status(note: str, key: str) -> tuple[str, dict | None]:

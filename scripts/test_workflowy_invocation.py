@@ -170,20 +170,49 @@ def serving(peer):
         thread.join(timeout=2)
 
 
+def _stage_workflowy_config(
+    tmp_path,
+    monkeypatch,
+    *,
+    url: str,
+    token: str = 'synthetic-only-no-credentials',
+    name: str = 'opencode-wf.json',
+):
+    import workflowy_endpoint
+    tok_file = tmp_path / f'{name}.token'
+    tok_file.write_text(f'{token}\n', encoding='utf-8')
+    cfg = tmp_path / name
+    cfg.write_text(
+        json.dumps(
+            {
+                'mcp': {
+                    'servers': {
+                        'workflowy': {
+                            'url': url,
+                            'headers': {'Authorization': f'Bearer {{file:{tok_file}}}'},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', cfg)
+    return cfg
+
+
 @pytest.fixture(params=['http', 'fastmcp', 'sdk'])
-def adapter(request, monkeypatch):
+def adapter(request, tmp_path, monkeypatch):
     import oc_common
     import oc_view
     if request.param != 'http':
         pytest.importorskip('fastmcp')
-    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only-no-credentials')
     original_sleep = asyncio.sleep
     async def fast_sleep(delay):
         await original_sleep(0)
     monkeypatch.setattr(I.asyncio, 'sleep', fast_sleep)
     def connect(url):
-        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
-        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        _stage_workflowy_config(tmp_path, monkeypatch, url=url)
         return oc_common.WorkflowyHTTP() if request.param == 'http' else oc_view.Workflowy(lightweight=request.param == 'sdk')
     return connect
 
@@ -414,20 +443,21 @@ def test_structured_session_evidence_outranks_earlier_socket_cause():
     assert not I.not_sent(ExceptionGroup('different requests', [stale, ConnectionResetError('current loss')]))
 
 
-def test_initial_refused_tcp_connect_reopens_before_delivering_work(adapter, monkeypatch):
+def test_initial_refused_tcp_connect_reopens_before_delivering_work(adapter, tmp_path, monkeypatch):
+    import workflowy_endpoint
     peer = Peer()
     with serving(peer) as url, socket.socket() as refused:
         refused.bind(('127.0.0.1', 0))  # bound but not listening: genuinely refused, no other service
         unavailable = f'http://127.0.0.1:{refused.getsockname()[1]}/mcp'
         wf = adapter(url)
+        cfg_unavailable = _stage_workflowy_config(tmp_path, monkeypatch, url=unavailable, name='opencode-unavailable.json')
+        cfg_live = _stage_workflowy_config(tmp_path, monkeypatch, url=url, name='opencode-live.json')
+        orig_endpoint = workflowy_endpoint.endpoint
         lookups = []
-        def next_url():
+        def next_endpoint(config_path=None):
             lookups.append(True)
-            return unavailable if len(lookups) == 1 else url
-        import oc_common
-        import oc_view
-        monkeypatch.setattr(oc_view, '_mcp_url', next_url)
-        monkeypatch.setattr(oc_common, '_mcp_url', next_url)
+            return orig_endpoint(cfg_unavailable if len(lookups) == 1 else cfg_live)
+        monkeypatch.setattr(workflowy_endpoint, 'endpoint', next_endpoint)
         async def run():
             async with wf:
                 await wf.call('node', 'append_note', {'text': 'once'})
@@ -504,18 +534,15 @@ def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter
     assert len(peer.initializes) == 1
 
 
-def test_seal_client_reads_a_reply_above_the_sse_limit(monkeypatch):
+def test_seal_client_reads_a_reply_above_the_sse_limit(tmp_path, monkeypatch):
     """The concrete client the repaired bookkeeping adapters build reads whole what the SDK rejects:
     the same controlled peer and patched limit as the transport proof above, on SealClient itself."""
-    import oc_common
     import oc_view
-    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only-no-credentials')
     monkeypatch.setattr(oc_view, 'SSE_EVENT_LIMIT', 64 * 1024)
     peer = Peer(sse=True)
     peer.reader = big_reader(100 * 1024)
     with serving(peer) as url:
-        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
-        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        _stage_workflowy_config(tmp_path, monkeypatch, url=url)
 
         async def run():
             from oc_seal import SealClient
@@ -636,9 +663,9 @@ def test_pass_deadline_symbols_deleted_from_workflowy_invocation():
 
 
 @pytest.mark.parametrize('lightweight', [False, True])
-def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
+def test_sdk_keeps_parallel_calls_parallel(tmp_path, monkeypatch, lightweight):
     import oc_view
-    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only')
+    _stage_workflowy_config(tmp_path, monkeypatch, url='http://127.0.0.1:1/mcp', token='synthetic-only')
     async def run():
         wf = oc_view.Workflowy(lightweight=lightweight)
         wf._invocation_capable = True

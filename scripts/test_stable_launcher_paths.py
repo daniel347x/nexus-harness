@@ -333,7 +333,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     rc = asyncio.run(oc_view.run_result_pages(SimpleNamespace(hint="Why?", json=False), ["[ap:FRK001]"]))
     assert rc == 0
     view_out = capsys.readouterr().out
-    assert f"bash {expected_oc} ask ses_fork1 --max 540" in view_out
+    assert f"bash {expected_oc} ask ses_fork1 --wait --max 540" in view_out
     assert str(snap) not in view_out
 
 
@@ -354,6 +354,7 @@ REQUIRED_STABLE_WRITERS: dict[str, tuple[str, ...]] = {
     "memory/claims.py": ("_first_message",),
     "oc_relay.py": ("start",),
     "oc_ask.py": ("<module>",),
+    "oc_engage.py": ("<module>",),
 }
 
 # Explicit same-snapshot internal child subprocess allowlist (§6.4 / §14 Over-correction counterweight).
