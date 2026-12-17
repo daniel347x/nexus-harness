@@ -1,5 +1,9 @@
 """Canonical Claude host error codes, envelope builder, and shared wire decoder (Contract C §1, [ap:S1WYLR])."""
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 OPERATION_FAILED = 'operation_failed'
 EXECUTION_NOT_FOUND = 'execution_not_found'
 UNKNOWN_METHOD = 'unknown_method'
@@ -118,11 +122,15 @@ def error_dict(error):
 #   id=opc@failure_envelope,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Builds the Claude host's wire failure envelope (Contract C §1, amended [ap:S1WYLR]): keeps legacy error type name and top-level message for running old callers while adding semantic code and optional extra from the exception itself, never classifying prose; non-public exceptions stay generic operation_failed.,
+#   comment=Builds the Claude host's wire failure envelope (Contract C §1, amended [ap:S1WYLR]): keeps legacy error type name and top-level message for running old callers while adding semantic code and optional extra from the exception itself, never classifying prose; non-public exceptions stay generic operation_failed on the wire and are logged with their full traceback.,
 # ]
 def failure_envelope(error):
     """Build the host/Reader failure reply from an exception's attached code (never by parsing its message)."""
     public = isinstance(error, (ValueError, RuntimeError))
+    if not public:
+        # The wire reply hides the cause; the journal must not.
+        logger.error('hidden behind operation_failed: %s: %s', type(error).__name__, error,
+                     exc_info=(type(error), error, error.__traceback__))
     message = str(error) if public else 'infrastructure failure; inspect state/private records'
     code = (error_code(error) if public else None) or OPERATION_FAILED
     extra = error_extra(error) if public else {}

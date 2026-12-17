@@ -352,7 +352,7 @@ def test_b1_2_pins_route_keep_noop_retention_and_injected_store(tmp_path, monkey
 
 
 def test_b1_2_pins_route_enforces_door_i3_attestation_and_schema(tmp_path, monkeypatch):
-    """/api/pins enforces Dan door, I-3 app:* attestation, exact schema, and 502 on missing store."""
+    """/api/pins enforces Dan door, I-3 app:* attestation, exact schema, and 503 on missing store."""
     # Unattested process with a valid Dan door must be refused 403 not_attested (I-3 never bypassed).
     with _pane_server(tmp_path / "unattested", monkeypatch, attest=False) as (_db, _httpd, request, _stores, _clk):
         status, reply = request("/api/pins", "POST", {"schemaVersion": 1, "key": PROGRAM, "pinned": True})
@@ -385,10 +385,10 @@ def test_b1_2_pins_route_enforces_door_i3_attestation_and_schema(tmp_path, monke
         assert request("/api/pins", "POST", {"schemaVersion": 1, "key": PROGRAM, "pinned": True}, content_type="text/plain")[0] == 403
         assert request("/api/pins")[1]["pins"] == {}
 
-        # Missing engine store fails closed with 502 read-failure (never silently empty).
+        # Missing engine store fails closed with 503 read-failure (never silently empty).
         monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing-engine"))
         miss_status, miss_reply = request("/api/pins")
-        assert miss_status == 502 and miss_reply["status"] == "read-failure", (miss_status, miss_reply)
+        assert miss_status == 503 and miss_reply["status"] == "read-failure", (miss_status, miss_reply)
 
 
 # --------------------------------------------------------------------------- B1-3

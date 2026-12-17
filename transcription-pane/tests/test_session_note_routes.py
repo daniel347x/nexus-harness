@@ -229,7 +229,7 @@ class SessionNoteRoutes(unittest.TestCase):
 
         with mock.patch.object(httpd.session_notes, 'save_note', fail):
             status, reply = request(pane, method='POST', data=note(text='lost'))
-        assert status == 502 and reply['status'] == 'read-failure'
+        assert status == 503 and reply['status'] == 'read-failure'
         assert SessionNotes().all() == before
         del httpd.session_notes
         with mock.patch.object(server, '_session_notes', SessionNotes()):

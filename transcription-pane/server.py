@@ -1052,6 +1052,10 @@ class Handler(BaseHTTPRequestHandler):
         gzipped = self._gzip_accepted(ctype, body)
         if gzipped:
             body = gzip.compress(body, compresslevel=6, mtime=0)
+        # Cloudflare replaces an origin 502 or 504 with its own HTML page, so the App's JSON (the actual
+        # cause) never reaches the browser. Every reply passes here: send those as 503, which passes through.
+        if code in (502, 504):
+            code = 503
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         if gzipped:

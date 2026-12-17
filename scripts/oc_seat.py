@@ -849,6 +849,11 @@ def _record_seat_refusal(
     if not isinstance(code, str) or not code.strip():
         return
     valid_engine = engine if engine in ("claude", "opencode", "antigravity") else None
+    if valid_engine in ("claude", "antigravity") and isinstance(model, str) and model.strip():
+        try:  # the record names the same canonical model the sessions table does
+            model = oc_backend.canonical_model_id(valid_engine, model)
+        except Exception:  # noqa: BLE001 - a refusal is still recorded with the words it was given
+            pass
     provider: str | None = None
     if isinstance(model, str) and "/" in model:
         head = model.split("/", 1)[0].strip()
@@ -2721,6 +2726,35 @@ def dispatch_two_tx(
     return result
 
 
+def _manager_launch_inputs(
+    engine: str,
+    *,
+    model: str | None,
+    requested_model: str | None,
+    variant: str | None,
+    cwd: str | None,
+    system_prompt: str | None,
+    agent: str | None,
+    prompt_source: str | None,
+) -> tuple[str | None, str | None, str | None, str | None, str | None, str | None, str | None]:
+    """A Manager start's (model, requested_model, variant, cwd, system_prompt, agent, prompt_source),
+    filled through the one builder :func:`claude_headless.manager.manager_launch_spec`."""
+    from claude_headless.manager import manager_launch_spec
+
+    raw_model = model if model is not None else requested_model
+    try:
+        spec = manager_launch_spec(engine, model=raw_model, effort=variant, cwd=cwd,
+                                   system_prompt=system_prompt, agent=agent)
+    except ValueError as exc:
+        raise oc_backend.SeatError(f"❌ invalid_argument: {exc}", oc_backend.EXIT_ERROR,
+                                   code="invalid_argument") from None
+    if engine in ("claude", "antigravity"):
+        eff_model = oc_backend.canonical_model_id(engine, spec["model"])
+        return (eff_model, eff_model, spec["effort"], spec["cwd"], spec["system_prompt"],
+                spec["agent"], prompt_source)
+    return (None, raw_model, variant, None, None, spec["agent"], prompt_source)
+
+
 # @beacon[
 #   id=oc-seat@launch_manager_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
@@ -2852,17 +2886,10 @@ def launch_manager_session(
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
-    if engine in ("claude", "antigravity"):
-        raw_model = model if model is not None else requested_model
-        eff_model = oc_backend.canonical_model_id(engine, raw_model) if raw_model is not None else None
-        eff_requested_model = eff_model
-        eff_cwd = cwd
-        eff_system_prompt = system_prompt
-    else:
-        eff_model = None
-        eff_requested_model = requested_model if requested_model is not None else model
-        eff_cwd = None
-        eff_system_prompt = None
+    (eff_model, eff_requested_model, variant, eff_cwd, eff_system_prompt, agent,
+     prompt_source) = _manager_launch_inputs(
+        engine, model=model, requested_model=requested_model, variant=variant, cwd=cwd,
+        system_prompt=system_prompt, agent=agent, prompt_source=prompt_source)
 
     try:
         tx2_modules = seat_write_modules()
@@ -3110,17 +3137,10 @@ def launch_manager_sub_session(
         )
         raise oc_backend.SeatError(f"❌ not_found: {msg}", oc_backend.EXIT_ERROR, code="not_found")
 
-    if engine in ("claude", "antigravity"):
-        raw_model = model if model is not None else requested_model
-        eff_model = oc_backend.canonical_model_id(engine, raw_model) if raw_model is not None else None
-        eff_requested_model = eff_model
-        eff_cwd = cwd
-        eff_system_prompt = system_prompt
-    else:
-        eff_model = None
-        eff_requested_model = requested_model if requested_model is not None else model
-        eff_cwd = None
-        eff_system_prompt = None
+    (eff_model, eff_requested_model, variant, eff_cwd, eff_system_prompt, agent,
+     prompt_source) = _manager_launch_inputs(
+        engine, model=model, requested_model=requested_model, variant=variant, cwd=cwd,
+        system_prompt=system_prompt, agent=agent, prompt_source=prompt_source)
 
     res = dispatch_two_tx(
         store=store,

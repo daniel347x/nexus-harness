@@ -403,7 +403,7 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.render(value)[0], 200)
             self.assertEqual([c[:2] for c in self.client.calls], [("glimpse", "run")])
         code, _, result = self.render({"group": "G"})
-        self.assertEqual(code, 502)
+        self.assertEqual(code, 503)
         self.assertIn(server.NO_GLIMPSE_TAB, result["error"]["message"])
 
     def test_glimpse_tab_absence_vs_target_mismatch_uses_typed_codes(self):
@@ -411,19 +411,19 @@ class RouteTests(unittest.TestCase):
             with self.subTest(absence_code=code):
                 self.client.script = [GlimpseError("absent", {"code": code, "message": "absent"})]
                 status, _, body = self.render({"group": "G"})
-                self.assertEqual(status, 502)
+                self.assertEqual(status, 503)
                 self.assertIn(server.NO_GLIMPSE_TAB, body["error"]["message"])
                 self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"]["message"])
         # unknown_target_tab is target mismatch, never conflated with tab absence (NO_GLIMPSE_TAB).
         self.client.script = [GlimpseError("target alias missing", {"code": "unknown_target_tab", "message": "target alias missing"})]
         status, _, body = self.render({"group": "G"})
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 503)
         self.assertIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"]["message"])
         self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"]["message"])
         # Prose mentioning "no live workflowy tab" with generic operation_failed gets neither prefix.
         self.client.script = [GlimpseError("No live Workflowy tab connected", {"code": "operation_failed", "message": "No live Workflowy tab connected"})]
         status, _, body = self.render({"group": "G"})
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 503)
         self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"]["message"])
         self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"]["message"])
 
@@ -547,9 +547,9 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.client.calls, [])
         self.client.script = [GlimpseError("Node not found: abcd1234")]
         code, _, result = self.request(ANCESTORS, data={"handle": "abcd1234"})
-        self.assertEqual((code, result["status"], result["error"]["message"]), (502, "daemon", "Node not found: abcd1234"))
+        self.assertEqual((code, result["status"], result["error"]["message"]), (503, "daemon", "Node not found: abcd1234"))
         self.client.script = [{"not": "markdown"}]
-        self.assertEqual(self.request(ANCESTORS, data={"handle": "abcd1234"})[0], 502)
+        self.assertEqual(self.request(ANCESTORS, data={"handle": "abcd1234"})[0], 503)
 
     def test_refresh_is_explicit_throttled_including_failure(self):
         for failure in (False, True):
@@ -559,7 +559,7 @@ class RouteTests(unittest.TestCase):
                 self.client.failure = (lambda f, v, p: v == "cache.refresh") if failure else None
                 with patch("server.time.monotonic", return_value=100):
                     code, _, result = self.request(REFRESH, data={}, door=True)
-                self.assertEqual(code, 502 if failure else 200)
+                self.assertEqual(code, 503 if failure else 200)
                 self.assertIn("attemptedAt", result)
                 self.assertEqual(self.client.calls, [("system", "cache.refresh", {})])
                 with patch("server.time.monotonic", return_value=101):
@@ -782,14 +782,14 @@ class RouteTests(unittest.TestCase):
                 self.assertNotIn("warning", json.dumps(result).lower())
         # A row envelope that was not asked for is not taken as Markdown.
         self.client.script = [ENVELOPES["node_parcel"]["structuredContent"]]
-        self.assertEqual(self.render({"node": "abcd1234"})[0], 502)
+        self.assertEqual(self.render({"node": "abcd1234"})[0], 503)
 
     def test_malformed_envelope_is_an_error_not_a_document(self):
         for reply in ({"markdown": "# x", "rows": "nope"}, {"markdown": 3, "rows": []}, {"markdown": "# x", "rows": [], "render_spec": "x"}, {"rows": []}):
             with self.subTest(reply=reply):
                 self.client.script = [reply]
                 code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
-                self.assertEqual(code, 502, result)
+                self.assertEqual(code, 503, result)
                 self.assertEqual(result["status"], "daemon")
 
     def test_pre_s1_daemon_refusal_retries_once_without_only_include_rows(self):
@@ -846,7 +846,7 @@ class RouteTests(unittest.TestCase):
                 self.client.calls.clear()
                 self.client.script = [error, "# must not be fetched"]
                 code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
-                self.assertEqual(code, 502, result)
+                self.assertEqual(code, 503, result)
                 self.assertEqual(len(self.client.calls), 1)
                 self.assertNotIn("markdown", result)
         self.client.script = []
@@ -857,7 +857,7 @@ class RouteTests(unittest.TestCase):
         # Without include_rows a forbidden_parameter is never retried either.
         self.client.calls.clear()
         self.client.script = [daemon_fault(typed_run), "# no"]
-        self.assertEqual(self.render({"node": "abcd1234"})[0], 502)
+        self.assertEqual(self.render({"node": "abcd1234"})[0], 503)
         self.assertEqual(len(self.client.calls), 1)
 
     def test_serialized_spec_with_a_row_focus_round_trips_to_run(self):

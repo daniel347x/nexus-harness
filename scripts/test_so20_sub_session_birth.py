@@ -791,3 +791,66 @@ def test_manager_sub_may_fork_self_across_all_three_engines(
         assert oc_fork_row["parent"] == "ses_sub_parent"
     finally:
         store.close()
+
+
+def test_app_style_launch_without_cwd_or_prompt_gets_the_manager_launch_spec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The App's New Manager form sends no cwd, systemPrompt or agent (the root cause of its silent 502):
+    every engine's launch inputs must come from the one builder, manager_launch_spec."""
+    from claude_headless import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "latest_prompt_path", lambda: tmp_path / "manager-prompt-latest.md")
+    _cfg, oc_cfg = _setup_env_and_ownership(tmp_path, monkeypatch)
+    store, room = _open_store(tmp_path)
+    try:
+        _seed_primary(store, sid="cc-prim-417", seat_number=417, engine="claude", holds_seat=1, closed=False)
+        host = _RealStartFakeHost(store, tmp_path, oc_cfg)
+        oc_calls: list[dict[str, Any]] = []
+
+        def fake_oc_create(**kw: Any) -> dict[str, Any]:
+            oc_calls.append(dict(kw))
+            return {"id": f"ses_spec_{len(oc_calls):04d}"}
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_oc_create)
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: (200, {}))
+        app_style = dict(store=store, room=room, parent_number=417, body="opening", no_wait=True,
+                         door=DAN_DOOR, env={}, catalog=_CATALOG, host=host, now=500.0)
+
+        oc_seat.launch_manager_sub_session(engine="claude", m1_key="app:new-manager:spec-cc",
+                                           model="anthropic/claude-opus-5-5", variant="xhigh", **app_style)
+        launch = host.calls[-1][1]
+        assert launch["cwd"] == manager_mod.MANAGER_CWD
+        assert launch["system_prompt"] == manager_mod.compose_manager_prompt()["text"]
+
+        oc_seat.launch_manager_sub_session(engine="antigravity", m1_key="app:new-manager:spec-agy",
+                                           model="antigravity/gemini-4-neon", variant="high", **app_style)
+        agy = host.calls[-1][1]
+        assert agy["system_prompt"] == manager_mod.compose_agy_manager_prompt()["text"]
+        assert agy["system_prompt"].strip()
+
+        oc_seat.launch_manager_sub_session(engine="opencode", m1_key="app:new-manager:spec-oc",
+                                           model="openai/gpt-6.1-sol", **app_style)
+        oc_seat.launch_manager_sub_session(engine="opencode", m1_key="app:new-manager:spec-oc2",
+                                           model="moonshot/kimi-3.1", **app_style)
+        assert [c["agent"] for c in oc_calls] == ["manager-gpt", "manager"]
+    finally:
+        store.close()
+
+
+def test_manager_launch_spec_defaults_and_explicit_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import model_catalog
+    from claude_headless import manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "latest_prompt_path", lambda: tmp_path / "manager-prompt-latest.md")
+    default = model_catalog.claude_launch_descriptor()["launch_default"]
+    spec = manager_mod.manager_launch_spec("claude")
+    assert (spec["model"], spec["effort"], spec["cwd"]) == (default["model"], default["effort"], manager_mod.MANAGER_CWD)
+    assert spec["system_prompt"] == manager_mod.compose_manager_prompt()["text"]
+    assert (tmp_path / "manager-prompt-latest.md").read_text(encoding="utf-8") == spec["system_prompt"]
+    given = manager_mod.manager_launch_spec("claude", model="m", effort="low", cwd="/tmp", system_prompt="P")
+    assert (given["model"], given["effort"], given["cwd"], given["system_prompt"], given["prompt"]) == ("m", "low", "/tmp", "P", None)
+    assert manager_mod.manager_launch_spec("opencode", agent="mine")["agent"] == "mine"
+    with pytest.raises(ValueError):
+        manager_mod.manager_launch_spec("telnet")

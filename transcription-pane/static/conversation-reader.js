@@ -56,13 +56,14 @@
   //   id=opc-conversation@classifyGap,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=The shared gap fact for both Send preflights: wait only while the host cannot answer (HTTP 502 or an aborted read). The wait loop stays in the shell.,
+  //   comment=The shared gap fact for both Send preflights: wait only while the host cannot answer (HTTP 502/503 or an aborted read). The wait loop stays in the shell.,
   // ]
   function classifyGap(error) {
     if (!plainObject(error)) return {wait: false, outcome: 'unavailable'};
     const http = Number.isInteger(error.httpStatus) ? error.httpStatus : error.status;
     const aborted = error.name === 'AbortError';
-    return {wait: http === 502 || aborted === true, outcome: typeof error.outcome === 'string' ? error.outcome : (http === 502 || aborted ? 'unavailable' : null)};
+    const down = http === 502 || http === 503;  // the App sends its 502s as 503 (Cloudflare swallows 502)
+    return {wait: down || aborted === true, outcome: typeof error.outcome === 'string' ? error.outcome : (down || aborted ? 'unavailable' : null)};
   }
 
   function mismatch(expected, data) {

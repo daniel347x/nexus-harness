@@ -32,6 +32,15 @@ import prompt_composer
 MANAGER_PATH = Path(__file__).resolve().parents[2] / "agents" / "prompts" / "manager.md"
 """The frontmatter-free Manager doctrine source shared with the catalog renderer."""
 
+MANAGER_CWD = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
+"""The Manager sessions folder: a native Claude Manager's working directory."""
+
+OPENCODE_MANAGER_AGENT = "manager"
+"""The catalog's OpenCode primary Manager agent (``config/agents.toml``)."""
+
+OPENCODE_MANAGER_GPT_AGENT = "manager-gpt"
+"""The catalog's OpenCode Manager agent for GPT models (the same doctrine with a GPT overlay)."""
+
 
 def latest_prompt_path() -> Path:
     return Path.home() / '.local/state/opencode-companion/claude-headless/manager-prompt-latest.md'
@@ -116,3 +125,56 @@ def compose_agy_manager_prompt(*, strict: bool = False, source: Path | None = No
         'source_path': str(path),
         'source_sha256': hashlib.sha256(raw).hexdigest(),
     }
+
+
+# @beacon[
+#   id=opc-manager@manager_launch_spec,
+#   slice_labels=opc-basic,opc-manager,opc-pane,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The ONE builder of a Manager's launch inputs for every route (CLI cold bootstrap, App New Manager, App sub-session) on every engine: Claude gets MANAGER_CWD and the composed+published claude_manager prompt; Neon the agy_manager overlay (cwd left to the host's private workspace); OpenCode the catalog Manager agent (manager-gpt for openai/gpt models). Model and effort fall back to the catalog's launch defaults for the native engines. Explicit caller values always win.,
+# ]
+def manager_launch_spec(
+    engine: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    cwd: str | None = None,
+    system_prompt: str | None = None,
+    agent: str | None = None,
+    strict: bool = False,
+) -> dict:
+    """Build a Manager's launch inputs once, so the CLI and the App cannot drift apart.
+
+    Returns ``model``, ``effort``, ``cwd``, ``system_prompt``, ``agent`` and, when this call composed the
+    prompt, ``prompt`` (the composition record: hashes, bytes, warnings) and ``latest_prompt_path``.
+    A value the caller supplied is returned unchanged. Raises ``ValueError`` for an unknown engine."""
+    import model_catalog
+
+    spec: dict = {"model": model, "effort": effort, "cwd": cwd, "system_prompt": system_prompt,
+                  "agent": agent, "prompt": None, "latest_prompt_path": None}
+    if engine == "claude":
+        default = model_catalog.claude_launch_descriptor()["launch_default"]
+        spec["model"] = model or default["model"]
+        spec["effort"] = effort or default["effort"]
+        spec["cwd"] = cwd or MANAGER_CWD
+        if system_prompt is None:
+            prompt = compose_manager_prompt(strict=strict)
+            spec["system_prompt"] = prompt["text"]
+            spec["prompt"] = prompt
+            spec["latest_prompt_path"] = publish_manager_prompt(prompt["text"])
+        return spec
+    if engine == "antigravity":
+        default = model_catalog.antigravity_launch_descriptor()["launch_default"]
+        spec["model"] = model or default["model"]
+        spec["effort"] = effort or default["effort"]
+        if system_prompt is None:
+            prompt = compose_agy_manager_prompt(strict=strict)
+            spec["system_prompt"] = prompt["text"]
+            spec["prompt"] = prompt
+        return spec
+    if engine == "opencode":
+        if agent is None:
+            gpt = isinstance(model, str) and model.split("#", 1)[0].startswith("openai/gpt")
+            spec["agent"] = OPENCODE_MANAGER_GPT_AGENT if gpt else OPENCODE_MANAGER_AGENT
+        return spec
+    raise ValueError(f"unknown Manager engine: {engine!r}")

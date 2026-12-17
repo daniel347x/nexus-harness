@@ -1632,10 +1632,10 @@ class Host:
     async def launch(
         self,
         *,
-        cwd: str,
-        model: str,
-        effort: str,
-        system_prompt: str,
+        cwd: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        system_prompt: str | None = None,
         native_uuid: str | None = None,
         await_confirmation: bool = False,
         resume: bool = False,
@@ -1672,6 +1672,14 @@ class Host:
 
         if self.stopping:
             raise SendBusy("host_exiting", "host is exiting; launch refused")
+        missing = [name for name, value in (("cwd", cwd), ("model", model), ("effort", effort),
+                                            ("system_prompt", system_prompt)) if value is None]
+        if missing:
+            raise SendBusy(
+                "invalid_argument",
+                f"launch requires {', '.join(missing)}; the caller sent none "
+                "(a Manager's are built by claude_headless.manager.manager_launch_spec)",
+            )
         if type(resume) is not bool:
             raise SendBusy("invalid_argument", "resume must be a boolean")
         if resume:

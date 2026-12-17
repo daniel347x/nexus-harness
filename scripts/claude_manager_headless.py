@@ -24,10 +24,12 @@ from pathlib import Path
 import sys
 import uuid as uuid_module
 
-from claude_headless.manager import compose_manager_prompt, publish_manager_prompt
-
-MANAGER_CWD = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
-"""The Manager sessions folder."""
+from claude_headless.manager import (
+    MANAGER_CWD,
+    compose_manager_prompt,
+    manager_launch_spec,
+    publish_manager_prompt,
+)
 
 MANAGER_ROLE = "Manager"
 """The only host role this launcher starts: the native Manager seat."""
@@ -190,14 +192,20 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
                 f"Room.seat({PRIMARY_SEAT!r}) returned unexpected status: {seat_data.get('status')!r}"
             )
 
-        prompt, latest = prepared_prompt(args)
+        spec = manager_launch_spec(
+            "claude", model=canonical_model, effort=args.effort, cwd=args.cwd,
+            strict=getattr(args, "strict", False),
+        )
+        prompt, latest = spec["prompt"], spec["latest_prompt_path"]
+        for warning in prompt["warnings"]:
+            print(f"WARNING: {warning}", file=sys.stderr)
         prompt_source = _resolve_prompt_source()
         record = client.call(
             "launch",
             **build_launch_params(
-                prompt["text"],
+                spec["system_prompt"],
                 native_uuid=native_uuid,
-                cwd=args.cwd or MANAGER_CWD,
+                cwd=spec["cwd"],
                 model=canonical_model,
                 effort=args.effort,
                 agent=args.agent,

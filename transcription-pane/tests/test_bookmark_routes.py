@@ -191,7 +191,7 @@ def test_bookmark_route_fresh_writes_preserve_other_marks_and_fail_without_damag
 
     monkeypatch.setattr(httpd.bookmarks, 'set', fail)
     status, reply = request(pane, method='POST', data={**good, 'pinned': False})
-    assert status == 502 and reply['status'] == 'read-failure'
+    assert status == 503 and reply['status'] == 'read-failure'
     assert Bookmarks().all() == before
     monkeypatch.delattr(httpd, 'bookmarks')
     monkeypatch.setattr(server, '_bookmarks', Bookmarks())

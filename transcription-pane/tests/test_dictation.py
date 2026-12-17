@@ -382,7 +382,7 @@ class Route(unittest.TestCase):
 
     def test_engine_failures_keep_their_code_words_and_saved_recording(self):
         self.answer = dictation.DictationError(502, 'provider-key', 'ElevenLabs refused the dictation key (401)', saved='20261123-x')
-        self.assertEqual(self.request(body=wav(), door=True), (502, {'schemaVersion': 1, 'status': 'provider-key',
+        self.assertEqual(self.request(body=wav(), door=True), (503, {'schemaVersion': 1, 'status': 'provider-key',
                                                            'error': 'ElevenLabs refused the dictation key (401)', 'saved': '20261123-x'}))
         self.answer = dictation.DictationError(503, 'not-configured', 'dictation is not set up on the pane server')
         self.assertEqual(self.request(body=wav(), door=True)[0], 503)
