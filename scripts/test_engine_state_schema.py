@@ -64,9 +64,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 8
-        assert ensure(store) == 8
-        assert ensure(store) == 8  # idempotent
+        assert len(STATE_SCHEMA) == 9
+        assert ensure(store) == 9
+        assert ensure(store) == 9  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +78,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 8, 8, 8)
+        ) == ("state", 9, 9, 9)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -164,7 +164,7 @@ def test_three_tables_and_their_indexes():
         for f4_col in ("door", "original_text", "reply_segments_json", "author_kind"):
             assert f4_col in expected_columns["messages"]
 
-        # Exact named indexes on messages (12, zero sqlite_autoindex_*) and sessions (15).
+        # Exact named indexes on messages (12, zero sqlite_autoindex_*) and sessions (16).
         msg_idx_rows = store.read("PRAGMA index_list(messages)")
         assert not any(r["name"].startswith("sqlite_autoindex_") for r in msg_idx_rows)
         assert all(r["origin"] == "c" for r in msg_idx_rows)
@@ -201,7 +201,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
-        assert len(sess_indexes) == 15
+        assert len(sess_indexes) == 16
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
             "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
@@ -218,6 +218,7 @@ def test_three_tables_and_their_indexes():
             "idx_sessions_open_started_at": (0, 1, ["started_at"]),
             "idx_sessions_close_requested_at": (0, 1, ["close_requested_at", "started_at"]),
             "idx_sessions_parent_id": (0, 1, ["parent", "id"]),
+            "idx_sessions_daily_counted": (0, 1, ["started_by_job", "id"]),
         }
         assert [r for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"] == []
         assert store.read("PRAGMA index_list(cutover)") == []
@@ -475,7 +476,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=9, min_writer_version=9, min_reader_version=9 WHERE name='state'"
+            "UPDATE engine_schema SET version=10, min_writer_version=10, min_reader_version=10 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -483,7 +484,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 9 and open_exc.value.code_version == 8
+        assert open_exc.value.disk_floor == 10 and open_exc.value.code_version == 9
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)

@@ -62,6 +62,7 @@ def _seed_session(
     pid_start: int | None = 1111,
     boot_id: str | None = "boot-1",
     generation: int | None = 1,
+    drained_generation: int | None = None,
     binding_sha256: str | None = None,
     run_dir: str | None = None,
     cwd: str | None = None,
@@ -69,6 +70,7 @@ def _seed_session(
 ) -> None:
     is_witnessed = engine in ("claude", "antigravity")
     eff_gen = generation if is_witnessed else None
+    eff_drained = drained_generation if is_witnessed else None
     eff_pid = pid if is_witnessed else None
     eff_pid_start = pid_start if is_witnessed else None
     eff_boot = boot_id if is_witnessed else None
@@ -96,7 +98,7 @@ def _seed_session(
             NULL, NULL, NULL,
             ?, ?, ?, ?,
             NULL, 'freestanding', NULL, ?, ?, ?, NULL,
-            NULL, 1, NULL, NULL, NULL
+            ?, 1, NULL, NULL, NULL
         )""",
         (
             sid,
@@ -114,6 +116,7 @@ def _seed_session(
             eff_run_dir,
             eff_cwd,
             eff_effort,
+            eff_drained,
         ),
     )
 
@@ -277,9 +280,23 @@ def test_close_requested_witnessed_daily_row_refuses_when_alive_or_not_known(
 @pytest.mark.parametrize("existing_engine", ["claude", "antigravity"])
 def test_close_requested_witnessed_daily_row_with_null_pid_fails_closed_via_real_read_process(
     existing_engine: str,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unmocked I-9 read_process returns 'not known' on missing pid witness, so sessions.start fails closed."""
+    """Real I-9 read_process + Design §3.1:38 boot-change proof for close-requested pid IS NULL daily rows.
+
+    - Same boot (boot_id matches current kernel boot_id): refuses daily_session_counted ('not known').
+    - Unreadable current boot_id: refuses daily_session_counted ('not known').
+    - Row boot_id IS NULL even on a different boot: refuses daily_session_counted ('not known').
+    - Different boot (boot_id != readable current kernel boot_id): admits the next daily start without
+      mutating process.read_process's I-9 contract (read_process(None, None, 'boot-old') stays 'not known').
+    """
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text("boot-old\n", encoding="utf-8")
+    monkeypatch.setattr(state_process, "BOOT_ID_PATH", boot_file)
+    monkeypatch.setattr(identity, "load_extension_fillers", _empty_extensions)
+    monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
+
     store = _open_full_store()
     try:
         with store.write("state") as tx:
@@ -291,24 +308,83 @@ def test_close_requested_witnessed_daily_row_with_null_pid_fails_closed_via_real
                 close_requested_by="job:oc-engine-daily",
                 pid=None,
                 pid_start=None,
-                boot_id="boot-daily-1",
+                boot_id="boot-old",
+                drained_generation=None,
             )
 
-        monkeypatch.setattr(identity, "load_extension_fillers", _empty_extensions)
-        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
-
-        with pytest.raises(StateRefused) as exc:
+        # 1. Same boot: refuses fail-closed via real read_process -> 'not known'.
+        with pytest.raises(StateRefused) as exc_same:
             with store.write("state") as tx:
                 state_sessions.start(
                     tx,
-                    core_row=_core_row("ses_daily_null_pid_blocked", engine="opencode"),
+                    core_row=_core_row("ses_daily_null_pid_same_boot", engine="opencode"),
                     attested_job_start=True,
                     env={},
                     now=2000.0,
                 )
+        assert exc_same.value.code == "daily_session_counted"
+        assert "not known" in exc_same.value.message
 
-        assert exc.value.code == "daily_session_counted"
-        assert "not known" in exc.value.message
+        # 2. Unreadable current boot_id: refuses fail-closed ('not known').
+        monkeypatch.setattr(state_process, "BOOT_ID_PATH", tmp_path / "missing_boot_id")
+        with pytest.raises(StateRefused) as exc_unreadable:
+            with store.write("state") as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_null_pid_unreadable", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=2001.0,
+                )
+        assert exc_unreadable.value.code == "daily_session_counted"
+        assert "not known" in exc_unreadable.value.message
+
+        # 3. Different boot: honors Design §3.1:38 boot-change proof and admits next daily start,
+        #    while process.read_process keeps its exact I-9 contract (pid is None -> 'not known').
+        boot_file.write_text("boot-new\n", encoding="utf-8")
+        monkeypatch.setattr(state_process, "BOOT_ID_PATH", boot_file)
+        assert state_process.read_process(None, None, "boot-old") == "not known"
+
+        with store.write("state") as tx:
+            res_rebooted = state_sessions.start(
+                tx,
+                core_row=_core_row("ses_daily_after_reboot", engine="opencode"),
+                attested_job_start=True,
+                env={},
+                now=2002.0,
+            )
+        assert res_rebooted == {"session": "ses_daily_after_reboot", "generation": None, "refused": False}
+
+        # Close the newly admitted OpenCode daily row so we can check null row boot_id fail-closed.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET close_requested_at = 2003.0, close_requested_by = 'job:oc-engine-daily' "
+                "WHERE id = 'ses_daily_after_reboot'"
+            )
+            _seed_session(
+                tx,
+                f"daily-null-boot-{existing_engine}",
+                engine=existing_engine,
+                close_requested_at=2004.0,
+                close_requested_by="job:oc-engine-daily",
+                pid=None,
+                pid_start=None,
+                boot_id=None,
+                drained_generation=None,
+            )
+
+        # 4. Null boot_id on row still refuses fail-closed even when current boot_id is readable.
+        with pytest.raises(StateRefused) as exc_null_boot:
+            with store.write("state") as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_null_boot_blocked", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=2005.0,
+                )
+        assert exc_null_boot.value.code == "daily_session_counted"
+        assert "not known" in exc_null_boot.value.message
     finally:
         store.close()
 
@@ -661,5 +737,365 @@ def test_start_key_forwarding_and_post_create_refusal_mode_stay_intact(
             name == "X12" and kw["phase"] == "outcome" and kw["outcome"] == "created" and kw["start_key"] == "sk-daily-ok-2"
             for name, kw in events
         )
+    finally:
+        store.close()
+
+
+def test_wo1_daily_counted_partial_index_migration_and_explain_query_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO-1/WO-3: step 8 -> step 9 migration installs idx_sessions_daily_counted and sessions.start EQP uses it with zero SCAN sessions."""
+    # 1. Step 8 -> step 9 upgrade preserves existing rows and installs idx_sessions_daily_counted.
+    mig_store = Store.open(tmp_path / "mig_step9.sqlite3", create=True)
+    try:
+        mig_store.schema("state", state_schema.STATE_SCHEMA[:8], min_writer_version=8, min_reader_version=8)
+        assert (
+            mig_store.read(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_daily_counted'"
+            )
+            == []
+        )
+        with mig_store.write("state") as tx:
+            _seed_session(
+                tx,
+                "pre-step9-hist",
+                engine="claude",
+                close_requested_at=1500.0,
+                close_requested_by="job:oc-engine-daily",
+                generation=1,
+                drained_generation=1,
+            )
+
+        assert state_schema.ensure(mig_store) == 9
+        assert state_schema.ensure(mig_store) == 9  # idempotent
+        idx_rows = [
+            r for r in mig_store.read("PRAGMA index_list(sessions)") if r["name"] == "idx_sessions_daily_counted"
+        ]
+        assert len(idx_rows) == 1
+        assert idx_rows[0]["unique"] == 0 and idx_rows[0]["partial"] == 1 and idx_rows[0]["origin"] == "c"
+        assert [r["name"] for r in mig_store.read("PRAGMA index_info(idx_sessions_daily_counted)")] == [
+            "started_by_job",
+            "id",
+        ]
+        assert mig_store.read("SELECT id FROM sessions WHERE id = 'pre-step9-hist'")[0]["id"] == "pre-step9-hist"
+    finally:
+        mig_store.close()
+
+    # 2. Trace the exact SQL executed by sessions.start for job:oc-engine-daily and verify EXPLAIN QUERY PLAN.
+    store = _open_full_store()
+    try:
+        monkeypatch.setattr(identity, "load_extension_fillers", _empty_extensions)
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
+
+        traced: list[str] = []
+        store.db.set_trace_callback(traced.append)
+        try:
+            with store.write("state") as tx:
+                res = state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_eqp_probe", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=2000.0,
+                )
+            assert res == {"session": "ses_daily_eqp_probe", "generation": None, "refused": False}
+        finally:
+            store.db.set_trace_callback(None)
+
+        daily_selects = [
+            sql
+            for sql in traced
+            if sql.lstrip().upper().startswith("SELECT") and "started_by_job" in sql and "job:oc-engine-daily" in sql
+        ]
+        assert len(daily_selects) == 1, traced
+        executed_sql = daily_selects[0]
+
+        for label, sql_variant in (
+            ("executed", executed_sql),
+            ("unhinted", executed_sql.replace(" INDEXED BY idx_sessions_daily_counted", "")),
+        ):
+            plans = [r["detail"] for r in store.read("EXPLAIN QUERY PLAN " + sql_variant)]
+            joined = " | ".join(plans)
+            assert "SEARCH sessions USING INDEX idx_sessions_daily_counted" in joined, (label, plans)
+            assert "SCAN sessions" not in joined, (label, plans)
+            assert "TEMP B-TREE" not in joined, (label, plans)
+    finally:
+        store.close()
+
+
+def test_wo1_bounded_scaling_excludes_historical_closed_and_drained_daily_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO-1/WO-3: 600+ non-daily rows and 90+ closed OpenCode / drained Claude & Neon daily rows trigger 0 read_process calls."""
+    store = _open_full_store()
+    try:
+        with store.write("state") as tx:
+            # 600 non-daily rows across all engines and jobs.
+            for idx in range(600):
+                eng = ("claude", "opencode", "antigravity")[idx % 3]
+                job = (None, "job:oc-optimizer", "job:oc-mem-claims")[idx % 3]
+                _seed_session(
+                    tx,
+                    f"non-daily-{idx:04d}",
+                    engine=eng,
+                    started_by_job=job,
+                    started_at=100.0 + idx,
+                    close_requested_at=None if idx % 2 == 0 else 200.0 + idx,
+                    pid=10000 + idx,
+                    pid_start=50000 + idx,
+                    boot_id="boot-scale",
+                    generation=1,
+                    drained_generation=None,
+                )
+            # 30 close-requested OpenCode daily rows.
+            for idx in range(30):
+                _seed_session(
+                    tx,
+                    f"hist-daily-oc-{idx:03d}",
+                    engine="opencode",
+                    started_by_job="job:oc-engine-daily",
+                    started_at=1000.0 + idx,
+                    close_requested_at=1050.0 + idx,
+                    close_requested_by="job:oc-engine-daily",
+                )
+            # 30 close-requested drained Claude daily rows (including multi-gen drained_generation >= generation).
+            for idx in range(30):
+                gen = 1 + (idx % 3)
+                _seed_session(
+                    tx,
+                    f"hist-daily-cc-{idx:03d}",
+                    engine="claude",
+                    started_by_job="job:oc-engine-daily",
+                    started_at=1100.0 + idx,
+                    close_requested_at=1150.0 + idx,
+                    close_requested_by="job:oc-engine-daily",
+                    pid=20000 + idx,
+                    pid_start=60000 + idx,
+                    boot_id="boot-scale",
+                    generation=gen,
+                    drained_generation=gen,
+                )
+            # 30 close-requested drained Neon daily rows.
+            for idx in range(30):
+                gen = 1 + (idx % 2)
+                _seed_session(
+                    tx,
+                    f"hist-daily-agy-{idx:03d}",
+                    engine="antigravity",
+                    started_by_job="job:oc-engine-daily",
+                    started_at=1200.0 + idx,
+                    close_requested_at=1250.0 + idx,
+                    close_requested_by="job:oc-engine-daily",
+                    pid=30000 + idx,
+                    pid_start=70000 + idx,
+                    boot_id="boot-scale",
+                    generation=gen,
+                    drained_generation=gen,
+                )
+
+        # Partial-index query visits 0 historical rows.
+        assert store.read(state_sessions._DAILY_COUNTED_SESSIONS_SQL) == []
+
+        monkeypatch.setattr(identity, "load_extension_fillers", _empty_extensions)
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
+
+        seen_probes: list[tuple[Any, Any, Any]] = []
+
+        def _forbid_probe(pid: Any, pid_start: Any, boot_id: Any) -> str:
+            seen_probes.append((pid, pid_start, boot_id))
+            raise AssertionError(f"historical row must never be probed: {(pid, pid_start, boot_id)!r}")
+
+        monkeypatch.setattr(state_process, "read_process", _forbid_probe)
+
+        with store.write("state") as tx:
+            res = state_sessions.start(
+                tx,
+                core_row=_core_row("ses_daily_scale_ok", engine="opencode"),
+                attested_job_start=True,
+                env={},
+                now=3000.0,
+            )
+        assert res == {"session": "ses_daily_scale_ok", "generation": None, "refused": False}
+        assert seen_probes == []
+
+        # Close the admitted OpenCode row, then seed a close-requested gen-2 Claude row with drained_generation=1
+        # (current generation NOT yet drained): it MUST still be visited and probed until generation 2 drains.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET close_requested_at = 3001.0, close_requested_by = 'job:oc-engine-daily' "
+                "WHERE id = 'ses_daily_scale_ok'"
+            )
+            _seed_session(
+                tx,
+                "cc-daily-gen2-undrained",
+                engine="claude",
+                started_by_job="job:oc-engine-daily",
+                started_at=3002.0,
+                close_requested_at=3003.0,
+                close_requested_by="job:oc-engine-daily",
+                pid=44444,
+                pid_start=88888,
+                boot_id="boot-scale",
+                generation=2,
+                drained_generation=1,
+            )
+
+        probed_active: list[tuple[Any, Any, Any]] = []
+        monkeypatch.setattr(
+            state_process,
+            "read_process",
+            lambda pid, ps, b: (probed_active.append((pid, ps, b)), "alive")[1],
+        )
+        with pytest.raises(StateRefused) as exc_gen2:
+            with store.write("state") as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_blocked_gen2", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=3004.0,
+                )
+        assert exc_gen2.value.code == "daily_session_counted"
+        assert probed_active == [(44444, 88888, "boot-scale")]
+
+        # Once generation 2 is recorded drained, SQLite drops it from idx_sessions_daily_counted -> 0 probes!
+        with store.write("state") as tx:
+            assert state_sessions.record_drained(tx, session="cc-daily-gen2-undrained", generation=2, now=3005.0)
+        assert store.read(state_sessions._DAILY_COUNTED_SESSIONS_SQL) == []
+
+        monkeypatch.setattr(state_process, "read_process", _forbid_probe)
+        with store.write("state") as tx:
+            res2 = state_sessions.start(
+                tx,
+                core_row=_core_row("ses_daily_after_drain", engine="opencode"),
+                attested_job_start=True,
+                env={},
+                now=3006.0,
+            )
+        assert res2 == {"session": "ses_daily_after_drain", "generation": None, "refused": False}
+
+        # Open Claude row with drained_generation == generation STILL refuses without calling read_process.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET close_requested_at = 3007.0, close_requested_by = 'job:oc-engine-daily' "
+                "WHERE id = 'ses_daily_after_drain'"
+            )
+            _seed_session(
+                tx,
+                "cc-daily-open-drained",
+                engine="claude",
+                started_by_job="job:oc-engine-daily",
+                started_at=3008.0,
+                close_requested_at=None,
+                pid=44445,
+                pid_start=88889,
+                boot_id="boot-scale",
+                generation=1,
+                drained_generation=1,
+            )
+        with pytest.raises(StateRefused) as exc_open:
+            with store.write("state") as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_blocked_open", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=3009.0,
+                )
+        assert exc_open.value.code == "daily_session_counted"
+        assert "cc-daily-open-drained" in exc_open.value.message
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("existing_engine", ["claude", "antigravity"])
+def test_wo2_open_null_pid_row_still_refuses_across_reboot_while_close_failed_start_recovers(
+    existing_engine: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO-2: open pid IS NULL daily row still refuses even after boot change, whereas close_failed_start recovers on new boot."""
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text("boot-old\n", encoding="utf-8")
+    monkeypatch.setattr(state_process, "BOOT_ID_PATH", boot_file)
+    exts = CoreExtensions(
+        hooks={"X1": [("F1", lambda *_a, **_kw: None)]},
+        store_modules={},
+        contexts={},
+        pieces=("F1",),
+    )
+    monkeypatch.setattr(identity, "load_extension_fillers", lambda *_a, **_kw: exts)
+    monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
+
+    store = _open_full_store()
+    try:
+        sid_failed = f"daily-cfs-{existing_engine}"
+        # Start a daily Claude/Neon row (pid IS NULL at start, boot_id='boot-old').
+        with store.write("state") as tx:
+            row = _core_row(sid_failed, engine=existing_engine)
+            row["boot_id"] = "boot-old"
+            state_sessions.start(
+                tx,
+                core_row=row,
+                attested_job_start=True,
+                env={},
+                now=1000.0,
+            )
+
+        # Even if the kernel boot changes while the row is STILL OPEN, open daily rows ALWAYS refuse without /proc.
+        boot_file.write_text("boot-new\n", encoding="utf-8")
+        with pytest.raises(StateRefused) as exc_open:
+            with store.write("state") as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_blocked_open_reboot", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=1001.0,
+                )
+        assert exc_open.value.code == "daily_session_counted"
+        assert "is open" in exc_open.value.message
+
+        # Simulate close_failed_start (close_requested_at set while pid IS NULL, boot_id='boot-old').
+        with store.write("state") as tx:
+            closed_at = state_sessions.close_failed_start(tx, session=sid_failed, now=1002.0)
+        assert closed_at == 1002.0
+        cfs_row = store.read(
+            "SELECT pid, pid_start, boot_id, close_requested_at, close_requested_by "
+            "FROM sessions WHERE id = ?",
+            (sid_failed,),
+        )[0]
+        assert cfs_row["pid"] is None
+        assert cfs_row["pid_start"] is None
+        assert cfs_row["boot_id"] == "boot-old"
+        assert cfs_row["close_requested_at"] == 1002.0
+        assert cfs_row["close_requested_by"] == "claude-host"
+
+        # On the SAME boot ('boot-old'), close_failed_start row refuses fail-closed via real read_process.
+        boot_file.write_text("boot-old\n", encoding="utf-8")
+        with pytest.raises(StateRefused) as exc_same:
+            with store.write("state") as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row("ses_daily_cfs_same_boot", engine="opencode"),
+                    attested_job_start=True,
+                    env={},
+                    now=1003.0,
+                )
+        assert exc_same.value.code == "daily_session_counted"
+        assert "not known" in exc_same.value.message
+
+        # After reboot ('boot-new'), close_failed_start row no longer deadlocks job:oc-engine-daily.
+        boot_file.write_text("boot-new\n", encoding="utf-8")
+        with store.write("state") as tx:
+            res_ok = state_sessions.start(
+                tx,
+                core_row=_core_row("ses_daily_cfs_recovered", engine="opencode"),
+                attested_job_start=True,
+                env={},
+                now=1004.0,
+            )
+        assert res_ok == {"session": "ses_daily_cfs_recovered", "generation": None, "refused": False}
     finally:
         store.close()

@@ -14,8 +14,11 @@ defaults) and 2 partial `sessions` indexes (`idx_sessions_open_started_at`, `idx
 Step 6 adds 2 additive partial indexes (`idx_messages_to_wake_id`, `idx_sessions_parent_id`). Step 7 (D4-12 CQ-2
 `[ap:OG7C7M]`) adds nullable `messages.ref` (zero SQL default) and partial index `idx_messages_ref`, for 110
 managed fact columns total. Step 8 (CQ-U9-1 / packet-so-r20) adds `idx_messages_sender_id` on
-`messages(sender, id)`. Zero SQL defaults, zero foreign keys, zero triggers, and zero `records`
-table (Dan `[ap:ERM79I]`).
+`messages(sender, id)`. Step 9 (Unit 2 Chain 4 r1 / `[ap:8LDW5W]` WO-1) adds partial index
+`idx_sessions_daily_counted` on `sessions(started_by_job, id)` covering only potentially counted
+`job:oc-engine-daily` rows (open rows on any engine or close-requested Claude/Neon rows whose current
+generation has not been observed drained). Zero SQL defaults, zero foreign keys, zero triggers, and zero
+`records` table (Dan `[ap:ERM79I]`).
 """
 from __future__ import annotations
 
@@ -27,7 +30,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=8-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 36 = 31 core + 4 F4 door/provenance cols + D4-12 ref, cutover 2+1; 110 managed fact cols + structural cutover.id; 4 PKs + 15 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at/parent_id + 12 messages indexes incl. idx_messages_to_wake_id/ref/sender_id; zero defaults, no records table).,
+#   comment=9-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 36 = 31 core + 4 F4 door/provenance cols + D4-12 ref, cutover 2+1; 110 managed fact cols + structural cutover.id; 4 PKs + 16 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at/parent_id/daily_counted + 12 messages indexes incl. idx_messages_to_wake_id/ref/sender_id; zero defaults, no records table).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -226,6 +229,16 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
         "CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender, id)",
     ),
+    # Step 9 (Unit 2 Chain 4 r1 · [ap:8LDW5W] WO-1, discharges [ap:HZZNEO]/F1): additive partial index for
+    # bounded I-16 job:oc-engine-daily concurrency admission (excludes closed OpenCode and already-drained
+    # closed Claude/Neon history so sessions.start never scans sessions or probes historical rows).
+    (
+        "CREATE INDEX IF NOT EXISTS idx_sessions_daily_counted ON sessions(started_by_job, id) "
+        "WHERE started_by_job = 'job:oc-engine-daily' "
+        "AND (close_requested_at IS NULL "
+        "OR (engine IN ('claude', 'antigravity') "
+        "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
+    ),
 )
 
 
@@ -233,7 +246,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 8-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (8) atomically inside one state transaction.,
+#   comment=Applies 9-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (9) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

@@ -74,8 +74,8 @@ def _insert_message(store: Store, **cols: Any) -> int:
 
 def test_state_step7_to_step8_migration_and_fresh_step8(tmp_path: Path) -> None:
     """Both step 7 -> 8 migration and fresh step 8 install idx_messages_sender_id with no column or data change."""
-    assert len(state_schema.STATE_SCHEMA) == 8
-    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (8, "kept")
+    assert len(state_schema.STATE_SCHEMA) == 9
+    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (9, "kept")
 
     # 1. Step 7 -> step 8 migration preserves existing rows and columns, and installs idx_messages_sender_id.
     mig_store = Store.open(tmp_path / "mig.sqlite3", create=True)
@@ -98,8 +98,8 @@ def test_state_step7_to_step8_migration_and_fresh_step8(tmp_path: Path) -> None:
         )
 
         ver = state_schema.ensure(mig_store)
-        assert ver == 8
-        assert state_schema.ensure(mig_store) == 8  # idempotent
+        assert ver == 9
+        assert state_schema.ensure(mig_store) == 9  # idempotent
 
         schema_row = mig_store.read(
             "SELECT name, version, min_writer_version, min_reader_version "
@@ -110,7 +110,7 @@ def test_state_step7_to_step8_migration_and_fresh_step8(tmp_path: Path) -> None:
             schema_row["version"],
             schema_row["min_writer_version"],
             schema_row["min_reader_version"],
-        ) == ("state", 8, 8, 8)
+        ) == ("state", 9, 9, 9)
 
         cols_v8 = [r["name"] for r in mig_store.read("PRAGMA table_info(messages)")]
         assert cols_v8 == cols_v7
@@ -129,7 +129,7 @@ def test_state_step7_to_step8_migration_and_fresh_step8(tmp_path: Path) -> None:
     # 2. Fresh step 8 install produces the same index and version.
     fresh_store = Store.open(tmp_path / "fresh.sqlite3", create=True)
     try:
-        assert state_schema.ensure(fresh_store) == 8
+        assert state_schema.ensure(fresh_store) == 9
         idx_sql = fresh_store.read(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_sender_id'"
         )[0]["sql"]
