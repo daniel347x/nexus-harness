@@ -55,8 +55,11 @@ def test_with_oc_engine_dir_unset_the_engine_s_own_openers_are_refused_never_red
     assert [path for _, path in conftest._LIVE_ENGINE_STORE_OPENS[before:]] == [str(stand_in.resolve())] * 4
     del conftest._LIVE_ENGINE_STORE_OPENS[before:]
     assert stand_in.stat().st_size == 0
-    assert sorted(p.name for p in stand_in.parent.iterdir()) == ["engine.sqlite3"]   # no -wal, no -shm
-    with stores.Store.open(tmp_path / "private" / "engine.sqlite3") as private:   # a private store opens as ever
+    stand_in_files = {p.name for p in stand_in.parent.iterdir()}
+    assert "engine.sqlite3" in stand_in_files
+    assert stand_in_files <= {"engine.sqlite3", "engine.sqlite3.maintenance.lock"}
+    assert not any(name.endswith(("-wal", "-shm")) for name in stand_in_files)   # no -wal, no -shm
+    with stores.Store.open(tmp_path / "private" / "engine.sqlite3", create=True) as private:   # a private store opens as ever
         assert private.read("PRAGMA journal_mode")[0][0] == "wal"
 
 

@@ -436,22 +436,29 @@ def test_group_c_shrink_guard_uses_only_disk_receipts_and_shrink_credit_offsets(
 
 
 def test_detect_session_uses_lazy_room_me_and_is_offline_safe(monkeypatch):
+    """backup.decisions._detect_session delegates strictly to I-3 engine.identity.session_identity (offline-safe, zero Room.open)."""
     from backup import decisions
+    from engine.identity import IdentityRefused
     from engine.room import Room
-    calls = []
-    room = SimpleNamespace(store=SimpleNamespace(close=lambda: calls.append("closed")),
-                           me=lambda: calls.append("me") or {"ok": True, "data": {"session": "ses_room_truth"}})
-    for variable in ("OC_SESSION_ID", "AGY_SESSION_ID", "CLAUDE_SESSION_ID", "OPENCODE_SESSION_ID"):
-        monkeypatch.setenv(variable, "wrong environmental session")
-    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
-    assert decisions._detect_session() == "ses_room_truth"
-    assert calls == ["me", "closed"]
 
-    def offline(cls):
-        raise OSError("The isolated store is unavailable")
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: pytest.fail("offline _detect_session consulted Room")))
+    for variable in (
+        "CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID",
+        "OC_SESSION_ID", "AGY_SESSION_ID", "CLAUDE_SESSION_ID",
+    ):
+        monkeypatch.delenv(variable, raising=False)
 
-    monkeypatch.setattr(Room, "open", classmethod(offline))
-    assert decisions._detect_session() is None
+    with pytest.raises(IdentityRefused) as no_id:
+        decisions._detect_session()
+    assert no_id.value.code == "no_identity"
+
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_i3_truth")
+    assert decisions._detect_session() == "ses_i3_truth"
+
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", "cc-extra-session")
+    with pytest.raises(IdentityRefused) as multi_id:
+        decisions._detect_session()
+    assert multi_id.value.code == "several_identities"
 
 
 @pytest.mark.parametrize("reference", [

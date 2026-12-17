@@ -165,6 +165,7 @@ class StageRuntime:
         self.series = SERIES
         self.program = "[ap:PROG]"
         self.store = None
+        self.env = None
         self.next_mid = 100
         self.on_check_landing = None
 

@@ -36,21 +36,33 @@ from memory import config as mem_config
 from oc_export_git import Busy, GitError, Repo
 
 
-def _setup_attested_export_actor(tmp_path: Path, monkeypatch) -> None:
-    """Configure tmp_path ownership/cgroup fixtures for job:oc-export without editing repo config/field_ownership.toml."""
+def _setup_attested_export_actor(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    actor_id: str = "job:oc-export",
+    unit: str = "oc-export.service",
+    acts: tuple[str, ...] = ("own_failure", "notice"),
+) -> None:
+    """Configure tmp_path ownership/cgroup fixtures for an attested system job without editing repo config/field_ownership.toml."""
+    acts_toml = ", ".join(json.dumps(a) for a in acts)
     cfg = tmp_path / "field_ownership.toml"
     cfg.write_text(
-        "extension_fillers = []\n"
         "message_key_families = []\n\n"
+        "[[extension_fillers]]\n"
+        'piece = "F4"\n'
+        'factory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\n'
+        "store_modules = []\n\n"
         "[[non_session_actors]]\n"
-        'id = "job:oc-export"\n'
+        f'id = {json.dumps(actor_id)}\n'
         'kind = "job"\n'
-        'unit = "oc-export.service"\n'
-        'acts = ["own_failure", "notice"]\n',
+        f'unit = {json.dumps(unit)}\n'
+        f"acts = [{acts_toml}]\n",
         encoding="utf-8",
     )
     cg = tmp_path / "cgroup"
-    cg.write_text("0::/system.slice/oc-export.service\n", encoding="utf-8")
+    cg.write_text(f"0::/system.slice/{unit}\n", encoding="utf-8")
     ns = tmp_path / "ns_cgroup"
     if not ns.exists() and not ns.is_symlink():
         os.symlink(identity.INIT_CGROUP_NS, ns)
@@ -120,11 +132,13 @@ def _setup_scratch(tmp_path: Path, monkeypatch) -> dict:
     monkeypatch.setattr(R, "relocate_lock_path", lambda: relocate_lock)
     monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo, **_kw: mem_state)
 
+    from engine.operations import ensure as ops_ensure
     from engine.state import schema as state_schema
     from engine.store import Store, default_path as engine_default_path
 
     with Store.open(engine_default_path(), create=True) as _init_store:
         state_schema.ensure(_init_store)
+        ops_ensure(_init_store)
 
     repo_e = Repo(e_path)
     repo_e.init()
@@ -266,7 +280,7 @@ def test_s10_5_dry_run_apply_cursor_carry_ff_and_e_commit_fence(tmp_path, monkey
     # (oc_export.py:1933-1942 still forwards legacy intake/state_path until checkpoint 9c updates oc_export.py.)
     c3 = _commit_file(l_path, "programs/2026/12/07--AAA111--demo/CARD.md", b"card v3\n", "AAA111 · update 3\n")
 
-    async def noop_with_source(repo, settings, body, *, journal=True):
+    async def noop_with_source(repo, settings, body, **_kw):
         return []
 
     monkeypatch.setattr(E, "with_source", noop_with_source)
@@ -451,6 +465,13 @@ def test_s10_5_backup_verify_passes_group_k_on_relocated_e_clone(tmp_path, monke
     assert vs["view_blocked"] is None and R.read_head(e_path) == R.read_head(l_path)
 
     # Run genuine oc_backup daily K snapshot + verify_backup on the relocated, fenced E: clone.
+    _setup_attested_export_actor(
+        tmp_path,
+        monkeypatch,
+        actor_id="job:wsl-backup-daily",
+        unit="wsl-backup-daily.service",
+        acts=("own_failure", "notice", "backup_deadline"),
+    )
     t0 = datetime(2026, 12, 7, 10, 15, tzinfo=timezone.utc)
     monkeypatch.setattr(ob, "utc_now", lambda: t0)
     monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 12, 7, 5, 20).astimezone())
@@ -1105,11 +1126,13 @@ def _setup_drvfs_scratch(tmp_path: Path, monkeypatch) -> tuple[Path, dict]:
     monkeypatch.setattr(R, "relocate_lock_path", lambda: relocate_lock)
     monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo, **_kw: mem_state)
 
+    from engine.operations import ensure as ops_ensure
     from engine.state import schema as state_schema
     from engine.store import Store, default_path as engine_default_path
 
     with Store.open(engine_default_path(), create=True) as _init_store:
         state_schema.ensure(_init_store)
+        ops_ensure(_init_store)
 
     repo_e = Repo(e_path)
     repo_e.init()

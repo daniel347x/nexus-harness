@@ -1018,7 +1018,7 @@ def process_fixture(tmp_path, monkeypatch):
     """A private engine store and home; the fake adapters stay inside each test."""
     monkeypatch.setenv("HOME", str(tmp_path))
     engine_root(tmp_path / "engine", monkeypatch)
-    monkeypatch.setattr(R, "require_program_hold", lambda program: None)
+    monkeypatch.setattr(R, "require_program_hold", lambda program, *args, **kwargs: None)
     return tmp_path
 
 
@@ -1038,6 +1038,7 @@ class FakeRuntime:
         self.captures, self.appends, self.slot_edits, self.dev_roots = [], [], [], []
         self.started, self.rings, self.back_sends, self.closed, self.seat_checks = [], set(), [], [], []
         self.store = None
+        self.env = None
         self.refresh_prompt(arming=True)
 
     def refresh_prompt(self, *, arming=False):

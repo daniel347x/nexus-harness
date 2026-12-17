@@ -18,9 +18,30 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import _test_u3_host_fixture
-from claude_headless import antigravity, close_task, host as host_mod
+from claude_headless import accounts, antigravity, close_task, host as host_mod
 from engine.state import messages, process as proc_mod, sessions as session_writers
 from engine.store import Store as EngineStore
+
+
+def _fake_auth_reader(_config_dir: str | None) -> dict:
+    return {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": "test@example.test",
+        "subscriptionType": "max",
+    }
+
+
+def _fake_bound_usage_reader(_config_dir: str | None) -> dict:
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "profile_ok": True,
+        "usage_ok": True,
+        "scope": "acct/org",
+        "usage": {"five_hour": {"utilization": 10.0}, "seven_day": {"utilization": 20.0}},
+    }
 
 
 def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_test_u3_state_f1") -> None:
@@ -28,7 +49,26 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    cfg_dir = tmp_path / "claude-login"
+    cfg_dir.mkdir(exist_ok=True)
+    _test_u3_host_fixture.seed_login_selection(
+        eng,
+        config_dir=str(cfg_dir),
+        identity_value=accounts.email_identity("test@example.test"),
+    )
+    return eng
+
+
+def _make_host(tmp_path: Path, eng: EngineStore, **kw) -> host_mod.Host:
+    return host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        auth_reader=_fake_auth_reader,
+        bound_usage_reader=_fake_bound_usage_reader,
+        **kw,
+    )
 
 
 def _fake_claude_script(tmp_path: Path, *, applied_model: str = "claude-opus-4-6") -> Path:
@@ -48,7 +88,7 @@ def _fake_claude_script(tmp_path: Path, *, applied_model: str = "claude-opus-4-6
         "            resp = {'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{}}}\n"
         "            print(json.dumps(resp), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            body = {'applied':{'model':MODEL,'effort':'high'},'errors':[],'withheld':False,'apiProvider':'firstParty'}\n"
+        "            body = {'applied':{'model':MODEL,'effort':'high','apiProvider':'firstParty'},'errors':[],'withheld':False,'served_settings_state':'ok','sources':[{'source':'flagSettings'}]}\n"
         "            resp = {'type':'control_response','response':{'subtype':'success','request_id':rid,'response':body}}\n"
         "            print(json.dumps(resp), flush=True)\n"
         "    elif msg.get('type') == 'user':\n"
@@ -79,10 +119,9 @@ def test_spawn_writes_session_row_with_model(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_spawn_model")
     eng = _open_engine(tmp_path)
     script = _fake_claude_script(tmp_path, applied_model="claude-opus-4-6")
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=_claude_builder(script),
     )
 
@@ -155,10 +194,9 @@ def test_generation_before_pid_with_carries(tmp_path, monkeypatch):
             observed_mid_spawn["carries"] = [dict(r) for r in carry_rows]
         return {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)}
 
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=inspecting_builder,
     )
 
@@ -358,10 +396,9 @@ def test_spawn_writes_new_spool_and_atomic_read_offset_zero(tmp_path, monkeypatc
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_atomic_offset")
     eng = _open_engine(tmp_path)
     script = _fake_claude_script(tmp_path)
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=_claude_builder(script),
     )
 
@@ -726,10 +763,9 @@ def test_pid_recorded_for_closed_session_ends_it(tmp_path, monkeypatch):
             )
         return {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)}
 
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=racing_builder,
     )
 
@@ -769,10 +805,9 @@ def test_unreadable_witness_records_none(tmp_path, monkeypatch):
     # Simulate /proc/<pid>/stat being unreadable during capture_witness after spawn.
     monkeypatch.setattr(host_mod.channels, "capture_witness", lambda pid, **kw: None)
 
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=_claude_builder(script),
     )
 

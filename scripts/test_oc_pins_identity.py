@@ -21,6 +21,7 @@ import pytest
 from engine.identity import INIT_CGROUP_NS, IdentityRefused
 from engine.mark import MarkStore
 from engine.mark import schema as mark_schema
+from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused
 from engine.state import schema as state_schema
@@ -37,6 +38,7 @@ def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
+    purge_schema.ensure(store)
     return store
 
 
@@ -197,7 +199,6 @@ def test_writes_require_i3_actor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     store = _open_store(tmp_path)
     try:
-        MarkStore(store).admit_fresh()
         env = _seed_session(store, CLAUDE_SID, engine="claude", binding_secret="tok-1", generation=1)
         _seed_session(store, OPENCODE_SID, engine="opencode")
         pins = P.SessionPins(store=store, clock=lambda: 2000.0)

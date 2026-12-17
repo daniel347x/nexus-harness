@@ -808,10 +808,14 @@ class Source:
 
 
 def _seed_export_room(env, *, core="TE5SN4", quick=False):
+    from engine.prog.cards import CARDS_SCHEMA, SCHEMA_NAME as CARDS_SCHEMA_NAME
+    from engine.prog.reports import REPORTS_SCHEMA, SCHEMA_NAME as REPORTS_SCHEMA_NAME
     from engine.state import schema as state_schema
     from engine.store import Store
     with Store.open(env.engine_path, create=True) as store:
         state_schema.ensure(store)
+        store.schema(CARDS_SCHEMA_NAME, CARDS_SCHEMA)
+        store.schema(REPORTS_SCHEMA_NAME, REPORTS_SCHEMA)
     with closing(sqlite3.connect(env.engine_path)) as db:
         db.execute(
             "INSERT OR REPLACE INTO programs(id, kind, title, lifecycle, export_opt_out) VALUES (?,?,?,?,?)",

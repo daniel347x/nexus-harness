@@ -12,8 +12,9 @@ import sqlite3
 
 import pytest
 
-from engine.mark import MarkStore, MarkMigrationPendingError
+from engine.mark import MarkStore
 from engine.mark import schema as mark_schema
+from engine.purge import schema as purge_schema
 from engine.state import schema as state_schema
 from engine.store import Store, Tx
 from oc_pins import SessionPins
@@ -39,7 +40,7 @@ def open_marks_store(path):
     store = Store.open(path, create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
-    MarkStore(store).admit_fresh(ts=1.0)
+    purge_schema.ensure(store)
     for sid, engine in ((ACTOR_SID, 'opencode'), (CLAUDE_SID, 'claude'),
                         (OPENCODE_SID, 'opencode'), (AGY_SID, 'antigravity')):
         seed_session(store, sid, engine)
@@ -56,11 +57,6 @@ def marks_store(tmp_path, monkeypatch):
         yield store, path, {'OPENCODE_SESSION_ID': ACTOR_SID}
     finally:
         store.close()
-
-
-def unmigrate_mark_store(store):
-    with store.write('mark') as tx:
-        tx.execute("DELETE FROM mark_meta WHERE key='migrated_at'")
 
 
 def mark_snapshot(path):
@@ -343,9 +339,15 @@ def test_apply_batch_with_no_effect_keeps_the_active_entries(marks_store):
     assert pins.all() == before
 
 
-def test_apply_batch_fails_closed_on_an_unmigrated_store(marks_store):
-    store, path, env = marks_store
-    pins = seed_batch_store(store, env)
-    unmigrate_mark_store(store)
-    with pytest.raises(MarkMigrationPendingError):
-        pins.apply_batch([('program:CCCCCC', pins._set_change('program:CCCCCC', True))], environ=env)
+def test_apply_batch_fails_closed_on_missing_mark_schema(tmp_path, monkeypatch):
+    monkeypatch.setattr(Tx, 'event', lambda self, *a, **kw: None, raising=False)
+    store = Store.open(tmp_path / 'uninitialized.sqlite3', create=True)
+    try:
+        state_schema.ensure(store)
+        seed_session(store, ACTOR_SID, 'opencode')
+        pins = SessionPins(store=store, clock=lambda: 10)
+        with pytest.raises(sqlite3.OperationalError, match='no such table'):
+            pins.apply_batch([('program:CCCCCC', pins._set_change('program:CCCCCC', True))],
+                             environ={'OPENCODE_SESSION_ID': ACTOR_SID})
+    finally:
+        store.close()

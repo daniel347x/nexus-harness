@@ -4,9 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
-from engine.prog.boom import BOOM_SCHEMA, MIGRATED_KEY as BOOM_MIGRATED_KEY, SCHEMA_NAME as BOOM_SCHEMA_NAME
+from engine.prog.boom import BOOM_SCHEMA, SCHEMA_NAME as BOOM_SCHEMA_NAME
 from engine.relay.schema import RELAY_SCHEMA, SCHEMA_NAME as RELAY_SCHEMA_NAME
-from engine.relay.store import MIGRATED_KEY as RELAY_MIGRATED_KEY
 from engine.room import Room, _project_boom_run
 from engine.state import process as state_process
 from engine.store import Store
@@ -18,7 +17,8 @@ def _stat_line(pid: int, state: str, start_ticks: int, comm: str = "worker") -> 
 
 
 def _seed_boom_run(store: Store, *, run_id: str, program_uuid: str, program: str,
-                   owner_pid, owner_start, owner_boot_id, waiters=(), is_standing: int = 1) -> None:
+                   owner_pid, owner_start, owner_boot_id, waiters=(), is_standing: int = 1,
+                   state: str = "gathering") -> None:
     now = time.time()
     with store.write("prog") as tx:
         tx.execute(
@@ -29,9 +29,9 @@ def _seed_boom_run(store: Store, *, run_id: str, program_uuid: str, program: str
             "run_id, program_uuid, program, account_key, is_standing, request_sha256, mode, kind, state, "
             "config_model, config_effort, config_policy, owner_pid, owner_start, owner_boot_id, "
             "started_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, 'summary', 'full', 'gathering', 'm', 'high', 'p', ?, ?, ?, ?, ?)",
+            ") VALUES (?, ?, ?, ?, ?, ?, 'summary', 'full', ?, 'm', 'high', 'p', ?, ?, ?, ?, ?)",
             (run_id, program_uuid, program, f"acct-{run_id}", is_standing, f"sha-{run_id}",
-             owner_pid, owner_start, owner_boot_id, now, now))
+             state, owner_pid, owner_start, owner_boot_id, now, now))
         for pid, start_token, boot in waiters:
             tx.execute(
                 "INSERT INTO prog_boom_waiters(run_id, pid, start_token, boot_id, registered_at) "
@@ -39,16 +39,15 @@ def _seed_boom_run(store: Store, *, run_id: str, program_uuid: str, program: str
                 (run_id, pid, start_token, boot, now))
 
 
-def _seed_relay(store: Store, *, series_ap: str, program_ap: str,
-                owner_pid, owner_start, owner_boot_id) -> None:
+def _seed_relay(store: Store, *, series_ap: str, program_ap: str, state: str = "running") -> None:
     now = time.time()
     with store.write("relay") as tx:
         tx.execute(
             "INSERT INTO relay_series("
             "series_ap, program_ap, standing_prompt_ap, standing_prompt_sha256, worktree_path, state, "
-            "owner_pid, owner_start, owner_boot_id, started_at, updated_at"
-            ") VALUES (?, ?, '[ap:PRMPT1]', 'sha256', '/tmp/wt', 'running', ?, ?, ?, ?, ?)",
-            (series_ap, program_ap, owner_pid, owner_start, owner_boot_id, now, now))
+            "started_at, updated_at"
+            ") VALUES (?, ?, '[ap:PRMPT1]', 'sha256', '/tmp/wt', ?, ?, ?)",
+            (series_ap, program_ap, state, now, now))
 
 
 def test_boom_and_relay_process_three_values(tmp_path, monkeypatch):
@@ -70,14 +69,10 @@ def test_boom_and_relay_process_three_values(tmp_path, monkeypatch):
     monkeypatch.setattr(state_process, "PROC", proc)
     monkeypatch.setattr(state_process, "BOOT_ID_PATH", boot_path)
 
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     try:
         store.schema(BOOM_SCHEMA_NAME, BOOM_SCHEMA)
         store.schema(RELAY_SCHEMA_NAME, RELAY_SCHEMA)
-        with store.write("prog") as tx:
-            tx.execute("INSERT INTO prog_boom_meta(key, value, updated_at) VALUES (?, '1', 1.0)", (BOOM_MIGRATED_KEY,))
-        with store.write("relay") as tx:
-            tx.execute("INSERT INTO relay_meta(key, value) VALUES (?, '1')", (RELAY_MIGRATED_KEY,))
 
         prog_uuid = "11111111-2222-3333-4444-555555555555"
         prog_ap = "[ap:BOOM01]"
@@ -105,22 +100,18 @@ def test_boom_and_relay_process_three_values(tmp_path, monkeypatch):
         _seed_boom_run(
             store, run_id="run-noboot", program_uuid=prog_uuid, program=prog_ap,
             owner_pid=1001, owner_start="50001", owner_boot_id=None,
-            is_standing=0,
+            is_standing=0, state="ready",
         )
         # Run 4: no pid recorded -> not known.
         _seed_boom_run(
             store, run_id="run-nopid", program_uuid=prog_uuid, program=prog_ap,
             owner_pid=None, owner_start=None, owner_boot_id=None,
-            is_standing=0,
+            is_standing=0, state="ready",
         )
 
-        # Relay series covering alive, gone, and missing boot_id (not known).
-        _seed_relay(store, series_ap="[ap:REL001]", program_ap=prog_ap,
-                    owner_pid=1001, owner_start="50001", owner_boot_id="boot-room")
-        _seed_relay(store, series_ap="[ap:REL002]", program_ap=prog_ap,
-                    owner_pid=1004, owner_start="50004", owner_boot_id="boot-room")
-        _seed_relay(store, series_ap="[ap:REL003]", program_ap=prog_ap,
-                    owner_pid=1001, owner_start="50001", owner_boot_id=None)
+        # Relay series v2 (step 2 dropped legacy owner_* columns): Room.relay_status projects state without owner_alive/owner_process.
+        _seed_relay(store, series_ap="[ap:REL001]", program_ap=prog_ap, state="running")
+        _seed_relay(store, series_ap="[ap:REL002]", program_ap=prog_ap, state="held")
 
         room = Room.over(store)
 
@@ -169,13 +160,13 @@ def test_boom_and_relay_process_three_values(tmp_path, monkeypatch):
         assert projected["waiter_process_counts"] == {"alive": 1, "gone": 0, "not known": 1}
         assert "owner_alive" not in projected and "live_waiter_count" not in projected
 
-        # Room.relay_status checks
-        rel_alive = room.relay_status("[ap:REL001]")["data"]
-        assert rel_alive["owner_process"] == "alive" and "owner_alive" not in rel_alive
-        rel_gone = room.relay_status("[ap:REL002]")["data"]
-        assert rel_gone["owner_process"] == "gone" and "owner_alive" not in rel_gone
-        rel_noboot = room.relay_status("[ap:REL003]")["data"]
-        assert rel_noboot["owner_process"] == "not known" and "owner_alive" not in rel_noboot
+        # Room.relay_status checks (v2 step 2 dropped legacy owner columns)
+        rel_run = room.relay_status("[ap:REL001]")["data"]
+        assert rel_run["series"] == "[ap:REL001]" and rel_run["state"] == "running"
+        assert "owner_alive" not in rel_run and "owner_process" not in rel_run
+        rel_held = room.relay_status("[ap:REL002]")["data"]
+        assert rel_held["series"] == "[ap:REL002]" and rel_held["state"] == "held"
+        assert "owner_alive" not in rel_held and "owner_process" not in rel_held
     finally:
         store.close()
 
@@ -227,9 +218,9 @@ def test_no_no_chinese_projected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             tx.execute(
                 "INSERT INTO prog_boom_runs("
                 "run_id, program_uuid, program, account_key, is_standing, request_sha256, mode, kind, state, "
-                "config_model, config_effort, config_policy, no_chinese, started_at, updated_at"
+                "config_model, config_effort, config_policy, started_at, updated_at"
                 ") VALUES ('run-nc', ?, ?, 'standing', 1, 'sha-nc', 'summary', 'full', 'ready', "
-                "'m', 'high', 'p', 1, ?, ?)",
+                "'m', 'high', 'p', ?, ?)",
                 (prog_uuid, prog_ap, now, now),
             )
 
@@ -285,21 +276,21 @@ def test_cards_read_prog_cards_only():
             tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:CRD001]', 'full', 'open')")
             tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:CRD002]', NULL, 'open')")
 
-        # prog_cards intentionally stores stale kind='quick' on CRD001 to prove delegation to Room.program_kind.
+        # prog_cards has no kind column (Unit 5 U5-P7): Room.program_cards delegates kind strictly to Room.program_kind.
         with store.write("prog") as tx:
             tx.execute(
-                "INSERT INTO prog_cards(program, kind, purpose_text, updated_at) "
-                "VALUES ('[ap:CRD001]', 'quick', 'Full program card', ?)",
+                "INSERT INTO prog_cards(program, purpose_text, updated_at) "
+                "VALUES ('[ap:CRD001]', 'Full program card', ?)",
                 (now + 3,),
             )
             tx.execute(
-                "INSERT INTO prog_cards(program, kind, purpose_text, updated_at) "
-                "VALUES ('[ap:CRD002]', 'full', 'Null kind card', ?)",
+                "INSERT INTO prog_cards(program, purpose_text, updated_at) "
+                "VALUES ('[ap:CRD002]', 'Null kind card', ?)",
                 (now + 2,),
             )
             tx.execute(
-                "INSERT INTO prog_cards(program, kind, purpose_text, updated_at) "
-                "VALUES ('[ap:CRD003]', 'quick', 'No program row card', ?)",
+                "INSERT INTO prog_cards(program, purpose_text, updated_at) "
+                "VALUES ('[ap:CRD003]', 'No program row card', ?)",
                 (now + 1,),
             )
             tx.execute(
@@ -595,15 +586,20 @@ def test_absent_retained_table_refuses_unknown_coverage_no_has_table(tmp_path: P
 
     # Read-only Store.reader() hydrates desk_rulings directly without Desk(store) ensure() or msg_* queries.
     desk_db = tmp_path / "desk_ro.sqlite3"
-    with Store.open(desk_db) as writer:
+    with Store.open(desk_db, create=True) as writer:
         writer.schema(DESK_SCHEMA_NAME, DESK_SCHEMA)
         with writer.write("desk") as tx:
-            tx.execute("INSERT INTO desk_runs(run_id, state, started_at_ms) VALUES ('dr-1', 'finished', 1000)")
+            tx.execute(
+                "INSERT INTO desk_runs(run_id, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('dr-1', 'ses_desk', 'engine', 'finished', 1, 1.0, 0)"
+            )
             tx.execute(
                 "INSERT INTO desk_rulings("
-                "ruling_id, run_id, item_ref, program_ap, outcome, state, written_at_ms, written_day, "
+                "ruling_id, run_id, item_ref, program_ap, outcome, state, authority_actor, "
+                "written_at_ms, written_day, root_message_id, deliver, legacy_imported, "
                 "updated_seq, updated_at_ms"
-                ") VALUES ('R-1', 'dr-1', 'item-1', '[ap:DSK001]', 'settled', 'active', 2000, '2026-12-14', 1, 2000)"
+                ") VALUES ('R-1', 'dr-1', 'item-1', '[ap:DSK001]', 'settled', 'active', 'desk', "
+                "2000, '2026-12-14', 1, 'recorded', 0, 1, 2000)"
             )
             tx.execute(
                 "INSERT INTO desk_ruling_bodies(ruling_id, title, question, ruling_text) "
