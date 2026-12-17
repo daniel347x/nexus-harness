@@ -450,7 +450,7 @@ class PromisedBatches(PaneCase):
                 status, reply = self.batch_set({key: {}}, kind=kind)
                 assert status == 200, reply
                 assert reply['operation']['status'] == 'confirmed'
-                assert reply['operation']['keys'][key] == {'prior': None, 'result': reply['entries'][key], 'status': 'confirmed'}
+                assert reply['operation']['keys'][key] == {'prior': None, 'result': reply['entries'][to_wire(to_canonical(key))], 'status': 'confirmed'}
 
     def test_a_later_key_validation_failure_refuses_the_whole_batch(self):
         self.seed_batch()
