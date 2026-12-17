@@ -148,23 +148,31 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             "profile": {"env": {}},
         }
 
-    from engine.alloc import schema as alloc_schema
-    from engine.login import schema as login_schema
-    from engine.operations import schema as ops_schema
-    from engine.purge import schema as purge_schema
-    from engine.state import schema as state_schema
-    from engine.supervision import schema as supervision_schema
-    from engine.store import Store
+    import _test_u3_host_fixture
+    from claude_headless import accounts as accounts_mod
 
     host_root = tmp_path / "host-root"
     sock = tmp_path / "host.sock"
-    eng_store = Store.open(tmp_path / "engine.sqlite3", create=True)
-    state_schema.ensure(eng_store)
-    purge_schema.ensure(eng_store)
-    supervision_schema.ensure(eng_store)
-    ops_schema.ensure(eng_store)
-    login_schema.ensure(eng_store)
-    alloc_schema.ensure(eng_store)
+    eng_store = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _test_u3_host_fixture.seed_login_selection(
+        eng_store,
+        label=account["label"],
+        config_dir=account["config_dir"],
+        identity_value=accounts_mod.email_identity("test@example.test"),
+        scope="acct-test/org-test",
+    )
+    f1_cfg = tmp_path / "oc_config.json"
+    f1_cfg.write_text(
+        json.dumps(
+            {
+                "claude_max_seats": 50,
+                "claude_quota_seven_day": 0.97,
+                "max_live_manager_forks": 12,
+                "fork_context_limit": 0.65,
+            }
+        ),
+        encoding="utf-8",
+    )
     monkeypatch.setattr("claude_headless.channels.spawn", _fake_spawn)
     monkeypatch.setattr("claude_headless.accounts.account_environment", lambda env, acct: dict(env))
 
@@ -173,6 +181,22 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         socket_path=sock,
         launch_builder=_custom_builder,
         engine_store=eng_store,
+        auth_reader=lambda _d: {
+            "loggedIn": True,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "email": "test@example.test",
+            "subscriptionType": "max",
+        },
+        bound_usage_reader=lambda _d: {
+            "ok": True,
+            "auth_refused": False,
+            "profile_ok": True,
+            "usage_ok": True,
+            "scope": "acct-test/org-test",
+            "usage": {"five_hour": {"utilization": 10.0}, "seven_day": {"utilization": 20.0}},
+        },
+        f1_config_path=f1_cfg,
     )
     try:
         spawn_sid = str(uuid.uuid4())
@@ -186,7 +210,6 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
                     role="manager",
                     system_prompt="host launch test",
                     workflowy_url="http://127.0.0.1:8766/mcp",
-                    account=dict(account),
                 )
             )
         spawn_env = captured.value.env

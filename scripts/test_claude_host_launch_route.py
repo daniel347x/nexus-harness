@@ -14,7 +14,13 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from claude_headless import host as host_mod, launch
+import _test_u3_host_fixture
+from claude_headless import accounts, host as host_mod, launch
+
+
+@pytest.fixture(autouse=True)
+def _stage_workflowy_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _test_u3_host_fixture.stage_workflowy_config(tmp_path, monkeypatch)
 
 
 def _valid_model() -> str:
@@ -92,8 +98,18 @@ def test_annual_login_refused_by_name(tmp_path: Path) -> None:
             annual_credential=cred,
         )
 
-    with pytest.raises(ValueError, match="annual_login_refused"):
-        asyncio.run(host_mod.subscription_preflight(account=_fake_account(tmp_path), annual_credential=cred))
+    res = accounts.evaluate_admission_result(
+        {
+            "annual": True,
+            "label": "annual-acct",
+            "login": accounts.email_identity("a@example.com"),
+            "login_dir": str(tmp_path / "acct"),
+            "login_scope": "acct-a/org-a",
+        },
+        seven_day_limit=0.97,
+    )
+    assert res["admitted"] is False
+    assert res["code"] == "annual_login_refused"
 
 
 @pytest.mark.parametrize("verified_monthly", [False, True], ids=["stored_oauth", "verified_monthly"])

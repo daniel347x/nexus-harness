@@ -15,29 +15,47 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from claude_headless import channels, host as host_mod
-from engine import identity
-from engine.state import process as proc_mod, schema as state_schema, sessions as session_writers
+import _test_u3_host_fixture
+from claude_headless import accounts, channels, host as host_mod
+from engine.state import process as proc_mod, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
+def _fake_auth_reader(_config_dir: str | None) -> dict:
+    return {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": "test@example.test",
+        "subscriptionType": "max",
+    }
+
+
+def _fake_bound_usage_reader(_config_dir: str | None) -> dict:
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "profile_ok": True,
+        "usage_ok": True,
+        "scope": "acct/org",
+        "usage": {"five_hour": {"utilization": 10.0}, "seven_day": {"utilization": 20.0}},
+    }
+
+
 def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_test_u3_live_resume_f1") -> None:
-    mod = types.ModuleType(name)
-    mod.make_f1 = lambda ctx: {"X1": lambda tx, **kw: None}
-    monkeypatch.setitem(sys.modules, name, mod)
-    cfg = tmp_path / f"{name}.toml"
-    cfg.write_text(
-        'message_key_families = []\n\n'
-        f'[[extension_fillers]]\npiece = "F1"\nfactory = "{name}:make_f1"\ninterfaces = ["X1"]\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    _test_u3_host_fixture.bind_f1_and_f4_ownership(tmp_path, monkeypatch, name=name)
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
-    state_schema.ensure(store)
-    return store
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    cfg_dir = tmp_path / "claude-login"
+    cfg_dir.mkdir(exist_ok=True)
+    _test_u3_host_fixture.seed_login_selection(
+        eng,
+        config_dir=str(cfg_dir),
+        identity_value=accounts.email_identity("test@example.test"),
+    )
+    return eng
 
 
 def test_claude_live_generation_replacement_stops_drains_without_close_request(tmp_path, monkeypatch):
@@ -67,6 +85,8 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
         root=tmp_path / "host",
         socket_path=tmp_path / "host.sock",
         engine_store=eng,
+        auth_reader=_fake_auth_reader,
+        bound_usage_reader=_fake_bound_usage_reader,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
     )
 

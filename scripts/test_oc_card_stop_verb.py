@@ -22,12 +22,16 @@ def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     ensure_mark_schema(store)
+    from engine.alloc import schema as alloc_schema
     from engine.login import schema as login_schema
+    from engine.operations import ensure as operations_ensure
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
+    alloc_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_ensure(store)
     return store
 
 

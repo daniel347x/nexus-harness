@@ -308,6 +308,11 @@ def test_engine_capture_keeper_and_restart_wire_rebuilt_take(tmp_path: Path, mon
 
 def test_the_service_arms_its_capture_before_its_first_pass(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     from engine.keeper import Keeper
+    from engine.state import schema as state_schema
+    from engine.store import Store, default_path
+
+    with Store.open(default_path(), create=True) as _init_store:
+        state_schema.ensure(_init_store)
 
     order: list[Any] = []
     monkeypatch.setattr(

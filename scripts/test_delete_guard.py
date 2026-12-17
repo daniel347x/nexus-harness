@@ -238,7 +238,6 @@ def decisions_store(tmp_path, monkeypatch):
     config = tmp_path / 'backup.json'
     config.write_text(json.dumps(raw), encoding='utf-8')
     catalog = backup_catalog.load_catalog(config, decisions_dir=tmp_path / 'decisions')
-    monkeypatch.setenv(backup_decisions.DECISIONS_DIR_ENV, str(tmp_path / 'decisions'))
     return {'home': home, 'decisions': tmp_path / 'decisions', 'cat': catalog, 'tmp': tmp_path,
             'env': guard.Env(home=str(home), repos=ENV['repos_root'])}
 

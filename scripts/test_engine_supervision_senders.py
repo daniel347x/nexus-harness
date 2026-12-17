@@ -43,9 +43,16 @@ def _write_ownership(
         'unit = "oc-engine-daily.service"\n'
         'acts = ["own_failure", "close"]\n'
     )
+    f4_filler = (
+        '[[extension_fillers]]\n'
+        'piece = "F4"\n'
+        'factory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\n'
+        'store_modules = []\n'
+    )
     roots = ""
     tables = ""
-    for block in (fillers_toml, families_toml):
+    for block in (fillers_toml, f4_filler, families_toml):
         if block.lstrip().startswith("[["):
             tables += block + "\n"
         else:

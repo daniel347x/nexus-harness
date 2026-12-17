@@ -769,6 +769,9 @@ def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_pa
     shutil.copy2(REPO / 'config/native_surface.toml', repo / 'config/native_surface.toml')
     log = tmp_path / 'commands.log'
     stage_host_launcher(repo / 'scripts')
+    (repo / 'scripts/engine').mkdir(exist_ok=True)
+    shutil.copy2(REPO / 'scripts/engine/__init__.py', repo / 'scripts/engine/__init__.py')
+    shutil.copy2(REPO / 'scripts/engine/identity.py', repo / 'scripts/engine/identity.py')
     # Witness the real wrapper at its inert cgroup lookup, without moving a process.
     with (repo / 'scripts/memory_cap_exec.py').open('a', encoding='utf-8') as fixture:
         fixture.write(

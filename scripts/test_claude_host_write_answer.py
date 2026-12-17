@@ -16,9 +16,30 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import _test_u3_host_fixture
-from claude_headless import channels, host as host_mod
+from claude_headless import accounts, channels, host as host_mod
 from engine.state import messages, sessions as session_writers
 from engine.store import Store as EngineStore
+
+
+def _fake_auth_reader(_config_dir: str | None) -> dict:
+    return {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": "test@example.test",
+        "subscriptionType": "max",
+    }
+
+
+def _fake_bound_usage_reader(_config_dir: str | None) -> dict:
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "profile_ok": True,
+        "usage_ok": True,
+        "scope": "acct/org",
+        "usage": {"five_hour": {"utilization": 10.0}, "seven_day": {"utilization": 20.0}},
+    }
 
 
 def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_test_u3_write_f1") -> None:
@@ -26,7 +47,26 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    cfg_dir = tmp_path / "claude-login"
+    cfg_dir.mkdir(exist_ok=True)
+    _test_u3_host_fixture.seed_login_selection(
+        eng,
+        config_dir=str(cfg_dir),
+        identity_value=accounts.email_identity("test@example.test"),
+    )
+    return eng
+
+
+def _make_host(tmp_path: Path, eng: EngineStore, **kw) -> host_mod.Host:
+    return host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        auth_reader=_fake_auth_reader,
+        bound_usage_reader=_fake_bound_usage_reader,
+        **kw,
+    )
 
 
 def _seed_passing(
@@ -112,10 +152,9 @@ def test_written_only_when_every_frame_byte_is_in_the_pipe(tmp_path, monkeypatch
         "        f.flush()\n",
         encoding="utf-8",
     )
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
     )
 
@@ -166,10 +205,9 @@ def test_written_only_when_every_frame_byte_is_in_the_pipe(tmp_path, monkeypatch
 def test_engine_gone_mid_frame_answered_stdin_ended_mid_frame(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_mid_frame")
     eng = _open_engine(tmp_path)
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
     )
 
@@ -228,10 +266,9 @@ def test_engine_gone_mid_frame_answered_stdin_ended_mid_frame(tmp_path, monkeypa
 def test_refused_when_row_not_marked_by_witness(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_not_marked")
     eng = _open_engine(tmp_path)
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
     )
 
@@ -275,10 +312,9 @@ def test_refused_when_row_not_marked_by_witness(tmp_path, monkeypatch):
 def test_no_receipt_kept(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_no_receipt")
     eng = _open_engine(tmp_path)
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
     )
 
@@ -345,10 +381,9 @@ def test_i12_delivery_queue_writes_priority_later_without_turn_or_card_check(tmp
         "        f.flush()\n",
         encoding="utf-8",
     )
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
     )
 
@@ -405,10 +440,9 @@ def test_i12_delivery_steer_omits_priority_and_never_writes_now(tmp_path, monkey
         "        f.flush()\n",
         encoding="utf-8",
     )
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
     )
 
@@ -455,10 +489,9 @@ def test_i12_delivery_steer_omits_priority_and_never_writes_now(tmp_path, monkey
 def test_i12_missing_or_invalid_delivery_refused_before_write(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_deliv_bad")
     eng = _open_engine(tmp_path)
-    h = host_mod.Host(
-        root=tmp_path / "host",
-        socket_path=tmp_path / "host.sock",
-        engine_store=eng,
+    h = _make_host(
+        tmp_path,
+        eng,
         launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
     )
 

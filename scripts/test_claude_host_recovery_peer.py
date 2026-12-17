@@ -19,15 +19,44 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import _test_u3_host_fixture
-from claude_headless import antigravity, channels, client as client_mod, host as host_mod
+from claude_headless import accounts, antigravity, channels, client as client_mod, host as host_mod
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
 from engine.state import messages, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
+def _fake_auth_reader(_config_dir: str | None) -> dict:
+    return {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": "test@example.test",
+        "subscriptionType": "max",
+    }
+
+
+def _fake_bound_usage_reader(_config_dir: str | None) -> dict:
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "profile_ok": True,
+        "usage_ok": True,
+        "scope": "acct/org",
+        "usage": {"five_hour": {"utilization": 10.0}, "seven_day": {"utilization": 20.0}},
+    }
+
+
 def _open_engine(tmp_path: Path) -> EngineStore:
-    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    cfg_dir = tmp_path / "claude-login"
+    cfg_dir.mkdir(exist_ok=True)
+    _test_u3_host_fixture.seed_login_selection(
+        eng,
+        config_dir=str(cfg_dir),
+        identity_value=accounts.email_identity("test@example.test"),
+    )
+    return eng
 
 
 def _fake_claude_script(tmp_path: Path, *, applied_model: str = "claude-opus-4-6") -> Path:
@@ -231,6 +260,8 @@ def test_recovery_resume_attests_peer_and_passes_attested_peer(tmp_path: Path, m
             root=tmp_path / "host",
             socket_path=sock_path,
             engine_store=eng,
+            auth_reader=_fake_auth_reader,
+            bound_usage_reader=_fake_bound_usage_reader,
             launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
         )
 
@@ -328,6 +359,8 @@ def test_unattested_recovery_refused_before_store_or_spawn(tmp_path: Path, monke
             root=tmp_path / "host",
             socket_path=sock_path,
             engine_store=eng,
+            auth_reader=_fake_auth_reader,
+            bound_usage_reader=_fake_bound_usage_reader,
             launch_builder=claude_builder,
             agy_launch_builder=neon_builder,
             agy_scope_spawner=_plain_scope_spawner,
@@ -438,6 +471,8 @@ def test_ordinary_resume_passes_no_attested_peer(tmp_path: Path, monkeypatch: py
             root=tmp_path / "host",
             socket_path=sock_path,
             engine_store=eng,
+            auth_reader=_fake_auth_reader,
+            bound_usage_reader=_fake_bound_usage_reader,
             launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
         )
 
