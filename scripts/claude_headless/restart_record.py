@@ -480,7 +480,7 @@ def _read_drained_streams_ro(root: str | os.PathLike[str], operation_id: str) ->
 #   id=opc@mark_drained,
 #   slice_labels=opc-host-core,opc-host-store,
 #   kind=ast,
-#   comment=Record exiting host drain completion on its own restart_operations row matched by operation_id and whole old_host witness in one plain inline host.sqlite3 transaction in restart_record.py taking no restart.lock; populates restart_drained_streams only for streams whose framing this host knew, and logs any SQLite error leaving old_host_drained=0.,
+#   comment=Record exiting host drain completion on its own restart_operations row matched by operation_id and whole old_host witness in one plain inline host.sqlite3 transaction in restart_record.py taking no restart.lock; populates restart_drained_streams only for streams whose framing this host knew, and logs both a SQLite error and a row that does not match, leaving old_host_drained=0.,
 # ]
 def mark_drained(
     host_store: Store,
@@ -522,6 +522,12 @@ def mark_drained(
                 (ts, operation_id, pid, pid_start, boot_id),
             )
             if cur.rowcount != 1:
+                logger.error(
+                    "mark_drained matched %d rows for operation %s with old host pid %s; old_host_drained remains 0",
+                    cur.rowcount,
+                    operation_id,
+                    pid,
+                )
                 return False
             for sid, gen in streams:
                 db.execute(
@@ -538,6 +544,48 @@ def mark_drained(
             exc,
         )
         return False
+
+
+# @beacon[
+#   id=opc@stopping_operation_for,
+#   slice_labels=opc-host-core,opc-claude-restart,
+#   kind=ast,
+#   comment=Find the restart operation that is stopping this host: the one restart_operations row in phase stopping_old whose whole old_host witness is this host's. An exiting host learns only SIGTERM, never the driver's operation id, and its own start operation names the host before it as old_host; returns None on no row, several rows or a SQLite error.,
+# ]
+def stopping_operation_for(
+    host_store: Store,
+    old_host_witness: Mapping[str, Any] | None,
+) -> str | None:
+    """Return the ``operation_id`` of the one ``stopping_old`` row naming this host as its old host, else ``None``."""
+    if not isinstance(old_host_witness, Mapping):
+        return None
+    pid = old_host_witness.get("pid")
+    pid_start = old_host_witness.get("pid_start")
+    boot_id = old_host_witness.get("boot_id")
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or not isinstance(pid_start, int)
+        or not isinstance(boot_id, str)
+    ):
+        return None
+    try:
+        rows = host_store.db.execute(
+            """SELECT operation_id FROM restart_operations
+               WHERE phase = 'stopping_old'
+                 AND old_host_pid = ?
+                 AND old_host_pid_start = ?
+                 AND old_host_boot_id = ?""",
+            (pid, pid_start, boot_id),
+        ).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        logger.error("stopping_operation_for failed (%s: %s)", type(exc).__name__, exc)
+        return None
+    if len(rows) != 1:
+        if rows:
+            logger.error("stopping_operation_for: %d stopping_old rows name host pid %s; none chosen", len(rows), pid)
+        return None
+    return str(rows[0][0])
 
 
 def record_successor_witness(

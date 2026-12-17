@@ -1102,3 +1102,52 @@ def test_exit_awaits_running_neon_hook_threads(tmp_path):
     finally:
         h.close_stores()
         eng.close()
+
+
+def test_drain_marks_the_operation_stopping_this_host_not_its_start_operation(tmp_path):
+    """Two warm restarts in a row, as they really run: the row that STARTED this host names the previous
+    host as old_host; the row stopping it is another operation whose id it never receives (SIGTERM only)."""
+    eng = _open_engine(tmp_path)
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        operation_id="op-started-me",
+    )
+    own_w = h.own_witness
+    previous_w = {"pid": own_w["pid"] + 1, "pid_start": own_w["pid_start"] + 1, "boot_id": own_w["boot_id"]}
+    _seed_restart_op(h.store, operation_id="op-started-me", old_witness=previous_w, phase="completed")
+    _seed_restart_op(h.store, operation_id="op-stopping-me", old_witness=own_w)
+
+    async def scenario():
+        h.begin_shutdown(exit_process=False)
+        assert h.shutdown_task is not None
+        return await asyncio.wait_for(h.shutdown_task, timeout=2.0)
+
+    try:
+        drain_res = asyncio.run(scenario())
+        assert drain_res["marked"] is True
+        assert drain_res["operation_id"] == "op-stopping-me"
+        rows = dict(h.store.db.execute("SELECT operation_id, old_host_drained FROM restart_operations").fetchall())
+        assert rows == {"op-started-me": 0, "op-stopping-me": 1}
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_stopping_operation_for_refuses_missing_and_ambiguous_rows(tmp_path):
+    eng = _open_engine(tmp_path)
+    h = host_mod.Host(root=tmp_path / "host", socket_path=tmp_path / "host.sock", engine_store=eng)
+    try:
+        own_w = h.own_witness
+        assert restart_record.stopping_operation_for(h.store, own_w) is None
+        assert restart_record.stopping_operation_for(h.store, None) is None
+        _seed_restart_op(h.store, operation_id="op-done", old_witness=own_w, phase="old_stopped")
+        assert restart_record.stopping_operation_for(h.store, own_w) is None
+        _seed_restart_op(h.store, operation_id="op-a", old_witness=own_w)
+        assert restart_record.stopping_operation_for(h.store, own_w) == "op-a"
+        _seed_restart_op(h.store, operation_id="op-b", old_witness=own_w)
+        assert restart_record.stopping_operation_for(h.store, own_w) is None
+    finally:
+        h.close_stores()
+        eng.close()

@@ -349,7 +349,7 @@ def validate_protected_readback(
     return ProtectedReadbackResult(True, canonical_applied, None, None, clear_model=False)
 
 
-from .restart_record import mark_drained
+from .restart_record import mark_drained, stopping_operation_for
 
 
 class NativeSession:
@@ -3429,7 +3429,7 @@ class Host:
     #   id=opc@Host.drain_and_exit,
     #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
     #   kind=ast,
-    #   comment=Wait without time bound for every started Claude and Neon stdin frame to enter its kernel pipe (or its peer to exit) and for every running Neon hook thread to finish, close the listener, and record mark_drained naming strictly streams whose framing this host knew.,
+    #   comment=Wait without time bound for every started Claude and Neon stdin frame to enter its kernel pipe (or its peer to exit) and for every running Neon hook thread to finish, close the listener, and record mark_drained on the operation that is stopping this host (stopping_operation_for; its own start operation only as a fallback) naming strictly streams whose framing this host knew.,
     # ]
     async def drain_and_exit(self, *, exit_process: bool = True) -> dict[str, Any]:
         """Finish every started frame and Neon hook thread with NO time bound, then call mark_drained."""
@@ -3475,17 +3475,22 @@ class Host:
             self.server.close()
 
         marked = False
+        drained_operation: str | None = None
         if not unfinished:
+            # The driver stopping this host recorded its own operation row (phase stopping_old, this host as
+            # old_host) and sent only SIGTERM; self.start_operation is the row that STARTED this host, whose
+            # old_host is the previous host, so marking it never matches.
+            drained_operation = stopping_operation_for(self.store, self.own_witness) or self.start_operation
             marked = mark_drained(
                 self.store,
-                self.start_operation,
+                drained_operation,
                 old_host_witness=self.own_witness,
                 streams=known_streams,
             )
         else:
             logger.error("drain_and_exit: unfinished writers %s; old_host_drained remains 0", unfinished)
 
-        result = {"marked": marked, "streams": known_streams, "unfinished": unfinished}
+        result = {"marked": marked, "operation_id": drained_operation, "streams": known_streams, "unfinished": unfinished}
         if exit_process:
             os._exit(0)
         return result
