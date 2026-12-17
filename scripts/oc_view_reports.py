@@ -287,31 +287,96 @@ async def fetch_accounts(requests, *, program=None):
     return await read_accounts(deduped, program=program)
 
 
+_OPENCODE_INFO_COMPAT_FIELDS = (
+    "tokens",
+    "model",
+    "cost",
+    "agent",
+    "error",
+    "origin",
+    "command",
+    "output",
+    "summary",
+    "payload",
+    "metadata",
+)
+
+
 def _opencode_messages_for_view(raw_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Project opencode_records.read_conversation messages into the shared view-message shape."""
+    """Project opencode_records.read_conversation messages into the shared view-message shape without data loss."""
     out: list[dict[str, Any]] = []
     for item in raw_messages:
         if not isinstance(item, dict):
             continue
-        if "info" in item and isinstance(item["info"], dict):
-            out.append(item)
+        projected = dict(item)
+        info = item.get("info") if isinstance(item.get("info"), dict) else None
+        if info is not None:
+            msg_kind = projected.get("type") or projected.get("role") or info.get("type") or info.get("role") or ""
+            info_role = projected.get("role") or info.get("role") or msg_kind
+            time_obj = (
+                projected.get("time")
+                if isinstance(projected.get("time"), dict)
+                else (info.get("time") if isinstance(info.get("time"), dict) else {})
+            )
+            if ("id" not in projected or projected["id"] is None) and info.get("id") is not None:
+                projected["id"] = info["id"]
+            if not projected.get("type"):
+                projected["type"] = msg_kind
+            if not projected.get("role"):
+                projected["role"] = info_role
+            if not isinstance(projected.get("time"), dict):
+                projected["time"] = time_obj
+            if "finish" not in projected:
+                projected["finish"] = info.get("finish")
+            if isinstance(projected.get("parts"), list):
+                parts = projected["parts"]
+            elif isinstance(projected.get("content"), list):
+                parts = list(projected["content"])
+                projected["parts"] = parts
+            else:
+                parts = []
+                projected["parts"] = parts
+            if msg_kind == "assistant" and "content" not in projected and isinstance(parts, list):
+                projected["content"] = list(parts)
+            if msg_kind != "assistant" and "text" not in projected and isinstance(parts, list):
+                part_texts = [
+                    p["text"]
+                    for p in parts
+                    if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"]
+                ]
+                if part_texts:
+                    projected["text"] = "\n".join(part_texts)
+            for field in _OPENCODE_INFO_COMPAT_FIELDS:
+                if field not in projected and field in info:
+                    projected[field] = info[field]
+            out.append(projected)
             continue
-        role = item.get("role") or item.get("type") or ""
+
+        msg_kind = item.get("type") or item.get("role") or ""
+        info_role = item.get("role") or item.get("type") or ""
         time_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
-        parts = item.get("parts") if isinstance(item.get("parts"), list) else []
-        out.append({
-            "info": {
-                "id": item.get("id"),
-                "role": role,
-                "time": time_obj,
-                "finish": item.get("finish"),
-            },
-            "parts": parts,
-            "type": role,
-            "role": role,
+        if isinstance(item.get("parts"), list):
+            parts = item["parts"]
+        elif isinstance(item.get("content"), list):
+            parts = list(item["content"])
+        else:
+            parts = []
+        projected["info"] = {
+            "id": item.get("id"),
+            "role": info_role,
             "time": time_obj,
             "finish": item.get("finish"),
-        })
+        }
+        if not isinstance(projected.get("parts"), list):
+            projected["parts"] = parts
+        if not projected.get("type"):
+            projected["type"] = msg_kind
+        if not projected.get("role"):
+            projected["role"] = info_role
+        if not isinstance(projected.get("time"), dict):
+            projected["time"] = time_obj
+        projected.setdefault("finish", item.get("finish"))
+        out.append(projected)
     return out
 
 
