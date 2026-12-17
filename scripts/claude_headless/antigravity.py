@@ -3499,8 +3499,9 @@ class Runtime:
     # ]
     async def dispatch(self, *, operation: str, attested_peer: str | None = None, **params: Any) -> Any:
         """Route Neon IPC operations strictly to surviving handlers; cut operations answer unknown_method."""
-        from .host import SendBusy
+        from .host import SendBusy, ipc_params_fit, ipc_session_target
 
+        verb = f"antigravity({operation})"
         if operation == "_hook":
             return await self._handle_hook(**params)
         if operation in ("launch", "fork", "resume", "load"):
@@ -3518,8 +3519,10 @@ class Runtime:
                     f"IPC antigravity({operation}) forbids parameters: {', '.join(bad_attach)}",
                 )
         if operation == "launch":
+            ipc_params_fit(type(self).launch, verb, params, attested_peer=attested_peer)
             return await self.launch(**params, attested_peer=attested_peer)
         if operation == "fork":
+            ipc_params_fit(type(self).fork, verb, params)
             return await self.fork(**params)
         if operation == "resume":
             return await self.resume(**params, attested_peer=attested_peer)
@@ -3528,12 +3531,11 @@ class Runtime:
                 raise SendBusy("invalid_argument", "recovery=True is admitted only on operation='resume'")
             return await self.load(**params)
         if operation == "send":
-            values = dict(params)
-            exec_id = values.pop("execution_id")
-            gen = values.pop("generation")
+            exec_id, gen, values = ipc_session_target(verb, params)
             sess = self._require_session(exec_id, gen)
             return await sess.send(generation=gen, **values)
         if operation == "close":
+            ipc_params_fit(type(self).close, verb, params)
             return await self.close(**params)
         if operation == "drain":
             return await self.drain(**params)

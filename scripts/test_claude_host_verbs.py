@@ -203,7 +203,7 @@ def test_interrupt_all_requires_attested_tripwire(tmp_path: Path, monkeypatch: p
         assert exc_info.value.code == "caller_refused"
 
         # 2. Unexpected authority string is rejected (zero authority parameter exists).
-        with pytest.raises(TypeError):
+        with pytest.raises(host_mod.SendBusy, match="unexpected keyword argument 'authority'"):
             asyncio.run(
                 h.dispatch(
                     {"method": "interrupt_all", "params": {"reason": "trip", "authority": "manual"}},

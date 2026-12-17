@@ -806,7 +806,14 @@ def test_app_style_launch_without_cwd_or_prompt_gets_the_manager_launch_spec(
     store, room = _open_store(tmp_path)
     try:
         _seed_primary(store, sid="cc-prim-417", seat_number=417, engine="claude", holds_seat=1, closed=False)
-        host = _RealStartFakeHost(store, tmp_path, oc_cfg)
+        from host_contract import ContractHost
+
+        fake = _RealStartFakeHost(store, tmp_path, oc_cfg)
+        # Every host call first passes the REAL Host.dispatch parameter checks, then the fake commits the row.
+        host = ContractHost(replies={
+            "launch": lambda p: fake.call("launch", **p),
+            "antigravity:launch": lambda p: fake.call("antigravity", operation="launch", **p),
+        })
         oc_calls: list[dict[str, Any]] = []
 
         def fake_oc_create(**kw: Any) -> dict[str, Any]:
@@ -820,13 +827,13 @@ def test_app_style_launch_without_cwd_or_prompt_gets_the_manager_launch_spec(
 
         oc_seat.launch_manager_sub_session(engine="claude", m1_key="app:new-manager:spec-cc",
                                            model="anthropic/claude-opus-5-5", variant="xhigh", **app_style)
-        launch = host.calls[-1][1]
+        launch = fake.calls[-1][1]
         assert launch["cwd"] == manager_mod.MANAGER_CWD
         assert launch["system_prompt"] == manager_mod.compose_manager_prompt()["text"]
 
         oc_seat.launch_manager_sub_session(engine="antigravity", m1_key="app:new-manager:spec-agy",
                                            model="antigravity/gemini-4-neon", variant="high", **app_style)
-        agy = host.calls[-1][1]
+        agy = fake.calls[-1][1]
         assert agy["system_prompt"] == manager_mod.compose_agy_manager_prompt()["text"]
         assert agy["system_prompt"].strip()
 

@@ -5033,7 +5033,7 @@ def cmd_close(
 #   id=oc-seat@cmd_cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Interrupt an active session turn on the engine recorded in Room.session(S)['engine'] (oc_client.oc_interrupt or host interrupt); prints --note and records nothing.,
+#   comment=Interrupt an active session turn on the engine recorded in Room.session(S)['engine'] (oc_client.oc_interrupt, or the Claude host's interrupt control with execution_id and the recorded generation; Neon has no interrupt operation and refuses not_offered); prints --note and records nothing.,
 # ]
 def cmd_cancel(
     a: argparse.Namespace,
@@ -5049,10 +5049,10 @@ def cmd_cancel(
         engine = sess["engine"]
         if engine == "opencode":
             oc_client.oc_interrupt(a.sid)
-        elif engine in ("claude", "antigravity"):
+        elif engine == "claude":
             conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("interrupt", session=a.sid, engine=engine)
-        else:
+            conn.call("interrupt", execution_id=a.sid, generation=sess["generation"])
+        else:  # the Neon host has no interrupt operation
             raise oc_backend.SeatError(
                 f"❌ not_offered: interrupt not offered for engine {engine!r}",
                 oc_backend.EXIT_ERROR,

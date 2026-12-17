@@ -3399,11 +3399,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise ReaderError(400, "schema", "OpenCode effort is part of its model choice")
                     transport = getattr(self.server, "opencode_json", opencode_json)
                     result = transport("POST", "/api/session/" + quote(sid, safe="") + "/interrupt")
+                elif row["engine"] == "antigravity":
+                    raise ReaderError(409, "not_offered", "the Neon host has no " + operation + " operation")
                 else:
                     import oc_backend
-                    host = oc_backend.connect(require_seats=False, wait=False)
+                    host = getattr(self.server, "host", None) or oc_backend.connect(require_seats=False, wait=False)
                     fields = {"effort": args["effort"]} if operation == "apply_effort" else {}
-                    result = host.call(operation, session=sid, generation=generation, **fields)
+                    result = host.call(operation, execution_id=sid, generation=generation, **fields)
             else:
                 raise ReaderError(400, "schema", "unknown control operation")
             return self._json(200, {"schemaVersion": 1, "result": result})

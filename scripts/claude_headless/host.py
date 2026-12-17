@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import fcntl
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -96,6 +97,30 @@ IMPLEMENTED_VERBS: tuple[str, ...] = (
     "send",
     "use_account",
 )
+
+
+def ipc_params_fit(target: Any, verb: str, params: Mapping[str, Any], **extra: Any) -> None:
+    """Refuse an IPC call whose parameters ``target`` (an unbound method) cannot take, naming the
+    mismatch, instead of the TypeError a ``**params`` call would raise and the envelope would hide."""
+    signature = inspect.signature(target)
+    try:
+        signature.bind(None, **params, **extra)
+    except TypeError as exc:
+        accepted = ", ".join(name for name, p in signature.parameters.items()
+                             if name != "self" and p.kind is not inspect.Parameter.VAR_KEYWORD)
+        raise SendBusy("invalid_argument", f"{verb}: {exc}; it accepts: {accepted}") from None
+
+
+def ipc_session_target(verb: str, params: Mapping[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
+    """Split a session verb's ``execution_id`` and ``generation`` from its fields, naming any that is missing."""
+    missing = [key for key in ("execution_id", "generation") if key not in params]
+    if missing:
+        raise SendBusy(
+            "invalid_argument",
+            f"{verb} requires {' and '.join(missing)}; got: {', '.join(sorted(params)) or 'nothing'}",
+        )
+    values = dict(params)
+    return values.pop("execution_id"), values.pop("generation"), values
 
 
 class SendBusy(RuntimeError):
@@ -3249,10 +3274,13 @@ class Host:
         if method == "health":
             return self.health()
         if method == "use_account":
+            ipc_params_fit(type(self).use_account, method, params, peer_sock=peer_sock)
             return self.use_account(peer_sock=peer_sock, **params)
         if method == "account_status":
+            ipc_params_fit(type(self).account_status, method, params)
             return self.account_status(**params)
         if method == "interrupt_all":
+            ipc_params_fit(type(self).interrupt_all, method, params, peer_sock=peer_sock)
             return await self.interrupt_all(peer_sock=peer_sock, **params)
         if method == "antigravity":
             if "attested_peer" in params:
@@ -3267,6 +3295,7 @@ class Host:
                     "invalid_argument",
                     f"IPC launch forbids parameters: {', '.join(sorted(forbidden))}",
                 )
+            ipc_params_fit(type(self).launch, method, params, attested_peer=attested_peer)
             return await self.launch(**params, attested_peer=attested_peer)
         if method == "fork":
             forbidden = {"auto_initialize", "attested_peer", "preflight", "account"} & set(params.keys())
@@ -3275,6 +3304,7 @@ class Host:
                     "invalid_argument",
                     f"IPC fork forbids parameters: {', '.join(sorted(forbidden))}",
                 )
+            ipc_params_fit(type(self).fork, method, params)
             return await self.fork(**params)
         if method == "resume":
             forbidden = {"auto_initialize", "attested_peer", "cwd", "system_prompt", "preflight", "account"} & set(
@@ -3285,19 +3315,18 @@ class Host:
                     "invalid_argument",
                     f"IPC resume forbids parameters: {', '.join(sorted(forbidden))}",
                 )
+            ipc_params_fit(type(self).resume, method, params, attested_peer=attested_peer)
             return await self.resume(**params, attested_peer=attested_peer)
         if method == "send":
-            values = dict(params)
-            exec_id = values.pop("execution_id")
-            gen = values.pop("generation")
+            exec_id, gen, values = ipc_session_target(method, params)
+            ipc_params_fit(NativeSession.send, method, values, generation=gen)
             sess = self._require_session(exec_id, gen)
             return await sess.send(generation=gen, **values)
         if method == "close_session":
+            ipc_params_fit(type(self).stop_session, method, params)
             return await self.stop_session(**params)
         if method in CONTROL_VERBS:
-            values = dict(params)
-            exec_id = values.pop("execution_id")
-            gen = values.pop("generation")
+            exec_id, gen, values = ipc_session_target(method, params)
             sess = self._require_session(exec_id, gen)
             return await sess.run_control(method, values)
         raise coded(ValueError(f"unknown method: {method}"), UNKNOWN_METHOD)

@@ -435,8 +435,9 @@ def test_narrow_d3_resume_refuses_caller_cwd_system_prompt_and_missing_snapshot_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _bind_fillers(tmp_path, monkeypatch, name="_f1_d3_narrow")
-    # Zero effort defaults on Host.launch and Runtime.launch!
-    assert inspect.signature(host_mod.Host.launch).parameters["effort"].default is inspect.Parameter.empty
+    # Zero effort defaults on Host.launch and Runtime.launch! Host.launch takes None only to name a missing
+    # effort as an invalid_argument refusal (instead of a TypeError the wire envelope hid); it never fills one.
+    assert inspect.signature(host_mod.Host.launch).parameters["effort"].default is None
     assert inspect.signature(antigravity.Runtime.launch).parameters["effort"].default is inspect.Parameter.empty
     assert "cwd" not in inspect.signature(host_mod.Host.resume).parameters
     assert "system_prompt" not in inspect.signature(host_mod.Host.resume).parameters

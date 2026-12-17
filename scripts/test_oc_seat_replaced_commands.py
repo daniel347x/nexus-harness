@@ -379,7 +379,8 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             room=room,
             host=host,
         ) == 0
-        assert host.calls == [("interrupt", {"session": "ses_actually_claude", "engine": "claude"})]
+        # The host's interrupt control takes execution_id and the recorded generation (Host.dispatch).
+        assert host.calls == [("interrupt", {"execution_id": "ses_actually_claude", "generation": 3})]
 
         # Close sets close_requested_at via I-8 and stops the engine from Room.session(S)['engine']
         interrupted.clear()
