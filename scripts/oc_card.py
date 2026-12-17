@@ -455,7 +455,13 @@ def parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="oc.sh card",
-        description="Write or read a program's card prose and typed Owed items.",
+        description=(
+            "Write or read a program's card prose and typed Owed items. "
+            "With no program handle, `oc.sh card` is instead every session's covering stop: "
+            "oc.sh card (--done | --partial | --failed | --halted | --waiting [--until T] | --handoff) "
+            "--covers M-<n> [--note …] [--close]; it marks your inputs through M-<n> handled, so they are "
+            "never carried to your successor (`oc.sh card --covers M-1 --help` shows its options)."
+        ),
     )
     p.add_argument("program", help='bracketed program handle, e.g. "[ap:Y3DWY2]"')
     part = p.add_mutually_exclusive_group()
