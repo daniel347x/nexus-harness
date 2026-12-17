@@ -365,7 +365,7 @@ def _extract_claude_windows(data: Mapping[str, Any]) -> tuple[list[dict[str, Any
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Direct stateless F1 Claude usage read for one enrolled account entry: verifies engine auth via claude_headless.accounts.auth_status + validate_engine_auth, reads bound /api/oauth/profile + /api/oauth/usage once on exact same token bytes, verifies email identity and enrolled billing scope, and parses metrics and extra_usage with zero caches, renewals, or fallback paths.,
+#   comment=Direct stateless F1 Claude usage read for one enrolled account entry: verifies engine auth via claude_headless.accounts.auth_status + validate_engine_auth, reads bound /api/oauth/profile + /api/oauth/usage on exact same token bytes through accounts.read_bound_usage_and_profile (its shared 60 s memo per exact token is the only cache: at most one live read per login per minute, whoever asks), verifies email identity and enrolled billing scope, and parses metrics and extra_usage with zero renewals or fallback paths.,
 # ]
 def claude_usage(
     entry: Mapping[str, Any],

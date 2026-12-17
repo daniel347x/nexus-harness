@@ -324,6 +324,10 @@ def _http_get_json(url: str, headers: Mapping[str, str]) -> tuple[int, Any]:
         return status, None
 
 
+# The genuine network reader: only reads through it are memoized (a test that swaps it reads live).
+_REAL_HTTP_GET_JSON = _http_get_json
+
+
 def _oauth_headers(token: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {token}",
@@ -371,18 +375,88 @@ def read_provider_profile(
     }
 
 
+BOUND_READ_MEMO_SECONDS = 60.0
+
+
+def _bound_read_memo_path(token: str) -> Path:
+    """One memo file per exact stored token (and endpoint pair), under the user's own state folder."""
+    key = hashlib.sha256(f"{CLAUDE_PROFILE_URL}\n{CLAUDE_USAGE_URL}\n{token}".encode("utf-8")).hexdigest()[:40]
+    return Path.home() / ".local/state/opencode-companion/claude-usage-memo" / f"{key}.json"
+
+
+@contextlib.contextmanager
+def _bound_read_memo_lock(path: Path):
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _bound_read_memo_get(path: Path, now: float) -> dict[str, Any] | None:
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        read_at = float(stored["read_at"])
+        result = stored["result"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(result, dict) or not (0 <= now - read_at < BOUND_READ_MEMO_SECONDS):
+        return None
+    return {**result, "memo_age_seconds": round(now - read_at, 1)}
+
+
+def _bound_read_memo_put(path: Path, result: Mapping[str, Any], read_at: float) -> None:
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"read_at": read_at, "result": dict(result)}, fh)
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 # @beacon[
 #   id=opc@read_bound_usage_and_profile,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read a login folder's stored OAuth token ONCE into memory and send those exact same bytes to both GET /api/oauth/profile and GET /api/oauth/usage without caching, renewal, or token retention (Design §3.7 item 2).,
+#   comment=The one live Claude quota read: a login folder's stored OAuth token read ONCE into memory and the exact same bytes sent to GET /api/oauth/profile and GET /api/oauth/usage (Design §3.7 item 2), no renewal or token retention. Every caller (oc.sh usage and so the App and the sampler, the usage-db build, the login watch, the start/fork preflight) shares one 60 s memo of that bound answer per exact token, stamped memo_age_seconds, held under a lock so concurrent callers wait and reuse it; a 429 or other failure is memoized too, so Anthropic sees at most one read per login per minute (C7 fix-forward: per-caller live reads drew HTTP 429). An injected fetch or swapped network reader (tests) reads live, unmemoized.,
 # ]
 def read_bound_usage_and_profile(
     config_dir: str | None,
     *,
     fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Read stored token once into memory and fetch BOTH `/api/oauth/profile` and `/api/oauth/usage` with it."""
+    """Read stored token once into memory and fetch BOTH `/api/oauth/profile` and `/api/oauth/usage` with it,
+    shared through a 60 s memo per exact token on the real network path."""
+    if fetch is None and _http_get_json is _REAL_HTTP_GET_JSON:
+        try:
+            tok = read_stored_token(config_dir)
+        except (OSError, ValueError):
+            return _read_bound_usage_and_profile_live(config_dir, fetch=None)
+        memo = _bound_read_memo_path(tok)
+        with _bound_read_memo_lock(memo):
+            now = time.time()
+            remembered = _bound_read_memo_get(memo, now)
+            if remembered is not None:
+                return remembered
+            result = _read_bound_usage_and_profile_live(config_dir, fetch=None)
+            _bound_read_memo_put(memo, result, now)
+            return {**result, "memo_age_seconds": 0.0}
+    return _read_bound_usage_and_profile_live(config_dir, fetch=fetch)
+
+
+def _read_bound_usage_and_profile_live(
+    config_dir: str | None,
+    *,
+    fetch: Callable[[str, Mapping[str, str]], tuple[int, Any]] | None = None,
+) -> dict[str, Any]:
+    """One live bound read: stored token once into memory, BOTH `/api/oauth/profile` and `/api/oauth/usage`."""
     getter = _http_get_json if fetch is None else fetch
     try:
         tok = read_stored_token(config_dir)
