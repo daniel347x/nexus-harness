@@ -1479,7 +1479,7 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
                 sess2 = rh2.await_initialized(m2_sid)
                 assert sess2.ready is True
                 row2 = eng2.read("SELECT role, login, login_dir, login_scope FROM sessions WHERE id = ?", (m2_sid,))[0]
-                assert row2["role"] == "Manager"
+                assert row2["role"] == "manager"
                 assert row2["login"] == ID_A and row2["login_dir"] == str(login_a_dir) and row2["login_scope"] == SCOPE_A
                 assert json.loads(rec_file.read_text(encoding="utf-8"))["claude_config_dir"] == str(login_a_dir)
                 rh2.stop_and_drain(m2_sid, 1)

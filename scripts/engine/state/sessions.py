@@ -748,9 +748,7 @@ def start(
                 "not_holder",
                 f"caller {caller_row['id']!r} does not hold {require_seat!r}",
             )
-        # The Claude host records a launched Manager's role as "Manager" (the App's host vocabulary);
-        # carried rows say "manager". Both are a Manager (as in fillers.py and accounts.py).
-        if role == "manager_fork" and caller_row["role"] not in ("manager", "Manager", "manager_sub"):
+        if role == "manager_fork" and caller_row["role"] not in ("manager", "manager_sub"):
             raise StateRefused(
                 "not_a_forking_role",
                 f"manager_fork requires caller role 'manager' or 'manager_sub', got {caller_row['role']!r}",

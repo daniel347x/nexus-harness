@@ -5128,10 +5128,15 @@ def cmd_info(
                 if msgs:
                     tail_text = oc_client.msg_text(msgs[0])[-tail_n:]
             else:
-                conn = host if host is not None else oc_backend.connect(require_seats=False, wait=False)
-                out = conn.call("last_output", session=a.sid, engine=engine)
-                if isinstance(out, dict) and isinstance(out.get("text"), str):
-                    tail_text = out["text"][-tail_n:]
+                # The host has no output method: read the conversation the way oc.sh peek does.
+                from oc_claude_view import conversation
+                read = conversation(a.sid, room=target_room)
+                for m in reversed(read.get("messages") or []):
+                    if oc_client.msg_type(m) == "assistant":
+                        text = oc_client.msg_text(m)
+                        if text:
+                            tail_text = text[-tail_n:]
+                            break
         if getattr(a, "json", False):
             payload = dict(view)
             if tail_text is not None:

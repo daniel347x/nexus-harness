@@ -1748,7 +1748,8 @@ class Host:
                 "program": program,
                 "socket": socket_handle,
                 "parent": parent,
-                "role": role,
+                # The host launches a Manager under its launch-config key "Manager"; the engine row is always "manager".
+                "role": "manager" if role == "Manager" else role,
                 "model": None,
                 "requested_model": canonical_model,
                 "requested_ladder": requested_ladder,
@@ -2209,7 +2210,8 @@ class Host:
                 "program": program,
                 "socket": socket_handle,
                 "parent": parent,
-                "role": role,
+                # The host launches a Manager under its launch-config key "Manager"; the engine row is always "manager".
+                "role": "manager" if role == "Manager" else role,
                 "model": None,
                 "requested_model": canonical_model,
                 "requested_ladder": requested_ladder,

@@ -181,7 +181,13 @@ def test_info_resume_cancel_read_the_rows_engine(monkeypatch, capsys):
         oc_interrupts: list[str] = []
         monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: oc_interrupts.append(sid))
 
-        # info on 'ses_actually_claude_row' uses host (engine='claude'), never OpenCode!
+        # info on 'ses_actually_claude_row' reads the Claude conversation (engine='claude'), never OpenCode!
+        import oc_claude_view
+        monkeypatch.setattr(
+            oc_claude_view,
+            "conversation",
+            lambda sid, room=None, **_: {"messages": [{"type": "assistant", "content": [{"type": "text", "text": "final claude reply"}]}]},
+        )
         assert oc_seat.cmd_info(
             argparse.Namespace(sid="ses_actually_claude_row", tail=10, json=False),
             store=store,
@@ -189,8 +195,10 @@ def test_info_resume_cancel_read_the_rows_engine(monkeypatch, capsys):
             host=host,
             live=False,
         ) == 0
-        assert "engine: claude" in capsys.readouterr().out
-        assert host.calls[-1] == ("last_output", {"session": "ses_actually_claude_row", "engine": "claude"})
+        out = capsys.readouterr().out
+        assert "engine: claude" in out
+        assert "tail_display: aude reply" in out
+        assert not any(c[0] == "last_output" for c in host.calls)
 
         # resume on 'ses_actually_claude_row' uses host resume_session (engine='claude')
         env = {
