@@ -204,7 +204,7 @@ class ProtectedReadbackResult(tuple):
 #   id=claude-headless@_validate_settings_readback,
 #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
 #   kind=ast,
-#   comment=Validate the single native get_settings envelope and its actual installed-engine route facts: applied.apiProvider firstParty, served_settings_state ok and one source object naming flagSettings, plus model and optional refusal fields; sets clear_model=True strictly on a positive report of another provider or another/extra settings source, serving initial confirmation and every protected write without a fallback reply shape.,
+#   comment=Validate the single native get_settings envelope and its actual installed-engine route facts: applied.apiProvider firstParty, served_settings_state ok or ineligible (no server-managed settings for a Max login) and one source object naming flagSettings, plus model and optional refusal fields; sets clear_model=True strictly on a positive report of another provider or another/extra settings source, serving initial confirmation and every protected write without a fallback reply shape.,
 # ]
 def _validate_settings_readback(record: Any) -> ProtectedReadbackResult:
     """Return the native model only for the supported route in the observed Claude Code reply shape."""
@@ -297,12 +297,15 @@ def _validate_settings_readback(record: Any) -> ProtectedReadbackResult:
             False, None, "readback_ineligible", "get_settings readback reports API key billing",
             clear_model=True,
         )
-    if body.get("served_settings_state") != "ok":
+    # Server-managed settings exist only for Claude for Teams/Enterprise organizations; a Max login is
+    # "ineligible" and is served none, which is what this route check wants. "ok" (served settings applied)
+    # also passes; pending, stale_cache, failed or anything else could hide settings that were not applied.
+    if body.get("served_settings_state") not in ("ok", "ineligible"):
         return ProtectedReadbackResult(
             False,
             None,
             "readback_missing_field" if "served_settings_state" not in body else "readback_ineligible",
-            "get_settings served_settings_state is missing or is not ok",
+            "get_settings served_settings_state is missing or is neither ok nor ineligible",
             clear_model=other_route,
         )
     if not (

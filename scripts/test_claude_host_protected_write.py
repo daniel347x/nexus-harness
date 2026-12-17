@@ -260,7 +260,6 @@ def _seed_passing(eng: EngineStore, *, session_id: str, generation: int, native_
         ("served_settings_state_pending", "readback_ineligible", False),
         ("served_settings_state_stale_cache", "readback_ineligible", False),
         ("served_settings_state_failed", "readback_ineligible", False),
-        ("served_settings_state_ineligible", "readback_ineligible", False),
         ("missing_sources", "readback_missing_field", False),
         ("sources_empty", "readback_ineligible", False),
         ("excluded_family", "not_proved", False),
@@ -286,7 +285,6 @@ def test_protected_write_readback_refusals_clear_only_on_positive_other_route(
         "served_settings_state_pending": ("served_settings_state", "pending"),
         "served_settings_state_stale_cache": ("served_settings_state", "stale_cache"),
         "served_settings_state_failed": ("served_settings_state", "failed"),
-        "served_settings_state_ineligible": ("served_settings_state", "ineligible"),
         "sources_other": ("sources", [{"source": "policySettings", "settings": {}}]),
         "sources_extra": (
             "sources",
@@ -504,3 +502,16 @@ def test_protected_write_succeeds_and_catches_race_between_readback_and_writer_g
     finally:
         h.close_stores()
         eng.close()
+
+
+def test_served_settings_state_ineligible_is_a_confirmed_first_party_route():
+    """A Max login is ineligible for server-managed settings (Teams/Enterprise only) and is served none:
+    the readback confirms the model exactly as "ok" does; the other route checks still apply."""
+    readback = real_get_settings_record()
+    body = readback["response"]["response"]
+    body["served_settings_state"] = "ineligible"
+    ok, model, code, _detail = host_mod._validate_settings_readback(readback)
+    assert ok is True and code is None and model == body["applied"]["model"].strip()
+    body["sources"] = [{"source": "flagSettings", "settings": {}}, {"source": "policySettings", "settings": {}}]
+    ok, _model, code, _detail = host_mod._validate_settings_readback(readback)
+    assert ok is False and code == "readback_ineligible"
