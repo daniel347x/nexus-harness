@@ -291,7 +291,7 @@ def apply_names(rows, table):
 #   id=opc-pane@next_manager_session,
 #   slice_labels=opc-pane,opc-agents-prompts,
 #   kind=ast,
-#   comment=Next Manager-Session number: one above Room's recorded role:primary seat number (the seating act's own typed fact) or the highest typed manager_session stamp supplied by the caller. No title parse, no config file and no Hub projection.,
+#   comment=Next Manager-Session number: one above Room.seat_latest_number('role:primary') (the largest seat number the seating act ever recorded, so a vacant seat still answers) or the highest typed manager_session stamp supplied by the caller. No title parse, no config file and no Hub projection. launch_defaults_payload serves it to both New Manager forms as name and managerSession.,
 # ]
 def next_manager_session(stamped=(), *, room=None):
     """The next numeric Manager-Session integer, from Room's primary seat number or typed stamps.
@@ -305,12 +305,12 @@ def next_manager_session(stamped=(), *, room=None):
     else:
         store = Store.reader()
         try:
-            answer = Room.over(store).seat('role:primary')
+            answer = Room.over(store).seat_latest_number('role:primary')
         finally:
             store.close()
     if not answer.get('ok'):
         raise ReaderError(503, 'read-failure',
-                          f"Room.seat('role:primary') answered {answer.get('code') or 'no envelope'}")
+                          f"Room.seat_latest_number('role:primary') answered {answer.get('code') or 'no envelope'}")
     data = answer.get('data') or {}
     if isinstance(data, dict) and type(data.get('seat_number')) is int:
         numbers.append(int(data['seat_number']))
@@ -341,7 +341,13 @@ def launch_defaults_payload():
     claude = model_catalog.claude_launch_descriptor()
     antigravity = model_catalog.antigravity_launch_descriptor()
     agy_model = antigravity['launch_default']['model']
-    return {'model': claude['launch_default']['model'],
+    try:
+        number = next_manager_session()
+        naming = {'name': f'Manager-Session-{number}', 'managerSession': str(number)}
+    except ReaderError:
+        naming = {}  # the form says "Suggested name unavailable" and still offers the models
+    return {**naming,
+            'model': claude['launch_default']['model'],
             'effort': claude['launch_default']['effort'],
             'models': [item['id'] for item in claude['launch_suggestions']],
             'efforts': list(claude['efforts']),
