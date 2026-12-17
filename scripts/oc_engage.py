@@ -21,7 +21,9 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-OC_SH = f"bash {Path(__file__).resolve().with_name('oc.sh')}"
+from published_source import stable_entry  # noqa: E402
+
+OC_SH = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
 EASTERN = ZoneInfo("America/New_York")
 WORKERS_SHOWN = 8
 TEXT_WORKERS_SHOWN = 5
@@ -368,7 +370,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate the nine engagement moves strictly from Room lifecycle, Conductor liveness, stored context room, and worker askability; never emits legacy Chinese-exclusion flags.,
+#   comment=Evaluate the nine engagement moves strictly from Room lifecycle, Conductor liveness, stored context room, and worker askability; emits canonical OC_SH launcher paths via published_source.stable_entry and never emits legacy Chinese-exclusion flags.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'

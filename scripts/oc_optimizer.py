@@ -1996,7 +1996,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, chooses seat through oc_seat_posture.choose_seat, and launches in-process via attested oc_seat.cmd_quick.,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, chooses seat through oc_seat_posture.choose_seat, and launches in-process via attested oc_seat.cmd_quick.,
 # ]
 def cmd_once_over(
     *,
@@ -2014,7 +2014,7 @@ def cmd_once_over(
     catalog: Mapping[str, Any] | None = None,
 ) -> int:
     from engine.msg.vocab import MailError
-    from engine.state import StateRefused, sessions as state_sessions
+    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
 
     ts = _now() if now is None else float(now)
     active_store, active_room, owned = _open_store_and_room(store=store, room=room)
@@ -2044,7 +2044,7 @@ def cmd_once_over(
                     engine = str(s.get("engine") or "")
                     age = ts - float(s["started_at"])
                     try:
-                        with active_store.write("state") as tx:
+                        with active_store.write(close_write_modules()) as tx:
                             state_sessions.request_close(tx, session=sid, attested_actor=True, env=env, now=ts)
                             closed_ans = active_room.session(sid, tx=tx, live=False)
                     except StateRefused as exc:

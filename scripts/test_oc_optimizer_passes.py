@@ -12,10 +12,15 @@ import pytest
 import oc_optimizer as O
 from engine import identity
 from engine.alloc.schema import ensure as ensure_alloc
+from engine.login.schema import ensure as ensure_login
+from engine.neon_gate.schema import ensure as ensure_neon_gate
+from engine.operations.schema import ensure as ensure_operations
 from engine.optimizer.schema import ensure as ensure_optimizer
+from engine.purge.schema import ensure as ensure_purge
 from engine.room import Room
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
+from engine.supervision.schema import ensure as ensure_supervision
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -87,6 +92,11 @@ def store(tmp_path: Path):
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)
+        ensure_purge(st)
+        ensure_supervision(st)
+        ensure_operations(st)
+        ensure_login(st)
+        ensure_neon_gate(st)
         with st.write("alloc") as tx:
             _seed_ladders(tx)
         with st.write("state") as tx:
@@ -543,7 +553,7 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
 ):
     """Branch 3 start: captures socket beneath role:primary's socket and launches in-process via attested cmd_quick."""
     import oc_client
-    import oc_seat
+    import oc_seat_posture
 
     _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
 
@@ -555,16 +565,18 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
 
     # Exercise the real in-process oc_seat.cmd_quick(..., attested_job_start=True) path.
     monkeypatch.setattr(
-        oc_seat,
+        oc_seat_posture,
         "choose_seat",
-        lambda **kw: {
-            "agent": kw["agent"],
-            "model": "openai/gpt-6.1",
-            "requested_model": "openai/gpt-6.1",
-            "requested_ladder": None,
-            "requested_rung": None,
-            "variant": "xhigh",
-        },
+        lambda role, program, agent, model, variant, neon_allowed, *args, **kw: oc_seat_posture.SeatChoice(
+            agent=agent or "quick-sol61-xhigh",
+            model=model or "openai/gpt-6.1",
+            variant=variant or "xhigh",
+            pool="chatgpt",
+            pool_read=None,
+            passed_over=(),
+            ladder=kw.get("ladder"),
+            rung="preferred:0" if kw.get("ladder") else None,
+        ),
     )
     monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_newonceover111"})
     catalog = {

@@ -128,6 +128,20 @@ def decode_record(note, key):
         except yaml.YAMLError:
             continue
 
+    _in_flight_handle_fields = frozenset({
+        "socket", "target", "targets", "target_handle", "target_handles",
+        "region", "regions", "write_region", "write_regions",
+        "declared_write_region", "declared_write_regions",
+    })
+    _in_flight_handle_re = re.compile(
+        r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?"
+    )
+
+    def _is_in_flight_handle_field(name):
+        return name in _in_flight_handle_fields or (
+            isinstance(name, str) and _in_flight_handle_re.fullmatch(name) is not None
+        )
+
     def restore(typed, lexical, path=()):
         if isinstance(typed, dict) and isinstance(lexical, dict):
             return {k: restore(v, lexical.get(str(k)), path + (str(k),)) for k, v in typed.items()}
@@ -135,6 +149,7 @@ def decode_record(note, key):
             return [restore(v, lexical[i], path) for i, v in enumerate(typed)]
         handle_field = any(re.fullmatch(r"active_scopes(?:_\d+)?", p) for p in path) or "stage_configuration" in path
         handle_field |= "nodes" in path and any(re.fullmatch(r"keep_writable(?:_\d+)?", p) for p in path)
+        handle_field |= "in_flight" in path and any(_is_in_flight_handle_field(p) for p in path)
         if key == "gate_record":
             handle_field |= any(p in ("scope", "rows", "sources", "evidence", "decision") for p in path)
         if key == "program_interface":
