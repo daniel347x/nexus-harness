@@ -597,10 +597,27 @@ def notice(
 
 
 # @beacon[
+#   id=engine.state.messages@covered_target_message_id,
+#   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Single canonical parser for covered:<M> wake strings shared by evaluate_wake, mark_restored, and engine.msg.worker._read_fork_report_for_ring; returns positive integer message id or None.,
+# ]
+def covered_target_message_id(wake: Any) -> int | None:
+    """Return the positive integer message id targeted by a ``covered:<id>`` wake, else None."""
+    if not isinstance(wake, str) or not wake.startswith("covered:"):
+        return None
+    raw_mid = wake[len("covered:") :].strip()
+    if not raw_mid.isascii() or not raw_mid.isdigit():
+        return None
+    mid = int(raw_mid)
+    return mid if mid > 0 else None
+
+
+# @beacon[
 #   id=engine.state.messages@mark_restored,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Post-restore act: snapshots waiting/passing rows and waiting covered: ring targets first, transitions snapshotted rows to not known, and emits deduped restore notices.,
+#   comment=Post-restore act: snapshots waiting/passing rows and waiting covered: ring targets via covered_target_message_id first, transitions snapshotted rows to not known, and emits deduped restore notices.,
 # ]
 def mark_restored(tx: Any, *, now: float | None = None) -> int:
     """Mark every `waiting` and `passing` row `'not known'` after backup restore and emit §5.3 notices."""
@@ -612,15 +629,9 @@ def mark_restored(tx: Any, *, now: float | None = None) -> int:
 
     ring_targets: dict[int, list[str]] = {}
     for row in snap:
-        if (
-            row["state"] == "waiting"
-            and row["kind"] == "ring"
-            and isinstance(row["wake"], str)
-            and row["wake"].startswith("covered:")
-        ):
-            raw_mid = row["wake"][len("covered:") :]
-            if raw_mid.isdigit():
-                mid = int(raw_mid)
+        if row["state"] == "waiting" and row["kind"] == "ring":
+            mid = covered_target_message_id(row["wake"])
+            if mid is not None:
                 bucket = ring_targets.setdefault(mid, [])
                 if row["to"] not in bucket:
                     bucket.append(row["to"])
@@ -804,7 +815,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M>, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, first_due_waiting_message, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, pre/post-pass close_requested_at, and I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
+#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, first_due_waiting_message, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, pre/post-pass close_requested_at, and I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
 # ]
 def evaluate_wake(
     tx: Any,
@@ -833,11 +844,8 @@ def evaluate_wake(
         if boot_id_path is None or boot_id_path is state_process._DEFAULT_BOOT_ID_PATH
         else Path(boot_id_path)
     )
-    if wake.startswith("covered:"):
-        raw_mid = wake[len("covered:") :].strip()
-        if not raw_mid.isascii() or not raw_mid.isdigit() or int(raw_mid) <= 0:
-            return False, None, None
-        mid = int(raw_mid)
+    mid = covered_target_message_id(wake)
+    if mid is not None:
         origin = tx.execute(
             'SELECT id, "to", state, passed_to, passed_seq, carry_of FROM messages WHERE id = ?',
             (mid,),

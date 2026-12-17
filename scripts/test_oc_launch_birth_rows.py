@@ -510,7 +510,7 @@ def test_no_swallowed_failure(tmp_path, monkeypatch):
     try:
         interrupted: list[str] = []
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_rollback"})
-        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupted.append(sid))
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (interrupted.append(sid), (200, {"ok": True}))[1])
 
         def boom_queue(_tx):
             raise RuntimeError("queue write boom")

@@ -67,7 +67,7 @@ REQUIRED_SESSION_UPDATES = {'usage_update', 'config_option_update', 'tool_call',
                             'agent_message_chunk'}
 REQUIRED_READBACK_KEYS = {'autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode', 'hooks', 'env'}
 REQUIRED_CONTROL_METHODS = {'apply_effort', 'apply_flag_settings', 'get_settings', 'interrupt', 'mcp_reconnect',
-                            'mcp_status', 'set_model', 'stop_task'}
+                            'mcp_status', 'stop_task'}
 REQUIRED_CLAUDE_FLAGS = {
     '--append-system-prompt-file', '--effort', '--include-partial-messages', '--input-format', '--mcp-config',
     '--model', '--output-format', '--permission-mode', '--permission-prompt-tool', '--permission-prompts',

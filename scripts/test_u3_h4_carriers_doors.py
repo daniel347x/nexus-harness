@@ -1019,10 +1019,14 @@ def test_c4_recovery_doors_doc_parser_and_rollback_help(tmp_path: Path) -> None:
     )
     assert stated_loss in text
 
-    # Door 1: extract exact claude_manager_headless.sh launch command and parse via real build_parser().
-    door1_match = re.search(r"claude_manager_headless\.sh\s+(launch\b[^\n]+)", text)
-    assert door1_match is not None, "Door 1 launch command missing from docs/c7-recovery-doors.md"
-    door1_argv = shlex.split(door1_match.group(1).replace("<N>", "425"))
+    # Door 1A (pre-C7 abort) and Post-Step-8 Reference (post-C7 case-4 bootstrap): verify both launch commands,
+    # and parse the post-C7 case-4 command via real build_parser().
+    launch_matches = re.findall(r"claude_manager_headless\.sh\s+(launch\b[^\n]+)", text)
+    assert len(launch_matches) >= 2, "Door 1A and Post-Step-8 launch commands missing from docs/c7-recovery-doors.md"
+    assert launch_matches[0].strip() == "launch --model claude-opus-5-5 --effort high"
+    post_c7_cmd = next((cmd for cmd in launch_matches if "--number" in cmd), None)
+    assert post_c7_cmd is not None, "Post-Step-8 case-4 launch command with --number missing"
+    door1_argv = shlex.split(post_c7_cmd.replace("<N>", "425"))
     parsed = cmh.build_parser().parse_args(door1_argv)
     assert parsed.command == "launch"
     assert parsed.model == "anthropic/claude-opus-5-5"
@@ -1031,7 +1035,8 @@ def test_c4_recovery_doors_doc_parser_and_rollback_help(tmp_path: Path) -> None:
     assert "claude_host.sh start" in text
     assert "claude_host.sh call health" in text
     assert "oc.sh room session <EXEC_ID>" in text
-    assert "primary_already_seated" in text
+    assert "cold-bootstrap `role:primary` on case 4" in text
+    assert cmh.PrimaryAlreadySeatedError.code == "primary_already_seated"
     assert "manager-quick" not in text
 
     # Door 2: exact staged c7_rollback.sh --manifest invocation + real copied script --help exits 0.
