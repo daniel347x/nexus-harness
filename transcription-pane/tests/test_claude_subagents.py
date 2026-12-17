@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import item_keys
 import server
+from claude_glance import ClaudeGlance
 from claude_reader import ClaudeReader, ReaderError
 from test_claude_reader import SESSION, uid, record
 
@@ -364,6 +365,51 @@ class SubagentReaderTests(unittest.TestCase):
                 self.assertTrue(by_agent[aid]["title"].endswith("▸ label not known"))
                 self.assertTrue(by_agent[aid]["labelError"])
 
+    def test_claude_glance_includes_subagent_sidechain_and_excludes_parent_sidechain(self):
+        # Parent transcript carries main prose plus a stray sidechain assistant record that must stay excluded.
+        self.main.write_text("".join(json.dumps(r) + "\n" for r in [
+            record(1, content="parent prompt", timestamp="2026-10-15T07:40:00.000Z"),
+            record(2, 1, kind="assistant", timestamp="2026-10-15T07:41:00.000Z",
+                   message={"id": "msg_parent_gl", "role": "assistant", "model": "claude-sonnet-4-5",
+                            "content": [{"type": "text", "text": "parent reply"}]}),
+            child_record(3, AGENT, kind="assistant", timestamp="2026-10-15T07:42:00.000Z",
+                         message={"id": "msg_parent_side", "role": "assistant", "model": "claude-opus-5-5",
+                                  "content": [
+                                      {"type": "text", "text": "stray sidechain secret"},
+                                      {"type": "tool_use", "id": "side-call", "name": "Bash",
+                                       "input": {"command": "echo secret"}},
+                                  ]}),
+        ]), encoding="utf-8")
+        child_path = self.write_child(rows=[
+            child_record(1, content="subagent glance prompt", timestamp="2026-10-15T07:43:00.000Z"),
+            child_record(2, kind="assistant", timestamp="2026-10-15T07:43:30.000Z",
+                         message={"id": "msg_sub_gl", "role": "assistant", "model": "claude-opus-5-5",
+                                  "content": [
+                                      {"type": "text", "text": "subagent glance reply"},
+                                      {"type": "tool_use", "id": "sub-gl-call", "name": "Read",
+                                       "input": {"file_path": "/sub/glance.py"}},
+                                  ]}),
+            child_record(3, timestamp="2026-10-15T07:43:45.000Z", content=[
+                {"type": "tool_result", "tool_use_id": "sub-gl-call", "content": "subagent file body"}
+            ]),
+        ])
+
+        glance = ClaudeGlance()
+        sub = glance.glance(self.child_facts(child_path))
+        self.assertEqual((sub["schemaVersion"], sub["backend"], sub["status"], sub["copy"], sub["uuid"]),
+                         (1, "claude", "complete", "live", SESSION))
+        self.assertEqual([m["text"] for m in sub["messages"]], ["subagent glance prompt", "subagent glance reply"])
+        self.assertEqual(sub["model"], "claude-opus-5-5")
+        self.assertIsNotNone(sub["lastAt"])
+        self.assertFalse(sub["partial"])
+        self.assertIsNotNone(sub["call"])
+        self.assertEqual((sub["call"]["name"], sub["call"]["status"]), ("Read", "stored"))
+
+        parent = glance.glance(self.parent_facts())
+        self.assertEqual([m["text"] for m in parent["messages"]], ["parent prompt", "parent reply"])
+        self.assertEqual(parent["model"], "claude-sonnet-4-5")
+        self.assertIsNone(parent["call"])
+
 
 class _DoorVerifier:
     """Inert Cloudflare Access verifier for Dan-door write-refusal checks in HTTP tests."""
@@ -587,6 +633,84 @@ class SubagentHttpTests(unittest.TestCase):
         code, _, purged_list = self.request("/api/claude/subagents?" + urlencode({"session": purged_id}))
         self.assertEqual(code, 404, purged_list)
         self.assertEqual(purged_list["status"], "copy_unavailable")
+        self.assertEqual(self.archive.events_calls, 0)
+
+    def test_http_subagent_incremental_after_uuid_and_glance_end_to_end(self):
+        # Parent has main prose + stray sidechain record + later main reply.
+        self.main.write_text("".join(json.dumps(r) + "\n" for r in [
+            record(1, content="parent first", timestamp="2026-10-15T08:00:00.000Z"),
+            child_record(2, AGENT, kind="assistant", timestamp="2026-10-15T08:00:30.000Z",
+                         message={"id": "msg_parent_side_inc", "role": "assistant", "model": "claude-opus-5-5",
+                                  "content": [{"type": "text", "text": "parent sidechain secret"}]}),
+            record(3, 1, kind="assistant", timestamp="2026-10-15T08:01:00.000Z",
+                   message={"id": "msg_parent_main_inc", "role": "assistant", "model": "claude-sonnet-4-5",
+                            "content": [{"type": "text", "text": "parent main reply"}]}),
+        ]), encoding="utf-8")
+
+        # Subagent has sidechain prompt, assistant tool_use, and tool_result.
+        child_path = self.write_child(rows=[
+            child_record(1, content="child first prompt", timestamp="2026-10-15T08:02:00.000Z"),
+            child_record(2, kind="assistant", timestamp="2026-10-15T08:02:10.000Z",
+                         message={"id": "msg_sub_inc_1", "role": "assistant", "model": "claude-opus-5-5",
+                                  "content": [
+                                      {"type": "text", "text": "child working"},
+                                      {"type": "tool_use", "id": "sub-inc-call", "name": "Read",
+                                       "input": {"file_path": "/sub/inc.py"}},
+                                  ]}),
+            child_record(3, timestamp="2026-10-15T08:02:20.000Z", content=[
+                {"type": "tool_result", "tool_use_id": "sub-inc-call", "content": "inc tool output"}
+            ]),
+        ])
+
+        # Proposal 1 (_item_read_page): incremental after_uuid on /api/claude/events and /api/claude/turns
+        # must include sidechain subagent items and stamp canonical /agent-<id> item star keys.
+        for route in ("/api/claude/events", "/api/claude/turns"):
+            with self.subTest(route=route):
+                code, headers, inc = self.request(route + "?" + urlencode({"session": CHILD_ID, "after_uuid": uid(1)}))
+                self.assertEqual(code, 200, inc)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual((inc["backend"], inc["copy"], inc["status"], inc["position"]),
+                                 ("claude", "live", "complete", uid(3)))
+                self.assertEqual([e["text"] for e in inc["events"]], ["child working"])
+                self.assertEqual(inc["events"][0]["calls"][0]["status"], "stored")
+                self.assertEqual(inc["events"][0]["star"]["key"], f"item:claude:{CHILD_ID}@msg_sub_inc_1")
+
+        # Appending a new sidechain reply returns only that new reply after uid(3).
+        with child_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(child_record(
+                4, kind="assistant", timestamp="2026-10-15T08:02:30.000Z",
+                message={"id": "msg_sub_inc_2", "role": "assistant", "model": "claude-opus-5-5",
+                         "content": [{"type": "text", "text": "child final answer"}]},
+            )) + "\n")
+        code, _, inc2 = self.request("/api/claude/events?" + urlencode({"session": CHILD_ID, "after_uuid": uid(3)}))
+        self.assertEqual(code, 200, inc2)
+        self.assertEqual(inc2["position"], uid(4))
+        self.assertEqual([e["text"] for e in inc2["events"]], ["child final answer"])
+        self.assertEqual(inc2["events"][0]["star"]["key"], f"item:claude:{CHILD_ID}@msg_sub_inc_2")
+
+        # Parent incremental read still excludes the stray sidechain record at uid(2).
+        code, _, parent_inc = self.request("/api/claude/events?" + urlencode({"session": EX, "after_uuid": uid(1)}))
+        self.assertEqual(code, 200, parent_inc)
+        self.assertEqual([e["text"] for e in parent_inc["events"]], ["parent main reply"])
+
+        # Proposal 2 (ClaudeGlance.glance): GET /api/claude/glance on a subagent decodes sidechain messages & calls,
+        # while parent glance excludes stray sidechain prose.
+        code, headers, sub_glance = self.request("/api/claude/glance?" + urlencode({"session": CHILD_ID}))
+        self.assertEqual(code, 200, sub_glance)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual((sub_glance["backend"], sub_glance["copy"], sub_glance["status"], sub_glance["uuid"]),
+                         ("claude", "live", "complete", SESSION))
+        self.assertEqual([m["text"] for m in sub_glance["messages"]],
+                         ["child first prompt", "child working", "child final answer"])
+        self.assertEqual(sub_glance["model"], "claude-opus-5-5")
+        self.assertIsNotNone(sub_glance["lastAt"])
+        self.assertEqual((sub_glance["call"]["name"], sub_glance["call"]["status"]), ("Read", "stored"))
+
+        code, _, parent_glance = self.request("/api/claude/glance?" + urlencode({"session": EX}))
+        self.assertEqual(code, 200, parent_glance)
+        self.assertEqual([m["text"] for m in parent_glance["messages"]], ["parent first", "parent main reply"])
+        self.assertEqual(parent_glance["model"], "claude-sonnet-4-5")
+        self.assertIsNone(parent_glance["call"])
         self.assertEqual(self.archive.events_calls, 0)
 
 

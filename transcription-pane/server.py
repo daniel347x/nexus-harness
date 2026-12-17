@@ -3145,10 +3145,16 @@ class Handler(BaseHTTPRequestHandler):
                 selected[0], fileEpoch=file_epoch, fromSeq=start, cursor=cursor)
         if source == "claude":
             if position is not None:
-                records = claude_records.read_records(facts["transcript_path"])
-                changed = {item["id"] for item in claude_records.merge_answer(records, after_uuid=position)}
-                all_items = claude_records.merge_answer(records)
                 native_facts = claude_reader.recorded_session(facts)
+                include_sidechain = native_facts["agent_id"] is not None
+                records = claude_records.read_records(native_facts["transcript_path"])
+                changed = {
+                    item["id"]
+                    for item in claude_records.merge_answer(
+                        records, after_uuid=position, include_sidechain=include_sidechain
+                    )
+                }
+                all_items = claude_records.merge_answer(records, include_sidechain=include_sidechain)
                 epoch = claude_reader._epoch(records)
                 rows = _claude_native_reader._rows(native_facts, all_items, epoch)
                 return {"schemaVersion": 1, "backend": "claude", "copy": "live",

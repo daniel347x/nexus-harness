@@ -70,7 +70,7 @@ def tail(path):
 #   id=opc-pane@ClaudeGlance,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=GET /api/claude/glance: one byte-bounded EOF-backwards read of the session's recorded transcript through claude_records.read_tail_records (bounded by TAIL_LIMIT bytes and GLANCE_MESSAGES messages, zero whole-file read), returning merged prose messages, latest call status/preview/times, and partial=(not reached_start and len(messages) < GLANCE_MESSAGES); no cache, no lock, no clock and no transcript discovery.,
+#   comment=GET /api/claude/glance: one byte-bounded EOF-backwards read of the session's recorded transcript through claude_records.read_tail_records (bounded by TAIL_LIMIT bytes and GLANCE_MESSAGES messages, zero whole-file read), passing include_sidechain=(agent_id is not None) for /agent-<id> subagent sessions and returning merged prose messages, latest call status/preview/times, and partial=(not reached_start and len(messages) < GLANCE_MESSAGES); no cache, no lock, no clock and no transcript discovery.,
 # ]
 class ClaudeGlance:
     """The pane server's Claude glances: one bounded tail display of the one recorded transcript per request."""
@@ -79,7 +79,7 @@ class ClaudeGlance:
         """The session's glance from its own recorded transcript (display only)."""
         facts = recorded_session(session)
         records, used, size, reached_start = tail(facts["transcript_path"])
-        items = claude_records.merge_answer(records)
+        items = claude_records.merge_answer(records, include_sidechain=facts["agent_id"] is not None)
         messages = glance_messages(_messages(items))
         return {"schemaVersion": 1, "backend": "claude", "status": "complete", "copy": "live",
                 "uuid": facts["native_id"], "messages": messages, "call": _call(items),
