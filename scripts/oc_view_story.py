@@ -1457,12 +1457,12 @@ def _archive_rows(node, served=False):
 
 async def _cut_ledger_earlier_records(wf, root, known=(), *, ledger_path=None):
     """Read the program's earlier-record Docks strictly from Unit 7's cut ledger (oc_archive_cut.ledger_read),
-    loudly surfacing ledger_malformed, ledger_torn_tail, and every repair receipt, never dropping a cut,
-    and treating delete/delete-attested strictly as Dock-to-file pairing (never current state)."""
+    failing closed with no cuts admitted while loudly surfacing ledger_malformed and ledger_torn_tail in notes
+    and missing, surfacing every repair receipt, and treating delete/delete-attested strictly as Dock-to-file
+    pairing (never current state)."""
     from oc_archive_cut import (
         LedgerMalformedError,
         LedgerTornTailError,
-        inspect_ledger,
         ledger_read,
     )
 
@@ -1479,8 +1479,7 @@ async def _cut_ledger_earlier_records(wf, root, known=(), *, ledger_path=None):
         notes.append(f"Earlier records cut ledger {code}: {err}")
         missing.append({"handle": str(ledger_path or "cuts.jsonl"), "class": "earlier record",
                         "pending": True, "reason": f"{code}: {err}"})
-        # Preserve already-parsed valid events so no cut receipt is dropped while the damage stays visible.
-        events = list((inspect_ledger(ledger_path) or {}).get("events") or [])
+        events = []
 
     for event in events:
         if not isinstance(event, dict):
@@ -1937,7 +1936,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Gather one program's live-only scry, Room.program/Room.program_kind plus Room-backed Conductor tenures reporting Briefs honestly as not known with zero prose parsing or Room.messages sweeps (failing visibly on Room error; optional injectable room for offline Store.memory tests), and earlier-record Docks strictly from Unit 7's cut ledger (oc_archive_cut.ledger_read(), surfacing ledger_malformed/ledger_torn_tail/repair visibly; zero YAML/regex/sibling heuristics).,
+#   comment=Gather one program's live-only scry, Room.program/Room.program_kind plus Room-backed Conductor tenures reporting Briefs honestly as not known with zero prose parsing or Room.messages sweeps (failing visibly on Room error; optional injectable room for offline Store.memory tests), and earlier-record Docks strictly from Unit 7's cut ledger (oc_archive_cut.ledger_read(), failing closed on ledger_malformed/ledger_torn_tail while surfacing errors and repair receipts visibly; zero YAML/regex/sibling heuristics).,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False,
