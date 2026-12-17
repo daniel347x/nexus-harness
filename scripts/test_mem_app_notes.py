@@ -44,10 +44,11 @@ def classified(text, spans=None, flagged=False):
 class FakeRoom:
     """The Room seam these readers use: paged live notes, one view read, one program read."""
 
-    def __init__(self, pages=(), views=None, programs=None, refuse=None, cursor=None):
+    def __init__(self, pages=(), views=None, programs=None, sessions=None, refuse=None, cursor=None):
         self.pages = [list(page) for page in pages] or [[]]
         self.views = dict(views or {})
         self.programs = dict(programs or {})
+        self.sessions = dict(sessions or {})
         self.refuse = refuse
         self.cursor = cursor
         self.calls = []
@@ -73,6 +74,13 @@ class FakeRoom:
         assert live is False
         self.calls.append(("program", handle))
         return self.programs[handle]
+
+    def session(self, sid, *, live=True):
+        assert live is False
+        self.calls.append(("session", sid))
+        if sid in self.sessions:
+            return {"ok": True, "data": self.sessions[sid]}
+        return {"ok": False, "error": {"code": "not_found", "message": "session not found"}}
 
 
 @pytest.fixture
@@ -184,7 +192,7 @@ def test_sealed_writer_adapter_targets_the_app_writer_at_opus_high():
     source = inspect.getsource(parts.sealed_call)
     assert "transcription-pane" in source
     assert "note_writer.write(system, user, MODEL, EFFORT)" in source
-    assert (parts.MODEL, parts.EFFORT) == ("claude-opus-5-5", "high")
+    assert (parts.MODEL, parts.EFFORT) == ("openai/gpt-6.1-sol", "high")
 
 
 def test_route_failure_never_prints_diagnostics_or_admits_dan():

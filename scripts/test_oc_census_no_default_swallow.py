@@ -26,8 +26,12 @@ def _make_attested_actor_env(tmp_path: Path, monkeypatch, *, actor_id: str, unit
     cfg = tmp_path / "field_ownership.toml"
     acts_toml = ", ".join(f'"{a}"' for a in acts)
     cfg.write_text(
-        "extension_fillers = []\n"
         "message_key_families = []\n\n"
+        "[[extension_fillers]]\n"
+        'piece = "F4"\n'
+        'factory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\n'
+        "store_modules = []\n\n"
         "[[non_session_actors]]\n"
         f'id = "{actor_id}"\n'
         'kind = "job"\n'

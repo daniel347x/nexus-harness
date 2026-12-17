@@ -248,7 +248,10 @@ def test_exact_quotation_leads_repeated_partial_matches(db):
 
 
 def test_program_bar_reads_desk_modes_and_ignores_stale_yaml(tmp_path):
+    from engine.store import Store
+
     store_path = tmp_path / "authority" / "desk-test.sqlite3"
+    Store.open(store_path, create=True).close()
     with Desk.open(store_path) as desk:
         # Desk modes live in the Engine Room database; the fixture seeds the real table.
         with desk.store.write(("desk", "state")) as tx:

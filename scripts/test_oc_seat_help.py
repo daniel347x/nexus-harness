@@ -123,7 +123,9 @@ def test_docs_hold_moved_seat_prose_and_diagnostics_pointer():
     reference = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
     host = (ROOT / "docs/claude-headless-host.md").read_text(encoding="utf-8")
     assert "seat info agy-UUID --diagnostics" in reference
-    assert "seat info agy-UUID --diagnostics" in host
+    assert "docs/claude-headless-host.md" in reference
+    assert "### Seat CLI (`scripts/oc_seat.py`, `oc.sh seat`)" in host
+    assert "info [--tail N]" in host
     assert "## Seat bases, follow-ups and live model preflight" in reference
     for needle in ("oc_pack.parse_manifest", "[ap:BQP053]", "record_first_input", "/api/model"):
         assert needle in reference, needle

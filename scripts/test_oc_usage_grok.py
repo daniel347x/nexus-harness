@@ -182,10 +182,10 @@ def test_grok_usage_uses_no_hardcoded_local_http_timeout(monkeypatch):
     reading = grok.grok_usage(now=NOW)
     assert reading["ok"] is True and reading["windows"][0]["percent_used"] == 35
     assert [(row["route"], row["timeout"]) for row in seen_urlopen] == [
-        ("/api/integration", None),
-        ("/api/credential", None),
+        ("/api/integration", "UNSET"),
+        ("/api/credential", "UNSET"),
     ]
-    assert all(row["timeout"] is None for row in seen_urlopen)
+    assert all(row["timeout"] == "UNSET" for row in seen_urlopen)
     assert seen_timeouts == [None]
 
 

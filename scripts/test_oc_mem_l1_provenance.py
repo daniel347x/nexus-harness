@@ -678,6 +678,9 @@ def test_per_level_prune_isolation(tmp_path: Path, monkeypatch):
     now_ms = 1797360000000
     old_ms = now_ms - 400 * retention.DAY_MS  # > 180d L3 window, < forever L1
     cfg = _cfg(tmp_path, retention_days={"2": 730, "3": 180, "4": None, "5": 730, "6": None})
+    from engine.store import Store
+
+    Store.open(cfg["engine_store_path"], create=True).close()
     db = store.open_index(tmp_path / "index.sqlite3", cfg=cfg)
     try:
         # Seed one aged L1 (must survive) and one aged L3 (must be pruned despite L2 failing)
@@ -752,7 +755,7 @@ def test_per_level_prune_isolation(tmp_path: Path, monkeypatch):
             json=False,
         )
         rc = oc_mem.cmd_ingest(ingest_args, cfg)
-        assert rc == 1
+        assert rc == oc_mem.INGEST_FAILED
         assert ran == ["L1", "L2", "L3", "L4", "L5"]
         last = json.loads(store.get_manifest(db)["last_ingest_json"])
         assert "RuntimeError: boom_l2_failure" in last["levels"]["2"]["error"]
@@ -773,7 +776,7 @@ def test_per_level_prune_isolation(tmp_path: Path, monkeypatch):
             SimpleNamespace(**{**vars(ingest_args), "levels": [1, 3]}),
             cfg,
         )
-        assert rc2 == 1
+        assert rc2 == oc_mem.INGEST_FAILED
         assert ran == ["L1", "L3"]
         last2 = json.loads(store.get_manifest(db)["last_ingest_json"])
         assert "RuntimeError: boom_prune_failure" in last2["prune"]["error"]

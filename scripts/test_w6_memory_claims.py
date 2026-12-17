@@ -662,7 +662,7 @@ def test_at_a06_live_add_confirm_revoke_and_horizon_commit_before_render_request
     with _claims_store(env.cfg):
         pass
     monkeypatch.setattr(claims, "_now", lambda: NOW)
-    monkeypatch.setattr(claims, "_ingest", lambda *args: None)
+    monkeypatch.setattr(claims, "_ingest", lambda *args, **kwargs: None)
     _forbid_legacy(monkeypatch)
     minted, queued = [], []
     original_mint = ids.format_id
@@ -733,7 +733,7 @@ def test_at_a06_claim_writer_run_and_finish_use_durable_run_rows_and_h19_ids(env
     with _claims_store(env.cfg):
         pass
     monkeypatch.setattr(claims, "_now", lambda: NOW)
-    monkeypatch.setattr(claims, "_ingest", lambda *args: None)
+    monkeypatch.setattr(claims, "_ingest", lambda *args, **kwargs: None)
     monkeypatch.setattr(claims, "latest_published_root", lambda *args: ROOT, raising=False)
     _forbid_legacy(monkeypatch)
     minted = []

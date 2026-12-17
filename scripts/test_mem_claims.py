@@ -1050,11 +1050,15 @@ def test_seats_start_seat_refuses_unknown_kinds_models_and_policy_denials(tmp_pa
                          dispatch=lambda **kwargs: {"session": "ses"},
                          resolve_backend=lambda ref: "opencode",
                          check_policy=lambda **kwargs: None)
-    with pytest.raises(SeatError, match="Dan forbids GPT"):
-        seats.start_seat("desk", tmp_path, "body", model="openai/gpt-6-luna", system_prompt="x",
-                         dispatch=lambda **kwargs: {"session": "ses"},
-                         resolve_backend=lambda ref: "opencode",
-                         check_policy=lambda **kwargs: None)
+    seen_policy = []
+    desk_receipt = seats.start_seat(
+        "desk", tmp_path, "body", model="openai/gpt-6-luna", system_prompt="x",
+        dispatch=lambda **kwargs: {"session": "ses_desk"},
+        resolve_backend=lambda ref: "opencode",
+        check_policy=lambda **kwargs: seen_policy.append(kwargs),
+    )
+    assert desk_receipt["session"] == "ses_desk"
+    assert seen_policy == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
     with pytest.raises(SeatError, match="Neon is banned"):
         seats.start_seat("claim-writer", tmp_path, "body", model="m/x", system_prompt="x",
                          dispatch=lambda **kwargs: {"session": "ses"},

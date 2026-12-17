@@ -365,8 +365,16 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     assert oc_ask.context_reading(report={"occupancy_tokens": 450000, "window_tokens": 500000}) is None
     assert oc_ask.context_reading(report={"used": 450000, "window": 500000}) is None
 
-    # Session with fill but no exact profile / target returns structured not_known (zero guessed defaults)
-    sess_unknown = oc_ask.context_reading(session={"context_tokens": 450000, "context_window": 500000})
+    # Session with fill but no confirmed model or no exact profile / target returns structured not_known (zero guessed defaults)
+    sess_no_model = oc_ask.context_reading(session={"context_tokens": 450000, "context_window": 500000})
+    assert sess_no_model is not None
+    assert sess_no_model["state"] == "not_known"
+    assert sess_no_model["handoff"] is None
+    assert sess_no_model["land_by"] is None
+
+    sess_unknown = oc_ask.context_reading(
+        session={"model": "unlisted-model-x", "context_tokens": 450000, "context_window": 500000}
+    )
     assert sess_unknown is not None
     assert sess_unknown["state"] == "not_known"
     assert sess_unknown["handoff"] is None
@@ -376,6 +384,10 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     unknown_out: list[str] = []
     oc_ask.context_guard("cc-unknown-1", None, out=unknown_out.append)
     assert any("not known" in line for line in unknown_out)
+
+    no_model_out: list[str] = []
+    oc_ask.context_guard("cc-unknown-nomodel", sess_no_model, out=no_model_out.append)
+    assert any("not known" in line and "confirmed model" in line for line in no_model_out)
 
     sess_unknown_out: list[str] = []
     oc_ask.context_guard("cc-unknown-2", sess_unknown, out=sess_unknown_out.append)

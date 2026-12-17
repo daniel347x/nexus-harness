@@ -225,10 +225,12 @@ def test_oc_claude_g7_context_guard_strict_exact_ids_and_follow_up(tmp_path: Pat
             role="worker",
             cwd=str(tmp_path),
             context_target=0.8,
+            store=store,
+            room=room,
             dispatcher=lambda **kw: (dispatched.append(kw) or {"ok": True}),
         )
         assert res == {"ok": True}
-        assert dispatched[0]["context_target"] == 0.8
+        assert dispatched[0]["target"] == 0.8
 
         with pytest.raises(oc_claude.SeatError) as bad_target:
             oc_claude.start(
@@ -236,6 +238,8 @@ def test_oc_claude_g7_context_guard_strict_exact_ids_and_follow_up(tmp_path: Pat
                 role="worker",
                 cwd=str(tmp_path),
                 context_target=1.5,
+                store=store,
+                room=room,
                 dispatcher=lambda **kw: {"ok": True},
             )
         assert bad_target.value.code == "invalid_argument"

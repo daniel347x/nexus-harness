@@ -247,8 +247,15 @@ def test_ingest_admission_skips_expired_and_readmits_on_newer_change(tmp_path):
             {"kind": "reply_user", "start": len(prefix) + 1, "end": len(reply_text)},
         ])}},
     }
+    from oc_history import DDL as HISTORY_DDL
+
+    archive_path = tmp_path / "archive.sqlite3"
+    adb = sqlite3.connect(archive_path)
+    adb.executescript(HISTORY_DDL)
+    adb.commit()
+    adb.close()
     l1_history.ingest(SimpleNamespace(store=db, full=True, now_ms=NOW), cfg,
-                      sessions=[session], messages=[])
+                      sessions=[session], messages=[], archive_path=archive_path)
     assert db.execute("SELECT count(*) FROM docs WHERE key='h:claude:cc-old#u1' AND level=1").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 0
 
