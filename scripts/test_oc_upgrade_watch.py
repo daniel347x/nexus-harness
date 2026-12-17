@@ -81,52 +81,40 @@ def test_pocock_look_tells_the_manager_what_to_do_on_each_outcome():
     assert "nothing waits on it" in w.message(found)
 
 
-def test_contract_check_reads_receipt_and_never_falls_back_to_prose(tmp_path, monkeypatch):
+def test_contract_check_reads_receipt_and_never_falls_back_to_prose(tmp_path):
+    from types import SimpleNamespace
     import oc_receipt
     seen = []
 
-    def stub_run(code, stdout, stderr="", *, receipt=None):
-        def _fake(cmd, timeout):
+    def make_runner(code, stdout, stderr="", *, receipt=None):
+        def _fake(cmd, **kwargs):
+            assert "timeout" not in kwargs
             seen.append(list(cmd))
             if receipt is not None:
                 oc_receipt.write_receipt_file(cmd[cmd.index("--receipt-file") + 1], receipt)
-            return code, stdout, stderr
-        monkeypatch.setattr(w, "_run_split", _fake)
+            return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+        return _fake
 
-    stub_run(0, "all green\n", receipt=oc_receipt.build_receipt("ok", checks_failed=0))
-    r = w.contract_check("v2.3.0", tmp_path)
+    r = w.contract_check("v2.3.0", tmp_path, runner=make_runner(
+        0, "all green\n", receipt=oc_receipt.build_receipt("ok", checks_failed=0)))
     assert r["verdict"] == "passes" and "--json" in seen[-1] and "--receipt-file" in seen[-1]
     assert (tmp_path / "check-v2.3.0.txt").read_text(encoding="utf-8") == "all green\n"
     assert "receipt" not in (tmp_path / "check-v2.3.0.txt").read_text(encoding="utf-8")
 
-    stub_run(1, "4 check(s) failed\n", receipt=oc_receipt.build_receipt("failed", checks_failed=4))
-    assert w.contract_check("v2.3.1", tmp_path)["verdict"] == "4 contract check(s) fail"
+    r2 = w.contract_check("v2.3.1", tmp_path, runner=make_runner(
+        1, "4 check(s) failed\n", receipt=oc_receipt.build_receipt("failed", checks_failed=4)))
+    assert r2["verdict"] == "4 contract check(s) fail"
 
-    # Prose without a Contract C file receipt never falls back to regexing "9 check(s) failed".
-    stub_run(1, "9 check(s) failed\n")
-    assert w.contract_check("v2.3.2", tmp_path)["verdict"] == "exit 1"
-    stub_run(0, "all checks pass\n")
-    assert w.contract_check("v2.3.3", tmp_path)["verdict"] == "exit 0"
+    # Prose without a Contract C file receipt never falls back to regexing "9 check(s) failed" or "all checks pass".
+    assert w.contract_check("v2.3.2", tmp_path, runner=make_runner(1, "9 check(s) failed\n"))["verdict"] == "exit 1"
+    assert w.contract_check("v2.3.3", tmp_path, runner=make_runner(0, "all checks pass\n"))["verdict"] == "exit 0"
 
 
-# ---------------------------------------------------------------- Antigravity in gather() (V3)
+# ---------------------------------------------------------------- live gather() without stored-verdict reads
 
-def test_gather_records_antigravity_hash_and_verdict_without_changing_the_message(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    binary = home / ".local/bin/agy"
-    binary.parent.mkdir(parents=True)
-    binary.write_bytes(b"#!/bin/sh\nANTIGRAVITY_AGENT=1\n")
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
-    import oc_native
-    monkeypatch.setitem(oc_native.BINARY_PATHS, "antigravity", binary)
-    sha = __import__("hashlib").sha256(binary.read_bytes()).hexdigest()
-    state = oc_native._state_root()
-    state.mkdir(parents=True, exist_ok=True)
-    (state / f"check-antigravity-{sha[:12]}.json").write_text(
-        __import__("json").dumps({"schema": 1, "runtime": "antigravity", "state": "items",
-                                  "binary": {"path": str(binary), "sha256": sha}}))
-
+def test_gather_records_antigravity_hash_and_verdict_without_changing_the_message(tmp_path):
+    """D2 gather() reads live OpenCode/Claude versions with zero timeouts and never reads stored Antigravity verdicts."""
+    from types import SimpleNamespace
     answers = {
         ("opencode", "--version"): (0, "2.4.5\n"),
         ("gh", "api"): (0, "[]"),
@@ -134,30 +122,34 @@ def test_gather_records_antigravity_hash_and_verdict_without_changing_the_messag
         ("npm", "view"): (0, "2.1.337\n"),
     }
 
-    def fake_run(cmd, timeout):
-        for key, answer in answers.items():
-            if tuple(cmd[:len(key)]) == key:
-                return answer
-        return (1, "")
+    def fake_runner(cmd, **kwargs):
+        assert "timeout" not in kwargs
+        head = (Path(cmd[0]).name, *cmd[1:])
+        for key, (rc, out) in answers.items():
+            if tuple(head[:len(key)]) == key:
+                return SimpleNamespace(returncode=rc, stdout=out, stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
 
-    monkeypatch.setattr(w, "run", fake_run)
-    found = dict(w.gather(), report="/x/report.txt")
-    assert found["antigravity_installed"] == sha[:12]
-    assert found["antigravity_verdict"] == "items"
+    found = dict(w.gather(runner=fake_runner), report="/x/report.txt")
+    assert found["opencode_installed"] == "2.4.5"
+    assert found["claude_installed"] == "2.1.337"
+    assert found["claude_newest"] == "2.1.337"
+    assert "antigravity_installed" not in found and "antigravity_verdict" not in found
     plain = {k: v for k, v in found.items() if not k.startswith("antigravity_")}
     assert w.message(found) == w.message(plain)
     assert w.needs_attention(found) == w.needs_attention(plain)
 
 
-def test_gather_records_no_antigravity_when_its_binary_is_absent(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
-    import oc_native
-    monkeypatch.setattr(oc_native, "BINARY_PATHS", {})
+def test_gather_records_no_antigravity_when_its_binary_is_absent():
+    """Failed live probes record None versions and visible errors without reading stored verdicts."""
+    from types import SimpleNamespace
 
-    def fake_run(cmd, timeout):
-        return (1, "")
+    def fake_runner(cmd, **kwargs):
+        assert "timeout" not in kwargs
+        return SimpleNamespace(returncode=1, stdout="", stderr="unavailable")
 
-    monkeypatch.setattr(w, "run", fake_run)
-    found = w.gather()
-    assert found["antigravity_installed"] is None and found["antigravity_verdict"] is None
+    found = w.gather(runner=fake_runner)
+    assert found["opencode_installed"] is None and found["claude_installed"] is None
+    assert "antigravity_installed" not in found and "antigravity_verdict" not in found
+    assert {"opencode_installed", "opencode_newest", "claude_installed", "claude_newest"} <= set(found["errors"])
+    assert w.needs_attention(found) is True

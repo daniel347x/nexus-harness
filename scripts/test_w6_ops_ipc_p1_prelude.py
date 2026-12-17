@@ -27,9 +27,9 @@ SCRIPTS = ROOT / "scripts"
 PRELUDE = SCRIPTS / "_published_source_prelude.sh"
 SCRIPT_WRAPPERS = (
     "oc.sh", "oc_seat.sh", "oc_map_refresh.sh", "oc_measure.sh",
-    "oc_self_resume.sh", "oc_upgrade.sh", "restart_oc_server.sh",
+    "oc_upgrade.sh", "restart_oc_server.sh",
     "start_after_reboot.sh", "claude_host.sh", "claude_restart.sh",
-    "claude_manager_headless.sh", "claude_manager_interim.sh",
+    "claude_manager_headless.sh",
     "agy_version.sh", "claude_version.sh",
 )
 MISSING = object()
@@ -186,10 +186,10 @@ def test_every_script_wrapper_sources_one_shared_prelude_with_declarative_inputs
     ("scripts/claude_restart.sh", ["--warm"], True),
     ("scripts/claude_restart.sh", ["--status"], False),
     ("scripts/claude_restart.sh", ["--operations"], False),
-    ("scripts/claude_restart.sh", ["--recover", "operation-1"], False),
+    ("scripts/claude_restart.sh", ["--recover", "operation-1"], True),
     ("scripts/oc_upgrade.sh", ["--rollback"], True),
     ("scripts/restart_oc_server.sh", ["--warm"], True),
-    ("scripts/restart_oc_server.sh", ["--check-managers"], False),
+    ("scripts/restart_oc_server.sh", ["--after-stop", "--key", "k1"], False),
     *[(f"scripts/{name}", ["status"], False) for name in SCRIPT_WRAPPERS
       if name not in ("oc.sh", "claude_restart.sh", "oc_upgrade.sh", "restart_oc_server.sh")],
 ])
@@ -237,7 +237,9 @@ def test_bound_oc_fast_path_starts_only_its_target_interpreter(tmp_path, mode):
                           capture_output=True, text=True, timeout=20)
     assert done.returncode == 37, (done.stdout, done.stderr)
     assert not route.exists()
-    assert nul_args(py_args) == ["-X", "utf8", str(root / "scripts/oc_receipt.py"), "--help"]
+    assert nul_args(py_args) == [
+        "-X", "utf8", str(root / "scripts/_oc_cli_run.py"), str(root / "scripts/oc_receipt.py"), "--help",
+    ]
 
 
 def test_checkout_local_manifest_does_not_masquerade_as_a_published_runtime(tmp_path):

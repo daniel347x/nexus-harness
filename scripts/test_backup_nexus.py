@@ -42,7 +42,13 @@ class _FixedClock:
 
 
 def _ports(dt: datetime) -> engine.BackupPorts:
-    return engine.BackupPorts(_FakeSystemd(), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(dt))
+    return engine.BackupPorts(
+        _FakeSystemd(),
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        _FixedClock(dt),
+        due_ring_port=(lambda *a, **kw: []),
+    )
 
 
 class _Missing:
@@ -125,6 +131,11 @@ def _make_nodes_env(
         },
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
+        "backup_due_s": {
+            "1h": 9000,
+            "verify": 691200,
+            **({"library-daily": 93600} if with_library else {}),
+        },
         "stale_minutes": {"1h": 150, "library": 1560, "verify": 11520},
         "busy_fail_minutes": {"default": 40, "1h": 40},
         "stage_reserve_bytes": 1024 * 1024,

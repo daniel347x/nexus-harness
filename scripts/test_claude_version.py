@@ -23,8 +23,17 @@ WRAPPER = SCRIPTS_DIR / "claude_version.sh"
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="symlinks and shell fakes: WSL/Linux only")
 
-FAKE = """#!/bin/sh
-me=$(readlink -f "$0")
+STDIO_PROBE_SH = """if [ "$1" = "-p" ]; then
+  while IFS= read -r line; do
+    rid=$(printf '%s\\n' "$line" | sed -n 's/.*"request_id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')
+    [ -n "$rid" ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\\n' "$rid"
+    case "$line" in *'"end_session"'*) exit 0 ;; esac
+  done
+  exit 0
+fi
+"""
+
+FAKE = "#!/bin/sh\n" + STDIO_PROBE_SH + """me=$(readlink -f "$0")
 if [ "$1" = "--version" ]; then echo "$(basename "$me") (Claude Code)"; exit 0; fi
 if [ "$1" = "install" ]; then
   echo "install $2" >> "$HOME/install.log"
@@ -39,8 +48,7 @@ SETTINGS = {"permissions": {"allow": ["Bash"]}, "model": "opus", "autoUpdatesCha
 
 # A fake installer that creates the scratch HOME's directories itself (the real one does), can install the newest
 # release when no version is given, and reports a configurable exit code. It never downloads anything.
-FAKE_INSTALLER = """#!/bin/sh
-me=$(readlink -f "$0")
+FAKE_INSTALLER = "#!/bin/sh\n" + STDIO_PROBE_SH + """me=$(readlink -f "$0")
 if [ "$1" = "--version" ]; then echo "$(basename "$me") (Claude Code)"; exit 0; fi
 if [ "$1" = "install" ]; then
   mkdir -p "$HOME/.local/share/claude/versions" "$HOME/.local/bin"
@@ -57,8 +65,7 @@ exit 0
 # A fake native installer that honours XDG_DATA_HOME as the real one does, and records the destination it resolved
 # plus the NAME (never a value) of each isolation variable it can still see, to $FAKE_LOG — an absolute path outside
 # the scratch HOME, so the record survives cmd_check's own cleanup.
-FAKE_XDG_INSTALLER = """#!/bin/sh
-me=$(readlink -f "$0")
+FAKE_XDG_INSTALLER = "#!/bin/sh\n" + STDIO_PROBE_SH + """me=$(readlink -f "$0")
 if [ "$1" = "--version" ]; then echo "$(basename "$me") (Claude Code)"; exit 0; fi
 if [ "$1" = "install" ]; then
   v="${2:-2.1.401}"
@@ -278,7 +285,8 @@ def test_check_of_a_binary_file_writes_its_verdict_and_a_missing_path_exits_one(
     home = make_home(tmp_path)
     state = tmp_path / "state"
     fixture = tmp_path / "2.1.355"
-    fixture.write_text("#!/bin/sh\nCLAUDE_CODE_SESSION_ID=fixture\n")
+    fixture.write_text("#!/bin/sh\n" + STDIO_PROBE_SH + "CLAUDE_CODE_SESSION_ID=fixture\n")
+    fixture.chmod(0o755)
     code, out = run_bound(home, bound_repo, "check", str(fixture), "--state-root", str(state))
     assert code == 0, out
     verdict = json.loads((state / f"check-claude-{sha12(fixture)}.json").read_text())
@@ -356,7 +364,7 @@ def test_mark_good_prints_the_verdict_state_beside_the_version(bound_repo, tmp_p
     assert code == 0, out
     assert "verdict: clean" in out
     empty = tmp_path / "empty-state"
-    code, out = run_bound(home, bound_repo, "mark-good", env_extra={"XDG_STATE_HOME": str(empty)})
+    code, out = run_bound(home, bound_repo, "mark-good", "--state-root", str(empty))
     assert code == 0, out
     assert "verdict: none" in out
 
