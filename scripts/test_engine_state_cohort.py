@@ -582,9 +582,11 @@ def _make_boot_file(tmp_path: Path, boot_id: str = "boot-test-uuid-0001") -> Pat
 class _FakeWorkflowy:
     """In-memory Workflowy stub supporting node.edit, node.append_note, and read_note for 7b tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, page_names: dict[str, str] | None = None) -> None:
         self.notes: dict[str, str] = {}
+        self.page_names: dict[str, str] = dict(page_names or {})
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.reads: list[str] = []
 
     async def __aenter__(self) -> "_FakeWorkflowy":
         return self
@@ -605,7 +607,10 @@ class _FakeWorkflowy:
         raise AssertionError(f"unexpected call: {family}.{verb}")
 
     async def read_note(self, handle: str) -> tuple[str, str]:
-        return (f"ConductorState {handle}", self.notes[handle])
+        self.reads.append(handle)
+        name = self.page_names.get(handle, f"ConductorState {handle}")
+        note = self.notes.get(handle, "")
+        return (name, ("\n" + note) if note else "")
 
 
 # ------------------------------------------------------------------------------ 19 targeted tests
@@ -1417,7 +1422,7 @@ def test_retry_reaches_7c_after_7b_emptied_batons(tmp_path: Path, monkeypatch: p
     backups_dir.mkdir()
     boot_file = _make_boot_file(tmp_path)
     missing_host_db = tmp_path / "host.sqlite3"
-    fake_wf = _FakeWorkflowy()
+    fake_wf = _FakeWorkflowy(page_names={"[ap:ST0001]": "ConductorState · v2"})
     fixed_now = lambda: datetime(2026, 12, 15, 10, 0, 0, tzinfo=timezone.utc)
 
     # Run 1: 7a succeeds, 7b publishes and empties all baton rows, 7c refuses on missing host.sqlite3
@@ -1433,6 +1438,7 @@ def test_retry_reaches_7c_after_7b_emptied_batons(tmp_path: Path, monkeypatch: p
         )
     assert exc1.value.code == "unreadable_source"
     assert "[ap:ST0001]" in fake_wf.notes
+    assert fake_wf.reads == ["[ap:ST0001]", "[ap:ST0001]"]
     assert cutover.count_remaining_baton_rows(db_path) == 0
     with Store.reader(db_path, raise_on_stale=True) as reader:
         assert reader.read("SELECT COUNT(*) FROM programs")[0][0] == 0

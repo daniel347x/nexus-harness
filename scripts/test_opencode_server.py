@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from urllib.parse import urlparse
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -451,10 +452,12 @@ class CleanEnvironmentTests(unittest.TestCase):
                      patch.object(memory_cap_host, 'cgroup', return_value=group):
                     out = self.replace(warm=warm, ticket=ticket)
                     proxy_cmd = ['systemctl', 'reload', 'oc-payload-proxy.service']
+                    origin = urlparse(s.transport_routes.opencode_base())
+                    port = origin.port if origin.port is not None else {'http': 80, 'https': 443}[origin.scheme]
                     expected = ([] if warm else [proxy_cmd]) + [
                         expected_service_argv('get', capped=False),
-                        expected_service_argv('set', 'hostname', s.HOSTNAME, capped=capped),
-                        expected_service_argv('set', 'port', str(s.PORT), capped=capped),
+                        expected_service_argv('set', 'hostname', origin.hostname, capped=capped),
+                        expected_service_argv('set', 'port', str(port), capped=capped),
                         expected_service_argv('set', 'env', 'UV_PROJECT_ENVIRONMENT',
                                               s.SERVICE_ENV['UV_PROJECT_ENVIRONMENT'], capped=capped),
                         expected_service_argv(last, capped=capped),
@@ -839,7 +842,7 @@ class PtyHandoffTests(unittest.TestCase):
              patch.object(s, 'oc_call', return_value={'handoff': ticket}) as call:
             record, why = s.request_pty_handoff(123)
         self.assertEqual(why, 'PTY handoff prepared')
-        self.assertEqual(record, {'source': {'pid': 123, 'url': f'http://{s.HOSTNAME}:{s.PORT}', 'id': 'svc-1'},
+        self.assertEqual(record, {'source': {'pid': 123, 'url': s.transport_routes.opencode_base(), 'id': 'svc-1'},
                                   'handoff': ticket, 'expiresAt': ticket['expiresAt']})
         call.assert_called_once_with('POST', s.PTY_HANDOFF_ROUTE, {}, timeout=15)
 
