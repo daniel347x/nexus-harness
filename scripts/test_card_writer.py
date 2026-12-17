@@ -60,6 +60,19 @@ def test_w1_f1_launch_failure_run_directory_evidence(state, run_dir, detail):
     assert next(f['detail'] for f in card['faults'] if f['code'] == state) == detail
 
 
+def test_stored_pre_cutover_colon_item_is_normalized_not_refused():
+    """A record stored before the structured-reason cutover (96 exited sessions on 12-17) carries its item's reason
+    colon-packed; its card still writes, so the Catalog never retries one failing card forever (to-do [ap:CW3XTU])."""
+    legacy = 'collection_refused:no_settings_readback'
+    record = {'execution_id': CC, 'state': 'exited', 'owner': 'gone', 'generation': 1,
+              'items': [{'key': [CC, 1, legacy], 'reason': legacy, 'raised_at': 1796610000.0, 'detail': None,
+                         'disposed': None}]}
+    card = claude_card(record, live=(0, None, 0, None))
+    assert card['items'][0]['key'][2] == {'code': 'collection_refused', 'subtype': 'no_settings_readback'}
+    with pytest.raises(ValueError):
+        sc.item(CC, 1, legacy, raised_at=1796610000.0)  # new producers stay strict
+
+
 def _harvest():
     """Every literal dict in the Claude test files that reads as a host record (``owner`` and another record key)."""
     files = sorted(glob.glob(str(SCRIPTS / 'test_*claude*.py')) + glob.glob(str(SCRIPTS / 'claude_headless' /

@@ -8,7 +8,7 @@ them.
 Pure: no I/O, no clock read, no host object. ``agy_reads.card_body`` calls ``neon_card`` in the publisher's worker
 thread; the Catalog's card body gains ``card1`` from ``claude_card`` in H2.1-wire.
 """
-from session_card import card, decider, epoch_seconds, lifetime_class, prompt_input_tokens
+from session_card import card, decider, epoch_seconds, lifetime_class, normalize_legacy_item, prompt_input_tokens
 
 from .settlement import _settlement_holds, owner_proved_gone
 
@@ -33,6 +33,16 @@ def _tasks(record):
         return []
     return [{'id': str(task), 'generation': record.get('generation'), 'state': 'running', 'end_reason': None}
             for task in tasks]
+
+
+def _stored_items(items):
+    """A Claude record's stored items for card/1. An item a record stored before the structured-reason cutover keeps
+    its colon-packed reason (``'collection_refused:no_settings_readback'``), which ``item()`` refuses; it is rebuilt by
+    the historical normalizer, so one old record can never make every card write of it fail and leave the Catalog
+    unready (to-do [ap:CW3XTU])."""
+    return [normalize_legacy_item(row) if isinstance(row, dict) and isinstance(row.get('key'), list)
+            and len(row['key']) == 3 and isinstance(row['key'][2], str) and ':' in row['key'][2] else row
+            for row in items or ()]
 
 
 def _forgotten(record):
@@ -308,7 +318,7 @@ def claude_card(record, *, live):
         schedule={'coverage': 'complete', 'calls': [], 'denied': 0},  # DISABLE_CRON=1, proved per generation
         settled_since=settled_since, close=record.get('close'), release=record.get('release'),
         holds=record.get('holds') or (),
-        items=record.get('items') or (), faults=faults, forgotten=_forgotten(record),
+        items=_stored_items(record.get('items')), faults=faults, forgotten=_forgotten(record),
         unknown=['outcome'] if episode['outcome'] == 'unknown' else (),
         display=_display_fields(record, is_neon=False), context=_claude_context(record),
         store={'kind': 'host_claude', 'identity': None})
