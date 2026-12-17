@@ -2555,10 +2555,28 @@ def record_output(
     }
 
 
+_CANONICAL_CLAUDE_MODEL_RE = re.compile(r"anthropic/[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+# @beacon[
+#   id=engine.state.sessions@confirm_model,
+#   slice_labels=opc-claude-host-sessions,opc-claude-seats,
+#   kind=ast,
+#   comment=The one writer of sessions.model (Claude and Neon, once per generation). A Claude value must already be canonical anthropic/<native> (no short form, #variant or [1m]) because adoption and reconnect read it back through native_model_arg; anything else is refused here, so no caller or hand backfill can store a form the readers reject.,
+# ]
 def confirm_model(tx: Any, *, session: str, generation: int, model: str) -> bool:
     """Write engine-confirmed `sessions.model` once per generation for Claude or Neon (never OpenCode)."""
     if not isinstance(model, str) or not model.strip():
         raise StateRefused("invalid_argument", "model must be a non-empty string")
+    row = tx.execute(
+        "SELECT engine FROM sessions WHERE id = ? AND generation = ?",
+        (session, generation),
+    ).fetchone()
+    if row is not None and row["engine"] == "claude" and not _CANONICAL_CLAUDE_MODEL_RE.fullmatch(model):
+        raise StateRefused(
+            "invalid_argument",
+            f"a Claude sessions.model must be canonical 'anthropic/<native>', got {model!r}",
+        )
     cur = tx.execute(
         """UPDATE sessions
            SET model = ?

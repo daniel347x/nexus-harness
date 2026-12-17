@@ -2739,7 +2739,12 @@ def test_x11_per_engine_proofs_and_neon_immutable_setup_receipt():
 
             # confirm_model writes once on Claude & Neon, refuses/no-ops on OpenCode.
             assert sessions.confirm_model(tx, session="cc_p", generation=1, model="anthropic/claude-opus-4-6") is True
-            assert sessions.confirm_model(tx, session="cc_p", generation=1, model="openai/gpt-6-sol") is False
+            assert sessions.confirm_model(tx, session="cc_p", generation=1, model="anthropic/claude-other") is False
+            # A Claude model in any non-canonical form is refused outright (adoption reads it via native_model_arg).
+            for bad in ("openai/gpt-6-sol", "claude-opus-5-5", "anthropic/claude-opus-5-5#high", "anthropic/claude-opus-5-5[1m]"):
+                with pytest.raises(StateRefused) as bad_exc:
+                    sessions.confirm_model(tx, session="cc_p", generation=1, model=bad)
+                assert bad_exc.value.code == "invalid_argument"
             assert sessions.confirm_model(tx, session="agy_p", generation=1, model="google/gemini-4-neon") is True
             assert sessions.confirm_model(tx, session="oc_p", generation=1, model="openai/gpt-6-sol") is False
 
