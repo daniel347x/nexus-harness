@@ -334,7 +334,7 @@ def room_inventory(cut_ms=None, *, room=None) -> dict:
         if cut_ms is not None:
             since = float(cut_ms) / 1000.0
             born = _room_pages(
-                lambda cursor: opened.sessions_born(since, None, limit=ROOM_PAGE, cursor=cursor),
+                lambda cursor: opened.sessions_born(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
                 "Room.sessions_born",
             )
             for item in born:
@@ -373,7 +373,7 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
         if not live_only and cut_ms is not None:
             since = float(cut_ms) / 1000.0
             for row in _room_pages(
-                lambda cursor: opened.sessions_born(since, None, limit=ROOM_PAGE, cursor=cursor),
+                lambda cursor: opened.sessions_born(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
                 "Room.sessions_born",
             ):
                 if row.get("id") and str(row.get("engine") or "").lower() == "antigravity":
@@ -502,7 +502,7 @@ def window_inventory(cut_ms: float, *, programs=(), room=None) -> Window:
                 canonical[row["id"]] = row
         since = float(cut_ms) / 1000.0
         for row in _room_pages(
-            lambda cursor: opened.sessions_born(since, None, limit=ROOM_PAGE, cursor=cursor),
+            lambda cursor: opened.sessions_born(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
             "Room.sessions_born",
         ):
             if row.get("id"):

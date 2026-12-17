@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -130,7 +131,7 @@ def _room_fork_pages(room: Any) -> list[ForkPage]:
     cursor: str | None = None
     seen: set[str] = set()
     while True:
-        born_ans = _check_room_answer(room.sessions_born(None, None, limit=200, cursor=cursor), "sessions_born")
+        born_ans = _check_room_answer(room.sessions_born(0.0, time.time(), limit=200, cursor=cursor), "sessions_born")
         for row in born_ans.get("items") or []:
             if not isinstance(row, dict) or row.get("role") != "manager_fork":
                 continue
