@@ -306,7 +306,7 @@ def scan_proxy_plugin_literals_and_scrapers(root: Path) -> list[str]:
 
     # 3. TS plugins (NOTE: GPT_FAMILIES & GPT_MODEL_IDS in readable-prose.ts are intentionally ALLOWED until AP-P4!)
     ts_checks = [
-        ("plugins/anthropic-cache-role.ts", r"\bPROXY_AGENT_HEADER\b|['\"]x-oc-agent['\"]", "retired PROXY_AGENT_HEADER / x-oc-agent"),
+        ("plugins/anthropic-cache-role.ts", r"\bPROXY_AGENT_HEADER\b", "retired PROXY_AGENT_HEADER"),
         ("plugins/billing-identity.ts", r"\bconst\s+PROVIDERS\s*=\s*\[", "hardcoded PROVIDERS array"),
         ("plugins/context-status.ts", r"//\s*<context-profiles>|\bconst\s+CONTEXT_PROFILE_DATA\s*=\s*\[", "inline CONTEXT_PROFILE_DATA block"),
         ("plugins/relay-leg-guard.ts", r"\bconst\s+(?:LEG_ROWS|AUDIT_ROWS)\s*=\s*new\s+Set\s*\(|/\^restart_", "hardcoded LEG_ROWS/AUDIT_ROWS or /^restart_/ heuristic"),

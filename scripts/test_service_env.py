@@ -10,6 +10,7 @@ fixtures stage the real host exec through it.
 import ast
 import json
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -46,6 +47,11 @@ def stage_host_launcher(scripts: Path):
     scripts.mkdir(exist_ok=True)
     shutil.copyfile(HERE / 'memory_cap_host.py', scripts / 'memory_cap_host.py')
     shutil.copyfile(HERE / 'memory_cap_exec.py', scripts / '_memory_cap_exec_impl.py')
+    eng = scripts / 'engine'
+    if not eng.exists():
+        eng.mkdir(exist_ok=True)
+        shutil.copyfile(HERE / 'engine' / '__init__.py', eng / '__init__.py')
+        shutil.copyfile(HERE / 'engine' / 'identity.py', eng / 'identity.py')
     (scripts / 'memory_cap_exec.py').write_text(
         "from _memory_cap_exec_impl import Profile, TOOLS, warn\n\n"
         "def cgroup():\n    return '/init.scope'\n\n"
@@ -75,14 +81,14 @@ def test_each_service_holds_no_planted_name_and_every_declared_starter_name(serv
     # Every declared name this starter had is held; the manager's names (less its runtime ones) are held too.
     missing = [name for name in declaration['starter'] if name in PLANTED and name not in built.env]
     assert missing == []
-    assert built.env['HOME'] == '/home/someone' and built.env['LANG'] == 'C.UTF-8' and built.env['SHELL'] == '/bin/bash'
+    assert built.env['HOME'] == pwd.getpwuid(os.getuid()).pw_dir and built.env['LANG'] == 'C.UTF-8' and built.env['SHELL'] == '/bin/bash'
     assert 'CLAUDE_CODE_SESSION_ID' not in built.env
     assert built.env['TERM'] == 'manager-term'  # a declared name the manager also holds
     assert [name for name in ('PATH', 'PWD', 'OLDPWD', 'SHLVL', '_') if name in built.env] == ['PATH']
     record = built.record
     assert set(record) == {'service', 'inventory', 'manager', 'starter', 'built', 'set', 'fallback', 'path_skipped'}
     assert record['service'] == service and record['inventory'] == native_surface.revision()
-    assert record['built'] == ['PATH'] and record['fallback'] is False
+    assert record['built'] == ['HOME', 'PATH'] and record['fallback'] is False
     for key in ('manager', 'starter', 'set', 'path_skipped'):
         assert record[key] == sorted(record[key]) and all(isinstance(name, str) for name in record[key])
 
@@ -107,17 +113,14 @@ def test_extra_is_set_last_and_recorded_by_name(manager):
 
 
 def test_an_unreadable_manager_is_the_named_fallback_and_never_a_refusal(monkeypatch):
+    """D2 fail-closed contract: an unreadable user manager raises ServiceEnvironmentError with zero starter fallback."""
     def broken():
-        raise OSError('no user manager')
+        raise service_env.ServiceEnvironmentError('no user manager')
 
     monkeypatch.setattr(service_env, '_read_manager_env', broken)
     monkeypatch.setattr(service_env, '_is_wsl', lambda: False)
-    built = build('payload-proxy', starter={**PLANTED, **MANAGER})
-    assert built.record['fallback'] is True
-    assert not [name for name in PLANTED if name in built.env]
-    assert built.env['HOME'] == '/home/someone'  # MANAGER_BASE from the starter
-    assert built.env['PATH'].split(os.pathsep)[2:] == ['/usr/bin', '/bin']  # the starter's PATH, not the manager's
-    assert built.record['manager'] == sorted(name for name in MANAGER if name in service_env.MANAGER_BASE)
+    with pytest.raises(service_env.ServiceEnvironmentError, match='no user manager'):
+        build('payload-proxy', starter={**PLANTED, **MANAGER})
 
 
 def test_the_real_manager_is_read_once_and_its_names_are_taken_less_runtime_ones():
@@ -134,14 +137,16 @@ def test_path_is_the_local_bins_then_the_manager_then_the_declared_wsl_tails(man
     system.mkdir(parents=True)
     profile = tmp_path / 'C' / 'Users' / 'someone'
     (profile / 'AppData' / 'Local' / 'Apps').mkdir(parents=True)
+    os_home = pwd.getpwuid(os.getuid()).pw_dir
     monkeypatch.setattr(service_env, '_is_wsl', lambda: True)
     monkeypatch.setattr(service_env, '_windows_user_profile', lambda: profile)
     monkeypatch.setattr(native_surface, 'path_config', lambda: {
+        'base_posix_path': (),
         'wsl_system_tail': (str(system), str(tmp_path / 'missing')),
         'windows_user_tail': ('AppData/Local/Apps', 'AppData/Local/Missing')})
     built = build('claude-host')
     entries = built.env['PATH'].split(os.pathsep)
-    assert entries[:2] == ['/home/someone/.local/bin', '/home/someone/.opencode/bin']
+    assert entries[:2] == [f'{os_home}/.local/bin', f'{os_home}/.opencode/bin']
     assert entries[2:4] == ['/usr/bin', '/bin']
     assert str(system) in entries and str(profile / 'AppData/Local/Apps') in entries
     assert entries.index(str(system)) < entries.index(str(profile / 'AppData/Local/Apps'))
@@ -156,14 +161,15 @@ def test_a_non_wsl_host_appends_no_tail_and_runs_no_wsl_subprocess(manager, monk
     monkeypatch.setattr(service_env, '_windows_user_profile', must_not_run)
     built = build('claude-host')
     assert built.record['path_skipped'] == []
-    assert built.env['PATH'].split(os.pathsep)[2:] == ['/usr/bin', '/bin']
+    expected_tail = list(dict.fromkeys(['/usr/bin', '/bin', *native_surface.path_config()['base_posix_path']]))
+    assert built.env['PATH'].split(os.pathsep)[2:] == expected_tail
 
 
 def test_an_unresolvable_profile_names_the_relative_entry_never_a_path(manager, monkeypatch):
     monkeypatch.setattr(service_env, '_is_wsl', lambda: True)
     monkeypatch.setattr(service_env, '_windows_user_profile', lambda: None)
     monkeypatch.setattr(native_surface, 'path_config', lambda: {
-        'wsl_system_tail': (), 'windows_user_tail': ('AppData/Local/Microsoft/WindowsApps',)})
+        'base_posix_path': (), 'wsl_system_tail': (), 'windows_user_tail': ('AppData/Local/Microsoft/WindowsApps',)})
     built = build('claude-host')
     assert built.record['path_skipped'] == ['AppData/Local/Microsoft/WindowsApps']
     assert 'WindowsApps' not in built.env['PATH']
@@ -175,7 +181,7 @@ def test_no_user_path_or_value_reaches_the_record(manager, monkeypatch, tmp_path
     monkeypatch.setattr(service_env, '_is_wsl', lambda: True)
     monkeypatch.setattr(service_env, '_windows_user_profile', lambda: profile)
     monkeypatch.setattr(native_surface, 'path_config', lambda: {
-        'wsl_system_tail': (), 'windows_user_tail': ('AppData/Local/Missing',)})
+        'base_posix_path': (), 'wsl_system_tail': (), 'windows_user_tail': ('AppData/Local/Missing',)})
     built = build('manager-app')
     assert 'private-name' not in json.dumps(built.record)
 
@@ -230,7 +236,8 @@ def test_exec_service_mode_runs_the_command_in_the_built_environment(tmp_path):
     seen = json.loads(out.stdout)
     assert not [name for name in PLANTED if name in seen]
     assert seen['OPC_TARGET_NEXUS_COMMIT'] == 'abc'  # a declared starter name the caller had
-    assert seen['HOME'] == '/home/someone'
+    assert seen['HOME'] == pwd.getpwuid(os.getuid()).pw_dir
+    assert seen['TERM'] == 'manager-term'
     line = out.stderr.strip()
     assert line.startswith('service=manager-app inventory=') and ' fallback=false' in line
     assert 'path_skipped=0' in line
@@ -361,16 +368,38 @@ def _kill_group(process, pid: int | None = None):
             pass
 
 
+def _stage_private_host_manager(root: Path) -> dict[str, str]:
+    """Seed a private union engine store and a controlled fake systemctl that passes OC_ENGINE_DIR to the built host."""
+    import _test_u3_host_fixture
+
+    engine_dir = root / 'engine'
+    engine_dir.mkdir(mode=0o700)
+    _test_u3_host_fixture.open_union_engine_store(engine_dir / 'engine.sqlite3').close()
+    bin_dir = root / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'systemctl'
+    stub.write_text(
+        f"#!/bin/sh\nprintf 'PATH=/usr/bin:/bin\\nLANG=C.UTF-8\\nOC_ENGINE_DIR={engine_dir}\\n"
+        f"OC_TEST_ISOLATION=1\\n'\n",
+        encoding='utf-8',
+    )
+    stub.chmod(0o755)
+    env = dict(os.environ, **PLANTED, OC_TEST_ISOLATION='1')
+    env['PATH'] = str(bin_dir) + os.pathsep + env.get('PATH', '/usr/bin:/bin')
+    return env
+
+
 def test_serve_reexecutes_once_into_the_built_environment():
     built = build('claude-host')
     python = shutil.which('python3', path=built.env['PATH'])
     assert python, 'the built PATH must resolve python3'
     root = _scratch('serve')
     socket = root / 'host.sock'
+    starter_env = _stage_private_host_manager(root)
     process = subprocess.Popen([sys.executable, str(HERE / 'claude_host.py'), '--socket-path', str(socket),
                                 '--state-root', str(root / 'state'), 'serve'],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               env=dict(os.environ, **PLANTED), start_new_session=True)
+                               env=starter_env, start_new_session=True)
     pid = None
     try:
         pid = _host_health(socket)['host_pid']
@@ -383,12 +412,15 @@ def test_serve_reexecutes_once_into_the_built_environment():
 def test_start_passes_the_built_environment_and_writes_the_names_only_summary():
     root = _scratch('start')
     socket = root / 'host.sock'
+    starter_env = _stage_private_host_manager(root)
     launched = subprocess.run([sys.executable, str(HERE / 'claude_host.py'), '--socket-path', str(socket),
                                '--state-root', str(root / 'state'), 'start'],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,
-                              env=dict(os.environ, **PLANTED))
+                              env=starter_env)
     assert launched.returncode == 0, launched.stderr
-    pid = json.loads(launched.stdout.strip().splitlines()[-1])['host_pid']
+    report = json.loads(launched.stdout.strip().splitlines()[-1])
+    assert report['phase'] == 'completed', report
+    pid = report['new_host']['pid']
     try:
         assert _host_health(socket)['host_pid'] == pid
         _assert_served_clean(pid, Path(shutil.which('python3', path=build('claude-host').env['PATH'])), root,
@@ -409,22 +441,19 @@ def test_start_passes_the_built_environment_and_writes_the_names_only_summary():
 SPAWNS = {'Popen', 'run', 'call', 'check_call', 'check_output', 'create_subprocess_exec',
           'create_subprocess_shell', 'spawn', 'popen', 'execve', 'execvpe'}
 DYNAMIC_SPAWN_TARGETS = (ast.BoolOp, ast.IfExp, ast.Call)  # the `(spawn or oc_usage_wake._SPAWN)(...)` form
-V1A_FILES = ('scripts/claude_host.py', 'scripts/opencode_server.py', 'scripts/oc_desk.py',
-             'scripts/memory/gitwriter.py', 'scripts/engine/seats/batch.py')
-V1A_SPAWN_SITES = {'claude_host.py': 2, 'opencode_server.py': 4, 'oc_desk.py': 2,
-                   'memory/gitwriter.py': 1, 'engine/seats/batch.py': 1}
+V1A_FILES = ('scripts/claude_host.py', 'scripts/claude_headless/restart.py', 'scripts/opencode_server.py')
+V1A_SPAWN_SITES = {'claude_host.py': 1, 'claude_headless/restart.py': 1, 'opencode_server.py': 4}
 HOST_LANE_APPROVED_PASSTHROUGHS = {
-    ('accounts.py', 'auth_status'), ('accounts.py', 'enroll'),
-    ('channels.py', 'spawn_pipes'), ('channels.py', 'spawn'),
-    ('delete_guard_review.py', 'claude_run'), ('fork_notice.py', 'probe'),
-    ('host.py', 'subscription_preflight'), ('host.py', 'launch'),
+    ('accounts.py', 'auth_status'),
+    ('antigravity.py', 'spawn_in_transient_scope'), ('antigravity.py', 'launch'), ('antigravity.py', '_attach'),
+    ('channels.py', 'spawn'),
+    ('host.py', 'launch'), ('host.py', 'fork'), ('host.py', 'resume'),
     ('login_flow.py', '_manual_exchange'), ('stdio_probe.py', 'probe'),
 }
 V1B_PENDING_HOST_LANE_SITES = set()
 """Sites V1b has not converted yet: empty since the child rule reached every hand-built host environment."""
 V1B_CONVERTED_HOST_LANE_SITES = {
-    ('antigravity.py', 'quota_read'), ('census.py', '_run_in_child'),
-    ('agy_observer_worker.py', 'start'), ('projector.py', '_child_from_disk'),
+    ('antigravity.py', 'quota_read'), ('restart.py', '_default_spawn_host'),
 }
 """The four host-lane sites V1b converted from a hand-built environment to ``service_env.child_environment``.
 
@@ -596,9 +625,9 @@ def test_np3_every_spawn_environment_in_the_v1a_files_is_built_and_traced():
         counts[str(path.relative_to(HERE))] = checked
         failures += [f'{relpath}: {problem}' for problem in _unapproved_extras(tree)]
     assert failures == []
-    # Every V1a file has at least one site, and the four detached-child starts are among them.
+    # Every surviving V1a spawn file has at least one built-environment site.
     assert all(count >= 1 for count in counts.values()), counts
-    assert sum(counts.values()) >= 10
+    assert sum(counts.values()) == sum(V1A_SPAWN_SITES.values())
     assert counts == V1A_SPAWN_SITES
 
 
@@ -689,8 +718,7 @@ def test_v1b_the_planted_names_reach_no_host_lane_child_and_both_launches_record
     dropped names (names only, never values).
     """
     import asyncio
-    import subprocess as subprocess_module
-    from claude_headless import accounts, antigravity, census, launch
+    from claude_headless import antigravity, census, launch
 
     planted = dict(PLANTED)
     for name, value in planted.items():
@@ -701,17 +729,16 @@ def test_v1b_the_planted_names_reach_no_host_lane_child_and_both_launches_record
     def namespaced(env):
         return sorted(name for name in env if name in planted and name not in kept)
 
-    monkeypatch.setattr(accounts, 'selected_account',
-                        lambda **kwargs: {'label': 'scratch', 'config_dir': None, 'identity': 'scratch', 'epoch': 0})
     monkeypatch.setattr(launch, '_resolve_bearer', lambda environ=None: 'scratch-bearer')
     monkeypatch.setattr(launch, 'resolve_workflowy_endpoint',
                         lambda *args, **kwargs: {'url': 'http://127.0.0.1:8766/mcp', 'source': 'explicit'})
 
-    # 1. A Claude launch: sanitize_environment on os.environ.
+    # 1. A Claude launch: sanitize_environment on os.environ with explicit admitted account.
     claude = launch.build_launch(
         tmp_path, native_uuid='3ae84e1e-0d58-47d4-97a9-6111eba2a11d', cwd=str(tmp_path),
         model='claude-haiku-5-5', effort='low', system_prompt='planted\n',
-        workflowy_url='http://127.0.0.1:8766/mcp')
+        workflowy_url='http://127.0.0.1:8766/mcp',
+        account={'label': 'scratch', 'config_dir': None, 'identity': 'scratch', 'epoch': 0})
     assert namespaced(claude['env']) == []
     assert {name: claude['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
     assert set(dropped_expected) <= set(claude['safe']['removed_env_names'])
@@ -723,11 +750,11 @@ def test_v1b_the_planted_names_reach_no_host_lane_child_and_both_launches_record
     run_dir = tmp_path / 'neon'
     run_dir.mkdir()
     neon = antigravity.build_launch(
-        {'execution_id': 'neon-planted', 'generation': 1, 'host_socket': str(tmp_path / 'host.sock'),
-         'run_dir': str(run_dir)}, 'planted-binding')
+        execution_id='neon-planted', generation=1, run_dir=run_dir,
+        host_socket=tmp_path / 'host.sock', binding='planted-binding')
     assert namespaced(neon['env']) == []
     assert {name: neon['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
-    assert set(dropped_expected) <= set(neon['safe']['removed_env_names'])
+    assert set(dropped_expected) <= set(neon['removed_env_names'])
 
     # 3. The quota read, through its popen seam.
     captured = {}
@@ -740,27 +767,14 @@ def test_v1b_the_planted_names_reach_no_host_lane_child_and_both_launches_record
         raise _Stop
 
     runtime = antigravity.Runtime.__new__(antigravity.Runtime)
-    runtime.spawn_lock = asyncio.Lock()
-    runtime._before_quota_spawn = None
-    runtime._get_gate = lambda: {'state': 'open'}
-    runtime._pending_open = {}
     runtime.quota_popen = quota_popen
     with pytest.raises(_Stop):
         asyncio.run(runtime.quota_read())
     assert namespaced(captured['env']) == []
     assert {name: captured['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
 
-    # 4. The census child.
-    seen = {}
-
-    def fake_run(argv, **kwargs):
-        seen['env'] = kwargs.get('env')
-        return subprocess_module.CompletedProcess(argv, 0, stdout='{}', stderr='')
-
-    monkeypatch.setattr(census.subprocess, 'run', fake_run)
-    assert census._run_in_child('by_binding', {'binding_hash': '', 'env_name': 'X'}) == {}
-    assert namespaced(seen['env']) == []
-    assert {name: seen['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
+    # 4. Census reads /proc directly in Python (zero child subprocess).
+    assert not hasattr(census, '_run_in_child')
 
 
 def test_np8_no_record_or_summary_line_carries_a_value(manager):
@@ -774,19 +788,19 @@ def test_np8_no_record_or_summary_line_carries_a_value(manager):
 def test_the_boot_upgrade_and_restart_callers_start_through_the_builder():
     boot = (HERE / 'start_after_reboot.sh').read_text()
     assert 'CLEAN=' not in boot and '"${CLEAN[@]}"' not in boot
-    assert 'bash "$HERE/../proxy/oc_payload_proxy.sh" start' in boot
+    assert 'systemctl start oc-engine.service oc-manager-app.service oc-payload-proxy.service' in boot
     assert ('python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py" --service opencode \\\n'
-            '    "$OPENCODE_BIN" service start') in boot
-    assert 'python3 "$HERE/service_env.py" --child bash "$HERE/oc.sh" standing ensure --wait-ready' in boot
+            '      "$OPENCODE_BIN" service start') in boot
+    assert 'systemctl start oc-standing-recover.service' in boot
     upgrade = (HERE / 'oc_upgrade.sh').read_text().replace(' \\\n    ', ' ')
     assert 'service_env.py" --service opencode "$BIN" api get /api/info' in upgrade
     restart = (HERE / 'claude_restart.sh').read_text()
     assert '--check --service claude-host' in restart
     assert '-h|--help|--status|--status=*|--operations) ;;' in restart
     proxy = (REPO / 'proxy' / 'oc_payload_proxy.sh').read_text()
-    assert '--check --service payload-proxy' in proxy
-    assert ('"$HERE/../scripts/service_env.py" --service payload-proxy') in proxy
-    pane = (REPO / 'transcription-pane' / 'start.sh').read_text()
+    assert 'native_surface.path_config()["base_posix_path"]' in proxy
+    assert 'ExecStart=/usr/bin/python3 ${mem_host} /usr/bin/python3 ${proxy_entry} supervise' in proxy
+    pane = (REPO / 'transcription-pane' / 'start.sh').read_text().replace(' \\\n    ', ' ')
     assert 'service_env.py" --service manager-app' in pane and '--check --service manager-app' in pane
 
 
