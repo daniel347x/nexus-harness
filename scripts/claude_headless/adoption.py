@@ -11,6 +11,7 @@ and is never named in ``restart_drained_streams`` on any future clean exit. Zero
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
 from pathlib import Path
 import sqlite3
 import sys
@@ -20,10 +21,12 @@ _SCRIPTS = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import oc_backend
 from engine.state.process import BOOT_ID_PATH, PROC, read_process
 from . import channels
 
 PROTOCOL = 1
+logger = logging.getLogger(__name__)
 
 
 def report(host: Any, session_id: str | None, outcome: str) -> None:
@@ -37,6 +40,12 @@ def report(host: Any, session_id: str | None, outcome: str) -> None:
 
 
 
+# @beacon[
+#   id=opc-adoption@adopt_all,
+#   slice_labels=opc-claude-restart,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Host-start adoption loop: reads every open or undrained Claude and Neon row from engine.sqlite3 and hands each to takeover; one row that raises is logged with its session id and reported uncertain, so a single bad row never stops a host start.,
+# ]
 def adopt_all(
     host: Any,
     *,
@@ -63,13 +72,20 @@ def adopt_all(
            ORDER BY id ASC"""
     )
     for row in rows:
-        takeover(
-            host,
-            dict(row),
-            drained_streams=allowed_streams,
-            proc=proc,
-            boot_id_path=boot_id_path,
-        )
+        record = dict(row)
+        try:
+            takeover(
+                host,
+                record,
+                drained_streams=allowed_streams,
+                proc=proc,
+                boot_id_path=boot_id_path,
+            )
+        except Exception:
+            # One row never stops the host: that row is reported uncertain, loudly, and adoption goes on.
+            session_id = record.get("id")
+            logger.exception("adoption: session %r could not be adopted; reported uncertain", session_id)
+            report(host, session_id if isinstance(session_id, str) else None, "uncertain")
     return {k: list(v) for k, v in host.warm.items()}
 
 
@@ -77,7 +93,7 @@ def adopt_all(
 #   id=opc-adoption@takeover,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Judge one engine.sqlite3 session row at adoption strictly via I-9 read_process and host.sqlite3 restart_drained_streams: holds on not known, adopts alive or undrained gone generations without signaling or sleep loops, and restricts input writes strictly to named drained streams.,
+#   comment=Judge one engine.sqlite3 session row at adoption strictly via I-9 read_process and host.sqlite3 restart_drained_streams: holds on not known, adopts alive or undrained gone generations without signaling or sleep loops, and restricts input writes strictly to named drained streams. A row that cannot be built (a non-canonical model, a missing file) is reported uncertain; adopt_all also isolates any unexpected per-row error, so one bad row never stops a host start.,
 # ]
 def takeover(
     host: Any,
@@ -127,7 +143,8 @@ def takeover(
             proc=proc,
             boot_id_path=boot_id_path,
         )
-    except (channels.ProcessNotKnownError, channels.ShortFile, OSError, ValueError):
+    except (channels.ProcessNotKnownError, channels.ShortFile, OSError, ValueError, oc_backend.SeatError) as error:
+        logger.warning("adoption: session %s reported uncertain: %s", session_id, error)
         report(host, session_id, "uncertain")
         return True
     return True
@@ -182,7 +199,6 @@ def build(
     stream_known = bool(is_alive and input_stream_known)
 
     if engine == "claude":
-        import oc_backend
         from .host import NativeSession
 
         sid = session_id[3:] if session_id.startswith("cc-") else session_id
