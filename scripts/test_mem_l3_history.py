@@ -43,7 +43,7 @@ def test_archive_only_conversation_selection_reuses_the_excluded_seat_rule(tmp_p
         return rows
     monkeypatch.setattr(manager_turns.l1_history, "history_rows", history_rows)
     selected, info = manager_turns.conversations(after=1000, live=False)
-    assert len(selected) == 1 and selected[0].source == "history"
+    assert len(selected) == 1 and selected[0].source == "historical" and selected[0].copy == "historical"
     assert calls == [{"bodies": False, "archive_path": None, "after": 1000}]
     assert info["reason"] == "archive-only read"
 

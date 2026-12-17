@@ -25,20 +25,35 @@ def test_a_recorded_answer_is_used_without_chat_or_usage_proof(tmp_path, monkeyp
         "deliverable": str(answer), "unchecked": str(gaps), "nudged": False,
         "reasons": [] if phase == "done" else ["A provider sentence never seen before."],
     }
-    run = {"scratch": str(tmp_path), "seatChoices": {"answerer": [row["agent"]]}, "seats": {"answerer": [row]}}
+    run = {"scratch": str(tmp_path), "programless": True,
+           "seatChoices": {"answerer": [row["agent"]]}, "seats": {"answerer": [row]}}
 
     def unavailable(*args, **kwargs):
         raise RuntimeError("The native usage source cannot be read.")
 
+    class FakeRoom:
+        def session(self, sid, *, live=False):
+            assert sid == row["session"]
+            return {
+                "ok": True,
+                "data": {
+                    "id": sid,
+                    "engine": "claude",
+                    "model": "anthropic/claude-opus-5-5",
+                    "variant": "xhigh",
+                    "login": None,
+                    "context_window": None,
+                },
+            }
+
     monkeypatch.setattr(answering, "read_conversation", unavailable)
-    monkeypatch.setattr(answering, "agent_window", lambda agent: None)
-    monkeypatch.setattr(answering, "seat_provenance", lambda *a: (None, None))
-    monkeypatch.setattr(answering.seat, "start_quick", lambda **kw: pytest.fail("The seat already ended."))
+    monkeypatch.setattr(answering, "model_window", lambda model, **kw: 1_000_000)
+    monkeypatch.setattr(answering.research, "_start_one", lambda *a, **kw: pytest.fail("The seat already ended."))
 
     async def progress(**changes):
         run.update(copy.deepcopy(changes))  # The real owner replaces its in-memory receipt too.
 
-    result = asyncio.run(answering.answer(run, "The material.", wf=object(), progress=progress))
+    result = asyncio.run(answering.answer(run, "The material.", wf=object(), progress=progress, room=FakeRoom()))
     assert result["status"] == "ready"
     assert "OK" in result["text"]
     assert result["answerer"]["usageUnavailable"] == "The native usage source cannot be read."

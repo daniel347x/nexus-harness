@@ -205,7 +205,7 @@ def test_an_unquoted_handle_a_windows_path_and_a_relative_path_under_the_working
 
 
 def member(sid, *, created, updated=None, title="", agent=None, model=None, kind=None, row=None, socket=None,
-           status="idle", parent=None, claude=None):
+           status="idle", shows=None, parent=None, claude=None):
     metadata = {"program": "[ap:PROG01]"}
     if kind:
         metadata["kind"] = kind
@@ -216,10 +216,23 @@ def member(sid, *, created, updated=None, title="", agent=None, model=None, kind
     session = {"id": sid, "parentID": parent, "title": title, "agent": agent,
                "model": model or {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
                "metadata": metadata, "time": {"created": created * 1000, "updated": (updated or created) * 1000}}
-    if status is not None:
+    if row:
+        session["row"] = row
+    if socket:
+        session["socket"] = socket
+    if shows is not None:
+        session["shows"] = shows
+    elif status is not None:
         session["status"] = status
     if claude is not None:
         session.pop("status", None)
+        if shows is None:
+            phase = claude.get("phase")
+            busy_kinds = claude.get("busy_kinds") or []
+            if phase == "done":
+                session["shows"] = "done"
+            elif phase == "running":
+                session["shows"] = "bg-wait" if busy_kinds == ["background_tasks"] else "busy"
         session.update(backend="claude", claude=claude)
     return session
 
@@ -232,19 +245,19 @@ def roster(tmp_path):
     members = [member(f"cc-{number:08d}-0000-4000-8000-000000000000", created=NOW - 100_000 + number * 100,
                       updated=NOW - 90_000, title=f"[ap:PROG01]-{number:03d} · PROGRAM · Program", agent="conductor",
                       kind="conductor", model={"providerID": "anthropic", "id": "claude-opus-5-5", "variant": "xhigh"},
-                      claude={"phase": "done", "reasons": []}, row="CONDUCTOR" if number % 2 else None)
+                      shows="idle" if number == 25 else "ended", row="CONDUCTOR" if number % 2 else None)
                for number in range(6, 26)]
     members[-1]["time"]["updated"] = NOW * 1000  # -025 was active just now
     members += [member(f"ses_w{number:02d}", created=NOW - 200_000 + number * 10, title=f"Worker {number}",
                        agent="quick-sol61-xhigh", row="IMPL.primary", socket=f"[ap:SOCK{number:02d}]",
-                       status="busy" if number == 1 else "idle")
+                       shows="busy" if number == 1 else "ended")
                 for number in range(1, 41)]
-    members += [member("ses_h1", created=NOW - 300_000, kind="helper", agent="quick-ds41go-flash", status="busy", parent="ses_w40"),
-                member("ses_h2", created=NOW - 290_000, kind="helper", agent="quick-ds41go-flash", parent="ses_w40"),
-                member("ses_h3", created=NOW - 280_000, kind="helper", agent="quick-ds41go-flash", parent="ses_w39"),
-                member("ses_read", created=NOW - 10, title="old unstamped worker", agent="quick-opus55-max"),
+    members += [member("ses_h1", created=NOW - 300_000, kind="helper", agent="quick-ds41go-flash", shows="busy", parent="ses_w40"),
+                member("ses_h2", created=NOW - 290_000, kind="helper", agent="quick-ds41go-flash", shows="ended", parent="ses_w40"),
+                member("ses_h3", created=NOW - 280_000, kind="helper", agent="quick-ds41go-flash", shows="ended", parent="ses_w39"),
+                member("ses_read", created=NOW - 10, title="old unstamped worker", agent="quick-opus55-max", shows="idle"),
                 member("ses_title", created=NOW - 5, title="[ap:PROG01] ▸ seat · [ap:SOCK99] · implementer · build it",
-                       agent="build", model={"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"})]
+                       agent="build", model={"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}, shows="idle")]
     path = tmp_path / "usage.sqlite"
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE sessions (id TEXT, agent TEXT, model TEXT, thinking_level TEXT, seat_role TEXT)")
@@ -263,7 +276,7 @@ def test_sessions_list_every_live_one_the_newest_20_conductors_and_30_others_the
     conductors = [line for line in lines if "· -0" in line]
     assert [line.rsplit("· -", 1)[1] for line in conductors] == [f"{number:03d}" for number in range(25, 5, -1)]
     workers = [line for line in lines if line.startswith("- ses_w")]
-    # every live one (busy, or active within a day: worker 1, helper 1, the two newest sessions, -025), the newest
+    # every live one (busy or live idle: worker 1, helper 1, the two newest sessions, -025), plus the newest
     # 30 others (the two newest sessions and workers 40-13), so worker 1 is listed whatever its age
     assert len(workers) == 29 and workers[0].startswith("- ses_w40 ") and workers[-2].startswith("- ses_w13 ")
     assert workers[-1].startswith("- ses_w01 ") and workers[-1].endswith("live busy · socket [ap:SOCK01]")
@@ -282,15 +295,14 @@ def test_session_lines_carry_row_label_agent_or_model_liveness_and_the_title_fal
     members, registry, path = roster(tmp_path)
     lines = {line.split(" · ", 1)[0][2:]: line for line in V.session_lines(members, registry, usage_db=path)["lines"]}
     assert lines["cc-00000025-0000-4000-8000-000000000000"] == (
-        "- cc-00000025-0000-4000-8000-000000000000 · CONDUCTOR Conductor · claude-opus-5-5#xhigh · live idle · -025")
-    assert lines["ses_w40"] == "- ses_w40 · IMPL.primary builds something new · quick-sol61-xhigh · live idle · socket [ap:SOCK40]"
-    assert lines["ses_read"] == "- ses_read · RESEARCH.measure measures or counts · quick-opus55-max · live idle"
-    assert lines["ses_title"] == "- ses_title · unknown · gpt-6.1-sol#high · live idle"
+        "- cc-00000025-0000-4000-8000-000000000000 · CONDUCTOR · claude-opus-5-5#xhigh · live idle · -025")
+    assert lines["ses_w40"] == "- ses_w40 · IMPL.primary · quick-sol61-xhigh · ended · socket [ap:SOCK40]"
+    assert lines["ses_read"] == "- ses_read · RESEARCH.measure · quick-opus55-max · live idle"
+    assert lines["ses_title"] == "- ses_title · not recorded · gpt-6.1-sol#high · live idle"
     unknown = member("ses_x", created=NOW, title="no role here", status=None)
-    assert V.session_lines([unknown], [])["lines"] == ["- ses_x · unknown · gpt-6.1-sol#xhigh · live"]
-    busy = member("cc-1", created=NOW, claude={"phase": "running", "reasons": ["turn open"], "busy_kinds": ["turn"]})
-    waiting = member("cc-2", created=NOW, claude={"phase": "running", "reasons": ["claude: 2 background task(s)"],
-                                                  "busy_kinds": ["background_tasks"]})
+    assert V.session_lines([unknown], [])["lines"] == ["- ses_x · not recorded · gpt-6.1-sol#xhigh · not known"]
+    busy = member("cc-1", created=NOW, shows="busy")
+    waiting = member("cc-2", created=NOW, shows="bg-wait")
     states = {line.split(" · ", 1)[0][2:]: line.rsplit(" · ", 1)[1] for line in V.session_lines([busy, waiting], [])["lines"]}
     assert states == {"cc-1": "live busy", "cc-2": "live idle"}
 
@@ -307,7 +319,7 @@ def test_registry_conductors_missing_from_the_snapshot_are_trimmed_and_the_datab
     assert V.session_lines([], registry, usage_db=path)["lines"] == [
         "- ses_gone · Conductor · gpt-6.1-sol#xhigh · trimmed · -003"]
     assert V.session_lines([], registry, usage_db=tmp_path / "missing.sqlite")["lines"] == [
-        "- ses_gone · Conductor · model unknown · trimmed · -003"]
+        "- ses_gone · conductor · model unknown · trimmed · -003"]
 
 
 def decision(number, core, title, text):
@@ -434,12 +446,16 @@ def index_members():
 
 
 def room_policies(answers):
-    """A Room stand-in for Part A: ``Room.policy(handle)`` answers from ``answers`` ({} when it holds none).
-
-    Room is the policy authority (P6): Part A of a full program is the StageConfiguration its `stage_config_handle`
-    names, and a quick program's policy block, never the root seed re-promoted."""
+    """A Room stand-in for Part A: ``Room.program(handle)`` & ``Room.program_kind(handle)`` answer from ``answers``."""
     class FakeRoom:
         store = SimpleNamespace(close=lambda: None)
+
+        def program(self, handle, *, live=False):
+            return {"ok": True, "data": answers.get(handle, {})}
+
+        def program_kind(self, handle):
+            row = answers.get(handle, {})
+            return {"ok": True, "data": {"kind": row.get("kind")} if row.get("kind") else {}}
 
         def policy(self, handle):
             return {"ok": True, "data": answers.get(handle, {})}
@@ -479,8 +495,8 @@ def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_ind
     assert "- [ap:H7FOFB] · 📦 Worker Clause · SEATS THROUGH THE PACKAGE MANAGER" in block
     assert '- DECISION [ap:DC0001] "' in block and "→ [ap:8ANYJC], [ap:DDXU5A]\n" in block
     assert "→ [ap:FUQ5BQ], `/mnt/c/tmp/dbn-airlock/recon`" in block
-    assert "- cc-11adeaf6-1280-4c40-98d3-dbcd756aa5db · CONDUCTOR Conductor · claude-opus-5-5#xhigh · live idle · -001" in text
-    assert "- ses_impl · IMPL.primary builds something new · quick-sol61-xhigh · live busy · socket [ap:UOHDPH]" in text
+    assert "- cc-11adeaf6-1280-4c40-98d3-dbcd756aa5db · CONDUCTOR · claude-opus-5-5#xhigh · live idle · -001" in text
+    assert "- ses_impl · IMPL.primary · quick-sol61-xhigh · live busy · socket [ap:UOHDPH]" in text
     measure = result["measure"]
     assert measure["characters"] == len(text) and measure["estimatedTokens"] == -(-len(text) * 10 // 22)
     assert measure["items"] == {"B": 2} and set(measure["parts"]) == {"B"}
@@ -495,8 +511,9 @@ def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_ind
 
 
 def test_the_standing_gatherer_s_references_block_is_the_tool_mode_block_byte_for_byte():
-    tool, _ = build()
-    alone = asyncio.run(V.references(airlock_packet(), wf=IndexWF(), packet_path="/x/deterministic-packet.txt"))
+    tool, _ = build(policies=AIRLOCK_POLICY)
+    with room_policies(AIRLOCK_POLICY):
+        alone = asyncio.run(V.references(airlock_packet(), wf=IndexWF(), packet_path="/x/deterministic-packet.txt"))
     assert alone["text"].replace("the packet file, /x/deterministic-packet.txt", "the packet file") == \
         tool["references"]["text"]
     assert alone["entries"] == tool["references"]["entries"] and alone["decisions"] == tool["references"]["decisions"]
@@ -531,7 +548,7 @@ def test_a_failed_title_read_leaves_handles_and_a_note_never_an_exception():
             return await super().call(family, verb, params)
     result, _ = build(Broken(), policies=AIRLOCK_POLICY)
     assert "- [ap:GDR001] · title unavailable" in result["references"]["text"]
-    assert result["references"]["text"].rstrip().endswith("the batched read failed (daemon restarting).")
+    assert result["references"]["text"].rstrip().endswith("render_nodes failed (RuntimeError: daemon restarting).")
 
 
 def commit_repo(tmp_path):

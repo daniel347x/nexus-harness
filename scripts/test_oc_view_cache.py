@@ -271,9 +271,9 @@ def test_over_budget_full_rebuild_is_owed(why, kwargs):
 
 # ----------------------------------------------------------------------------- tool mode's sizes and keys
 
-SMALL = {"size": "small", "budget": 60_000, "selection": 48_000, "ceiling": 90_000, "target": 0.24}
-MEDIUM = {"size": "medium", "budget": 150_000, "selection": 120_000, "ceiling": 225_000, "target": 0.375}
-LARGE = {"size": "large", "budget": 250_000, "selection": 200_000, "ceiling": 375_000, "target": 0.525}
+SMALL = {"size": "small", "budget": 60_000, "selection": 48_000, "ceiling": 90_000}
+MEDIUM = {"size": "medium", "budget": 150_000, "selection": 120_000, "ceiling": 225_000}
+LARGE = {"size": "large", "budget": 250_000, "selection": 200_000, "ceiling": 375_000}
 
 
 def test_tool_mode_constants():
@@ -281,16 +281,20 @@ def test_tool_mode_constants():
     assert (vc.THREAD_GUARD_TOKENS, vc.ELIDE_CHARS, vc.ELIDE_HEAD, vc.ELIDE_TAIL) == (80_000, 4_000, 2_500, 1_000)
 
 
-@pytest.mark.parametrize("size,numbers", [("small", SMALL), ("medium", MEDIUM), ("large", LARGE),
-                                          (None, LARGE), (" Medium\n", MEDIUM), ("LARGE", LARGE)])
-def test_tool_numbers_for_the_three_words_and_the_default(size, numbers):
+@pytest.mark.parametrize("size,numbers,target_1m", [
+    ("small", SMALL, 0.24), ("medium", MEDIUM, 0.375), ("large", LARGE, 0.525),
+    (None, LARGE, 0.525), (" Medium\n", MEDIUM, 0.375), ("LARGE", LARGE, 0.525),
+])
+def test_tool_numbers_for_the_three_words_and_the_default(size, numbers, target_1m):
     assert vc.tool_numbers(size) == numbers
+    assert vc.tool_numbers(size, window=1_000_000) == {**numbers, "target": target_1m}
 
 
 @pytest.mark.parametrize("size", ["180K", "180k", "180000", 180_000, " 180K "])
 def test_tool_numbers_for_a_token_count(size):
-    assert vc.tool_numbers(size) == {"size": "180K", "budget": 180_000, "selection": 144_000,
-                                     "ceiling": 270_000, "target": 0.42}
+    base_numbers = {"size": "180K", "budget": 180_000, "selection": 144_000, "ceiling": 270_000}
+    assert vc.tool_numbers(size) == base_numbers
+    assert vc.tool_numbers(size, window=1_000_000) == {**base_numbers, "target": 0.42}
 
 
 @pytest.mark.parametrize("size,label,budget", [("30K", "30K", 30_000), ("30000", "30K", 30_000),
@@ -298,8 +302,9 @@ def test_tool_numbers_for_a_token_count(size):
                                                ("123456", "123456", 123_456), ("250K", "250K", 250_000)])
 def test_tool_numbers_bounds_are_inclusive_and_a_count_keeps_its_own_label(size, label, budget):
     numbers = vc.tool_numbers(size)
-    assert (numbers["size"], numbers["budget"]) == (label, budget)
-    assert numbers["target"] == (numbers["ceiling"] + 150_000) / 1_000_000
+    assert (numbers["size"], numbers["budget"]) == (label, budget) and "target" not in numbers
+    with_window = vc.tool_numbers(size, window=1_000_000)
+    assert with_window["target"] == (numbers["ceiling"] + 150_000) / 1_000_000
 
 
 @pytest.mark.parametrize("size", ["29999", "29K", "301K", "300001", "0", 29_999, 301_000, "huge", "", " ",
@@ -417,7 +422,8 @@ def test_a_question_stored_standalone_joins_the_shared_history_like_any_other():
 
 
 def test_dans_own_newest_questions_join_the_window_when_more_than_ten_author_questions_crowd_them_out():
-    dans = [{"hint": f"Dan's question {n}", "at": NOW - 2000 + n} for n in range(5)]
+    manager = {"kind": "manager", "program": None, "own": False}
+    dans = [{"hint": f"Dan's question {n}", "at": NOW - 2000 + n, "asker": manager} for n in range(5)]
     authors = [{"hint": f"Author question {n}", "at": NOW - 1000 + n, "promptAuthor": True} for n in range(12)]
     entries = history({"hint": None, "at": NOW - 3000}, *dans, *authors)
     rows = vc.earlier_questions(entries, "Following up on that: why?")
@@ -429,7 +435,7 @@ def test_dans_own_newest_questions_join_the_window_when_more_than_ten_author_que
     shuffled = dict(reversed(list(entries.items())))
     assert [row["key"] for row in vc.earlier_questions(shuffled, "Following up on that: why?")] == \
         dans_keys[2:] + author_keys[2:]
-    late = {"hint": "Dan's late question", "at": NOW - 500}
+    late = {"hint": "Dan's late question", "at": NOW - 500, "asker": manager}
     entries.update(history(late))
     rows = vc.earlier_questions(entries, "Next?")
     assert [row["key"] for row in rows] == dans_keys[3:] + author_keys[3:] + [vc.account_key(PROGRAM, late["hint"])]
@@ -444,7 +450,7 @@ def test_an_unmarked_history_is_dans_and_gives_exactly_the_newest_ten():
 
 
 def test_words_dan_asked_stay_his_when_a_prompt_author_asks_them_again():
-    dans = {"hint": "What changed?", "at": NOW - 30}
+    dans = {"hint": "What changed?", "at": NOW - 30, "asker": {"kind": "manager", "program": None, "own": False}}
     author = {"hint": "What changed?", "at": NOW - 10, "promptAuthor": True, "tools": True}
     alone = {"hint": "Only the author asked this", "at": NOW - 20, "promptAuthor": True}
     rows = vc.earlier_questions(history(dans, author, alone), "Next")
@@ -454,23 +460,23 @@ def test_words_dan_asked_stay_his_when_a_prompt_author_asks_them_again():
 
 
 @pytest.mark.parametrize("asker, marker, expected", [
-    (None, False, None),
+    (None, False, {"kind": "not_recorded"}),
     ({"kind": "manager", "program": None, "own": False}, False, None),
     ({"kind": "fork", "program": None, "own": False}, False, None),
-    ({"kind": "unknown", "program": None, "own": False}, False, None),
+    ({"kind": "unknown", "program": None, "own": False}, False, {"kind": "unknown"}),
     ({"kind": "conductor", "program": "[ap:PROGRM]", "own": True}, False, {"kind": "conductor", "own": True}),
     ({"kind": "worker", "program": "[ap:OTHER1]", "own": False}, False, {"kind": "worker", "own": False}),
     ({"kind": "helper", "program": None, "own": False}, False, {"kind": "helper"}),
     ({"kind": "session", "program": None, "own": False}, False, {"kind": "session"}),
     ({"kind": "inbox", "program": None, "own": False}, False, {"kind": "inbox"}),
     (None, True, {"kind": "prompt_author"}),
-    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, True, {"kind": "prompt_author", "own": True}),
+    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, True, {"kind": "prompt_author"}),
     ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, False, None),
 ])
 def test_who_asked_an_entry_is_dan_or_an_agent_by_its_asker_and_its_marker(asker, marker, expected):
     assert vc.agent_asker(asker, prompt_author=marker) == expected
     if not asker:
-        assert vc.agent_asker(asker) is None
+        assert vc.agent_asker(asker) == {"kind": "not_recorded"}
     elif asker["kind"] == "prompt_author":
         assert vc.agent_asker(asker) == {"kind": "prompt_author", "own": True}
     else:
@@ -479,7 +485,8 @@ def test_who_asked_an_entry_is_dan_or_an_agent_by_its_asker_and_its_marker(asker
 
 def test_agents_questions_are_marked_and_never_crowd_out_dans_own():
     manager = {"kind": "manager", "session": "cc-m", "runtime": "claude", "program": None, "own": False}
-    dans = [{"hint": f"Dan's question {n}", "at": NOW - 2000 + n, **({"asker": manager} if n % 2 else {})}
+    fork = {"kind": "fork", "session": "cc-f", "runtime": "claude", "program": None, "own": False}
+    dans = [{"hint": f"Dan's question {n}", "at": NOW - 2000 + n, "asker": manager if n % 2 else fork}
             for n in range(4)]
     conductor = {"kind": "conductor", "session": "cc-c", "runtime": "claude", "program": "[ap:PROGRM]", "own": True}
     worker = {"kind": "worker", "session": "ses_w", "runtime": "opencode", "program": "[ap:OTHER1]", "own": False}
