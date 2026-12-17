@@ -265,7 +265,8 @@ def _session_dict(inv, row):
     found["stamp_row"] = row["stamp_row"] or found.get("row")
     program_root = row["program_root"] if "program_root" in row.keys() else found.get("program")
     found["program_root"] = program_root
-    if program_root:
+    if isinstance(program_root, str) and program_root.startswith("[ap:"):
+        # Only a program has a kind; a standing seat's lane (lane:allocator, lane:inbox …) does not.
         found["program_kind"] = inv.program_kind(program_root)
     else:
         found["program_kind"] = "not recorded"
