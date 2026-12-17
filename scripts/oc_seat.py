@@ -1677,11 +1677,14 @@ def _start_engine_session(
                 if variant:
                     model_dict["variant"] = variant
             try:
+                # The engine row's `parent` is the one lineage fact; OpenCode's native parentID can only
+                # name another OpenCode session, so a Claude (cc-) or Neon (agy-) parent is not passed.
+                native_parent = parent if role != "manager_sub" and isinstance(parent, str) and parent.startswith("ses") else None
                 created = oc_client.oc_create_session(
                     title=title or socket or role,
                     agent=agent,
                     model=model_dict,
-                    parent=None if role == "manager_sub" else parent,
+                    parent=native_parent,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise oc_backend.SeatError(
