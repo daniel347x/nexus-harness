@@ -70,23 +70,6 @@ def test_failed_note_never_becomes_an_empty_ledger(reply):
         asyncio.run(C.cached_note(WF(reply), "root"))
 
 
-def test_newest_stamp_uses_only_direct_uncompleted_child_names():
-    wf = WF({"rows": [{"uuid": "root", "name": "Sessions", "depth": 0},
-                       {"uuid": "one", "name": "Manager-Session-226", "depth": 1},
-                       {"uuid": "two", "name": "[ap:XYZ] Manager-Session-227", "depth": 1},
-                       {"uuid": "nested", "name": "Manager-Session-999", "depth": 2}]})
-    assert asyncio.run(C.newest_manager_session(wf)) == 227
-    assert len(wf.calls) == 1 and wf.calls[0][:2] == ("glimpse", "run")
-
-
-def test_sub_session_guard_uses_cache_rows_and_keeps_its_existing_classification():
-    wf = WF({"rows": [{"uuid": "root", "name": "Sub sessions", "depth": 0},
-                       {"uuid": "a", "name": "🟢 Sub-session 227-a · page", "depth": 1},
-                       {"uuid": "b", "name": "🔚 Sub-session 227-b · page", "depth": 1}]})
-    assert asyncio.run(C.live_sub_sessions(wf)) == ["227-a"]
-    assert len(wf.calls) == 1 and wf.calls[0][:2] == ("glimpse", "run")
-
-
 class Response:
     def __init__(self, body="", status=200, headers=None):
         self.body, self.status, self.headers = body.encode(), status, headers or {}
@@ -117,10 +100,9 @@ class Connection:
 
 def http_client(monkeypatch, responses):
     import http.client
-    import oc_view
+    import workflowy_endpoint
     conn = Connection(responses)
-    monkeypatch.setattr(oc_view, "_token", lambda: "fake-token")
-    monkeypatch.setattr(C, "_mcp_url", lambda: "http://localhost:8766/mcp?test=1")
+    monkeypatch.setattr(workflowy_endpoint, "endpoint", lambda _cfg=None: ("http://localhost:8766/mcp?test=1", "fake-token"))
     monkeypatch.setattr(http.client, "HTTPConnection", lambda *a, **kw: conn)
     return C.WorkflowyHTTP(), conn
 

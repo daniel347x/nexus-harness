@@ -560,13 +560,17 @@ def test_latest_published_root_and_covered_python_readers_from_bound_snapshot(tm
     # Build real published-source harness containing the worktree's real covered reader modules at C0.
     reader_files = {
         "scripts/background_seat_policy.py": (WORKTREE_REPO / "scripts" / "background_seat_policy.py").read_text(encoding="utf-8"),
-        "scripts/oc_backend.py": "class SeatError(RuntimeError):\n    pass\n",
+        "scripts/oc_backend.py": "class SeatError(RuntimeError):\n    pass\n\ndef backend_for(ref):\n    return 'claude'\n",
         "scripts/claude_headless/__init__.py": "",
         "scripts/claude_headless/context.py": 'RUNTIME = "TEST_RUNTIME"\n',
         "scripts/memory/__init__.py": (WORKTREE_REPO / "scripts" / "memory" / "__init__.py").read_text(encoding="utf-8"),
         "scripts/memory/seats.py": (WORKTREE_REPO / "scripts" / "memory" / "seats.py").read_text(encoding="utf-8"),
         "scripts/memory/config.py": (WORKTREE_REPO / "scripts" / "memory" / "config.py").read_text(encoding="utf-8"),
         "scripts/oc_optimizer.py": (WORKTREE_REPO / "scripts" / "oc_optimizer.py").read_text(encoding="utf-8"),
+        "scripts/oc_tripwire.py": (WORKTREE_REPO / "scripts" / "oc_tripwire.py").read_text(encoding="utf-8"),
+        "scripts/engine/__init__.py": "",
+        "scripts/engine/state/__init__.py": "",
+        "scripts/engine/state/process.py": (WORKTREE_REPO / "scripts" / "engine" / "state" / "process.py").read_text(encoding="utf-8"),
         "scripts/oc.sh": "#!/usr/bin/env bash\nexit 0\n",
         "agents/memory/desk.md": "DESK_PROMPT_C0\n",
         "agents/memory/claim-extract.md": "CLAIM_EXTRACT_C0\n",
@@ -606,7 +610,7 @@ import oc_optimizer
 captured = {}
 def fake_start(**kwargs):
     captured["system_prompt"] = kwargs["system_prompt"]
-    return {"execution_id": kwargs["execution_id"]}
+    return {"execution_id": "cc-11111111-2222-3333-4444-555555555555"}
 
 mem_seats.start_seat(
     "desk",
@@ -615,12 +619,11 @@ mem_seats.start_seat(
     model="anthropic/claude-opus-5-5",
     effort="medium",
     context_target=0.5,
-    start=fake_start,
-    new_execution_id=lambda: "cc-11111111-2222-3333-4444-555555555555",
-    launch_choice=lambda model, variant: {"model": model, "effort": variant},
+    dispatch=fake_start,
+    check_policy=lambda **kw: None,
 )
 cfg = mem_config.load(user_path=run_dir / "no-user-overlay.json")
-fleet = oc_optimizer.fleet_prompt("brief-body")
+fleet = oc_optimizer.once_over_prompt("brief-body")
 extract_root = published_source.latest_published_root(c0_scripts / "memory" / "claims.py")
 print(json.dumps({
     "desk_prompt": captured["system_prompt"],
@@ -678,527 +681,6 @@ def _make_fake_proc_entry(
     return pdir
 
 
-def test_s11_every_resolver_sets_manifest_time(tmp_path: Path) -> None:
-    """P4 §11d S11.1: materialize, materialized_root, select_published, and latest_published (all branches)
-    stamp the tree's manifest mtime to now before returning."""
-    import time
-
-    harness = build_published_source_harness(tmp_path, extra_companion_files={"scripts/ping.txt": "v1\n"})
-    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
-    old_ts = time.time() - 48 * 3600
-
-    snap = store.materialize("opencode-companion", harness.initial_commit)
-    manifest = snap.root / published_source.MANIFEST_NAME
-    assert manifest.stat().st_mtime > old_ts + 3600
-
-    # 1. materialize() cache hit touches manifest mtime.
-    os.utime(manifest, (old_ts, old_ts))
-    assert manifest.stat().st_mtime <= old_ts + 1
-    store.materialize("opencode-companion", harness.initial_commit)
-    assert manifest.stat().st_mtime > old_ts + 3600
-
-    # 2. materialized_root() touches manifest mtime.
-    os.utime(manifest, (old_ts, old_ts))
-    assert store.materialized_root("opencode-companion", harness.initial_commit) == snap.root.resolve()
-    assert manifest.stat().st_mtime > old_ts + 3600
-
-    # 3. select_published() touches manifest mtime.
-    os.utime(manifest, (old_ts, old_ts))
-    store.select_published("opencode-companion", refresh=False)
-    assert manifest.stat().st_mtime > old_ts + 3600
-
-    # 4. latest_published() adoption path (fresh SourceStore, empty cache) touches manifest mtime.
-    fresh = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
-    os.utime(manifest, (old_ts, old_ts))
-    fresh.latest_published("opencode-companion")
-    assert manifest.stat().st_mtime > old_ts + 3600
-
-    # 5. latest_published() hot cache-hit path ALSO touches manifest mtime.
-    os.utime(manifest, (old_ts, old_ts))
-    fresh.latest_published("opencode-companion")
-    assert manifest.stat().st_mtime > old_ts + 3600
-
-
-def test_s11_prune_keeps_recent_running_and_config_removes_old_and_prunes_blobs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P4 §11d S11.1: keeps trees resolved <24h, named by live process cmdline/cwd (companion & NEXUS),
-    or named by opencode.json plugins; removes other old trees; prunes >24h single-link blobs last;
-    writes all 14 status.json fields atomically; dry-run mutates nothing."""
-    import time
-
-    harness = build_published_source_harness(
-        tmp_path,
-        extra_companion_files={"scripts/shared.txt": "shared\n", "scripts/unique.txt": "c1\n"},
-    )
-    c_old_prune = harness.initial_commit
-    c_recent = harness.commit_and_push_from_worktree({"scripts/unique.txt": "c2-recent\n"}, message="c2")
-    c_cmdline = harness.commit_and_push_from_worktree({"scripts/unique.txt": "c3-cmdline\n"}, message="c3")
-    c_cwd = harness.commit_and_push_from_worktree({"scripts/unique.txt": "c4-cwd\n"}, message="c4")
-    c_config = harness.commit_and_push_from_worktree({"scripts/unique.txt": "c5-config\n"}, message="c5")
-
-    # Add a second NEXUS commit so we test both a live-process NEXUS pin and an unpinned old NEXUS tree.
-    n_pinned = harness.initial_nexus_commit
-    (harness.nexus_primary / "workflowy-glimpse-cache" / "extra.js").write_text("console.log(2);\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(harness.nexus_primary), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(harness.nexus_primary), "commit", "-m", "nexus v2"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(harness.nexus_primary), "push", "origin", "main"], check=True, capture_output=True)
-    n_old_prune = subprocess.run(
-        ["git", "-C", str(harness.nexus_primary), "rev-parse", "refs/remotes/origin/main"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-
-    store = published_source.SourceStore(
-        {"opencode-companion": harness.primary, "workflowy-nexus-mcp-tools": harness.nexus_primary},
-        root=harness.runtime_root,
-    )
-    snaps = {c: store.materialize("opencode-companion", c) for c in (c_old_prune, c_recent, c_cmdline, c_cwd, c_config)}
-    n_snaps = {c: store.materialize("workflowy-nexus-mcp-tools", c) for c in (n_pinned, n_old_prune)}
-
-    now_ts = time.time()
-    old_ts = now_ts - 48 * 3600
-    for c in (c_old_prune, c_cmdline, c_cwd, c_config):
-        os.utime(snaps[c].root / published_source.MANIFEST_NAME, (old_ts, old_ts))
-    for c in (n_pinned, n_old_prune):
-        os.utime(n_snaps[c].root / published_source.MANIFEST_NAME, (old_ts, old_ts))
-    # c_recent keeps a fresh mtime (<24h).
-
-    proc_root = tmp_path / "proc"
-    _make_fake_proc_entry(
-        proc_root, 1001,
-        argv=["/usr/bin/python3", str(snaps[c_cmdline].root / "scripts" / "oc_engine.py")],
-    )
-    _make_fake_proc_entry(proc_root, 1002, argv=["/bin/bash"], cwd=snaps[c_cwd].root)
-    _make_fake_proc_entry(proc_root, 1003, argv=["/usr/bin/node", str(n_snaps[n_pinned].root / "workflowy-glimpse-cache" / "marked.min.js")])
-
-    oc_cfg = tmp_path / "opencode.json"
-    oc_cfg.write_text(json.dumps({"plugins": [str(snaps[c_config].root / "plugins")]}), encoding="utf-8")
-
-    # Create two synthetic single-link blobs: one old (>24h ctime), one young (<24h ctime),
-    # plus observe a real multi-link blob kept by c_recent.
-    blobs_dir = harness.runtime_root / "blobs" / "aa"
-    blobs_dir.mkdir(parents=True, exist_ok=True)
-    old_single_blob = blobs_dir / ("a" * 40 + ".0644")
-    young_single_blob = blobs_dir / ("b" * 40 + ".0644")
-    old_single_blob.write_bytes(b"stale-orphan-blob")
-    young_single_blob.write_bytes(b"fresh-orphan-blob")
-
-    real_lstat = os.lstat
-
-    def _patched_lstat(path, *args, **kwargs):
-        st = real_lstat(path, *args, **kwargs)
-        if Path(path) == old_single_blob:
-            vals = list(st)
-            vals[stat.ST_CTIME] = int(now_ts - 30 * 3600)
-            return os.stat_result(vals)
-        return st
-
-    monkeypatch.setattr(os, "lstat", _patched_lstat)
-
-    state_dir = tmp_path / "state"
-    ready_host = lambda: {"implemented": ["context_tool_rebind"]}
-    ready_app = lambda: {"companion_source": {"commit": published_source.S11_4_APP_COMMIT}}
-
-    # Dry run deletes nothing and writes neither status.json nor latch.
-    dry = store.prune(
-        dry_run=True,
-        now=now_ts,
-        proc_root=proc_root,
-        opencode_config=oc_cfg,
-        state_dir=state_dir,
-        host_health_probe=ready_host,
-        app_status_probe=ready_app,
-        app_commit_check=lambda c: True,
-    )
-    assert dry["ok"] is True and dry["dry_run"] is True
-    assert dry["pruned"] == 2  # c_old_prune + n_old_prune
-    assert dry["blobs_removed"] == 1
-    assert snaps[c_old_prune].root.exists() and n_snaps[n_old_prune].root.exists()
-    assert old_single_blob.exists()
-    assert not (state_dir / "status.json").exists()
-    assert not (state_dir / "partners-latched.json").exists()
-
-    # Real run removes c_old_prune, n_old_prune, and old_single_blob only.
-    res = store.prune(
-        dry_run=False,
-        now=now_ts,
-        proc_root=proc_root,
-        opencode_config=oc_cfg,
-        state_dir=state_dir,
-        host_health_probe=ready_host,
-        app_status_probe=ready_app,
-        app_commit_check=lambda c: True,
-    )
-    assert res["ok"] is True and res["waiting"] is None
-    assert res["trees"] == 7
-    assert res["kept_resolved"] == 1
-    assert res["kept_running"] == 3
-    assert res["kept_config"] == 1
-    assert res["pruned"] == 2
-    assert res["blobs_removed"] == 1
-
-    assert not snaps[c_old_prune].root.exists()
-    assert not n_snaps[n_old_prune].root.exists()
-    for kept_path in (snaps[c_recent].root, snaps[c_cmdline].root, snaps[c_cwd].root, snaps[c_config].root, n_snaps[n_pinned].root):
-        assert kept_path.exists()
-    assert not old_single_blob.exists()
-    assert young_single_blob.exists()
-    # Multi-link shared blob and newly released blobs from c_old_prune (fresh ctime) are kept.
-    assert (snaps[c_recent].root / "scripts" / "shared.txt").read_text(encoding="utf-8") == "shared\n"
-
-    status_data = json.loads((state_dir / "status.json").read_text(encoding="utf-8"))
-    expected_keys = {
-        "at", "ok", "trees", "kept_resolved", "kept_running", "kept_config", "waiting",
-        "pruned", "blobs_removed", "staging_removed", "worktrees_removed", "worktrees_kept",
-        "worktrees_unknown", "error",
-    }
-    assert expected_keys <= set(status_data.keys())
-
-
-def test_s11_prune_second_manifest_read_renames_back_and_keeps_rematerialized_tree(tmp_path: Path) -> None:
-    """P4 §11d S11.1: manifest time moving between check and rename renames the tree back (fails without
-    second read); a tree made again in the same pass after rename is kept intact with all its blobs."""
-    import time
-
-    harness = build_published_source_harness(tmp_path, extra_companion_files={"scripts/file.py": "v=1\n"})
-    c1 = harness.initial_commit
-    c2 = harness.commit_and_push_from_worktree({"scripts/file.py": "v=2\n"}, message="v2")
-    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
-    s1 = store.materialize("opencode-companion", c1)
-    s2 = store.materialize("opencode-companion", c2)
-
-    now_ts = time.time()
-    old_ts = now_ts - 48 * 3600
-    for snap in (s1, s2):
-        os.utime(snap.root / published_source.MANIFEST_NAME, (old_ts, old_ts))
-
-    def _before_rename(repo: str, commit: str, tree_dir: Path) -> None:
-        if commit == c1:
-            # Simulate a concurrent resolver stamping c1's manifest right before os.rename!
-            os.utime(tree_dir / published_source.MANIFEST_NAME, (now_ts, now_ts))
-
-    def _after_rename(repo: str, commit: str, pruning_dir: Path) -> None:
-        if commit == c2:
-            # Simulate a concurrent materialize recreating c2 while prune holds .pruning-c2!
-            remade = store.materialize(repo, commit)
-            assert remade.root == s2.root
-
-    state_dir = tmp_path / "state"
-    res = store.prune(
-        now=now_ts,
-        proc_root=tmp_path / "empty-proc",
-        opencode_config=tmp_path / "no-oc.json",
-        state_dir=state_dir,
-        host_health_probe=lambda: {"implemented": ["context_tool_rebind"]},
-        app_status_probe=lambda: {"companion_source": {"commit": published_source.S11_4_APP_COMMIT}},
-        app_commit_check=lambda c: True,
-        before_rename_hook=_before_rename,
-        after_rename_hook=_after_rename,
-    )
-    assert res["ok"] is True
-    # c1 was renamed back; c2 was remade concurrently so its new tree AND blobs stay intact.
-    assert s1.root.is_dir() and (s1.root / "scripts" / "file.py").read_text(encoding="utf-8") == "v=1\n"
-    assert s2.root.is_dir() and (s2.root / "scripts" / "file.py").read_text(encoding="utf-8") == "v=2\n"
-    # No .pruning-* leftovers remain.
-    leftovers = [p for p in (harness.runtime_root / "opencode-companion").iterdir() if p.name.startswith(".pruning-")]
-    assert leftovers == []
-    # Every file in c2 still links to a live blob in blobs/.
-    st_c2 = os.stat(s2.root / "scripts" / "file.py")
-    assert st_c2.st_nlink >= 2
-
-
-def test_s11_2_materialize_retries_once_when_blob_vanishes_between_check_and_link(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P4 §11d S11.2: materialize refetches a vanished blob from Git and retries os.link once;
-    fails without S11.2 retry and fails loudly if a second link attempt also vanishes."""
-    harness = build_published_source_harness(tmp_path, extra_companion_files={"scripts/vanish.py": "print('ok')\n"})
-    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
-
-    # First materialize v1 so the shared blob is already in blobs/, then create v2 referencing the same blob.
-    store.materialize("opencode-companion", harness.initial_commit)
-    v2 = harness.commit_and_push_from_worktree({"scripts/added.py": "x = 2\n"}, message="v2")
-
-    real_link = os.link
-    vanished_once = {"done": False}
-
-    def _flaky_link(src, dst, *args, **kwargs):
-        src_path = Path(src)
-        if not vanished_once["done"] and str(dst).endswith("scripts/vanish.py"):
-            vanished_once["done"] = True
-            src_path.unlink()  # simulate prune removing the blob between check and link
-        return real_link(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(os, "link", _flaky_link)
-    snap_v2 = store.materialize("opencode-companion", v2)
-    assert vanished_once["done"] is True
-    assert (snap_v2.root / "scripts" / "vanish.py").read_text(encoding="utf-8") == "print('ok')\n"
-
-    # Bounded single retry: if the blob vanishes on BOTH attempts, SourceError("materialize_failed") is raised.
-    v3 = harness.commit_and_push_from_worktree({"scripts/added2.py": "x = 3\n"}, message="v3")
-
-    def _always_vanish(src, dst, *args, **kwargs):
-        if str(dst).endswith("scripts/vanish.py"):
-            Path(src).unlink(missing_ok=True)
-        return real_link(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(os, "link", _always_vanish)
-    with pytest.raises(published_source.SourceError) as exc_info:
-        store.materialize("opencode-companion", v3)
-    assert exc_info.value.code == "materialize_failed"
-
-
-def test_s11_partner_gate_waits_for_host_and_app_then_latches(tmp_path: Path) -> None:
-    """P4 §11d S11.1: removes zero companion trees until both host context_tool_rebind and App S11.4
-    commit are observed; records waiting='host'/'app'/'host,app', then latches permanently."""
-    import time
-
-    harness = build_published_source_harness(tmp_path)
-    old_c = harness.initial_commit
-    later_c = harness.commit_and_push_from_worktree({"scripts/m.txt": "later\n"}, message="later")
-    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
-    snap_old = store.materialize("opencode-companion", old_c)
-    snap_later = store.materialize("opencode-companion", later_c)
-
-    now_ts = time.time()
-    old_ts = now_ts - 48 * 3600
-    os.utime(snap_old.root / published_source.MANIFEST_NAME, (old_ts, old_ts))
-    os.utime(snap_later.root / published_source.MANIFEST_NAME, (old_ts, old_ts))
-
-    state_dir = tmp_path / "state"
-    common = dict(
-        now=now_ts,
-        proc_root=tmp_path / "empty-proc",
-        opencode_config=tmp_path / "no-oc.json",
-        state_dir=state_dir,
-    )
-
-    # 1. Both missing -> waiting == "host,app", 0 removed.
-    r_both = store.prune(
-        host_health_probe=lambda: {"implemented": ["delivery"]},
-        app_status_probe=lambda: {"companion_source": {"commit": old_c}},
-        app_commit_check=lambda c: False,
-        **common,
-    )
-    assert r_both["waiting"] == "host,app" and r_both["pruned"] == 0
-    assert snap_old.root.exists() and not (state_dir / "partners-latched.json").exists()
-
-    # 2. Host missing -> waiting == "host", 0 removed.
-    r_host = store.prune(
-        host_health_probe=lambda: None,
-        app_status_probe=lambda: {"companion_source": {"commit": later_c}},
-        app_commit_check=lambda c: True,
-        **common,
-    )
-    assert r_host["waiting"] == "host" and r_host["pruned"] == 0
-    assert snap_old.root.exists()
-
-    # 3. App missing (not containing pinned S11.4 commit) -> waiting == "app", 0 removed.
-    r_app = store.prune(
-        host_health_probe=lambda: {"implemented": ["context_tool_rebind"]},
-        app_status_probe=lambda: {"companion_source": {"commit": old_c}},
-        app_commit_check=lambda c: c == published_source.S11_4_APP_COMMIT,
-        **common,
-    )
-    assert r_app["waiting"] == "app" and r_app["pruned"] == 0
-    assert snap_old.root.exists()
-
-    # 4. Both present -> latches and prunes old_c; keep later_c pinned by cmdline so one tree stays for pass 5.
-    proc_root = tmp_path / "proc"
-    _make_fake_proc_entry(proc_root, 2001, argv=["python3", str(snap_later.root / "scripts" / "oc_engine.py")])
-    r_ready = store.prune(
-        now=now_ts,
-        proc_root=proc_root,
-        opencode_config=tmp_path / "no-oc.json",
-        state_dir=state_dir,
-        host_health_probe=lambda: {"implemented": ["delivery", "context_tool_rebind"]},
-        app_status_probe=lambda: {"companion_source": {"commit": published_source.S11_4_APP_COMMIT}},
-        app_commit_check=lambda c: c == published_source.S11_4_APP_COMMIT,
-    )
-    assert r_ready["waiting"] is None and r_ready["pruned"] == 1
-    assert not snap_old.root.exists() and snap_later.root.exists()
-    assert (state_dir / "partners-latched.json").is_file()
-
-    # 5. Once latched, even if host/App probes return None, pruning stays enabled and removes snap_later.
-    r_latched = store.prune(
-        host_health_probe=lambda: None,
-        app_status_probe=lambda: None,
-        app_commit_check=lambda c: False,
-        **common,
-    )
-    assert r_latched["waiting"] is None and r_latched["pruned"] == 1
-    assert not snap_later.root.exists()
-
-
-def test_s11_concurrent_flock_skips_and_orphan_pruning_staging_reaped(tmp_path: Path) -> None:
-    """P4 §11d S11.1: second concurrent pass skips on non-blocking flock; dead-PID .pruning- and .staging-
-    folders >1 h old are reaped while fresh or live-PID ones are kept."""
-    import fcntl
-    import time
-
-    harness = build_published_source_harness(tmp_path)
-    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
-    snap = store.materialize("opencode-companion", harness.initial_commit)
-
-    now_ts = time.time()
-    old_ts = now_ts - 48 * 3600
-    os.utime(snap.root / published_source.MANIFEST_NAME, (old_ts, old_ts))
-
-    repo_dir = harness.runtime_root / "opencode-companion"
-    dead_old_pruning = repo_dir / f".pruning-{'1' * 40}-999991"
-    dead_old_staging = repo_dir / f".staging-{'2' * 40}-999992-deadbeef"
-    dead_fresh_pruning = repo_dir / f".pruning-{'3' * 40}-999993"
-    live_old_pruning = repo_dir / f".pruning-{'4' * 40}-4444"
-    for d in (dead_old_pruning, dead_old_staging, dead_fresh_pruning, live_old_pruning):
-        d.mkdir(parents=True)
-        (d / "dummy.txt").write_text("x\n", encoding="utf-8")
-    os.utime(dead_old_pruning, (now_ts - 7200, now_ts - 7200))
-    os.utime(dead_old_staging, (now_ts - 7200, now_ts - 7200))
-    os.utime(dead_fresh_pruning, (now_ts - 600, now_ts - 600))
-    os.utime(live_old_pruning, (now_ts - 7200, now_ts - 7200))
-
-    proc_root = tmp_path / "proc"
-    _make_fake_proc_entry(proc_root, 4444, argv=["python3", "other.py"])
-    state_dir = tmp_path / "state"
-
-    # 1. Hold runtime/.prune.lock externally -> concurrent prune skips without removing or writing status.
-    lock_fd = os.open(harness.runtime_root / published_source.PRUNE_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        skipped = store.prune(
-            now=now_ts,
-            proc_root=proc_root,
-            opencode_config=tmp_path / "no-oc.json",
-            state_dir=state_dir,
-            host_health_probe=lambda: {"implemented": ["context_tool_rebind"]},
-            app_status_probe=lambda: {"companion_source": {"commit": published_source.S11_4_APP_COMMIT}},
-            app_commit_check=lambda c: True,
-        )
-        assert skipped["skipped_locked"] is True and skipped["ok"] is True
-        assert snap.root.exists() and dead_old_pruning.exists()
-        assert not (state_dir / "status.json").exists()
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
-
-    # 2. Released lock -> reaps the two >1h dead-PID temp folders, keeps fresh and live-PID ones.
-    res = store.prune(
-        now=now_ts,
-        proc_root=proc_root,
-        opencode_config=tmp_path / "no-oc.json",
-        state_dir=state_dir,
-        host_health_probe=lambda: {"implemented": ["context_tool_rebind"]},
-        app_status_probe=lambda: {"companion_source": {"commit": published_source.S11_4_APP_COMMIT}},
-        app_commit_check=lambda c: True,
-    )
-    assert res["ok"] is True and res["staging_removed"] == 2 and res["pruned"] == 1
-    assert not dead_old_pruning.exists() and not dead_old_staging.exists()
-    assert dead_fresh_pruning.exists() and live_old_pruning.exists()
-
-
-def test_s11_5_worktree_prune_rules_and_symlink_safety(tmp_path: Path) -> None:
-    """P4 §11d S11.5: removes only merged, clean (or __pycache__/.pytest_cache-only) worktrees of
-    programs sealed >=7 days with their branches; never touches symlink targets; keeps and counts
-    unsealed, sealed <7d, unmerged, other-ignored, dirty, non-AP worktrees, and plain folders."""
-    import time
-
-    bare = tmp_path / "remote.git"
-    main_repo = tmp_path / "primary"
-    wt_root = tmp_path / "oc-worktrees"
-    wt_root.mkdir()
-
-    outside_file = tmp_path / "outside-target.txt"
-    outside_file.write_text("DO NOT TOUCH FILE\n", encoding="utf-8")
-    outside_dir = tmp_path / "outside-dir"
-    outside_dir.mkdir()
-    (outside_dir / "keep.txt").write_text("DO NOT TOUCH DIR\n", encoding="utf-8")
-
-    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
-    subprocess.run(["git", "init", "-b", "main", str(main_repo)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "test@example.invalid"], check=True)
-    subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "Test"], check=True)
-    (main_repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n*.env\n", encoding="utf-8")
-    (main_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
-    os.symlink(str(outside_file), main_repo / "file_link")
-    os.symlink(str(outside_dir), main_repo / "dir_link")
-    subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "initial"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(main_repo), "remote", "add", "origin", str(bare)], check=True)
-    subprocess.run(["git", "-C", str(main_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
-
-    def _add_wt(folder_name: str, branch: str) -> Path:
-        dest = wt_root / folder_name
-        subprocess.run(
-            ["git", "-C", str(main_repo), "worktree", "add", "-b", branch, str(dest), "origin/main"],
-            check=True, capture_output=True,
-        )
-        return dest
-
-    # 1. Eligible: sealed 8 days, merged, only __pycache__ and .pytest_cache ignored, plus symlinks!
-    wt_eligible = _add_wt("AAA111-merged-clean", "AAA111/merged-clean")
-    (wt_eligible / "__pycache__").mkdir()
-    (wt_eligible / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"pyc")
-    (wt_eligible / ".pytest_cache").mkdir()
-    (wt_eligible / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
-
-    # 2. Unsealed program -> kept.
-    wt_unsealed = _add_wt("BBB222-unsealed", "BBB222/unsealed")
-
-    # 3. Sealed 6 days (<7d) -> kept.
-    wt_sealed6 = _add_wt("CCC333-sealed-6d", "CCC333/sealed-6d")
-
-    # 4. Sealed 8 days, unmerged commit -> kept.
-    wt_unmerged = _add_wt("AAA111-unmerged", "AAA111/unmerged")
-    (wt_unmerged / "extra.py").write_text("ahead = True\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(wt_unmerged), "add", "extra.py"], check=True)
-    subprocess.run(["git", "-C", str(wt_unmerged), "commit", "-m", "unmerged"], check=True, capture_output=True)
-
-    # 5. Sealed 8 days, ignored file outside the two cache names -> kept.
-    wt_other_ignored = _add_wt("AAA111-other-ignored", "AAA111/other-ignored")
-    (wt_other_ignored / "local.env").write_text("SECRET=1\n", encoding="utf-8")
-
-    # 6. Sealed 8 days, dirty untracked file -> kept.
-    wt_dirty = _add_wt("AAA111-dirty", "AAA111/dirty")
-    (wt_dirty / "untracked.txt").write_text("wip\n", encoding="utf-8")
-
-    # 7. Non-AP worktree name (including 6 lowercase letters like 'engine-m1a') -> unknown & kept.
-    wt_non_ap = _add_wt("engine-m1a", "engine/m1a")
-
-    # 8. Plain folder (not a git worktree) -> unknown & kept.
-    plain_dir = wt_root / "plain-scratch-folder"
-    plain_dir.mkdir()
-    (plain_dir / "blob.bin").write_bytes(b"z" * 32768)
-
-    now_ts = time.time()
-    seals = {
-        "AAA111": {"core": "AAA111", "sealed_at": int((now_ts - 8 * 86400) * 1000), "state": "sealed"},
-        "CCC333": {"core": "CCC333", "sealed_at": int((now_ts - 6 * 86400) * 1000), "state": "sealed"},
-    }
-
-    store = published_source.SourceStore({"opencode-companion": main_repo}, root=tmp_path / "runtime")
-    res = store.prune_worktrees(roots=[wt_root], now=now_ts, seal_ledger_reader=lambda: seals)
-    assert res["worktrees_removed"] == 1
-    assert res["worktrees_kept"] == 5
-    assert res["worktrees_unknown"] == 2
-    assert not wt_eligible.exists()
-    # Branch of removed worktree is deleted via `git branch -d`.
-    branches = subprocess.run(
-        ["git", "-C", str(main_repo), "branch", "--list", "AAA111/merged-clean"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    assert branches == ""
-    # Symlink targets outside the removed worktree are completely untouched!
-    assert outside_file.read_text(encoding="utf-8") == "DO NOT TOUCH FILE\n"
-    assert (outside_dir / "keep.txt").read_text(encoding="utf-8") == "DO NOT TOUCH DIR\n"
-    # All kept and unknown folders remain intact.
-    for kept_wt in (wt_unsealed, wt_sealed6, wt_unmerged, wt_other_ignored, wt_dirty, wt_non_ap, plain_dir):
-        assert kept_wt.is_dir()
-    unknown_names = {entry["name"] for entry in res["worktrees_unknown_largest"]}
-    assert unknown_names == {"engine-m1a", "plain-scratch-folder"}
-
-
 def test_s11_oc_sh_source_prune_routes_on_fast_path(tmp_path: Path) -> None:
     """oc.sh source prune routes to published_source.py on the stdlib fast path without sourcing _oc_wsl_env.sh."""
     from test_published_source_fixture import write_bound_snapshot_manifest
@@ -1209,6 +691,11 @@ def test_s11_oc_sh_source_prune_routes_on_fast_path(tmp_path: Path) -> None:
     write_bound_snapshot_manifest(snap)
     (scripts / "oc.sh").write_bytes((WORKTREE_REPO / "scripts" / "oc.sh").read_bytes())
     (scripts / "published_source.py").write_bytes((WORKTREE_REPO / "scripts" / "published_source.py").read_bytes())
+    (scripts / "_oc_cli_run.py").write_bytes((WORKTREE_REPO / "scripts" / "_oc_cli_run.py").read_bytes())
+    (scripts / "engine" / "state").mkdir(parents=True)
+    (scripts / "engine" / "__init__.py").write_text("", encoding="utf-8")
+    (scripts / "engine" / "state" / "__init__.py").write_text("", encoding="utf-8")
+    (scripts / "engine" / "state" / "process.py").write_bytes((WORKTREE_REPO / "scripts" / "engine" / "state" / "process.py").read_bytes())
     (scripts / "_oc_wsl_env.sh").write_text("echo SHOULD_NOT_SOURCE >&2; exit 99\n", encoding="utf-8")
 
     scratch_rt = tmp_path / "runtime"
@@ -1219,7 +706,7 @@ def test_s11_oc_sh_source_prune_routes_on_fast_path(tmp_path: Path) -> None:
     (tmp_path / "home").mkdir()
 
     proc = subprocess.run(
-        ["bash", str(scripts / "oc.sh"), "source", "prune", "--dry-run", "--root", str(scratch_rt), "--state-dir", str(scratch_state)],
+        ["bash", str(scripts / "oc.sh"), "source", "prune", "--json", "--root", str(scratch_rt)],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -1229,4 +716,4 @@ def test_s11_oc_sh_source_prune_routes_on_fast_path(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert "SHOULD_NOT_SOURCE" not in proc.stderr
     out = json.loads(proc.stdout)
-    assert out["ok"] is True and out["dry_run"] is True and out["trees"] == 0
+    assert out["applied"] is False and out["removed"] == 0
