@@ -373,7 +373,13 @@ async def run_stop(
         except (IdentityRefused, StateRefused) as err:
             msg = err.message
             details = getattr(err, "details", {}) or {}
-            if details.get("state") == "not known" or "not known" in msg:
+            if err.code == "waiting_mail_pending":
+                if "--waiting --covers" not in msg:
+                    msg = (
+                        f"{msg}; run `oc.sh card --waiting --covers M-{covers_id}` "
+                        "(without --close) and end this turn before closing"
+                    )
+            elif details.get("state") == "not known" or "not known" in msg:
                 msg = f"{msg} — leave your Result and end your turn."
             _emit_stop_error(err.code, msg, as_json=as_json, details=details)
             return 1
@@ -444,6 +450,25 @@ def _emit_stop_error(
         print(json.dumps({"ok": False, "error": err_obj}, ensure_ascii=False))
     else:
         print(f"card: {code}: {message}", file=sys.stderr)
+        if code == "waiting_mail_pending" and details:
+            detail_parts: list[str] = []
+            uncovered_ids = details.get("uncovered_message_ids") or ()
+            waiting_ids = details.get("waiting_message_ids") or ()
+            msg_ids = details.get("message_ids") or ()
+            if uncovered_ids:
+                detail_parts.append("uncovered=" + ",".join(f"M-{mid}" for mid in uncovered_ids))
+            if waiting_ids:
+                detail_parts.append("waiting=" + ",".join(f"M-{mid}" for mid in waiting_ids))
+            if not detail_parts and msg_ids:
+                detail_parts.append("messages=" + ",".join(f"M-{mid}" for mid in msg_ids))
+            kinds = details.get("kinds") or ()
+            if kinds:
+                detail_parts.append("kinds=" + ",".join(str(k) for k in kinds))
+            addrs = details.get("addresses") or ()
+            if addrs:
+                detail_parts.append("addresses=" + ",".join(str(a) for a in addrs))
+            if detail_parts:
+                print(f"card: waiting_mail_pending details: {' · '.join(detail_parts)}", file=sys.stderr)
 
 
 # ----------------------------------------------------------------------------- card text / typed Owed mode

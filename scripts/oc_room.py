@@ -995,11 +995,94 @@ def _append_answer_display(record_ap: str, msg: dict, body: str, *, wf_factory=N
     return {"record": record_ap, "appended": True}
 
 
+def _answer_delivery_visibility(room: Room, msg: dict) -> dict | None:
+    """Read-only Room visibility for queued Neon turn-boundary answers or direct already-closed targets."""
+    from engine.msg import vocab
+
+    to_addr = msg.get("to")
+    if not isinstance(to_addr, str) or not to_addr:
+        return None
+    mid = msg.get("id")
+    msg_state = msg.get("state")
+    is_seat = to_addr in vocab.STANDING_SEATS or to_addr.startswith("program:")
+    if is_seat:
+        if msg_state != "waiting":
+            return None
+        seat_ans = room.seat(to_addr)
+        if not isinstance(seat_ans, dict) or not seat_ans.get("ok"):
+            return None
+        seat_data = seat_ans.get("data") or {}
+        holder_id = seat_data.get("holder")
+        if not isinstance(holder_id, str) or not holder_id or seat_data.get("engine") != "antigravity":
+            return None
+        live_ans = room.session(holder_id, live=True)
+        if not isinstance(live_ans, dict) or not live_ans.get("ok"):
+            return None
+        sess = live_ans.get("data") or {}
+        if sess.get("close_requested_at") is None and sess.get("turn") == "prompt open":
+            return {
+                "code": "neon_prompt_open",
+                "target": to_addr,
+                "holder": holder_id,
+                "message": (
+                    f"⚠️ neon_prompt_open: answer M-{mid} to {to_addr} (current holder {holder_id}) is queued for "
+                    "the next turn boundary (self-close guarded by waiting_mail_pending; not delivered mid-turn)"
+                ),
+            }
+        return None
+
+    base_ans = room.session(to_addr, live=False)
+    if not isinstance(base_ans, dict) or not base_ans.get("ok"):
+        return None
+    base_sess = base_ans.get("data") or {}
+    if base_sess.get("close_requested_at") is not None:
+        if msg_state == "waiting":
+            return {
+                "code": "target_closed",
+                "target": to_addr,
+                "holder": to_addr,
+                "message": (
+                    f"⚠️ target_closed: direct target {to_addr} already has close requested; "
+                    f"answer M-{mid} is waiting and will be returned session_closed"
+                ),
+            }
+        if msg_state == "returned":
+            why = msg.get("returned_why") or "returned"
+            return {
+                "code": "target_closed",
+                "target": to_addr,
+                "holder": to_addr,
+                "message": (
+                    f"⚠️ target_closed: direct target {to_addr} already has close requested; "
+                    f"answer M-{mid} is returned ({why})"
+                ),
+            }
+        return None
+
+    if base_sess.get("engine") != "antigravity" or msg_state != "waiting":
+        return None
+    live_ans = room.session(to_addr, live=True)
+    if not isinstance(live_ans, dict) or not live_ans.get("ok"):
+        return None
+    sess = live_ans.get("data") or {}
+    if sess.get("close_requested_at") is None and sess.get("turn") == "prompt open":
+        return {
+            "code": "neon_prompt_open",
+            "target": to_addr,
+            "holder": to_addr,
+            "message": (
+                f"⚠️ neon_prompt_open: answer M-{mid} to {to_addr} is queued for the next turn boundary "
+                "(self-close guarded by waiting_mail_pending; not delivered mid-turn)"
+            ),
+        }
+    return None
+
+
 # @beacon[
 #   id=oc-room@_mail_answer,
 #   slice_labels=opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Answer one ask M-<n> with --file F only via I-3 attested Mail.send(kind='answer', reply_to=n, body=body); post-commit appends to the root ask's record AP as a loud non-rolling-back display when set.,
+#   comment=Answer one ask M-<n> with --file F only via I-3 attested Mail.send(kind='answer', reply_to=n, body=body); post-commit appends to the root ask's record AP as a loud non-rolling-back display when set and reports read-only Room neon_prompt_open or direct target_closed visibility without refusing close_on_done=1 or adding a deliverer.,
 # ]
 def _mail_answer(room: Room, a: dict, *, env=None, wf_factory=None) -> dict:
     """Answer one ask (exact 2 CLI args: M-<n> and --file F); post-commit record append never rolls back."""
@@ -1026,6 +1109,11 @@ def _mail_answer(room: Room, a: dict, *, env=None, wf_factory=None) -> dict:
             err_text = f"{type(error).__name__}: {error}"
             print(f"warning: answer M-{msg['id']} committed, but display append to {record_ap} failed: {err_text}", file=sys.stderr)
             data["display"] = {"record": record_ap, "appended": False, "error": err_text}
+
+    visibility = _answer_delivery_visibility(room, msg)
+    if visibility is not None:
+        print(visibility["message"], file=sys.stderr)
+        data["delivery_notice"] = visibility
     return room._answer(data=data)
 
 

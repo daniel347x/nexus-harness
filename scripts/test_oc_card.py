@@ -288,3 +288,102 @@ def test_report_flags_and_seal_request(env, capsys):
     calls = len(wf.calls)
     assert run_cli(env, [ROOT, "--seal-request", "x" * 1401]) == 1
     assert "1401" in capsys.readouterr().err and len(wf.calls) == calls
+
+
+def test_run_stop_surfaces_waiting_mail_pending_ids_details_and_remedy_without_swallowing_errors(
+    tmp_path, monkeypatch, capsys
+):
+    """CLI visibility: oc_card.run_stop surfaces waiting_mail_pending IDs, details, and non-closing waiting remedy in text & JSON without swallowing genuine errors."""
+    import asyncio
+    import hashlib
+    import json
+    import oc_card
+    from engine.state import messages as state_messages, schema as state_schema
+    from engine.store import Store
+
+    store = Store.open(tmp_path / "card_stop.sqlite3", create=True)
+    state_schema.ensure(store)
+    from engine.alloc import schema as alloc_schema
+    from engine.login import schema as login_schema
+    from engine.operations import schema as ops_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as sup_schema
+    from engine.mark import schema as mark_schema
+    alloc_schema.ensure(store)
+    purge_schema.ensure(store)
+    sup_schema.ensure(store)
+    login_schema.ensure(store)
+    ops_schema.ensure(store)
+    mark_schema.ensure(store)
+
+    try:
+        tok = "tok-agy-card"
+        bsha = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, program_kind, generation, boot_id, binding_sha256, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('agy-card-w', 'antigravity', 'worker', 'freestanding', 1, 'boot-1', ?, 0, 0, 1, 100.0)",
+                (bsha,),
+            )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, program_kind, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses-sender', 'opencode', 'manager', 'freestanding', 0, 0, 0, 100.0)"
+            )
+            m1, _ = state_messages.insert_message(
+                tx, key="card-m1", kind="steer", sender="ses-sender", to="agy-card-w", body="first", delivery="steer"
+            )
+            m2, _ = state_messages.insert_message(
+                tx, key="card-m2", kind="steer", sender="ses-sender", to="agy-card-w", body="second", delivery="steer"
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'agy-card-w', generation = 1, passed_seq = 1 WHERE id = ?",
+                (m1["id"],),
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'agy-card-w', generation = 1, passed_seq = 2 WHERE id = ?",
+                (m2["id"],),
+            )
+            m3_wait, _ = state_messages.insert_message(
+                tx, key="card-m3", kind="ask", sender="ses-sender", to="agy-card-w", body="q?", delivery="queue"
+            )
+
+        caller_env = {
+            "AGY_CONTEXT_EXECUTION_ID": "agy-card-w",
+            "AGY_CONTEXT_GENERATION": "1",
+            "AGY_CONTEXT_BINDING": tok,
+        }
+        ap = oc_card.stop_parser()
+
+        # 1. Text mode surfaces code, IDs, structured details line (uncovered + waiting + kinds + addresses), and non-closing remedy.
+        args_txt = ap.parse_args(["--done", "--covers", f"M-{m1['id']}", "--close"])
+        rc_txt = asyncio.run(oc_card.run_stop(args_txt, store=store, env=caller_env))
+        assert rc_txt == 1
+        err_txt = capsys.readouterr().err
+        assert "waiting_mail_pending" in err_txt
+        assert f"uncovered=M-{m2['id']}" in err_txt
+        assert f"waiting=M-{m3_wait['id']}" in err_txt
+        assert "kinds=steer,ask" in err_txt
+        assert "addresses=agy-card-w" in err_txt
+        assert f"oc.sh card --waiting --covers M-{m1['id']}" in err_txt
+        assert "leave your Result and end your turn" not in err_txt
+
+        # 2. JSON mode preserves structured error details cleanly.
+        args_json = ap.parse_args(["--done", "--covers", f"M-{m1['id']}", "--close", "--json"])
+        rc_json = asyncio.run(oc_card.run_stop(args_json, store=store, env=caller_env))
+        assert rc_json == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "waiting_mail_pending"
+        assert payload["error"]["details"]["uncovered_message_ids"] == [m2["id"]]
+        assert payload["error"]["details"]["waiting_message_ids"] == [m3_wait["id"]]
+        assert payload["error"]["details"]["message_ids"] == [m2["id"], m3_wait["id"]]
+
+        # 3. Genuine unexpected errors are NEVER swallowed by run_stop.
+        def _boom(*_a, **_k):
+            raise RuntimeError("disk_io_boom")
+
+        with pytest.raises(RuntimeError, match="disk_io_boom"):
+            asyncio.run(oc_card.run_stop(args_txt, store=store, env=caller_env, stop_fn=_boom))
+    finally:
+        store.close()
+
