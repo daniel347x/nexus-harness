@@ -328,7 +328,7 @@ def render_note(parts):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,opc-cards-reports,
 #   kind=ast,
-#   comment=One Room-only card reader and retained prose writer; whole one-way pages use recorded handles or an act-created handle recorded once, with no scan local cache flock or page readback.,
+#   comment=Room-only card loader and retained prose writer: load and all read Room.card plus full Room.owed and Room.reports with briefs then require Room.program(live=False) without missing=True (raising StateRefused not_found when no programs row exists) before display_card; whole one-way pages use recorded handles or an act-created handle recorded once with no scan local cache flock or page readback.,
 # ]
 class ProgramCards:
     def __init__(self, *, store=None, clock=time.time, warn=_warn):

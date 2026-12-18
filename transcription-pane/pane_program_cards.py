@@ -105,7 +105,7 @@ def seal_block(room: Room) -> dict:
 #   id=opc-pane@pane_program_cards.snapshot,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=The V1 card page built live for one request: starred programs in star order from Room's active mark rows, each joined to Room.program (title, shows, lifecycle, pause, sealed_at/sealed_by) and Room.card through program_cards.typed_card/display_card, plus the seal block. Zero publication, revision, positions, migration gate or private grouping rule; a stale star with no recorded program or card is skipped, and a failed read raises CardReadError.,
+#   comment=The V1 card page built live for one request: starred programs in star order from Room.marks, each joined to Room.programs(include_sealed=True) and a direct Room.card read via _card/typed_card (bypassing ProgramCards.load, so Room.card's 100-owed and 10-report caps without briefs apply), with display_card called only when the program row is present and skipped when row is None, plus the seal block. Zero publication, revision, positions, migration gate or private grouping rule; a stale star with no recorded program or card is skipped, and a failed read raises CardReadError.,
 # ]
 def snapshot(room: Room) -> dict:
     """Every starred program the card page can show, built from Room for this request."""
@@ -141,7 +141,7 @@ def program_card(room: Room, core) -> dict:
 #   id=opc-pane@pane_program_cards.progress,
 #   slice_labels=opc-cards-reports,opc-programs,opc-pane,
 #   kind=ast,
-#   comment=The listed programs' progress and report items read from Room.card at the request through program_cards.typed_card: no per-core Store read, no JSON fallback, no cache; an absent card adds no line and a failed read raises CardReadError with the core's error code.,
+#   comment=The listed programs' progress and report items read directly from Room.card via _card and program_cards.typed_card (bypassing ProgramCards.load, inheriting Room.card's 10-report cap without briefs so writing-report by is None, with no Room.program read and no display_card call): no per-core Store read, no JSON fallback, no cache; an absent card adds no line and a failed read raises CardReadError with the core's error code.,
 # ]
 def progress(room: Room, cores) -> dict:
     """The listed programs' progress lines and report items, each read from Room for this request."""
