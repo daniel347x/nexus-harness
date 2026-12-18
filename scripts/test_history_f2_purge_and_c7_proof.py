@@ -3238,3 +3238,112 @@ def test_wo13_rowed_claude_explicit_paths_honored_and_unexpected_refused(env, tm
     bad_conflict_rd = trim.purge_one(c2_sid, **env.sweep_kwargs(), paths=[str(other_rd)])
     assert bad_conflict_rd['ok'] is False and 'claude_explicit_path_conflicts_recorded_run_dir:' in bad_conflict_rd['reason']
     assert c2_tpath.exists() and c2_rd.exists() and other_rd.exists()
+
+
+def test_neon_post_c7_missing_transcript_path_diagnostic_reaches_summary_meta_and_cli(env, monkeypatch, capsys):
+    """Item 1A (B6(a)): post-C7 Neon rows with missing or blank transcript_path are reported in
+    _archive_body, projected into capture_summary (count + <=10 ids bounded by _summary_text(48)),
+    stored in meta['last_capture'], spread into sweep_summary, and printed by CLI capture;
+    pre-C7 carried rows (boot_id=None) are excluded and explicit-target capture still fails."""
+    post_c7_null_sids = []
+    for i in range(10):
+        sid = 'agy-' + _uuid(9100 + i)
+        env.insert_session(
+            sid, engine='antigravity', engine_session_id=_uuid(9200 + i),
+            transcript_path=None, boot_id=BOOT_1, close_requested_at=None, drained_generation=None,
+        )
+        post_c7_null_sids.append(sid)
+    for i in range(2):
+        sid = 'agy-' + _uuid(9110 + i)
+        env.insert_session(
+            sid, engine='antigravity', engine_session_id=_uuid(9210 + i),
+            transcript_path='   \t ', boot_id=BOOT_1, close_requested_at=None, drained_generation=None,
+        )
+        post_c7_null_sids.append(sid)
+
+    # Pre-C7 carried Neon row (boot_id=None, transcript_path=None) must NOT be counted as post-C7 missing.
+    pre_c7_sid = 'agy-' + _uuid(9190)
+    env.insert_session(
+        pre_c7_sid, engine='antigravity', engine_session_id=_uuid(9290),
+        transcript_path=None, boot_id=None, close_requested_at=None, drained_generation=None,
+    )
+
+    # Valid post-C7 Neon row with transcript_path captures normally and is NOT reported missing.
+    good_cid = _uuid(9295)
+    good_sid = 'agy-' + _uuid(9195)
+    good_files = env.create_neon_native(good_cid)
+    env.insert_session(
+        good_sid, engine='antigravity', engine_session_id=good_cid,
+        transcript_path=str(good_files['transcript']), boot_id=BOOT_1, close_requested_at=None, drained_generation=None,
+    )
+
+    iso_sources = history.Sources(projects=env.claude_projects, opencode=_EmptyOpenCode(), room=env.room)
+    report = history.capture(
+        env.con,
+        env.settings,
+        sources=iso_sources,
+        room=env.room,
+        engine_store=env.store,
+        recorded_by='job:oc-history-capture',
+    )
+    assert report['state'] == 'ok'
+    assert report['failed'] == 0
+    assert report['archived'] == 1
+    assert 'neon_without_transcript_path' in report
+    assert sorted(report['neon_without_transcript_path']) == sorted(post_c7_null_sids)
+    assert pre_c7_sid not in report['neon_without_transcript_path']
+    assert good_sid not in report['neon_without_transcript_path']
+
+    # capture_summary projects integer count and at most 10 bounded IDs (fails if allowlist drops them).
+    summary = history.capture_summary(report)
+    assert summary['neon_without_transcript_path'] == 12
+    assert isinstance(summary['neon_without_transcript_path'], int)
+    assert len(summary['neon_without_transcript_path_ids']) == 10
+    assert summary['neon_without_transcript_path_ids'] == report['neon_without_transcript_path'][:10]
+
+    # _summary_text(value, 48) bounds overlong IDs cleanly.
+    overlong = history.capture_summary({'neon_without_transcript_path': ['agy-' + ('x' * 80)]})
+    assert overlong['neon_without_transcript_path'] == 1
+    assert len(overlong['neon_without_transcript_path_ids'][0]) == 48
+
+    # meta['last_capture'] in archive.sqlite3 stores the projected summary fields.
+    raw_meta = history.meta_get(env.con, 'last_capture')
+    assert raw_meta is not None
+    stored_meta = json.loads(raw_meta)
+    assert stored_meta['neon_without_transcript_path'] == 12
+    assert len(stored_meta['neon_without_transcript_path_ids']) == 10
+
+    # sweep_summary spreads capture_summary so both fields reach sweep consumers.
+    sw_summary = history.sweep_summary({**report, 'exports': {'exported': [], 'failures': []}})
+    assert sw_summary['neon_without_transcript_path'] == 12
+    assert len(sw_summary['neon_without_transcript_path_ids']) == 10
+
+    # Explicit target capture on a missing-path Neon row STILL fails loudly with capture_source_missing.
+    explicit = history.archive(
+        env.con,
+        history.Selection(sessions={'antigravity:' + post_c7_null_sids[0]}),
+        sources=iso_sources,
+        room=env.room,
+        settings=env.settings,
+        engine_store=env.store,
+        recorded_by='job:oc-history-capture',
+    )
+    assert explicit['failed'] == 1
+    assert explicit['failures'][0]['code'] == 'capture_source_missing'
+
+    # CLI capture projection (`oc_history.main(['capture'])`) prints both summary fields on stdout.
+    env.set_attested_unit('oc-history-capture.service')
+    monkeypatch.setattr(oc_history_settings, 'load', lambda path=None: env.settings)
+    real_sources_cls = history.Sources
+    monkeypatch.setattr(
+        history,
+        'Sources',
+        lambda *a, **kw: real_sources_cls(projects=env.claude_projects, opencode=_EmptyOpenCode(), room=env.room),
+    )
+    capsys.readouterr()
+    rc = history.main(['capture'])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out['neon_without_transcript_path'] == 12
+    assert len(cli_out['neon_without_transcript_path_ids']) == 10
+    assert cli_out['neon_without_transcript_path_ids'] == sorted(post_c7_null_sids)[:10]
