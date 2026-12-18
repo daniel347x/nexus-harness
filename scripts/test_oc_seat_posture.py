@@ -294,3 +294,130 @@ def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_backgr
     finally:
         store.close()
 
+
+def test_choose_seat_prefer_quick_resolves_bare_rungs_to_quick_twins_and_preserves_cast_default(tmp_path: Path):
+    """prefer_quick=True (cmd_quick) resolves bare rungs to registered quick-* twins before bare fallback; default False preserves cast agents."""
+    import allocator_providers
+
+    catalog = allocator_providers.load_provider_data()
+    store, room, alloc, actor = _seed_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, started_at, started_by, excluded_families, lifecycle) "
+                "VALUES ('[ap:PQTEST]', 'quick', 'Prefer quick test', 100.0, 'ses_primary', '[]', 'open')"
+            )
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global:*:prose_writers",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "prose_writers",
+                "roles_json": [],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "opus55-max"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "kimi31-max"},
+                {"tier": "acceptable", "ordinal": 1, "agent": "sol61-xhigh"},
+                {"tier": "last_resort", "ordinal": 0, "agent": "grok47"},
+            ],
+            **actor,
+        )
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global:*:prefixed_check",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "prefixed_check",
+                "roles_json": [],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-neon-xhigh"},
+            ],
+            **actor,
+        )
+
+        def _set_closed(closed: list[str], version: int) -> None:
+            with store.write("alloc") as tx:
+                tx.execute(
+                    "INSERT INTO alloc_program_policy "
+                    "(program, state, closed_families, role_seats, line_summary, lines_cap, updated_by, updated_at, version) "
+                    "VALUES ('[ap:PQTEST]', 'active', ?, '{}', '', NULL, 'ses_primary', ?, ?) "
+                    "ON CONFLICT(program) DO UPDATE SET closed_families = excluded.closed_families, version = excluded.version",
+                    (json.dumps(closed), 100.0 + version, version),
+                )
+
+        # Every bare rung: cast default (prefer_quick omitted / False) stays bare; prefer_quick=True picks registered quick-* twin or bare fallback when no twin exists.
+        cases = [
+            ([], "opus55-max", "quick-opus55-max", "anthropic/claude-opus-5-5", "max"),
+            (["claude"], "kimi31-max", "quick-kimi31-max", "kimi-code-plan-global/k3.1-pro", "max"),
+            (["claude", "kimi"], "sol61-xhigh", "quick-sol61-xhigh", "openai/gpt-6.1-sol", "xhigh"),
+            (["claude", "kimi", "chatgpt"], "grok47", "grok47", "xai/grok-4.7", "xhigh"),
+        ]
+        for idx, (closed, expected_cast, expected_quick, expected_model, expected_variant) in enumerate(cases, start=1):
+            _set_closed(closed, idx)
+            cast_default = sp.choose_seat(
+                "worker",
+                "[ap:PQTEST]",
+                None,
+                None,
+                None,
+                neon_allowed=True,
+                ladder="prose_writers",
+                room=room,
+                catalog=catalog,
+            )
+            cast_explicit = sp.choose_seat(
+                "worker",
+                "[ap:PQTEST]",
+                None,
+                None,
+                None,
+                neon_allowed=True,
+                ladder="prose_writers",
+                room=room,
+                catalog=catalog,
+                prefer_quick=False,
+            )
+            quick_choice = sp.choose_seat(
+                "worker",
+                "[ap:PQTEST]",
+                None,
+                None,
+                None,
+                neon_allowed=True,
+                ladder="prose_writers",
+                room=room,
+                catalog=catalog,
+                prefer_quick=True,
+            )
+            assert cast_default.agent == expected_cast
+            assert cast_explicit.agent == expected_cast
+            assert quick_choice.agent == expected_quick
+            assert cast_default.model == quick_choice.model == expected_model
+            assert cast_default.variant == quick_choice.variant == expected_variant
+
+        # Already quick-prefixed rung stays unchanged (never quick-quick-...).
+        _set_closed([], 10)
+        prefixed = sp.choose_seat(
+            "worker",
+            "[ap:PQTEST]",
+            None,
+            None,
+            None,
+            neon_allowed=True,
+            ladder="prefixed_check",
+            room=room,
+            catalog=catalog,
+            prefer_quick=True,
+        )
+        assert prefixed.agent == "quick-neon-xhigh"
+        assert prefixed.model == "antigravity/gemini-4-neon"
+        assert prefixed.variant == "xhigh"
+    finally:
+        store.close()
+

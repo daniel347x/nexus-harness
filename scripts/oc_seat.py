@@ -1409,6 +1409,7 @@ def _choose_seat_with_effects(
     variant: str | None,
     neon_allowed: bool,
     concurrent_neon_allowed: bool = True,
+    prefer_quick: bool = False,
     refused: Sequence[Any] = (),
     ladder: str | None = None,
     exclusions: Sequence[str] | None = None,
@@ -1433,6 +1434,7 @@ def _choose_seat_with_effects(
             room=room,
             catalog=catalog,
             concurrent_neon_allowed=concurrent_neon_allowed,
+            prefer_quick=prefer_quick,
         )
     except oc_seat_posture.SeatChoiceError as exc:
         _send_pool_meter_notices(
@@ -1477,6 +1479,7 @@ def _walk_choose_seat_and_start(
     variant: str | None,
     neon_allowed: bool,
     concurrent_neon_allowed: bool = True,
+    prefer_quick: bool = False,
     ladder: str | None = None,
     exclusions: Sequence[str] | None = None,
     catalog: Mapping[str, Any] | None = None,
@@ -1523,6 +1526,7 @@ def _walk_choose_seat_and_start(
                 variant=variant,
                 neon_allowed=neon_allowed,
                 concurrent_neon_allowed=concurrent_neon_allowed,
+                prefer_quick=prefer_quick,
                 refused=refused,
                 ladder=ladder,
                 exclusions=exclusions,
@@ -4462,7 +4466,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), one-hop parent seat/row inheritance, single backend_for per attempt, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via _walk_choose_seat_and_start (prefer_quick=True so bare ladder rungs resolve to quick-* twins; choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), one-hop parent seat/row inheritance, single backend_for per attempt, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -4689,6 +4693,7 @@ def cmd_quick(
             model=getattr(a, "model", None),
             variant=getattr(a, "variant", None),
             neon_allowed=neon_allowed,
+            prefer_quick=True,
             ladder=getattr(a, "ladder", None),
             exclusions=freestanding_exclusions,
             catalog=eff_catalog,

@@ -37,7 +37,7 @@ from workflowy_invocation import tool_error, tool_error_code
 NAME_CHARS = 60
 TRIGGERS = ("stop", "wave", "discretion", "request", "desk")
 TITLE = "🖼️ HTML report · "
-WRITER_AGENT = "quick-sol61-xhigh"   # Claude freeze; seat quick still resolves the allocator's prose writer policy
+WRITER_LADDER = "prose_writers"
 FIRST = "**HTML report** · "
 BRIEFING = "## How this page is written and landed"
 NO_BRIEF = ("None was written. This is the program's own report (trigger: {trigger}). "
@@ -229,7 +229,7 @@ async def _refresh_cards(wf, programs, caller, *, cards_sync=None, store=None):
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,opc-addressing,opc-cards-reports,
 #   kind=ast,
-#   comment=Open or reuse a retained report with an explicit Room home and I-3 actor, read only named word handles, commit report facts before mirrors, and preserve a reused writer body by editing only its head and appending the new brief; cards refresh without a seat.,
+#   comment=Open or reuse a retained report with an explicit Room home and I-3 actor, read only named word handles, commit report facts before mirrors, and preserve a reused writer body by editing only its head and appending the new brief; cards refresh without a seat; emits oc_seat.sh quick --ladder prose_writers (no hardcoded writer agent).,
 # ]
 async def open_report(wf, *, about, name, trigger, brief, program=None, words=(), human=(), also=(),
                       under=None, reuse=None, by=None, clock=time.time, receipt_out=None,
@@ -294,7 +294,7 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
     programs = ([] if program is None else [_ap(program)]) + also_pages
     warnings += await _refresh_cards(wf, programs, caller, cards_sync=cards_sync, store=store)
     seat_sh, oc_sh = stable_entry("scripts/oc_seat.sh", origin=__file__), stable_entry("scripts/oc.sh", origin=__file__)
-    start = ["bash", str(seat_sh), "quick", "--agent", WRITER_AGENT, "--socket", report_ap]
+    start = ["bash", str(seat_sh), "quick", "--ladder", WRITER_LADDER, "--socket", report_ap]
     if program is not None:
         start += ["--program", _ap(program), "--no-map"]
     start += ["--row", "RESEARCH.explain", "--no-wait"]

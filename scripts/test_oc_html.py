@@ -21,6 +21,7 @@ import subprocess
 import pytest
 
 from engine.alloc import schema as alloc_schema
+from engine.alloc.store import Allocator
 from engine.operations import schema as operations_schema
 from engine.prog.cards import CardsStore
 from engine.prog.reports import ReportsStore
@@ -31,12 +32,14 @@ from engine.state import schema as state_schema
 from engine.store import ProgConflict, Store
 from engine.supervision import schema as supervision_schema
 from memory import gitwriter
+import oc_backend
 import oc_client
 import oc_export
 import oc_export_layout as L
 import oc_html as H
 import oc_seal
 import oc_seat
+import oc_seat_posture
 import phone_links_server
 from oc_export_git import Repo
 from program_cards import ProgramCards
@@ -206,6 +209,113 @@ def folder_bytes(path):
 
 # ----------------------------------------------------------------------------- open & reuse
 
+PROSE_WRITERS_RUNGS = [
+    {'tier': 'preferred', 'ordinal': 0, 'agent': 'opus55-max'},
+    {'tier': 'preferred', 'ordinal': 1, 'agent': 'opus55-xhigh'},
+    {'tier': 'acceptable', 'ordinal': 0, 'agent': 'neon-xhigh'},
+    {'tier': 'acceptable', 'ordinal': 1, 'agent': 'grok47sub-xhigh'},
+    {'tier': 'acceptable', 'ordinal': 2, 'agent': 'kimi31-max'},
+    {'tier': 'last_resort', 'ordinal': 0, 'agent': 'sol61-xhigh'},
+]
+
+
+def _prepare_seat_store(store, *, seed_prose_writers=True):
+    supervision_schema.ensure(store)
+    alloc_schema.ensure(store)
+    operations_schema.ensure(store)
+    purge_schema.ensure(store)
+    refusals_schema.ensure(store)
+    with store.write('state') as tx:
+        tx.execute("UPDATE programs SET excluded_families = '[]' WHERE id = '[ap:PROGAA]'")
+        tx.execute(
+            "INSERT OR IGNORE INTO sessions "
+            "(id, engine, program, role, seat, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_primary', 'opencode', NULL, 'manager', 'role:primary', 1, 0, 0)"
+        )
+    alloc = Allocator(store)
+    if seed_prose_writers:
+        alloc.create_ladder(
+            row={
+                'ladder_id': 'global:*:prose_writers',
+                'scope_kind': 'global',
+                'scope_key': '*',
+                'ladder_name': 'prose_writers',
+                'roles_json': [],
+                'enabled': 1,
+                'pinned': 0,
+            },
+            rungs=PROSE_WRITERS_RUNGS,
+            caller='ses_primary',
+            env={},
+        )
+    return alloc
+
+
+class _FakeEngineHost:
+    """Stub ONLY external Claude/Antigravity host RPC transport; record sessions in real Store."""
+
+    def __init__(self, store, *, refuse_by_verb=None, tag=''):
+        self.store = store
+        self.refuse_by_verb = dict(refuse_by_verb or {})
+        self.tag = f'{tag}-' if tag else ''
+        self.calls: list[tuple[str, dict]] = []
+        self._seq = 0
+
+    def call(self, verb, **params):
+        self.calls.append((verb, deepcopy(params)))
+        op = params.get('operation')
+        key = f'{verb}({op})' if op else verb
+        if key in self.refuse_by_verb:
+            code, msg = self.refuse_by_verb[key]
+            raise oc_backend.SeatError(f'❌ {code}: {msg}', oc_backend.EXIT_ERROR, code=code)
+        self._seq += 1
+        engine = 'antigravity' if verb == 'antigravity' else 'claude'
+        prefix = 'agy' if engine == 'antigravity' else 'cc'
+        sid = f'{prefix}-report-{self.tag}{self._seq}'
+        start_args = params.get('start_args') or {}
+        row_val = start_args.get('row') if engine == 'claude' else None
+        pool_val = 'neon' if engine == 'antigravity' else 'claude'
+        excl = params.get('excluded_families')
+        with self.store.write('state') as tx:
+            tx.execute(
+                "INSERT INTO sessions "
+                "(id, engine, program, program_kind, socket, parent, role, requested_model, "
+                " requested_ladder, requested_rung, effort, row, pool, holds_seat, covered_seq, "
+                " close_on_done, excluded_families) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+                (
+                    sid,
+                    engine,
+                    params.get('program'),
+                    params.get('program_kind'),
+                    params.get('socket_handle'),
+                    params.get('parent'),
+                    params.get('role'),
+                    params.get('model'),
+                    params.get('requested_ladder'),
+                    params.get('requested_rung'),
+                    params.get('effort'),
+                    row_val,
+                    pool_val,
+                    params.get('close_on_done', 1),
+                    json.dumps(excl) if excl is not None else None,
+                ),
+            )
+        return {'session': sid}
+
+
+def _set_program_policy(store, program, *, closed_families, version=1):
+    with store.write('alloc') as tx:
+        tx.execute(
+            "INSERT INTO alloc_program_policy "
+            "(program, state, closed_families, role_seats, line_summary, lines_cap, updated_by, updated_at, version) "
+            "VALUES (?, 'active', ?, '{}', '', NULL, 'ses_primary', ?, ?) "
+            "ON CONFLICT(program) DO UPDATE SET closed_families = excluded.closed_families, "
+            "version = excluded.version, updated_at = excluded.updated_at",
+            (program, json.dumps(list(closed_families)), T0 + 100 + version, version),
+        )
+
+
 def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     lines = opened(world, human=['[ap:HUMAN1]'])
     quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'
@@ -213,7 +323,7 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
         '🖼️ report [ap:RPT001] · The design · being written',
         f"folder   {world['repo'].path / quick}",
         f"address  {ADDRESS.format('RPT001')}",
-        f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent {H.WRITER_AGENT} '
+        f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --ladder prose_writers '
         '--socket [ap:RPT001] --program [ap:PROGAA] --no-map --row RESEARCH.explain --no-wait',
         f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"',
     ]
@@ -248,12 +358,48 @@ def test_report_start_receipt_and_printed_command_match_open_and_reuse(world, up
     start_line = next(line for line in lines if line.startswith('start    '))
     assert start_line == 'start    ' + ' '.join(argv)
     assert '--model' not in argv and '--variant' not in argv
-    assert '--agent' in argv and H.WRITER_AGENT in argv
+    assert '--agent' not in argv and '--kind' not in argv
+    assert '--ladder' in argv and argv[argv.index('--ladder') + 1] == 'prose_writers'
     assert '--socket' in argv and '[ap:RPT001]' in argv
     assert '--program' in argv and '[ap:PROGAA]' in argv
     assert '--no-map' in argv and '--row' in argv and 'RESEARCH.explain' in argv and '--no-wait' in argv
     assert receipt['root'] == '[ap:PROGAA]'
     assert receipt['socket'] == '[ap:RPT001]'
+
+
+def test_open_report_emits_prose_writers_ladder_and_deletes_writer_agent(world):
+    assert not hasattr(H, 'WRITER_AGENT')
+    assert H.WRITER_LADDER == 'prose_writers'
+    source_text = Path(H.__file__).read_text(encoding='utf-8')
+    for forbidden in ('WRITER_AGENT', 'quick-sol61', 'quick-opus55', 'oc_seat_posture', 'allocator_ladders'):
+        assert forbidden not in source_text, f'forbidden token {forbidden!r} still present in {H.__file__}'
+
+    # Homed fresh, homed --reuse, and home-free all emit --ladder prose_writers without --agent/--kind.
+    receipt_fresh = {}
+    lines_fresh = opened(world, program='[ap:PROGAA]', receipt_out=receipt_fresh)
+    receipt_reuse = {}
+    lines_reuse = opened(world, program='[ap:PROGAA]', reuse='[ap:RPT001]', receipt_out=receipt_reuse)
+    receipt_free = {}
+    lines_free = opened(world, about='[ap:LOOSE1]', program=None, under='[ap:ELSEAA]', receipt_out=receipt_free)
+
+    for lines, receipt, expected_socket, expect_homed in (
+        (lines_fresh, receipt_fresh, '[ap:RPT001]', True),
+        (lines_reuse, receipt_reuse, '[ap:RPT001]', True),
+        (lines_free, receipt_free, '[ap:RPT002]', False),
+    ):
+        start_line = next(line for line in lines if line.startswith('start    '))
+        argv = receipt['report']['start']
+        assert shlex.split(start_line.removeprefix('start    ')) == argv
+        assert '--agent' not in argv and '--kind' not in argv
+        assert '--ladder' in argv and argv[argv.index('--ladder') + 1] == 'prose_writers'
+        assert argv[argv.index('--socket') + 1] == expected_socket
+        assert argv[argv.index('--row') + 1] == 'RESEARCH.explain'
+        assert '--no-wait' in argv
+        if expect_homed:
+            assert '--program' in argv and argv[argv.index('--program') + 1] == '[ap:PROGAA]'
+            assert '--no-map' in argv
+        else:
+            assert '--program' not in argv and '--no-map' not in argv
 
 
 @pytest.mark.parametrize(
@@ -268,13 +414,7 @@ def test_emitted_start_command_parses_and_launches_through_real_oc_seat(
     world, monkeypatch, program, under, reuse, expected_program_kind, expected_no_map
 ):
     store = world['store']
-    supervision_schema.ensure(store)
-    alloc_schema.ensure(store)
-    operations_schema.ensure(store)
-    purge_schema.ensure(store)
-    refusals_schema.ensure(store)
-    with store.write('state') as tx:
-        tx.execute("UPDATE programs SET excluded_families = '[]' WHERE id = '[ap:PROGAA]'")
+    _prepare_seat_store(store, seed_prose_writers=True)
 
     if reuse:
         opened(world, program=program, under=under)
@@ -301,16 +441,18 @@ def test_emitted_start_command_parses_and_launches_through_real_oc_seat(
     parsed_printed = parser.parse_args(printed_argv[2:])
     assert vars(parsed_receipt) == vars(parsed_printed)
     assert '--kind' not in receipt_argv and '--kind' not in start_line
+    assert '--agent' not in receipt_argv and '--agent' not in start_line
     assert parsed_printed.cmd == 'quick'
-    assert parsed_printed.agent == H.WRITER_AGENT
+    assert parsed_printed.agent is None
+    assert parsed_printed.ladder == 'prose_writers'
     assert parsed_printed.socket == '[ap:RPT001]'
     assert parsed_printed.row == 'RESEARCH.explain'
     assert parsed_printed.no_wait is True
     assert parsed_printed.program == program
     assert parsed_printed.no_map is expected_no_map
 
-    # Real oc_seat.cmd_quick -> sessions.start contract against real Store/Room;
-    # stub only the external OpenCode HTTP session-creation call.
+    # Real oc_seat.cmd_quick -> choose_seat -> Store/Room contract;
+    # stub only external engine transport (host RPC and OpenCode HTTP).
     created_calls = []
 
     def fake_create_session(**kw):
@@ -318,46 +460,371 @@ def test_emitted_start_command_parses_and_launches_through_real_oc_seat(
         return {'id': 'ses_report_worker'}
 
     monkeypatch.setattr(oc_client, 'oc_create_session', fake_create_session)
+    fake_host = _FakeEngineHost(store)
     room = Room.over(store)
     seat_receipt = {}
     rc = oc_seat.cmd_quick(
         parsed_printed,
         store=store,
         room=room,
+        host=fake_host,
         env={'OPENCODE_SESSION_ID': 'ses_taker'},
         receipt=seat_receipt,
     )
     assert rc == 0
-    assert len(created_calls) == 1
-    assert created_calls[0]['agent'] == H.WRITER_AGENT
-    assert created_calls[0]['model'] == {'providerID': 'openai', 'id': 'gpt-6.1-sol', 'variant': 'xhigh'}
-    assert seat_receipt['session'] == 'ses_report_worker'
+    assert created_calls == []
+    assert len(fake_host.calls) == 1
+    verb, rpc_params = fake_host.calls[0]
+    assert verb == 'launch'
+    assert rpc_params['model'] == 'anthropic/claude-opus-5-5'
+    assert rpc_params['effort'] == 'max'
+    assert rpc_params['start_args']['agent'] == 'quick-opus55-max'
+    assert rpc_params['start_args']['row'] == 'RESEARCH.explain'
+    assert rpc_params['requested_ladder'] == 'global:*:prose_writers'
+    assert rpc_params['requested_rung'] == 'preferred:0'
+    assert seat_receipt['session'] == 'cc-report-1'
     assert seat_receipt['socket'] == '[ap:RPT001]'
-    assert seat_receipt['agent'] == H.WRITER_AGENT
+    assert seat_receipt['agent'] == 'quick-opus55-max'
     assert seat_receipt['root'] == program
     assert seat_receipt['allocation'] == 'created'
 
-    sess_ans = room.session('ses_report_worker', live=False)
+    sess_ans = room.session('cc-report-1', live=False)
     assert sess_ans['ok'] is True
     sess = sess_ans['data']
     assert sess['role'] == 'worker'
-    assert sess['engine'] == 'opencode'
+    assert sess['engine'] == 'claude'
     assert sess['program'] == program
     assert sess['program_kind'] == expected_program_kind
     assert sess['socket'] == '[ap:RPT001]'
     assert sess['parent'] == 'ses_taker'
-    assert sess['requested_model'] == 'openai/gpt-6.1-sol'
-    # Per config/field_ownership.toml (F1 X1), sessions.row is recorded for engine=='claude' only;
-    # OpenCode sessions keep row=None while --row RESEARCH.explain is parsed and passed into cmd_quick.
-    assert sess['row'] is None
+    assert sess['requested_model'] == 'anthropic/claude-opus-5-5'
+    assert sess['requested_ladder'] == 'global:*:prose_writers'
+    assert sess['requested_rung'] == 'preferred:0'
+    assert sess['row'] == 'RESEARCH.explain'
     assert sess['close_on_done'] is True
-    assert store.read('SELECT close_on_done FROM sessions WHERE id = ?', ('ses_report_worker',))[0][0] == 1
+    assert store.read('SELECT close_on_done FROM sessions WHERE id = ?', ('cc-report-1',))[0][0] == 1
 
     m1_key = f"quick:{program or 'freestanding'}:[ap:RPT001]"
     m1_ans = room.message_by_key(m1_key)
     assert m1_ans['ok'] is True
-    assert m1_ans['data']['to'] == 'ses_report_worker'
+    assert m1_ans['data']['to'] == 'cc-report-1'
     assert m1_ans['data']['record'] == '[ap:RPT001]'
+
+
+def test_emitted_start_walks_real_prose_writers_ladder_across_closures_exclusions_and_refusals(
+    world, monkeypatch, capsys
+):
+    store = world['store']
+    alloc = _prepare_seat_store(store, seed_prose_writers=True)
+    room = Room.over(store)
+    parser = oc_seat.build_parser()
+
+    oc_calls: list[dict] = []
+    oc_seq = {'n': 0}
+
+    def fake_create_session(**kw):
+        oc_calls.append(deepcopy(kw))
+        oc_seq['n'] += 1
+        return {'id': f"ses_oc_report_{oc_seq['n']}"}
+
+    monkeypatch.setattr(oc_client, 'oc_create_session', fake_create_session)
+
+    def _open_and_parse(*, program='[ap:PROGAA]', under=None, extra_args=()):
+        receipt = {}
+        lines = opened(
+            world,
+            about='[ap:SUBJ01]' if program else '[ap:LOOSE1]',
+            program=program,
+            under=under,
+            receipt_out=receipt,
+        )
+        start_line = next(line for line in lines if line.startswith('start    '))
+        argv = receipt['report']['start']
+        assert shlex.split(start_line.removeprefix('start    ')) == argv
+        assert '--agent' not in argv and '--kind' not in argv
+        parsed = parser.parse_args(argv[2:] + list(extra_args))
+        return parsed, receipt['socket']
+
+    # (a) closed_families=['claude'], Neon open -> antigravity quick-neon-xhigh (acceptable:0), NOT GPT Sol.
+    _set_program_policy(store, '[ap:PROGAA]', closed_families=['claude'], version=1)
+    host_a = _FakeEngineHost(store)
+    parsed_a, sock_a = _open_and_parse()
+    seat_receipt_a = {}
+    rc_a = oc_seat.cmd_quick(
+        parsed_a,
+        store=store,
+        room=room,
+        host=host_a,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_a,
+    )
+    assert rc_a == 0
+    assert oc_calls == []
+    assert len(host_a.calls) == 1
+    verb_a, params_a = host_a.calls[0]
+    assert verb_a == 'antigravity' and params_a['operation'] == 'launch'
+    assert params_a['model'] == 'antigravity/gemini-4-neon'
+    assert params_a['effort'] == 'xhigh'
+    assert params_a['start_args']['agent'] == 'quick-neon-xhigh'
+    assert params_a['requested_ladder'] == 'global:*:prose_writers'
+    assert params_a['requested_rung'] == 'acceptable:0'
+    assert seat_receipt_a['agent'] == 'quick-neon-xhigh'
+    sess_a = room.session(seat_receipt_a['session'], live=False)['data']
+    assert sess_a['engine'] == 'antigravity'
+    assert sess_a['requested_ladder'] == 'global:*:prose_writers'
+    assert sess_a['requested_rung'] == 'acceptable:0'
+    assert sess_a['socket'] == sock_a
+    capsys.readouterr()
+
+    # (b) closed_families=['claude'], neon_gate closed -> walks acceptable:0 -> acceptable:1 (quick-grok47sub-xhigh).
+    host_b = _FakeEngineHost(
+        store,
+        refuse_by_verb={'antigravity(launch)': ('neon_gate_closed', 'Neon gate closed for switch')},
+    )
+    parsed_b, sock_b = _open_and_parse()
+    seat_receipt_b = {}
+    rc_b = oc_seat.cmd_quick(
+        parsed_b,
+        store=store,
+        room=room,
+        host=host_b,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_b,
+    )
+    assert rc_b == 0
+    assert len(host_b.calls) == 1 and host_b.calls[0][0] == 'antigravity'
+    assert len(oc_calls) == 1
+    assert oc_calls[-1]['agent'] == 'quick-grok47sub-xhigh'
+    assert oc_calls[-1]['model'] == {'providerID': 'xai', 'id': 'grok-4.7', 'variant': 'xhigh'}
+    assert seat_receipt_b['agent'] == 'quick-grok47sub-xhigh'
+    sess_b = room.session(seat_receipt_b['session'], live=False)['data']
+    assert sess_b['engine'] == 'opencode'
+    assert sess_b['requested_model'] == 'xai/grok-4.7'
+    assert sess_b['requested_ladder'] == 'global:*:prose_writers'
+    assert sess_b['requested_rung'] == 'acceptable:1'
+    assert sess_b['socket'] == sock_b
+    err_b = capsys.readouterr().err
+    assert 'neon_gate_closed' in err_b and 'passed over' in err_b
+
+    # (c) closed_families=['claude', 'neon', 'grok'], excluded_families=[] -> acceptable:2 quick-kimi31-max (NOT bare kimi31-max).
+    _set_program_policy(store, '[ap:PROGAA]', closed_families=['claude', 'neon', 'grok'], version=2)
+    host_c = _FakeEngineHost(store)
+    parsed_c, _sock_c = _open_and_parse()
+    seat_receipt_c = {}
+    rc_c = oc_seat.cmd_quick(
+        parsed_c,
+        store=store,
+        room=room,
+        host=host_c,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_c,
+    )
+    assert rc_c == 0
+    assert host_c.calls == []
+    assert oc_calls[-1]['agent'] == 'quick-kimi31-max'
+    assert oc_calls[-1]['model'] == {'providerID': 'kimi-code-plan-global', 'id': 'k3.1-pro', 'variant': 'max'}
+    assert seat_receipt_c['agent'] == 'quick-kimi31-max'
+    sess_c = room.session(seat_receipt_c['session'], live=False)['data']
+    assert sess_c['requested_ladder'] == 'global:*:prose_writers'
+    assert sess_c['requested_rung'] == 'acceptable:2'
+    capsys.readouterr()
+
+    # (c2) Kimi at pool_at_limit (4 open opencode kimi sessions) -> pre-create F3 refuses and walks to last_resort:0 quick-sol61-xhigh.
+    with store.write('state') as tx:
+        for i in range(1, 5):
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, pool, holds_seat, covered_seq, close_on_done) "
+                "VALUES (?, 'opencode', 'worker', 'kimi', 0, 0, 1)",
+                (f'ses_kimi_busy_{i}',),
+            )
+    oc_before_c2 = len(oc_calls)
+    parsed_c2, _sock_c2 = _open_and_parse()
+    seat_receipt_c2 = {}
+    rc_c2 = oc_seat.cmd_quick(
+        parsed_c2,
+        store=store,
+        room=room,
+        host=_FakeEngineHost(store),
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_c2,
+    )
+    assert rc_c2 == 0
+    # Exactly one oc_create_session call (Kimi rejected pre-create before oc_create_session).
+    assert len(oc_calls) == oc_before_c2 + 1
+    assert oc_calls[-1]['agent'] == 'quick-sol61-xhigh'
+    assert oc_calls[-1]['model'] == {'providerID': 'openai', 'id': 'gpt-6.1-sol', 'variant': 'xhigh'}
+    sess_c2 = room.session(seat_receipt_c2['session'], live=False)['data']
+    assert sess_c2['requested_ladder'] == 'global:*:prose_writers'
+    assert sess_c2['requested_rung'] == 'last_resort:0'
+    assert 'pool_at_limit' in capsys.readouterr().err
+    with store.write('state') as tx:
+        tx.execute("DELETE FROM sessions WHERE id LIKE 'ses_kimi_busy_%'")
+
+    # (d) closed_families=['claude', 'neon', 'grok'], excluded_families=['rule:no_chinese'] -> skips kimi31-max, picks last_resort:0 quick-sol61-xhigh.
+    with store.write('state') as tx:
+        tx.execute("UPDATE programs SET excluded_families = ? WHERE id = '[ap:PROGAA]'", (json.dumps(['rule:no_chinese']),))
+    parsed_d, _sock_d = _open_and_parse()
+    seat_receipt_d = {}
+    rc_d = oc_seat.cmd_quick(
+        parsed_d,
+        store=store,
+        room=room,
+        host=_FakeEngineHost(store),
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_d,
+    )
+    assert rc_d == 0
+    assert oc_calls[-1]['agent'] == 'quick-sol61-xhigh'
+    assert oc_calls[-1]['model'] == {'providerID': 'openai', 'id': 'gpt-6.1-sol', 'variant': 'xhigh'}
+    assert seat_receipt_d['agent'] == 'quick-sol61-xhigh'
+    sess_d = room.session(seat_receipt_d['session'], live=False)['data']
+    assert sess_d['requested_ladder'] == 'global:*:prose_writers'
+    assert sess_d['requested_rung'] == 'last_resort:0'
+    err_d = capsys.readouterr().err
+    assert 'excluded_family' in err_d and 'kimi' in err_d
+
+    # (e) All families closed -> SeatChoiceError(code='ladder_exhausted'), zero sessions/messages created, refusal row recorded.
+    _set_program_policy(store, '[ap:PROGAA]', closed_families=['claude', 'neon', 'grok', 'kimi', 'chatgpt'], version=3)
+    sessions_before = store.read('SELECT COUNT(*) FROM sessions')[0][0]
+    messages_before = store.read('SELECT COUNT(*) FROM messages')[0][0]
+    parsed_e, _sock_e = _open_and_parse()
+    with pytest.raises(oc_seat_posture.SeatChoiceError) as exc_e:
+        oc_seat.cmd_quick(
+            parsed_e,
+            store=store,
+            room=room,
+            host=_FakeEngineHost(store),
+            env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        )
+    assert exc_e.value.code == 'ladder_exhausted'
+    assert store.read('SELECT COUNT(*) FROM sessions')[0][0] == sessions_before
+    assert store.read('SELECT COUNT(*) FROM messages')[0][0] == messages_before
+    refusal_rows = store.read(
+        "SELECT act, code, program FROM refusals_events WHERE act = 'start' AND code = 'ladder_exhausted'"
+    )
+    assert refusal_rows and tuple(refusal_rows[-1]) == ('start', 'ladder_exhausted', '[ap:PROGAA]')
+    assert 'pool_closed' in capsys.readouterr().err
+
+    # (f) Home-free (program=None, under='[ap:ELSEAA]') -> preferred:0 quick-opus55-max, program_kind='freestanding'.
+    host_f = _FakeEngineHost(store, tag='f')
+    parsed_f, sock_f = _open_and_parse(program=None, under='[ap:ELSEAA]')
+    assert parsed_f.program is None and parsed_f.no_map is False
+    seat_receipt_f = {}
+    rc_f = oc_seat.cmd_quick(
+        parsed_f,
+        store=store,
+        room=room,
+        host=host_f,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_f,
+    )
+    assert rc_f == 0
+    assert len(host_f.calls) == 1 and host_f.calls[0][0] == 'launch'
+    assert host_f.calls[0][1]['start_args']['agent'] == 'quick-opus55-max'
+    assert seat_receipt_f['agent'] == 'quick-opus55-max'
+    sess_f = room.session(seat_receipt_f['session'], live=False)['data']
+    assert sess_f['program'] is None
+    assert sess_f['program_kind'] == 'freestanding'
+    assert sess_f['requested_ladder'] == 'global:*:prose_writers'
+    assert sess_f['requested_rung'] == 'preferred:0'
+    assert sess_f['socket'] == sock_f
+    capsys.readouterr()
+
+    # (g) R14 program-scoped override program:[ap:PROGAA]:prose_writers beats global:*:prose_writers.
+    with store.write('state') as tx:
+        tx.execute("UPDATE programs SET excluded_families = '[]' WHERE id = '[ap:PROGAA]'")
+    _set_program_policy(store, '[ap:PROGAA]', closed_families=[], version=4)
+    alloc.create_ladder(
+        row={
+            'ladder_id': 'program:[ap:PROGAA]:prose_writers',
+            'scope_kind': 'program',
+            'scope_key': '[ap:PROGAA]',
+            'ladder_name': 'prose_writers',
+            'roles_json': [],
+            'enabled': 1,
+            'pinned': 0,
+        },
+        rungs=[{'tier': 'preferred', 'ordinal': 0, 'agent': 'opus55-xhigh'}],
+        caller='ses_primary',
+        env={},
+    )
+    host_g = _FakeEngineHost(store, tag='g')
+    parsed_g, _sock_g = _open_and_parse()
+    seat_receipt_g = {}
+    rc_g = oc_seat.cmd_quick(
+        parsed_g,
+        store=store,
+        room=room,
+        host=host_g,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_g,
+    )
+    assert rc_g == 0
+    assert host_g.calls[0][1]['start_args']['agent'] == 'quick-opus55-xhigh'
+    assert host_g.calls[0][1]['effort'] == 'xhigh'
+    assert host_g.calls[0][1]['requested_ladder'] == 'program:[ap:PROGAA]:prose_writers'
+    assert host_g.calls[0][1]['requested_rung'] == 'preferred:0'
+    assert seat_receipt_g['agent'] == 'quick-opus55-xhigh'
+    capsys.readouterr()
+
+    # (h) Explicit --model and --agent overrides remain honored even when Claude/Neon are open.
+    parsed_h_model, _ = _open_and_parse(extra_args=['--model', 'openai/gpt-6.1-sol', '--variant', 'xhigh'])
+    seat_receipt_hm = {}
+    rc_hm = oc_seat.cmd_quick(
+        parsed_h_model,
+        store=store,
+        room=room,
+        host=_FakeEngineHost(store),
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_hm,
+    )
+    assert rc_hm == 0
+    assert oc_calls[-1]['model'] == {'providerID': 'openai', 'id': 'gpt-6.1-sol', 'variant': 'xhigh'}
+
+    parsed_h_agent, _ = _open_and_parse(extra_args=['--agent', 'quick-sol61-xhigh'])
+    seat_receipt_ha = {}
+    rc_ha = oc_seat.cmd_quick(
+        parsed_h_agent,
+        store=store,
+        room=room,
+        host=_FakeEngineHost(store),
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt_ha,
+    )
+    assert rc_ha == 0
+    assert oc_calls[-1]['agent'] == 'quick-sol61-xhigh'
+    assert seat_receipt_ha['agent'] == 'quick-sol61-xhigh'
+    capsys.readouterr()
+
+    # (i) Missing prose_writers ladder refuses loudly with unknown_ladder; unrecorded excluded_families refuses with not_recorded.
+    with store.write('state') as tx:
+        tx.execute("UPDATE programs SET excluded_families = NULL WHERE id = '[ap:PROGAA]'")
+    parsed_nr, _ = _open_and_parse()
+    with pytest.raises(oc_seat_posture.SeatChoiceError) as exc_nr:
+        oc_seat.cmd_quick(
+            parsed_nr,
+            store=store,
+            room=room,
+            host=_FakeEngineHost(store),
+            env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        )
+    assert exc_nr.value.code == 'not_recorded'
+
+    with store.write('state') as tx:
+        tx.execute("UPDATE programs SET excluded_families = '[]' WHERE id = '[ap:PROGAA]'")
+    with store.write('alloc') as tx:
+        tx.execute("DELETE FROM alloc_ladder_rungs")
+        tx.execute("DELETE FROM alloc_ladders")
+    parsed_ul, _ = _open_and_parse()
+    with pytest.raises(oc_seat_posture.SeatChoiceError) as exc_ul:
+        oc_seat.cmd_quick(
+            parsed_ul,
+            store=store,
+            room=room,
+            host=_FakeEngineHost(store),
+            env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        )
+    assert exc_ul.value.code == 'unknown_ladder'
 
 
 @pytest.mark.parametrize('change,message', [

@@ -568,20 +568,29 @@ def _resolve_rung_candidate(
     *,
     catalog: Mapping[str, Any],
     explicit_variant: str | None,
+    prefer_quick: bool = False,
 ) -> dict[str, Any]:
     tier = str(rung.get("tier") or "")
     ordinal = int(rung.get("ordinal", 0))
     rung_id = f"{tier}:{ordinal}"
     raw_agent = str(rung.get("agent") or "").strip()
 
+    names: tuple[str, ...] = ()
+    if raw_agent:
+        if raw_agent.startswith("quick-"):
+            names = (raw_agent,)
+        elif prefer_quick:
+            names = (f"quick-{raw_agent}", raw_agent)
+        else:
+            names = (raw_agent, f"quick-{raw_agent}")
     chosen_agent = raw_agent
-    resolved_ref = model_of_agent(raw_agent) if raw_agent else None
-    if resolved_ref is None and raw_agent and not raw_agent.startswith("quick-"):
-        quick_name = f"quick-{raw_agent}"
-        quick_ref = model_of_agent(quick_name)
-        if quick_ref is not None:
-            chosen_agent = quick_name
-            resolved_ref = quick_ref
+    resolved_ref = None
+    for name in names:
+        ref = model_of_agent(name)
+        if ref is not None:
+            chosen_agent = name
+            resolved_ref = ref
+            break
 
     bare_model: str | None = None
     rung_variant: str | None = None
@@ -1127,7 +1136,7 @@ def _evaluate_pooled_group(
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14, AOSNVP R3): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for; neon_forbidden_for_background takes precedence), concurrent-Neon opt-in (separate concurrent_neon_allowed -> concurrent_neon_worker_requires_opt_in across all candidate and explicit-model paths), and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14, AOSNVP R3): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role; optional prefer_quick=True resolves bare ladder rungs to registered quick-* twins before bare fallback); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for; neon_forbidden_for_background takes precedence), concurrent-Neon opt-in (separate concurrent_neon_allowed -> concurrent_neon_worker_requires_opt_in across all candidate and explicit-model paths), and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,
@@ -1143,6 +1152,7 @@ def choose_seat(
     room: Any = None,
     catalog: Mapping[str, Any] | None = None,
     concurrent_neon_allowed: bool = True,
+    prefer_quick: bool = False,
 ) -> SeatChoice:
     """Choose one launchable seat from declared facts only; refuse by name when unreadable or exhausted."""
     from engine.state import sessions as state_sessions
@@ -1329,7 +1339,7 @@ def choose_seat(
         ]
         raw_rungs.sort(key=lambda r: (TIERS.index(str(r["tier"])), int(r.get("ordinal", 0))))
         candidates = [
-            _resolve_rung_candidate(r, catalog=eff_catalog, explicit_variant=variant)
+            _resolve_rung_candidate(r, catalog=eff_catalog, explicit_variant=variant, prefer_quick=prefer_quick)
             for r in raw_rungs
         ]
 
