@@ -1,4 +1,4 @@
-"""Unit 3 3c (U3-P4) tests: Neon one-prompt-at-a-time, coupled replied_at/notice, fixed NEON_LOGIN_PATH."""
+"""Neon native steering, explicit queued delivery, exact replies and fixed login ownership."""
 from __future__ import annotations
 
 import asyncio
@@ -18,6 +18,7 @@ if _SCRIPTS not in sys.path:
 
 import _test_u3_host_fixture
 from claude_headless import antigravity, census, channels, host as host_mod
+from engine.room import Room
 from engine.state import close_write_modules, messages, sessions as session_writers
 from engine.store import Store as EngineStore
 
@@ -180,7 +181,7 @@ def test_reply_recorded_on_row_by_native_id_and_generation(tmp_path):
             # Generation 2 row with same native_id MUST remain untouched!
             row_other = eng.read("SELECT replied_at FROM messages WHERE id = ?", (m_other["id"],))[0]
             assert row_other["replied_at"] is None
-            assert sess.active_prompt_rpc is None
+            assert not hasattr(sess, "active_prompt_rpc")
 
             await h.antigravity.close(execution_id=exec_id, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
             await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
@@ -354,7 +355,7 @@ def test_committed_close_error_reply_leaves_passed_row_clean_and_emits_no_notice
         eng.close()
 
 
-def test_no_second_prompt_while_one_open(tmp_path):
+def test_steer_overlaps_open_prompt_but_queue_waits_for_every_reply(tmp_path):
     eng = _open_engine(tmp_path)
     h = host_mod.Host(
         root=tmp_path / "host",
@@ -383,16 +384,37 @@ def test_no_second_prompt_while_one_open(tmp_path):
         m1 = _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-open-1", witness=w, key="k-o1")
         ans1 = await sess.send(generation=1, message_id=m1, native_id="rpc-open-1", witness=w, text="first", delivery="steer")
         assert ans1["status"] == "written"
-        assert sess.active_prompt_rpc == "rpc-open-1"
 
-        # Mark m1 passed (without replied_at) and claim m2 -> MUST refuse prompt_open for BOTH steer and queue!
+        # The queue row waits, but a later steer must use native overlapping session/prompt.
         with eng.write("state") as tx:
             tx.execute("UPDATE messages SET state = 'passed', passed_seq = 1 WHERE id = ?", (m1,))
         m2 = _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-open-2", witness=w, key="k-o2", delivery="queue")
         ans2_q = await sess.send(generation=1, message_id=m2, native_id="rpc-open-2", witness=w, text="second-q", delivery="queue")
-        ans2_s = await sess.send(generation=1, message_id=m2, native_id="rpc-open-2", witness=w, text="second-s", delivery="steer")
         assert ans2_q["status"] == "refused" and ans2_q["code"] == "prompt_open"
-        assert ans2_s["status"] == "refused" and ans2_s["code"] == "prompt_open"
+        mismatched = await sess.send(generation=1, message_id=m2, native_id="rpc-open-2", witness=w, text="second-q", delivery="steer")
+        assert mismatched["status"] == "refused" and mismatched["code"] == "prompt_open"
+        with eng.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'waiting', passed_to = NULL WHERE id = ?", (m2,))
+        m3 = _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-open-3", witness=w, key="k-o3", delivery="steer")
+        ans3 = await sess.send(generation=1, message_id=m3, native_id="rpc-open-3", witness=w, text="third-s", delivery="steer")
+        assert ans3["status"] == "written"
+        with eng.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'passed', passed_seq = 2 WHERE id = ?", (m3,))
+
+        # Native steering may resolve the predecessor RPC before the running turn finishes.
+        offset = int(eng.read("SELECT read_offset FROM sessions WHERE id = ?", (exec_id,))[0]["read_offset"] or 0)
+        sess._project_frame({"jsonrpc": "2.0", "id": "rpc-open-1", "result": {"stopReason": "end_turn"}}, offset + 100)
+        assert eng.read("SELECT replied_at FROM messages WHERE id = ?", (m1,))[0]["replied_at"] is not None
+        assert eng.read("SELECT replied_at FROM messages WHERE id = ?", (m3,))[0]["replied_at"] is None
+        assert Room.over(eng).session(exec_id, live=True)["data"]["turn"] == "prompt open"
+        _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-open-2", witness=w, key="k-o2", delivery="queue")
+        still_held = await sess.send(generation=1, message_id=m2, native_id="rpc-open-2", witness=w, text="second-q", delivery="queue")
+        assert still_held["status"] == "refused" and still_held["code"] == "prompt_open"
+
+        sess._project_frame({"jsonrpc": "2.0", "id": "rpc-open-3", "result": {"stopReason": "end_turn"}}, offset + 200)
+        released = await sess.send(generation=1, message_id=m2, native_id="rpc-open-2", witness=w, text="second-q", delivery="queue")
+        assert released["status"] == "written"
+        assert not hasattr(sess, "active_prompt_rpc")
 
         await h.antigravity.close(execution_id=exec_id, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
         await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
@@ -449,7 +471,7 @@ def test_neon_login_path_ignores_env_override(tmp_path, monkeypatch):
     assert acct["identity"] != antigravity._account_identity("override@example.com")
 
 
-def test_next_message_held_until_prompt_reply_replied_at(tmp_path):
+def test_explicit_queue_uses_store_reply_facts_without_resident_prompt_shadow(tmp_path):
     eng = _open_engine(tmp_path)
     gate = tmp_path / "release_reply.flag"
     script = tmp_path / "agy_gated_reply.py"
@@ -495,20 +517,19 @@ def test_next_message_held_until_prompt_reply_replied_at(tmp_path):
             ans1 = await sess.send(generation=1, message_id=m1, native_id="rpc-hold-1", witness=w, text="m1", delivery="steer")
             assert ans1["status"] == "written"
 
-            # Mark m1 passed with replied_at=NULL (even if active_prompt_rpc were cleared by warm adoption!).
+            # Queue admission uses Store facts, including on a warm-adopted Native with no prompt shadow.
             with eng.write("state") as tx:
                 tx.execute("UPDATE messages SET state = 'passed', passed_seq = 1 WHERE id = ?", (m1,))
-            sess.active_prompt_rpc = None
 
-            # m2 MUST be held until m1's replied_at is committed!
-            m2 = _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-hold-2", witness=w, key="k-hd2")
-            held = await sess.send(generation=1, message_id=m2, native_id="rpc-hold-2", witness=w, text="m2", delivery="steer")
+            # An explicit queue MUST be held until m1's replied_at is committed.
+            m2 = _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-hold-2", witness=w, key="k-hd2", delivery="queue")
+            held = await sess.send(generation=1, message_id=m2, native_id="rpc-hold-2", witness=w, text="m2", delivery="queue")
             assert held["status"] == "refused" and held["code"] == "prompt_open"
 
             # Release reply for m1 -> replied_at commits -> now m2 writes cleanly!
             gate.write_text("go", encoding="utf-8")
             await _wait_until(lambda: eng.read("SELECT replied_at FROM messages WHERE id = ?", (m1,))[0]["replied_at"] is not None)
-            ans2 = await sess.send(generation=1, message_id=m2, native_id="rpc-hold-2", witness=w, text="m2", delivery="steer")
+            ans2 = await sess.send(generation=1, message_id=m2, native_id="rpc-hold-2", witness=w, text="m2", delivery="queue")
             assert ans2["status"] == "written"
             await _wait_until(lambda: eng.read("SELECT replied_at FROM messages WHERE id = ?", (m2,))[0]["replied_at"] is not None)
 

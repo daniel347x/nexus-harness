@@ -1086,7 +1086,7 @@ def _print_passed_over(
 #   id=oc-seat@_send_pool_meter_notices,
 #   slice_labels=opc-allocator,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Send keyed pool-meter failures as the real session or attested job; sessionless CLI failures stay on stderr without creating a fabricated message sender.,
+#   comment=Send keyed pool-meter failures with the core steering default as the real session or attested job; sessionless CLI failures stay on stderr without creating a fabricated message sender.,
 # ]
 def _send_pool_meter_notices(
     store: Store,
@@ -1148,7 +1148,6 @@ def _send_pool_meter_notices(
                     body=body,
                     key=key,
                     to="role:primary",
-                    delivery="queue",
                     sender=caller_id,
                     env=env,
                     now=now,
@@ -1160,7 +1159,6 @@ def _send_pool_meter_notices(
                     body=body,
                     key=key,
                     to="role:primary",
-                    delivery="queue",
                     attested_actor=True,
                     act="notice",
                     env=env,

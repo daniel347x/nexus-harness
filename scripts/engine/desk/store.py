@@ -2160,7 +2160,6 @@ class Desk:
             relay_msg, _ = state_messages.send_message(
                 tx,
                 kind="steer",
-                delivery="queue",
                 key=full_key,
                 to="role:desk",
                 wake=None,
@@ -2292,7 +2291,6 @@ class Desk:
             relay_msg, _ = state_messages.send_message(
                 tx,
                 kind="steer",
-                delivery="queue",
                 key=full_key,
                 to=to_seat,
                 wake=None,

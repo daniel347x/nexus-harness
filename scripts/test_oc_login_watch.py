@@ -517,7 +517,7 @@ def test_default_login_resume_uses_real_seat_and_enqueues_recovery_text(tmp_path
         assert len(messages) == 1
         assert messages[0]["body"] == oc_login_watch.LOGIN_RECOVERY_TEXT
         assert messages[0]["sender"] == "job:oc-login-watch"
-        assert messages[0]["to"] == sid and messages[0]["delivery"] == "queue"
+        assert messages[0]["to"] == sid and messages[0]["delivery"] == "steer"
 
 
 @pytest.mark.parametrize("reader", ["login_signins", "login_selection", "open_sessions"])

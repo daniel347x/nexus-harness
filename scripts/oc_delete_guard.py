@@ -271,7 +271,7 @@ def cmd_status(
 #   id=opc@oc_delete_guard.send_denial_notice,
 #   slice_labels=opc-claude-seats,opc-delete-guard,opc-mail,
 #   kind=ast,
-#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and emits refusal-code-truthful action guidance (danger and managed do not invite oc.sh backup decide).,
+#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send with its steering default strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and emits refusal-code-truthful action guidance (danger and managed do not invite oc.sh backup decide).,
 # ]
 def send_denial_notice(
     store: Store,
@@ -319,7 +319,6 @@ def send_denial_notice(
     msg, created = Mail(store).send(
         kind="notice",
         to="role:desk",
-        delivery="queue",
         key=key,
         body=body,
         env=env,

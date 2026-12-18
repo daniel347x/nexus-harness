@@ -131,7 +131,7 @@ def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_rece
         room = Room.over(store)
         caller_env = {"OPENCODE_SESSION_ID": "ses_cond"}
 
-        # 1. Open-prompt Neon asker: commits answer, appends display record, emits neon_prompt_open warning!
+        # An answer steers the open native prompt and retains its correlated record.
         ans1 = oc_room._mail_answer(
             room, {"target": f"M-{ask_open['id']}", "file": str(ans_file)}, env=caller_env
         )
@@ -141,11 +141,9 @@ def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_rece
         assert ans1["data"]["created"] is True
         assert ans1["data"]["display"] == {"record": "[ap:REC001]", "appended": True}
         assert appended_records == ["[ap:REC001]"]
-        assert ans1["data"]["delivery_notice"]["code"] == "neon_prompt_open"
-        assert "waiting_mail_pending" in ans1["data"]["delivery_notice"]["message"]
+        assert "delivery_notice" not in ans1["data"]
         err1 = capsys.readouterr().err
-        assert "neon_prompt_open" in err1
-        assert "turn boundary" in err1
+        assert err1 == ""
         # Primary text presentation preserved
         presented = oc_room.present(ans1, "answer")
         assert f"M-{ans1['data']['id']}" in presented and "answer" in presented

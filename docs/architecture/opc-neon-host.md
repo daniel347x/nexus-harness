@@ -19,7 +19,7 @@ flowchart TB
     subgraph RUNTIME["Neon ACP Host Core · scripts/claude_headless/{antigravity,host,agy_hooks}.py"]
         LAUNCH["Runtime.launch / fork / _attach<br/>_materialize_workspace_hooks: ALWAYS writes private workspace/.agents/hooks.json<br/>(PreInvocation flat handler + PreToolUse run_command; never writes into external cwd)<br/>resolved eff_cwd != resolved private_ws -> build_launch appends --add-dir &lt;private_ws&gt;<br/>spawns transient scope under engine-room.slice via sudo -n /usr/bin/busctl --system StartTransientUnit"]
         HOOKS["agy_hooks.py -> Runtime._handle_hook (operation='_hook')<br/>verifies (execution_id, generation, binding) via hmac.compare_digest; tracks _active_hook_events<br/>PreInvocation / PreToolUse on conversationId == engine_session_id:<br/>validates transcriptPath inside artifactDirectoryPath (no symlinks/escape, transcript_full.jsonl)<br/>per-gen memo (None on adopted) -> sessions.record_transcript_path CAS in 'state' tx<br/>child subagent conversationId skips path recording while keeping PreToolUse delete_guard<br/>confirmed same-gen conflict -> strict protojson terminate/deny + _schedule_conflict_stop:<br/>sets live.closing = True synchronously -> best-effort yield -> keyed _conflict_stop_tasks<br/>stop_generation(reason='close', close_requested_at NULL)"]
-        SEND["Runtime.send · I-12 one-prompt-at-a-time delivery (neon_prompt_open)<br/>Native._project_frame -> sessions.record_output under R32-1 2-case generation fence<br/>commits read_offset, context_*, replied_at; when close_requested_at IS NOT NULL and<br/>reply_error is not None, updates only state != 'passed' and suppresses neon-reply-error: notice"]
+        SEND["Native.send · I-12 native steering through overlapping session/prompt<br/>explicit queue waits for all same-generation outstanding replies; no prompt shadow<br/>Native._project_frame -> sessions.record_output under R32-1 2-case generation fence<br/>exact native_id + generation + passed_to couple read_offset, context_*, replied_at<br/>committed close preserves settled passed rows on error and suppresses false notices"]
         STOP["Runtime.close / drain / Host.drain_and_exit -> close_task.stop_generation<br/>reason='close' (I-8 / conflict) or reason='replace' (admitted replacement)<br/>await_hook_threads drains pending futures, tasks, _active_hook_events, _conflict_stop_tasks<br/>Host.drain_and_exit excludes sess.closing from known_streams (distinct from Process._exited reap)<br/>clears run_scope post-drain ONLY WHERE close_requested_at IS NULL<br/>(tripwire interrupt reports honest not_available [ap:CDRNX9])"]
     end
 
@@ -40,6 +40,10 @@ flowchart TB
     LAUNCH -. "session/new|fork|resume|load" .-> NATIVE
     NATIVE -. "agy_hooks.py stdin callback" .-> HOOKS
 ```
+
+An ACP `session/prompt` sent during a running turn natively steers that turn at its next model step. Mail's stored `delivery` chooses this supported path or an explicit queue hold; native queue priority is not fabricated. An older waiting queue does not block a later steer. Passing writes remain serialized, uncertain deliveries remain held, and the first-input gate remains in force.
+
+A superseded prompt RPC can resolve before the running turn finishes. `Native._project_frame` records each exact request id through `sessions.record_output`; only the remaining outstanding rows determine whether an explicit queue can pass. Native RPC completion is not a correlated answer: an ask stays owed until its `answer:<root_id>` message is recorded.
 
 ## 2. Verified ground truth & retired legacy Neon host paths
 

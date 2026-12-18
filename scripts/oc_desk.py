@@ -1884,7 +1884,7 @@ def _find_grill_rounds(room: Room, run_id: str) -> list[tuple[int, dict[str, Any
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Runs Grill Me rounds on U2-P5 (role='desk-grill', row='MGR_TOOL') enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session), composing mode='desk-grill' (claude_desk_grill/agy_desk_grill carrying agents/memory/proxy.md, or None on OpenCode with published REPO/agents/memory/proxy.md M1 path) via oc_seat.prepare_launch_inputs before dispatch, core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
+#   comment=Runs Grill Me rounds on U2-P5 (role='desk-grill', row='MGR_TOOL') enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session), composing mode='desk-grill' (claude_desk_grill/agy_desk_grill carrying agents/memory/proxy.md, or None on OpenCode with published REPO/agents/memory/proxy.md M1 path) via oc_seat.prepare_launch_inputs before dispatch, correlated core Mail asks using its steering default (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
 # ]
 def cmd_ask_proxy(
     args: Any,
@@ -2130,7 +2130,6 @@ def cmd_ask_proxy(
                 kind="ask",
                 key=f"grill:{run_id}:{round_num}",
                 to=proxy_session,
-                delivery="queue",
                 body=round_body,
                 env=env,
                 now=ts,

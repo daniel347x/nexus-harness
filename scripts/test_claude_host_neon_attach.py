@@ -532,7 +532,6 @@ def test_neon_stdout_operational_error_withholds_drain_preserves_offset_and_clea
                     generation=1,
                 )
 
-            sess.active_prompt_rpc = "rpc-1"
             pending_fut: asyncio.Future[object] = asyncio.get_running_loop().create_future()
             sess.pending["ctrl-1"] = pending_fut
             sess.control_rpcs.add("ctrl-1")
@@ -553,12 +552,12 @@ def test_neon_stdout_operational_error_withholds_drain_preserves_offset_and_clea
             await asyncio.gather(*sess.tasks, return_exceptions=True)
 
             assert calls["n"] == 2
-            # Frame 1 committed cleanly; Frame 2 failed without advancing offset, checkpoint, or active_prompt_rpc.
+            # Frame 1 committed cleanly; Frame 2 failed without advancing offset or checkpoint.
             row = eng.read("SELECT read_offset, context_tokens, drained_generation FROM sessions WHERE id = ?", (exec_id,))[0]
             assert row["read_offset"] == len(frame1_bytes)
             assert row["context_tokens"] == 111
             assert sess.process.stdout.checkpoint == len(frame1_bytes)
-            assert sess.active_prompt_rpc == "rpc-1"
+            assert not hasattr(sess, "active_prompt_rpc")
 
             # Drain MUST NOT be recorded and bound X12 purge_uses hold MUST stay active.
             assert row["drained_generation"] is None

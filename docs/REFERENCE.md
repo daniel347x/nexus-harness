@@ -419,10 +419,11 @@ conversation (`--manager`), labelled with its true sender.
   own `Manager-Session-‹yours› rules, under [ap:X]:`, never Dan's; from the inbox agent only `[ap:9YT8P2]`, Dan's
   standing permission); from a Conductor, its own ruling to its program's sessions only. With `--rules` alone (Dan's
   ruling relayed), `--adds-file F` (`-` = stdin when `--file` is a file) appends the Manager's own reading below his
-  words under `Manager-Session-‹yours› adds (its reading, not Dan's):`. `--asks` (alias `--writes`) sends a non-ruling
-  message labelled as the sender's (`Manager-Session-‹yours› writes:`, `Conductor -NNN of [ap:P] writes:`,
-  `worker on [ap:S] writes:`). For non-interrupting delivery, use `--asks --queue` (`--queue` sets `delivery='queue'`
-  on every engine; `--asks` defaults to `delivery='queue'`; Dan cut `steer` quiet-note flags under `[ap:CDRNX9]`). Fixed
+  words under `Manager-Session-‹yours› adds (its reading, not Dan's):`. `--asks` sends a correlated question;
+  `--writes` sends a non-ruling steer. Both use the same delivery default and are
+  labelled as the sender's (`Manager-Session-‹yours› writes:`, `Conductor -NNN of [ap:P] writes:`,
+  `worker on [ap:S] writes:`). Questions and steers reach a busy agent at its next supported native pause.
+  Explicit `--queue` requests delivery after the current turn ends. Fixed
   script identities: `--allocator` (`Seat allocator`, never `--rules`), `--tripwire` (`Sentinel tripwire`,
   `--manager --asks` to the current primary only, up to 8,000 chars), and `--desk NNN` (`Desk-NNN`, `--rules` only with
   `--under DESK_PERMISSION` to a program, `--asks` to a program or `--manager primary` up to 64,000 chars for whole
@@ -437,14 +438,10 @@ conversation (`--manager`), labelled with its true sender.
   words) are recorded with or without `--record`; the report door still gathers only Dan's words. For worker steers,
   `--force` sends even if the worker is idle (normally refused because nobody awaits an idle worker), and
   `--no-reminder` omits the one-line `steers_received` reminder appended to the message.
-- **Delivery, queueing, switches & dry run:** default steers at the next step boundary; `--queue` delivers only after
-  the current turn ends (on a mid-turn Claude target, watches locally up to `--max` seconds, default 3000: exit 2 still
-  mid-turn nothing sent, exit 5 host unavailable at deadline nothing sent; a worker also needs `--force`).
-  `--deliver-wait` sets the Claude delivery/acknowledgement observation window (default 120 s; still queued or
-  unacknowledged exits 0 with the receipt id, never resent) or OpenCode's observation window (default 4 s check within
-  a 60 s wall-clock cap). On Claude targets, `--model anthropic/M[#level]` and `--variant {low,medium,high,xhigh,max}`
-  switch the same conversation's model/thinking first, verified by readback (needs its turn closed, else `--queue`;
-  not implemented for OpenCode). `--dry-run` prints resolved session, status, and exact message without sending.
+- **Delivery, queueing & dry run:** asks and steers default to the next supported native pause between tool calls.
+  Explicit `--queue` holds the message until the current turn ends; it does not change an ask's correlation.
+  `--wait --max SECONDS` and `--deliver-wait SECONDS` observe committed Mail state read-only; neither chooses
+  a different delivery path or resends the message. `--dry-run` validates and previews without sending.
   Optional allocator overlay flags (`--queue-class`, `--queue-care[-file]`, `--queue-note[-file]`,
   `--queue-hold[-file]`, `--keep-hold`): see *The allocator overlay* below.
 

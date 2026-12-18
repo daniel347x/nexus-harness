@@ -343,7 +343,7 @@ def insert_message(
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and forwards optional ref (D4-12) and CH-F4-1 provenance into insert_message.,
+#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), defaults every kind to next-pause steer delivery while preserving explicit queue, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and forwards optional ref (D4-12) and CH-F4-1 provenance into insert_message.,
 # ]
 def send_message(
     tx: Any,
@@ -369,7 +369,7 @@ def send_message(
     system_sender: str | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Attest caller, resolve verb-boundary delivery & X18 answer rule, and insert into `messages`."""
+    """Attest caller, default delivery to steer, enforce X18, and insert into `messages`."""
     from . import sessions
 
     if not isinstance(kind, str) or kind not in VALID_MESSAGE_KINDS:
@@ -405,7 +405,7 @@ def send_message(
         effective_door = None
 
     if delivery is None:
-        eff_delivery = "queue" if (kind == "ask" or actual_sender == "job:oc-base-warm") else "steer"
+        eff_delivery = "steer"
     else:
         if not isinstance(delivery, str) or delivery not in VALID_DELIVERIES:
             raise StateRefused("invalid_argument", f"invalid delivery: {delivery!r}")

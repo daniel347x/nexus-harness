@@ -272,7 +272,7 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
 #   id=oc-engage@workers_of,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Project a program's non-lead open sessions strictly from Room.open_sessions(program=P) newest-first, deciding askability from Room shows and stored context_tokens/context_window/context_target.,
+#   comment=Project non-lead open sessions from Room newest-first: idle, background and mid-turn recipients are askable within the existing recorded context line, using native next-pause delivery.,
 # ]
 def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict[str, Any]], int]:
     prog = look.get("program") or {}
@@ -285,17 +285,17 @@ def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) ->
         shows = session.get("shows")
         status, is_live, why = _status_from_shows(shows)
         room = _room_context(session) if is_live else None
-        if status in ("idle", "background") and room and room["past"]:
+        if status in ("idle", "background", "mid-turn") and room and room["past"]:
             askable: bool | None = False
             why = f"past its land-by line ({room['land_by']:.0%}): --force-context asks it anyway"
-        elif status in ("idle", "background"):
+        elif status in ("idle", "background", "mid-turn"):
             askable = True
+            if status == "mid-turn":
+                why = f"{why}: the ask reaches its next native pause"
         elif status == "not known":
             askable = None
         else:
             askable = False
-            if status == "mid-turn":
-                why = f"{why}: `oc.sh ask` queues for delivery after its turn closes"
         out.append(
             {
                 "session": session["id"],
@@ -370,7 +370,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate the nine engagement moves strictly from Room lifecycle, Conductor liveness, stored context room, and worker askability; emits canonical OC_SH launcher paths via published_source.stable_entry and never emits legacy Chinese-exclusion flags.,
+#   comment=Evaluate engagement moves from Room lifecycle, Conductor liveness, recorded context and worker askability; busy asks use native next-pause steering. Emit canonical OC_SH launcher paths through published_source.stable_entry without legacy Chinese-exclusion flags.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'
@@ -427,7 +427,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
             "ask",
             f"{OC_SH} ask {target} --wait --max 540",
             "the question on stdin with a quoted heredoc"
-            + ("; mid-turn: ask queues for delivery after its turn closes" if status == "mid-turn" else "")
+            + ("; mid-turn: the ask reaches its next native pause" if status == "mid-turn" else "")
             + worker_note,
         )
     elif askable:

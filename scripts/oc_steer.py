@@ -3,7 +3,7 @@
 
 Every steer commits one keyed row to Unit 2's core `messages` table via Mail.send with caller
 attested strictly through I-3, target chosen strictly by argument (zero classifier, zero
-fallback, zero self-send refusal), --asks defaulting to delivery='queue', --queue accepted on
+fallback, zero self-send refusal), asks and steers sharing delivery='steer' by default, --queue accepted on
 every engine, zero shell-command reply strings, --record filed under --socket or the one locked
 home per target kind (Room.program(P).notes_ap / target socket / caller socket) and frozen loudly
 at the act via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure, skipped on Window C
@@ -199,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     kind = ap.add_mutually_exclusive_group()
     kind.add_argument("--rules", action="store_true", help="ruling steer (kind='steer')")
     kind.add_argument("--writes", action="store_true", help="non-ruling steer (kind='steer')")
-    kind.add_argument("--asks", action="store_true", help="question (kind='ask', defaults to delivery='queue')")
+    kind.add_argument("--asks", action="store_true", help="correlated question (kind='ask', same steering delivery default)")
 
     ap.add_argument("--sid", default=None, help="explicit target session id")
     ap.add_argument("--key", metavar="K", default=None, help="caller-scoped idempotency key (steer:<caller>:<K>)")
@@ -767,7 +767,7 @@ def _neon_delivery_visibility_note(room: Room, row: Mapping[str, Any]) -> str | 
     msg_state = row.get("state")
     is_seat = to_addr in vocab.STANDING_SEATS or to_addr.startswith("program:")
     if is_seat:
-        if msg_state != "waiting":
+        if msg_state != "waiting" or row.get("delivery") != "queue":
             return None
         seat_ans = room.seat(to_addr)
         if not isinstance(seat_ans, Mapping) or not seat_ans.get("ok"):
@@ -805,7 +805,7 @@ def _neon_delivery_visibility_note(room: Room, row: Mapping[str, Any]) -> str | 
             )
         return None
 
-    if base_sess.get("engine") != "antigravity" or msg_state != "waiting":
+    if base_sess.get("engine") != "antigravity" or msg_state != "waiting" or row.get("delivery") != "queue":
         return None
     live_ans = room.session(to_addr, live=True)
     if not isinstance(live_ans, Mapping) or not live_ans.get("ok"):
@@ -1106,13 +1106,9 @@ def _run_impl(
                 )
                 return EXIT_CLI_REFUSED
 
-        # 4. Kind and delivery: --asks always delivery='queue'; --queue sets delivery='queue' on every engine.
-        if args.asks:
-            kind = "ask"
-            delivery = "queue"
-        else:
-            kind = "steer"
-            delivery = "queue" if args.queue else "steer"
+        # 4. Correlation and delivery timing are independent; only --queue requests turn-boundary delivery.
+        kind = "ask" if args.asks else "steer"
+        delivery = "queue" if args.queue else "steer"
 
         # 5. Read message text and enforce read-only Manager-steer / --tripwire admission before G7, capture, or write.
         try:
@@ -1285,7 +1281,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2+M4+AOSNVP oc.sh steer execution path: --resend calls oc_room.resolve_mail once and reports its Room state and returned reason without sending or waiting; wires --about REF into messages.ref (D4-12), --manager NNN via Room.seat_by_number('role:primary', int(NNN)), and --manager NNN-x via paged Room.sessions_by_parent(P, role='manager_sub') (matching label f'{int(NNN):03d}-{x.lower()}', refusing target_closed/no_session_labelled/cursor_stalled; D4-24 (b) / packet-so-r20 A1), resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (role:primary and manager_sub; S1 self-send admitted; manager_sub callers are Managers while manager_fork stays non-Manager; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), reports read-only Room neon_prompt_open / direct target_closed visibility after commit and on keyed-retry hits without refusing close_on_done=1 or adding a deliverer, and runs the read-only state observer only for new sends when requested.,
+#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and G7, deduplicate before optional capture, and commit one correlated ask or steer through Mail.send with steer delivery unless --queue is explicit. Preserve --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes and read-only delivery observations. --resend delegates once to the existing Room mail-resolution owner without a second send or delivery path.,
 # ]
 def run(
     args: argparse.Namespace,

@@ -137,9 +137,9 @@ def parse_wake(wake: str | None) -> str | None:
 
 
 def parse_delivery(delivery: str | None, *, kind: str, sender: str | None = None) -> str:
-    """Resolve explicit or verb-boundary delivery ('queue' for ask / job:oc-base-warm, else 'steer')."""
+    """Validate explicit delivery; every message kind and sender defaults to steer."""
     if delivery is None:
-        return "queue" if (kind == "ask" or sender == "job:oc-base-warm") else "steer"
+        return "steer"
     if isinstance(delivery, str) and delivery in DELIVERIES:
         return delivery
     raise InvalidEnvelope(f"delivery must be 'steer' or 'queue', got {delivery!r}")

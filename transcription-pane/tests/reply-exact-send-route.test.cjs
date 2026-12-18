@@ -496,6 +496,37 @@ test('desktop OpenCode live Room Reply (opencode-manager.js::validate -> roomOpe
   }
 });
 
+test('phone delivery uses the same default for every target and preserves explicit queue', async () => {
+  const srv = await startRealServer();
+  try {
+    const sendLog = [];
+    const f = page();
+    mountPhoneDelivery(f, srv, sendLog);
+    const expected = [];
+    for (const target of ['role:primary', 'role:inbox', 'role:desk', 'session:' + SID_444]) {
+      for (const turnLive of [false, null, true]) {
+        for (const delivery of [undefined, 'queue']) {
+          const number = expected.length + 1;
+          await f.ctx.phoneSendDelivery({
+            to: { target, manager: { id: SID_444, turnLive } },
+            text: `Phone delivery case ${number}.`,
+            sendId: `phone-delivery-${number}`,
+            ...(delivery ? { delivery } : {}),
+          });
+          expected.push(delivery || 'steer');
+          assert.equal(sendLog.at(-1).status, 200);
+          assert.equal(sendLog.at(-1).request.delivery, delivery || 'steer');
+        }
+      }
+    }
+    const rows = await srv.messages();
+    assert.equal(rows.length, expected.length);
+    assert.deepEqual(rows.map(row => row.delivery), expected);
+  } finally {
+    await srv.close();
+  }
+});
+
 test('desktop Reply to already-closed exact session refuses HTTP 409 target_closed, keeps words/id and shows ! on reopen', async () => {
   const srv = await startRealServer();
   try {

@@ -1600,7 +1600,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout Room.open_state_watch/Room.message level wait while covers is passing (zero sleep/direct read), Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, Neon-only turn-boundary guard before stance/seal/close/X5 refusing waiting_mail_pending (full tx rollback) on closing_self or will_auto_seal_quick when _owed_messages or due_waiting_messages finds non-warm uncovered/due steer/ask/answer/carry (preserving current-gen not known exception), program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
+#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout Room.open_state_watch/Room.message level wait while covers is passing (zero sleep/direct read), Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, Neon-only turn-boundary guard before stance/seal/close/X5 refusing waiting_mail_pending (full tx rollback) on closing_self or will_auto_seal_quick when _owed_messages or due_waiting_messages finds non-warm uncovered/due steer/ask/answer/carry (preserving current-gen not known exception), program set_stance + next-pause --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
 # ]
 def stop(
     store: Any,
@@ -1849,7 +1849,7 @@ def stop(
                     sender=caller,
                     to="role:inbox",
                     body=f"Program {held_program} lead {caller} declared --done (covers M-{covers})",
-                    delivery="queue",
+                    delivery="steer",
                     now=ts,
                 )
 

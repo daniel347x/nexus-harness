@@ -14,7 +14,7 @@ flowchart LR
     S2["--manager desk"] -- "Mail.send (X14 x14_scheduled_wake)<br/>wake at:<next 5-min boundary>" --> DK["role:desk (dispatcher only)<br/>period_s = 300 (seat_roles.toml)"]
     S3["--manager primary · halted/failed notice<br/>emergency stop"] -- "Mail.send: wake now" --> PR["role:primary (the Manager)"]
 
-    IN -- "Desk.record_inbox_relay (desk,state; _is_ring_root)<br/>delivery='queue' steer (X14 at:T) + desk_relays(inbox_relay, seq=1)" --> DK
+    IN -- "Desk.record_inbox_relay (desk,state; _is_ring_root)<br/>default steer delivery (X14 at:T) + desk_relays(inbox_relay, seq=1)" --> DK
     IN -- "Desk.record_inbox_relay --to primary<br/>steer + desk_relays(inbox_relay, seq=1)" --> PR
     IN -- "settles standing permission<br/>X18 x18_answer_custodian (unrelayed ask)" --> ANS["root.sender (answer)"]
 
