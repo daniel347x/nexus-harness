@@ -82,7 +82,7 @@ def classify_error(error: Any) -> str:
 #   id=opc-history@oc_seal_status.read_root,
 #   slice_labels=opc-history,opc-archive,
 #   kind=ast,
-#   comment=Cache-only node.scry(depth=0, size_limit=1, allow_anchor_dock=True) display/handle read with typed unreadable/transient error classification and positive archived True/False/None (zero CH-P-16 provenance extraction and zero control-plane state reads).,
+#   comment=Cache-only node.scry(depth=0, size_limit=1, allow_anchor_dock=True) root read returning name, full root.note, parent_id, id, positive archived True/False/None, and coarse unreadable (tool_error_code==not_found only) vs transient error with stripped 300-char detail (zero CH-P-16 provenance extraction and zero control-plane state reads).,
 # ]
 async def read_root(wf: Any, handle: str) -> dict[str, Any]:
     """Read one node from cache/archive without control-plane state parsing.
