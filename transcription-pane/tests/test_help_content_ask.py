@@ -508,3 +508,16 @@ def test_all_complete_quick_help_examples_have_current_required_inputs() -> None
     assert "OpenCode requires" in fork
     assert "--before MESSAGE_ID" in fork
     assert "actual native message boundary" in fork
+
+
+def test_doorbell_reference_uses_input_rings_not_private_keeper_waits() -> None:
+    text = "\n".join(_load_help_strings(entry_id="doorbells"))
+    for obsolete in ("seat wait", "keeper", "Still running needs a re-arm",
+                     "A session of its own never rings", "nearly always a wait"):
+        assert obsolete not in text
+    assert "actual input" in text
+    assert "oc.sh ring --on M-" in text
+    assert "correlated answer" in text
+    assert "not proof of handling" in text
+    raw = HELP_CONTENT.read_text(encoding="utf-8")
+    assert "seat dispatch --lead --pre-pass" not in raw

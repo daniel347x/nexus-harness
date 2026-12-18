@@ -1220,8 +1220,9 @@ dates, ROUTE, `Programs:` lines, its human account's first lines) and may answer
 the fork's record (its id, human child, programs and last words; a question there points to `oc.sh ask ‹fork id›`);
 `oc.sh human "[ap:R]"` prints its human child.
 For a recorded relay under PARALLEL PROGRAMS [ap:8TRTVQ], use
-`oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z` in the foreground. It never sends;
-it returns the linked native reply and live disposition or, at cutoff, the evidence it observed.
+`oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]"`. It sends nothing and waits through
+`Room.open_state_watch`, with no wall-clock deadline, for the recorded answer or a returned outcome.
+It reads the actual message and answer relation rather than scraping a native turn.
 
 **The call is its doorbell** (`oc_seat.fork_wait`). Success requires the receipt AP-ID as the first nonblank line
 and a populated `Programs:` block later in the final message. Narrative and blank lines may intervene;
@@ -1368,7 +1369,7 @@ allocator's throttle line.
 
 MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole subtree) is finished: the Workflowy daemon refuses every write to it (`frozen_target`, nothing written) while it stays in place, readable, with its handle. A pinned page (`#pinned`) will still be written and cannot be frozen. The daemon keeps a register of freezes and a journal of writes under the archive folder's `state\`; the archive cut moves only frozen pages that waited out the window. A page with neither mark is live: writable, and never moved by the cut. On a frozen page the daemon still allows other trailing tags, completing and uncompleting, and a move of the frozen root as a whole; `#frozen` and `#pinned` themselves change only through the freeze and pin verbs, never through a tag verb or a rename. A `#frozen` typed or deleted by hand is adopted at the daemon's next cache refresh. A refused write, or a change made outside the daemon, makes the root **contested**: the cut never moves it until it is unfrozen or reaffirmed (`node.freeze.reaffirm`, which has no companion command). These commands share `scripts/oc_freeze.py`; each prints what the daemon answered. A daemon without these verbs makes each command say so and change nothing. The daemon's own verbs are `node.freeze`, `unfreeze`, `pin`, `unpin`, `freeze.status`, `freeze.verify`, `freeze.reaffirm`, `freeze.release`, `freeze.release_revoked` and `activity`: `freeze.status` and `activity` only read, and `freeze.verify` records a root it finds changed as contested.
 
-- `oc.sh freeze "[ap:X]" … --basis CODE [--basis-ref "[ap:R]"] [--by WHO]` freezes pages. Basis codes: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once`, `backfill`. It refuses, before calling the daemon, a program's `📁 Working notes` or `📚 Doctrine pointers` container (a direct child of the root): freeze the finished pages inside it. The daemon refuses a `#prog-root` node, a Cartographer-mapped node and a subtree holding a pinned page.
+- `oc.sh freeze "[ap:X]" … --basis CODE [--basis-ref "[ap:R]"]` freezes pages. Basis codes: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once`, `backfill`. It refuses, before calling the daemon, a program's `📁 Working notes` or `📚 Doctrine pointers` container (a direct child of the root): freeze the finished pages inside it. The daemon refuses a `#prog-root` node, a Cartographer-mapped node and a subtree holding a pinned page.
 - `oc.sh unfreeze "[ap:X]" … --reason-file F` reopens pages whose work continues (only pages you own and still work). A node that is only inside a frozen page is refused, naming the root to unfreeze.
 - `oc.sh pin | unpin "[ap:X]" … --reason-file F` marks or clears pages that live long.
 - `oc.sh frozen "[ap:PROG]" [--all] [--json]` summarizes the program's frozen roots (ripe vs waiting counts), shows any contested/unmarked/unregistered root, and lists the top 20 ripe roots (`+N more ripe roots · --all`), plus pins, release, and work-day evidence (`--all` lists every frozen root; `--json` emits the full payload).

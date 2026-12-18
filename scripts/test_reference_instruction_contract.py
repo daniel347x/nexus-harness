@@ -80,3 +80,16 @@ def test_allocator_reference_uses_typed_queue_and_explicit_hold_inputs():
     assert '--why-file W --release RELEASE' in text
     assert "no verified launch or steer caller" in text
     assert "not recorded" in text
+
+
+def test_reference_peek_and_freeze_examples_match_their_current_parsers():
+    text = REFERENCE.read_text(encoding="utf-8")
+    assert '--wait-steer "[ap:STEER]" --deadline' not in text
+    assert '[--by WHO]' not in text
+    assert "Room.open_state_watch" in text
+    import oc_freeze
+    parsed = oc_freeze.parser().parse_args(
+        ["freeze", "[ap:PAGE]", "--basis", "accepted", "--basis-ref", "[ap:RESULT]"]
+    )
+    assert parsed.command == "freeze"
+    assert not hasattr(parsed, "by")
