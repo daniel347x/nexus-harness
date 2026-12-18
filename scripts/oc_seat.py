@@ -805,105 +805,59 @@ def _read_opencode_self_fork_fill_detail(
     parent_id: str,
     *,
     before: str,
+    room: Room | None = None,
 ) -> tuple[float | None, str | None, float | None, int | None]:
-    """LOCKED R9 / F1+F3 §3.13: one bounded GET /api/session/:id/message?order=desc&type=assistant&limit=2
-    paired with direct live exact (providerID, id) match from oc_client.oc_models().
-    Never calls oc_common or reads static JSON; any absence returns (None, reason, None, None) — never 0.
+    """LOCKED R9 / F1+F3 §3.13: thin delegate to Room.opencode_live_context(parent_id, before=before).
+
+    Uses Room's single bounded live OpenCode extractor (n=10 assistant + input + cache.read + cache.write
+    against live exact (providerID, id) oc_models() limit.input/limit.context); any absence returns
+    (None, reason, None, None) — never 0.
     """
-    try:
-        msgs = oc_client.oc_recent_messages(parent_id, n=2, type="assistant")
-    except Exception as exc:  # noqa: BLE001
-        return None, f"oc_recent_messages failed: {exc}", None, None
-    if not isinstance(msgs, list):
-        return None, "oc_recent_messages returned non-list payload", None, None
-
-    chosen: dict[str, Any] | None = None
-    for raw in msgs:
-        if not isinstance(raw, dict):
-            continue
-        info = raw.get("info") if isinstance(raw.get("info"), dict) else raw
-        mid = info.get("id") or raw.get("id")
-        if mid == before:
-            continue
-        t_obj = info.get("time") if isinstance(info.get("time"), dict) else {}
-        if not t_obj.get("completed"):
-            continue
-        toks = info.get("tokens")
-        if not isinstance(toks, dict):
-            continue
-        chosen = info
-        break
-
-    if chosen is None:
-        return None, "no completed assistant message with tokens before calling step", None, None
-
-    model_obj = chosen.get("model")
-    if not isinstance(model_obj, dict):
-        return None, "completed assistant message carries no model object", None, None
-    provider_id = model_obj.get("providerID")
-    model_id = model_obj.get("id")
-    if not isinstance(provider_id, str) or not provider_id or not isinstance(model_id, str) or not model_id:
-        return None, "completed assistant message lacks exact model (providerID, id)", None, None
-
-    toks = chosen["tokens"]
-    cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
-    inp = toks.get("input")
-    cread = cache.get("read", 0)
-    if isinstance(inp, bool) or not isinstance(inp, (int, float)) or inp < 0:
-        return None, "assistant message tokens.input is missing or invalid", None, None
-    if isinstance(cread, bool) or not isinstance(cread, (int, float)) or cread < 0:
-        return None, "assistant message tokens.cache.read is invalid", None, None
-    used_tokens = float(inp) + float(cread)
-
-    try:
-        models = oc_client.oc_models()
-    except Exception as exc:  # noqa: BLE001
-        return None, f"oc_models() failed: {exc}", None, None
-    if not isinstance(models, list):
-        return None, "oc_models() returned non-list payload", None, None
-
-    matched_model: dict[str, Any] | None = None
-    for entry in models:
-        if (
-            isinstance(entry, dict)
-            and entry.get("providerID") == provider_id
-            and entry.get("id") == model_id
-        ):
-            matched_model = entry
-            break
-    if matched_model is None:
-        return None, f"live GET /api/model omits exact ({provider_id!r}, {model_id!r})", None, None
-
-    limit_obj = matched_model.get("limit")
-    if not isinstance(limit_obj, dict):
-        return None, f"live GET /api/model entry ({provider_id!r}, {model_id!r}) lacks limit", None, None
-    ctx_lim = _positive_nonbool_int(limit_obj.get("context"))
-    inp_lim = _positive_nonbool_int(limit_obj.get("input"))
-    if inp_lim is not None and (ctx_lim is None or inp_lim < ctx_lim):
-        window = inp_lim
-    elif ctx_lim is not None:
-        window = ctx_lim
+    owned_store: Store | None = None
+    if room is None:
+        opened = Room.open()
+        target_room = opened
+        owned_store = opened.store
     else:
-        return (
-            None,
-            f"live GET /api/model entry ({provider_id!r}, {model_id!r}) has no positive limit.input/limit.context",
-            None,
-            None,
-        )
-
-    return used_tokens / float(window), None, used_tokens, window
+        target_room = room
+    try:
+        ans = target_room.opencode_live_context(parent_id, before=before)
+    finally:
+        if owned_store is not None:
+            owned_store.close()
+    if not isinstance(ans, Mapping) or not ans.get("ok"):
+        code = ans.get("code") if isinstance(ans, Mapping) else "room_error"
+        msg = ans.get("message") if isinstance(ans, Mapping) else "Room.opencode_live_context failed"
+        return None, f"{code}: {msg}", None, None
+    lc = ans.get("data")
+    if not isinstance(lc, Mapping):
+        return None, "Room.opencode_live_context returned malformed data", None, None
+    if lc.get("state") != "measured":
+        raw_reason = lc.get("reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else "opencode live_context is not known"
+        return None, reason, None, None
+    tokens = lc.get("tokens")
+    window = lc.get("window")
+    if (
+        isinstance(tokens, bool)
+        or not isinstance(tokens, int)
+        or tokens < 0
+        or isinstance(window, bool)
+        or not isinstance(window, int)
+        or window <= 0
+    ):
+        return None, "Room.opencode_live_context returned invalid tokens or window", None, None
+    return float(tokens) / float(window), None, float(tokens), window
 
 
 def read_opencode_self_fork_fill(
     parent_id: str,
     *,
     before: str,
+    room: Room | None = None,
 ) -> tuple[float | None, str | None]:
-    """LOCKED R9 / F1+F3 §3.13: one bounded GET /api/session/:id/message?order=desc&type=assistant&limit=2
-    paired with direct live exact (providerID, id) match from oc_client.oc_models().
-    Never calls oc_common or reads static JSON; any absence returns (None, reason) — never 0.
-    """
-    used, why_unknown, _tokens, _window = _read_opencode_self_fork_fill_detail(parent_id, before=before)
+    """LOCKED R9 / F1+F3 §3.13: delegate to Room.opencode_live_context via _read_opencode_self_fork_fill_detail."""
+    used, why_unknown, _tokens, _window = _read_opencode_self_fork_fill_detail(parent_id, before=before, room=room)
     return used, why_unknown
 
 
@@ -3451,8 +3405,8 @@ def _run_opencode_self_fork(
         )
     before_id = str(before).strip()
 
-    # Step 1: Preflight (I-3 already attested, R9 bounded fill + live oc_models, max_live_manager_forks).
-    used, why_unknown, used_tokens, fill_window = _read_opencode_self_fork_fill_detail(caller_id, before=before_id)
+    # Step 1: Preflight (I-3 already attested, R9 bounded fill via Room.opencode_live_context, max_live_manager_forks).
+    used, why_unknown, used_tokens, fill_window = _read_opencode_self_fork_fill_detail(caller_id, before=before_id, room=room)
     check_fork_room(
         used,
         override_context=override_context,
@@ -5354,7 +5308,7 @@ def cmd_state(
 #   id=oc-seat@cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project declared Room.session(S) fields including row beside role (or None when omitted) for exact PK S (refusing no_session_row with zero prefix resolution) plus optional --tail N live engine display output stored nowhere.,
+#   comment=Project declared Room.session(S) fields including row beside role (or None when omitted), live_context, and last_turn_outcome for exact PK S (refusing no_session_row with zero prefix resolution) plus optional --tail N live engine display output stored nowhere.,
 # ]
 def cmd_info(
     a: argparse.Namespace,
@@ -5364,7 +5318,7 @@ def cmd_info(
     host: Any = None,
     live: bool = True,
 ) -> int:
-    """Display declared Room.session(S) fields and optional --tail N engine reply."""
+    """Display declared Room.session(S) fields (incl. live_context and last_turn_outcome) and optional --tail N engine reply."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         sess = _require_room_session(target_room, a.sid, live=live)
@@ -5384,6 +5338,8 @@ def cmd_info(
             "context_tokens": sess.get("context_tokens"),
             "context_window": sess.get("context_window"),
             "context_at": sess.get("context_at"),
+            "live_context": sess.get("live_context"),
+            "last_turn_outcome": sess.get("last_turn_outcome"),
             "shows": sess.get("shows"),
             "close_requested_at": sess.get("close_requested_at"),
             "stop_kind": sess.get("stop_kind"),

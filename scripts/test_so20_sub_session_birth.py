@@ -766,7 +766,7 @@ def test_manager_sub_may_fork_self_across_all_three_engines(
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6-sol"},
-                    "tokens": {"input": 10000, "cache": {"read": 10000}},
+                    "tokens": {"input": 10000, "output": 0, "reasoning": 0, "cache": {"read": 10000, "write": 0}},
                 }
             ],
         )

@@ -421,6 +421,26 @@ def need_numeric(check: Check, spec: Spec, node, where: str) -> None:
     check.need(isinstance(node, dict) and node.get("type") == "number", f"{where}: not declared numeric")
 
 
+def need_integer(check: Check, spec: Spec, node, where: str) -> None:
+    node = spec.resolve(node)
+    check.need(isinstance(node, dict) and node.get("type") == "integer", f"{where}: not declared integer")
+
+
+def need_string(check: Check, spec: Spec, node, where: str) -> None:
+    node = spec.resolve(node)
+    check.need(isinstance(node, dict) and node.get("type") == "string", f"{where}: not declared string")
+
+
+def need_structured_error(check: Check, spec: Spec, node, where: str) -> None:
+    err = object_variant(spec, node)
+    err_props = need_props(check, spec, err, ("type", "message", "status", "retryAfterMs"), where)
+    need_required(check, spec, err, ("type", "message"), where)
+    need_string(check, spec, err_props.get("type", {}), f"{where}.type")
+    need_string(check, spec, err_props.get("message", {}), f"{where}.message")
+    need_integer(check, spec, err_props.get("status", {}), f"{where}.status")
+    need_integer(check, spec, err_props.get("retryAfterMs", {}), f"{where}.retryAfterMs")
+
+
 def need_match(check: Check, text: str | None, locus: str, pattern: str, description: str) -> None:
     """A bounded regex assertion over an already-scoped source block/region."""
     c = check
@@ -505,6 +525,13 @@ def message_members(spec: Spec) -> list:
 def assistant_member(spec: Spec) -> dict:
     for member in message_members(spec):
         if "assistant" in enum_values(spec, props(spec, member).get("type", {})):
+            return member
+    return {}
+
+
+def idle_member(spec: Spec) -> dict:
+    for member in message_members(spec):
+        if "idle" in enum_values(spec, props(spec, member).get("type", {})):
             return member
     return {}
 
@@ -609,7 +636,7 @@ def check_up04(rep: Report, spec: Spec, src: SourceTree) -> None:
     c = rep.check(
         "UP-04", "SCHEMA+SOURCE", "prompt/model/history/status/inbox/delete shapes and done inference",
         "U protocol/openapi.json prompt/model/message/active/inbox/delete operations; wait_phase, oc_prompt, "
-        "oc_switch_model, oc_messages, oc_status, oc_inbox, oc_delete",
+        "oc_switch_model, oc_messages, oc_recent_messages (type-filtered), oc_status, oc_inbox, oc_delete",
         "session prompt/model/message/active/inbox/delete ops + protocol/src/groups/session.ts active/inbox",
         "the prompt, waiting or cleanup assumptions need review (prompt admission, model switch, paged history, "
         "active/inbox done inference or delete result)",
@@ -642,11 +669,17 @@ def check_up04(rep: Report, spec: Spec, src: SourceTree) -> None:
                "POST /api/session/{sessionID}/model: success is no longer 204")
 
         params = spec.params("/api/session/{sessionID}/message", "get")
-        c.need({"order", "limit", "cursor"} <= set(params),
-               "GET messages: order/limit/cursor query parameters changed")
+        c.need({"order", "limit", "cursor", "type"} <= set(params),
+               "GET messages: order/limit/cursor/type query parameters changed")
         order = params.get("order", {}).get("schema", {})
         c.need(sorted(enum_values(spec, order)) == ["asc", "desc"],
                "GET messages: `order` is no longer asc/desc")
+        type_param = params.get("type", {})
+        c.need(type_param.get("in") == "query" and not type_param.get("required"),
+               "GET messages: `type` must remain an optional query parameter")
+        type_values = set(enum_values(spec, type_param.get("schema", {})))
+        c.need({"assistant", "idle"} <= type_values,
+               "GET messages: `type` query filter no longer accepts both assistant and idle")
         messages_schema = spec.response_schema("/api/session/{sessionID}/message", "get")
         messages = props(spec, messages_schema)
         need_props(c, spec, messages_schema, ("data", "cursor"), "GET messages 200")
@@ -1372,21 +1405,33 @@ def check_up12(rep: Report, src: SourceTree) -> None:
 
 def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
     c = rep.check(
-        "UP-13", "SCHEMA+SOURCE", "normalized token counters, copied assistant times and spend partition",
-        "U OpenAPI TokenUsage.Info and Session.Message.Assistant time/tokens; companion msg_tokens, oc_pack.tok, "
+        "UP-13", "SCHEMA+SOURCE",
+        "normalized token counters, live OpenCode context/outcome shapes, copied assistant times and spend partition",
+        "U OpenAPI TokenUsage.Info, Session.Message.{Assistant,Idle}, Session.StructuredError, and GET /api/model "
+        "Model.Info.limit; companion Room._read_opencode_live_state, oc_models, msg_tokens, oc_pack.tok, "
         "split_session_turns",
-        "components TokenUsage.Info, Session.Message.Assistant, Session.Info; "
+        "paths GET /api/model; components TokenUsage.Info, Session.Message.Assistant, Session.Message.Idle, "
+        "Session.StructuredError, Model.Info, Session.Info; "
         "core/src/session/projector.ts projectFork message/session time",
-        "the public counter/time fields or the copied-time partition changed — the cache account's arithmetic and the "
-        "exclusion of copied spend need review",
+        "the public counter/time, Assistant/Idle model/outcome/error, Model.Info limit, or copied-time partition "
+        "contract changed — Room live OpenCode context truth, last_turn_outcome, and cache/spend accounting need review",
         "public schema/source presence does not prove upstream provider normalization (current normalization "
         "internals are UNVERIFIED); smoke compares API full/cached counts with available pay-tap facts",
     )
     try:
         assistant = assistant_member(spec)
-        assistant_props = need_props(c, spec, assistant, ("id", "time", "type", "tokens", "cost"),
+        assistant_props = need_props(c, spec, assistant,
+                                     ("id", "time", "type", "model", "finish", "tokens", "cost", "error"),
                                      "Session.Message.Assistant")
-        need_required(c, spec, assistant, ("id", "time", "type"), "Session.Message.Assistant")
+        need_required(c, spec, assistant, ("id", "time", "type", "model"), "Session.Message.Assistant")
+        asst_model = object_variant(spec, assistant_props.get("model", {}))
+        asst_model_props = need_props(c, spec, asst_model, ("providerID", "id"), "Session.Message.Assistant.model")
+        need_required(c, spec, asst_model, ("providerID", "id"), "Session.Message.Assistant.model")
+        need_string(c, spec, asst_model_props.get("providerID", {}), "Session.Message.Assistant.model.providerID")
+        need_string(c, spec, asst_model_props.get("id", {}), "Session.Message.Assistant.model.id")
+        c.need("error" in enum_values(spec, assistant_props.get("finish", {})),
+               "Session.Message.Assistant.finish: enum no longer contains `error`")
+        need_structured_error(c, spec, assistant_props.get("error", {}), "Session.Message.Assistant.error")
         time_props = need_props(c, spec, assistant_props.get("time", {}), ("created", "completed"),
                                 "Session.Message.Assistant.time")
         need_required(c, spec, assistant_props.get("time", {}), ("created",), "Session.Message.Assistant.time")
@@ -1402,6 +1447,31 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
         need_required(c, spec, token_props.get("cache", {}), ("read", "write"), "TokenUsage.Info.cache")
         for name in ("read", "write"):
             need_numeric(c, spec, cache.get(name, {}), f"TokenUsage.Info.cache.{name}")
+
+        idle = idle_member(spec)
+        c.need(bool(idle), "Session.Message.Idle: no idle member in the public message union")
+        idle_props = need_props(c, spec, idle, ("id", "time", "type", "outcome", "error"), "Session.Message.Idle")
+        need_required(c, spec, idle, ("id", "time", "type", "outcome"), "Session.Message.Idle")
+        idle_time_props = need_props(c, spec, idle_props.get("time", {}), ("created",), "Session.Message.Idle.time")
+        need_required(c, spec, idle_props.get("time", {}), ("created",), "Session.Message.Idle.time")
+        need_numeric(c, spec, idle_time_props.get("created", {}), "Session.Message.Idle.time.created")
+        c.need(sorted(set(enum_values(spec, idle_props.get("outcome", {})))) == ["failed", "interrupted", "succeeded"],
+               "Session.Message.Idle.outcome: no longer exactly succeeded/failed/interrupted")
+        need_structured_error(c, spec, idle_props.get("error", {}), "Session.Message.Idle.error")
+
+        models_schema = spec.response_schema("/api/model", "get")
+        models_props = need_props(c, spec, models_schema, ("data",), "GET /api/model 200")
+        need_required(c, spec, models_schema, ("data",), "GET /api/model 200")
+        model_info = array_items(spec, models_props.get("data", {}))
+        model_props = need_props(c, spec, model_info, ("id", "providerID", "limit"), "GET /api/model Model.Info")
+        need_required(c, spec, model_info, ("id", "providerID", "limit"), "GET /api/model Model.Info")
+        need_string(c, spec, model_props.get("id", {}), "Model.Info.id")
+        need_string(c, spec, model_props.get("providerID", {}), "Model.Info.providerID")
+        limit_node = object_variant(spec, model_props.get("limit", {}))
+        limit_props = need_props(c, spec, limit_node, ("context", "input"), "Model.Info.limit")
+        need_required(c, spec, limit_node, ("context",), "Model.Info.limit")
+        need_integer(c, spec, limit_props.get("context", {}), "Model.Info.limit.context")
+        need_integer(c, spec, limit_props.get("input", {}), "Model.Info.limit.input")
 
         info = props(spec, spec.response_schema("/api/session/{sessionID}", "get")).get("data", {})
         info_time = props(spec, props(spec, info).get("time", {}))
@@ -2175,7 +2245,7 @@ def run(packages: Path, repo: Path, *, version: str | None = None) -> Report:
 #   id=auto-beacon@oc_upgrade_checks-main,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions, model, effort, plugin hooks, Workflowy typed-only retry, managed boot continuity, and loaded-location debug list, plus Claude Author note 33, §3.7:36 initialize scope, and §3.8:69 loginExpiresAt helpers (deleted chatgpt_readiness/deleted-file checks removed).,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes (incl. type-filtered session messages, Assistant model/finish/error, Idle outcome/error, and GET /api/model Model.Info limits) and named SOURCE guards for sessions, model, effort, plugin hooks, Workflowy typed-only retry, managed boot continuity, and loaded-location debug list, plus Claude Author note 33, §3.7:36 initialize scope, and §3.8:69 loginExpiresAt helpers (deleted chatgpt_readiness/deleted-file checks removed).,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")

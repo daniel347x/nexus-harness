@@ -1986,17 +1986,17 @@ window.opcHelpContent = {
           {
             id: 'al-spike', cat: 'al-once', name: 'A heavy day ahead', toc: 'Planned spike', tag: 'a planned spike, `spikes:`',
             in: 'You plan heavy use: hold room back for it.',
-            lives: 'From when it is written until a named program spends (from `from` − 2 h on) or `release_by` passes: each covered login\'s line × `pace`. A login that resets before `from` keeps its full line.',
-            back: '**Code** lowers the line and restores it when the spike starts or expires; the allocator removes an expired entry and reports.',
+            lives: 'A typed planned-spike record carries its programs, families, start, pace and release time. Current posture prints that record; it does not compute a lowered line or recognize its start from spend.',
+            back: '**Allocator acts** store the spike; the keep job advances its schedule. Automatic pace adjustment remains unresolved.',
             brief: [
               {title: 'What it does', lines: [
-                'From the moment it is written until it starts or expires, every covered window\'s line is multiplied by `pace`, so the bands read hotter and programs step down at their next starts: room is saved for the spike. A window that resets before `from` is not held back, since its room would expire anyway. The lowered line is the same for every program on that subscription: the allocator simply does not step a critical program down for a spike (its rule, not the code\'s).',
+                'The policy intent is to reserve room by multiplying covered window lines by `pace`, excluding windows that reset before the spike and preserving the critical-program rule. Current posture performs none of that arithmetic or band adjustment. The stored plan and the allocator\'s explicit judgment are different facts.',
               ]},
               {title: 'How it ends', lines: [
-                '**Started:** from the first wake at which a named program spends again after `from` minus 2 hours, the full lines return. **Never came:** at `release_by` with no such spend, the lowered line ends, and the allocator removes the entry and tells the Manager how many points it freed. **Moved:** the Manager edits `from` and `release_by`.',
+                '`Allocator.reconcile_step` advances non-cancelled pending spikes to late at `starts_at`, or to expired at `release_by`. It reads no spend and records no spend-triggered start. The intended restoration when named work begins remains unresolved; do not infer it from a clock transition or a note.',
               ]},
             ],
-            runLabel: 'How it is written',
+            runLabel: 'The historical plan notation · not a current write command',
             run: [
               'spikes:',
               '  - for: [unified archiving, conversation view, daemon fixes]',
@@ -2006,15 +2006,14 @@ window.opcHelpContent = {
               '    why: "two or three big programs fire up in a day or two"',
             ],
             fields: [
-              ['In code', '`spike_state`: *pending* before `from`, *late* past it with no spend, *started* once a named program spends after `from` − 2 h, *expired* past `release_by`. The line is lowered while pending or late; the LOWERED column of the reading shows it.'],
+              ['In code', '`Allocator.reconcile_step` owns pending/late/expired schedule transitions. `oc_posture.build_posture` and `render` report the stored state, pace and targets without applying the pace.'],
               ['The fit check', 'When a spike appears, the allocator prices its programs at their last active day and tells the Manager, in the same wake, whether it fits before the next reset, and if not, the ways out. Its judgment, not code.'],
-              ['Stands', 'Until it starts, or until `release_by`.'],
+              ['Stands', 'Read the actual stored state and release time. A historical formula or sample does not prove a start, expiry act or restored line.'],
             ],
             fine: [
-              '- `on: [claude, chatgpt]` limits it to those subscriptions; by default it covers every subscription whose reset falls after `from`.',
-              '- Several spikes in force: a login takes the lowest `pace`.',
-              '- Never used so far: the page reads `spikes: []`.',
-              '- Code: `scripts/oc_posture.py` (`spike_state`, `spike_factor`, the lowered line in `build_posture`).',
+              '- The historical policy selects covered families and uses the lowest pace for overlapping spikes; automatic implementation of those adjustments remains unresolved.',
+              '- Create or change the actual typed record through the authorized `allocator_queue spike` command family with its required inputs, not by editing a display mirror.',
+              '- Source: `scripts/engine/alloc/store.py` (`reconcile_step`) and `scripts/oc_posture.py` (`build_posture`, `render`).',
             ],
           },
           {group: 'On the seat ladders', sub: 'the seats you allow, per role', cat: 'al-format'},
@@ -2420,18 +2419,17 @@ window.opcHelpContent = {
         sub: 'several windows, several logins, several plans: literally',
         lead: [
           '*"How does it work when you have a five-hour window, a one-week window, a one-month window, when you have multiple subscriptions that each have their one-week and one-month window … and GLM drains out of the same subscriptions?"*',
-          '**Four rules, all of them code (`oc.sh posture`):**',
-          '- **1 · Every window of every login is measured on its own:** its own percent used, its own reset, its own burn, measured only since its own last reset. Nothing is averaged across windows or across time.',
-          '- **2 · Logins are added, window kind by window kind.** The weekly windows of Claude\'s three logins make one row: their lines are summed, their burns are summed, and that one ratio is banded. Not the selected login, not the best one: the sum.',
-          '- **3 · A subscription reads as its worst window,** and names it: *decided by monthly*. A tie goes to its primary window.',
-          '- **4 · A call drains the plan it was sent through, never the model\'s maker.** GLM sent through z.ai counts against GLM; GLM sent through a DeepSeek plan counts against that plan.',
+          '**Keep the window evidence separate from the intended policy.** `oc.sh posture` reads provider windows, selected logins and recorded spend. Its `read_provider_meters` preserves the adapter\'s window and balance facts; it does not combine them into burns, ratios or bands.',
+          '- **The policy concepts remain:** measure each login and window separately, sum comparable window lines and burns across logins, then choose the worst window, with the primary window breaking a tie. Current posture does not implement that automatic window aggregation or reset-segmented burn.',
+          '- **Recorded spend follows the call\'s provider route**, not the model\'s maker. A dollar total is not a measured change in the plan\'s quota.',
+          '- **The examples below are historical, not current output.** Missing calculation and selection remain unresolved features; a formula is not another state reader.',
         ],
         cards: [
-          {cat: 'al-ask', title: 'Why different lengths need no rule of their own', lines: [
-            'The line already spreads each window\'s room over the hours left in *that* window. A five-hour window has a big line (Kimi\'s: 32.7 points an hour) and a month a tiny one (0.16), and each burn is compared only with its own line.',
+          {cat: 'al-ask', title: 'What the current pace display can show', lines: [
+            '`oc.sh usage_db pace --aim 95` uses `display_pace`: latest stored percent and reset for each provider, account and window, with display-only room per hour to that explicit aim. Missing percent or reset is not known. It does not compute reset-segmented burn, a family band or a directive.',
           ]},
           {cat: 'al-correct', title: 'What it does not do', lines: [
-            'Project one window onto another: spending a five-hour window also spends the week only as each meter moves. And see Go and Command Code directly: they have no meter, so their bands come from an estimate of our own calls. (Open Design has had a real weekly meter since the evening of 18 November.)',
+            'Do not project one window onto another or turn a call estimate into a provider meter. An adapter\'s reported windows, balances, status and notes are evidence; automatic burns, refill recognition, bands and login selection from them remain unresolved.',
           ]},
         ],
         items: [
@@ -2439,14 +2437,14 @@ window.opcHelpContent = {
           {
             id: 'al-w-logins', cat: 'al-ask', name: 'Several logins, one window kind', toc: 'Several logins',
             in: 'Three Claude logins, each with its own weekly reset.',
-            lives: 'One row, Claude weekly: Σ lines, Σ burns, one ratio. A login at 95% or more adds no line but still counts toward a wall.',
-            back: '**Code**.',
+            lives: 'The policy would sum comparable lines and burns across logins, not select the best login. Current posture reports the provider evidence and selected login; it does not compute that sum, a refill or a wall.',
+            back: '**Provider and Room facts** are read; automatic aggregation remains unresolved.',
             brief: [
               {title: 'What that means', lines: [
-                'The three logins are one pool of *points an hour that still land every login at 95% by its own reset*. A login near its reset counts as refilled, so its last few points are not mistaken for room. One spent login is not a wall while another has room: new work moves to the login with room instead.',
+                'The historical policy example targets each login at 95% by its own reset. Its near-reset refill and room-based switch are intended calculations, not current output or proof that a switch occurred.',
               ]},
             ],
-            runLabel: 'Example: 18 November, 20:23 UTC',
+            runLabel: 'Historical arithmetic · 18 November, 20:23 UTC · not current output',
             run: [
               'personal  (95 − 58) ÷  96.609 h = 0.383',
               'third     (95 − 88) ÷  82.609 h = 0.085',
@@ -2455,18 +2453,18 @@ window.opcHelpContent = {
               'Claude weekly burn = 0.0 + 0.0 + 0.836 = 0.836 an hour',
             ],
             fields: [
-              ['ChatGPT', 'The same, over its two accounts: 0.049 + 0.555 = 0.604.'],
+              ['ChatGPT', 'The historical example likewise sums two accounts: 0.049 + 0.555 = 0.604. It is not a current account count or selection.'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`: `line = sum(…)`, `burn_h6 = sum(…)`).',
+              '- Current source: `oc_posture.build_posture` and `render`; per-window display-only pace: `usage_db_quota.display_pace`.',
             ],
           },
           {
             id: 'al-w-windows', cat: 'al-ask', name: 'Several windows on one login', toc: 'Several windows',
             in: 'Kimi\'s five-hour and monthly windows; GLM\'s five-hour and weekly.',
-            lives: 'Each window kind is banded on its own; the subscription takes the worst, a tie going to its primary window.',
-            back: '**Code**.',
-            runLabel: 'Example: Kimi, 18 November, 20:23 UTC',
+            lives: 'The policy compares each window with its own line, then chooses the worst band with a primary-window tie break. Current posture does not compute those bands or that selection.',
+            back: '**Provider windows** are read; automatic comparison remains unresolved.',
+            runLabel: 'Historical Kimi example · 18 November, 20:23 UTC · not current output',
             run: [
               '5h            line 32.66   burn 4.54   ratio 0.14   cold',
               'monthly       line  0.16   burn 0.25   ratio 1.58   hot',
@@ -2474,32 +2472,32 @@ window.opcHelpContent = {
               '→ kimi hot (decided by monthly): the worst band; a tie; the primary window',
             ],
             fields: [
-              ['GLM', 'Five hours and a week, in credits (28,000 and 140,000), scaled to points by 100 ÷ limit. That evening both cold; the tie went to the primary: *glm cold (decided by weekly)*.'],
+              ['GLM', 'The historical five-hour and weekly example used limits of 28,000 and 140,000 credits, scaled by 100 ÷ limit. Both were cold; the tie went to weekly. These are not current limits or output.'],
               ['A whole worked trace', '{{al-example|A worked example}}.'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`) and `config/allocator-providers.json` (`allocator_providers.primary_windows()`).',
+              '- Read the actual provider window identities and resets. A configured primary window does not establish an implemented band selector.',
             ],
           },
           {
             id: 'al-w-lengths', cat: 'al-ask', name: 'Windows of different lengths', toc: 'Different lengths',
             in: 'Five hours, a week, a month: how are they compared?',
-            lives: 'They never are. Each burn is compared only with its own window\'s line, and that line already spreads the window\'s room over its own hours left.',
-            back: '**Code**.',
+            lives: 'The policy compares each burn only with its own window\'s line. Current posture does not compute those burns or comparisons; the separate pace display uses each window\'s own latest percent and reset.',
+            back: '**Display-only pace** is available; automatic burn comparison remains unresolved.',
             brief: [
-              {title: 'Kimi, the same evening', lines: [
-                'Five-hour window: 84 points of room over 2.6 hours, a line of 32.66 an hour, so a burn of 4.54 is cold. Month: 77 points of room over 484 hours, a line of 0.16, so a burn of 0.25 is hot. At that rate the month reaches 95% in about 306 hours, near 1 December, before its 9 December reset.',
+              {title: 'Historical Kimi arithmetic · not current output', lines: [
+                'In the 18 November example, five-hour room was about 84 points over 2.6 hours: line 32.66, burn 4.54, cold. Monthly room was about 77 points over 484 hours: line 0.16, burn 0.25, hot. The projected 95% crossing in about 306 hours belongs to that historical example, not a current forecast.',
               ]},
             ],
           },
           {
             id: 'al-w-route', cat: 'al-ask', name: 'One model, several plans', toc: 'GLM on several plans',
             in: 'GLM sent through z.ai, through Go, through Command Code, through Ollama.',
-            lives: 'Counted by the call\'s route, never by the model: z.ai → GLM; Go → Go; Command Code → Command Code; Ollama → Ollama.',
+            lives: 'Recorded dollars and calls are grouped by the recorded provider route: z.ai → GLM; Go → Go; Command Code → Command Code; Ollama → Ollama. That attribution is not a quota burn or a login-selection decision.',
             back: '**Code**.',
             brief: [
               {title: 'Why the route', lines: [
-                'The same model sold by several plans drains whichever plan carried the call. The reading knows the plan by the call\'s OpenCode provider: the route it went out on.',
+                '`oc_posture.aggregate_spend` groups recorded calls by provider family, program and Room session role. It does not infer which login spent quota from a model name or reconstruct an unrecorded route.',
               ]},
             ],
             runLabel: 'Exactly: a call\'s provider → the subscription it drains',
@@ -2516,48 +2514,46 @@ window.opcHelpContent = {
           {
             id: 'al-w-models', cat: 'al-ask', name: 'Several models on one plan', toc: 'Several models',
             in: 'DeepSeek, GLM and Kimi drawing on Go; GLM and DeepSeek on Ollama.',
-            lives: 'A plan with a meter (Kimi, z.ai, Ollama): the meter moves with every model, so its burn holds them all. A plan without one (Go, Command Code): its estimate adds the models up, each against its own allowance, and that estimate is banded. A model the plan\'s settings give no allowance is not counted at all.',
-            back: '**Code**.',
+            lives: 'Read the adapter\'s actual window scope and the recorded spend on that provider. Account-wide quota evidence and model-scoped limits are different facts. Current posture does not convert either into a combined burn, program share or band.',
+            back: '**Provider and recorded-call evidence**; automatic allocation arithmetic remains unresolved.',
             fine: [
-              '- The programs\' shares of a metered plan are then set by the API dollars on that route.',
-              '- A call on a model with no allowance in the plan\'s settings counts for nothing in the estimate; `oc.sh usage` adds a note saying how many such calls there were. Command Code\'s settings list four models. A call with no price row counts as zero, with a note too.',
-              '- Code: `scripts/oc_usage_ledger.py` (`_share_used`).',
+              '- A missing allowance or price is not zero capacity and is not permission to infer one. Keep any adapter estimate and its notes separate from a provider meter.',
+              '- Current source: `oc_posture.read_provider_meters`, `aggregate_spend` and `build_posture`; provider declarations: `config/allocator-providers.json`.',
             ],
           },
           {
             id: 'al-w-deepseek', cat: 'al-ask', name: 'The DeepSeek plans', toc: 'DeepSeek plans',
-            in: 'Go and Command Code: each with its own five-hour, weekly and monthly allowance, estimated. Open Design: a real weekly meter.',
-            lives: '**Banded from an estimate.** Go and Command Code have no real meter: every 5 minutes each window\'s percent is worked out from our own calls at list prices and stored; the reading bands each window that has a reset like a meter, labelled *estimated*, the month breaking a tie. Open Design is banded from its own meter, its week deciding.',
-            back: '**Code**.',
+            in: 'Provider windows and estimates must retain their actual source and scope.',
+            lives: '`oc.sh posture` reads the registered provider adapters and preserves their windows, balances, status and notes. It supplies no automatic bands, estimate-based tie break or peak-band bump. Missing automatic calculations remain unresolved, not replaced by a private estimate.',
+            back: '**Provider adapters** supply evidence; the historical estimate below is not current output.',
             brief: [
-              {title: 'The estimate, exactly', lines: [
-                'For each window: the sum, over the models used, of the dollars spent on that model in the window divided by that model\'s allowance in dollars; divided by the window\'s share; capped at 100%. Our own calls at list prices only: work on the same account from anywhere else is not seen.',
+              {title: 'The historical estimate, exactly', lines: [
+                'The historical estimate summed each model\'s dollars divided by its allowance, divided by the window share and capped at 100%. It counted our own calls at list prices only; other work on the account was not seen. These limits and shares are not current provider evidence.',
               ]},
-              {title: 'Ollama and Open Design are different', lines: [
-                'Ollama Cloud Max has a real monthly meter, in dollars. Open Design has had a real meter since the evening of 18 November (commit `d538f79a`): one weekly Coding Plan window in credits, with the provider\'s own reset, read through the saved Open Design login. It reports no five-hour or monthly window. Both are banded like any other subscription; Open Design\'s two wallets (subscription and recharge) show as balances, never as room.',
+              {title: 'Windows and balances are different', lines: [
+                'Use the actual adapter reply for the plan\'s window identities, units and resets. A wallet balance is not expiring window room. The historical Open Design weekly-meter arrival at commit `d538f79a` does not prove a current band, limit or account selection.',
               ]},
             ],
-            runLabel: 'Exactly',
+            runLabel: 'Historical estimate and settings · not current output',
             run: [
               'window % = Σ_models (USD on the model ÷ its allowance in USD) ÷ window share × 100    (at most 100)',
               'Go Plus:      deepseek-v4.1-flash 200 · deepseek-v4-pro 60 · glm-5.3-flash 180 · glm-5.3 120 · kimi-k3.1-pro 60 …',
               '              window shares: five hours 0.2 · a week 0.5 · a month 1',
               'Command Code: deepseek flash 100 · flash-fast 60 · glm-5.3-flash 100 · ling-3.1-flash 100',
-              'Open Design:  its month is still estimated (deepseek-v4.1-flash 600), shown in oc.sh usage, never banded',
+              'Open Design:  historical monthly estimate allowance deepseek-v4.1-flash 600; not a weekly provider meter',
               '# 18 November, 20:23 UTC: Go five hours 0.64% · week 22.2% · month 13.39%',
             ],
             fine: [
-              '- An estimate\'s age is the age of the last call load. The reading calls it stale 15 minutes after that load, and calls load every 15 minutes, so the estimates read *STALE* for a few minutes of most quarter-hours: normal, not a fault. The ledger wakes a load itself only after 45 minutes.',
-              '- A window with no reset has no line and no band. Go\'s five hours and Command Code\'s five hours and week are first-use windows: each opens on the first call that spends allowance after the last one ended, and has no band until then.',
-              '- Until the evening of 18 November (commit `776b38dc`) these plans had no band: spend in API dollars only. Open Design was banded from an estimate too, until its meter arrived (`d538f79a`); while that meter is configured, the reading never uses its estimate.',
-              '- Code: `scripts/oc_usage_ledger.py` (`_share_used`, `window_bounds`, `ledger_usage`); Open Design\'s meter, `scripts/oc_usage_opendesign.py`; the reading skips its estimate in `read_logins` (`scripts/oc_posture.py`).',
+              '- Read actual observed timestamps, status and notes. Current posture does not provide the old 15-minute staleness rule or 45-minute automatic load wake.',
+              '- `display_pace` reports pace not known when the latest stored percent or reset is absent. It does not synthesize a first-use reset, refill or burn series.',
+              '- Historical band implementations at commits `776b38dc` and `d538f79a` are not current runtime witnesses. Current source: `oc_posture.read_provider_meters`, `build_posture` and `render`.',
             ],
           },
           {
             id: 'al-w-not', cat: 'al-correct', name: 'What it does not handle', toc: 'Not handled',
             in: 'The cases the reading leaves out.',
-            lives: 'No projection from one window to another; no meter for Claude\'s five-hour limit; the Fable weekly sub-cap skipped; banked resets kept out of the bands.',
-            back: '**Nobody**, today.',
+            lives: 'Current posture does not compute window burns, aggregation, refill, bands, reserve/share adjustments or login proposals. Do not infer absent provider windows or treat a supplemental model cap or banked reset as account-wide room.',
+            back: '**Unresolved calculations** stay distinct from adapter evidence and policy intent.',
             fine: [
               '- Every case, covered or not: {{al-covered|Covered and not covered}}.',
             ],
@@ -2662,8 +2658,8 @@ window.opcHelpContent = {
         title: 'What it decides',
         sub: 'an agent\'s default steps; no solver',
         lead: [
-          '**Nothing here is optimized.** There is no solver and no objective function. The allocator is an Opus agent that reads the bands and applies the default steps on its job page, program by program in your order, and may depart from them only with a stated reason. In your words to it: *"Your job is to decide." "It\'s just best effort." "It just has to be in the right direction."*',
-          'Every rule on this page is the allocator\'s, not the code\'s: written on its job page ([ap:51IP7G]), applied by judgment, and checked against its *never* lines before anything is sent.',
+          '**Judgment, not a solver.** Read the actual standing holder and current Room policy, the program\'s cast and Dan\'s applicable words. The role\'s model is not a default in this guide. In your words to it: *"Your job is to decide." "It\'s just best effort." "It just has to be in the right direction."*',
+          'The steps below describe policy intent, not automatic reader output. Read the current job page ([ap:51IP7G]) for its instructions and qualifications. Current posture does not compute the bands, reset-segmented burn, start forecast or runaway assumed by the historical arithmetic. Those missing outputs remain unresolved; use no guessed substitute. Policy changes use the atomic directive writer, not prose alone.',
         ],
         cards: [
           {cat: 'al-correct', title: 'When a subscription runs hot', lines: [
@@ -2674,13 +2670,13 @@ window.opcHelpContent = {
           ]},
         ],
         items: [
-          {group: 'The default steps', sub: 'program by program, in your order', cat: 'al-correct'},
+          {group: 'The policy steps', sub: 'judgment, with actual evidence and recorded choices', cat: 'al-correct'},
           {table: {
             columns: ['Band', 'The default step', 'Its limits'],
             rows: [
               ['**Wall**', 'Close that subscription to the program (`closed:`); each of its roles on it moves to the next rung of its ladder on an open subscription.', 'A critical program keeps one worker on the cheapest seat that still runs; with none, it is paused at the measured wall and the Manager is told.'],
               ['**Hot**', 'The lowest-ranked program whose step would save at least 0.2 points an hour on that subscription goes first. (a) A cheaper rung for the role drawing most, deciding seats before doing seats: its Conductor to Kimi at the next handoff, its prompt authors from max to xhigh (or the Conductor writing the obvious prompts itself); then doing seats, Fast to ordinary, then down the ladder as its care allows. (b) One worker fewer, never below one for a program that is not background. (c) A pause.', 'One notch per program per dwell; two in the same line when the ratio is over 2. Stop when the priced saving brings the ratio under 1.3. Auditors step down only at a wall. Never a pause for a critical program; an important one only at a measured wall.'],
-              ['**Cold**, with room that will expire', 'Step up in your order: one more worker (up to its Brief\'s ceiling, else 2), a dearer rung (Fast where its note asks for speed, max for deciding seats), an opening offered in the advice, a background program allowed to start, a held program mentioned to the Manager.', 'One step per program per dwell. Never a step up in a program\'s first 3 hours.'],
+              ['**Cold**, with room that will expire', 'The policy proposes a step up in your order: another worker within the actual ceiling, a permitted dearer rung, an opening in advice or a held program mentioned to the Manager. Missing ceiling, ladder or allowance is not an inferred default.', 'Read the current job rule, actual program restrictions and Room policy. A proposed start remains the Manager\'s decision.'],
               ['**On line**', 'Nothing.', 'Most wakes end here: a quiet wake sends nothing.'],
             ],
           }},
@@ -2701,11 +2697,11 @@ window.opcHelpContent = {
           {
             id: 'al-ramp', cat: 'al-correct', name: 'Start ramp',
             in: 'A program just started or restarted is watched, not stepped up.',
-            lives: 'In its first 3 hours: never stepped up, checked at every wake. Its posture comes from what it spent an hour on its last active day; tightened once in those 3 hours if it burns over twice that.',
+            lives: 'The job rule watches the first 3 hours without stepping up, prices a start from the program\'s measured last active day and permits one correction if spend exceeds twice the assumption. Current posture does not compute that start policy or correction.',
             back: '**The allocator**, by its rule.',
             brief: [
               {title: 'Why', lines: [
-                'A restart reads cold for its first two hours, then can burn at five times the line: the design\'s replays showed it. So a program\'s own past spend sets its posture, not the cool meters.',
+                'Historical design replays warned that initially cool meters can hide a costly restart. That motivates the rule; it does not prove a current cold band or automatic start forecast. Read the actual measured spend and committed directive.',
               ]},
             ],
             runLabel: 'How a start is priced',
@@ -2714,19 +2710,19 @@ window.opcHelpContent = {
           {
             id: 'al-runaway', cat: 'al-correct', name: 'A runaway spike',
             in: 'A login suddenly burning far faster than its work explains.',
-            lives: 'One-hour burn over 3 × the six-hour burn **and** at least 3 points an hour, on a fresh meter. The reading names the programs drawing it; the allocator pauses the one drawing it at once and tells the Manager in the same wake. No login is switched to keep it burning.',
-            back: '**Code** measures it; **the allocator** pauses it, by its rule.',
+            lives: 'The policy defines a runaway as fresh one-hour quota burn over 3 × six-hour burn and at least 3 points an hour. Current posture does not compute either quota burn or a runaway list. Detection remains unresolved, not inferred from recorded dollars.',
+            back: '**The allocator** judges actual evidence; automatic detection is unresolved.',
             brief: [
               {title: 'The pause', lines: [
-                'A `pause` line at once, like a wall: it need not wait out the 3 hours between lines to one program, or the dwell. Never to a critical program, and never on a forecast: only on a runaway the reading has measured. A program it does not govern (held or unlined) is left to the Manager. Halt and stop stay yours. Its own next `run` line ends the pause.',
+                'The current job rule first closes a DeepSeek pool while another permitted DeepSeek pool has room; it does not pause that program merely to change pools. A measured runaway with no such move may justify the rule\'s pause and Manager notice, never a forecast or a critical-program pause. Held or unlined programs go to the Manager. Use the atomic directive act; halt and stop remain yours.',
               ]},
             ],
             fields: [
-              ['In code', '`runaways` in `build_posture`: a fresh window with `burn_h1 >= 3` and `burn_h1 > 3 × burn_h6`, each program with its last-hour spend (`usd_h1`), largest first; the text reading prints *Measured runaway:*. The reading sends nothing.'],
-              ['Seen live', '18 November, 19:26 UTC: Claude\'s one-hour burn 3.3 against a six-hour 1.0, a spike by the formula. Its cause was finished work, so nothing was done ([ap:AIKX9G]).'],
+              ['Current source', '`build_posture` and `render` report provider and Room facts and six-hour recorded spend. They supply no automatic runaway detection or pause.'],
+              ['Historical observation', '18 November, 19:26 UTC: Claude\'s one-hour burn 3.3 against a six-hour 1.0, a spike by the formula. Its cause was finished work, so nothing was done ([ap:AIKX9G]). This is not a current detector receipt.'],
             ],
             fine: [
-              '- Whether a runaway\'s pause counts toward the fleet\'s eight lines a day is not settled: {{al-today|Where it stands}}.',
+              '- The current job rule counts a runaway line in the day\'s total but permits it when that total is spent. The historical open question is dated: {{al-today|The recorded snapshot}}.',
               '- Code: `scripts/oc_posture.py` (`build_posture`, `render`); the rule: job page §2, §6 and §9.',
             ],
           },
@@ -2785,7 +2781,7 @@ window.opcHelpContent = {
                 '- Never pause the top-ranked running program on a forecast; never act on readings older than this wake.',
                 '- Never change one program twice within 3 hours, unless forced; never tell a program to run more than its open subscriptions can pay for.',
                 '- Never a line to a held or unlined program; never wake an idle Conductor except for a start, a pause, a resume or a large change.',
-                '- Never a seat off your ladders or against your rules: no model made in China in a company-facing program; Fable and Astra only where you named them; Grok never above GLM for implementers; GPT never in a deciding seat; no DeepSeek in its peak hours (weekdays 01:00–04:00 and 06:00–10:00 UTC).',
+                '- Never a seat off the actual ladders or against the program\'s cast and Dan\'s applicable rules. The historical list covered company-facing exclusions, Fable/Astra permissions, Grok below GLM for implementers, no GPT deciding seat and no DeepSeek at its peak. Read current exclusions, role separation, company policy, model permissions and peak restrictions; this summary is not a current ladder or universal model grant.',
                 '- Never lower an audit you fixed; never send `halt` or `stop`; at most one question boom a day, never one on a held or quick program.',
               ]},
             ],
@@ -3121,17 +3117,17 @@ window.opcHelpContent = {
         title: 'Covered and not covered',
         sub: 'what the code handles, what judgment handles, what nothing handles',
         lead: [
-          '**Plainly, as the code stands.** *Code* means `oc.sh posture` computes it. *Judgment* means a rule on the allocator\'s job page, applied by the agent. *No* means nothing handles it today.',
+          '**Separate the owners.** Provider adapters report evidence; Room reads recorded program and allocator facts; `display_pace` supplies separate display-only arithmetic. The allocator judges policy and commits an explicit directive. Missing automatic calculations remain unresolved, not implied by a policy formula or a historical example.',
         ],
         items: [
           {group: 'Several logins, windows and plans', cat: 'al-ask'},
           {table: {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
-              ['**Several logins of one subscription**, each with its own reset', '**Yes**: code', 'Per window kind, their lines and burns are summed; a login near its reset counts as refilled. {{al-windows/al-w-logins|Several logins}}'],
-              ['**Several windows on one login** (five hours, a week, a month)', '**Yes**: code', 'Each banded on its own; the worst decides, a tie going to the primary window.'],
-              ['**GLM on a DeepSeek plan**', '**Yes**, whose quota it is: code', 'By the call\'s route: GLM through Go drains Go, through Command Code drains Command Code, through Ollama drains Ollama, through z.ai drains GLM.'],
-              ['**Several models on one plan**', '**Yes**: code', 'Kimi, z.ai, Ollama: the meter moves with every model. Go, Command Code: their estimate adds each model against its own allowance; a model the plan\'s settings give no allowance is not counted.'],
+              ['**Several logins of one subscription**, each with its own reset', '**Evidence; calculation unresolved**', 'Provider windows and selected logins are reported. No automatic sum, reset-segmented burn or refill. {{al-windows/al-w-logins|Several logins}}'],
+              ['**Several windows on one login** (five hours, a week, a month)', '**Evidence; calculation unresolved**', 'Each adapter window remains separate; no automatic band or worst-window selector.'],
+              ['**GLM on a DeepSeek plan**', '**Recorded spend attribution**', 'aggregate_spend groups dollars and calls by the recorded provider route, not the model maker. It does not measure the quota change or infer the selected login.'],
+              ['**Several models on one plan**', '**Evidence, not allocation**', 'Read actual window scopes, estimates and notes. Recorded provider-route spend is not a program share of quota or a combined band.'],
               ['**Spending one window also spends another**', '**Only as the meters move**', 'No projection from one window onto another.'],
             ],
           }},
@@ -3139,50 +3135,50 @@ window.opcHelpContent = {
           {table: {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
-              ['**Go (DeepSeek)**: its quota', '**Partly**: an estimate, banded', 'No real meter. Its five-hour, weekly and monthly windows are worked out from our own calls at list prices every 5 minutes and banded, labelled *estimated*; its five-hour window opens on first use and has no band until a call opens it. Work on the account from anywhere else is not seen.'],
-              ['**Command Code**', '**Partly**: an estimate, banded', 'As for Go; its week opens on first use too.'],
-              ['**Open Design**', '**Yes**: code, from a real meter', 'Since the evening of 18 November (commit `d538f79a`): one weekly Coding Plan window in credits, with its provider\'s reset. It reports no five-hour or monthly window; its monthly estimate shows only in `oc.sh usage`, never in a band.'],
-              ['**DeepSeek\'s peak hours** (weekdays 01:00–04:00 and 06:00–10:00 UTC)', '**Yes**: code and judgment', 'Go\'s estimated band reads one band hotter in its peak, and the allocator names no DeepSeek seat then. Command Code, Open Design and Ollama have no peak clock.'],
-              ['**GLM\'s peak hours** (weekdays 06:00–10:00 UTC)', '**Yes**: code', 'One band hotter.'],
+              ['**Go (DeepSeek)**: its quota', '**Adapter evidence**', 'Retain the actual source, windows, observed time and estimate notes. No automatic band or inferred first-use reset in posture.'],
+              ['**Command Code**', '**Adapter evidence**', 'Keep its estimates distinct from provider meters; missing limits are not invented. No automatic band in posture.'],
+              ['**Open Design**', '**Adapter evidence**', 'Read its current windows, units, resets and balances. Historical meter arrival is not a current band or account certificate.'],
+              ['**DeepSeek\'s peak hours**', '**Policy and reported metadata**', 'Read current provider metadata and applicable policy. Posture does not bump an estimated band.'],
+              ['**GLM\'s peak hours**', '**Policy and reported metadata**', 'A peak annotation in display-only pace is not an automatic band bump or directive.'],
             ],
           }},
           {group: 'Meters, spikes and lanes', cat: 'al-ask'},
           {table: {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
-              ['**A stale meter**', '**Yes**: code flags and heals it, judgment acts', 'Flagged after 15 minutes; its band is still printed; the allocator treats it as unknown, never room. Go\'s and Command Code\'s estimates read stale for a few minutes of most quarter-hours, since calls load every 15 minutes; their ledger wakes a load itself only after 45. Grok and Open Design wake themselves; Claude and ChatGPT renew their logins; Kimi, z.ai, Ollama and OpenRouter have no wake.'],
-              ['**A runaway spike**', '**Yes**: code measures, judgment pauses', 'One-hour burn over 3 × the six-hour and at least 3 points an hour, on a fresh meter: `runaways` in `oc.sh posture`, with the programs drawing it. The allocator pauses the one drawing it at once.'],
-              ['**A heavy day you plan**', '**Yes**: code', 'The status page\'s `spikes:` lower each covered line by its `pace`. Never used yet.'],
-              ['**Your own Claude use**', '**Yes**: code', '10 points a day off Claude\'s line; only the programs\' share of the burn counted, a share taken by API dollars at list prices. The allocator\'s own wakes count in your lane, as a Manager job.'],
-              ['**Claude\'s five-hour session limit**', '**No**', 'Not metered.'],
-              ['**Fable\'s weekly sub-cap**', '**No**', 'Its meter window is skipped.'],
-              ['**Banked resets, Claude extra usage, Kimi\'s wallet**', '**No**: your clicks', 'In no band. Banked resets show only in `oc.sh usage`; Claude extra usage and OpenRouter credits show as balances.'],
-              ['**A ChatGPT week not yet started**', '**Partly**', 'The login proposal never counts it as expiring; the line counts its room in full.'],
+              ['**A stale meter**', '**Evidence and judgment**', 'Read actual observed time, status and notes. An unreadable meter is not room. Posture supplies no automatic healing wake or stale band.'],
+              ['**A runaway spike**', '**Detection unresolved**', 'The policy formula remains; posture computes no quota-burn series or runaway list. Recorded dollars are not that detector.'],
+              ['**A heavy day you plan**', '**Stored schedule; adjustment unresolved**', 'Typed spike records are displayed; reconcile_step advances pending/late/expired by time, without spend-triggered starts or lowered lines.'],
+              ['**Your own Claude use**', '**Recorded spend; adjustment unresolved**', 'Program and outside-program dollars are reported separately. No automatic quota reserve or program-share adjustment is computed.'],
+              ['**Claude\'s five-hour session limit**', '**Read actual evidence**', 'Do not infer an absent window or a session limit from weekly room. No automatic band is computed.'],
+              ['**Fable\'s weekly sub-cap**', '**Read actual scope**', 'A model-scoped cap is not account-wide capacity. Posture preserves adapter windows rather than computing the old family band.'],
+              ['**Banked resets, Claude extra usage, Kimi\'s wallet**', '**Separate evidence and acts**', 'Read actual adapter balances and reset evidence. They are not automatic window room; spending a banked reset remains your act.'],
+              ['**A ChatGPT week not yet started**', '**Read actual reset evidence**', 'display_pace reports not known without percent or reset. Posture supplies no login proposal or inferred refill.'],
             ],
           }},
           {group: 'Programs and logins', cat: 'al-program'},
           {table: {
             columns: ['Case', 'Covered?', 'How, exactly'],
             rows: [
-              ['**A running program not on the status page**', '**Yes**: code', 'Governed at defaults: `important, flexible`, below every listed entry, marked *governed at defaults*. Running means a call in the last 15 minutes or a busy session. Only an unlisted full program is drift.'],
-              ['**A finished program still listed**', '**Yes**: code', 'A done card with no sign of running reads *done, dormant*: not governed, not drift. Its entry goes at seal.'],
-              ['**A hold whose release has come**', '**Yes**: code and judgment', 'A real resume lifts a `release: resume` hold at once; any other met release the reading lists under `released_holds`, and the allocator lifts it.'],
+              ['**A running program not on the status page**', '**Recorded facts**', 'An absent queue row is not recorded: class, care and rank remain null. Room supplies lifecycle, shows and lead; no automatic governance defaults are inferred.'],
+              ['**A finished program still listed**', '**Recorded facts**', 'Room lifecycle and queue presence stay distinct. Posture does not compute the historical done/dormant governance class. Seal removes the queue entry through its typed owner.'],
+              ['**A hold whose release has come**', '**Typed owners, with a resume gap**', 'reconcile_step releases due timed holds; on_program_sealed handles sealed blockers. release_on_resume exists, but automatic launch/steer invocation remains unverified. Read actual hold state.'],
               ['**A login switch\'s memory** (six hours; once per reset)', '**By judgment**', 'The script has no memory: the allocator\'s rule.'],
               ['**Kimi\'s four seats at once**', '**Yes**: code, at launch', 'Not in the reading. A Kimi Code launch, or an idle Kimi seat\'s resume, is refused at four open seats (no override), naming each one counted; an unknown count warns and lets the launch proceed. `oc.sh kimi_seats` prints the count.'],
-              ['**A program just added, before its first call**', '**By judgment**', 'The code lists it as drift (*no calls for 24 h*); the allocator recognises it.'],
-              ['**Fresh calls**', '**Up to 15 minutes late**', 'Meters every 5 minutes, calls every 15: a program\'s spend can lag its meter.'],
-              ['**Many programs at once**', '**By judgment**', 'No solver: one agent, in your order. The design says a fit check may return past about six programs.'],
+              ['**A program just added, before its first call**', '**Recorded facts and judgment**', 'Room presence and recorded spend are separate. Posture does not infer 24-hour inactivity or a new-program drift exception.'],
+              ['**Fresh calls**', '**Recorded interval**', 'Read actual timestamps and load coverage. Direct meter evidence and stored calls need not cover the same moment; no universal freshness bound is implied.'],
+              ['**Many programs at once**', '**Judgment and explicit directives**', 'Read current Room order and actual program restrictions. Missing calculation is not permission for a solver, guessed defaults or a private state reader.'],
             ],
           }},
         ],
       },
       {
         id: 'al-today',
-        title: 'Where it stands',
-        sub: 'what is proven, what has not happened, what is open',
+        title: 'The recorded rollout',
+        sub: 'a dated snapshot, not current standing coverage',
         lead: [
-          '**Live since about 14:40 UTC on 18 November 2026,** on the Manager\'s ruling under your delegation (*"Let\'s bring it live"*): at that moment the Manager\'s own quota loop and its login switching stood down. Allocator-002 has covered since about 14:53 (its first wake at 15:00).',
-          '**How to read the marks.** **Today** is true now and says what ends it. **Not yet** has never happened so far. **Not settled** is still open. Each names its evidence by handle. As of 21:54 UTC on 18 November.',
+          '**A historical snapshot at 21:54 UTC on 18 November 2026.** The rollout began about 14:40 UTC on the Manager\'s ruling under your delegation (*"Let\'s bring it live"*); Allocator-002 registered about 14:53. The records below describe that day, not current holder, model, implementation or liveness.',
+          '**Read every mark within that date.** Today, not yet and not settled are the historical labels, not current verdicts. Read current Room seat, session, queue, hold and directive facts separately. Automatic bands, reserve/share adjustment, governance classification, runaway detection, spend-triggered spike starts and resume-hold integration remain unresolved; historical receipts do not implement them.',
         ],
         items: [
           {group: 'Proven', sub: 'it happened; here is the record', cat: 'al-program'},
@@ -3297,13 +3293,14 @@ window.opcHelpContent = {
       {
         id: 'al-pages',
         aside: true,
-        title: 'Pages and the code',
-        sub: 'where a page says otherwise',
+        title: 'Historical pages and implementation',
+        sub: 'the November comparison, with current ownership kept separate',
         lead: [
-          '**This tab follows the code.** These are the places where an allocator page, read on its own, would tell you something else. They are listed so that a page cannot mislead you.',
+          '**Historical comparison, not current implementation.** The two tables below retain the November page and implementation comparison. They do not certify the pages\' current bytes or revive the old burns, bands, proposals or governance outputs. Read live instructions and current Room facts before an act.',
+          '**Current owners:** `oc_posture.build_posture` reads provider, Room and spend evidence; `usage_db_quota.display_pace` is a separate latest-window display. `Allocator.commit_directive_and_notify` atomically writes a versioned directive and its Mail steer. Queue and ladder pages are one-way display mirrors, not managed-state readers. Missing automatic policy calculations remain unresolved.',
         ],
         items: [
-          {group: 'The pages the allocator runs on', cat: 'al-once'},
+          {group: 'The November live-page comparison', cat: 'al-once'},
           {table: {
             columns: ['Page', 'It says', 'The code, or the fact'],
             rows: [
@@ -3318,7 +3315,7 @@ window.opcHelpContent = {
               ['Job page §6, *Starts*', '*For a long hold off the queue (MCI)*: tell the Manager when it is a good time to reconsider MCI.', 'MCI is on the status page as `unlined`: not a hold, and sent no line.'],
               ['Seat ladders [ap:UM3CSW], `pools:`', '`claude_reserve_points_a_day: 10`, `openrouter_dollars_a_day: 20`, `wallets: off`.', 'Read by no code. The 10 a day is a constant in `oc_posture.py`.'],
               ['Allocator lines [ap:1Z061L] §1', 'A line arrives as *Dan writes: … (relayed by Manager-Session-NNN)*, or *the allocator\'s own label once the steer tool has one*.', 'The label exists: *Seat allocator writes: … (from Seat allocator, not Dan)*.'],
-              ['Allocator lines §7', 'Tell the Manager, *so the allocator can be set to match*, with `allocator hold`, `allocator pin`.', 'Those are the old allocator\'s commands. A hold or pin is now your word, relayed to the agent.'],
+              ['Allocator lines §7', 'Tell the Manager so the allocator can be set to match.', 'Current allocator hold and pin command families delegate to the typed statement writer. Use their actual required inputs and authority; a prose message alone is not that mutation.'],
               ['Manager instructions, *The allocator and the program status*', 'It *runs dry until you take it live*.', 'Live since about 14:40 UTC on 18 November.'],
               ['The menu [ap:XSCRU6]', '*A priced menu of 19 rows.*', '14 recipes and 5 modifiers.'],
               ['Allocator-002\'s wake records [ap:AIKX9G], [ap:MYTJDR], [ap:SI2V45]', 'Unlisted quick programs sit *on Dan\'s buffer*, in the lane outside the queue.', 'The code counts a quick program\'s Claude spend as programs\' burn, not your lane\'s.'],
@@ -4529,7 +4526,7 @@ window.opcHelpContent = {
         {section: 'cd-modes', kind: '1 · Quick or full?', sub: 'two modes, and promotion', cells: [
           '**One bounded job**, one worker at a time, light records. You judge the result.',
           '**The whole procedure**, with the pieces the work needs: parallel workers, a spec, audits.',
-          'Room owns the recorded quick/full kind. A root-note profile is authored procedure, not a managed kind change; the promotion writer remains unresolved.',
+          'Room owns the recorded quick/full kind. The current program lead uses `oc.sh promote` for quick-to-full promotion; a root-note profile alone changes no managed kind.',
         ]},
         {section: 'cd-start', kind: '2 · How does it start?', sub: 'one short message, then its reads', cells: [
           '*Follow the quick page; here is the program and its job.* Three reads, and it is ready.',
@@ -4646,7 +4643,7 @@ window.opcHelpContent = {
             'Work that needs the full procedure: several workers side by side, a specification to agree before code, independent audits, or roles that must not see each other\'s work. It keeps a state record of its own, and the Manager speaks to it through Briefs.',
           ]},
           {cat: 'cd-both', title: '⬆ Promotion', lines: [
-            'When the work needs the full procedure, preserve the job, authority and results and record that need. A note-only switch does not promote managed kind; the missing transition writer remains unresolved. A second worker alone does not establish a promotion.',
+            'When the work needs the full procedure, preserve the job, authority and results and record that need. The current program lead uses `oc.sh promote` for managed kind, then maintains the authored procedure records separately. A note-only switch or a second worker alone does not establish promotion.',
           ]},
         ],
         items: [
@@ -4701,8 +4698,8 @@ window.opcHelpContent = {
           {
             id: 'cd-m-promote', cat: 'cd-quick', name: 'Promotion to the full procedure', toc: 'Promotion',
             in: 'The job has outgrown one worker at a time: its Conductor turns the program into a full one, where it stands.',
-            lives: 'Preserve the job, authority, results and needed full-procedure records. A root-note edit is not a managed kind change: `declare_kind` refuses conflict with an already recorded quick kind. The managed promotion act remains unresolved; no replacement command or new program is inferred.',
-            back: '**The Conductor** records the work need; the missing managed transition needs its own owner.',
+            lives: 'The current program lead calls `oc.sh promote "[ap:ROOT]" --json`. `programs.promote` checks that lead\'s program-seat authority and performs a quick-to-full compare-and-set; it is idempotent on full and refuses null kind. A root-note edit is not a managed kind change; `declare_kind` still refuses conflict and is not the promotion act.',
+            back: '**The current program lead** promotes managed kind; **the Conductor** maintains the authored records separately.',
             brief: [
               {title: 'When', lines: [
                 'When the same job, its contract and writes unchanged, would be served better by workers in parallel, or by the full procedure\'s stricter record: several pieces to track, a contract worth writing down and locking, an audit. A worker\'s Result says whether the rest of the work splits, and the Conductor weighs that at every return.',
@@ -4715,16 +4712,17 @@ window.opcHelpContent = {
                 'A DECISION under the root, with a short For the human page saying why. The root is renamed from `⚡ QUICK PROGRAM · …` to `PROGRAM · …`, and its first line says that INIT now governs.',
               ]},
             ],
-            runLabel: 'Work records to preserve · not an executable kind transition',
+            runLabel: 'Managed promotion, then separate authored records',
             run: [
+              'oc.sh promote "[ap:ROOT]" --json',
               '# 1 · the DECISION, beneath the root, with its For the human child',
               '⚖️ DECISION · promote to the full procedure · on [ap:‹what showed it›] · conductor · ‹why, in a line›',
               '# 2 · a ConductorState beneath the root: what is in flight, the last decision, the next step',
               '# 3 · preserve the authored policy and quick history; neither changes Room kind',
-              '# the current declaring act cannot change recorded quick to full; that transition remains unresolved',
+              '# the promote command changes managed kind; declare_kind is not a quick-to-full transition',
               '# queue updates, if authorized separately, require the actual class, care and words',
               '# 4 · the root is retitled:   ⚡ QUICK PROGRAM · ‹title›   becomes   PROGRAM · ‹title›',
-              '# 5 · do not claim full-kind launch admission until its managed transition has an actual owner',
+              '# 5 · read Room kind after the actual promotion receipt; authored records are separate',
             ],
             fields: [
               ['What carries over', 'The job, as contract and Brief. Every landed Result, in order. Your decisions: scope, writes, the worker, no audit you did not allow, and your or the Manager\'s judgment of the result.'],
@@ -4734,6 +4732,7 @@ window.opcHelpContent = {
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*; INIT [ap:QE4RXD], its opening lines; the catalogue of settings [ap:QZHOPS] for `profile: minimal`.'],
             ],
             fine: [
+              '- `oc_promote.main` performs zero Workflowy writes. Automatic fixture, registry and Brief projection remain unresolved; the managed kind act does not prove those separate features.',
               '- Parallel pieces after a promotion are Result sockets at the root, never units: a unit would add its own closure, and your acceptance before dependent work.',
               '- A doorbell that waits on the promoting Conductor rings when it stops, which can be before the work is done. {{edges|Edge cases}}',
             ],
@@ -5755,9 +5754,9 @@ window.opcHelpContent = {
           '**The seal.** And a ★ on a program keeps its conversations live.',
         ]},
         {section: 'ab-workflowy', kind: '8 · Workflowy', sub: 'cut, export, delete', cells: [
-          'Finished pages are frozen. After two work days untouched, they move into archive files.',
-          'Once a day while its timer is on: the cut, the export and the delete, in one run.',
-          '**Switching the daily archive on**, each **release**, and **the seal** on a full program.',
+          'The accepting owner freezes finished pages; explicit cut and attested daily archive have separate selection owners.',
+          'Read the actual timer and archive receipt. The intended work-day and release-grace selection remains unresolved.',
+          '**Installation**, each **release**, and **the seal** remain separate authorized acts.',
         ]},
       ],
       whyTitle: 'What to hold on to',
@@ -5775,7 +5774,7 @@ window.opcHelpContent = {
         sub: 'the big picture, in plain words',
         lead: [
           '**The work is kept safe in three ways, and kept small in two.** A guard reads every agent\'s command and refuses a dangerous delete. A tripwire freezes every agent the moment a precious folder starts to go. And backups on a timer mean that a loss costs minutes, not months.',
-          'Old material does not pile up either. The conversations of a program you have sealed are removed from OpenCode and Claude Code a week later, and a finished program record leaves Workflowy once it is frozen and has stayed untouched through two work days of its program (a daily run takes it, whenever the archive\'s timer is on). Nothing goes before a verified copy exists, and everything stays readable.',
+          'Conversation trimming and Workflowy archiving have separate owners. Workflowy pages move through an explicit cut or the attested daily job; sealed-kind retention belongs to config/archive.toml. The intended work-day and release-grace selection is not implemented by the current cut or daily path. A release record is not proof that a grace was enforced. Nothing is deleted without the protected verified-export act.',
           'All of it runs by itself. This tab takes the eight layers of the table above one at a time. Each section opens with the short answer. The rows under it open to the details, the exact paths and commands, and the file or page that owns each number.',
         ],
         cards: [
@@ -6553,25 +6552,25 @@ window.opcHelpContent = {
           },
           {
             id: 'ab-m-archive', cat: 'ab-tell', name: 'The archive\'s notice', tag: 'your standing ruling on archive failures',
-            in: 'After each daily run, one message names every program that was held, that failed, or that is still large. A clean run sends nothing.',
-            lives: '`Daily archive writes: … Daily archive needs attention · ‹day› UTC · N items`, then each program with its size in Workflowy and the cause. It is not cropped.',
-            back: '**After each daily run**, by the archive script. **The Manager** fixes what it names.',
+            in: 'On every applied run, one Mail notice goes to role:inbox with its actual archive outcomes, including holds and failures. A preview writes a report but sends no notice.',
+            lives: 'The daily receipt records cut, sealed archive, development cleanup and Mail outcomes. It is a factual receipt, not a ruling, an automatic problem classification or proof of handling.',
+            back: '**The attested daily job** sends; **the actual recipient and Manager** judge what needs action under your ruling.',
             brief: [
               {title: 'Your ruling', lines: [
                 '*"I want the Manager empowered every time it learns a program failed to archive. Use your judgment to decide what\'s a real problem. If the fix is dangerous or unclear, or there\'s real ambiguity, halt and show it to me. Otherwise just make the fix."*',
               ]},
               {title: 'In practice', lines: [
-                'The Manager repairs the program\'s records itself, whether its Conductor is alive or not, or launches a program on Claude Opus 5.5 through a fork to do it. The next daily run archives whatever is then clean.',
+                'Read the actual failure and its owner before acting under your ruling. Use the current cast and actual authority, not a model fixed in this guide. A reported hold does not authorize a runtime repair or prove that the next archive run will succeed.',
               ]},
               {title: 'Which holds are worth a message', lines: [
-                'A real error (a quick program\'s records that do not parse, a freeze register or journal the daemon cannot read, a failed `freeze.verify`) is named at every run. Any other hold, such as a daemon that does not know the freeze verbs yet or live sessions that cannot be read, is named only once the program is large and has been held about a day. An ordinary wait, such as a frozen page still waiting out its window or a done quick program not yet quiet for two days, is never named.',
+                'Every applied run sends its one receipt; current run_daily does not implement the old size/age suppression or quiet-run silence. Read each returned reason and actual freeze, session, retention or ledger fact. Missing work-day and release-grace selection remains unresolved, not an ordinary wait certified by this receipt.',
               ]},
             ],
             fields: [
-              ['Its road', 'To the Manager on duty. While the inbox agent covers, to the inbox, which passes it to the primary in its next batch. {{ib-reaches|What reaches it}}'],
-              ['If it cannot be delivered', '`oc.sh archive_schedule --pending` shows it at the next Manager\'s start.'],
-              ['Check at any time', '`oc.sh archive_schedule --status`, or the `Archive:` line of `oc.sh managers`.'],
-              ['While the timer is off', 'No run, so no notice. `--status` still lists the holds of the last scheduled run. Lines about a missing keep list, or a state note that would not parse, are the old cut\'s, and the cut no longer reads either. Do not repair them, and do not install the timer to clear them.'],
+              ['Its road', 'The recorded recipient is role:inbox. Inbox custody, onward relay and an answer are separate facts; automatic timed batching is not proved. {{ib-reaches|What reaches it}}'],
+              ['Delivery evidence', 'Read the actual Mail row and receipt. An M number or successful send is not proof of handling; no separate pending-notice startup reader is implied.'],
+              ['Check at any time', '`oc.sh archive_daily --status` prints systemd timer/service facts only. Read the actual daily report for archive outcomes.'],
+              ['While the timer is off', 'A disabled timer is not a past-result reader and does not authorize installation to clear an old warning. Any actual service run and its Mail receipt must be read separately.'],
               ['Where it is written', 'Your ruling [ap:G5MLJR]; MANAGING PROGRAMS FROM HERE [ap:8Z49BK], *Archiving a live program*. Code: the daily run and its Mail receipt in `scripts/oc_archive_daily.py`; the Workflowy size budget and its notice in `scripts/oc_wfsize.py`.'],
             ],
           },
@@ -6729,12 +6728,12 @@ window.opcHelpContent = {
         title: 'Workflowy',
         sub: 'cut, export, delete',
         lead: [
-          '**A program keeps its whole record in Workflowy, so Workflowy is where finished material piles up. A finished page is frozen, and once it has stayed untouched through two work days of its program, it can move out of Workflowy into an archive file on E:. It stays readable by the same handle.**',
-          'Archiving a running program has three stages, and they are three different things. **The cut** moves the ripe frozen pages aside. **The export** writes them to a file. **The delete** takes them out of Workflowy. Each is explained on its own below, and one daily run does all three. It runs only while its timer is on, and `oc.sh archive_schedule --status` says whether it is: {{ab-workflowy/ab-y-on|The switch, and whether it is on}}.',
+          '**Workflowy holds the authored work record; Room holds managed state.** The accepting owner freezes finished pages. An explicit cut, export and protected delete can move selected material into an archive file while preserving read-only handles. The intended work-day and release-grace eligibility remains unresolved in the current selection paths.',
+          '**The cut** moves actual selected pages within Workflowy; **the export** writes a verified file; **the delete** removes the exported subtree through its protected owner. The attested daily job separately selects and runs its pipeline. `oc.sh archive_daily --status` reads systemd facts, not a result or proof of installation: {{ab-workflowy/ab-y-on|Installation and status}}.',
         ],
         cards: [
           {cat: 'ab-archive', title: '1 · The cut', lines: [
-            'A script moves a running program\'s frozen pages that have waited out their window into a new Dock beside it. It never decides what is finished: a freeze does. The program stays where it is, and keeps running. Nothing has left Workflowy yet.',
+            'An explicit cut names actual frozen pages and exactly one destination. The daily job separately selects registered roots using freeze facts and Room.open_sessions holds. Neither path implements the intended work-day or release-grace wait; that selection feature remains unresolved. Moving selected pages does not move the live root or leave Workflowy.',
           ]},
           {cat: 'ab-archive', title: '2 · The export', lines: [
             'That Dock is written to one new archive file in the Manager Library, and the file is verified. The pieces are now in both places.',
@@ -6790,8 +6789,8 @@ window.opcHelpContent = {
           {
             id: 'ab-y-who', cat: 'ab-archive', name: 'Who freezes a page, and when', toc: 'Who freezes',
             in: 'The act that finishes a piece of work freezes it. Nothing is frozen by a guess, and the cut never freezes anything.',
-            lives: 'A Conductor freezes at each acceptance, right after it changes the title. The scripts freeze the records they write once. The [[freeze sweep]] freezes what a program\'s own records already show finished. And you can type the tag yourself.',
-            back: '**At each act**, by whoever performs it: a Conductor, a script, the sweep, or you.',
+            lives: 'The accepting owner freezes the actual accepted scope using its actual evidence. Script-owned write-once records use their own finishing act. The daily archive does not freeze pages or reconstruct acceptance from headings.',
+            back: '**At each finishing act**, by the accepting owner or actual record writer.',
             brief: [
               {title: 'The acts', lines: [
                 '- **A closing summary is accepted** (a [[FINAL]]): the whole unit or wave it closes.',
@@ -6799,13 +6798,13 @@ window.opcHelpContent = {
                 '- **A result is accepted**, in a program without summaries: that result.',
                 '- **A specification is locked:** its reviews and decisions, never the specification, which can still be revised.',
                 '- **A Conductor Report is published:** the report, and its page for you.',
-                '- **A question and its answer, or a steer, is recorded:** `oc.sh ask` and `oc.sh steer` freeze their own record once it is complete.',
+                '- **A question and answer, or a steer record, is finished:** the actual record owner freezes the completed record, not an unfinished exchange inferred from a send.',
               ]},
-              {title: 'The sweep', lines: [
-                'It reads a program\'s own records and lists what they show finished, with whatever holds each page back. It only reports, unless it is told to apply, as the daily archive\'s own run tells it: {{ab-workflowy/ab-y-finished|Finished, or still live}}.',
+              {title: 'Selection is not acceptance', lines: [
+                'There is no automatic completion scanner in the current daily path. Use the current writer-at-the-act freeze owners and actual supporting evidence: {{ab-workflowy/ab-y-finished|Finished, or still live}}.',
               ]},
               {title: 'Programs from before the frozen state', lines: [
-                'A backfill freezes their finished records, in one pass. A running program\'s Conductor is asked first, page by page, and nothing is guessed for a Conductor that cannot be reached.',
+                'An authorized owner must identify the actual finished scope and evidence before an explicit freeze. Age, a title or an old record shape is not an automatic backfill decision; missing acceptance stays unresolved.',
               ]},
               {title: 'Your own hand', lines: [
                 'Type `#frozen` at the end of a page\'s name, or delete it. The daemon notices at its next cache refresh: a typed tag is taken as a freeze, a deleted one as an unfreeze, and both are recorded.',
@@ -6814,7 +6813,7 @@ window.opcHelpContent = {
             fields: [
               ['The order', 'First the title or status changes, then the freeze. Tidying moves come before the freeze: a frozen page refuses moves inside it.'],
               ['A wrong freeze', 'Costs one refused write and an unfreeze. The page never left Workflowy.'],
-              ['Where it is written', 'MasterSpec [ap:NMAS6N] §7; CONSOLIDATION [ap:VL689Q] §3, *The freeze*. Code: `freeze_record` in `scripts/oc_steer.py`; `freeze_qa` in `scripts/oc_ask.py`; `scripts/oc_freeze_sweep.py`.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §7; CONSOLIDATION [ap:VL689Q] §3, *The freeze*. The companion CLI delegates explicit freeze acts through scripts/oc_freeze.py to the NEXUS freeze owner.'],
             ],
           },
           {
@@ -6845,19 +6844,19 @@ window.opcHelpContent = {
             ['`oc.sh unfreeze "[ap:X]" … --reason-file F`', 'Reopens a page whose work continues. A page that is only inside a frozen page is refused, naming the page to unfreeze.'],
             ['`oc.sh pin "[ap:X]" … --reason-file F` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
             ['`oc.sh card "[ap:PROG]" --result-file F --halted --pin "[ap:X]"`', 'The one act at a halt: the card is written, and each named page is pinned for the resume. `--pin` repeats.'],
-            ['`oc.sh frozen "[ap:PROG]" [--all] [--json]`', 'A summary: ripe and waiting counts for the program\'s frozen roots, any root needing attention, the top 20 ripe roots with the complete work days each has waited (`--all` for every frozen root), its pins, its release, and the journal lines counted and left out.'],
+            ['`oc.sh frozen "[ap:PROG]" [--all] [--json]`', 'A pure Room plus NEXUS listing: program metadata, frozen roots, unmarked anomalies, pins, release and reported problems. It computes no work-day eligibility, ripe count or journal plan.'],
             ['`oc.sh release "[ap:PROG]" --reason-file F [--revoke]`', 'Records your word for a program that is not running: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}. The caller is attested; no actor flag supplies your identity.'],
             ['The daemon\'s verbs, for agents', '`node.freeze`, `node.unfreeze`, `node.pin`, `node.unpin`, `node.freeze.reaffirm`, `node.freeze.release` and `node.freeze.release_revoked` change a mark or the record. `node.freeze.status` and `node.activity` only read. `node.freeze.verify` reads, and records a page it finds changed as contested.'],
           ]},
           {group: 'The wait', sub: 'work days, a release, a seal', cat: 'ab-archive'},
           {
             id: 'ab-y-window', cat: 'ab-archive', name: 'Work days, and the two-day wait', toc: 'Work days',
-            in: 'A frozen page waits until its program has really worked on two more days. Idle time does not count, so a holiday moves nothing.',
-            lives: 'The daemon keeps a journal of every agent write, accepted or refused. A [[work day]] of a program is a calendar day, New York time, with at least one write of real work. A frozen page has waited once two complete work days lie after the day it was frozen. Today never counts as complete.',
-            back: '**Counted at each plan**, from the journal, by the script. Nobody keeps a list.',
+            in: 'The policy intent is to wait for two complete work days after freezing, not merely two idle calendar days.',
+            lives: 'That policy defines a work day as a New York calendar day containing real program work; today is incomplete. Current explicit cut and daily selection do not implement that journal-based wait. It remains unresolved, not guaranteed by a freeze mark, release record or timer.',
+            back: '**Policy intent, not implemented eligibility.** The current listing reads recorded facts only.',
             brief: [
               {title: 'What counts as work', lines: [
-                'A job page created, a result written, a decision recorded: any accepted write in the program that is not on the list below.',
+                'Under the intended policy: a job page created, a result written or a decision recorded, excluding the maintenance acts below. This is not a classification produced by current frozen_report.',
               ]},
               {title: 'What does not', lines: [
                 '- A Conductor keeping its own records: its state, the Ledger, the card, its list of sessions, its reports and settings.',
@@ -6867,22 +6866,22 @@ window.opcHelpContent = {
                 '- The archive\'s own moves and deletes.',
               ]},
               {title: 'So an idle program never empties by itself', lines: [
-                'No work days, no wait completed. Its frozen pages stay until it resumes and works, until you seal it, or until you release it.',
+                'That is the intended work-day rule, not a current enforcement receipt. The daily selector checks registered roots, pins, contests and actual session-socket overlap; it does not count work days or apply release grace.',
               ]},
               {title: 'If the journal has a gap', lines: [
-                'Pages wait longer. A missing day never makes a page leave sooner.',
+                'The intended rule would keep uncertain days from shortening the wait. No missing journal fact may be reconstructed from a title, note or transcript; the implementation gap remains explicit.',
               ]},
             ],
             fields: [
-              ['The numbers', 'Two work days, New York time: `window_work_days` and `day_zone` in `config/session-history.json`.'],
-              ['See it for one program', '`oc.sh frozen "[ap:PROG]"` summarizes ripe and waiting counts, any root needing attention, and the top 20 ripe roots with the work days each has waited (`--all` for every frozen root), alongside the work days themselves.'],
-              ['Where it is written', 'MasterSpec [ap:NMAS6N] §5. Code: `work_days`, `waited` and `program_facts` in `scripts/oc_freeze.py`.'],
+              ['The intended numbers', 'Two work days, New York time, from MasterSpec [ap:NMAS6N] §5. A policy value alone does not establish a current reader or enforcement path.'],
+              ['See recorded facts', '`oc.sh frozen "[ap:PROG]"` uses frozen_report: Room program metadata and NEXUS freeze status, with no write-journal read or work-day calculation.'],
+              ['Current source', '`scripts/oc_freeze.py` frozen_report; `scripts/oc_archive_daily.py` _plan_and_cut_open_program; `scripts/oc_archive_cut.py` apply_cut. Release-grace selection is likewise unresolved.'],
             ],
           },
           {
             id: 'ab-y-release', cat: 'ab-yours', name: 'A release, a seal, or waiting', toc: 'Release, seal or wait', cmd: 'oc.sh release "[ap:PROG]" --reason-file F',
             in: 'For a program that is not running, waiting, releasing frozen pages and sealing the program are different choices. A release is a daemon record, not a move or an automatic seal; read the actual frozen state and program lifecycle.',
-            lives: 'A [[release]] records your word for one program. Two calendar days later, each page frozen before it may be cut, if it is still frozen, unchanged, uncontested, unpinned and free of live work. A release moves nothing by itself: a cut still has to run.',
+            lives: 'A [[release]] records your word for one program; the record is not an archive move, a seal or proof of a completed wait. The two-day grace is policy intent. Current explicit cut and daily selection do not enforce it; grace selection remains unresolved.',
             back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
             brief: [
               {title: 'A release', lines: [
@@ -6912,8 +6911,8 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['The grace', 'Two calendar days: `release_grace_days` in `config/session-history.json`.'],
-              ['Where it is written', 'MasterSpec [ap:NMAS6N] §5.5; [ap:8Z49BK], *Archiving a live program*. Code: `release_state` in `scripts/oc_archive_cut.py`; `scripts/oc_freeze.py`.'],
+              ['The grace', 'The intended policy is two calendar days after release for material frozen before it, ending on real work. A stored release or UI action does not prove that selection or cancellation was enforced.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §5.5 is the policy. scripts/oc_freeze.py delegates the release record to NEXUS; scripts/oc_archive_cut.py and scripts/oc_archive_daily.py own their distinct current selections.'],
             ],
           },
           {group: 'Stage 1 · The cut', cat: 'ab-archive'},
@@ -6976,25 +6975,25 @@ window.opcHelpContent = {
           {
             id: 'ab-y-export', cat: 'ab-archive', name: 'The export',
             in: 'The earlier-record Dock is written to one new file on E:, and the file is checked.',
-            lives: 'The Workflowy daemon writes the Dock, and everything under it, to a file in the Library\'s `workflowy\\` folder, and reports it verified, with its node count. A file is never overwritten: a repeat cut gets a dated name.',
-            back: '**In the daily run**, for every pending cut at once, whenever its timer is on.',
+            lives: '`export_cut_dock` writes the actual Dock through node.export, checks its verified reply, node identity, byte size and node_count against the decoded file, and installs a new archive. An existing file is not overwritten: collisions use -retry-N.',
+            back: '**The role:primary explicit export act**, or **the attested daily job** after its cut, checks the actual Dock.',
             fields: [
               ['Still in Workflowy', 'After the export the pieces are in both places.'],
-              ['If the check fails', 'An export that holds fewer nodes than the cut recorded is thrown away, and tried again at the next run. Nothing is deleted.'],
-              ['Where it is written', '[ap:8Z49BK], *Archiving a live program*. Code: `export_pending` in `scripts/oc_archive_daily.py`; `archive_target` in `scripts/oc_archive_cut.py`.'],
+              ['If the check fails', 'No archive deletion follows an unverified export. Temporary pre-delete output is cleaned by its owner; after a deletion attempt, a verified export kept on refusal or a lost reply remains recovery evidence. Inspect the actual receipt rather than assuming a retry succeeded.'],
+              ['Where it is written', '`scripts/oc_archive_cut.py` export_cut_dock; `scripts/oc_archive_daily.py` _plan_and_cut_open_program. The explicit preview is `oc.sh archive_cut export DOCK`; the chosen act adds --apply.'],
             ],
           },
           {group: 'Stage 3 · The delete', cat: 'ab-archive'},
           {
             id: 'ab-y-delete', cat: 'ab-archive', name: 'The delete',
             in: 'Only now do the pieces leave Workflowy, and the document gets smaller.',
-            lives: 'The Dock is deleted only when its export came back verified, with exactly the number of nodes that the cut recorded, and after the one cache refresh the daemon\'s `freeze.verify` answers *equal* for every frozen page in it. The delete names that verified file, so the daemon refuses it if anything changed.',
-            back: '**In the daily run**, right after each verified export, whenever its timer is on.',
+            lives: 'The verified file and its node_count are checked, then a witness cache refresh precedes archive_delete. That owner checks current freeze/register/pin facts and supplies the verified export to NEXUS. A failed or uncertain deletion is not a success; the verified export is kept and the actual outcome is reported.',
+            back: '**The protected archive_delete owner**, called by the explicit export or attested daily job.',
             fields: [
               ['What you can still do', 'Open any archived [[Anchor Point|handle]]: it reads from the file, under a ⚠️ ARCHIVED banner. Search and render with the archives included. You cannot edit it.'],
               ['No reference breaks', 'A move keeps every handle, and an archived handle still opens. So nothing that cites those pages goes dead.'],
               ['If a frozen page changed', 'A *changed* or unknown answer deletes nothing, and a daemon that does not know the check yet deletes nothing either.'],
-              ['Where it is written', '[ap:6DVSJP], *Why*; 📦 ARCHIVING, the whole picture [ap:8AWIWO]. Code: `export_pending` in `scripts/oc_archive_daily.py`; `check_frozen` and `archive_delete` in `scripts/oc_freeze.py`.'],
+              ['Where it is written', '`scripts/oc_archive_cut.py` export_cut_dock; `scripts/oc_freeze.py` check_frozen and archive_delete. No archive action is authorized merely by reading this guide.'],
             ],
           },
           {group: 'All three, once a day', cat: 'ab-clock'},
@@ -7085,44 +7084,48 @@ window.opcHelpContent = {
             'Archive: ⚠️ the archive timer is disabled: oc.sh archive_schedule --install; the 2026-11-25 19:00 UTC slot did not run … · held 43.9 MiB in 8 programs …',
             '  ⚠️  the archive timer is disabled: oc.sh archive_schedule --install',
             '  held since 2026-11-24 · 1.4 MiB · [ap:RJWKG8] 🔁 PROGRAM · … · no keep list recorded (keep_writable absent or null)',
-            '# the first two lines are expected while the timer is off; the command they name is the switch, not a repair',
+            '# historical output only: the removed command in this sample is not a current switch or repair',
             '# the last line is kept from the run of 2026-11-24, in the old cut\'s words: nothing to fix',
             '# with the timer on and its last slot run, the first line opens instead:   Archive: ✅ daily timer on, the newest due slot ran',
           ]},
           {group: 'Old Manager Sessions', cat: 'ab-archive'},
           {
-            id: 'ab-y-carry', cat: 'ab-archive', name: 'Old Manager Sessions', cmd: 'oc.sh carry_forward --from … --to …',
+            id: 'ab-y-carry', cat: 'ab-archive', name: 'Old Manager Sessions', cmd: 'oc.sh carry_forward --from BLOCK --to DOCK',
             in: 'A block of old Manager Sessions is archived in one go. What is still live moves forward first, and the rest goes to one file.',
-            lives: 'Live or uncertain work moves into the current session\'s Dock, handles unchanged. Everything else, finished programs included, is exported to one file, `manager-sessions-NNN-MMM.json`, verified twice, then deleted. A block holding a frozen page is deleted only after the daemon confirms that page is unchanged, naming its verified file.',
-            back: '**The Manager**, by hand, when a block is ready. It is on no timer.',
+            lives: 'Room open programs and program keep marks select automatic carry candidates; actual --handles add explicit pages. Maximal roots move with handles unchanged into an acknowledged carry container. The remainder must have only sealed and unkept programs before protected verified-export deletion. A done card alone is not sealed lifecycle.',
+            back: '**The attested role:primary holder**, using actual source, destination and selections; no timer is implied.',
+            runLabel: 'Preview one block · retries name the acknowledged container and actual carry set',
+            run: [
+              'oc.sh carry_forward --from BLOCK --to DOCK',
+              'oc.sh carry_forward --from BLOCK --container DOCK --handles PAGE',
+              'oc.sh carry_forward --from BLOCK --container DOCK --handles-none',
+            ],
             brief: [
               {title: 'The check: can this block go?', lines: [
-                'Run it without `--apply`, on one old session Dock, or on one container that holds only old session Docks. It prints the whole plan and changes nothing in Workflowy: every program in the block on one of two lists, *moves forward* or *archived with the block*, each with its size and its reason.',
+                'Without --apply, read the Room inventory, maximal carry roots, subsumed handles and retry hint. This is not a pure status read: it refreshes the cache, validates topology and freeze locks and writes its own receipt. No carry move or archive deletion occurs in that preview.',
               ]},
               {title: 'What moves forward', lines: [
-                '- A program that is not finished, or that it cannot judge.',
-                '- A finished one that still owes you something besides its seal, has a Keep mark, owes a quick follow-up, or may have a live session.',
-                '- Any page that Residue, the Manager\'s agenda, still points at, and anything you name with `--forward`.',
-                '- The pages outside its own root that a program moving forward still writes.',
-                '- The newest curation checkpoint.',
+                '- Programs recorded open in Room and programs named by active program keep marks.',
+                '- Additional actual pages supplied with --handles; duplicate or overlapping explicit handles are refused before any move.',
+                '- Candidates collapse to maximal roots, so a carried ancestor includes its descendants. Extra pages are not inferred from prose, an agenda or an authored outside-page list.',
               ]},
               {title: 'What is archived', lines: [
-                'Everything else in the block: the sessions\' own pages, and the finished programs that only await a seal. Those can still be sealed afterwards, never resumed.',
+                'The verified remainder of the one source block. Every remaining Room program must already be sealed and unkept; unknown or open lifecycle is not inferred finished from a card or note.',
               ]},
               {title: 'What the plan rests on', lines: [
-                'Records, read the same way every time: each program\'s card and status, its seal, Residue and the Board, Keep marks, a check for live sessions, and each program\'s own list of outside pages it still writes (`keep_writable`, in its state note). No model is asked, so the same records give the same plan.',
-                'But it is only as good as those records. It is **not** the frozen state\'s proof: the cut reads no such note, and this command still does. A stale list moves the wrong pages forward, or leaves behind one the program still writes. And a page in the block that a program *outside* the block still writes is not seen at all, unless Residue points at it or you pass `--forward`. So read the plan before you apply it.',
+                'Room program lifecycle and active program keep marks, actual Workflowy ancestry, explicit handles and NEXUS freeze locks. Missing required facts remain reported problems, not a model judgment or inferred completion.',
+                'This is not the old note-based planner. The caller still chooses the actual block, destination and explicit extra pages; the command does not discover every outside dependency from instructions or conversation history.',
               ]},
               {title: 'Why there is no range form', lines: [
-                'A block is one Workflowy subtree: the command exports, verifies and deletes exactly one. A range of sessions becomes a block only once its Docks sit in one container, and `--apply` accepts only a dry run of that same block. A range check would be a second plan, one the real run never uses and could contradict. So: one Dock at a time, or the container.',
+                'A block is one source subtree. Use exactly one destination: --to creates a carry container when needed; --container names the existing container for a retry. No session-number range or prior-plan token is a current argument.',
               ]},
             ],
             fields: [
               ['This is the one that carries forward', 'Here, and only here, the live work moves, and the finished work stays behind to be archived.'],
-              ['Always a dry run first', 'Without `--apply` it prints the plan, writes nothing in Workflowy and contests nothing. `--apply` needs that dry run from the last 24 hours, and stops if anything it showed moving forward would now be archived.'],
+              ['Complete retry identity', 'A --container retry requires the actual --handles selection or explicit --handles-none. A positively archived source is accepted only on that verified retry path; missing source is not proof that it was archived. Add --apply only for the actual authorized act.'],
               ['A frozen page inside', 'The block is deleted only after the daemon\'s `freeze.verify` answers equal for it, naming its verified file. A daemon that does not know that check deletes nothing: the file is kept, and the run stops with that reason.'],
-              ['When it will not start', 'Never within an hour before 19:00 UTC or while the daily run works, nor during a Seal all. While the archive\'s timer is off its 19:00 slot never runs, so `--apply` answers *not now* from 18:00 UTC to midnight UTC, every day.'],
-              ['Where it is written', 'The Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry; [ap:8AWIWO]. Code: `Planner`, `keep_targets` and `window_problem` in `scripts/oc_carry_forward.py`.'],
+              ['Before effects', 'The source, destination, selected ancestry and freeze locks are checked before container creation or moves. Moves are sequential and stop on an unconfirmed result. The current path has no calendar blackout or old stored-plan age check.'],
+              ['Where it is written', '`scripts/oc_carry_forward.py` carry, move_forward, archive_block and main; `scripts/oc_freeze.py` archive_delete. Receipts retain the actual selection and outcome.'],
             ],
           },
           {group: 'How many files', sub: 'today, and the plan', cat: 'ab-tell'},
@@ -7470,18 +7473,17 @@ window.opcHelpContent = {
         {term: 'History capture', also: ['capture'], text: 'The copy of every changed conversation into History, every 15 minutes, by a system timer: `oc.sh history capture`. It needs neither the App nor an agent.'},
         {term: 'History sweep', also: ['daily sweep'], text: 'History\'s daily system-timer job: it rewrites the month\'s image in the Manager Library, then trims eligible conversations. A sealed program waits 7 days after the later of its seal and Keep-rule activation, and Keep or a program ★ holds it. It runs with or without the App.'},
         {term: 'Full original', also: ['full originals'], text: 'A whole conversation, thinking and tool outputs included, saved to the Manager Library just before trimming removes its live copy. `oc.sh history restore` brings it back to life from there.'},
-        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its frozen pages that have waited two work days, and that nothing has tried to write, are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
-        {term: 'Daily archive', also: ['daily archive run'], text: 'The run at 19:00 UTC that sweeps every running full program and cuts its ripe frozen pages, seals the quick programs that are done and quiet, then exports and deletes every pending cut and every sealed program. The timer starts `oc.sh archive_schedule --apply`, which runs `oc.sh archive_daily --apply --sweep-apply`, so its sweep freezes as well as lists. It runs only while its timer is on: `oc.sh archive_schedule --status` says whether it is.'},
+        {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'An explicit actual page selection and one destination, validated against Room and NEXUS freeze facts. It moves pages within Workflowy, not the live root or an archive file. Intended work-day selection remains unresolved.'},
+        {term: 'Daily archive', also: ['daily archive run'], text: 'The attested job:oc-archive-daily pipeline: open-program cuts, due sealed archives, development cleanup, one Mail receipt to role:inbox and report retention. It freezes and seals nothing. Read systemd facts with oc.sh archive_daily --status; a timer state is not an archive-result receipt.'},
         {term: 'Archive file', also: ['archive files'], text: 'One verified export of a Workflowy subtree, in the Manager Library\'s `workflowy\\` folder. Its nodes still open by handle, read-only.'},
-        {term: 'Close evidence', text: 'What the freeze sweep takes as proof that a piece of a program finished: an accepted FINAL, a real `## Result` with no later `## PARTIAL`, a completed decision, a settled verdict or a handoff, or a record written once and closed. A heading or a record inside a quoted or fenced example is never proof.'},
+        {term: 'Close evidence', text: 'The actual acceptance or finishing record used by the accepting owner to freeze its finished scope. A Result-shaped heading, quote, age or silence is not a substitute acceptance act.'},
         {term: 'Frozen page', also: ['frozen pages', 'frozen state'], text: 'A page marked `#frozen`: finished, with everything under it. It stays in place and readable, and the Workflowy daemon refuses every agent write to it. One command unfreezes it. Not the tripwire\'s freeze, which stops processes.'},
         {term: 'Pinned page', also: ['pinned pages'], text: 'A page marked `#pinned`: it will still be written, so it cannot be frozen, and neither can anything that holds it. Not the 📌 pin on a program in the App.'},
-        {term: 'Work day', also: ['work days'], text: 'A calendar day, New York time, on which a program wrote real work: not its Conductor\'s own bookkeeping, not an answer to a question, not a freeze. A frozen page waits two complete work days before it may be cut.'},
-        {term: 'Release', also: ['releases', 'released'], text: 'Your recorded word that a stopped full program\'s frozen pages may leave: `oc.sh release`. They become eligible two calendar days later, and a cut still has to run. Work in the program ends it. Not a seal. At the daily archive, a quick program is not cut: Release moves no pages there; Keep is what stops its automatic seal. A manual archive cut can still use a quick program\'s release.'},
+        {term: 'Work day', also: ['work days'], text: 'The intended New York calendar-day measure of real program work, excluding bookkeeping and maintenance. The intended two-work-day selection remains unresolved in current explicit cut and daily paths; frozen_report reads no write journal.'},
+        {term: 'Release', also: ['releases', 'released'], text: 'Your release record in the NEXUS freeze owner, separate from a seal, move or delete. Intended grace and work-based cancellation do not follow merely from storing the record; the current archive selection gap remains unresolved.'},
         {term: 'Contested', text: 'A frozen page that something tried to write, or that changed outside the daemon. The cut never moves it until it is settled: unfrozen, or its freeze reaffirmed.'},
-        {term: 'Freeze sweep', text: 'The script that freezes what a program\'s own records already show finished, and a page left untouched in its Working notes for five work days: `oc.sh freeze_sweep`. It only reports unless it is told to apply, as the daily archive\'s own run tells it, and it can only freeze.'},
-        {term: 'Held program', also: ['held programs'], text: 'A program the daily archive would not cut, with the reason: a fact it cannot read (the freeze register, the journal, who is live, a quick program\'s records), or a daemon that does not know the freeze verbs yet. The Manager fixes what can be fixed under your standing ruling. Not the allocator\'s hold.'},
-        {term: '`carry_forward`', also: ['carry_forward'], text: 'The command that archives a block of old Manager Sessions: live work moves into the current session, handles unchanged, and the rest goes to one file. Run by hand, never by a timer.'},
+        {term: 'Held program', also: ['held programs'], text: 'An actual reported archive hold, such as unreadable freeze or session facts, a pin, contest, keep mark, retention gap or ledger problem. Read the owner\'s receipt and actual reason. Not the allocator\'s hold.'},
+        {term: '`carry_forward`', also: ['carry_forward'], text: 'The primary-holder command using Room lifecycle and program keep marks plus explicit carry handles. Maximal carried roots keep their handles; the sealed, unkept remainder is exported and deleted through the protected archive owner. Retry names the actual container and selection.'},
       ]},
     ],
   }],

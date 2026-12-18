@@ -1143,7 +1143,11 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
     _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
     proc = _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-mgr")
     monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", lambda _sid: [])
+    monkeypatch.setattr(
+        room_mod,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None},
+    )
 
     store = _open_full_store()
     room = Room.over(store)

@@ -603,6 +603,7 @@ class ClaudeFacade:
                 'owner', 'initialized', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
                 'turn_live', 'settled', 'process_kept', 'projected', 'process', 'turn', 'shows',
                 'idle_since', 'tokens', 'context_tokens', 'context_window', 'context_at',
+                'last_turn_outcome',
                 'fully_idle', 'wake_pending', 'active_response', 'terminal_error', 'reasons', 'choices',
                 'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',

@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-opencode-sessions`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [PTY daemon](opc-pty.md) (`opc-pty`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/opencode_server.py`, `scripts/restart_oc_server.sh`, `scripts/oc_client.py`, `scripts/oc_pack.py`, `scripts/opencode_records.py`, `scripts/oc_seat.py`, `scripts/oc_launch.py`, `scripts/oc_steer.py`, `scripts/oc_chatgpt_accounts.py`, `scripts/engine/operations/{schema,store,fillers}.py`, `scripts/systemd/oc-opencode-restart.{service,timer}`, `scripts/oc_base_warm.py`). Before grounding updated at `64af68c13` with a narrow current-carriage note on live `parentID`/omitted-`directory` session creation and OpenCode `v2.5.1`'s unwired `instructions/entries/:key` endpoint (no proposed carriage fix drawn as live). Seam `pending final changed-dependency check`: `account-switch [ap:UC8EUD]` (any restart/account coordination overlap).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/opencode_server.py`, `scripts/restart_oc_server.sh`, `scripts/oc_client.py`, `scripts/oc_pack.py`, `scripts/opencode_records.py`, `scripts/oc_seat.py`, `scripts/oc_launch.py`, `scripts/oc_steer.py`, `scripts/oc_chatgpt_accounts.py`, `scripts/engine/operations/{schema,store,fillers}.py`, `scripts/systemd/oc-opencode-restart.{service,timer}`, `scripts/oc_base_warm.py`). Before grounding updated at `64af68c13` with a narrow current-carriage note on live `parentID`/omitted-`directory` session creation and OpenCode `v2.5.1`'s unwired `instructions/entries/:key` endpoint (no proposed carriage fix drawn as live). Updated for `[ap:OTCZEW]` rev 4 Split A (`scripts/engine/room.py` ONE live `(b)` OpenCode context & turn-outcome extractor, `plugins/context-status.ts`, `scripts/oc_seat.py` self-fork delegation & `cmd_info`, `scripts/oc_claude.py`/`oc_ask.py`/`oc_steer.py` exact OpenCode G7 native denominator & 6 direct routes, `config/standing_roles.toml` + `scripts/oc_standing.py` birth `context_target` via `CH-F1-1`, `scripts/oc_room.py`, `transcription-pane/{standing_agents,claude_live}.py`, and `scripts/oc_upgrade_checks.py` Split A OpenAPI pins; unbuilt Split B `turn-failure-notice.ts` / `messages.emit_turn_failure_notice` are not drawn as live). Seam `pending final changed-dependency check`: `account-switch [ap:UC8EUD]` (any restart/account coordination overlap).
 
 OpenCode runs as its own WSL background service (`opencode serve`, loopback origin from `config/transport_routes.json` `opencode_base`, Basic auth from `~/.config/opencode/service.json`). Companion scripts address it solely through `scripts/oc_client.py` (mutations/prompts/live probes) and `scripts/opencode_records.py` (pure conversation/usage decoding), while every managed-state fact lives in `engine.sqlite3` (`Room`).
 
@@ -15,12 +15,12 @@ flowchart TD
     LAUNCH["scripts/oc_launch.py · oc_quick.py<br/>programs.birth + Conductor sessions.seat(case 3, M1)"]
     STEER["scripts/oc_steer.py · engine.msg.worker<br/>native delivery='steer' or 'queue' · exact msg_ ID"]
     PACK["scripts/oc_pack.py (stateless library)<br/>manifest compose · warm park · fork_session"]
-    CLI["scripts/oc_client.py<br/>config/transport_routes.json origin · Basic auth · cursor paging<br/>oc_create_session · oc_fork · oc_prompt · oc_interrupt<br/>oc_messages · oc_inbox · oc_status · probe_delete"]
+    CLI["scripts/oc_client.py<br/>config/transport_routes.json origin · Basic auth · cursor paging<br/>oc_create_session · oc_fork · oc_prompt · oc_interrupt<br/>oc_messages · oc_recent_messages (type=assistant|idle) · oc_models<br/>oc_inbox · oc_status · probe_delete"]
     REC["scripts/opencode_records.py (pure decoder)<br/>read_conversation() · read_usage_delta()<br/>used by App, oc_view, and usage_db"]
     CHG["scripts/oc_chatgpt_accounts.py<br/>use_account() · _status_payload()<br/>activates ChatGPT login route via Room + OpenCode"]
 
     subgraph OC["OpenCode Background Service (127.0.0.1:4096)"]
-        API["/api/session · /api/session/ID/{fork,prompt,message,inbox,abort}<br/>/api/session/active · /api/info · /api/mcp<br/>/api/experimental/session/ID/instructions/entries/KEY (v2.5.1; unwired in oc_client)"]
+        API["/api/session · /api/session/ID/{fork,prompt,message?type=assistant|idle,inbox,abort}<br/>/api/session/active · /api/model · /api/info · /api/mcp<br/>/api/experimental/session/ID/instructions/entries/KEY (v2.5.1; unwired in oc_client)"]
         EXEC["RunCoordinator / Execution<br/>native inbox (steer: next step · queue: next turn)<br/>directory plugins C/plugins/*.ts (incl. runon-safeguard.ts)"]
         DB[("OpenCode SQLite store<br/>persistent ses_ records & typed messages")]
     end
@@ -39,7 +39,33 @@ flowchart TD
 - **Exact delivery & `I-8`/`I-9`:** OpenCode exposes no per-session OS PID; `Room` records `sessions.engine = 'opencode'` with exact `msg_` prompt IDs matched against native inbox/history, native `delivery = 'queue'` / `'steer'`, and `oc_seat._stop_session_engine` delegating session abort on close.
 - **Live Before session-creation carriage seam (`64af68c13`):** `oc_seat._start_engine_session` (`scripts/oc_seat.py:1871–1877`) and `oc_launch._start_conductor_no_input` (`scripts/oc_launch.py:317–322`) currently pass native `parentID` via `_opencode_native_parent(parent)` (`scripts/oc_seat.py:1050–1053`, except `role == "manager_sub"` in `_start_engine_session`) and omit `directory=` (dropping `cwd` and `system_prompt` on OpenCode). In OpenCode `v2.5.1`, passing `parentID` on `POST /api/session` silently discards `location` (`packages/server/src/handlers/session.ts:138–140`) and causes native subagent completion to inject `<background-result kind="subagent">` wakes into the parent outside Room (`packages/core/src/session/execution/subagent-report.ts:157–216`, `subagent-completion.ts:84–93`). By contrast, `oc_client.oc_fork` (`scripts/oc_client.py:472–473` → `POST /api/session/:id/fork`) projects `parent_id = NULL`, `fork_session_id = parent`, and copied `instructionEntries` (`packages/core/src/session/projector.ts:187–188, 216–217`) without emitting `<background-result>`. OpenCode `v2.5.1`'s `PUT /api/experimental/session/:sessionID/instructions/entries/:key` (`packages/protocol/src/groups/session.ts:722–739`, `handlers/session.ts:641–647`) is not yet called by `oc_client.py` at `64af68c13`.
 
-## 2. Stop-gated OpenCode restart (`F8` · `opencode_server.py` · `oc-opencode-restart.{service,timer}`)
+## 2. Live `(b)` OpenCode context truth & converged Split A callers (`[ap:OTCZEW]` Split A)
+
+```mermaid
+flowchart TB
+    subgraph OC_LIVE["OpenCode Native API (:4096 · pinned in oc_upgrade_checks.py UP-04/UP-13)"]
+        MSG_API["GET /api/session/{id}/message?order=desc&type=assistant&limit=10<br/>Session.Message.Assistant (model, finish, error, tokens, time.completed)<br/>GET /api/session/{id}/message?order=desc&type=idle&limit=1<br/>Session.Message.Idle (outcome, error, time.created)"]
+        MOD_API["GET /api/model<br/>Model.Info exact (providerID, id) · limit.input & limit.context"]
+    end
+
+    subgraph ROOM_A["Single Live (b) Authority · scripts/engine/room.py (never stored in SQLite)"]
+        EXTR["Room.session(sid, live=True) & Room.opencode_live_context(sid, before=...)<br/>runs bounded HTTP strictly off-snapshot · bulk open_sessions() stays zero-HTTP<br/>1 formula: input + cache.read + cache.write (strict TokenUsage.Info; zero fabricated zeros)<br/>window: positive limit.input < limit.context else limit.context<br/>projects live_context + honest tokens (None on absence) + last_turn_outcome<br/>stored OpenCode sessions.{model,context_tokens,context_window,context_at} remain NULL"]
+    end
+
+    subgraph CALLERS_A["Converged Split A Consumers"]
+        CS["plugins/context-status.ts<br/>1 door: oc.sh room session --json -> data.live_context<br/>aligned seat_roles.toml roles · standing handover wording · failed last_turn_outcome"]
+        FORK["scripts/oc_seat.py<br/>_read_opencode_self_fork_fill_detail -> Room.opencode_live_context (incl. cache.write)<br/>cmd_info projects live_context & last_turn_outcome"]
+        G7["scripts/oc_claude.py · oc_ask.py · oc_steer.py (G7)<br/>OpenCode: fraction = tokens / live_context.window (NO profile.window cap)<br/>all 6 direct routes upgrade missing live_context via Room.session(to, live=True)<br/>Claude/Neon stored-column min(window, prof_win) & overrides preserved"]
+        STAND["config/standing_roles.toml & scripts/oc_standing.py<br/>validated context_target (Inbox 0.30; Desk/Allocator unset) -> CH-F1-1 at birth<br/>oc.sh inbox_agent wording · holder() displays live_context & last_turn_outcome"]
+        DISP["Display pass-throughs<br/>oc_room.py session text · transcription-pane/{standing_agents,claude_live}.py"]
+    end
+
+    MSG_API --> EXTR
+    MOD_API --> EXTR
+    EXTR --> CS & FORK & G7 & STAND & DISP
+```
+
+## 3. Stop-gated OpenCode restart (`F8` · `opencode_server.py` · `oc-opencode-restart.{service,timer}`)
 
 ```mermaid
 sequenceDiagram
@@ -61,11 +87,12 @@ sequenceDiagram
     Srv->>Ops: finish_opencode_restart_run() -> terminal outcome (outside restart I/O tx)
 ```
 
-## 3. Operational controls on `2a578068a`
+## 4. Operational controls (incl. Split A)
 
 | Control | Source path | Behavior |
 |---|---|---|
 | Candidate probe & install | `opencode_server.py::probe_candidate_config`, `install_files` | Validates all 12 `prompt_slots.toml` profiles (`strict=True`), renders 145 agents in memory from `config/agents.toml`, loads `C/plugins` directory package, refuses bad candidate config before touching running service. |
+| Native contract upgrade pins | `scripts/oc_upgrade_checks.py` (`UP-04`, `UP-13`) | Reference-resolved OpenAPI pins protecting type-filtered `GET /api/session/{sessionID}/message` (`assistant`/`idle`), `Session.Message.Assistant.{model,finish,error,tokens}`, `Session.Message.Idle.{outcome,error}`, `Session.StructuredError`, and `GET /api/model` `Model.Info.limit.{context,input}`. |
 | Stop-gated restart CLI | `restart_oc_server.sh` → `opencode_server.py` | `--after-stop --key KEY`, `--cancel-request ID --reason TEXT`, `--recover-run RUN_ID`, `--request-status [ID]`, `--drain-ready`, `--install-restart-unit` (`scripts/systemd/oc-opencode-restart.{service,timer}`). Read status exclusively via `Room.opencode_restart_request(s)`. |
 | ChatGPT account switch | `scripts/oc_chatgpt_accounts.py` | `use_account` / `_status_payload` over `Room` and OpenCode activation routes (zero private switch database). |
 | Probe cleanup safety | `oc_client.py::probe_delete` | Checks `_require_unrowed_in_room` before deleting a throwaway probe session so no managed `engine.sqlite3` session can be removed. |

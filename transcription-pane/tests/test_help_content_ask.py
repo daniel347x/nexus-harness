@@ -409,7 +409,7 @@ def test_conductor_ignition_examples_match_current_pure_composers() -> None:
         assert current in text
 
 
-def test_brief_and_promotion_help_preserves_unresolved_managed_writers() -> None:
+def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> None:
     brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
     for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
         assert current in brief
@@ -803,3 +803,190 @@ def test_manager_question_help_supports_asks_and_original_message_answers():
     edges = "\n".join(_load_help_strings(entry_id="edges"))
     assert "Managers can't be asked" not in edges
     assert "which sends a fixed text" not in edges
+
+
+def test_allocator_window_overview_distinguishes_evidence_from_missing_policy():
+    text = "\n".join(_load_help_strings(entry_id="al-windows"))
+    for obsolete in ("Four rules, all of them code", "family_table", "read_logins",
+                     "The reading calls it stale 15 minutes", "The ledger wakes a load itself"):
+        assert obsolete not in text
+    for current in ("read_provider_meters", "display_pace", "display-only",
+                    "automatic window aggregation", "reset-segmented burn",
+                    "not current output", "unresolved"):
+        assert current in text
+
+
+def test_allocator_window_examples_keep_numbers_as_history_not_live_calculation():
+    for entry in ("al-w-logins", "al-w-windows", "al-w-lengths"):
+        text = "\n".join(_load_help_strings(entry_id=entry))
+        assert "historical" in text.lower()
+        assert "not current output" in text
+        assert "not compute" in text
+    logins = "\n".join(_load_help_strings(entry_id="al-w-logins"))
+    assert "0.383 + 0.085 + 0.441 = 0.909" in logins
+    assert "0.836" in logins
+    windows = "\n".join(_load_help_strings(entry_id="al-w-windows"))
+    assert "monthly:code" in windows
+    assert "ratio 1.58" in windows
+
+
+def test_allocator_plan_help_does_not_turn_estimates_into_bands_or_zero_defaults():
+    route = "\n".join(_load_help_strings(entry_id="al-w-route"))
+    models = "\n".join(_load_help_strings(entry_id="al-w-models"))
+    deepseek = "\n".join(_load_help_strings(entry_id="al-w-deepseek"))
+    for current in ("aggregate_spend", "recorded provider", "not a quota burn"):
+        assert current in route
+    assert "missing allowance or price is not zero capacity" in models
+    for obsolete in ("estimate is banded", "Banded from an estimate", "Both are banded",
+                     "Code`", "not counted at all"):
+        assert obsolete not in models + deepseek
+    for current in ("own calls", "historical estimate", "not current output",
+                    "no automatic bands", "unresolved"):
+        assert current in deepseek
+
+
+def test_allocator_planned_spike_help_keeps_stored_schedule_separate_from_spend():
+    text = "\n".join(_load_help_strings(entry_id="al-spike"))
+    for obsolete in ("spike_state", "spike_factor", "Code** lowers", "LOWERED column",
+                     "first wake at which a named program spends"):
+        assert obsolete not in text
+    for current in ("reconcile_step", "pending", "late", "expired", "not compute",
+                    "spend-triggered", "unresolved", "historical"):
+        assert current in text
+
+
+def test_allocator_decision_help_does_not_claim_missing_automatic_policy_outputs():
+    text = "\n".join(_load_help_strings(entry_id="al-decides"))
+    for obsolete in ("allocator is an Opus agent", "else 2", "Code** measures it",
+                     "`runaways` in `build_posture`", "reading prints *Measured runaway:*"):
+        assert obsolete not in text
+    for current in ("policy intent", "current Room", "unresolved", "atomic directive",
+                    "does not compute", "DeepSeek", "historical"):
+        assert current in text
+    # Dan's quotations are not rewritten with the surrounding explanation.
+    assert '"Your job is to decide." "It\'s just best effort." "It just has to be in the right direction."' in text
+
+
+def test_allocator_coverage_matrix_names_current_owners_and_unresolved_features():
+    text = "\n".join(_load_help_strings(entry_id="al-covered"))
+    for obsolete in ("**Yes**: code flags and heals", "Governed at defaults:",
+                     "real resume lifts", "code lists it as drift", "estimate, banded"):
+        assert obsolete not in text
+    for current in ("display_pace", "not recorded", "reconcile_step",
+                    "release_on_resume", "unresolved", "no automatic band"):
+        assert current in text
+
+
+def test_allocator_status_and_page_comparisons_are_explicitly_dated_history():
+    today = "\n".join(_load_help_strings(entry_id="al-today"))
+    pages = "\n".join(_load_help_strings(entry_id="al-pages"))
+    for current in ("historical snapshot", "18 November 2026", "not current",
+                    "Room", "unresolved"):
+        assert current in today
+    assert "Today is true now" not in today
+    assert "Historical comparison" in pages
+    assert "not current implementation" in pages
+    for current in ("commit_directive_and_notify", "display_pace", "Room"):
+        assert current in pages
+
+
+def test_promotion_help_names_the_existing_lead_only_managed_act():
+    import oc_promote
+
+    strings = _load_help_strings(entry_id="cd-m-promote")
+    text = "\n".join(strings)
+    for obsolete in ("managed promotion act remains unresolved", "missing managed transition",
+                     "transition remains unresolved", "until its managed transition has an actual owner"):
+        assert obsolete not in text
+    for current in ("program lead", "programs.promote", "compare-and-set", "idempotent",
+                    "null kind", "zero Workflowy writes", "authored records", "unresolved"):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh promote ")]
+    assert len(commands) == 1
+    args = oc_promote.parser().parse_args(shlex.split(commands[0].removeprefix("oc.sh promote ")))
+    assert args.program == "[ap:ROOT]"
+    assert args.json
+    modes = "\n".join(_load_help_strings(entry_id="cd-modes"))
+    assert "missing transition writer remains unresolved" not in modes
+    assert "oc.sh promote" in modes
+
+
+def test_archive_overview_does_not_promise_an_implemented_work_day_wait():
+    text = "\n".join(_load_help_strings(entry_id="ab-workflowy"))
+    for current in ("explicit cut", "Room.open_sessions", "work-day", "unresolved"):
+        assert current in text
+    assert "frozen pages that have waited out their window" not in text
+    overview = "\n".join(_load_help_strings(entry_id="ab-how"))
+    assert "stayed untouched through two work days" not in overview
+    assert "config/archive.toml" in overview
+
+
+def test_archive_work_day_help_preserves_policy_without_claiming_a_journal_planner():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-window"))
+    for obsolete in ("Counted at each plan", "top 20 ripe roots", "`work_days`, `waited`"):
+        assert obsolete not in text
+    for current in ("policy intent", "not implemented", "frozen_report",
+                    "no write-journal", "release", "unresolved"):
+        assert current in text
+
+
+def test_archive_export_help_names_current_verified_files_and_retry_ownership():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-export") +
+                     _load_help_strings(entry_id="ab-y-delete"))
+    for obsolete in ("export_pending", "a repeat cut gets a dated name",
+                     "fewer nodes than the cut recorded is thrown away", "after the one cache refresh"):
+        assert obsolete not in text
+    for current in ("export_cut_dock", "-retry-N", "verified export kept",
+                    "archive_delete", "node_count", "role:primary"):
+        assert current in text
+
+
+def test_carry_forward_help_names_room_selection_and_explicit_retry_handles():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-carry"))
+    for obsolete in ("--forward", "Planner", "keep_targets", "window_problem",
+                     "last 24 hours", "Never within an hour", "keep_writable",
+                     "Residue and the Board", "finished programs that only await a seal"):
+        assert obsolete not in text
+    for current in ("Room", "--from BLOCK --to DOCK", "--container DOCK --handles PAGE",
+                    "--handles-none", "role:primary", "sealed and unkept",
+                    "not a pure status read", "missing"):
+        assert current in text
+
+
+def test_archive_notice_help_uses_one_daily_mail_receipt_and_status_facts():
+    text = "\n".join(_load_help_strings(entry_id="ab-m-archive"))
+    for obsolete in ("archive_schedule", "clean run sends nothing", "only once the program is large",
+                     "in its next batch", "status` still lists the holds"):
+        assert obsolete not in text
+    for current in ("role:inbox", "Mail", "every applied run", "archive_daily --status",
+                    "not proof", "current cast"):
+        assert current in text
+    assert '"I want the Manager empowered every time it learns a program failed to archive.' in text
+
+
+def test_archive_freeze_help_does_not_invent_an_automated_sweep_or_backfill():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-who"))
+    for obsolete in ("freeze sweep", "oc_freeze_sweep", "backfill freezes", "daily archive's own run tells it"):
+        assert obsolete not in text
+    for current in ("accepting owner", "actual evidence", "does not freeze", "no automatic"):
+        assert current in text
+    workflowy = "\n".join(_load_help_strings(entry_id="ab-workflowy"))
+    assert "archive_schedule" not in workflowy.split("Your windows", 1)[0].split("The frozen state", 1)[0]
+
+
+def test_archive_release_help_does_not_treat_a_record_as_grace_enforcement():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-release"))
+    assert "release_state" not in text
+    for current in ("record is not", "grace selection remains unresolved", "policy intent"):
+        assert current in text
+
+
+def test_archive_glossary_names_current_owners_without_retired_commands():
+    text = "\n".join(_load_help_strings(entry_id="glossary"))
+    # Other glossary groups are separately assigned; this assertion is bounded to archive tooling.
+    for obsolete in ("oc.sh archive_schedule", "oc.sh freeze_sweep",
+                     "seals the quick programs that are done and quiet"):
+        assert obsolete not in text
+    for current in ("archive_daily --status", "work-day selection remains unresolved",
+                    "explicit carry handles", "accepting owner"):
+        assert current in text

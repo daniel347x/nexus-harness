@@ -143,3 +143,65 @@ def test_manager_prompt_helper_examples_include_the_actual_socket():
     agy = (root / "agy_manager_runtime.md").read_text(encoding="utf-8")
     assert 'oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait' in claude
     assert 'oc.sh seat quick --agent AGENT --socket "[ap:JOB]"' in agy
+
+
+def test_archive_cut_reference_requires_explicit_pages_and_one_destination():
+    import oc_archive_cut
+
+    text = _section("Archive cut at a wave boundary")
+    for obsolete in ("[--list]", "--snapshot ", "--read-route", "--scry-dir",
+                     "--keep-scry", "--inventory-out", "--plan-out", "OC_ARCHIVE_"):
+        assert obsolete not in text
+    for current in ('--pages "[ap:PAGE]" --target "[ap:DOCK]"',
+                    '--create-target --parent "[ap:PARENT]"',
+                    'archive_cut target "[ap:PROG]" "[ap:DOCK]"',
+                    'archive_cut export "[ap:DOCK]"',
+                    "--attest-snapshot", "--attest-dock", "--attest-apply",
+                    "does not select pages automatically", "after` and `before` are null"):
+        assert current in text
+    parsed = oc_archive_cut._build_main_parser().parse_args(
+        ["[ap:PROG]", "--pages", "[ap:PAGE]", "--target", "[ap:DOCK]"]
+    )
+    assert parsed.pages == ["[ap:PAGE]"]
+    assert parsed.target == "[ap:DOCK]"
+
+
+def test_frozen_reference_does_not_claim_a_sweep_or_computed_ripeness():
+    text = _section("The frozen state: freeze, unfreeze, frozen, pin, unpin, release")
+    for obsolete in ("What the sweep reads", "**S1**", "**S5**", "--by Dan", "--via app:",
+                     "ripe vs waiting", "work-day evidence", "before calling the daemon"):
+        assert obsolete not in text
+    for current in ("Room.program", "node.freeze.status", "no computed ripeness",
+                    "does not enforce the work-day window or release grace",
+                    "work-based cancellation", "not proved by recording a release"):
+        assert current in text
+
+
+def test_daily_archive_reference_names_attested_owner_and_fact_only_status():
+    text = _section("Archive daily")
+    status = text.split("**Is archiving working?**", 1)[1]
+    for obsolete in ("--program", "--export-only", "--sealed-only", "--min-mib", "--limit N",
+                     "quick seals", "daily/schedule/holds.json", "oc_steer.ARCHIVE_CAP"):
+        assert obsolete not in text
+    for current in ("job:oc-archive-daily", "Room.archive_target",
+                    "archive_sealed_after_days", "does not seal open quick programs",
+                    "work-day and release-grace eligibility",
+                    "one Mail notice to `role:inbox`", "not a per-program preview"):
+        assert current in text
+    assert "systemd facts only" in status
+    assert "not the newest report" in status
+    assert "no healthy-versus-failed exit verdict" in status
+
+
+def test_carry_reference_uses_room_inventory_and_explicit_retry_identity():
+    text = " ".join(_section("Carry forward: archive old Manager Sessions").split())
+    for obsolete in ("--forward", "last 24 hours", "cut lock", "keep_writable.nodes",
+                     "can be sealed from the Manager App afterwards"):
+        assert obsolete not in text
+    for current in ("Room.programs", "Room.marks", "lifecycle is `open`",
+                    '--from "[ap:OLD]" --to "[ap:CURRENT]"',
+                    '--container "[ap:BOX]" --handles "[ap:CARRIED]"',
+                    '--container "[ap:BOX]" --handles-none',
+                    "sealed and unkept", "does not read Residue or Board",
+                    "keeps the verified file"):
+        assert current in text

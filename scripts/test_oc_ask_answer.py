@@ -643,8 +643,11 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(t
         store.close()
 
 
-def test_ask_g7_not_known_fill_or_profile_sends_and_says_so(tmp_path: Path) -> None:
+def test_ask_g7_not_known_fill_or_profile_sends_and_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """WO 17 / F15: when fill or exact profile is not known, oc_ask sends anyway and prints what was not known."""
+    import oc_client
+
+    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda _sid, *, n=20, type=None: [])
     store = _open_store(tmp_path)
     try:
         asker_env = _seed_session(store, "ses_g7_nk_asker")
@@ -671,7 +674,7 @@ def test_ask_g7_not_known_fill_or_profile_sends_and_says_so(tmp_path: Path) -> N
             out=lines_fill.append,
         )
         assert rc1 == 0
-        assert any("not known" in line and "context_tokens" in line for line in lines_fill)
+        assert any("not known" in line and ("no completed assistant message" in line or "live_context" in line) for line in lines_fill)
         assert Room.over(store).message_by_key("ask:ses_g7_nk_asker:nk-fill")["ok"] is True
 
         lines_prof: list[str] = []

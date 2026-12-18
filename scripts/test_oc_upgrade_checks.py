@@ -338,6 +338,157 @@ def test_schema_mutation_fails_its_group(tmp_path, uid, mutate):
     assert "protocol/openapi.json" in output
 
 
+def test_worktree_imports_resolve_from_this_checkout():
+    """Prove the test runner exercises this worktree's scripts/, not a published snapshot."""
+    assert Path(oc_upgrade_checks.__file__).resolve() == CHECKER.resolve()
+    assert CHECKER.resolve().parent == (REPO / "scripts").resolve()
+
+
+def _drop_message_type_param(doc):
+    params = doc["paths"]["/api/session/{sessionID}/message"]["get"]["parameters"]
+    doc["paths"]["/api/session/{sessionID}/message"]["get"]["parameters"] = [
+        p for p in params if p.get("name") != "type"
+    ]
+
+
+def _drop_message_type_idle(doc):
+    for p in doc["paths"]["/api/session/{sessionID}/message"]["get"]["parameters"]:
+        if p.get("name") == "type":
+            p["schema"]["anyOf"][0]["enum"].remove("idle")
+
+
+def _drop_message_type_assistant(doc):
+    for p in doc["paths"]["/api/session/{sessionID}/message"]["get"]["parameters"]:
+        if p.get("name") == "type":
+            p["schema"]["anyOf"][0]["enum"].remove("assistant")
+
+
+def _require_message_type_param(doc):
+    for p in doc["paths"]["/api/session/{sessionID}/message"]["get"]["parameters"]:
+        if p.get("name") == "type":
+            p["required"] = True
+
+
+def _drop_assistant_model(doc):
+    del doc["components"]["schemas"]["Session.Message.Assistant"]["properties"]["model"]
+    doc["components"]["schemas"]["Session.Message.Assistant"]["required"].remove("model")
+
+
+def _unrequire_assistant_model(doc):
+    doc["components"]["schemas"]["Session.Message.Assistant"]["required"].remove("model")
+
+
+def _drop_assistant_finish_error(doc):
+    doc["components"]["schemas"]["Session.Message.Assistant"]["properties"]["finish"]["enum"].remove("error")
+
+
+def _drop_assistant_error(doc):
+    del doc["components"]["schemas"]["Session.Message.Assistant"]["properties"]["error"]
+
+
+def _drop_structured_error_retry_after(doc):
+    del doc["components"]["schemas"]["Session.StructuredError"]["properties"]["retryAfterMs"]
+
+
+def _structured_error_status_string(doc):
+    doc["components"]["schemas"]["Session.StructuredError"]["properties"]["status"]["type"] = "string"
+
+
+def _drop_idle_outcome_failed(doc):
+    doc["components"]["schemas"]["Session.Message.Idle"]["properties"]["outcome"]["enum"].remove("failed")
+
+
+def _drop_idle_error(doc):
+    del doc["components"]["schemas"]["Session.Message.Idle"]["properties"]["error"]
+
+
+def _drop_get_api_model(doc):
+    del doc["paths"]["/api/model"]
+
+
+def _drop_model_info_limit_context(doc):
+    del doc["components"]["schemas"]["Model.Info"]["properties"]["limit"]["properties"]["context"]
+    doc["components"]["schemas"]["Model.Info"]["properties"]["limit"]["required"].remove("context")
+
+
+def _unrequire_model_info_limit_context(doc):
+    doc["components"]["schemas"]["Model.Info"]["properties"]["limit"]["required"].remove("context")
+
+
+def _drop_model_info_limit_input(doc):
+    del doc["components"]["schemas"]["Model.Info"]["properties"]["limit"]["properties"]["input"]
+
+
+def _model_info_limit_input_string(doc):
+    doc["components"]["schemas"]["Model.Info"]["properties"]["limit"]["properties"]["input"]["type"] = "string"
+
+
+def _model_info_provider_id_numeric(doc):
+    doc["components"]["schemas"]["Provider.ID"]["type"] = "number"
+
+
+@pytest.mark.parametrize(("uid", "mutate"), [
+    ("UP-04", _drop_message_type_param),
+    ("UP-04", _drop_message_type_idle),
+    ("UP-04", _drop_message_type_assistant),
+    ("UP-04", _require_message_type_param),
+    ("UP-13", _drop_assistant_model),
+    ("UP-13", _unrequire_assistant_model),
+    ("UP-13", _drop_assistant_finish_error),
+    ("UP-13", _drop_assistant_error),
+    ("UP-13", _drop_structured_error_retry_after),
+    ("UP-13", _structured_error_status_string),
+    ("UP-13", _drop_idle_outcome_failed),
+    ("UP-13", _drop_idle_error),
+    ("UP-13", _drop_get_api_model),
+    ("UP-13", _drop_model_info_limit_context),
+    ("UP-13", _unrequire_model_info_limit_context),
+    ("UP-13", _drop_model_info_limit_input),
+    ("UP-13", _model_info_limit_input_string),
+    ("UP-13", _model_info_provider_id_numeric),
+])
+def test_split_a_live_context_schema_mutation_fails_its_group(tmp_path, uid, mutate):
+    """Split A: every native live-context and turn-outcome OpenAPI pin must fail its group when mutated."""
+    output = run_checker(mutated_schema(tmp_path, mutate)).stdout
+    assert row_marks(output)[uid] == "❌", output
+    assert "protocol/openapi.json" in output
+
+
+def test_split_a_reference_resolution_survives_error_and_model_renames(tmp_path):
+    """Split A schema checks follow $ref targets rather than hardcoding component names."""
+    def rename(doc):
+        schemas = doc["components"]["schemas"]
+        schemas["Session.ErrorPayload"] = schemas.pop("Session.StructuredError")
+        schemas["Catalog.ModelEntry"] = schemas.pop("Model.Info")
+        schemas["Catalog.ProviderID"] = schemas.pop("Provider.ID")
+        rewritten = (
+            json.dumps(doc)
+            .replace("#/components/schemas/Session.StructuredError", "#/components/schemas/Session.ErrorPayload")
+            .replace("#/components/schemas/Model.Info", "#/components/schemas/Catalog.ModelEntry")
+            .replace("#/components/schemas/Provider.ID", "#/components/schemas/Catalog.ProviderID")
+        )
+        doc.clear()
+        doc.update(json.loads(rewritten))
+
+    output = run_checker(mutated_schema(tmp_path, rename)).stdout
+    assert failure_count(output) == 0, output
+
+
+def test_split_a_client_recent_messages_and_models_transport(monkeypatch):
+    """Inert oc_client transport check for Split A's bounded type-filtered messages and GET /api/model calls."""
+    import oc_client
+
+    calls = _recording_client(monkeypatch)
+    assert oc_client.oc_recent_messages("ses_x", n=10, type="assistant") == [{"id": "msg_a", "type": "assistant"}]
+    assert calls[0][0] == "GET" and calls[0][1].startswith("/api/session/ses_x/message?")
+    assert "order=desc" in calls[0][1] and "type=assistant" in calls[0][1] and "limit=10" in calls[0][1]
+    assert oc_client.oc_recent_messages("ses_x", n=1, type="idle") == [{"id": "msg_a", "type": "assistant"}]
+    assert "order=desc" in calls[1][1] and "type=idle" in calls[1][1] and "limit=1" in calls[1][1]
+    models = oc_client.oc_models()
+    assert models == [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500000, "output": 65536}}]
+    assert calls[2] == ("GET", "/api/model", None)
+
+
 def test_reference_resolution_survives_a_component_rename(tmp_path):
     """The public schema may move/rename; refs must be resolved, not matched by name."""
     def rename(doc):
@@ -1448,6 +1599,8 @@ def _recording_client(monkeypatch):
             return 200, {"data": [{"id": "msg_a", "type": "assistant"}], "cursor": {"next": None}}
         if method == "POST" and path.endswith("/prompt"):
             return 200, {"data": {"id": "msg_1", "payload": {"text": "hello"}, "delivery": "queue"}}
+        if method == "GET" and path == "/api/model":
+            return 200, {"data": [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500000, "output": 65536}}]}
         if method == "GET":
             return 200, {"data": {"id": path.rsplit("/", 1)[-1]}}
         return 204, None
