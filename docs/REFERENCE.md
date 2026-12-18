@@ -287,32 +287,39 @@ A start can record the codebook row the session fills (`sessions.row` in `engine
 before anything starts. `oc.sh room` (`Room.session`) reads the stored row and role across OpenCode, Claude and
 Antigravity.
 
-## The line a seat serves (`--line`)
+## Program and socket attribution
 
-A start with a socket records the line its work is on through `--line-file F` (or `--line` for a short line) on
-`oc_seat quick | dispatch | fork --base` and `resume`; `oc.sh room` reads the stored session facts. A Manager's fork,
-a Conductor and its forks have no socket and carry no line.
+A worker start names its actual program and socket. An optional codebook row classifies the work;
+`oc.sh room session SID --json` reads those recorded facts. A follow-up message does not reassign
+the recorded socket. The current seat CLI offers no per-seat work-line writer; a separate work-line
+feature must not be inferred from the program, row or prose in an instruction.
 
 ## Read once, independent seat jobs
 
-Use a real tool-reading pre-pass on the model that will do the jobs (OpenCode `ses_…` or native Claude `cc-…`):
+Use an ordinary lead seat whose socket assigns the reading and its result home. Choose the actual registered
+agent for that work; the reading role is an instruction, not a special parser mode:
 
 ```bash
-bash scripts/oc_seat.sh dispatch --agent sol61-xhigh --lead --pre-pass \
-  --model openai/gpt-6.1-sol-fast#xhigh --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
+bash scripts/oc.sh seat dispatch --agent AGENT --lead \
+  --socket '[ap:READING]' --program '[ap:PROG]' --no-wait
 bash scripts/oc.sh ring --on M-‹m1_id›
 bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB1]' --no-wait
 bash scripts/oc_seat.sh fork --base RETURNED_BASE_ID --socket '[ap:JOB2]' --variant high --no-wait
-bash scripts/oc_seat.sh resume RETURNED_BASE_ID --extend --socket '[ap:MORE_READING]' --no-wait
+# F is an actual authorized reading amendment, with its result home
+bash scripts/oc.sh steer --sid BASE_ID --writes --file F
+# ring on that send's actual M number before using the extended reading
+bash scripts/oc.sh ring --on M-‹n›
 ```
 
 Copy every returned id. The reading socket assigns background reading and a stop, not author work. Fork the
 **completed base directly for each independent job**, never the previous author. Each job has its own authoritative
 socket; the inherited conversation, including settled tool results, is already-read background, not permission to
 continue the base's task or write its socket. A job's socket may still require current/additional reads.
-`--extend` deliberately adds reading to the **same base**, preserving its original socket. Wait for that extension
-before another fork: later forks inherit it; earlier jobs do not change. Manifest-built `sb-…` snapshots/helpers
-remain a separate path. One pre-pass serves one model; a fork may change thinking level before its first prompt.
+Additional reading needs an explicit assignment and write authority. Steering sends that input but
+does not reassign the recorded socket. There is no pre-pass-specific extension act or extension receipt
+that enforces a reading-only role. Verify the actual input's completion before another fork: later forks
+inherit completed reading; earlier jobs do not change. A new reading seat is another explicit choice.
+Manifest-built `sb-…` snapshots/helpers remain a separate path. A fork may change thinking level before its first prompt.
 
 Native Claude forks keep their base's login and monthly/annual credential route through the existing
 parent-affinity rule, not the allocator's new-work default. Fresh work keeps that default. After a warm host
@@ -350,11 +357,17 @@ changes need no service restart; installed plugin/config changes still use the e
   `--variant` (else the agent file's `#variant`) on the base; every fork copies it and `resume` keeps it
   (`fork --variant` / `resume --variant` switch it on that one session, which may miss the cache). Dispatched workers
   run at their agent file's level unless `dispatch --variant`.
-- **Follow-ups (`resume`):** `resume SID --socket "[ap:S]"` sends a follow-up to an idle seat in the same session,
-  naming `[ap:BQP053]` and the socket. Context is checked first (`--check-only` checks fit; fork a fresh seat past
-  target). In-place Claude model switches are retired; use a fresh seat or fork for a different model, while `--variant`
-  selects effort for a new generation (a live in-generation `apply_effort` does not rewrite `sessions.effort`, core
-  amendment D-3).
+- **Follow-up input:** write the authorized instruction in F and send it with
+  `oc.sh steer --sid SID --writes --file F` for a work amendment. Choose the actual kind for other messages
+  (`--rules`, `--writes` or `--asks`); a question requires its correlated answer, not a scraped turn.
+  Read `oc.sh room session SID --json` for current facts. Missing model, context, timestamp or target stays
+  not known. The worker's own `context_status` and reported capacity also inform continuation.
+  A message naming a new job note does not update the stored socket.
+- **Generation resume:** `oc.sh seat resume SID [--model MODEL] [--variant LEVEL] [--follow-up] [--json]`
+  starts the next open Claude or Neon generation with NO input. OpenCode has no generation resume.
+  `--follow-up` declares admission mode; it does not send a prompt or return a first-input M number.
+  Model and effort choices go through the actual resume owner; no default is inferred from an old example.
+  A live in-generation `apply_effort` does not rewrite `sessions.effort` (core amendment D-3).
 - **First-input idempotency & live model preflight (OpenCode):** `quick` commits session identity and M1 atomically
   through `oc_seat.dispatch_two_tx` (`record_first_input` semantics via keyed M1 in `engine.sqlite3`), so an interrupted
   start deduplicates on its key instead of repeating. On OpenCode, `/api/model` catalog reads remain fail-closed without
@@ -1140,8 +1153,10 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh sea
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row FORKLIFT.seed_launch --title 'build X'
 ```
 
-Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
-`timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
+The shell examples above are native Claude forms. OpenCode self-forks require the **`oc_self_fork` plugin tool**,
+which supplies `--before MESSAGE_ID` from the actual native message boundary. A bare shell self-fork without
+that boundary is refused; do not infer or invent it. Claude uses Bash `run_in_background: true`,
+`timeout: 3600000`. No socket, job file or copied session id: the fork's job is the conversation up to this call,
 including this turn's reading. It retains the native agent, model, supported thinking level and cache affinity;
 `--variant V` changes only the fork's level. An unsupported inherited native level resolves to the registered
 model default with one explanation line; an unsupported explicit level still refuses.
@@ -1226,7 +1241,8 @@ by the Conductors whose `launched_by` is the fork (`launched_conductors`), and p
 | still running at `--max` | the re-arm line | 2 |
 | handed over to a newer claim | — | 9 |
 
-A Manager self-fork runs through `oc.sh seat quick --fork-self [--override-context]` (Claude Code and OpenCode;
+A Manager self-fork runs through `oc.sh seat quick --fork-self --title 'Short title' [--override-context]`
+(Claude Code and OpenCode, with the OpenCode boundary supplied by the plugin tool as above;
 Dan's protections — Claude seat cap 50, D5 quota admission, and Manager fork limit 12 — are read
 from `scripts/.oc_config.json` at the start act). Completion wakes travel through Mail rings (`oc.sh ring`) delivered
 by the one engine loop rather than caller-held waiting shells. The older `--fork-from ses_… --socket "[ap:JOB]"` route
