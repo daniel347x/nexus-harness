@@ -923,6 +923,12 @@ def _extract_opencode_session_id(created: Any, *, op: str) -> str:
     return new_id
 
 
+def _opencode_native_parent(parent: Any) -> str | None:
+    """OpenCode's native `parentID` can only name another OpenCode session (it refuses anything not `ses…`);
+    a Claude (cc-) or Neon (agy-) parent is not passed and stays the engine row's `parent`, the one lineage fact."""
+    return parent if isinstance(parent, str) and parent.startswith("ses") else None
+
+
 def _slug_meter_reason(reason: Any) -> str:
     """Normalize a pool-meter failure reason into a deterministic ASCII key segment."""
     slug = re.sub(r"[^a-z0-9._-]+", "-", str(reason or "").strip().lower()).strip("-")
@@ -1682,9 +1688,7 @@ def _start_engine_session(
                 if variant:
                     model_dict["variant"] = variant
             try:
-                # The engine row's `parent` is the one lineage fact; OpenCode's native parentID can only
-                # name another OpenCode session, so a Claude (cc-) or Neon (agy-) parent is not passed.
-                native_parent = parent if role != "manager_sub" and isinstance(parent, str) and parent.startswith("ses") else None
+                native_parent = _opencode_native_parent(parent) if role != "manager_sub" else None
                 created = oc_client.oc_create_session(
                     title=title or socket or role,
                     agent=agent,

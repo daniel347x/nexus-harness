@@ -318,7 +318,7 @@ def _start_conductor_no_input(
                 title=title,
                 agent=CONDUCTOR_AGENT,
                 model=model_ref,
-                parent=parent,
+                parent=oc_seat._opencode_native_parent(parent),
             )
         except Exception as exc:  # noqa: BLE001
             raise oc_backend.SeatError(

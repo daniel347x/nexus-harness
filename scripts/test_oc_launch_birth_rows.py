@@ -697,3 +697,28 @@ def test_birth_write_modules_registry_and_queue_composition(monkeypatch):
     with pytest.raises(StateRefused) as exc_bad:
         birth_write_modules(queue=True)
     assert exc_bad.value.code == "invalid_store_composition"
+
+
+def test_opencode_conductor_start_from_a_claude_or_neon_caller(monkeypatch):
+    """An OpenCode Conductor started by a Claude (cc-) or Neon (agy-) caller: OpenCode's native parentID names only
+    `ses…` sessions (it answers 400 otherwise), so the start passes no native parent; a `ses…` caller still is."""
+    seen: list[Any] = []
+
+    def opencode_like_create(**kw):
+        seen.append(kw.get("parent"))
+        parent = kw.get("parent")
+        if parent is not None and not str(parent).startswith("ses"):
+            return (400, {"_tag": "InvalidRequestError",
+                          "message": 'Expected a string starting with "ses"\n  at ["parentID"]', "kind": "Payload"})
+        return (200, {"id": f"ses_cond_{len(seen)}"})
+
+    monkeypatch.setattr(oc_client, "oc_create_session", opencode_like_create)
+    for caller, expect_parent in (("cc-6be74cb3-a286-40c4-9869-1d7366bfe0c7", None),
+                                  ("agy-bb6d42ec-7a9a-470b-b88c-44f2f526194f", None),
+                                  ("ses_mgr", "ses_mgr")):
+        sid, reply = oc_launch._start_conductor_no_input(
+            engine="opencode", choice={}, canonical_model="openai/gpt-6.1-sol", variant="xhigh",
+            program="[ap:BRTH09]", title="[ap:BRTH09]-001 · t", parent=caller, target=None, excluded_families=[],
+        )
+        assert sid.startswith("ses_cond_") and reply is None
+        assert seen[-1] == expect_parent
