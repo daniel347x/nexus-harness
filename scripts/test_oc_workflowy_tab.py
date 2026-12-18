@@ -1,7 +1,10 @@
 """Workflowy recovery tests use invented Chrome files and a fake broker; never launch a browser."""
 import asyncio
 import base64
+import errno
+import inspect
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -335,7 +338,7 @@ def test_main_success_prints_one_line(monkeypatch, capsys):
     assert len(output.out.splitlines()) == 1 and not output.err
 
 
-def test_open_tab_resolves_canonical_powershell_and_interop_under_systemd_path(monkeypatch):
+def test_open_tab_resolves_canonical_powershell_and_omits_wsl_interop_under_systemd_path(monkeypatch):
     canonical_ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
     chrome = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
     monkeypatch.setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin")
@@ -352,5 +355,92 @@ def test_open_tab_resolves_canonical_powershell_and_interop_under_systemd_path(m
     assert argv[:4] == [canonical_ps, "-NoProfile", "-NonInteractive", "-EncodedCommand"]
     assert kwargs.get("stdin") is subprocess.DEVNULL
     assert kwargs.get("check") is True and "timeout" not in kwargs
-    if Path("/run/WSL").is_dir() and any(Path("/run/WSL").glob("*_interop")):
-        assert kwargs.get("env", {}).get("WSL_INTEROP")
+    assert "WSL_INTEROP" not in kwargs["env"]
+
+
+def test_open_tab_strips_hostile_ambient_interop_never_scans_run_wsl_and_fails_closed(monkeypatch, tmp_path):
+    """Revision 2: remove _resolve_wsl_interop, strip hostile ambient WSL_INTEROP, never glob /run/WSL, fail closed."""
+    assert not hasattr(tab, "_resolve_wsl_interop")
+    src = inspect.getsource(tab)
+    assert "_resolve_wsl_interop" not in src
+    assert "*_interop" not in src
+    assert "/run/WSL" not in src
+
+    canonical_ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    chrome = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
+    test_profile = tab.Profile(
+        Path("/mnt/c/Users/test user/AppData/Local/Google/Chrome/User Data"),
+        "Profile 2",
+        "Personal",
+        "personal@example.net",
+    )
+    real_is_file = Path.is_file
+    monkeypatch.setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin")
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda p: True if str(p) in {chrome, canonical_ps} else real_is_file(p),
+    )
+
+    calls = []
+    monkeypatch.setattr(tab.subprocess, "run", lambda argv, **kwargs: calls.append((list(argv), dict(kwargs))))
+
+    # 1. Hostile ambient WSL_INTEROP: stripped from child env; os.environ stays unmutated.
+    hostile = tmp_path / "hostile_interop"
+    hostile.write_text("", encoding="utf-8")
+    monkeypatch.setenv("WSL_INTEROP", str(hostile))
+    tab.open_tab(test_profile)
+    assert len(calls) == 1
+    assert "WSL_INTEROP" not in calls[-1][1]["env"]
+    assert os.environ["WSL_INTEROP"] == str(hostile)
+
+    # 2. Absence of canonical owner (/run/WSL/1_interop absent) with foreign socket present: zero glob, zero injection.
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+    real_is_dir = Path.is_dir
+    real_exists = Path.exists
+    real_glob = Path.glob
+    glob_calls = []
+
+    def _spy_glob(p, pattern):
+        glob_calls.append((str(p), pattern))
+        if str(p) == "/run/WSL":
+            return [Path("/run/WSL/999_interop")]
+        return real_glob(p, pattern)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "is_dir", lambda p: True if str(p) == "/run/WSL" else real_is_dir(p))
+        mp.setattr(
+            Path,
+            "exists",
+            lambda p: (
+                False
+                if str(p) == "/run/WSL/1_interop"
+                else (True if str(p) == "/run/WSL/999_interop" else real_exists(p))
+            ),
+        )
+        mp.setattr(Path, "glob", _spy_glob)
+        tab.open_tab(test_profile)
+    assert glob_calls == []
+    assert "WSL_INTEROP" not in calls[-1][1]["env"]
+
+    # 3. Honest fail-closed propagation on interop unavailability: open_tab -> RuntimeError, replace_tab -> LaunchFailed.
+    monkeypatch.setattr(tab, "chrome_roots", lambda: [test_profile.root])
+    monkeypatch.setattr(tab, "resolve_profile", lambda _roots: test_profile)
+    for exc in (
+        subprocess.CalledProcessError(
+            1,
+            [canonical_ps],
+            output="",
+            stderr="UtilConnectUnix: /run/WSL/1_interop: No such file or directory",
+        ),
+        OSError(errno.ENOEXEC, "Exec format error"),
+    ):
+        def _raise_interop(_argv, _exc=exc, **_kwargs):
+            raise _exc
+
+        monkeypatch.setattr(tab.subprocess, "run", _raise_interop)
+        with pytest.raises(RuntimeError, match="dispatcher failed, outcome unknown; no retry"):
+            tab.open_tab(test_profile)
+        with pytest.raises(tab.LaunchFailed, match="dispatcher failed, outcome unknown; no retry") as raised:
+            asyncio.run(tab.replace_tab(Broker(status(), status())))
+        assert raised.value.profile == test_profile

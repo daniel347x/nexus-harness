@@ -6,6 +6,7 @@ Fakes only the Windows subprocess and NEXUS broker edges; zero Chrome launches, 
 """
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
@@ -87,11 +88,15 @@ def test_windows_watch_config_loads_and_source_has_zero_sleep_timeout_or_file_ag
     assert cfg["nexus"] == {"check_ping": True, "check_broker": True}
     assert [t["name"] for t in cfg["scheduled_tasks"]] == ["oc-tripwire-e", "wsl-backup-watchdog"]
 
+    assert not hasattr(windows_duties, "_resolve_wsl_interop")
     src = inspect.getsource(windows_duties)
     assert "sleep(" not in src
     assert "timeout=" not in src
     assert "st_mtime" not in src
     assert "/mnt/e" not in src
+    assert "_resolve_wsl_interop" not in src
+    assert "*_interop" not in src
+    assert "/run/WSL" not in src
 
 
 # ---------------------------------------------------------------------------------------------- Duty 1: access-heal
@@ -522,8 +527,10 @@ def test_default_run_windows_resolves_canonical_wsl_binaries_under_systemd_path(
     assert len(calls) == 2
     assert calls[0][0][0] == canonical_ps
     assert calls[0][1].get("stdin") is subprocess.DEVNULL
+    assert "WSL_INTEROP" not in calls[0][1]["env"]
     assert calls[1][0][0] == canonical_ts
     assert calls[1][1].get("stdin") is subprocess.DEVNULL
+    assert "WSL_INTEROP" not in calls[1][1]["env"]
 
     # When PATH already provides the binary, honour PATH over the canonical fallback.
     bin_dir = tmp_path / "bin"
@@ -555,3 +562,223 @@ def test_default_run_windows_resolves_canonical_wsl_binaries_under_systemd_path(
     assert res_missing["ok"] is False
     assert res_missing["returncode"] is None
     assert "FileNotFoundError" in str(res_missing["error"])
+
+
+def test_default_run_windows_strips_hostile_ambient_interop_never_scans_run_wsl_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Revision 2: strip hostile ambient WSL_INTEROP without mutating caller env, never glob /run/WSL, and fail closed."""
+    systemd_env = {
+        "HOME": "/home/test",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin",
+    }
+    canonical_ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    canonical_ts = "/mnt/c/Program Files/Tailscale/tailscale.exe"
+    real_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda p: True if str(p) in {canonical_ps, canonical_ts} else real_is_file(p),
+    )
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_ok(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, 0, stdout="Running\n", stderr="")
+
+    monkeypatch.setattr(windows_duties.subprocess, "run", _fake_ok)
+
+    # 1. Hostile ambient WSL_INTEROP: stripped from child env copy; caller dict and os.environ stay unmutated.
+    hostile = tmp_path / "hostile_interop"
+    hostile.write_text("", encoding="utf-8")
+    explicit_env = {**systemd_env, "WSL_INTEROP": str(hostile)}
+    res_explicit = windows_duties._default_run_windows(
+        [windows_duties.WINDOWS_POWERSHELL, "-Command", "ok"],
+        env=explicit_env,
+    )
+    assert res_explicit["ok"] is True
+    assert "WSL_INTEROP" not in calls[-1][1]["env"]
+    assert explicit_env["WSL_INTEROP"] == str(hostile)
+
+    monkeypatch.setenv("WSL_INTEROP", str(hostile))
+    res_ambient = windows_duties._default_run_windows(
+        [windows_duties.WINDOWS_POWERSHELL, "-Command", "ok"],
+        env=None,
+    )
+    assert res_ambient["ok"] is True
+    assert "WSL_INTEROP" not in calls[-1][1]["env"]
+    assert os.environ["WSL_INTEROP"] == str(hostile)
+
+    # 2. Absence of canonical owner (/run/WSL/1_interop absent) with foreign sockets present: zero glob, zero injection.
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+    real_is_dir = Path.is_dir
+    real_exists = Path.exists
+    real_glob = Path.glob
+    glob_calls: list[tuple[str, str]] = []
+
+    def _spy_glob(p: Path, pattern: str) -> Any:
+        glob_calls.append((str(p), pattern))
+        if str(p) == "/run/WSL":
+            return [Path("/run/WSL/999_interop"), Path("/run/WSL/2123_interop")]
+        return real_glob(p, pattern)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "is_dir", lambda p: True if str(p) == "/run/WSL" else real_is_dir(p))
+        mp.setattr(
+            Path,
+            "exists",
+            lambda p: (
+                False
+                if str(p) == "/run/WSL/1_interop"
+                else (True if str(p) in {"/run/WSL/999_interop", "/run/WSL/2123_interop"} else real_exists(p))
+            ),
+        )
+        mp.setattr(Path, "glob", _spy_glob)
+        res_no_owner = windows_duties._default_run_windows(
+            [windows_duties.TAILSCALE_EXE, "serve", "status", "--json"],
+            env=systemd_env,
+        )
+    assert res_no_owner["ok"] is True
+    assert glob_calls == []
+    assert "WSL_INTEROP" not in calls[-1][1]["env"]
+
+    # 3. Honest fail-closed propagation on interop unavailability (non-zero /init exit and OSError ENOEXEC).
+    def _fail_nonzero(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout="",
+            stderr="UtilConnectUnix: /run/WSL/1_interop: No such file or directory",
+        )
+
+    def _fail_enoexec(_argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise OSError(errno.ENOEXEC, "Exec format error")
+
+    for fake_fail, expected_rc, expected_text in (
+        (_fail_nonzero, 1, "UtilConnectUnix"),
+        (_fail_enoexec, None, "Exec format error"),
+    ):
+        monkeypatch.setattr(windows_duties.subprocess, "run", fake_fail)
+        direct = windows_duties._default_run_windows(
+            [windows_duties.WINDOWS_POWERSHELL, "-Command", "ok"],
+            env=systemd_env,
+        )
+        assert direct["ok"] is False
+        assert direct["returncode"] is expected_rc
+        assert expected_text in str(direct["error"])
+        assert len(str(direct["error"])) <= 240
+
+        heal_store = _memory_store()
+        try:
+            heal_res = oc_engine.access_heal(heal_store, clock=lambda: 7000.0)
+            assert heal_res["ok"] is True
+            assert heal_res["repairs"] == []
+            assert heal_res["results"][0]["notice_result"]["published"] is True
+            head = Room.over(heal_store).unit_notice("windows", "tailscale")["data"]
+            assert head["meaning"] == "fault"
+            assert head["reason"] == "read_unavailable"
+            assert expected_text in str(head["error_code"])
+        finally:
+            heal_store.close()
+
+        watch_store = _memory_store()
+        try:
+            watch_res = oc_engine.windows_watch(
+                watch_store,
+                read_nexus=lambda **_kw: {"ok": True, "ping_ok": True, "endpoint_count": 1},
+                clock=lambda: 7100.0,
+            )
+            assert watch_res["ok"] is True
+            by_unit = {o["unit"]: o for o in watch_res["observations"]}
+            for unit in (
+                "tailscale",
+                "tailscale-443",
+                "tailscale-8501",
+                "tailscale-8505",
+                "oc-tripwire-e",
+                "wsl-backup-watchdog",
+            ):
+                assert by_unit[unit]["action"] == "read_unavailable"
+                assert by_unit[unit]["notice_result"]["published"] is True
+                head = Room.over(watch_store).unit_notice("windows", unit)["data"]
+                assert head["meaning"] == "fault"
+                assert head["reason"] == "read_unavailable"
+                assert expected_text in str(head["error_code"])
+        finally:
+            watch_store.close()
+
+
+def test_workflowy_tab_real_replace_tab_fails_closed_on_interop_unavailable_and_suppresses_repeat_opens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revision 2: real oc_workflowy_tab.replace_tab -> open_tab fails closed to launch_failed and suppresses retries."""
+    canonical_ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    chrome = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
+    fake_profile = oc_workflowy_tab.Profile(
+        Path("/mnt/c/Users/dan/AppData/Local/Google/Chrome/User Data"),
+        "Default",
+        "Personal",
+        "dan@example.net",
+    )
+    real_is_file = Path.is_file
+    monkeypatch.setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin")
+    monkeypatch.setattr(oc_workflowy_tab, "chrome_roots", lambda: [fake_profile.root])
+    monkeypatch.setattr(oc_workflowy_tab, "resolve_profile", lambda _roots: fake_profile)
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda p: True if str(p) in {chrome, canonical_ps} else real_is_file(p),
+    )
+
+    failures = (
+        subprocess.CalledProcessError(
+            1,
+            [canonical_ps],
+            output="",
+            stderr="UtilConnectUnix: /run/WSL/1_interop: No such file or directory",
+        ),
+        OSError(errno.ENOEXEC, "Exec format error"),
+    )
+    for exc in failures:
+        store = _memory_store()
+        run_calls: list[tuple[list[str], dict[str, Any]]] = []
+        try:
+            def _raise_interop(argv: list[str], _exc: Exception = exc, **kwargs: Any) -> Any:
+                run_calls.append((list(argv), dict(kwargs)))
+                raise _exc
+
+            monkeypatch.setattr(oc_workflowy_tab.subprocess, "run", _raise_interop)
+
+            r1 = oc_engine.workflowy_tab(
+                store,
+                wf_factory=lambda: _FakeBroker(
+                    _broker_reply(endpoints=0),
+                    _broker_reply(endpoints=0),
+                    _broker_reply(endpoints=0),
+                ),
+                clock=lambda: 8000.0,
+            )
+            assert len(run_calls) == 1
+            assert "WSL_INTEROP" not in run_calls[0][1]["env"]
+            assert r1["action"] == "launch_failed"
+            assert r1["launched"] is False
+            assert r1["notice_result"]["published"] is True
+            head = Room.over(store).unit_notice("windows", "workflowy-tab")["data"]
+            assert head["meaning"] == "fault"
+            assert head["reason"] == "infrastructure_failed"
+            assert json.loads(head["native_facts_json"])["attempt_state"] == "launch_failed"
+
+            r2 = oc_engine.workflowy_tab(
+                store,
+                wf_factory=lambda: _FakeBroker(_broker_reply(endpoints=0)),
+                clock=lambda: 8300.0,
+            )
+            assert r2["action"] == "suppressed"
+            assert r2["launched"] is False
+            assert r2["notice_result"]["published"] is False
+            assert r2["notice_result"]["action"] == "unchanged_fault"
+            assert len(run_calls) == 1
+        finally:
+            store.close()

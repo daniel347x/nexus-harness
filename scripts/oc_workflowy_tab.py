@@ -123,25 +123,6 @@ def windows_path(path: Path) -> str:
     return match[1].upper() + ":\\" + match[2].replace("/", "\\")
 
 
-def _resolve_wsl_interop(env=None, *, run_wsl_dir: Path = Path("/run/WSL")) -> str | None:
-    if os.name == "nt":
-        return None
-    eff = os.environ if env is None else env
-    current = (eff.get("WSL_INTEROP") or "").strip()
-    if current and Path(current).exists():
-        return current
-    try:
-        if not run_wsl_dir.is_dir():
-            return None
-        preferred = run_wsl_dir / "1_interop"
-        if preferred.exists():
-            return str(preferred)
-        candidates = sorted(p for p in run_wsl_dir.glob("*_interop") if p.exists())
-        return str(candidates[0]) if candidates else None
-    except OSError:
-        return None
-
-
 def _resolve_powershell(env=None) -> str:
     if os.name == "nt":
         return "powershell.exe"
@@ -174,9 +155,8 @@ def open_tab(profile: Profile, url: str = WORKFLOWY_URL) -> None:
                + " -ArgumentList " + quote(subprocess.list2cmdline(args)))
     encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
     call_env = dict(os.environ)
-    interop = _resolve_wsl_interop(call_env)
-    if interop is not None:
-        call_env["WSL_INTEROP"] = interop
+    if os.name != "nt":
+        call_env.pop("WSL_INTEROP", None)
     powershell = _resolve_powershell(call_env)
     try:
         subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
@@ -238,7 +218,7 @@ class LaunchFailed(RuntimeError):
 #   id=oc-workflowy-tab@replace_tab,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The one bounded tab attempt recover and oc-workflowy-tab.service (engine.windows_duties.workflowy_tab) share: read the broker; resolve the one enabled personal NEXUS profile; read it again so a returning tab wins; then exactly one open_tab at url (resolving canonical WSL powershell.exe and WSL_INTEROP when run under systemd). present decides what counts (recover any endpoint, workflowy_tab the workspace seam). Returns present, returned or opened with the profile and the open browser connections; never waits for registration. A broker or profile failure raises before any launch; a failed launch raises LaunchFailed. Never closes or changes a tab.,
+#   comment=The one bounded tab attempt recover and oc-workflowy-tab.service (engine.windows_duties.workflowy_tab) share: read the broker; resolve the one enabled personal NEXUS profile; read it again so a returning tab wins; then exactly one open_tab at url (resolving canonical WSL powershell.exe and omitting WSL_INTEROP so kernel binfmt_misc /init uses OS-owned interop directly). present decides what counts (recover any endpoint, workflowy_tab the workspace seam). Returns present, returned or opened with the profile and the open browser connections; never waits for registration. A broker or profile failure raises before any launch; a failed launch raises LaunchFailed. Never closes or changes a tab.,
 # ]
 async def replace_tab(wf, *, present=has_tabs, url: str = WORKFLOWY_URL) -> dict:
     """One attempt → {outcome: present | returned | opened, profile, connections (open browser connections before the

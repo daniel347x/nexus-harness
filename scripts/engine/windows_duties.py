@@ -117,28 +117,6 @@ def load_windows_watch_config(config_path: str | os.PathLike[str] | None = None)
     }
 
 
-def _resolve_wsl_interop(
-    env: Mapping[str, str] | None = None,
-    *,
-    run_wsl_dir: Path = Path("/run/WSL"),
-) -> str | None:
-    """Return an existing `WSL_INTEROP` socket path from env or `/run/WSL/*_interop`, else None."""
-    eff = os.environ if env is None else env
-    current = (eff.get("WSL_INTEROP") or "").strip()
-    if current and Path(current).exists():
-        return current
-    try:
-        if not run_wsl_dir.is_dir():
-            return None
-        preferred = run_wsl_dir / "1_interop"
-        if preferred.exists():
-            return str(preferred)
-        candidates = sorted(p for p in run_wsl_dir.glob("*_interop") if p.exists())
-        return str(candidates[0]) if candidates else None
-    except OSError:
-        return None
-
-
 def _resolve_windows_executable(
     exe: str,
     *,
@@ -164,9 +142,8 @@ def _default_run_windows(
 ) -> dict[str, Any]:
     """Run one Windows executable via WSL interop with ZERO internal timeout or retry loop."""
     call_env = dict(os.environ if env is None else env)
-    interop = _resolve_wsl_interop(call_env)
-    if interop is not None:
-        call_env["WSL_INTEROP"] = interop
+    if os.name != "nt":
+        call_env.pop("WSL_INTEROP", None)
     cmd = list(argv)
     if cmd:
         cmd[0] = _resolve_windows_executable(cmd[0], env=call_env)
