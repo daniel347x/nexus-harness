@@ -24,5 +24,20 @@
     "system_prompt_mode": "append",
     "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
+  },
+  "desk-run": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
+  "desk-explain": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
+  },
+  "desk-grill": {
+    "system_prompt_mode": "append",
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
+    "disable_skills": true
   }
 }

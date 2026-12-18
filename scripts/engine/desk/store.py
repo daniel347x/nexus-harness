@@ -870,7 +870,7 @@ class Desk:
     #   id=engine-desk@Desk.start_run,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, enforces declarative background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.run', one-hop parent seat/row from Room.session), and delegates Tx1+Tx2 (row='MGR_TOOL.desk', M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx; currently bypasses _validate_engine_launch_choice and _compose_system_prompt, passing system_prompt=None, prompt_source=None, and cwd=None (writing 0-byte system-prompt.txt with NULL prompt_source on Neon and triggering Claude Host.launch invalid_argument).,
+    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, enforces declarative background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.run', one-hop parent seat/row from Room.session), prepares per-engine launch inputs and composes mode='desk-run' (agy_desk_run/claude_desk_run carrying agents/memory/desk.md, or None on OpenCode) via oc_seat.prepare_launch_inputs so fresh native runs receive Desk doctrine and record published sessions.prompt_source, and delegates Tx1+Tx2 (row='MGR_TOOL.desk', M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx.,
     # ]
     def start_run(
         self,
@@ -1043,6 +1043,20 @@ class Desk:
         except BackgroundSeatError as err:
             raise StateRefused(err.code, str(err)) from None
 
+        import oc_backend
+        import oc_seat
+
+        try:
+            launch_inputs = oc_seat.prepare_launch_inputs(
+                engine,
+                mode="desk-run",
+                agent=agent,
+                model=requested_model,
+                variant=variant,
+            )
+        except oc_backend.SeatError as err:
+            raise StateRefused(err.code or "dispatch_failed", str(err)) from None
+
         eff_label = desk_label if desk_label is not None else self.allocate_desk_label(int(round(ts * 1000)))
 
         if compose_m1_fn is not None:
@@ -1065,9 +1079,6 @@ class Desk:
                 lines.append(line)
             body_arg = "\n".join(lines)
 
-        import oc_backend
-        import oc_seat
-
         try:
             disp = oc_seat.dispatch_two_tx(
                 store=self.store,
@@ -1080,18 +1091,21 @@ class Desk:
                 m1_key=f"desk-run:{eff_run_id}",
                 delivery="steer",
                 parent=caller_id,
-                requested_model=requested_model,
+                model=launch_inputs["model"],
+                requested_model=launch_inputs["requested_model"],
                 requested_ladder=requested_ladder,
                 requested_rung=requested_rung,
-                variant=variant,
+                variant=launch_inputs["variant"],
                 title=title or f"{eff_label} {eff_run_id}",
-                agent=agent,
+                agent=launch_inputs["agent"],
                 row="MGR_TOOL.desk",
                 target=target,
                 no_wait=no_wait,
                 env=env,
                 catalog=catalog,
                 host=host,
+                cwd=launch_inputs["cwd"],
+                system_prompt=launch_inputs["system_prompt"],
                 ring_to="role:desk",
                 ring_key=f"desk-run-ring:{eff_run_id}",
                 dispatch_args={
