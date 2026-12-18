@@ -319,7 +319,7 @@ class Refusal:
 #   id=opc-delete-guard@evaluate,
 #   slice_labels=opc-delete-guard,
 #   kind=ast,
-#   comment=The policy for one recursive-delete finding, in a fixed precedence whose Refusal.code names the step: a target that cannot be resolved is refused (code=unresolved); danger_hit refuses anything that is or holds a protected location (the protected and dangerous declarations are read from config/delete-guard.json) (code=danger); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; step 4 (approved_decision) admits a literal target whose canonical path is in the caller's approved set, recording it for admission; everything else is refused by default (code=default). Step 0 (code=managed) belongs to P4 N1.5 and is reserved here so approved can never lift it. The path declarations are one stat-cached read of config/delete-guard.json; the caller's approved set alone decides step 4.,
+#   comment=Evaluates one recursive-delete finding in current precedence: unresolved targets refuse (code=unresolved); danger_hit refuses protected/dangerous roots from stat-cached config/delete-guard.json (code=danger); allowed admits temp, oc-scratch project, repo build, same-command mktemp, worktree, and ~/.cache paths; step 4 admits literal paths in the caller's approved set; everything else refuses by default (code=default). REFUSAL_CODES reserves code=managed and _load_path_declarations loads managed_home_rel, but _evaluate does not yet check managed_home_rel so History-owned paths currently fall through to code=default.,
 # ]
 def evaluate(finding, env, *, approved=None, config_path=None):
     """The first refused target of one finding, or None when every target is allowed.
@@ -351,6 +351,7 @@ def _evaluate(finding, env, approved, matched, *, config_path=None):
             paths.append((path, alt.mk))
         shown = [show(p) for p, _ in paths]
         for path, mk in paths:
+            # Current behavior: _evaluate() does not check managed_home_rel yet; History-owned paths fall through to code='default'.
             if danger_hit(path, env, config_path=config_path) and not (mk and under(path, mk)):
                 return Refusal(form, raw, shown, describe(path, env), code='danger')
             ok, _why = allowed(path, mk, form, env)
@@ -384,7 +385,7 @@ def describe(path, env):
 #   id=opc@delete_guard.judge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's verdict on one shell command's text, never executed: parses it with real shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete whose target is unresolved or not provably inside a scratch, temp or worktree folder (P2v without the sibling rule), unless the caller passes a pure `approved` set of canonical paths covering every target (step 4). Pure; mode, I-15 lineage and the backup.decisions store live in check.,
+#   comment=Pure shell-delete verdict on one command's text (never executed): parses shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete that fails evaluate() (unresolved, danger_hit, or outside scratch/temp/worktree/cache unless covered by the caller's pure approved set; managed_home_rel is not yet checked). Mode, I-15 lineage, notice dispatch, and backup.decisions live in check.,
 # ]
 def judge(command, cwd, env=None, *, approved=None, config_path=None):
     """The first refused recursive delete in this command, or None. Raises on a parser failure (check turns that
@@ -561,7 +562,7 @@ def _store_error_message(refusal, error):
 #   id=opc@delete_guard.check,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's one entry point for Claude host and OpenCode bridge hooks: accepts str or tool_input dict and session/session_id; reads live N-3 mode from Room.delete_guard_mode() (enforcing fail-closed saying why on not known), resolves optional I-15 Room.session_chain context (no_row still judged by path rules; unknown_coverage/not_known denies in enforce), runs delete_guard_shell.py path rules over static config/delete-guard.json, consults Unit 8 backup.decisions on code='default' with zero swallow, and routes refusals to oc.sh ask "role:desk" / --manager primary with ~10-minute latency.,
+#   comment=Single entry point for all three hooks (Claude host.py, OpenCode oc_delete_guard.cmd_bridge, and Neon antigravity.py Runtime._handle_hook): runs PREFILTER, reads live N-3 Room.delete_guard_mode() (enforcing fail-closed on not known), resolves optional I-15 Room.session_chain lineage, runs judge() over static config/delete-guard.json (denying unresolved/danger/config/parser errors directly), consults backup.decisions only on code='default' (currently including unchecked managed_home_rel paths), advertises oc.sh backup decide and role:desk review on default refusals, and invokes notice_sender on every decision.deny when supplied (Claude and Neon pass notice_sender; OpenCode cmd_bridge calls check without it and emits externally).,
 # ]
 def check(
     command,

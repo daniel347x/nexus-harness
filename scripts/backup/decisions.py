@@ -757,7 +757,8 @@ def validate_target_safety(
     if _danger_hit(p_str, home_real):
         raise GuardError(f"refused protected danger_hit root: {canonical_path}")
 
-    # P4 rev 2.9 N1.5 MANAGED stores — exact bidirectional containment, from the same declaration.
+    # History-managed stores (config/delete-guard.json::managed_home_rel) — exact bidirectional containment;
+    # error hint below currently cites retired 'oc.sh history prune --key K [--now]'.
     managed_roots = tuple(
         os.path.realpath(home_real if rel == "" else f"{home_real}/{rel.lstrip('/')}")
         for rel in _load_delete_guard_paths()["managed_home_rel"]
@@ -1188,7 +1189,7 @@ def _validate_authority_ref(ref: str) -> str:
 #   id=backup.decisions@create_decision,
 #   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Validates a delete/ignore/allowlist DecisionRequest against config/delete-guard.json danger_hit and MANAGED declarations, vault/state bidirectional containment, config/actors.toml authorities and H19 codecs for a new authority_ref, captures -shm-immune disk witnesses outside decisions.lock, records caller session strictly via I-3 engine.identity.session_identity (null + session_refusal on IdentityRefused) and explicit --by-actor or null, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 Decision-Record v1 atomically under <1 ms decisions.lock.,
+#   comment=Validates a delete/ignore/allowlist DecisionRequest via validate_target_safety against config/delete-guard.json danger_hit, bidirectional managed_home_rel containment (unconditionally refusing History-managed stores; error text currently cites retired 'oc.sh history prune --key K [--now]'), vault/state bidirectional containment, and config/actors.toml authorities; captures -shm-immune disk witnesses outside decisions.lock, records caller session strictly via I-3 engine.identity.session_identity (null + session_refusal on IdentityRefused) and explicit --by-actor or null, defaults expires_at to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 record atomically under <1 ms decisions.lock.,
 # ]
 def create_decision(
     req: DecisionRequest,

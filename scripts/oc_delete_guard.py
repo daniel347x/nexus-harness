@@ -271,7 +271,7 @@ def cmd_status(
 #   id=opc@oc_delete_guard.send_denial_notice,
 #   slice_labels=opc-claude-seats,opc-delete-guard,opc-mail,
 #   kind=ast,
-#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash) and refuses missing/invalid I-3 identity loudly (zero invented sender).,
+#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and currently appends an unconditional 'Review with oc.sh backup decide' line for every refusal code including danger and unchecked managed_home_rel paths.,
 # ]
 def send_denial_notice(
     store: Store,
@@ -402,7 +402,7 @@ def _emit_bridge_denial_notice(
 #   id=opc@oc_delete_guard.cmd_bridge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The OpenCode plugin's single bridge call (plugins/delete-guard.ts): reads JSON {command, cwd, session, chain, backend, context, call_id, environment, judge_only, approved} on stdin, reads N-3 delete_guard_mode and I-15 Room.session_chain once through one Store.reader(), runs delete_guard.check (with optional I-3 call-ID denial notice on deny, zero invented sender), and fails closed emitting named denial JSON with non-zero exit 1 on any parse/judge/check crash.,
+#   comment=The OpenCode plugin's single bridge call (plugins/delete-guard.ts): reads JSON {command, cwd, session, chain, backend, context, call_id, environment, judge_only, approved} on stdin, reads N-3 delete_guard_mode and I-15 Room.session_chain once through one Store.reader(), runs delete_guard.check without notice_sender and emits an external I-3 call-ID denial notice via _emit_bridge_denial_notice on any decision.deny (split from Claude/Neon in-check notice_sender), and fails closed emitting named denial JSON with exit 1 on any parse/judge/check crash.,
 # ]
 def cmd_bridge(
     args: argparse.Namespace,
