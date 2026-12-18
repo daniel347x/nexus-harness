@@ -167,3 +167,168 @@ def test_mail_answer_reports_neon_prompt_open_and_closed_warning_preserving_rece
         assert capsys.readouterr().err == ""
     finally:
         store.close()
+
+
+def test_room_purge_pk_reader_distinguishes_states_not_found_and_unknown_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P3 acceptance test (§5.5 / Tower F1): read-only `oc.sh room purge <target> [--json]` delegates
+    directly to Room.purge(target), distinguishing present states, not_found (exit 4), unknown_coverage
+    (exit 5, including @_query reader-floor StaleBuildError), startup stale_build (exit 75), missing store
+    (exit 4), invalid_argument (exit 2), and read-only non-mutation."""
+    import json
+    import sqlite3
+    from engine.purge import schema as purge_schema
+    from engine.store import StaleBuildError
+
+    db = tmp_path / "room_purge.sqlite3"
+    store = Store.open(db, create=True)
+    state_schema.ensure(store)
+    purge_schema.ensure(store)
+    purged_id = "agy-11111111-2222-4333-8444-555555555555"
+    pending_id = "agy-22222222-2222-4333-8444-555555555555"
+    restored_id = "cc-33333333-2222-4333-8444-555555555555"
+    try:
+        with store.write("purge") as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, "
+                "members_json, started_at, started_by, ended_at, why) "
+                "VALUES (?, 'antigravity', 'native-1111', 'purged', 1, '[]', "
+                "'2026-12-18T12:00:00Z', 'ses_op', '2026-12-18T12:01:00Z', 'carried_boot:b1->b2')",
+                (purged_id,),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', 'native-2222', 'pending', 0)",
+                (pending_id,),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, "
+                "restored_at, restored_by) "
+                "VALUES (?, 'claude', 'native-3333', 'restored', 1, '2026-12-18T13:00:00Z', 'ses_op')",
+                (restored_id,),
+            )
+        rows_before = store.read("SELECT target, state, ended_at, why FROM purges ORDER BY target")
+    finally:
+        store.close()
+
+    # 1. Present 'purged' row: JSON returns exit 0 + all 16 Room._project_purge fields; text mode concise.
+    rc_purged = oc_room.main(["purge", purged_id, "--json", "--db", str(db)])
+    out_purged = json.loads(capsys.readouterr().out)
+    assert rc_purged == 0
+    assert out_purged["ok"] is True
+    data = out_purged["data"]
+    expected_keys = {
+        "target", "engine", "engine_session_id", "state", "plan_count", "planned_at",
+        "plan_notice_key", "archive_path", "archive_sha256", "members_json",
+        "started_at", "started_by", "ended_at", "why", "restored_at", "restored_by",
+    }
+    assert expected_keys.issubset(data.keys())
+    assert data["target"] == purged_id
+    assert data["engine"] == "antigravity"
+    assert data["state"] == "purged"
+    assert data["ended_at"] == "2026-12-18T12:01:00Z"
+    assert data["why"] == "carried_boot:b1->b2"
+
+    rc_text = oc_room.main(["purge", purged_id, "--db", str(db)])
+    out_text = capsys.readouterr().out.strip()
+    assert rc_text == 0
+    assert f"purge:{purged_id}" in out_text
+    assert "antigravity" in out_text and "purged" in out_text
+    assert "ended 2026-12-18T12:01:00Z" in out_text
+    assert "why carried_boot:b1->b2" in out_text
+    assert "as of " in out_text
+
+    # 2. Present 'pending' and 'restored' rows return exit 0 with exact states.
+    for tgt, expected_state in ((pending_id, "pending"), (restored_id, "restored")):
+        rc_state = oc_room.main(["purge", tgt, "--json", "--db", str(db)])
+        ans_state = json.loads(capsys.readouterr().out)
+        assert rc_state == 0
+        assert ans_state["ok"] is True
+        assert ans_state["data"]["state"] == expected_state
+
+    # 3. Missing target returns exit 4 with not_found (never completion).
+    rc_miss = oc_room.main(["purge", "agy-00000000-0000-4000-8000-000000000000", "--json", "--db", str(db)])
+    ans_miss = json.loads(capsys.readouterr().out)
+    assert rc_miss == 4
+    assert ans_miss["ok"] is False
+    assert ans_miss["error"]["code"] == "not_found"
+
+    # 4. DB without purges table returns exit 5 with unknown_coverage.
+    db_no_purges = tmp_path / "room_no_purges.sqlite3"
+    s_np = Store.open(db_no_purges, create=True)
+    try:
+        state_schema.ensure(s_np)
+    finally:
+        s_np.close()
+    rc_np = oc_room.main(["purge", purged_id, "--json", "--db", str(db_no_purges)])
+    ans_np = json.loads(capsys.readouterr().out)
+    assert rc_np == 5
+    assert ans_np["ok"] is False
+    assert ans_np["error"]["code"] == "unknown_coverage"
+
+    # 5. Reader-floor failure inside @_query returns unknown_coverage (exit 5); startup StaleBuildError returns exit 75.
+    db_stale = tmp_path / "room_stale_floor.sqlite3"
+    s_st = Store.open(db_stale, create=True)
+    try:
+        state_schema.ensure(s_st)
+        purge_schema.ensure(s_st)
+    finally:
+        s_st.close()
+    raw_con = sqlite3.connect(str(db_stale))
+    try:
+        raw_con.execute("UPDATE engine_schema SET min_reader_version = 999 WHERE name = 'state'")
+        raw_con.commit()
+    finally:
+        raw_con.close()
+    rc_floor = oc_room.main(["purge", purged_id, "--json", "--db", str(db_stale)])
+    ans_floor = json.loads(capsys.readouterr().out)
+    assert rc_floor == 5
+    assert ans_floor["ok"] is False
+    assert ans_floor["error"]["code"] == "unknown_coverage"
+
+    def _raise_stale(*args, **kwargs):
+        raise StaleBuildError("state", 999, 10, floor_kind="reader")
+
+    monkeypatch.setattr(oc_room.Room, "open", staticmethod(_raise_stale))
+    rc_stale = oc_room.main(["purge", purged_id, "--json", "--db", str(db)])
+    ans_stale = json.loads(capsys.readouterr().out)
+    assert rc_stale == 75
+    assert ans_stale["ok"] is False
+    assert ans_stale["error"]["code"] == "stale_build"
+    monkeypatch.undo()
+
+    # 6. Missing store file fails closed as non-success (Store.reader raises StoreError without .code ->
+    #    oc_room.main maps to unknown_coverage exit 5 while retaining store_missing detail; typed store_missing/
+    #    store_maintenance codes map to exit 4 in exit_code; neither is ever completion).
+    rc_missing_db = oc_room.main(["purge", purged_id, "--json", "--db", str(tmp_path / "missing.sqlite3")])
+    ans_missing_db = json.loads(capsys.readouterr().out)
+    assert rc_missing_db == 5
+    assert ans_missing_db["ok"] is False
+    assert ans_missing_db["error"]["code"] == "unknown_coverage"
+    assert "store_missing:" in ans_missing_db["error"]["message"]
+    assert oc_room.exit_code({"ok": False, "error": {"code": "store_missing", "message": "missing"}}, "purge") == 4
+    assert oc_room.exit_code({"ok": False, "error": {"code": "store_maintenance", "message": "locked"}}, "purge") == 4
+
+    # 7. --fresh and blank target return exit 2 with invalid_argument.
+    rc_fresh = oc_room.main(["purge", purged_id, "--fresh", "--json", "--db", str(db)])
+    ans_fresh = json.loads(capsys.readouterr().out)
+    assert rc_fresh == 2
+    assert ans_fresh["ok"] is False
+    assert ans_fresh["error"]["code"] == "invalid_argument"
+
+    rc_blank = oc_room.main(["purge", "   ", "--json", "--db", str(db)])
+    ans_blank = json.loads(capsys.readouterr().out)
+    assert rc_blank == 2
+    assert ans_blank["ok"] is False
+    assert ans_blank["error"]["code"] == "invalid_argument"
+
+    # 8. Strict read-only admission: _command_verb is False and zero rows were modified.
+    parsed = oc_room.parser().parse_args(["purge", purged_id])
+    assert oc_room._command_verb(parsed) is False
+    check_store = Store.reader(db)
+    try:
+        rows_after = check_store.read("SELECT target, state, ended_at, why FROM purges ORDER BY target")
+    finally:
+        check_store.close()
+    assert rows_after == rows_before

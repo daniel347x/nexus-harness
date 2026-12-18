@@ -38,12 +38,13 @@ def not_found():
 
 
 class Room:
-    def __init__(self, rows=None, names=None, *, open_neon=None, active_purges=None, captures=None):
+    def __init__(self, rows=None, names=None, *, open_neon=None, active_purges=None, captures=None, purges=None):
         self.rows = {} if rows is None else rows
         self.names = [] if names is None else names
         self.open_neon = [] if open_neon is None else list(open_neon)
         self.active_purges = [] if active_purges is None else list(active_purges)
         self.captures = {} if captures is None else dict(captures)
+        self.purges = {} if purges is None else dict(purges)
         self.calls = []
         self.on_open_sessions = None
 
@@ -82,6 +83,10 @@ class Room:
     def history_capture(self, sid):
         self.calls.append(('history_capture', sid))
         return answer(self.captures[sid]) if sid in self.captures else not_found()
+
+    def purge(self, target):
+        self.calls.append(('purge', target))
+        return answer(self.purges[target]) if target in self.purges else not_found()
 
 
 class OpenCode:
@@ -808,13 +813,30 @@ def test_trimmed_and_older_capture_cannot_replace_a_newer_copy(world):
     copy(world)
     stored = dict(row(world))
     reduced = h.reduce_claude(path)
+    # 1. Exact witness match is idempotent False.
+    assert h.write_session(world.con, stored, reduced, settings=world.settings) is False
+    # 2. Legacy pruned_at no longer blocks write_session when a non-older witness arrives;
+    #    archived_at advances past legacy pruned_at and pruned_at is cleared to NULL.
+    old_pruned_at = h.now_ms() + 5_000
+    older_witness = json.loads(reduced.witness)
+    older_witness['mtime_ns'] -= 100
+    world.con.execute(
+        'UPDATE sessions SET witness=?, pruned_at=? WHERE key=?',
+        (h.compact(older_witness, sort_keys=True), old_pruned_at, CC),
+    )
+    assert h.write_session(world.con, stored, reduced, settings=world.settings) is True
+    refreshed = dict(row(world))
+    assert refreshed['pruned_at'] is None
+    assert refreshed['archived_at'] > old_pruned_at
+    # 3. Strictly older witness raises typed ArchiveWriteRefused('older_capture', ...) — never bare False.
     newer_witness = json.loads(reduced.witness)
     newer_witness['mtime_ns'] += 100
-    world.con.execute('UPDATE sessions SET witness=? WHERE key=?',
-                      (h.compact(newer_witness, sort_keys=True), CC))
-    assert h.write_session(world.con, stored, reduced, settings=world.settings) is False
-    world.con.execute('UPDATE sessions SET pruned_at=1 WHERE key=?', (CC,))
-    assert h.write_session(world.con, stored, reduced, settings=world.settings) is False
+    newer_witness_json = h.compact(newer_witness, sort_keys=True)
+    world.con.execute('UPDATE sessions SET witness=? WHERE key=?', (newer_witness_json, CC))
+    with pytest.raises(h.ArchiveWriteRefused) as older_err:
+        h.write_session(world.con, stored, reduced, settings=world.settings)
+    assert older_err.value.code == 'older_capture'
+    assert row(world)['witness'] == newer_witness_json
 
 
 def test_optional_fact_errors_are_explicit_and_body_capture_continues(world, monkeypatch):
@@ -972,6 +994,451 @@ def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly
         assert hc2['data']['source_sha256'] != hc1['data']['source_sha256']
     finally:
         ro_after_sweep.store.close()
+
+
+def _seed_legacy_stamped_neon_archive_row(con, *, sid, cid, pruned_at, archived_at=AT, text='Legacy v3 body'):
+    key = 'antigravity:' + sid
+    legacy_turns = [{'seq': 0, 'role': 'user', 'ts': AT, 'text': text, 'id': 'legacy-1'}]
+    raw = h.compact(legacy_turns).encode('utf-8')
+    compressed = zlib.compress(raw, 6)
+    legacy_witness = h.compact(
+        {'kind': 'antigravity-native', 'files': [{'path': f'/legacy/{cid}/steps.jsonl', 'offset': 42, 'prefix_sha256': '0' * 64}]},
+        sort_keys=True,
+    )
+    row_dict = {
+        'key': key,
+        'backend': 'antigravity',
+        'id': sid,
+        'parent_key': None,
+        'kind': 'session',
+        'unit_key': 'session:' + key,
+        'program_core': None,
+        'manager_session': None,
+        'role': 'worker',
+        'socket': None,
+        'cwd': None,
+        'title': sid,
+        'chosen_name': None,
+        'created_at': AT,
+        'first_at': AT,
+        'last_at': AT,
+        'archived_at': archived_at,
+        'pruned_at': pruned_at,
+        'restored_at': None,
+        'outcome': None,
+        'turns': len(legacy_turns),
+        'cost_usd': None,
+        'tokens_json': None,
+        'models_json': '[]',
+        'levels_json': '[]',
+        'raw_bytes': len(raw),
+        'body_bytes': len(compressed),
+        'body_sha256': hashlib.sha256(raw).hexdigest(),
+        'witness': legacy_witness,
+        'archive_version': 3,
+        'source_json': h.compact({'kind': 'antigravity_native'}),
+        'telemetry_json': None,
+        'turn_facts_json': '{}',
+        'notes_json': '{}',
+        'is_subagent': 0,
+        'agent_id': None,
+    }
+    row_dict = h._prepare_session_row(row_dict)
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        h._upsert(con, 'sessions', h.SESSION_COLUMNS, row_dict)
+        h._upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': key, 'codec': 'zlib-json', 'body': compressed})
+        h.refresh_unit(con, row_dict['unit_key'], at=archived_at)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return key, row_dict
+
+
+def _make_file_f2_store(db_path):
+    from engine.mark import schema as mark_schema
+    from engine.purge import ensure as ensure_purge
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.open(db_path, create=True)
+    state_schema.ensure(store)
+    mark_schema.ensure(store)
+    ensure_purge(store)
+    return store
+
+
+def test_write_session_ignores_legacy_pruned_at_advances_archived_at_and_raises_on_older_capture(world, tmp_path):
+    """P1 acceptance test (§5.2): write_session ignores legacy pruned_at, advances archived_at past it for
+    export/rebuild monotonicity, preserves exact-witness False, and raises ArchiveWriteRefused('older_capture')."""
+    sid = 'agy-' + NATIVE
+    old_pruned_at = h.now_ms() + 10_000
+    key, _ = _seed_legacy_stamped_neon_archive_row(
+        world.con, sid=sid, cid=ENGINE_NATIVE, pruned_at=old_pruned_at, archived_at=AT,
+    )
+    # Export legacy stamped image first so offline rebuild tie-breaker can be proven against it.
+    exp_legacy = h.export_archive(world.con, world.settings)
+    assert exp_legacy['failures'] == [] and len(exp_legacy['exported']) == 1
+    legacy_image = Path(exp_legacy['exported'][0]['path'])
+    legacy_image_bytes = legacy_image.read_bytes()
+
+    turn1 = {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Fresh v5 turn 1'}
+    turn2 = {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+             'created_at': '2026-10-01T12:35:05.000Z', 'content': 'Fresh v5 turn 2', 'status': 'DONE'}
+    tpath_full = jsonl(tmp_path / 'v5-full/transcript_full.jsonl', [turn1, turn2])
+    reduced_full = h.reduce_antigravity(tpath_full, engine_session_id=ENGINE_NATIVE, host_session_id=sid)
+    archive_row_full = h._archive_row(
+        key, 'antigravity', sid, None, reduced_full,
+        role='worker', source_json=h.compact({'kind': 'antigravity_transcript'}),
+    )
+
+    # 1. Fresh v5 antigravity-transcript replaces legacy stamped v3 row, clears pruned_at, advances archived_at > old_pruned_at.
+    written = h.write_session(world.con, archive_row_full, reduced_full, settings=world.settings)
+    assert written is True
+    stored = dict(row(world, key))
+    assert stored['archive_version'] == 5
+    assert stored['pruned_at'] is None
+    assert stored['archived_at'] > old_pruned_at
+    assert json.loads(stored['witness'])['kind'] == 'antigravity-transcript'
+    _, stored_t = h.stored_turns(world.con, key)
+    assert stored_t == reduced_full.turns
+
+    # Export republishes period image because archived_at > old_pruned_at, and offline rebuild selects v5 over legacy export
+    # regardless of file sort order (both legacy-then-v5 and v5-then-legacy).
+    exp_v5 = h.export_archive(world.con, world.settings)
+    assert exp_v5['failures'] == [] and len(exp_v5['exported']) == 1
+    v5_image_bytes = legacy_image.read_bytes()
+    assert v5_image_bytes != legacy_image_bytes
+    for order_name, first_bytes, second_bytes in (
+        ('legacy_then_v5', legacy_image_bytes, v5_image_bytes),
+        ('v5_then_legacy', v5_image_bytes, legacy_image_bytes),
+    ):
+        merge_dir = tmp_path / f'merge-{order_name}'
+        merge_dir.mkdir(parents=True)
+        (merge_dir / 'session-history-2026-10-a.jsonl.gz').write_bytes(first_bytes)
+        (merge_dir / 'session-history-2026-10-b.jsonl.gz').write_bytes(second_bytes)
+        rebuilt_path = tmp_path / f'rebuilt-{order_name}/archive.sqlite3'
+        h.rebuild(merge_dir, rebuilt_path)
+        rebuilt = h.open_archive(rebuilt_path, readonly=True)
+        try:
+            rrow = dict(rebuilt.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+            assert rrow['archive_version'] == 5
+            assert rrow['pruned_at'] is None
+            assert rrow['archived_at'] == stored['archived_at']
+            assert h.stored_turns(rebuilt, key)[1] == reduced_full.turns
+        finally:
+            rebuilt.close()
+
+    # 2. Exact same witness returns False (strictly idempotent no-op).
+    assert h.write_session(world.con, archive_row_full, reduced_full, settings=world.settings) is False
+
+    # 3. Strictly older 1-turn prefix raises ArchiveWriteRefused('older_capture') and leaves 2-turn body untouched.
+    tpath_prefix = jsonl(tmp_path / 'v5-prefix/transcript_full.jsonl', [turn1])
+    reduced_prefix = h.reduce_antigravity(tpath_prefix, engine_session_id=ENGINE_NATIVE, host_session_id=sid)
+    archive_row_prefix = h._archive_row(
+        key, 'antigravity', sid, None, reduced_prefix,
+        role='worker', source_json=h.compact({'kind': 'antigravity_transcript'}),
+    )
+    with pytest.raises(h.ArchiveWriteRefused) as older_exc:
+        h.write_session(world.con, archive_row_prefix, reduced_prefix, settings=world.settings)
+    assert older_exc.value.code == 'older_capture'
+    assert h.stored_turns(world.con, key)[1] == reduced_full.turns
+
+
+def test_capture_neon_replaces_legacy_stamped_pending_row_and_verifies_readback(world, tmp_path):
+    """P1 acceptance test (§5.2): capture_neon replaces a legacy v3 stamped row whose canonical Room.purge
+    is pending, clears pruned_at, advances archived_at, verifies stored_turns, and records history_captures."""
+    from engine.room import Room as RealRoom
+
+    store = _make_file_f2_store(tmp_path / 'engine-legacy-pending.sqlite3')
+    try:
+        sid = 'agy-' + NATIVE
+        legacy_pruned_at = 1797041106969
+        key, _ = _seed_legacy_stamped_neon_archive_row(
+            world.con, sid=sid, cid=ENGINE_NATIVE, pruned_at=legacy_pruned_at, archived_at=AT,
+        )
+        tpath = jsonl(tmp_path / 'brain' / ENGINE_NATIVE / 'transcript_full.jsonl', [
+            {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Legacy pending prompt'},
+            {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+             'created_at': '2026-10-01T12:35:00.000Z', 'content': 'Legacy pending answer', 'status': 'DONE'},
+        ])
+        _seed_store_session(
+            store, sid, engine='antigravity', engine_session_id=ENGINE_NATIVE,
+            transcript_path=None, close_requested_at=200.0,
+        )
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', ?, 'pending', 0)",
+                (sid, ENGINE_NATIVE),
+            )
+        real_room = RealRoom.over(store)
+
+        cap = h.capture_neon(
+            sid,
+            source_path=tpath,
+            engine_session_id=ENGINE_NATIVE,
+            con=world.con,
+            settings=world.settings,
+            room=real_room,
+            store=store,
+            caller='job:oc-history-sweep',
+            under_purge_lock=True,
+        )
+        assert cap['status'] == 'captured'
+        assert cap['written'] is True
+        stored = dict(row(world, key))
+        assert stored['archive_version'] == 5
+        assert stored['pruned_at'] is None
+        assert stored['archived_at'] > legacy_pruned_at
+        assert json.loads(stored['witness'])['kind'] == 'antigravity-transcript'
+        stored_row, turns = h.stored_turns(world.con, key)
+        assert stored_row['body_sha256'] == cap['body_sha256']
+        assert len(turns) == 2
+        hc = real_room.history_capture(sid)
+        assert hc['ok'] is True and hc['data']['status'] == 'captured'
+        assert hc['data']['body_sha256'] == cap['body_sha256']
+    finally:
+        store.close()
+
+
+def test_capture_neon_refuses_canonical_purged_and_older_capture_without_checksum_lie(world, tmp_path):
+    """P1 acceptance test (§5.2): capture_neon refuses canonical purged/deleting (even when pruned_at IS NULL),
+    refuses older_capture as archive_write_refused without misleading body_sha256 mismatch, and fails closed
+    when Room.purge is unreadable."""
+    from engine.room import Room as RealRoom
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = _make_file_f2_store(tmp_path / 'engine-refuse.sqlite3')
+    bad_store = Store.open(tmp_path / 'engine-no-purges.sqlite3', create=True)
+    state_schema.ensure(bad_store)
+    try:
+        real_room = RealRoom.over(store)
+        turn1 = {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                 'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Turn one'}
+        turn2 = {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                 'created_at': '2026-10-01T12:35:05.000Z', 'content': 'Turn two', 'status': 'DONE'}
+        tpath_1 = jsonl(tmp_path / 'case-1/transcript_full.jsonl', [turn1])
+        tpath_2 = jsonl(tmp_path / 'case-2/transcript_full.jsonl', [turn1, turn2])
+
+        # Case A: canonical purges.state == 'purged' with archive pruned_at IS NULL -> refused, no overwrite!
+        # Also test with room=None, store=store, session_row=... to verify reading=Room.over(store) resolution.
+        sid_a = 'agy-11111111-aaaa-4333-8444-555555555555'
+        key_a = 'antigravity:' + sid_a
+        _seed_store_session(store, sid_a, engine='antigravity', engine_session_id=ENGINE_NATIVE, close_requested_at=200.0)
+        red_a = h.reduce_antigravity(tpath_1, engine_session_id=ENGINE_NATIVE, host_session_id=sid_a)
+        row_a = h._archive_row(key_a, 'antigravity', sid_a, None, red_a, source_json=h.compact({'kind': 'antigravity_transcript'}))
+        assert h.write_session(world.con, row_a, red_a, settings=world.settings) is True
+        body_a_before = row(world, key_a)['body_sha256']
+        assert row(world, key_a)['pruned_at'] is None
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'purged', 1, '[]')",
+                (sid_a, ENGINE_NATIVE),
+            )
+        with pytest.raises(h.NeonCaptureError) as err_a:
+            h.capture_neon(
+                sid_a, source_path=tpath_2, engine_session_id=ENGINE_NATIVE,
+                con=world.con, settings=world.settings, room=None, store=store,
+                session_row={'id': sid_a, 'program': None, 'role': 'worker', 'socket': None, 'parent': None},
+                caller='job:oc-history-capture', under_purge_lock=True,
+            )
+        assert err_a.value.code == 'archive_write_refused'
+        assert 'canonical purge state is purged' in err_a.value.message
+        assert 'body_sha256 mismatch' not in err_a.value.message
+        assert row(world, key_a)['body_sha256'] == body_a_before
+        assert real_room.history_capture(sid_a)['ok'] is False
+
+        # Case B: canonical purges.state == 'deleting' with archive pruned_at IS NULL -> refused, no overwrite!
+        sid_b = 'agy-22222222-bbbb-4333-8444-555555555555'
+        key_b = 'antigravity:' + sid_b
+        _seed_store_session(store, sid_b, engine='antigravity', engine_session_id=ENGINE_NATIVE, close_requested_at=200.0)
+        red_b = h.reduce_antigravity(tpath_1, engine_session_id=ENGINE_NATIVE, host_session_id=sid_b)
+        row_b = h._archive_row(key_b, 'antigravity', sid_b, None, red_b, source_json=h.compact({'kind': 'antigravity_transcript'}))
+        assert h.write_session(world.con, row_b, red_b, settings=world.settings) is True
+        body_b_before = row(world, key_b)['body_sha256']
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, members_json) "
+                "VALUES (?, 'antigravity', ?, 'deleting', 1, '[]')",
+                (sid_b, ENGINE_NATIVE),
+            )
+        with pytest.raises(h.NeonCaptureError) as err_b:
+            h.capture_neon(
+                sid_b, source_path=tpath_2, engine_session_id=ENGINE_NATIVE,
+                con=world.con, settings=world.settings, room=real_room, store=store,
+                caller='job:oc-history-capture', under_purge_lock=True,
+            )
+        assert err_b.value.code == 'archive_write_refused'
+        assert 'canonical purge state is deleting' in err_b.value.message
+        assert 'body_sha256 mismatch' not in err_b.value.message
+        assert row(world, key_b)['body_sha256'] == body_b_before
+        assert real_room.history_capture(sid_b)['ok'] is False
+
+        # Case C: purges.state == 'pending', archive holds 2-turn v5, incoming has 1-turn prefix -> older_capture!
+        sid_c = 'agy-33333333-cccc-4333-8444-555555555555'
+        key_c = 'antigravity:' + sid_c
+        _seed_store_session(store, sid_c, engine='antigravity', engine_session_id=ENGINE_NATIVE, close_requested_at=200.0)
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', ?, 'pending', 0)",
+                (sid_c, ENGINE_NATIVE),
+            )
+        red_c_full = h.reduce_antigravity(tpath_2, engine_session_id=ENGINE_NATIVE, host_session_id=sid_c)
+        row_c_full = h._archive_row(key_c, 'antigravity', sid_c, None, red_c_full, source_json=h.compact({'kind': 'antigravity_transcript'}))
+        assert h.write_session(world.con, row_c_full, red_c_full, settings=world.settings) is True
+        body_c_before = row(world, key_c)['body_sha256']
+        with pytest.raises(h.NeonCaptureError) as err_c:
+            h.capture_neon(
+                sid_c, source_path=tpath_1, engine_session_id=ENGINE_NATIVE,
+                con=world.con, settings=world.settings, room=real_room, store=store,
+                caller='job:oc-history-sweep', under_purge_lock=True,
+            )
+        assert err_c.value.code == 'archive_write_refused'
+        assert 'older_capture' in err_c.value.message
+        assert 'body_sha256 mismatch' not in err_c.value.message
+        assert row(world, key_c)['body_sha256'] == body_c_before
+        assert real_room.history_capture(sid_c)['ok'] is False
+
+        # Case D: unreadable Room.purge (real Store lacking purges table -> unknown_coverage) -> fail closed!
+        sid_d = 'agy-44444444-dddd-4333-8444-555555555555'
+        key_d = 'antigravity:' + sid_d
+        _seed_store_session(bad_store, sid_d, engine='antigravity', engine_session_id=ENGINE_NATIVE, close_requested_at=200.0)
+        bad_room = RealRoom.over(bad_store)
+        with pytest.raises(h.NeonCaptureError) as err_d:
+            h.capture_neon(
+                sid_d, source_path=tpath_2, engine_session_id=ENGINE_NATIVE,
+                con=world.con, settings=world.settings, room=bad_room, store=bad_store,
+                caller='job:oc-history-capture', under_purge_lock=True,
+            )
+        assert err_d.value.code == 'archive_write_failed'
+        assert 'unknown_coverage' in err_d.value.message
+        assert row(world, key_d) is None
+    finally:
+        bad_store.close()
+        store.close()
+
+
+def test_archive_body_guards_claude_and_opencode_by_canonical_room_purge_not_pruned_at(world, tmp_path):
+    """P1 acceptance test (§5.2): _archive_body guards Claude (parent + subagent) and OpenCode writes by
+    canonical Room.purge state, clears legacy pruned_at on pending rows, and surfaces older_capture as failure."""
+    from engine.room import Room as RealRoom
+
+    store = _make_file_f2_store(tmp_path / 'engine-archive-body.sqlite3')
+    try:
+        real_room = RealRoom.over(store)
+        # (a) Post-C7 purged Claude parent + subagent and purged OpenCode session (all with pruned_at IS NULL).
+        purged_native = '11111111-1111-4111-8111-111111111111'
+        purged_cc_id = 'cc-' + purged_native
+        purged_cc_key = 'claude:' + purged_cc_id
+        purged_sub_key = purged_cc_key + '/agent-sub1'
+        purged_oc_id = 'ses_purged_oc_0001'
+        purged_oc_key = 'opencode:' + purged_oc_id
+
+        p_cc_path = jsonl(world.projects / 'proj' / f'{purged_native}.jsonl', [prompt('Original Claude')])
+        p_sub_path = jsonl(world.projects / 'proj' / purged_native / 'subagents/agent-sub1.jsonl', [prompt('Original Subagent')])
+        _seed_store_session(store, purged_cc_id, engine='claude', close_requested_at=200.0)
+        _seed_store_session(store, purged_oc_id, engine='opencode', close_requested_at=200.0)
+        client = OpenCode(infos=[info(sid=purged_oc_id)], messages={purged_oc_id: [message('Original OC')]})
+        sources = h.Sources(world.projects, room=real_room, opencode=client)
+
+        init_res = h.archive(world.con, h.Selection(), sources=sources, room=real_room, settings=world.settings)
+        assert init_res['archived'] == 3 and init_res['failed'] == 0
+        orig_cc_sha = row(world, purged_cc_key)['body_sha256']
+        orig_sub_sha = row(world, purged_sub_key)['body_sha256']
+        orig_oc_sha = row(world, purged_oc_key)['body_sha256']
+        assert row(world, purged_cc_key)['pruned_at'] is None
+
+        # Mark canonical purges.state = 'purged' while archive pruned_at remains NULL; mutate native transcripts.
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+                "VALUES (?, 'claude', 'purged', 1, '[]')",
+                (purged_cc_id,),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_count, members_json) "
+                "VALUES (?, 'opencode', 'purged', 1, '[]')",
+                (purged_oc_id,),
+            )
+        jsonl(p_cc_path, [prompt('Mutated after purge')])
+        os.utime(p_cc_path, (p_cc_path.stat().st_atime, p_cc_path.stat().st_mtime + 10))
+        jsonl(p_sub_path, [prompt('Mutated subagent after purge')])
+        os.utime(p_sub_path, (p_sub_path.stat().st_atime, p_sub_path.stat().st_mtime + 10))
+        client.infos = [info(sid=purged_oc_id)]
+        client.infos[0]['time']['updated'] = AT + 5000
+        client.messages[purged_oc_id] = [message('Mutated OC after purge')]
+
+        # Unscoped archive skips canonically purged sessions cleanly without overwriting or failing.
+        unscoped = h.archive(world.con, h.Selection(), sources=sources, room=real_room, settings=world.settings)
+        assert unscoped['failed'] == 0
+        assert unscoped['archived'] == 0
+        assert unscoped['skipped'] >= 3
+        assert row(world, purged_cc_key)['body_sha256'] == orig_cc_sha
+        assert row(world, purged_sub_key)['body_sha256'] == orig_sub_sha
+        assert row(world, purged_oc_key)['body_sha256'] == orig_oc_sha
+
+        # Explicit --session fails with archive_write_refused for purged Claude and OpenCode rows.
+        explicit_cc = h.archive(
+            world.con, h.Selection(sessions={purged_cc_key}), sources=sources, room=real_room, settings=world.settings,
+        )
+        assert explicit_cc['failed'] == 1
+        assert explicit_cc['failures'][0]['code'] == 'archive_write_refused'
+        assert row(world, purged_cc_key)['body_sha256'] == orig_cc_sha
+
+        explicit_oc = h.archive(
+            world.con, h.Selection(sessions={purged_oc_key}), sources=sources, room=real_room, settings=world.settings,
+        )
+        assert explicit_oc['failed'] == 1
+        assert explicit_oc['failures'][0]['code'] == 'archive_write_refused'
+        assert row(world, purged_oc_key)['body_sha256'] == orig_oc_sha
+
+        # (b) Legacy stamped non-purged Claude row (purges.state='pending', pruned_at=1797041106969) updates & clears pruned_at.
+        pending_native = '22222222-2222-4222-8222-222222222222'
+        pending_cc_id = 'cc-' + pending_native
+        pending_cc_key = 'claude:' + pending_cc_id
+        pend_path = jsonl(world.projects / 'proj' / f'{pending_native}.jsonl', [prompt('Pending initial')])
+        _seed_store_session(store, pending_cc_id, engine='claude', close_requested_at=200.0)
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, state, plan_count) VALUES (?, 'claude', 'pending', 0)",
+                (pending_cc_id,),
+            )
+        assert h.archive(world.con, h.Selection(sessions={pending_cc_key}), sources=sources, room=real_room, settings=world.settings)['archived'] == 1
+        legacy_pruned_at = 1797041106969
+        world.con.execute('UPDATE sessions SET pruned_at=? WHERE key=?', (legacy_pruned_at, pending_cc_key))
+        jsonl(pend_path, [prompt('Pending initial'), prompt('Pending appended turn', uuid='input-2')])
+        os.utime(pend_path, (pend_path.stat().st_atime, pend_path.stat().st_mtime + 10))
+        res_pend = h.archive(
+            world.con, h.Selection(sessions={pending_cc_key}), sources=sources, room=real_room, settings=world.settings,
+        )
+        assert res_pend['archived'] == 1 and res_pend['failed'] == 0
+        pend_row = dict(row(world, pending_cc_key))
+        assert pend_row['pruned_at'] is None
+        assert pend_row['archived_at'] > legacy_pruned_at
+        assert pend_row['turns'] == 2
+
+        # (c) Live Claude row with older_capture witness records archive_write_refused failure instead of silent unchanged.
+        newer_w = json.loads(pend_row['witness'])
+        newer_w['mtime_ns'] += 1_000_000_000
+        world.con.execute(
+            'UPDATE sessions SET witness=? WHERE key=?',
+            (h.compact(newer_w, sort_keys=True), pending_cc_key),
+        )
+        res_older = h.archive(
+            world.con, h.Selection(sessions={pending_cc_key}), sources=sources, room=real_room, settings=world.settings,
+        )
+        assert res_older['failed'] == 1 and res_older['unchanged'] == 0
+        assert res_older['failures'][0]['code'] == 'archive_write_refused'
+        assert 'older_capture' in res_older['failures'][0]['reason']
+    finally:
+        store.close()
 
 
 REAL_COMPACT_FACTS = h.compact_facts

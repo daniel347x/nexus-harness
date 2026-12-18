@@ -118,6 +118,9 @@ def parser():
     p_policy = verbs.add_parser("policy", parents=[common])
     p_policy.add_argument("target")
 
+    p_purge = verbs.add_parser("purge", parents=[common])
+    p_purge.add_argument("target")
+
     p_close = verbs.add_parser("close", parents=[common])
     p_close.add_argument("target")
 
@@ -2056,7 +2059,7 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
     fresh, indexed = a.get("fresh", False), a.get("index_only", False)
     if fresh and indexed:
         raise ValueError("fresh and index_only are mutually exclusive")
-    if fresh and verb in ("session", "sessions", "programs", "allocator", *_MAIL_VERBS):
+    if fresh and verb in ("session", "sessions", "programs", "allocator", "purge", *_MAIL_VERBS):
         raise ValueError(f"--fresh is not supported for {verb}")
     live = not indexed
     page = {"limit": a.get("limit", 20), "cursor": a.get("cursor")}
@@ -2107,6 +2110,8 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
         return _session_meta_set(room, a, env=env)
     if verb == "policy":
         return room.program_kind(a["target"])
+    if verb == "purge":
+        return room.purge(a["target"])
     if verb == "close":
         return _room_close(room, a, env=env)
     if verb in ("pause", "unpause"):
@@ -2419,6 +2424,13 @@ def present(answer: dict, verb: str) -> str:
             )
         if not answer["items"]:
             lines.append(f"no matching sessions · as of {at}")
+    elif verb == "purge" and data:
+        extra = f" · ended {data['ended_at']}" if data.get("ended_at") else ""
+        why = f" · why {data['why']}" if data.get("why") else ""
+        lines.append(
+            f"purge:{data.get('target') or '?'} · {data.get('engine') or '?'}"
+            f" · {data.get('state') or '?'}{extra}{why} · as of {at}"
+        )
     elif verb == "program" and data:
         kind = data.get("kind") or "not recorded"
         lifecycle = data.get("lifecycle") or "not recorded"
@@ -2660,7 +2672,7 @@ def exit_code(answer: dict, verb=None) -> int:
     if code in ("unknown_coverage", "not_known"):
         return 5
     if code == "not_found":
-        if verb is None or verb in (*_T3_VERBS, "cards", "seal", "reopen", "prog", "boom", "boom-run", "record"):
+        if verb is None or verb in (*_T3_VERBS, "cards", "seal", "reopen", "prog", "boom", "boom-run", "record", "purge"):
             return 4
         return 1
     if code in ("store_missing", "store_maintenance", "cutover_blocked"):
@@ -2701,7 +2713,7 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including session-meta set (delegated to engine.state.sessions.declare_socket), program-meta set, mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 conflict/unknown_coverage/not_known, 75 stale_build).,
+#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads (including read-only primary-key purge <target> lookup via Room.purge returning exit 4 on not_found and exit 5 on unknown_coverage) and Store.open(create=False) for I-3 attested writes including session-meta set (delegated to engine.state.sessions.declare_socket), program-meta set, mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing/not_found(entity), 5 conflict/unknown_coverage/not_known, 75 stale_build).,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
     """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""

@@ -1430,7 +1430,12 @@ def test_antigravity_real_ofd_lock_conflict_scope_populated_and_failed_capture_h
     sw1 = trim.sweep_purges(**env.sweep_kwargs())
     env.mark_notice(sw1['notice_key'], 'passed')
     sw2 = trim.sweep_purges(**env.sweep_kwargs())
-    assert any(w['target'] == sid and w['why'] == 'capture_decode_failed' for w in sw2['withdrawn'])
+    assert any(
+        w['target'] == sid
+        and w['why'].startswith('capture_decode_failed:')
+        and len(w['why']) > len('capture_decode_failed:')
+        for w in sw2['withdrawn']
+    )
     assert env.room.purge(sid)['data']['state'] == 'withdrawn'
     assert env.room.history_capture(sid)['ok'] is False
     assert files['db'].exists() and rd.exists()
@@ -3463,3 +3468,348 @@ def test_sweep_purges_bounded_held_notice_preserves_stored_why_public_held_and_c
     assert '- antigravity | sibling_held: 28' in grp_held_sec
     assert '- opencode | opencode_delete_http_502: 1' in grp_held_sec
     assert grp_held_sec.endswith('Full held list: oc.sh history purge --list')
+
+
+# ------------------------------------------------------------------ 13. UnitSpec [ap:82ZNOZ] P2 legacy Neon + error detail
+
+
+def _seed_legacy_stamped_v3_neon(con, *, sid: str, cid: str, pruned_at: int = 1797041106969) -> str:
+    import zlib
+
+    key = 'antigravity:' + sid
+    legacy_turns = [{'seq': 0, 'role': 'user', 'ts': CREATED_MS, 'text': 'Legacy v3 body', 'id': 'legacy-1'}]
+    raw = history.compact(legacy_turns).encode('utf-8')
+    compressed = zlib.compress(raw, 6)
+    legacy_witness = history.compact(
+        {'kind': 'antigravity-native', 'files': [{'path': f'/legacy/{cid}/steps.jsonl', 'offset': 42, 'prefix_sha256': '0' * 64}]},
+        sort_keys=True,
+    )
+    row_dict = {
+        'key': key,
+        'backend': 'antigravity',
+        'id': sid,
+        'parent_key': None,
+        'kind': 'session',
+        'unit_key': 'session:' + key,
+        'program_core': None,
+        'manager_session': None,
+        'role': 'worker',
+        'socket': None,
+        'cwd': None,
+        'title': sid,
+        'chosen_name': None,
+        'created_at': CREATED_MS,
+        'first_at': CREATED_MS,
+        'last_at': CREATED_MS,
+        'archived_at': CREATED_MS,
+        'pruned_at': pruned_at,
+        'restored_at': None,
+        'outcome': None,
+        'turns': len(legacy_turns),
+        'cost_usd': None,
+        'tokens_json': None,
+        'models_json': '[]',
+        'levels_json': '[]',
+        'raw_bytes': len(raw),
+        'body_bytes': len(compressed),
+        'body_sha256': hashlib.sha256(raw).hexdigest(),
+        'witness': legacy_witness,
+        'archive_version': 3,
+        'source_json': history.compact({'kind': 'antigravity_native'}),
+        'telemetry_json': None,
+        'turn_facts_json': '{}',
+        'notes_json': '{}',
+        'is_subagent': 0,
+        'agent_id': None,
+    }
+    row_dict = history._prepare_session_row(row_dict)
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        history._upsert(con, 'sessions', history.SESSION_COLUMNS, row_dict)
+        history._upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': key, 'codec': 'zlib-json', 'body': compressed})
+        history.refresh_unit(con, row_dict['unit_key'], at=CREATED_MS)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return key
+
+
+def test_purge_one_captures_and_purges_legacy_stamped_neon_row_end_to_end(env):
+    """P2 acceptance test (§5.3): purge_one captures a legacy v3 pruned_at-stamped Neon row to v5,
+    verifies stored_turns, deletes native members, commits purged, and exports cleanly."""
+    env.set_cutover(BOOT_1)
+    env.set_boot_id(BOOT_2)
+    c0 = _uuid(9601)
+    sid = 'agy-' + _uuid(9611)
+    files = env.create_neon_native(c0, records=_neon_records('Legacy Neon prompt', 'Legacy Neon answer'))
+    rd = env.host_state / 'runs' / sid
+    rd.mkdir(parents=True)
+    (rd / 'meta.json').write_text('{"id": "' + sid + '"}\n', encoding='utf-8')
+
+    env.insert_session(
+        sid,
+        engine='antigravity',
+        engine_session_id=c0,
+        transcript_path=None,
+        run_dir=str(rd),
+        run_scope=None,
+        boot_id=None,
+        drained_generation=None,
+    )
+    env.close_via_x6(sid)
+    legacy_pruned_at = 1797041106969
+    key = _seed_legacy_stamped_v3_neon(env.con, sid=sid, cid=c0, pruned_at=legacy_pruned_at)
+
+    res = trim.purge_one(
+        sid,
+        transcript_path=str(files['transcript']),
+        require_caller=True,
+        **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}),
+    )
+    assert res['ok'] is True, res
+    assert res['outcome'] == 'purged'
+    assert res['members']
+    for member in res['members']:
+        assert not os.path.lexists(member)
+    assert not files['db'].exists() and not files['brain'].exists() and not files['ann'].exists() and not rd.exists()
+
+    prow = env.room.purge(sid)
+    assert prow['ok'] is True and prow['data']['state'] == 'purged'
+    hc = env.room.history_capture(sid)
+    assert hc['ok'] is True and hc['data']['status'] == 'captured'
+
+    arow = dict(env.con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+    assert arow['archive_version'] == 5
+    assert arow['pruned_at'] is None
+    assert arow['archived_at'] > legacy_pruned_at
+    assert json.loads(arow['witness'])['kind'] == 'antigravity-transcript'
+    stored_row, turns = history.stored_turns(env.con, key)
+    assert stored_row['body_sha256'] == hc['data']['body_sha256']
+    assert len(turns) == 2
+
+    exp = history.export_archive(env.con, env.settings)
+    assert exp['failures'] == [] and len(exp['exported']) == 1
+
+
+def test_neon_capture_error_detail_preserved_across_all_history_trim_paths_and_grouped_notices(env):
+    """P2 acceptance test (§5.3): all 7 NeonCaptureError catch sites in history_trim preserve
+    <error.code>:<non-empty detail> and _format_plan_notice_body groups >25 held rows cleanly by code prefix."""
+    env.set_cutover(BOOT_1)
+    env.set_boot_id(BOOT_2)
+    caller_kw = lambda: env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id})
+
+    # Site 1 (:2076): Case 1 recorded transcript_path missing -> _read_and_hash_neon_source
+    c1a = _uuid(9701)
+    s1a = 'agy-' + _uuid(9711)
+    f1a = env.create_neon_native(c1a)
+    f1a['transcript'].unlink()
+    env.insert_session(s1a, engine='antigravity', engine_session_id=c1a, transcript_path=str(f1a['transcript']), boot_id=BOOT_1)
+    env.close_via_x6(s1a)
+    r1a = trim.purge_one(s1a, require_caller=True, **caller_kw())
+    assert r1a['ok'] is False and r1a['outcome'] == 'held'
+    assert r1a['reason'].startswith('capture_source_missing:') and len(r1a['reason']) > len('capture_source_missing:')
+
+    # Site 2 (:2109): Case 1 recorded transcript_path corrupt JSONL via purge_one AND sweep_purges Step 2 withdrawal
+    c1b = _uuid(9702)
+    s1b = 'agy-' + _uuid(9712)
+    f1b = env.create_neon_native(c1b)
+    f1b['transcript'].write_bytes(b'{"broken json\n')
+    env.insert_session(s1b, engine='antigravity', engine_session_id=c1b, transcript_path=str(f1b['transcript']), boot_id=BOOT_1)
+    env.close_via_x6(s1b)
+    r1b = trim.purge_one(s1b, require_caller=True, **caller_kw())
+    assert r1b['ok'] is False and r1b['outcome'] == 'held'
+    assert r1b['reason'].startswith('capture_decode_failed:') and len(r1b['reason']) > len('capture_decode_failed:')
+
+    # Site 3 (:2128): Case 2 explicit --transcript-path older_capture refusal via purge_one & purge_batch
+    c2 = _uuid(9703)
+    s2 = 'agy-' + _uuid(9713)
+    turn1 = _neon_records('Prefix turn 1', 'Prefix reply 1')[0]
+    two_turns = _neon_records('Prefix turn 1', 'Prefix reply 1')
+    f2 = env.create_neon_native(c2, records=two_turns)
+    env.insert_session(s2, engine='antigravity', engine_session_id=c2, transcript_path=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s2)
+    # Seed archive with the full 2-turn v5 transcript, then pass a 1-turn prefix as explicit --transcript-path.
+    full_red = history.reduce_antigravity(f2['transcript'], engine_session_id=c2, host_session_id=s2)
+    full_row = history._archive_row(
+        'antigravity:' + s2, 'antigravity', s2, None, full_red,
+        source_json=history.compact({'kind': 'antigravity_transcript'}),
+    )
+    assert history.write_session(env.con, full_row, full_red, settings=env.settings) is True
+    prefix_path = _write_jsonl(env.root / 'explicit-prefix/transcript_full.jsonl', [turn1])
+    r2_one = trim.purge_one(s2, transcript_path=str(prefix_path), require_caller=True, **caller_kw())
+    assert r2_one['ok'] is False and r2_one['outcome'] == 'held'
+    assert r2_one['reason'].startswith('archive_write_refused:')
+    assert 'older_capture' in r2_one['reason']
+    assert 'body_sha256 mismatch' not in r2_one['reason']
+
+    r2_batch = trim.purge_batch([s2], transcript_path=str(prefix_path), require_caller=True, **caller_kw())
+    assert len(r2_batch['held']) == 1 and r2_batch['held'][0]['target'] == s2
+    assert r2_batch['held'][0]['reason'].startswith('archive_write_refused:')
+    assert 'older_capture' in r2_batch['held'][0]['reason']
+    assert 'body_sha256 mismatch' not in r2_batch['held'][0]['reason']
+
+    # Site 4 (:2184): Case 3 carried files[0] witness -> _read_and_hash_neon_source fails (incomplete trailing line)
+    c3a = _uuid(9704)
+    s3a = 'agy-' + _uuid(9714)
+    f3a = env.create_neon_native(c3a)
+    f3a['transcript'].write_bytes(b'{"step_index":1}')  # no trailing newline -> _read_and_hash_neon_source raises capture_decode_failed
+    env.insert_session(s3a, engine='antigravity', engine_session_id=c3a, transcript_path=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s3a)
+    key3a = _seed_legacy_stamped_v3_neon(env.con, sid=s3a, cid=c3a, pruned_at=None)
+    env.con.execute(
+        'UPDATE sessions SET witness=? WHERE key=?',
+        (history.compact({'kind': 'antigravity-native', 'files': [{'path': str(f3a['transcript']), 'offset': 999, 'prefix_sha256': 'a' * 64}]}, sort_keys=True), key3a),
+    )
+    env.con.commit()
+    r3a = trim.purge_one(s3a, require_caller=True, **caller_kw())
+    assert r3a['ok'] is False and r3a['outcome'] == 'held'
+    assert r3a['reason'].startswith('capture_decode_failed:') and 'incomplete trailing JSONL line' in r3a['reason']
+
+    # Site 5 (:2223): Case 3 carried files[0] witness -> capture_neon fails on corrupt JSONL with newline
+    c3b = _uuid(9705)
+    s3b = 'agy-' + _uuid(9715)
+    f3b = env.create_neon_native(c3b)
+    f3b['transcript'].write_bytes(b'{"corrupt carried\n')
+    env.insert_session(s3b, engine='antigravity', engine_session_id=c3b, transcript_path=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s3b)
+    key3b = _seed_legacy_stamped_v3_neon(env.con, sid=s3b, cid=c3b, pruned_at=None)
+    env.con.execute(
+        'UPDATE sessions SET witness=? WHERE key=?',
+        (history.compact({'kind': 'antigravity-native', 'files': [{'path': str(f3b['transcript']), 'offset': 999, 'prefix_sha256': 'b' * 64}]}, sort_keys=True), key3b),
+    )
+    env.con.commit()
+    r3b = trim.purge_one(s3b, require_caller=True, **caller_kw())
+    assert r3b['ok'] is False and r3b['outcome'] == 'held'
+    assert r3b['reason'].startswith('capture_decode_failed:') and len(r3b['reason']) > len('capture_decode_failed:')
+
+    # Site 6 (:2809): NULL engine_session_id explicit --transcript-path decode failure
+    s_null = 'agy-' + _uuid(9716)
+    bad_null_tpath = env.root / 'null-esid-corrupt.jsonl'
+    bad_null_tpath.write_bytes(b'{"broken null esid\n')
+    env.insert_session(s_null, engine='antigravity', engine_session_id=None, transcript_path=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s_null)
+    r_null = trim.purge_one(s_null, transcript_path=str(bad_null_tpath), require_caller=True, **caller_kw())
+    assert r_null['ok'] is False and r_null['outcome'] == 'held'
+    assert r_null['reason'].startswith('capture_decode_failed:') and len(r_null['reason']) > len('capture_decode_failed:')
+
+    # Site 7 (:3179): foreign:antigravity:* explicit --transcript-path decode failure
+    c_for = _uuid(9707)
+    env.create_neon_native(c_for)
+    bad_for_tpath = env.root / 'foreign-corrupt.jsonl'
+    bad_for_tpath.write_bytes(b'{"broken foreign\n')
+    r_for = trim.purge_one(f'foreign:antigravity:{c_for}', transcript_path=str(bad_for_tpath), require_caller=True, **caller_kw())
+    assert r_for['ok'] is False and r_for['outcome'] == 'held'
+    assert r_for['reason'].startswith('capture_decode_failed:') and len(r_for['reason']) > len('capture_decode_failed:')
+
+    # Step 2 withdrawal via sweep_purges preserves code:detail in withdrawn[i]['why'] and Room.purge['why'].
+    with env.store.write('purge') as tx:
+        tx.execute("UPDATE purges SET state='pending', plan_count=0, why=NULL WHERE target=?", (s1b,))
+    # Plan only s1b (other rows have no recorded path or missing path, wait: s1a has missing path which still passes planning predicate, so mark it star temporarily? No, sweep_purges plans both; passing notice runs Step 2 on both!)
+    sw_plan = trim.sweep_purges(**env.sweep_kwargs())
+    assert sw_plan['notice_key'] is not None
+    env.mark_notice(sw_plan['notice_key'], 'passed')
+    sw_exec = trim.sweep_purges(**env.sweep_kwargs())
+    w_s1b = next(w for w in sw_exec['withdrawn'] if w['target'] == s1b)
+    assert w_s1b['why'].startswith('capture_decode_failed:') and len(w_s1b['why']) > len('capture_decode_failed:')
+    assert env.room.purge(s1b)['data']['why'] == w_s1b['why']
+    w_s1a = next(w for w in sw_exec['withdrawn'] if w['target'] == s1a)
+    assert w_s1a['why'].startswith('capture_source_missing:') and len(w_s1a['why']) > len('capture_source_missing:')
+    assert env.room.purge(s1a)['data']['why'] == w_s1a['why']
+
+    # _format_plan_notice_body groups >25 held rows cleanly by reason.partition(':')[0].
+    held_many = [
+        (f'agy-ref-{i:02d}', 'antigravity', f'archive_write_refused:antigravity:agy-ref-{i:02d}: older_capture: detail {i}')
+        for i in range(27)
+    ]
+    notice_body = trim._format_plan_notice_body([(s1b, None, 'antigravity', 1)], held_many)
+    assert '- antigravity | archive_write_refused: 27' in notice_body
+    assert notice_body.endswith('Full held list: oc.sh history purge --list')
+
+
+def test_forward_recorded_path_neon_and_unmodified_holds_unaffected(env):
+    """P2 preservation test (§5.3): forward recorded-path Neon purges automatically; starred legacy row,
+    live F_OFD_SETLK holder, and drain_not_observed continue holding with zero deletion."""
+    # (a) Post-fix recorded-path v5 Neon row (pruned_at IS NULL) captures and purges via automatic sweep_purges.
+    c_fwd = _uuid(9801)
+    s_fwd = 'agy-' + _uuid(9811)
+    f_fwd = env.create_neon_native(c_fwd, records=_neon_records('Forward prompt', 'Forward reply'))
+    scope_fwd = '/engine-room.slice/agy-9811-g1.scope'
+    env.set_scope_populated(scope_fwd, 0)
+    env.insert_session(
+        s_fwd, engine='antigravity', engine_session_id=c_fwd,
+        transcript_path=str(f_fwd['transcript']), run_scope=scope_fwd, boot_id=BOOT_1,
+    )
+    env.close_via_x6(s_fwd)
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw1['planned']] == [s_fwd]
+    env.mark_notice(sw1['notice_key'], 'passed')
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw2['purged']] == [s_fwd]
+    assert not f_fwd['db'].exists()
+    assert env.room.purge(s_fwd)['data']['state'] == 'purged'
+    assert env.room.history_capture(s_fwd)['data']['status'] == 'captured'
+
+    # (b) Starred legacy stamped Neon row still holds marked:star (zero capture bypass, zero deletion).
+    env.set_cutover(BOOT_1)
+    c_star = _uuid(9802)
+    s_star = 'agy-' + _uuid(9812)
+    f_star = env.create_neon_native(c_star)
+    env.insert_session(s_star, engine='antigravity', engine_session_id=c_star, transcript_path=None, boot_id=None, drained_generation=None)
+    env.close_via_x6(s_star)
+    _seed_legacy_stamped_v3_neon(env.con, sid=s_star, cid=c_star, pruned_at=1797041106969)
+    with env.store.write('mark') as tx:
+        tx.execute("INSERT INTO mark_marks (subject, kind, value, set_at) VALUES (?, 'star', '1', 100.0)", ('session:' + s_star,))
+    r_star = trim.purge_one(
+        s_star, transcript_path=str(f_star['transcript']), require_caller=True,
+        **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}),
+    )
+    assert r_star['ok'] is False and r_star['reason'] == 'marked:star'
+    assert f_star['db'].exists()
+
+    # (c) Live F_OFD_SETLK holder still holds sqlite_lock_held:... (zero deletion).
+    c_lock = _uuid(9803)
+    s_lock = 'agy-' + _uuid(9813)
+    f_lock = env.create_neon_native(c_lock)
+    scope_lock = '/engine-room.slice/agy-9813-g1.scope'
+    env.set_scope_populated(scope_lock, 0)
+    env.insert_session(s_lock, engine='antigravity', engine_session_id=c_lock, transcript_path=str(f_lock['transcript']), run_scope=scope_lock, boot_id=BOOT_1)
+    env.close_via_x6(s_lock)
+    holder_script = (
+        'import os, sqlite3, sys\n'
+        'con = sqlite3.connect(sys.argv[1], isolation_level=None)\n'
+        'con.execute("BEGIN EXCLUSIVE")\n'
+        'sys.stdout.write(f"{os.getpid()}\\n")\n'
+        'sys.stdout.flush()\n'
+        'sys.stdin.read()\n'
+        'con.rollback()\n'
+        'con.close()\n'
+    )
+    proc = subprocess.Popen(
+        [sys.executable, '-c', holder_script, str(f_lock['db'])],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        holder_pid = int(proc.stdout.readline().strip())
+        r_lock = trim.purge_one(s_lock, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+        assert r_lock['ok'] is False and r_lock['reason'] == f'sqlite_lock_held:{c_lock}.db:pid={holder_pid}'
+        assert f_lock['db'].exists()
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+
+    # (d) drain_not_observed on same boot still holds (zero deletion).
+    c_drain = _uuid(9804)
+    s_drain = 'agy-' + _uuid(9814)
+    f_drain = env.create_neon_native(c_drain)
+    scope_drain = '/engine-room.slice/agy-9814-g1.scope'
+    env.set_scope_populated(scope_drain, 0)
+    env.insert_session(
+        s_drain, engine='antigravity', engine_session_id=c_drain,
+        transcript_path=str(f_drain['transcript']), run_scope=scope_drain,
+        boot_id=BOOT_1, generation=2, drained_generation=1,
+    )
+    env.close_via_x6(s_drain)
+    r_drain = trim.purge_one(s_drain, require_caller=True, **env.sweep_kwargs(env={'OPENCODE_SESSION_ID': env.caller_id}))
+    assert r_drain['ok'] is False and r_drain['reason'] == 'drain_not_observed'
+    assert f_drain['db'].exists()

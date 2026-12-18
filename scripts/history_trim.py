@@ -78,6 +78,11 @@ class PurgeHold(Exception):
         super().__init__(self.reason)
 
 
+def _neon_capture_hold(error: history.NeonCaptureError) -> PurgeHold:
+    detail = str(getattr(error, 'message', '') or '').strip()
+    return PurgeHold(f'{error.code}:{detail}' if detail else error.code)
+
+
 # ------------------------------------------------------------------ time, JSON, identity helpers
 
 
@@ -2040,6 +2045,12 @@ def _upsert_operator_waived(store, *, session_id, engine_session_id, recorded_at
         )
 
 
+# @beacon[
+#   id=history-trim@_neon_reduced_history_gate,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Enforce §3.9.2 fact 9 and §3.9.3 T1-T4 reduced-History gate under held history_lock and F_OFD_SETLK (Case 1 recorded path, Case 2 explicit transcript_path or operator_waived, Case 3 carried pre-C7 single-file witness), propagating full NeonCaptureError code:detail through _neon_capture_hold.,
+# ]
 def _neon_reduced_history_gate(
     target,
     c0,
@@ -2073,7 +2084,7 @@ def _neon_reduced_history_gate(
         try:
             _, live_size, live_sha256, _ = history._read_and_hash_neon_source(source_path)
         except history.NeonCaptureError as error:
-            raise PurgeHold(error.code) from None
+            raise _neon_capture_hold(error) from None
 
         hc_ans = room.history_capture(target)
         if isinstance(hc_ans, dict) and hc_ans.get('ok') is True:
@@ -2106,7 +2117,7 @@ def _neon_reduced_history_gate(
                 now=now_iso,
             )
         except history.NeonCaptureError as error:
-            raise PurgeHold(error.code) from None
+            raise _neon_capture_hold(error) from None
 
     # Case 2: Zero owners carry a recorded transcript_path
     if explicit_transcript_path:
@@ -2125,7 +2136,7 @@ def _neon_reduced_history_gate(
                 now=now_iso,
             )
         except history.NeonCaptureError as error:
-            raise PurgeHold(error.code) from None
+            raise _neon_capture_hold(error) from None
 
     if no_transcript and not automatic:
         _upsert_operator_waived(
@@ -2181,7 +2192,7 @@ def _neon_reduced_history_gate(
         try:
             _, live_size, live_sha256, _ = history._read_and_hash_neon_source(w_path)
         except history.NeonCaptureError as error:
-            raise PurgeHold(error.code) from None
+            raise _neon_capture_hold(error) from None
 
         if (live_size, live_sha256) == (w_offset, w_prefix_sha):
             try:
@@ -2220,7 +2231,7 @@ def _neon_reduced_history_gate(
                 now=now_iso,
             )
         except history.NeonCaptureError as error:
-            raise PurgeHold(error.code) from None
+            raise _neon_capture_hold(error) from None
 
     raise PurgeHold('transcript_path_not_recorded')
 
@@ -2806,7 +2817,7 @@ def _execute_rowed_purge(
                         now=now_iso,
                     )
                 except history.NeonCaptureError as error:
-                    raise PurgeHold(error.code) from None
+                    raise _neon_capture_hold(error) from None
             elif no_transcript:
                 _upsert_operator_waived(
                     store, session_id=target, engine_session_id=None,
@@ -3176,7 +3187,7 @@ def _execute_foreign_purge(
                         now=now_iso,
                     )
                 except history.NeonCaptureError as error:
-                    raise PurgeHold(error.code) from None
+                    raise _neon_capture_hold(error) from None
             with store.write('purge') as tx:
                 _check_foreign_unowned_and_unmarked(room, engine, native_id, target, tx=tx)
                 tx.execute(
@@ -4877,7 +4888,7 @@ def _restore_opencode_original(original, sources, item, *, import_session=None):
 #   id=history-trim@_restore_antigravity_original,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Restore an existing pre-cutover Antigravity execution original files-only: Room.session must show close_requested_at not None or the restore holds with nothing written, Host.health.state_root is read only when run members exist, only native and run members are linked no-replace while metadata is skipped, the outcome reports readable not resumable, and it returns no keys so pruned_at stays set,
+#   comment=Restore an existing pre-cutover Antigravity execution original files-only: Room.session must show close_requested_at not None or the restore holds with nothing written, Host.health.state_root is read only when run members exist, only native and run members are linked no-replace while metadata is skipped, the outcome reports readable not resumable, and it returns no keys so purges.state='purged' and legacy archive metadata remain unchanged,
 # ]
 def _restore_antigravity_original(original, sources, host, item, *, room=None, antigravity_root=None):
     """Restore a pre-cutover Neon execution original's run and native files without replacing."""
