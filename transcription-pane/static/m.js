@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
 //   kind=ast,
-//   comment=Phone /m direct-mount shell on the locked Destination 2 routes: one POST /api/send with an explicit target (role:primary default, role:inbox, role:desk or session:<id>), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1 (zero follow-up POST /api/send), Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model) and Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (cache: no-store), dynamic model lists from GET /api/app/metadata through opcAppMetadata with Neon models labelled confirmed at setup, and V2 modules loaded from the same published snapshot. No browser delivery journal, no engine guessed from an id shape, no timer budget and no automatic retry; every failure is surfaced visibly beside live Room state.,
+//   comment=Phone /m direct-mount shell on Destination 2 routes: one POST /api/send with explicit target from #m-send-target (role:primary sticky default, role:inbox, role:desk, or raw session:<id>; sendDeliveryFor currently infers steer vs queue from turnLive), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1, Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model), Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (sessionTarget currently infers isPrimary from meta.seat === role:primary), dynamic model lists from GET /api/app/metadata (Neon labelled confirmed at setup), and V2 modules loaded from the same published snapshot. No browser delivery journal, engine id guess, timer budget, or automatic retry; failures surface visibly beside live Room state.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -150,8 +150,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return data;
   }
 
-  // The explicit Send target selector near the composer: role:primary (default), role:inbox, role:desk, or the
-  // selected Manager's exact session:<id>.
+  // @beacon[
+  //   id=opc-pane@phoneEnsureSendTargetOptions,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Populate phone #m-send-target with fixed role:primary, role:inbox, role:desk plus raw session:<sid> for state.selected/state.target; currently keeps sel.value stuck on role:primary when selecting a non-primary Manager because role:primary remains in wanted, switching only when a session: value was already selected.,
+  // ]
   function ensureSendTargetOptions() {
     const sel=$('send-target'); if (!sel) return;
     const fixed=['role:primary','role:inbox','role:desk'];
@@ -208,7 +212,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSendDelivery,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One phone Send is one POST /api/send to the locked Destination 2 route: an explicit target string (role:primary, role:inbox, role:desk or session:<id>), the pill's retained id as messageUuid, the original and submitted words, the page's recorded reply_segments and delivery queue when queued, then one live Room read of the target session. A 200 with the message row is the acknowledgement; every refusal or transport error throws visibly and the words stay. No retry, receipt loop, journal or engine guessed from an id.,
+  //   comment=One phone Send is one POST /api/send with the target from sendBodyFor (role:primary, role:inbox, role:desk, or session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and delivery (explicit context.delivery, else sendDeliveryFor currently infers steer iff target starts with session: and manager.turnLive === true, otherwise queue), then one live Room read for session: targets. A 200 with the message row is the acknowledgement; refusals or transport errors throw visibly and words stay (current server _send_route passes session:<id> unstripped to Mail.send, returning 503). No retry, receipt loop, journal, or engine id guess.,
   // ]
   async function phoneSendDelivery(context) {
     const body=sendBodyFor(context);
@@ -611,7 +615,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRenderTarget,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The target chip at the right end of the draft chips: the selected Manager as the strip shows it (gauge, bold Manager-Session index, elided name; markManager), shown outside Chat and in Chat while another session is viewed, because the one composer always talks to the selected Manager (state.target). Its tap (phoneStart) goes to Chat, and in Chat brings that Manager's own conversation back (leaveViewer). Display only: no selection, read or draft change.,
+  //   comment=The target chip at the right end of the draft chips: displays the selected Manager (state.target: gauge, Manager-Session index, elided name via markManager) outside Chat and in Chat while viewing another session; its tooltip currently claims Send and Refine go to that Manager even though Send reads #m-send-target (sticky role:primary by default). Tap goes to Chat or leaves read-only viewer; display only.,
   // ]
   function renderTarget() {
     renderOlder();
@@ -828,7 +832,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       createdAt, updatedAt, display,
     };
   }
-  // A fresh GET /api/v2/sessions/<sid> session object mapped as it stands; the engine is its recorded runtime.
+  // A fresh GET /api/v2/sessions/<sid> session object mapped as it stands; the engine is its recorded runtime
+  // (isPrimary is currently inferred from meta.seat === 'role:primary' because session_meta omits holds_seat/is_primary).
   function sessionTarget(meta) {
     if (!meta || typeof meta !== 'object') return null;
     const id=typeof meta.id === 'string' && meta.id ? meta.id : null; if (!id) return null;
@@ -866,8 +871,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     ensureSendTargetOptions();
     renderState();
   }
-  // One fresh live Room read of a session (GET /api/v2/sessions/<sid>, cache no-store). The reply's own session
-  // object replaces RAM state when it still names the selected Manager; any failure is kept and shown visibly.
+  // @beacon[
+  //   id=opc-pane@phoneRefreshRoomState,
+  //   slice_labels=opc-pane,opc-v2,
+  //   kind=ast,
+  //   comment=Read live GET /api/v2/sessions/<sid> (cache no-store), map via sessionTarget, and bind into state.target when still selected (surfacing errors visibly); currently merges listed.isPrimary || fresh.isPrimary over the listed manager row, allowing a stale true primary flag to override a fresh demotion.,
+  // ]
   async function refreshRoomState(sid=null) {
     const id=sid || state.selected || (state.target ? mid(state.target) : null);
     if (!id) return;
@@ -921,7 +930,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSelectManager,
   //   slice_labels=opc-pane,opc-v2-toggle,
   //   kind=ast,
-  //   comment=Selects a Manager chip synchronously: leaves any read-only viewer, persists the selection and draft, switches direct-mounted V2 Conversation and Rounds to that session id, binds the row as state.target and reads its live Room session once from GET /api/v2/sessions/<sid> (no timer, no retry).,
+  //   comment=Selects a Manager chip synchronously: leaves any read-only viewer, persists the selection and draft, switches direct-mounted V2 Conversation and Rounds to that session id, binds the row as state.target (calling ensureSendTargetOptions, which keeps #m-send-target stuck on role:primary unless already on a session: option), and reads its live Room session once via refreshRoomState (no timer, no retry).,
   // ]
   async function selectManager(executionId) {
     const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
@@ -943,7 +952,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
   //   kind=ast,
-  //   comment=Loads #m-managers exclusively from GET /api/v2/managers (cache no-store): every row mapped as it stands with its recorded runtime and context; the selected Manager binds to its listed row or, when it is not among the open Managers, to one fresh GET /api/v2/sessions/<sid> read. Any transport or HTTP failure is surfaced visibly beside the loaded state; nothing is kept as a fallback cache and no other route is polled.,
+  //   comment=Loads #m-managers exclusively from GET /api/v2/managers (cache no-store), mapping each row via managerRow (with raw.is_primary) and binding the selected Manager to its listed row or, when unlisted, one fresh GET /api/v2/sessions/<sid> read; when state.roomSession matches the selected row, currently spreads {...row, ...state.roomSession}, allowing stale roomSession fields including isPrimary to overwrite fresh /api/v2/managers values. Failures surface visibly; no other route is polled.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
