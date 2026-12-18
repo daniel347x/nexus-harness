@@ -373,7 +373,9 @@ bash scripts/oc.sh claude_accounts use <LABEL> [--expected-version N] [--json]
   (carried pre-C7 snapshots keep their stored files byte-identical on resume/fork solely for
   prompt-cache compatibility). Manager generations also set `MANAGER_REQUEST_ENV`
   (`CLAUDE_CODE_FORK_SUBAGENT="0"`) and record `request_env` so Claude Code's native fork tool
-  stays off and Manager forks use `oc.sh seat quick --fork-self`.
+  stays off and Manager forks use `oc.sh seat quick --fork-self --title 'Short title'`.
+  The title is the required inline short value. On OpenCode, use the `oc_self_fork` plugin's actual
+  `--before MESSAGE_ID` boundary as well; never reconstruct a native message id from a session id.
 - **Settings profile (`config/claude-headless-settings.json`):** disables compaction, memory,
   idle compaction, fast mode, git instructions, and attribution; sets one-hour API/MCP/Bash/stream
   timers and omits positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS`. Every fresh launch merges

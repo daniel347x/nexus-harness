@@ -507,17 +507,18 @@ ladders without any crunch JSON file. `sealed_opencode` (OpenCode's public `expe
 stateless combined prompt, explicit model and effort, no tools, MCP or session history, no automatic retry or Claude
 fallback) stays opt-in only.
 
-`--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
-budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max;
-while `engine.sqlite3` holds an enabled `crunch_overlay:boom` ladder, its rungs replace the page's for the boom: Dan's
-Claude-less days, set or removed with `oc.sh room allocator ladders --scope crunch_overlay:boom`, `scripts/claude_crunch.py`;
-the crunch file's old `seat_ladders` key is retired and ignored);
-an unknown name warns and uses
-the next default, and never refuses. **`--no-chinese`** (or
-`OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
-for company-facing programs (`NO_CHINESE_PROGRAMS` in `oc_view_research.py`, e.g. `rule:no_chinese`),
-whoever starts the boom. The writer and the question selector are Claude-only either way (the sealed writer
-accepts only `claude-…` ids). A running or expanded program's Conductors are
+`--research-agent AGENT` explicitly requests a gatherer; `choose_boom_seat` routes the request through the
+declared stage ladder and current seat-choice owner. A refused or unknown choice is an actual result, not a
+promise to substitute a default agent. Program-scoped builds read `Room.program(P).excluded_families`, and
+`read_stage_exclusions` reads that policy again before a stage starts. A missing declaration gives
+`exclusions_not_recorded`; only the authorized caller supplies its actual value through
+`oc.sh room program-meta set "[ap:P]" --exclusions FAMILIES`.
+
+Scope must resolve to an actual recorded Boom program or a recorded session/socket's program, or be explicitly
+declared with `--programless --exclusions FAMILIES`. The latter list is caller-supplied, not a program-policy
+override or an inference from the title. An unknown target is not implicitly programless. These scope and seat
+facts do not prove a program-filtered App cast, finder policy inheritance or automatic model recovery; those
+intended features remain unresolved where their current owner is absent. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
 recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
 the last hour with its Conductors' newest words, deterministic and back in seconds (measured 8–10 s, the local
@@ -535,23 +536,23 @@ Conductor's handoff final to 700 + 900 (`FINAL_CROP`), and up to eight busy sess
 boomed three ways: `-v` adds the standing account (written by a model, cached), a question goes to tool mode, and
 `-v --no-summary` is neither, the raw recent record, free and instant.
 
-**Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find-file F` reads the question
-from a file, and `--find-file -` or `--find -` from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the
-commands to look closer (`view -v`, `card --show`, and `ask` while its conversations are live), or a fork's result
-page (*Manager forks*, *Finding it later*). Quick seats and helpers outside a program never appear. A
-deterministic index, one line per program, newest first, is
-built in seconds from History's program units (so programs whose live sessions were trimmed are there), the 📇
-cards, the last week's live sessions and Workflowy's live and archived `#prog-root` titles (one
-`include_archives` render, kept six hours). One programless finder seat (`--find-agent AGENT`, else
-`OC_VIEW_FIND_AGENT`, else the `helpers` ladder: DeepSeek subscription pools by room, its company-facing order
-under `--no-chinese`) reads the last week's lines, searches the rest,
-digs (sift, cards, archives) only when the index cannot decide, and writes `match [ap:CORE] · why` lines. Its
-socket, `🔎 Boom find · …`, goes untagged into the caller's Manager-Session Dock. The call waits `--wait`
-seconds (default 540; still searching prints one `--wait-on find-…` line, exit 0 for a proven Manager and 2 for other callers); a search usually takes one to two minutes (one took 11), so a Manager
-runs it in the background like a verbose boom (below). The same
-question within the hour shows the stored answer (`--refresh` searches again); `--since 30d` narrows the index.
-Finished receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
-after seven days. A running or unknown claim remains joinable and is not expired by age.
+**Finding a program: `oc.sh view --find-file F`** reads the actual question file (`-` reads stdin).
+The finder builds a fresh index from Room programs, cards, live sessions and recorded fork results, with
+labelled History program and fork-date reads. `--since 30d` selects the requested window. It does not depend
+on a six-hour Workflowy title cache. Results identify actual programs or recorded fork results with their
+match reasons; read the returned source and status rather than infer a match from a title.
+
+`--find-agent AGENT` is an explicit request; there is no environment override. The current finder run is
+programless and initializes `exclusions` to an empty list. There is no automatic exclusion-policy inheritance
+from the programs being searched. That policy gap remains unresolved, not permission to infer an exclusion
+list, add an unsupported flag or treat the search as a policy-filtered route.
+
+Every new question starts a fresh run with no one-hour answer cache. `--wait-on find-…` observes the actual
+named run; it sends no new question. Read ready, failed, cancelled or still-searching output as reported.
+A Manager runs the search in the background and keeps answering Dan. `prune_runs` retains the newest
+KEEP_RUNS finished receipts (currently 200) by recorded finishedAt; nonterminal runs and missing completion
+timestamps are not removed by that selection. It removes only the selected run's recorded scratch when its
+path matches that run. This is count-based receipt retention, not a seven-day sweep.
 
 **One verbose boom, look or ask.** `-v` with no question shows the program's **standing account** (the empty
 question): the latest stored account plus live context. A look checks its records for eligible changes; nothing
@@ -784,12 +785,10 @@ seats, and a second seat has its own child socket and output path. A trim is a f
 its typed end and size check return directly to oldest-first drops, spending no nudge or fallback.
 
 **The standing account's gatherer** uses that same lifecycle and ladder as a question.
-`--research-agent` or `OC_VIEW_RESEARCH_AGENT` names a registered quick agent; model and level come from its file.
-**Under the no-Chinese rule** (read again by the owner, so an old receipt cannot drop it) only allow-listed
-providers start (`anthropic`, `openai`, `xai`, `antigravity`); a disallowed explicit agent does not start. The company-facing
-gatherer ladder uses Haiku instead of GLM. The brief allows helpers only on `quick-haiku55-high`, and a helper
-seen on another provider is named on the account's
-investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
+`--research-agent AGENT` requests the actual registered gatherer. Stage selection uses the declared ladder,
+current exclusions and recorded eligibility through `choose_boom_seat`; model and level come from the selected
+seat facts, not a company-name heuristic or an environment override. Missing policy and refused choices stay
+explicit. No fixed provider allow-list or Haiku substitution is implied by this guide. Its socket (`🔬 Boom research · …`) goes under
 the caller's Manager Session receipt Dock. It receives the frame inline in its first message (the 📇 card whole,
 its Result and Owed a dated snapshot, then the SkyView and the current Briefs, as the writer gets them), then, for
 the gatherer alone, the **references block** (`oc_view_sources.references`: Part A, every Anchor Point, Dock, slice
@@ -910,14 +909,12 @@ gatherer's `Investigated by …` line (its job and asks). Both input figures inc
 window share appears only when known; older answers report that the largest single call was not recorded.
 `Partial answer` labels a usable answer with an unchecked file, or one whose typed turn ended in attention or
 gone. `No new answer` names an exhausted role without a usable answer file; any previous saved answer stays available.
-Overrides, each flag beating its environment
-twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses, and an unsuffixed Claude
-model takes `xhigh`; under both, an enabled `crunch_overlay:boom` ladder in `engine.sqlite3` replaces the page's for
-the boom):
-`--answer-agent` ·
-`OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
-(the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), and `--combiner-model` ·
-`OC_VIEW_COMBINER_MODEL` (Dan cut the separate answer-checker flags under `[ap:CDRNX9]`). Gatherer fallbacks use the shared lifecycle and named ladder, not a refusal word list.
+Explicit stage options are `--answer-agent AGENT`, `--research-agent AGENT`, `--helper-agent AGENT` and
+`--combiner-model MODEL[:EFFORT]`. They are actual requests, not environment-variable aliases or a promise
+to recover an invalid choice automatically. Current scope, declared ladders, exclusions and the shared
+seat-choice owner determine admitted seats. Missing or refused facts remain visible; do not infer a replacement
+agent, a fixed provider exception or a company policy from prose. Gatherer lifecycle decisions use the actual
+recorded outcome and named ladder, not a refusal word list.
 The Max quota is checked before gathering only for a fresh Claude
 answering rung; a claimed seat is collected without another admission check. A failed start, including a full
 seat cap, follows the same one-fallback table; there is no separate cap retry loop. A boom seat (launcher `oc_view.answer` or
@@ -931,7 +928,8 @@ Workflowy marker AP:** callers wait with `oc.sh view --wait-on RUN --wait …` (
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
 structured detail for that program, whatever its age. Several named programs retain input order. `--since`,
-`--all`, `-v`, `--no-summary`, `--summary-model`, `--tools` and its overrides, `--research-agent`, `--no-chinese`,
+`--all`, `-v`, `--no-summary`, `--summary-model`, `--tools` and its overrides, `--research-agent`,
+`--programless` and `--exclusions` for explicit programless scope,
 `--hint`, `--hint-file`, `--keep-under`, `--wait` and `--wait-on` retain the NOW meanings above (with `--json`, the `--wait-on` line goes to stderr; `--keep-under`'s rows are `detail.summary.kept`). An answer stays
 in the existing `detail.summary.text` field; the v1 envelope and nine original summary fields keep their types.
 Optional `mode`, `cache`, `coverage`, `live`, common `update`, `notes` and `build` (route, kind, estimates and
@@ -1656,9 +1654,8 @@ and `--account` select the report; `--hours-per-week` selects the workload targe
 `usage_db rates [--since 14d]` gives agent × seat × context-band session cost
 quartiles per seat-hour and busy hour in each pool's own unit, with token/call
 rates, relative speed and a separate post-2026-11-10 Conductor cut. `--json` is
-exactly the solver's pool-unit `rates` list (`--json --detail`: the whole report with seat hours, which
-`allocator pools` reads); rows without a meter fit remain
-API-dollar-only in Markdown rather than mixing units in the solver input.
+the pool-unit `rates` list (`--json --detail`: the whole report with seat hours); rows without a meter fit remain
+API-dollar-only in Markdown rather than mixing units.
 `usage_db sample` records one snapshot, including explicitly estimated ledger windows for
 any pool still on a ledger account (Open Design's month today; Go and Command Code read real meters). `oc.sh posture` bands those separate pools by the same
 worst-window rule as provider meters; their source data age and estimate labels stay visible.

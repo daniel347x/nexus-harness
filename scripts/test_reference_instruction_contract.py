@@ -93,3 +93,37 @@ def test_reference_peek_and_freeze_examples_match_their_current_parsers():
     )
     assert parsed.command == "freeze"
     assert not hasattr(parsed, "by")
+
+
+def test_boom_reference_uses_recorded_exclusions_and_explicit_stage_options():
+    text = REFERENCE.read_text(encoding="utf-8")
+    for obsolete in (
+        "OC_VIEW_NO_CHINESE", "NO_CHINESE_PROGRAMS", "**`--no-chinese`**",
+        "`--research-agent`, `--no-chinese`", "OC_VIEW_RESEARCH_AGENT",
+        "OC_VIEW_FIND_AGENT", "OC_VIEW_ANSWER_AGENT", "OC_VIEW_HELPER_AGENT",
+        "OC_VIEW_COMBINER_MODEL", "an unknown agent warns and uses the default",
+        "under `--no-chinese`", "`allocator pools` reads",
+    ):
+        assert obsolete not in text
+    for current in (
+        "Room.program(P).excluded_families", "--programless --exclusions FAMILIES",
+        "read_stage_exclusions", "choose_boom_seat", "exclusions_not_recorded",
+        "program-filtered App cast", "finder policy inheritance",
+        "no automatic exclusion-policy inheritance",
+    ):
+        assert current in text
+
+
+def test_find_reference_describes_fresh_search_without_a_reuse_cache():
+    text = REFERENCE.read_text(encoding="utf-8")
+    find = text.split("**Finding a program:", 1)[1].split("**One verbose boom", 1)[0]
+    for obsolete in ("same\nquestion within the hour", "kept six hours", "swept\nafter seven days"):
+        assert obsolete not in find
+    for current in ("fresh", "no one-hour answer cache", "KEEP_RUNS", "programless",
+                    "exclusions", "no environment override"):
+        assert current in find
+
+
+def test_host_manager_fork_reference_names_the_required_inline_title():
+    text = (ROOT / "docs" / "claude-headless-host.md").read_text(encoding="utf-8")
+    assert "Manager forks use `oc.sh seat quick --fork-self --title 'Short title'`" in text
