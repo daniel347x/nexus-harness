@@ -1156,3 +1156,277 @@ def test_nonzero_launch_exit_fails_loud_and_suppresses_watchdog_for_pass_and_set
         assert res_ok["errors"] == []
     finally:
         store.close()
+
+
+# ==============================================================================
+# [ap:AOSNVP] R1 · Mail.step Step 2 session_closed sender return notifications
+# ==============================================================================
+
+
+def test_step2_session_closed_sender_target_resolution_and_exclusions(tmp_path: Path) -> None:
+    """R1: Step 2 notifies resolved sender target once on steer/ask/answer/carry returns; excludes warm, self, notice/ring, and superseded."""
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:R1OPEN]", lifecycle="open")
+            _seed_program(tx, "[ap:R1SEAL]", lifecycle="sealed")
+
+            # Closed Neon recipient
+            _seed_session(tx, "agy-closed", engine="antigravity", role="worker", program="[ap:R1OPEN]", close_requested_at=900.0)
+
+            # Senders covering every target-resolution branch:
+            # 1. Open program seat holder -> program:[ap:R1OPEN]
+            _seed_session(tx, "cc-cond-open", role="conductor", program="[ap:R1OPEN]", seat="program:[ap:R1OPEN]", holds_seat=1)
+            # 2. Seated Conductor of sealed program -> role:primary
+            _seed_session(tx, "cc-cond-seal", role="conductor", program="[ap:R1SEAL]", seat="program:[ap:R1SEAL]", holds_seat=1)
+            # 3. Replaced standing role:desk holder -> role:desk (current holder)
+            _seed_session(tx, "cc-desk-old", role="desk", seat="role:desk", holds_seat=0, close_requested_at=850.0)
+            _seed_session(tx, "cc-desk-cur", role="desk", seat="role:desk", holds_seat=1)
+            # 4. Open unseated sender -> its session id
+            _seed_session(tx, "cc-unseated-open", role="worker", program="[ap:R1OPEN]")
+            # 5. Closed unseated sender of open program -> program:[ap:R1OPEN]
+            _seed_session(tx, "cc-unseated-closed-open", role="worker", program="[ap:R1OPEN]", close_requested_at=860.0)
+            # 6. Closed unseated sender of sealed program -> role:primary
+            _seed_session(tx, "cc-unseated-closed-seal", role="worker", program="[ap:R1SEAL]", close_requested_at=870.0)
+            # 7. Primary seat holder (needed so primary notices exist cleanly)
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1)
+
+            # Returnable kinds: steer, ask, answer, carry
+            m1 = _insert_msg(tx, key="r1-cond-open", kind="steer", sender="cc-cond-open", to="agy-closed", body="s1")
+            m2 = _insert_msg(tx, key="r1-cond-seal", kind="ask", sender="cc-cond-seal", to="agy-closed", body="s2")
+            m3 = _insert_msg(tx, key="r1-desk-old", kind="steer", sender="cc-desk-old", to="agy-closed", body="s3")
+            m4 = _insert_msg(tx, key="r1-unseat-open", kind="steer", sender="cc-unseated-open", to="agy-closed", body="s4")
+            m5 = _insert_msg(tx, key="r1-unseat-c-open", kind="steer", sender="cc-unseated-closed-open", to="agy-closed", body="s5")
+            m6 = _insert_msg(tx, key="r1-unseat-c-seal", kind="steer", sender="cc-unseated-closed-seal", to="agy-closed", body="s6")
+            m7 = _insert_msg(tx, key="r1-nonsess", kind="steer", sender="job:oc-boom", to="agy-closed", body="s7")
+
+            # Answer kind (replied to ask by agy-closed)
+            ask_id = _insert_msg(tx, key="r1-ask-src", kind="ask", sender="agy-closed", to="cc-unseated-open", body="q")
+            m8_ans = int(
+                state_messages.insert_message(
+                    tx,
+                    key="r1-ans",
+                    kind="answer",
+                    sender="cc-unseated-open",
+                    to="agy-closed",
+                    reply_to=ask_id,
+                    body="a",
+                    delivery="steer",
+                )[0]["id"]
+            )
+
+            # Exclusions (ZERO session-closed notices):
+            # - warm sender
+            m_warm = _insert_msg(tx, key="r1-warm", kind="steer", sender="job:oc-base-warm", to="agy-closed", body="w")
+            # - self-target (sender == closed target)
+            m_self = _insert_msg(tx, key="r1-self", kind="steer", sender="agy-closed", to="agy-closed", body="self")
+            # - notice and ring kinds
+            m_note = _insert_msg(tx, key="r1-note", kind="notice", sender="engine", to="agy-closed", body="n")
+            m_ring = _insert_msg(tx, key="r1-ring", kind="ring", sender="cc-cond-open", to="agy-closed", wake="at:500", body="r")
+            # - superseded return
+            m_sup = _insert_msg(tx, key="r1-sup-1", kind="steer", sender="cc-cond-open", to="agy-closed", body="sup")
+            tx.execute(
+                """INSERT INTO messages(key, kind, sender, "to", body, supersedes, wake, delivery, created_at, state, claims)
+                   VALUES ('r1-sup-2', 'steer', 'cc-cond-open', 'cc-unseated-open', 'new', ?, 'now', 'steer', 1001.0, 'waiting', 0)""",
+                (m_sup,),
+            )
+
+        res = Mail(store, clock=lambda: 1050.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        assert res["errors"] == []
+
+        notices = store.read(
+            "SELECT key, sender, \"to\", body FROM messages WHERE key LIKE 'session-closed:%' ORDER BY id ASC"
+        )
+        by_key = {row["key"]: dict(row) for row in notices}
+        expected = {
+            f"session-closed:{m1}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
+            f"session-closed:{m2}:role:primary": ("role:primary", "ask"),
+            f"session-closed:{m3}:role:desk": ("role:desk", "steer"),
+            f"session-closed:{m4}:cc-unseated-open": ("cc-unseated-open", "steer"),
+            f"session-closed:{m5}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
+            f"session-closed:{m6}:role:primary": ("role:primary", "steer"),
+            f"session-closed:{m7}:role:primary": ("role:primary", "steer"),
+            f"session-closed:{m8_ans}:cc-unseated-open": ("cc-unseated-open", "answer"),
+            # Closed unseated self-sender in open program resolves to its open program Conductor (never to closed agy-closed itself).
+            f"session-closed:{m_self}:program:[ap:R1OPEN]": ("program:[ap:R1OPEN]", "steer"),
+        }
+        assert set(by_key) == set(expected)
+        for key, (exp_to, exp_kind) in expected.items():
+            row = by_key[key]
+            assert row["sender"] == "engine"
+            assert row["to"] == exp_to
+            assert row["to"] != "agy-closed"
+            assert "session_closed" in row["body"]
+            assert exp_kind in row["body"]
+
+        for excluded_mid in (m_warm, m_note, m_ring, m_sup):
+            assert not any(k.startswith(f"session-closed:{excluded_mid}:") for k in by_key)
+    finally:
+        store.close()
+
+
+def test_step2_session_closed_ring_dedup_ownership_and_multihop_carry_chain(tmp_path: Path) -> None:
+    """R1: Open-holder seat/session rings suppress duplicate notices across full carry chains; closed/replaced/sealed/watcher/superseded rings do not."""
+    from engine.msg.worker import evaluate_wake
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:R1P1]", lifecycle="open")
+            _seed_program(tx, "[ap:R1P2]", lifecycle="open")
+            _seed_program(tx, "[ap:R1PS]", lifecycle="sealed")
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1)
+
+            # Closed Neon workers
+            _seed_session(tx, "agy-c1", engine="antigravity", role="worker", program="[ap:R1P1]", close_requested_at=900.0)
+            _seed_session(tx, "agy-c2", engine="antigravity", role="worker", program="[ap:R1P1]", close_requested_at=900.0)
+            _seed_session(tx, "agy-c3", engine="antigravity", role="worker", program="[ap:R1P2]", close_requested_at=900.0)
+
+            # Open seated Conductor (holds_seat=1) -> owns session-addressed ring (dispatch_two_tx pattern) AND seat-addressed ring
+            _seed_session(tx, "cc-cond-1", role="conductor", program="[ap:R1P1]", seat="program:[ap:R1P1]", holds_seat=1)
+            # Another unrelated watcher
+            _seed_session(tx, "cc-watcher", role="worker", program="[ap:R1P1]")
+
+            # Case A: Open current holder owns session-addressed ring -> 0 notices, ring wakes via evaluate_wake
+            m_sess_ring = _insert_msg(tx, key="r1-a-msg", kind="steer", sender="cc-cond-1", to="agy-c1", body="a")
+            r_sess = _insert_msg(
+                tx, key="r1-a-ring", kind="ring", sender="cc-cond-1", to="cc-cond-1", wake=f"covered:{m_sess_ring}", body="w"
+            )
+
+            # Case B: Open current holder owns seat-addressed ring -> 0 notices
+            m_seat_ring = _insert_msg(tx, key="r1-b-msg", kind="steer", sender="cc-cond-1", to="agy-c1", body="b")
+            r_seat = _insert_msg(
+                tx, key="r1-b-ring", kind="ring", sender="cc-cond-1", to="program:[ap:R1P1]", wake=f"covered:{m_seat_ring}", body="w"
+            )
+
+            # Case C: Different watcher owns ring -> watcher ring wakes AND sender STILL gets 1 notice
+            m_other_watch = _insert_msg(tx, key="r1-c-msg", kind="steer", sender="cc-cond-1", to="agy-c1", body="c")
+            r_watcher = _insert_msg(
+                tx, key="r1-c-ring", kind="ring", sender="cc-watcher", to="cc-watcher", wake=f"covered:{m_other_watch}", body="w"
+            )
+
+            # Case D: Superseded ring on sender does NOT suppress notice
+            m_sup_ring_msg = _insert_msg(tx, key="r1-d-msg", kind="steer", sender="cc-cond-1", to="agy-c1", body="d")
+            r_sup_old = _insert_msg(
+                tx, key="r1-d-ring-old", kind="ring", sender="cc-cond-1", to="cc-cond-1", wake=f"covered:{m_sup_ring_msg}", body="old"
+            )
+            tx.execute(
+                """INSERT INTO messages(key, kind, sender, "to", body, supersedes, wake, delivery, created_at, state, claims)
+                   VALUES ('r1-d-ring-new', 'ring', 'cc-cond-1', 'cc-cond-1', 'new', ?, 'at:9999', 'steer', 1001.0, 'waiting', 0)""",
+                (r_sup_old,),
+            )
+
+            # Case E: Replaced OPEN holder (holds_seat=0) with session ring -> must NOT suppress successor's notice!
+            _seed_session(tx, "cc-cond-replaced", role="conductor", program="[ap:R1P2]", seat="program:[ap:R1P2]", holds_seat=0)
+            _seed_session(tx, "cc-cond-succ", role="conductor", program="[ap:R1P2]", seat="program:[ap:R1P2]", holds_seat=1)
+            m_replaced = _insert_msg(tx, key="r1-e-msg", kind="steer", sender="cc-cond-replaced", to="agy-c3", body="e")
+            _insert_msg(
+                tx, key="r1-e-ring", kind="ring", sender="cc-cond-replaced", to="cc-cond-replaced", wake=f"covered:{m_replaced}", body="w"
+            )
+
+            # Case F: Closed holder (close_requested_at IS NOT NULL) with session ring -> must NOT suppress successor's notice!
+            _seed_session(
+                tx, "cc-desk-closed", role="desk", seat="role:desk", holds_seat=0, close_requested_at=800.0
+            )
+            _seed_session(tx, "cc-desk-live", role="desk", seat="role:desk", holds_seat=1)
+            m_closed_sender = _insert_msg(tx, key="r1-f-msg", kind="steer", sender="cc-desk-closed", to="agy-c1", body="f")
+            _insert_msg(
+                tx, key="r1-f-ring", kind="ring", sender="cc-desk-closed", to="cc-desk-closed", wake=f"covered:{m_closed_sender}", body="w"
+            )
+
+            # Case G: Open Conductor of SEALED program (holds_seat=1, target falls back to role:primary) with session ring -> MUST NOT suppress role:primary notice!
+            _seed_session(tx, "cc-cond-sealed-open", role="conductor", program="[ap:R1PS]", seat="program:[ap:R1PS]", holds_seat=1)
+            m_sealed_fb = _insert_msg(tx, key="r1-g-msg", kind="steer", sender="cc-cond-sealed-open", to="agy-c1", body="g")
+            _insert_msg(
+                tx,
+                key="r1-g-ring",
+                kind="ring",
+                sender="cc-cond-sealed-open",
+                to="cc-cond-sealed-open",
+                wake=f"covered:{m_sealed_fb}",
+                body="w",
+            )
+
+            # Case H: Multi-hop carry chain M1 -> M2 -> M3 (carry_of=M1) with sender session ring on INTERMEDIATE M2!
+            m_h1 = _insert_msg(tx, key="r1-h-m1", kind="steer", sender="cc-cond-1", to="agy-c2", body="hop1")
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'agy-c2', passed_seq = 1, generation = 1 WHERE id = ?",
+                (m_h1,),
+            )
+            m_h2 = int(state_messages.carry(tx, m_h1, now=910.0)[0]["id"])
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'agy-c2', passed_seq = 2, generation = 2 WHERE id = ?",
+                (m_h2,),
+            )
+            m_h3 = int(state_messages.carry(tx, m_h2, now=920.0)[0]["id"])
+            # Ring watches INTERMEDIATE hop m_h2 (neither root m_h1 nor returned m_h3)!
+            r_mid_hop = _insert_msg(
+                tx, key="r1-h-ring-m2", kind="ring", sender="cc-cond-1", to="cc-cond-1", wake=f"covered:{m_h2}", body="watch m2"
+            )
+
+        res = Mail(store, clock=lambda: 1050.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        assert res["errors"] == []
+
+        notices = store.read("SELECT key, \"to\" FROM messages WHERE key LIKE 'session-closed:%'")
+        by_key = {row["key"]: row["to"] for row in notices}
+
+        # Suppressed (open holder's own session ring, seat ring, and intermediate-hop carry ring):
+        assert not any(k.startswith(f"session-closed:{m_sess_ring}:") for k in by_key)
+        assert not any(k.startswith(f"session-closed:{m_seat_ring}:") for k in by_key)
+        assert not any(k.startswith(f"session-closed:{m_h3}:") for k in by_key)
+
+        # Emitted (other watcher, superseded ring, replaced open holder, closed holder, sealed-program fallback):
+        assert by_key[f"session-closed:{m_other_watch}:program:[ap:R1P1]"] == "program:[ap:R1P1]"
+        assert by_key[f"session-closed:{m_sup_ring_msg}:program:[ap:R1P1]"] == "program:[ap:R1P1]"
+        assert by_key[f"session-closed:{m_replaced}:program:[ap:R1P2]"] == "program:[ap:R1P2]"
+        assert by_key[f"session-closed:{m_closed_sender}:role:desk"] == "role:desk"
+        assert by_key[f"session-closed:{m_sealed_fb}:role:primary"] == "role:primary"
+
+        # Verify actual evaluate_wake wakes every real ring once with rang_on='returned'.
+        with store.read_snapshot() as snap:
+            from engine.room import _SnapshotTx
+
+            rtx = _SnapshotTx(snap)
+            for rid in (r_sess, r_seat, r_watcher, r_mid_hop):
+                row = rtx.execute("SELECT * FROM messages WHERE id = ?", (rid,)).fetchone()
+                assert evaluate_wake(rtx, dict(row), now=1050.0) == (True, "returned", None)
+
+        # Verify EXPLAIN QUERY PLAN uses existing indexes with zero SCAN messages.
+        eqp_carry = " ".join(
+            r[3]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE carry_of = ? ORDER BY id ASC",
+                (m_h1,),
+            )
+        )
+        assert "idx_messages_carry_of" in eqp_carry
+        assert "SCAN messages" not in eqp_carry
+
+        eqp_rings = " ".join(
+            r[3]
+            for r in store.read(
+                'EXPLAIN QUERY PLAN SELECT id, carry_of FROM messages '
+                'WHERE "to" = ? AND state = \'waiting\' '
+                "AND kind = 'ring' AND wake IN (?, ?, ?) ORDER BY id ASC",
+                ("program:[ap:R1P1]", f"covered:{m_h1}", f"covered:{m_h2}", f"covered:{m_h3}"),
+            )
+        )
+        assert (
+            "idx_messages_to_wake_id" in eqp_rings or "idx_messages_to_state_id" in eqp_rings
+        ), eqp_rings
+        assert "SCAN messages" not in eqp_rings
+    finally:
+        store.close()
+

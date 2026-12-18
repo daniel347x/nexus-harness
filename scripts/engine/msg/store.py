@@ -311,7 +311,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode (nonzero exit records error to stderr and errors without appending to launched/settlers_launched) with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02 + AOSNVP R1) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed) emitting atomic keyed session-closed:<mid>:<target> engine notices on steer/ask/answer/carry returns (excluding warm/self) iff neither resolved target nor open current-holder session owns a non-superseded waiting covered: ring across the full carry_of chain, evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode (nonzero exit records error to stderr and errors without appending to launched/settlers_launched) with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
     # ]
     def step(
         self,
@@ -573,7 +573,7 @@ class Mail:
         for mid in return_candidates:
             def _return_one(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
                 fresh = cur_tx.execute(
-                    'SELECT id, "to", state, carry_of FROM messages WHERE id = ?',
+                    'SELECT id, "to", kind, sender, state, carry_of FROM messages WHERE id = ?',
                     (_mid,),
                 ).fetchone()
                 if fresh is None or fresh["state"] != "waiting":
@@ -600,6 +600,102 @@ class Mail:
                             (_mid,),
                         )
                         if cur.rowcount == 1:
+                            if (
+                                fresh["kind"] in ("steer", "ask", "answer", "carry")
+                                and fresh["sender"] != "job:oc-base-warm"
+                            ):
+                                sender = fresh["sender"]
+                                sender_row = (
+                                    cur_tx.execute(
+                                        "SELECT id, seat, holds_seat, program, close_requested_at "
+                                        "FROM sessions WHERE id = ?",
+                                        (sender,),
+                                    ).fetchone()
+                                    if isinstance(sender, str) and sender
+                                    else None
+                                )
+                                if sender_row is not None:
+                                    seat = sender_row["seat"]
+                                    if isinstance(seat, str) and seat:
+                                        if seat.startswith("program:"):
+                                            prow = cur_tx.execute(
+                                                "SELECT lifecycle FROM programs WHERE id = ?",
+                                                (seat[len("program:") :],),
+                                            ).fetchone()
+                                            target = (
+                                                seat
+                                                if (prow is not None and prow["lifecycle"] == "open")
+                                                else "role:primary"
+                                            )
+                                        else:
+                                            target = seat
+                                    elif sender_row["close_requested_at"] is None:
+                                        target = str(sender_row["id"])
+                                    elif isinstance(sender_row["program"], str) and sender_row["program"]:
+                                        prow = cur_tx.execute(
+                                            "SELECT lifecycle FROM programs WHERE id = ?",
+                                            (sender_row["program"],),
+                                        ).fetchone()
+                                        target = (
+                                            f"program:{sender_row['program']}"
+                                            if (prow is not None and prow["lifecycle"] == "open")
+                                            else "role:primary"
+                                        )
+                                    else:
+                                        target = "role:primary"
+                                else:
+                                    target = "role:primary"
+
+                                if target != fresh["to"]:
+                                    carry_ids = [
+                                        int(r["id"])
+                                        for r in cur_tx.execute(
+                                            "SELECT id FROM messages WHERE carry_of = ? ORDER BY id ASC",
+                                            (root_id,),
+                                        ).fetchall()
+                                    ]
+                                    chain_ids = sorted({root_id, _mid, *carry_ids})
+                                    ring_wakes = tuple(f"covered:{cid}" for cid in chain_ids)
+                                    ring_addresses = [target]
+                                    if (
+                                        sender_row is not None
+                                        and sender_row["close_requested_at"] is None
+                                        and sender_row["holds_seat"] == 1
+                                        and sender_row["seat"] == target
+                                        and sender_row["id"] != target
+                                    ):
+                                        ring_addresses.append(str(sender_row["id"]))
+                                    wake_ph = ", ".join("?" for _ in ring_wakes)
+                                    ring_rows: list[Any] = []
+                                    for ring_addr in ring_addresses:
+                                        ring_rows.extend(
+                                            cur_tx.execute(
+                                                f'SELECT id, carry_of FROM messages '
+                                                f'WHERE "to" = ? AND state = \'waiting\' '
+                                                f"AND kind = 'ring' AND wake IN ({wake_ph}) "
+                                                f"ORDER BY id ASC",
+                                                (ring_addr, *ring_wakes),
+                                            ).fetchall()
+                                        )
+                                    already_ringing = any(
+                                        not state_messages.is_superseded(
+                                            cur_tx,
+                                            int(r["carry_of"]) if r["carry_of"] is not None else int(r["id"]),
+                                        )
+                                        for r in ring_rows
+                                    )
+                                    if not already_ringing:
+                                        state_messages.notice(
+                                            cur_tx,
+                                            key=f"session-closed:{_mid}:{target}",
+                                            sender="engine",
+                                            to=target,
+                                            body=(
+                                                f"Message M-{_mid} ({fresh['kind']}) to closed session {fresh['to']} "
+                                                f"was not delivered (returned: session_closed)"
+                                            ),
+                                            now=ts,
+                                        )
                             return {"id": _mid, "returned_why": "session_closed"}
                 return None
 

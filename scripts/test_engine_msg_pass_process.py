@@ -1968,3 +1968,110 @@ def test_single_wake_evaluator_parity_process_gone_and_not_known(
         _assert_all(True, "host rebooted")
     finally:
         store.close()
+
+
+def test_r1_representative_pass_process_session_closed_return_and_notice_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 representative cross-layer proof: Step 2 returns closed-Neon steer and queues a real deliverable notice picked in the next pass."""
+    from engine.msg.store import Mail
+
+    _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-r1-rep", live_pids={6001: 8001})
+    store = _open_store_with_purge(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:R1REP1]")
+            _seed_session(
+                tx,
+                "cc-cond-rep",
+                engine="claude",
+                role="conductor",
+                program="[ap:R1REP1]",
+                seat="program:[ap:R1REP1]",
+                seat_number=1,
+                holds_seat=1,
+                pid=6001,
+                pid_start=8001,
+                boot_id="boot-r1-rep",
+            )
+            _seed_session(
+                tx,
+                "agy-wk-rep",
+                engine="antigravity",
+                role="worker",
+                program="[ap:R1REP1]",
+                pid=6001,
+                pid_start=8001,
+                boot_id="boot-r1-rep",
+                close_requested_at=1050.0,
+            )
+            m_first = _insert_msg(
+                tx,
+                key="r1-rep-first",
+                kind="steer",
+                sender="cc-cond-rep",
+                to="cc-cond-rep",
+                body="seat birth",
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'cc-cond-rep', generation = 1, passed_seq = 1 WHERE id = ?",
+                (m_first,),
+            )
+            tx.execute("UPDATE sessions SET seat_input = ? WHERE id = 'cc-cond-rep'", (m_first,))
+            m_lost = _insert_msg(
+                tx,
+                key="r1-rep-lost",
+                kind="steer",
+                sender="cc-cond-rep",
+                to="agy-wk-rep",
+                body="stage-1 veto steer",
+            )
+
+        res = Mail(store, clock=lambda: 1100.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        assert res["errors"] == []
+        assert any(r["id"] == m_lost and r["returned_why"] == "session_closed" for r in res["returned"])
+        notice_rows = store.read(
+            "SELECT id, key, sender, \"to\", kind, state, body FROM messages WHERE key = ?",
+            (f"session-closed:{m_lost}:program:[ap:R1REP1]",),
+        )
+        assert len(notice_rows) == 1
+        nrow = notice_rows[0]
+        assert nrow["sender"] == "engine"
+        assert nrow["to"] == "program:[ap:R1REP1]"
+        assert nrow["kind"] == "notice"
+        assert "session_closed" in nrow["body"]
+        # The newly inserted notice is picked in Step 3 of the SAME pass for cc-cond-rep and delivered by pass_one!
+        assert any(p["id"] == nrow["id"] and p["target_session"] == "cc-cond-rep" for p in res["picked"])
+
+        delivered_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def _fake_host_send(eng: str, payload: dict[str, Any]) -> dict[str, Any]:
+            delivered_calls.append((eng, payload))
+            return {"status": "written", "native_id": "nat-r1-notice"}
+
+        p_res = pass_one(
+            store,
+            nrow["id"],
+            halt_lock_path=tmp_path / "no-halt.lock",
+            host_send=_fake_host_send,
+            read_proc=lambda *_a, **_kw: "alive",
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+            clock=lambda: 1101.0,
+        )
+        assert p_res["claimed"] is True
+        assert p_res["outcome"] == "passed"
+        assert len(delivered_calls) == 1
+        assert delivered_calls[0][0] == "claude"
+        assert "session_closed" in str(delivered_calls[0][1])
+    finally:
+        store.close()
+
