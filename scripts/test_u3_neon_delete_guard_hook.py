@@ -840,3 +840,154 @@ def test_pretooluse_reads_declared_decision_attributes_directly_no_fail_open_pro
     finally:
         _terminate_sessions(h)
         eng.close()
+
+
+def test_live_private_fork_duplicate_hooks_production_bridge_preinvocation_and_pretooluse(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """B4(b) production-bridge proof for live private-workspace forks (p3_3):
+
+    Proves end-to-end across real AF_UNIX host socket, real Runtime._handle_hook, real DeliveryQueue,
+    real delete_guard, and two separate agy_hooks.py subprocess invocations — one from an isolated
+    older-snapshot directory (mirroring base_ws/.agents/hooks.json with no sibling modules beside it,
+    importing Client via child's AGY_SCRIPTS) and one from the current snapshot (child_ws/.agents/hooks.json):
+    - Duplicate PreInvocation emits pending DeliveryQueue injectSteps ONCE and returns {} on call #2
+      (logging one benign watermark_not_advanced warning with zero double emission);
+    - Duplicate PreToolUse(run_command) returns identical allow/deny and commits at most ONE keyed
+      delete-guard denial notice in engine.sqlite3.
+    """
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _seed_delete_guard_mode(eng, "enforce")
+    h = _make_host(tmp_path, eng)
+
+    # Isolated older-snapshot agy_hooks.py copy (no sibling claude_headless modules beside it).
+    old_snap_hook = tmp_path / "old-snapshot" / "scripts" / "claude_headless" / "agy_hooks.py"
+    old_snap_hook.parent.mkdir(parents=True, exist_ok=True)
+    old_snap_hook.write_text(HOOK_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+    child_cid = str(uuid.uuid4())
+    artifact_dir = tmp_path / "brain" / child_cid
+    step_output = artifact_dir / ".system_generated" / "steps" / "2" / "output.txt"
+    step_output.parent.mkdir(parents=True, exist_ok=True)
+    retained_payload_text = "WF_RETAINED_BRIDGE_MARKER_" + ("X" * 4096)
+    step_output.write_text(retained_payload_text, encoding="utf-8")
+
+    async def _run() -> None:
+        server = await asyncio.start_unix_server(h.connection, path=str(h.socket_path))
+        try:
+            launched = await h.antigravity.launch(
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                system_prompt="neon fork bridge test",
+                role="worker",
+                auto_setup=False,
+            )
+            exec_id = launched["execution_id"]
+            sid = exec_id[4:]
+            sess = h.antigravity.sessions[sid]
+            sess.engine_session_id = child_cid
+            assert isinstance(sess.binding, str)
+
+            hook_env = {
+                **os.environ,
+                "AGY_CONTEXT_EXECUTION_ID": exec_id,
+                "AGY_CONTEXT_GENERATION": "1",
+                "AGY_CONTEXT_BINDING": sess.binding,
+                "AGY_CONTEXT_HOST_SOCKET": str(h.socket_path),
+                "AGY_SCRIPTS": _SCRIPTS,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+
+            async def _invoke(script: Path, payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+                return await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-B", str(script)],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    env=hook_env,
+                    check=False,
+                )
+
+            # 1. Seed one retained oversized Workflowy tool result via real PostToolUse -> DeliveryQueue.
+            post_payload = {
+                "hookEventName": "PostToolUse",
+                "conversationId": child_cid,
+                "artifactDirectoryPath": str(artifact_dir),
+                "stepIdx": 2,
+                "toolCall": {
+                    "id": "call_wf_fork_bridge_1",
+                    "name": "mcp_workflowy_node",
+                    "args": {"verb": "read", "params": {"node_handle": "[ap:TEST01]"}},
+                },
+                "result": "The tool's output was truncated due to being too long.",
+            }
+            res_post = await _invoke(HOOK_SCRIPT, post_payload)
+            assert res_post.returncode == 0, res_post.stderr
+            assert json.loads(res_post.stdout) == {}
+            q_path = Path(sess.run_dir) / "queue.json"
+            q_before = json.loads(q_path.read_text(encoding="utf-8"))
+            assert q_before["watermark"] == -1
+            assert [row["tool_call_id"] for row in q_before["pending"]] == ["call_wf_fork_bridge_1"]
+
+            # 2. Duplicate PreInvocation (old base_ws snapshot first, then child_ws snapshot, same initialNumSteps).
+            pre_inv_payload = {
+                "hookEventName": "PreInvocation",
+                "conversationId": child_cid,
+                "rootConversationId": child_cid,
+                "artifactDirectoryPath": str(artifact_dir),
+                "transcriptPath": str(artifact_dir / ".system_generated" / "logs" / "transcript_full.jsonl"),
+                "invocationNum": 0,
+                "initialNumSteps": 3,
+                "cwd": str(tmp_path),
+            }
+            with caplog.at_level("WARNING"):
+                res_inv_1 = await _invoke(old_snap_hook, pre_inv_payload)
+                res_inv_2 = await _invoke(HOOK_SCRIPT, pre_inv_payload)
+
+            assert res_inv_1.returncode == 0, res_inv_1.stderr
+            out_inv_1 = json.loads(res_inv_1.stdout)
+            assert "injectSteps" in out_inv_1 and len(out_inv_1["injectSteps"]) >= 1
+            joined_injected = "".join(step["userMessage"] for step in out_inv_1["injectSteps"])
+            assert "WF_RETAINED_BRIDGE_MARKER_" in joined_injected
+
+            assert res_inv_2.returncode == 0, res_inv_2.stderr
+            assert json.loads(res_inv_2.stdout) == {}
+            assert any("initialNumSteps=3 <= watermark=3" in rec.getMessage() for rec in caplog.records)
+
+            q_after = json.loads(q_path.read_text(encoding="utf-8"))
+            assert q_after["watermark"] == 3
+            assert q_after["pending"] == []
+
+            # 3. Duplicate PreToolUse(run_command): safe allow + dangerous deny commit at most ONE I-3 notice.
+            safe_payload = _pretool_payload(command="ls -la", call_id="toolu_fork_safe_1", cwd=str(tmp_path))
+            safe_payload["conversationId"] = child_cid
+            res_safe_1 = await _invoke(old_snap_hook, safe_payload)
+            res_safe_2 = await _invoke(HOOK_SCRIPT, safe_payload)
+            assert res_safe_1.returncode == 0 and json.loads(res_safe_1.stdout) == {"decision": "allow"}
+            assert res_safe_2.returncode == 0 and json.loads(res_safe_2.stdout) == {"decision": "allow"}
+            assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE key LIKE 'delete-guard:%'")[0]["n"] == 0
+
+            deny_payload = _pretool_payload(command='rm -rf "$HOME"', call_id="toolu_fork_deny_1", cwd=str(tmp_path))
+            deny_payload["conversationId"] = child_cid
+            res_deny_1 = await _invoke(old_snap_hook, deny_payload)
+            res_deny_2 = await _invoke(HOOK_SCRIPT, deny_payload)
+            assert res_deny_1.returncode == 0 and json.loads(res_deny_1.stdout)["decision"] == "deny"
+            assert res_deny_2.returncode == 0 and json.loads(res_deny_2.stdout)["decision"] == "deny"
+            notices = eng.read(
+                "SELECT key, sender, \"to\" FROM messages WHERE key LIKE 'delete-guard:%' ORDER BY id ASC"
+            )
+            assert len(notices) == 1
+            assert notices[0]["key"] == f"delete-guard:{exec_id}:toolu_fork_deny_1"
+            assert notices[0]["sender"] == exec_id
+            assert notices[0]["to"] == "role:desk"
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        _terminate_sessions(h)
+        eng.close()
