@@ -29,7 +29,7 @@ oc.sh export dock list
 
 Independent nested roots stay separate even when an enclosing program is exported. The boundary set contains **all** Room programs, opted out or not, and all declared Docks. Program identity is compared by AP core, Dock identity by UUID. Split ancestors render alone; clean subtrees render whole; excluded roots are not rendered through their parent. There is no excluded-root count cap.
 
-An unrecorded program kind is named with the declaring act, `oc.sh room declare-kind "[ap:P]" quick|full`; the kind-dependent step is skipped rather than guessed.
+An unrecorded program kind is named with the declaring act, `oc.sh room program-meta set "[ap:P]" --kind quick|full`; the kind-dependent step is skipped rather than guessed.
 
 ## Layout
 

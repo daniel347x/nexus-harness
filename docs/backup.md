@@ -94,11 +94,11 @@ The hourly Windows `wsl-backup-watchdog` reads Windows' own WSL-running answer, 
 `backup unaccounted` shows the catalog's unrecognized items with disk witnesses and live-holder evidence. The shared ledger is `~/.local/state/opencode-companion/backup/decisions/`. Its actions are delete, ignore and allowlist. A Desk decision uses `oc.sh backup decide` under its own I-3 identity, with the reason in a file; do not supply a made-up Manager actor.
 
 ```text
-oc.sh backup decide --action delete --reason-file F --apply PATH
+oc.sh backup decide --action delete --by-role ROLE --by-ref REF --reason-file F --apply PATH
 oc.sh backup apply-decisions DECISION_ID
 ```
 
-The product-code delete and the shell guard share `load_active` and `verify_and_admit_for_guard`. A changed witness, live holder, corrupt decision or unknown OS read is reported and held. Successful execution records the delete receipt and shrink credit; approved shell execution reconciles through the same owner. The [delete-guard guide](delete-guard.md) explains the review path.
+ROLE and REF identify the actual decision authority, and F contains its reason. The product-code delete and the shell guard share `load_active` and `verify_and_admit_for_guard`. A changed witness, live holder, corrupt decision or unknown OS read is reported and held. Successful execution records the delete receipt and shrink credit; approved shell execution reconciles through the same owner. The [delete-guard guide](delete-guard.md) explains the review path.
 
 All headless-browser work uses `scripts/headless_chrome.sh`, with a private profile and configuration/cache roots; it must not leave a browser profile in the real home.
 

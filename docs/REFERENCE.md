@@ -64,8 +64,9 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   decision under [ap:9CZAZP], ruling [ap:X0ML97], not Dan's direct ruling.
 
   ```bash
-  # A holds Dan's words, written first; the Purpose comes on stdin, so it is the one stdin source
-  oc.sh quick --parent "[ap:SESS]" --title "Seat cost check" --job job.md --route scouted --row CODE --authority-file A --purpose-file - <<'EOF'
+  # A holds Dan's words; choose the actual exclusions and use the returned root for the card
+  oc.sh quick --parent "[ap:SESS]" --title "Seat cost check" --job job.md --route scouted --row CODE --exclusions EXCLUSIONS --authority-file A
+  oc.sh card "[ap:ROOT]" --purpose-file - <<'EOF'
   Dan, Manager-Session-342, 2026-12-03 — "Why did the big seat cost $0.19 a call? Run `oc.sh usage`, and don't lose his words."
   EOF
   ```
@@ -79,14 +80,11 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine), then any ledger
   estimates. `--json` prints `subscriptions`, the full normalized
   snapshot with registry metadata, per-provider active ids and one reading per account (focused `--provider`/`--account`
-  calls keep legacy raw keys). `bash scripts/oc.sh subscriptions snapshot [--provider P] [--refresh-only] [--all]`
+  calls keep legacy raw keys). `bash scripts/oc.sh subscriptions snapshot [--provider P] [--all]`
   prints a concise, actionable JSON view of enabled accounts (`--all` includes disabled accounts). A focused read uses
   `--account P:LABEL`, or `--provider P --account LABEL`, and adds `subscription`; a bare `--account LABEL` still
   means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
   credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.
-- **Seat allocation fit:** `bash scripts/oc.sh allocator solve --file problem.json [--scenarios 3] [--node-limit N] [--time-limit 20] [--out FILE]` fits one `seat-allocation-problem/1` file deterministically and answers `solved` (balanced, fastest, thrifty), `no_solution` (what is short, the relaxations that close it) or `too_complex` (the best fit so far, what to fix); exit 0 / 3 / 4, 2 for a malformed file. Format and algorithm: design page 2 [ap:F2VZM6].
-- **Seat allocation pools:** `bash scripts/oc.sh allocator pools [--horizon 24] [--merge STANDING.json] [--out FILE]` writes the pools-and-rates half of a problem from `oc.sh usage --json`, `usage_db rates --json --detail` (bands blended by seat hours, Conductors since the preload rewrite) and `view --running --json` (each pool's `tail_per_hour`); `--merge` keeps the agent's programs, couplings, weights, `current`, pool policy (`budget`, `max_seats`, `monthly_price`) and hand rates where nothing was measured. It sends and switches nothing; exit 0, or 2 when the meters or rates are unreadable.
-- **Seat allocation check:** `bash scripts/oc.sh allocator check --allocation FILE [--json] [--window 1]` re-projects the allocation in force (FILE's `current`, applying from `current.applies_from`) against fresh meters, rates and running sessions with no model call: one line per pool (cold, on line, hot, dry), per program (as allocated, or the off-allocation session) and per clock event in the next hour (peak, reset, banked reset expiring); exit 0 nothing to do, 10 look (the reasons on stdout), 2 inputs unreadable.
 - **Kimi Code and z.ai:** the plain output includes Kimi's five-hour/monthly windows and z.ai's five-hour/weekly
   credit windows, read with the account's saved OpenCode credential in memory. Focus one with `--provider kimi`
   or `--provider zai`; the raw `kimi` and `zai` JSON keys remain beside the normalized snapshot.
@@ -283,8 +281,8 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 
 ## The codebook row of a seat (`--row`)
 
-Every start records the codebook row the session fills (`sessions.row` in `engine.sqlite3`). The closed code list is
-`scripts/oc_stamp.py` `ROWS` (contract [ap:CLOD2S] §1b). `--row CODE` on `oc_seat quick | dispatch | fork`,
+A start can record the codebook row the session fills (`sessions.row` in `engine.sqlite3`). The closed code list is
+`config/allocator-providers.json` `background_work.rows`. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
 `quick --fork-self` and `oc_quick` sets it explicitly (e.g. `--row RESEARCH.measure`); an unknown code is refused
 before anything starts. `oc.sh room` (`Room.session`) reads the stored row and role across OpenCode, Claude and
 Antigravity.
@@ -321,7 +319,7 @@ parent-affinity rule, not the allocator's new-work default. Fresh work keeps tha
 restart for health `seat_fork_login`, commission `oc.sh base_warm install` once: future native pre-passes and
 sources actually forked by seats/Conductors get a fixed tiny idle-only call after 50 quiet minutes, until owner
 release, program done/halted/sealed, or eight hours since real fork use. `base_warm release cc-UUID` stays off
-until explicit `arm`; `status`, `arm --max-age SECONDS` and `off` provide the controls. Installation enrolls no old
+until explicit `arm`; `status`, `arm --max-age SECONDS` and timer `disable` provide the controls. Installation enrolls no old
 sessions. OpenCode warming stays off. Full operation: `claude-headless-host.md`, *Owned fork-base warmth*.
 
 `oc.sh seat info` shows the first **NEW model call** account (tools allowed), against the last completed call
@@ -1084,7 +1082,7 @@ the taker holds: at a stop or a wave's end it may be left out, and one standing 
 and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update): it
 reads the committed row, appends a new brief and mints nothing; a page with no committed row is never taken
 as authority.
-The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers` (no
+The printed start and structured `report.start` both emit `oc_seat.sh quick --ladder prose_writers --socket "[ap:‹report›]"` (no
 hardcoded `--agent`), with `--row RESEARCH.explain`, `--no-wait`, and `--program <P> --no-map` when homed.
 Launch resolves writer choice strictly through `oc_seat_posture.choose_seat` over `program:<P>:prose_writers`
 or `global:*:prose_writers` (with quick-twin resolution, program exclusions, allocator closures, and
@@ -1190,8 +1188,7 @@ health, codebook, QUICK PROGRAM's Manager part, the Project Maps index, shape li
 **Launch doctrine**: seed step,
 records, launch lines, a full program's Board row and status entry, the RING line). They are saved as
 `~/.local/state/opencode-companion/fork-packets/‹fork id›.‹group›.md` with the receipt `‹fork id›.json` (the newest
-300 forks kept). Inside the fork, `oc.sh seat fork-reads [--group routing|launch|all] [--max 120]` waits for the save
-and prints `‹group› · ‹path› · ‹bytes› · ‹items›` per file; exit 2 names what was not saved and where to read it.
+300 forks kept). The fork reads its saved group files; the packet receipt records the gathered items and paths.
 
 **Its result.** Before the first message the call makes the fork's result AP in the session Dock (`🍴 Result · ‹title›`),
 tagged `sift-programs--expand` so the programs lens sees it, and prints its AP-ID. A `⚠️ … not pre-created` line instead (no certain
@@ -1822,10 +1819,12 @@ veto mode** (`--mode veto --note-file F`). For the veto, Tower, right-of-refusal
 live owners rather than restating them here: veto seat [ap:QBVKQP], Tower [ap:3OYGGK], right of refusal [ap:6EKDRI] §4.0,
 and optimizer/remediation manual [ap:3XGMY1] §6. Code: `scripts/oc_optimizer.py`.
 
-`oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--note-file F]` continues a Tower flight or a veto
-seat warm (renewed clearance of a revised draft): it writes the new socket with the same `compose_prompt` a start uses, so
-the architecture paragraph and the `SkyView:` line come from code, then runs `oc_seat.sh resume --no-wait` with the mode's
-send-stamp row; exit 3 when the seat's context is full (start a fresh one).
+`oc.sh optimizer resume "[ap:ROOT]" --session ID --mode tower|veto [--socket "[ap:PARENT]"] [--note-file F]`
+continues an open Tower or veto session in that program with its expected row. It writes the new socket with the
+same `compose_prompt` a start uses, so the architecture paragraph and `SkyView:` line come from code, then sends
+the socket through Core Mail with steering delivery. A close-requested session refuses; start a fresh seat.
+For both start and resume, `--socket "[ap:PARENT]"` is required when Room.program has no recorded `notes_ap`;
+otherwise that recorded pointer supplies the parent. Supply an actual permitted parent, never an inferred one.
 
 `background_seat_policy` enforces Dan's standing/background Neon exclusion independently of posture and editable or
 cached ladders for the inbox, allocator, watch, memory seats other than the Desk (declaratively admitted via
@@ -1847,7 +1846,7 @@ on `"no"` (`quiet: false`), and `2` on `"unknown"`. The Manager App's `GET /api/
 same quiet output (enriched with host session names without letting host records decide the count). Full switch control
 (`drain`, `gate status|close|open`, `check`): `docs/claude-headless-host.md` and [ap:DSXMTG] §4.8.2.
 
-- `start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
+- `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
   while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
   line, not at its wall; exit 3 when none); writes the socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›`
   (#prog-recon, beneath `📁 Working notes` or the root) with its prompt; starts
@@ -1921,7 +1920,9 @@ An exited Claude process is not live, even when an unfinished input receipt stil
 ## Quick-run model selection
 
 For a full program, use `oc.sh quick --full --parent "[ap:SESS]" --title-file T --job FILE --row CODE
---authority-file A --purpose-file P [--brief-file B]`. It creates the root, job and optional shape Brief,
+--exclusions EXCLUSIONS --authority-file A [--brief-file B]`. Choose EXCLUSIONS from the actual launch policy.
+Write Purpose afterward with `oc.sh card "[ap:ROOT]" --purpose-file P`, using the returned root.
+The launch creates the root, job and optional shape Brief,
 acknowledges the canonical root note, then writes the card and places it first among the children before starting
 only the Conductor, through INIT; the Conductor writes the StageConfiguration from the job.
 The Brief holds Dan's shape words for the Conductor alone. Full launches take the same Conductor, map and queue
@@ -1929,8 +1930,21 @@ flags, but no `--route`, fork or worker flags; `--brief-file` is full-only. `--d
 ignition without writes. `launch --seeded` only finishes a root `quick` created (`seed.kind: quick | job`);
 it no longer creates a full program or takes `--purpose` / `--owed`. Procedure: [ap:XUWU84].
 
+The launch modes require an explicit model and thinking level:
+
+```text
+oc.sh launch "[ap:P]" --birth --quick|--full --exclusions EXCLUSIONS --model MODEL --variant LEVEL
+oc.sh launch "[ap:P]" --seeded --quick|--full --model MODEL --variant LEVEL
+oc.sh launch "[ap:P]" --resume --model MODEL --variant LEVEL
+```
+
+Choose exactly one kind flag for birth or seeded launch. MODEL is the actual provider/model;
+LEVEL is low, medium, high, xhigh or max. Birth records the caller's chosen EXCLUSIONS;
+seeded launch requires the kind already recorded by the birth act. Resume uses the existing program.
+
 **Quick launch checks, creation order and flags (`oc.sh quick`):** everything is checked before the first write —
-`--row` codebook code (required; `scripts/oc_stamp.py` `ROWS`), non-empty `--job` file (becomes the verbatim job note),
+The optional `--row` codebook code (`config/allocator-providers.json` `background_work.rows`),
+required `--exclusions` and `--authority` or `--authority-file`, non-empty `--job` file (becomes the verbatim job note),
 `--route {fork,fresh,scouted}` (on `fork`, `--fork-from` names the Manager's own session id and
 `--before` defaults to the first message after its latest user message so the fork holds Dan's request and none of the
 turn in progress), `--parent` and every `--map` handle (repeatable, multiple values or comma lists, deduplicated;
@@ -1947,9 +1961,8 @@ note and Purpose card through `ProgramCards` / `engine.sqlite3`; (5) `oc_launch.
 (if ignition is not confirmed, re-running the same launch binds or starts once and never creates a second Conductor).
 A failed card write leaves the root and job intact, prints its ordinary `oc.sh card` repair command (or asks for
 read-back when the write outcome is unknown), and does not block the Conductor launch.
-`--session` sets the Manager session stamp for workers' labels, `--json` emits one
-compact Contract C JSON receipt as the last line of stdout, and `--continuations` / `--board` are accepted for older
-callers and ignored (quick programs have no worker-start cap and no Board rows).
+`--json` emits one compact Contract C JSON receipt as the last line of stdout.
+Quick programs have no worker-start cap and no Board rows.
 
 During the December 16 Claude freeze, `oc.sh quick` launches a **GPT-6.1 Sol worker** and an
 **ordinary GPT-6.1 Sol/xhigh Conductor**, reserving Claude for Managers and their own forks. **GPT speed has no
@@ -1985,8 +1998,7 @@ Background admission uses `background_seat_policy` (`neon_allowed` / `check_laun
 dedicated DB table). Kimi's R17 gate counts unclosed rows for its pool inside the start transaction against the
 declared concurrency limit. Dan's three protections (Claude cap 50, D5 quota admission, Manager fork limit 12) are read
 from `scripts/.oc_config.json` at the start act. OpenRouter cash is closed at C7 under Dan `[ap:IS1M0D]`. See
-[subscription-providers.md](subscription-providers.md); remaining `A2` (`oc_allocator_agent.py`) and `O2`/`C1`
-operational client edges reconcile in `10d`.
+[subscription-providers.md](subscription-providers.md).
 Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].
 
 ## The series relay

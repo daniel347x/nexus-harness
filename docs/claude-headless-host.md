@@ -537,7 +537,7 @@ two-transaction dispatch (`dispatch_two_tx`) on `engine.sqlite3`:
   `Mail.send`), `cancel` (I-8 non-Manager close), `health`, and `route`.
 - **`scripts/oc_base_warm.py` (`oc.sh base_warm`):** owns `warm_bases` in `engine.sqlite3`
   (`Store.write("warm")`) and manages `oc-base-warm.{service,timer}` via the ONE unit registry
-  (`install`, `off`, `arm`, `release`, `status [--all] [--json]`, `tick`). `tick` reads strictly
+  (`install`, `disable`, `arm`, `release SESSION`, `status [--all] [--json]`, `tick`; `off SESSION` aliases `release`). `tick` reads strictly
   through `Room`, skips sessions whose `sessions.context_at` is within 50 minutes (null never
   skips), and queues one keyed `Mail.send` prompt as `job:oc-base-warm` (`delivery="queue"`,
   `wake="now"`, zero host calls).

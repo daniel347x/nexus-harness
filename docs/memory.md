@@ -55,10 +55,12 @@ The `role:desk` holder dispatches; it does not rule the batch itself. `oc.sh des
 
 The run uses:
 
-- `oc.sh desk rule --deliver answer` for the ask's answer, or `--deliver to-manager` to transfer it upward; `to-program` and `recorded` remain the contract's other explicit routes.
-- `oc.sh desk finish` to finish ruled/escalated items, send the cards notice when applicable, and run foreground `desk explain --write-report` for rulings still missing `report_ap` (`oc.sh desk run-close` handles superseded/timed-out runs the same way).
-- `oc.sh desk relay` and `Desk.record_fate` for explicit later custody/fate changes; finished runs are not reopened by a guessed reply.
-- `oc.sh desk ask-proxy` for Grill Me, described below.
+- `oc.sh desk rule --run RUN --file F --deliver answer` for the ask's answer, or `--deliver to-manager` to transfer it upward; `to-program` and `recorded` remain the contract's other explicit routes.
+- `oc.sh desk finish --run RUN` to finish ruled/escalated items, send the cards notice when applicable, and run foreground `desk explain --write-report` for rulings still missing `report_ap` (`oc.sh desk run-close RUN --reason timed_out|superseded` handles those runs the same way).
+- `oc.sh desk relay --items M-‹n› --key K` and `Desk.record_fate` for explicit later custody/fate changes; finished runs are not reopened by a guessed reply.
+- `oc.sh desk ask-proxy --run RUN --round-file F` for a Grill Me round, or `oc.sh desk ask-proxy --run RUN --collect` to collect it.
+
+RUN, message numbers, K and the files above are the actual run, selected items, idempotency key and ruling or round inputs; choose the reason and delivery route for the real case.
 
 The ruling and its message commit together in `("desk", "state")`. `CH-F6-1` (`X18`) is the single four-case answer-custody gate (minus its retired revision branch under `[ap:95BZJ7]`), and `desk_relays` records custody transfers across its six `transfer_kind` values (`inbox_relay`, `escalate`, `ruling_to_manager`, `ruling_to_program`, `primary_relay`, `primary_revision`). `Room.answers_for` reads the single `answer:‹root_id›` row (zero answer-revision chain or 100-hop cap; revised rulings travel as superseding `steer` messages per `8a` CQ-2), while delivery remains the message row's state.
 
@@ -66,7 +68,7 @@ Every managed write uses I-3's caller identity and in-transaction authority. The
 
 ## Grill Me and explanation reports
 
-`oc.sh desk ask-proxy` starts the stand-in on `agents/memory/proxy.md`, role `desk-grill`, through the dispatch act. Each round is a keyed ask, `grill:‹run›:‹round›`. The stand-in writes `oc.sh room answer M-‹n› --file F`; the Desk uses `oc.sh ring --on M-‹n›` and `Room.answers_for`, then keeps `grill: {used, proxy_session, rounds}` on the ruling. The `auto`, `required` and `off` program modes remain stored Desk facts.
+`oc.sh desk ask-proxy --run RUN --round-file F` starts the stand-in on `agents/memory/proxy.md`, role `desk-grill`, through the dispatch act. Each round is a keyed ask, `grill:‹run›:‹round›`. The stand-in writes `oc.sh room answer M-‹n› --file F`; the Desk uses `oc.sh ring --on M-‹n›` and `Room.answers_for`, then keeps `grill: {used, proxy_session, rounds}` on the ruling. The `auto`, `required` and `off` program modes remain stored Desk facts.
 
 `oc.sh desk explain DR-…` is read-only ruling lookup by default (`--again` alone starts nothing). `oc.sh desk explain DR-… --write-report` (or `--owed`, exhausting `Room.desk_explanations_active`) opts in to capture one page (`point.capture`, zero birth-kind metadata), record `report_ap` via `Desk.record_report_ap`, and start a `desk-explain` worker; `desk finish` and `desk run-close` run foreground `desk explain --write-report` for rulings still lacking `report_ap`, and the five-minute tick re-finds any ruling still without one. There is no separate explanation-lifecycle state or worker-claim table (`[ap:95BZJ7]`): `report_ap` (`NULL` vs set) is the sole progress fact. Existing pre-C7 report links stay read-only in `pre_c7_report` and are never reused.
 

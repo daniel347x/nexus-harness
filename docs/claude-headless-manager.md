@@ -563,7 +563,7 @@ cache kept, while `--model anthropic/M` starts on another Claude model with a co
 script attests the caller via I-3 (`--before <msgID>` is required on OpenCode self-forks and on
 OpenCode `--fork-from`, per locked R22), enforces `fork_context_limit` unless `--override-context`
 is passed (locked R9), and stays within the configured live-fork cap (`max_live_manager_forks`).
-`oc_fork_packet` gathers the fork's reading packets (`oc.sh seat fork-reads`), and the fork lands
+`oc_fork_packet` gathers the fork's reading packets into its first message and saved files, and the fork lands
 its Result through `oc.sh seat report` (creating the `🗣️ For the human` child and reporting the
 `Programs:` block). Wakes back to the Manager arrive via first-class Mail rings (`oc.sh ring` /
 `oc.sh room`), never background shell wait loops. On Claude, a fork's first message waits for native
@@ -573,7 +573,7 @@ idle/readiness, and background work does **not** block pane Send once the Manage
 changed-dependency check).
 
 An engage fork already at work on a very similar topic may take a follow-up request with
-`oc.sh ask ‹its id›` (or `oc.sh steer --sid ‹its id›`) while open and within its context budget;
+`oc.sh ask ‹its id› --file F` (or `oc.sh steer --sid ‹its id› --asks --file F`) while open and within its context budget;
 otherwise start a new fork. Note that Dan's cuts (`[ap:U2PV19]`, `[ap:CDRNX9]`) retired steer
 offers, fallback-program routing, and inline steer notes (keep `oc.sh ask` offers and
 `oc.sh steer --asks`, with next-pause delivery by default and `--queue` only when explicit), and core-closed Manager sessions (`close_requested_at IS NOT NULL`)
@@ -991,7 +991,7 @@ execution+generation-specific journal keys with the same prefix. Old receipts re
 and do not block a new Manager; an unresolved receipt still prohibits blindly repeating its original
 Send/control. Preserve all these keys; no automated erase/reset.
 
-For a deliberate native interrupt outside the pane, use `oc.sh seat cancel "$ID"` or
+For a deliberate native interrupt outside the pane, use `oc.sh seat cancel "$ID" --note-file F` with the actual reason in F, or
 `claude_host.sh call interrupt` with a private JSON file containing `execution_id`, `generation`,
 `authority` (e.g. `Dan explicit operator interrupt`), `cancel_queued: true`, and optional `reason`.
 There is no silence-based kill or interrupt.

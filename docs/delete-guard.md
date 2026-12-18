@@ -36,7 +36,7 @@ Use the absolute repository launcher. `off`, `shadow` and `enforce` remain delib
 
 The shared backup ledger is `~/.local/state/opencode-companion/backup/decisions/`. `backup.decisions.load_active` reads it; a corrupt active record fails by name. `verify_and_admit_for_guard` verifies the recorded target and live-holder evidence before admitting a shell delete. Unknown evidence or a changed witness does not count as approval.
 
-The product-code door is `oc.sh backup decide --action delete --reason-file F --apply PATH`, or `backup apply-decisions` for a recorded decision. The Desk uses it under its own I-3 identity. The shell door uses that same approved target rather than a second approval file. Receipts, shrink credits and reconciliation remain with the backup owner.
+The product-code door is `oc.sh backup decide --action delete --by-role ROLE --by-ref REF --reason-file F --apply PATH`, or `oc.sh backup apply-decisions DECISION_ID` for a recorded decision. Supply the actual authority role, reference, reason file and canonical path. The Desk uses it under its own I-3 identity. The shell door uses that same approved target rather than a second approval file. Receipts, shrink credits and reconciliation remain with the backup owner.
 
 ## When the guard says no
 

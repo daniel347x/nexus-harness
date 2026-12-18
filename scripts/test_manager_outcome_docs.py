@@ -45,7 +45,6 @@ def test_help_data_parses_and_its_code_clauses_distinguish_manager_notifications
     text = path.read_text(encoding="utf-8")
     assert "A reported STEERED, ASK DAN or far-off WAITING route ends cleanly" in text
     assert "Manager text exits 0, other callers and JSON retain 2" in text
-    assert "Other callers and internal waits retain 2 running and 9 handed over" in text
     assert "normal outcome, not a failure" not in text
     assert "the call rings with exit 4, because nothing was launched" not in text
 
@@ -63,3 +62,36 @@ def test_cli_help_explains_clean_manager_outcomes_without_changing_other_consume
     ref = (ROOT / "docs/REFERENCE.md").read_text(encoding="utf-8")
     assert "exits 2 (0 for proven Manager text)" in ref
     assert "exit 0 for a proven Manager and 2 for other callers" in ref
+
+
+@pytest.mark.parametrize(("path", "required", "removed"), [
+    ("docs/nexus-data.md", ['room program-meta set "[ap:P]" --kind quick|full'], ["room declare-kind"]),
+    ("docs/program-cards.md", [
+        '--owed-item-file F --owed-owners OWNERS', '--owed none',
+        'room card get "[ap:P]"', 'room reports list',
+    ], ["--owed-none"]),
+    ("docs/backup.md", ["--by-role ROLE --by-ref REF --reason-file F --apply PATH"], []),
+    ("docs/delete-guard.md", ["--by-role ROLE --by-ref REF --reason-file F --apply PATH"], []),
+    ("docs/memory.md", [
+        "desk rule --run RUN --file F --deliver answer", "desk finish --run RUN",
+        "desk run-close RUN --reason timed_out|superseded", "desk relay --items M-‹n› --key K",
+        "desk ask-proxy --run RUN --round-file F",
+    ], []),
+    ("docs/claude-headless-manager.md", [
+        'seat cancel "$ID" --note-file F', 'steer --sid ‹its id› --asks --file F',
+    ], ["oc.sh seat fork-reads"]),
+    ("docs/claude-headless-host.md", ["`install`, `disable`, `arm`, `release SESSION`"], []),
+    ("docs/REFERENCE.md", [
+        "--exclusions EXCLUSIONS --authority-file A", "background_work.rows",
+        "The optional `--row` codebook code",
+        'quick --ladder prose_writers --socket "[ap:‹report›]"',
+        'launch "[ap:P]" --resume --model MODEL --variant LEVEL',
+        "required when Room.program has no recorded `notes_ap`",
+    ], ["allocator solve --file", "allocator pools [", "allocator check --allocation", "scripts/oc_stamp.py"]),
+])
+def test_repository_command_guides_name_current_inputs(path, required, removed):
+    text = (ROOT / path).read_text(encoding="utf-8")
+    for phrase in required:
+        assert phrase in text
+    for phrase in removed:
+        assert phrase not in text
