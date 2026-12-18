@@ -157,6 +157,9 @@ def test_spawn_writes_session_row_with_model(tmp_path, monkeypatch):
             assert row["spool"] == res["spool"]
             assert row["read_offset"] > 0
             assert row["run_dir"] == str(tmp_path / "host" / uid)
+            # The App's conversation reader requires the native session UUID on the row (it was never written
+            # for Claude until Manager-Session-438; every App conversation read answered 400).
+            assert row["engine_session_id"] == uid
 
             # host.sqlite3 holds strictly restart tables — zero session/receipt/meta tables.
             host_tables = {

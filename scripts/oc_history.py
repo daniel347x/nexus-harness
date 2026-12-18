@@ -49,7 +49,9 @@ SCHEMA_VERSION, ARCHIVE_VERSION = 4, 5
 NOTICE_LABEL = 1000
 ARCHIVE_ROLES = ('manager', 'conductor', 'worker', 'helper', 'seat', 'base',
                  'subagent', 'standing', 'desk', 'proxy', 'utility')
-ROLE_ALIASES = {'manager_fork': 'worker', 'conductor_fork': 'conductor',
+ROLE_ALIASES = {'manager_fork': 'worker', 'manager_sub': 'manager', 'conductor_fork': 'conductor',
+                'desk-run': 'desk', 'desk-explain': 'desk', 'desk-grill': 'desk',
+                'relay-leg': 'worker', 'relay-auditor': 'worker',
                 'seat_fork': 'seat', 'warm': 'base', 'desk_report': 'desk',
                 'claim-writer': 'utility', 'engine-daily': 'utility',
                 'boom': 'utility', 'finder': 'utility', 'probe': 'utility'}

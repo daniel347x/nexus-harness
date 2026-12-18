@@ -1918,6 +1918,7 @@ class Host:
                             pid=int(witness_dict["pid"]),
                             pid_start=int(witness_dict["pid_start"]),
                             spool=spool_path,
+                            engine_session_id=sid,
                         )
                         close_requested = bool(rp["close_requested"])
 
@@ -2222,7 +2223,9 @@ class Host:
         base_sid = _session_key(base["id"])
         sid = str(uuid.uuid4()) if native_uuid is None else native_id(native_uuid)
         execution_id = _execution_id_for(sid)
-        native_source = base.get("engine_session_id") or base["id"]
+        # The purge fence (engine.purge.fillers X12) names a Claude conversation by its execution id; the row's
+        # engine_session_id (the bare native UUID, for the App's reader) is Neon's purge identity, never Claude's.
+        native_source = base["id"]
 
         eff_preflight, eff_account, parent_login_not_kept = await self._resolve_claude_preflight(
             mode="fork",
@@ -2368,6 +2371,7 @@ class Host:
                             pid=int(witness_dict["pid"]),
                             pid_start=int(witness_dict["pid_start"]),
                             spool=spool_path,
+                            engine_session_id=sid,
                         )
                         close_requested = bool(rp["close_requested"])
 
@@ -2887,6 +2891,7 @@ class Host:
                         pid=int(witness_dict["pid"]),
                         pid_start=int(witness_dict["pid_start"]),
                         spool=new_spool,
+                        engine_session_id=sid,
                     )
                     close_requested = bool(rp["close_requested"])
 
