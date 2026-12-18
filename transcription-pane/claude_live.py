@@ -33,7 +33,7 @@ import item_keys
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
-from claude_headless.client import HostNotSent, connect_host_socket  # noqa: E402
+from claude_headless.client import connect_host_socket  # noqa: E402
 from claude_headless.errors import (EVENT_NOT_RETAINED, EXECUTION_NOT_FOUND, INVALID_LIST_CURSOR,  # noqa: E402
                                     OPERATION_FAILED, RAW_UNAVAILABLE, READER_UNAVAILABLE,
                                     decode_error, error_code, error_dict)
@@ -168,15 +168,6 @@ class PaneHostClient:
                 raise ReaderError(409 if status == 'gap' else 502, status, message, error=err_obj)
             return reply['result']
 
-
-# @beacon[
-#   id=opc-pane@PaneManagerClient,
-#   slice_labels=opc-pane,
-#   kind=ast,
-#   comment=Local control transport for the host's own acts: begin_control, settings readback and Antigravity operations; a failed connect is HostNotSent and is reported not-sent, never retried here.,
-# ]
-class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('health', 'begin_control', 'get_settings', 'antigravity'))
 
 
 class HostGap(ReaderError):
@@ -330,7 +321,7 @@ def _agy_epoch(state, total):
 class ClaudeFacade:
     _read_depth = _operation_field('read_depth')
 
-    def __init__(self, history, host_client=None, *, command_client=None, names=None,
+    def __init__(self, history, host_client=None, *, names=None,
                  room=None, open_managers=None, resume=None, clock=time.time):
         self.history = self.reader = history
         self._operation = _OperationState()
@@ -343,7 +334,6 @@ class ClaudeFacade:
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
         self.client = host_client or PaneHostClient()
-        self.command_client = command_client or host_client or PaneManagerClient()
         self.clock = clock
         # Lock order: control -> history (native validate_target only) -> maps.
         self.history_lock = history.lock
@@ -591,39 +581,6 @@ class ClaudeFacade:
         return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'
 
     # ---- host reads
-
-    def _call(self, method, **params):
-        try:
-            started = time.monotonic()
-            value = self._client_call(self.client, method, **params)
-            self._operation.last_host_ms = (time.monotonic() - started) * 1000
-            return value
-        except ReaderError as error:
-            code = error_code(error)
-            if code == EVENT_NOT_RETAINED and (error.code != 409 or error.status != 'stale-epoch'):
-                raise ReaderError(409, 'stale-epoch', str(error) or 'event not retained; reselect',
-                                  error=error_dict(error)) from error
-            if code == RAW_UNAVAILABLE and (error.code != 502 or error.status != 'read-failure'):
-                raise ReaderError(502, 'read-failure', str(error) or 'Required raw data is unavailable.',
-                                  error=error_dict(error)) from error
-            raise
-        except (HostNotSent, ConnectionError) as error:
-            raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
-        except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            code = error_code(error)
-            err_obj = error_dict(error)
-            if code == EVENT_NOT_RETAINED:
-                raise ReaderError(409, 'stale-epoch', str(error) or 'event not retained; reselect',
-                                  error=err_obj) from error
-            if code == RAW_UNAVAILABLE:
-                raise ReaderError(502, 'read-failure', str(error) or 'Required raw data is unavailable.',
-                                  error=err_obj) from error
-            raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
-
-    @staticmethod
-    def _client_call(client, method, **params):
-        """Call the client's own ``call`` without passing any observer budget."""
-        return client.call(method, **params)
 
     def _attach_names(self, value):
         """Copy the chosen display name onto a record as `label` (display only, never identity)."""
@@ -1212,97 +1169,6 @@ class ClaudeFacade:
                             generation=generation, liveState=info['liveState'], targetInfo=info)
 
     # ---- control acts
-
-    def _command(self, method, **params):
-        try:
-            return self._client_call(self.command_client, method, **params)
-        except ReaderError:
-            raise
-        except HostNotSent as error:
-            raise HostGap(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
-        except (RuntimeError, ValueError) as error:
-            raise ReaderError(409, 'refused', str(error), error=error_dict(error)) from error
-        except (OSError, AttributeError) as error:
-            raise ReaderError(502, 'uncertain', 'host reply unavailable; query the same receipt, never resend') from error
-
-    def _manager_identity(self, targetRef, executionId, generation, *, mutation=False, action=None):
-        """Room's exact Manager identity for one control act, with no cached record."""
-        if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
-                any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
-            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
-        if not self._has_live(targetRef):
-            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
-        kind, (execution, gen) = self._get_target(targetRef)
-        archived = kind == 'archive'
-        if execution != executionId or type(generation) is not int or generation < 1:
-            raise ReaderError(409, 'target-mismatch', 'exact registered execution and generation required')
-        row = self._record(execution)
-        uid = self._recorded_native(row)
-        if uid is None:
-            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
-        current = row.get('generation')
-        if type(current) is not int or gen != generation or current != generation:
-            raise ReaderError(409, 'generation', 'generation changed; reselect before mutation')
-        if row.get('role') != 'Manager':
-            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
-        if mutation and archived:
-            raise ReaderError(409, 'exit', self._ended_message(row))
-        if mutation and (self._terminal(row) or row.get('process') != 'alive'):
-            raise ReaderError(409, 'exit', 'the recorded process is not alive; controls need a live Manager')
-        capabilities = self._capabilities(row)
-        if mutation and action == 'control' and not capabilities['controls']:
-            raise ReaderError(409, 'refused', 'native runtime controls are unavailable for this Manager; Send remains independent')
-        backend = row.get('engine')
-        return row, envelope(backend=backend, targetRef=targetRef, source='host', role='Manager',
-            executionId=execution, generation=generation, currentGeneration=current,
-            uuid=uid, capabilities=capabilities,
-            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle_word(row))
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade.manager_operation,
-    #   slice_labels=opc-pane,opc-manager,opc-host-callers,
-    #   kind=ast,
-    #   comment=One live Manager control act on the control lane: interrupt and effort go through the Claude host's begin_control for the press's exact recorded generation (a stale one refuses), and a model change is the one admitted U2-P5 resume with --model, never an in-place set. Room.session supplies identity on every request; nothing is cached and nothing is retried.,
-    # ]
-    def manager_operation(self, action, targetRef, executionId, generation, *, door=None, **fields):
-        """One Manager control act; the host itself is the only transport for it."""
-        return self._manager_operation(action, targetRef, executionId, generation, door=door, **fields)
-
-    @control_operation
-    def _manager_operation(self, action, targetRef, executionId, generation, *, door=None, **fields):
-        """Keep identity and one intent together on the control lane."""
-        if action not in ('interrupt', 'apply_effort', 'resume_model'):
-            raise ReaderError(400, 'schema', 'Manager control is interrupt, apply_effort or resume_model')
-        state, result = self._manager_identity(targetRef, executionId, generation,
-                                               mutation=action in ('interrupt', 'apply_effort'),
-                                               action='control')
-        is_agy = state.get('engine') == 'antigravity'
-        if action == 'resume_model':
-            # A model change is a new generation through U2-P5's one admitted resume, never an
-            # in-place mutation of the running conversation.
-            self.resume(executionId, model=fields['model'], expect_generation=generation,
-                   live_replacement=False, attested_actor=True, door=door)
-            row = self._record(executionId)
-            return {**result, 'status': 'resumed', 'generation': row.get('generation'),
-                    'liveState': self._live_state(dict(row, execution_id=executionId,
-                                                       generation=row.get('generation'),
-                                                       engine=row.get('engine'), role=row.get('role'),
-                                                       process=row.get('process')))}
-        if is_agy:
-            raise ReaderError(409, 'refused',
-                              'native runtime controls are not supported for Neon Managers; idle Send remains available')
-        rid = fields['requestId']
-        if not _uuid_text(rid):
-            raise ReaderError(400, 'schema', 'canonical request UUID required')
-        if action == 'interrupt':
-            value = self._command('begin_control', execution_id=executionId, generation=generation,
-                request_id=rid, operation='interrupt',
-                authority='explicit pane Manager control', reason=fields.get('reason'), cancel_queued=True)
-        else:
-            value = self._command('begin_control', execution_id=executionId, generation=generation,
-                request_id=rid, operation='apply_effort', authority='explicit pane Manager control',
-                effort=fields['effort'])
-        return {**result, 'controlReceipt': value}
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.reconnect,

@@ -56,13 +56,7 @@ class Host:
         self.calls.append((method, params))
         if method == 'state':
             return dict(self.state)
-        if method == 'begin_control':
-            return {'request_id': params['request_id'], 'operation': params['operation'],
-                    'generation': params['generation'], 'accepted': True}
         raise AssertionError((method, params))
-
-    def controls(self):
-        return [call for call in self.calls if call[0] == 'begin_control']
 
 
 class Resume:
@@ -84,8 +78,7 @@ class HistoryStub:
 
 
 def facade(rooms, host=None, resume=None):
-    return claude_live.ClaudeFacade(HistoryStub(), host_client=host or Host(),
-                                    command_client=host or Host(), room=rooms,
+    return claude_live.ClaudeFacade(HistoryStub(), host_client=host or Host(), room=rooms,
                                     open_managers=lambda: [], resume=resume)
 
 
@@ -164,64 +157,6 @@ class ReconnectTests(unittest.TestCase):
                                             'attested_actor': True, 'door': DOOR})])
         self.assertEqual((reply['previousGeneration'], reply['generation'], reply['lifecycle']),
                          (3, 4, 'sleeping'))
-
-
-class ControlTests(unittest.TestCase):
-    def target(self, host=None, rows=None):
-        rooms = rows if rows is not None else Rooms(**{SESSION: row(process='alive')})
-        host = host or Host()
-        subject = facade(rooms, host=host)
-        authority = subject.target_authority(executionId=SESSION)
-        return subject, host, rooms, authority['targetRef']
-
-    def test_interrupt_uses_the_press_generation_and_its_request_id(self):
-        subject, host, rooms, ref = self.target()
-        rid = str(uuid.uuid4())
-        result = subject.manager_operation('interrupt', ref, SESSION, 3,
-                                           door=DOOR, requestId=rid, reason='stop')
-        self.assertEqual(result['controlReceipt']['operation'], 'interrupt')
-        params = host.controls()[0][1]
-        self.assertEqual(params['generation'], 3)
-        self.assertEqual(params['request_id'], rid)
-        self.assertTrue(params['cancel_queued'])
-
-    def test_apply_effort_uses_the_press_generation(self):
-        subject, host, rooms, ref = self.target()
-        rid = str(uuid.uuid4())
-        subject.manager_operation('apply_effort', ref, SESSION, 3, door=DOOR, requestId=rid, effort='xhigh')
-        params = host.controls()[0][1]
-        self.assertEqual((params['operation'], params['effort'], params['generation']),
-                         ('apply_effort', 'xhigh', 3))
-
-    def test_a_stale_generation_refuses_before_any_host_control(self):
-        rooms = Rooms(**{SESSION: row(process='alive')})
-        subject, host, rooms, ref = self.target(rows=rooms)
-        rooms.rows[SESSION]['generation'] = 5  # the host's own act moved on after the press
-        with self.assertRaises(claude_live.ReaderError) as caught:
-            subject.manager_operation('interrupt', ref, SESSION, 3, door=DOOR,
-                                      requestId=str(uuid.uuid4()))
-        self.assertEqual(caught.exception.status, 'generation')
-        self.assertEqual(host.controls(), [])
-
-    def test_resume_model_is_the_admitted_resume_with_the_model_and_door(self):
-        rooms = Rooms(**{SESSION: row(process='alive')})
-        resume = Resume(rooms)
-        subject = facade(rooms, resume=resume)
-        ref = subject.target_authority(executionId=SESSION)['targetRef']
-        result = subject.manager_operation('resume_model', ref, SESSION, 3, door=DOOR,
-                                           model='anthropic/claude-opus-4-5')
-        self.assertEqual(resume.calls, [(SESSION, {'model': 'anthropic/claude-opus-4-5',
-                                                   'expect_generation': 3, 'live_replacement': False,
-                                                   'attested_actor': True, 'door': DOOR})])
-        self.assertEqual(result['status'], 'resumed')
-        self.assertEqual(result['generation'], 4)
-
-    def test_an_unknown_action_is_a_schema_refusal(self):
-        subject, host, rooms, ref = self.target()
-        with self.assertRaises(claude_live.ReaderError) as caught:
-            subject.manager_operation('send', ref, SESSION, 3, door=DOOR)
-        self.assertEqual(caught.exception.code, 400)
-        self.assertEqual(host.controls(), [])
 
 
 if __name__ == '__main__':
