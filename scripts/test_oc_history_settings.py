@@ -19,13 +19,13 @@ KEPT_KEYS = {
     'archive_path',
     'library_dir',
     'lock_dir',
-    'trim_enabled',
     'measure_dir',
     'measure_keep',
     'trim_plans_keep',
     'seals_dock',
 }
 RETIRED_KEYS = (
+    'trim_enabled',
     'idle_unsealed_days',
     'universe_idle_scan_minutes',
     'sweep_idle_hours',
@@ -71,14 +71,12 @@ def expanded_defaults(home):
     return values
 
 
-def test_defaults_and_repository_file_have_exact_13_kept_keys(tmp_path, monkeypatch):
+def test_defaults_and_repository_file_have_exact_12_kept_keys(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     repository = json.loads(REPOSITORY_CONFIG.read_text(encoding='utf-8'))
     assert set(repository) == KEPT_KEYS
     assert set(settings.DEFAULTS) == KEPT_KEYS
-    assert len(repository) == 13
-    assert repository['trim_enabled'] is False
-    assert settings.DEFAULTS['trim_enabled'] is False
+    assert len(repository) == 12
     # Zero §3.9.7 daily/carry retention keys added in 7a
     assert not any('daily' in k or 'carry' in k for k in repository)
     assert not any('daily' in k or 'carry' in k for k in settings.DEFAULTS)
@@ -158,8 +156,6 @@ def test_settings_refuses_malformed_json_and_no_env_or_mark_storage(tmp_path, mo
         ('view_window_days', '7'),
         ('view_window_days', True),
         ('view_wide_window_days', False),
-        ('trim_enabled', 1),
-        ('trim_enabled', 'false'),
         ('lock_dir', None),
         ('export_grain', []),
         ('measure_dir', 30),
@@ -197,7 +193,7 @@ def test_originals_follow_export_dir_unless_absolute(tmp_path, monkeypatch, valu
 
 def test_explicit_path_override_and_config_path_resolution(tmp_path, monkeypatch):
     repo_cfg = tmp_path / 'repository.json'
-    repo_cfg.write_text(json.dumps(scratch_config(tmp_path, view_window_days=12, trim_enabled=True)), encoding='utf-8')
+    repo_cfg.write_text(json.dumps(scratch_config(tmp_path, view_window_days=12, measure_keep=45)), encoding='utf-8')
     explicit_cfg = tmp_path / 'explicit.json'
     explicit_cfg.write_text(json.dumps(scratch_config(tmp_path, archive_path='~/archive.sqlite3')), encoding='utf-8')
     monkeypatch.setattr(settings, 'CONFIG_PATH', repo_cfg)
@@ -205,7 +201,7 @@ def test_explicit_path_override_and_config_path_resolution(tmp_path, monkeypatch
 
     repo_loaded = settings.load()
     assert repo_loaded.view_window_days == 12
-    assert repo_loaded.trim_enabled is True
+    assert repo_loaded.measure_keep == 45
 
     explicit_loaded = settings.load(path=explicit_cfg)
     assert explicit_loaded.view_window_days == settings.DEFAULTS['view_window_days']
@@ -248,4 +244,38 @@ def test_home_expands_at_load_not_import(tmp_path, monkeypatch):
         monkeypatch.setenv('HOME', str(home))
         assert settings.load(path=config).lock_dir == str(home / 'locks')
     assert not (tmp_path / 'one').exists()
+
+
+def test_history_status_and_help_omit_retired_trim_enabled(tmp_path, monkeypatch):
+    import oc_history
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    cfg = tmp_path / 'history-12.json'
+    cfg.write_text(
+        json.dumps(scratch_config(tmp_path, archive_path=str(tmp_path / 'archive.sqlite3'))),
+        encoding='utf-8',
+    )
+    loaded = settings.load(path=cfg)
+    st = oc_history.status(loaded)
+    assert set(st['settings']) == KEPT_KEYS
+    assert len(st['settings']) == 12
+    assert 'trim_enabled' not in st['settings']
+
+    for flag in (False, True):
+        bad = tmp_path / f'retired-bool-{flag}.json'
+        bad.write_text(json.dumps({'trim_enabled': flag}), encoding='utf-8')
+        with pytest.raises(ValueError, match='unknown setting key'):
+            settings.load(path=bad)
+
+    help_text = (REPOSITORY_CONFIG.parents[1] / 'transcription-pane' / 'static' / 'help-content.js').read_text(
+        encoding='utf-8'
+    )
+    assert 'trim_enabled' not in help_text
+    trim_start = help_text.index("id: 'ab-s-trim'")
+    trim_end = help_text.index("id: 'ab-s-restore'", trim_start)
+    trim_block = help_text[trim_start:trim_end]
+    fields_block = trim_block[trim_block.index('fields:'):]
+    assert "['The switch'" not in trim_block
+    assert 'removed' not in fields_block.lower()
+    assert 'retired' not in fields_block.lower()
     assert not (tmp_path / 'two').exists()

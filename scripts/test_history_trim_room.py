@@ -35,7 +35,6 @@ def _settings(tmp_path, **overrides):
         'archive_path': str(tmp_path / 'archive.sqlite3'),
         'library_dir': str(tmp_path / 'library'),
         'lock_dir': str(tmp_path / 'locks'),
-        'trim_enabled': False,
         'measure_dir': str(tmp_path / 'measure'),
         'measure_keep': 30,
         'trim_plans_keep': 3,
@@ -340,6 +339,7 @@ def test_clause5_three_program_answers_bare_none_holds(tmp_path):
 
         report = H.plan(con=con, settings=settings, sources=sources, room=room, verified=verify,
                         opencode_sessions=lambda: [])
+        assert 'trim_enabled' not in report
         by_key = {row['key']: row for row in report['sessions']}
         assert report['eligible'] == ['opencode:ses_aaa', 'opencode:ses_bbb', 'opencode:ses_iii']
         assert by_key['opencode:ses_aaa']['eligible'] is True

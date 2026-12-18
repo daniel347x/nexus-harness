@@ -22,7 +22,6 @@ DEFAULTS = {
     'archive_path': '~/.local/state/opencode-companion/history/archive.sqlite3',
     'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
     'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
-    'trim_enabled': False,
     'measure_dir': '~/.local/state/opencode-companion/archive/measure',
     'measure_keep': 30,
     'trim_plans_keep': 3,
@@ -45,7 +44,6 @@ class Settings:
     archive_path: str
     library_dir: str
     lock_dir: str
-    trim_enabled: bool
     measure_dir: str
     measure_keep: int | float
     trim_plans_keep: int | float
@@ -56,7 +54,7 @@ class Settings:
 #   id=opc-history@oc_history_settings.load,
 #   slice_labels=opc-history,opc-app-surface,
 #   kind=ast,
-#   comment=Fail-closed flat settings reader over the 13 kept keys: reads CONFIG_PATH or an explicit path argument with zero ambient env override, raising loudly on missing/unreadable/malformed/non-object/unknown-key/wrong-type JSON with no range gates; expands paths against HOME at load and resolves relative originals_dir under export_dir.,
+#   comment=Fail-closed flat settings reader over the 12 kept keys: reads CONFIG_PATH or an explicit path argument with zero ambient env override, raising loudly on missing/unreadable/malformed/non-object/unknown-key/wrong-type JSON with no range gates; expands paths against HOME at load and resolves relative originals_dir under export_dir.,
 # ]
 def load(path: Path | str | None = None) -> Settings:
     """Load settings fail-closed without caching, printing, env overrides, or range gates.

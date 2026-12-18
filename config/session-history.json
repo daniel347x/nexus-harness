@@ -7,7 +7,6 @@
   "archive_path": "~/.local/state/opencode-companion/history/archive.sqlite3",
   "library_dir": "/mnt/e/__daniel347x/__Files/ManagerLibrary",
   "lock_dir": "~/.local/state/opencode-companion/transcription-pane",
-  "trim_enabled": false,
   "measure_dir": "~/.local/state/opencode-companion/archive/measure",
   "measure_keep": 30,
   "trim_plans_keep": 3,

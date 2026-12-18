@@ -6729,7 +6729,6 @@ window.opcHelpContent = {
             ],
             fields: [
               ['A ★ on a session', 'It means *find this again*, not *keep this live*: it does not hold a trim. Only a ★ on the program does.'],
-              ['The switch', '`trim_enabled` in `config/session-history.json`: on. The 7 days are `trim_sealed_days`, beside it.'],
               ['A quick program', 'It seals itself two quiet days after it is done. So its conversations leave nine or ten days after it went quiet. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
               ['Where it is written', '`docs/session-history.md`, *Trimming: archive first, Dan\'s switch*, its rules R1 to R7; [ap:BZ38US]. Code: `trim_plan`, `write_originals` and `prune` in `scripts/oc_history.py`.'],
             ],

@@ -839,7 +839,7 @@ def plan(*, con=None, settings=None, sources=None, exports=None, programs=None, 
             'backends': dict(Counter(row['backend'] for row in sessions if row['eligible'] and row['backend'])),
             'excluded_by_rule': dict(Counter(row['rule'] for row in sessions if not row['eligible'])),
         }
-        return {'created_at': history.now_ms(), 'trim_enabled': settings.trim_enabled,
+        return {'created_at': history.now_ms(),
                 'automatic': bool(automatic), 'sessions': sessions, 'eligible': eligible,
                 'programs': groups, 'freestanding': freestanding, 'not_recorded': not_recorded,
                 'summary': summary, 'failures': failures, 'unarchived': unarchived}
