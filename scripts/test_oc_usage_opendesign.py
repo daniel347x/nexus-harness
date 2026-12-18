@@ -177,3 +177,50 @@ def test_opendesign_get_json_passes_no_hardcoded_local_timeout(monkeypatch):
     assert len(seen_calls) == 1
     assert seen_calls[0][0] == (od.CURRENT_URL,)
     assert "timeout" not in seen_calls[0][1]
+
+
+def test_opendesign_is_in_active_providers_for_default_usage():
+    assert "opendesign" in api.active_providers()
+
+
+def test_parse_opendesign_ineligible_live_shape_fails_closed_with_honest_reason(tmp_path):
+    live_ineligible = {
+        "schemaVersion": 1,
+        "workspaceId": "ws_123",
+        "workspaceMemberId": "mem_456",
+        "modelId": od.MODEL,
+        "generatedAt": "2026-12-18T04:23:00.655Z",
+        "balanceUsd": "0.0000",
+        "codingPlan": {
+            "workspaceId": "ws_123",
+            "generatedAt": "2026-12-18T04:23:00.655Z",
+            "eligible": False,
+            "tier": None,
+            "windows": [],
+        },
+        "modelCovered": None,
+        "funding": "gateway",
+        "fundingCheck": "insufficient",
+        "billingReason": "first_recharge_required",
+    }
+    with pytest.raises(api.ProviderError) as caught:
+        od.parse_opendesign({"funding": live_ineligible, "summary": SUMMARY_BODY})
+    msg = str(caught.value)
+    assert "eligible=false" in msg
+    assert "funding=gateway" in msg
+    assert "fundingCheck=insufficient" in msg
+    assert "billingReason=first_recharge_required" in msg
+    assert "invalid Coding Plan response" not in msg
+
+    # Arbitrary/secret-looking billingReason text is never echoed verbatim.
+    unsafe_reason = {**live_ineligible, "billingReason": "secret Bearer tok_123"}
+    with pytest.raises(api.ProviderError) as caught_unsafe:
+        od.parse_opendesign({"funding": unsafe_reason})
+    assert "tok_123" not in str(caught_unsafe.value)
+    assert "eligible=false" in str(caught_unsafe.value)
+
+    cfg = _write_config(tmp_path)
+    reading = od.opendesign_usage(fetch=_make_fetch(funding=live_ineligible), now=NOW, config_path=cfg)
+    assert reading["ok"] is False and reading["status"] == "not_known" and reading["windows"] == []
+    assert "eligible=false" in reading["error"] and "billingReason=first_recharge_required" in reading["error"]
+

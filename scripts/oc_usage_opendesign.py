@@ -130,7 +130,7 @@ def _fetch_billing(fetch: Callable, headers: dict) -> dict:
 #   id=oc-usage-opendesign@parse_opendesign,
 #   slice_labels=opc-pool-choice,opc-provider-billing,
 #   kind=ast,
-#   comment=Fail-closed parser for Open Design funding-check and billing summary: requires schemaVersion == 1, fundingCheck in ('available', 'insufficient'), bool modelCovered, bool codingPlan.eligible, funding in ('coding_plan', 'wallet', 'gateway'), and >= 1 valid window with limitCredits > 0 and 0 <= remainingCredits <= limitCredits; records bound_to_opencode_key explicitly (False for control-key reads).,
+#   comment=Fail-closed parser for Open Design funding-check and billing summary: requires schemaVersion == 1, fundingCheck in ('available', 'insufficient'), bool codingPlan.eligible, funding in ('coding_plan', 'wallet', 'gateway'), and >= 1 valid window with limitCredits > 0 and 0 <= remainingCredits <= limitCredits; distinguishes a valid-schema ineligible/no-plan response (eligible=false, empty windows, modelCovered null/false) with an explicit secret-free diagnostic while still failing closed, and records bound_to_opencode_key explicitly (False for control-key reads).,
 # ]
 def parse_opendesign(body: Any, *, bound_to_opencode_key: bool = False) -> dict:
     """Normalize Coding Plan windows fail-closed; never guess dollars or a synthetic month."""
@@ -143,8 +143,20 @@ def parse_opendesign(body: Any, *, bound_to_opencode_key: bool = False) -> dict:
             or plan.get("tier") not in (None, "go", "plus", "pro", "max")
             or funding.get("funding") not in ("coding_plan", "wallet", "gateway")
             or funding.get("fundingCheck") not in ("available", "insufficient")
-            or type(funding.get("modelCovered")) is not bool
             or not isinstance(plan.get("windows"), list)):
+        raise api.ProviderError("Open Design returned an invalid Coding Plan response")
+    if (plan["eligible"] is False and not plan["windows"]
+            and (funding.get("modelCovered") is None or funding.get("modelCovered") is False)):
+        bits = [
+            "eligible=false",
+            f"funding={funding['funding']}",
+            f"fundingCheck={funding['fundingCheck']}",
+        ]
+        raw_reason = funding.get("billingReason")
+        if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_.-]{1,64}", raw_reason):
+            bits.append(f"billingReason={raw_reason}")
+        raise api.ProviderError(f"Open Design reports no active Coding Plan ({', '.join(bits)})")
+    if type(funding.get("modelCovered")) is not bool:
         raise api.ProviderError("Open Design returned an invalid Coding Plan response")
 
     windows, resets, seen = [], [], set()
@@ -288,7 +300,6 @@ api.register_provider({
     "id": "opendesign",
     "url": CURRENT_URL,
     "read": _read_control,
-    "registry_only": True,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": USER_AGENT},
     "parse": parse_opendesign,
     "render": render_opendesign,

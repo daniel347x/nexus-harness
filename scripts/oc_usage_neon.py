@@ -347,7 +347,7 @@ def _read_neon(*, credential_id: str | None = None, fetch: Any = None, now: floa
                              binding="Signed-out Neon account; no live host reading")
         reading = api._base_reading(
             spec, stamp,
-            f"account is signed out (active Neon login is {before_label or before_id}); no live quota reading",
+            f"not readable while signed out (active Neon login is {before_label or before_id})",
             status="not_known", observed_at=current,
         )
         reading["provider_data"].update(measurement="unknown", signed_in=False, validation_required=False)

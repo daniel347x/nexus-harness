@@ -558,11 +558,15 @@ def test_cli_list_accounts_and_provider_views_have_no_main_or_default_labels(mon
             "opus_separate": False, "extra_usage": {"is_enabled": False}, "notes": [],
         },
     }])
-    monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda label=None, **kw: {
-        "ok": False, "status": "not_known", "error": "no registry",
-        "account": {"label": None, "identity": None, "active": None}, "windows": [], "notes": [],
-    })
-    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {
+    monkeypatch.setattr(oc_usage, "chatgpt_accounts_usage", lambda **kw: [{
+        "label": None, "selected": None, "status": "not_known",
+        "reading": {
+            "ok": False, "status": "not_known", "error": "no registry",
+            "account": {"label": None, "identity": None, "active": None}, "windows": [], "notes": [],
+        },
+    }])
+    monkeypatch.setattr(oc_usage, "neon_accounts_usage", lambda **kw: [])
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda providers=None: {
         "opencode-go": {
             "ok": True, "status": "ok", "provider": "opencode-go", "id": "opencode-go:cred_go_1", "observed_at": NOW,
             "account": {"label": None, "identity": "cred_go_1", "active": True},
@@ -574,3 +578,279 @@ def test_cli_list_accounts_and_provider_views_have_no_main_or_default_labels(mon
     table = capsys.readouterr().out
     assert "claude:work *" in table and "opencode-go:cred_go_1 *" in table and "chatgpt:not recorded" in table
     assert ":main" not in table and ":default" not in table
+
+
+def test_chatgpt_accounts_usage_reads_all_enrolled_in_order_with_one_active_lookup(tmp_path, monkeypatch):
+    personal = _codex_home(tmp_path, "personal-home", NOW + 3600, "acct-p")
+    work = _codex_home(tmp_path, "work-home", NOW + 3600, "acct-w")
+    reg = tmp_path / "chatgpt-accounts.json"
+    reg.write_text(json.dumps({
+        "personal": {"codex_home": str(personal), "opencode_credential_id": "cred_p"},
+        "work": {"codex_home": str(work), "opencode_credential_id": "cred_w"},
+    }), encoding="utf-8")
+
+    active_calls = []
+
+    class _CountingDouble(_TestChatGPTAccountsDouble):
+        def opencode_active(self, get=None, timeout=10):
+            active_calls.append(True)
+            return super().opencode_active(get=get, timeout=timeout)
+
+    double = _CountingDouble(active={"known": True, "credential_id": "cred_w", "credential_label": "OpenAI", "detail": "ok"})
+    monkeypatch.setattr(oc_usage, "_chatgpt_accounts", lambda: double)
+
+    def fetch(url, headers):
+        pct = 0 if headers["ChatGPT-Account-Id"] == "acct-p" else 89
+        return {
+            **WHAM_PAYLOAD,
+            "rate_limit": {
+                "allowed": True, "limit_reached": False, "secondary_window": None,
+                "primary_window": {"used_percent": pct, "limit_window_seconds": 604800, "reset_at": 1792682884},
+            },
+        }
+
+    rows = oc_usage.chatgpt_accounts_usage(fetch=fetch, now=NOW, registry_path=reg)
+    assert len(active_calls) == 1
+    assert [r["label"] for r in rows] == ["personal", "work"]
+    assert [r["selected"] for r in rows] == [False, True]
+    assert [r["status"] for r in rows] == ["ok", "ok"]
+    assert rows[0]["reading"]["windows"][0]["percent"] == 0.0
+    assert rows[1]["reading"]["windows"][0]["percent"] == 89.0
+    assert rows[1]["reading"]["account"]["selected_by"] == "opencode-active"
+    assert "selected_by" not in rows[0]["reading"]["account"]
+
+    compact = "\n".join(oc_usage._render_compact_table(chatgpt_rows=rows))
+    assert "chatgpt:personal" in compact and "wk 0%" in compact
+    assert "chatgpt:work *" in compact and "wk 89%" in compact
+
+
+def test_neon_accounts_usage_reads_active_once_and_lists_signed_out_from_registry(tmp_path):
+    import oc_usage_neon as neon
+
+    alice_id = neon.identity_hash("alice@example.com")
+    bob_id = neon.identity_hash("bob@example.com")
+    carol_id = neon.identity_hash("carol@example.com")
+    subs = tmp_path / "subscriptions.json"
+    subs.write_text(json.dumps({
+        "schemaVersion": 1,
+        "accounts": [
+            {"provider": "neon", "label": "personal", "credentials": [{"kind": "local", "id": "alice@example.com"}]},
+            {"provider": "neon", "label": "second", "credentials": [{"kind": "local", "id": "bob@example.com"}]},
+            {"provider": "neon", "label": "third", "credentials": [{"kind": "local", "id": "carol@example.com"}]},
+        ],
+    }), encoding="utf-8")
+
+    host_calls = []
+    live_payload = {
+        "command": {
+            "data": {
+                "plan_tier": "Ultra",
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "remaining_fraction": 0.96, "reset_time": "2026-12-16T05:00:00Z"},
+                        {"window": "weekly", "remaining_fraction": 0.60, "reset_time": "2026-12-22T00:00:00Z"},
+                    ],
+                }],
+            }
+        }
+    }
+
+    def run_quota():
+        host_calls.append(True)
+        return live_payload
+
+    rows = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=subs,
+        run=run_quota,
+        login_account=lambda: {"identity": carol_id, "status": "known", "reason": None},
+    )
+    assert len(host_calls) == 1
+    assert [r["label"] for r in rows] == ["personal", "second", "third"]
+    assert [r["selected"] for r in rows] == [False, False, True]
+    assert [r["status"] for r in rows] == ["not_known", "not_known", "ok"]
+    for idx in (0, 1):
+        rd = rows[idx]["reading"]
+        assert rd["ok"] is False and rd["provider_data"]["signed_in"] is False
+        assert "not readable while signed out" in rd["error"]
+        assert "third" in rd["error"]
+    assert rows[2]["reading"]["id"] == "neon:third"
+    assert rows[2]["reading"]["ok"] is True
+
+    # Unenrolled active login is not dropped: enrolled rows report signed out, plus live active row.
+    dave_id = neon.identity_hash("dave@example.com")
+    host_calls.clear()
+    rows_unlisted = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=subs,
+        run=run_quota,
+        login_account=lambda: {"identity": dave_id, "status": "known", "reason": None},
+    )
+    assert len(host_calls) == 1
+    assert len(rows_unlisted) == 4
+    assert [r["status"] for r in rows_unlisted] == ["not_known", "not_known", "not_known", "ok"]
+    assert rows_unlisted[3]["selected"] is True and rows_unlisted[3]["reading"]["account"]["identity"] == dave_id
+
+    # Absent subscriptions.json falls back to single live active read.
+    host_calls.clear()
+    rows_none = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=tmp_path / "absent.json",
+        run=run_quota,
+        login_account=lambda: {"identity": alice_id, "status": "known", "reason": None},
+    )
+    assert len(host_calls) == 1 and len(rows_none) == 1 and rows_none[0]["status"] == "ok"
+
+
+def test_cli_default_and_provider_views_list_all_chatgpt_and_neon_accounts_and_preserve_json_contract(monkeypatch, capsys):
+    cg_personal = {
+        "ok": True, "status": "ok", "plan": "promax", "observed_at": NOW, "age_seconds": 0,
+        "account": {"label": "personal", "opencode_credential_id": "cred_p", "active": False, "active_label": "work"},
+        "windows": [{"label": "weekly", "kind": "weekly", "scope": "account", "seconds": 604800, "percent": 0.0, "resets_at": NOW + 86400}],
+        "models": {}, "limit_reached": False, "source": oc_usage.CHATGPT_SOURCE, "stale": False, "error": None, "notes": [],
+    }
+    cg_work = {
+        "ok": True, "status": "ok", "plan": "promax", "observed_at": NOW, "age_seconds": 0,
+        "account": {"label": "work", "opencode_credential_id": "cred_w", "active": True, "active_label": "work", "selected_by": "opencode-active"},
+        "windows": [{"label": "weekly", "kind": "weekly", "scope": "account", "seconds": 604800, "percent": 89.0, "resets_at": NOW + 43200}],
+        "models": {}, "limit_reached": False, "source": oc_usage.CHATGPT_SOURCE, "stale": False, "error": None, "notes": [],
+    }
+    cg_rows = [
+        {"label": "personal", "selected": False, "status": "ok", "reading": cg_personal},
+        {"label": "work", "selected": True, "status": "ok", "reading": cg_work},
+    ]
+    neon_personal = {
+        "ok": False, "status": "not_known", "provider": "neon", "id": "neon:personal", "observed_at": NOW,
+        "account": {"label": "personal", "identity": "a" * 16, "active": False},
+        "windows": [], "balances": [], "provider_data": {"signed_in": False},
+        "error": "not readable while signed out (active Neon login is third)", "notes": [],
+    }
+    neon_third = {
+        "ok": True, "status": "ok", "provider": "neon", "id": "neon:third", "observed_at": NOW,
+        "account": {"label": "third", "identity": "c" * 16, "active": True},
+        "windows": [{"id": "5h", "label": "5h", "percent_used": 4.0, "resets_at": NOW + 3600}],
+        "balances": [], "provider_data": {"signed_in": True}, "error": None, "notes": [],
+    }
+    neon_rows = [
+        {"label": "personal", "selected": False, "status": "not_known", "reading": neon_personal},
+        {"label": "third", "selected": True, "status": "ok", "reading": neon_third},
+    ]
+
+    monkeypatch.setattr(oc_usage, "claude_accounts_usage", lambda **kw: [{
+        "label": "work", "selected": True, "status": "ok",
+        "reading": {
+            "ok": True, "status": "ok", "plan": "max_20x", "observed_at": NOW, "age_seconds": 0,
+            "account": {"label": "work", "identity": "a" * 64, "scope": "a/b", "active": True},
+            "windows": [{"label": "weekly", "kind": "weekly_all", "percent": 25, "resets_at": NOW + 3600}],
+            "opus_separate": False, "extra_usage": {"is_enabled": False}, "notes": [],
+        },
+    }])
+    monkeypatch.setattr(oc_usage, "chatgpt_accounts_usage", lambda **kw: cg_rows)
+    monkeypatch.setattr(oc_usage, "neon_accounts_usage", lambda **kw: neon_rows)
+    seen_read_all = []
+
+    def fake_read_all(providers=None):
+        seen_read_all.append(providers)
+        return {
+            "opencode-go": {
+                "ok": True, "status": "ok", "provider": "opencode-go", "id": "opencode-go:cred_go_1", "observed_at": NOW,
+                "account": {"label": None, "identity": "cred_go_1", "active": True},
+                "windows": [{"id": "5h", "label": "5h", "percent_used": 10, "resets_at": NOW + 3600}],
+                "balances": [], "notes": [],
+            },
+        }
+
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", fake_read_all)
+
+    # Default JSON preserves `chatgpt` and `providers["neon"]` while adding `chatgpt_accounts` and `neon_accounts`.
+    assert oc_usage.main(["--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["chatgpt"]["account"]["label"] == "work"
+    assert [r["label"] for r in payload["chatgpt_accounts"]] == ["personal", "work"]
+    assert [r["label"] for r in payload["neon_accounts"]] == ["personal", "third"]
+    assert payload["providers"]["neon"]["id"] == "neon:third"
+    assert seen_read_all[-1] is not None and "neon" not in seen_read_all[-1]
+
+    # Default text table shows every ChatGPT and Neon account.
+    assert oc_usage.main([]) == 0
+    table = capsys.readouterr().out
+    assert "chatgpt:personal" in table and "chatgpt:work *" in table
+    assert "neon:personal" in table and "not readable while signed out" in table
+    assert "neon:third *" in table
+
+    # `--provider chatgpt --json` and `--provider neon --json` include their full account lists too.
+    assert oc_usage.main(["--provider", "chatgpt", "--json"]) == 0
+    cg_payload = json.loads(capsys.readouterr().out)
+    assert cg_payload["chatgpt"]["account"]["label"] == "work"
+    assert [r["label"] for r in cg_payload["chatgpt_accounts"]] == ["personal", "work"]
+
+    assert oc_usage.main(["--provider", "neon", "--json"]) == 0
+    neon_payload = json.loads(capsys.readouterr().out)
+    assert neon_payload["neon"]["id"] == "neon:third"
+    assert [r["label"] for r in neon_payload["neon_accounts"]] == ["personal", "third"]
+
+    # Default --verbose renders every enrolled ChatGPT and Neon block.
+    assert oc_usage.main(["--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert "account: personal" in verbose and "account: work" in verbose
+    assert "Neon · personal · signed out" in verbose and "Neon · third · native · active" in verbose
+
+
+def test_chatgpt_unbound_active_keeps_chatgpt_not_known_while_listing_all_accounts(tmp_path, monkeypatch, capsys):
+    personal = _codex_home(tmp_path, "personal-home", NOW + 3600, "acct-p")
+    work = _codex_home(tmp_path, "work-home", NOW + 3600, "acct-w")
+    reg = tmp_path / "chatgpt-accounts.json"
+    reg.write_text(json.dumps({
+        "personal": {"codex_home": str(personal), "opencode_credential_id": "cred_p"},
+        "work": {"codex_home": str(work), "opencode_credential_id": "cred_w"},
+    }), encoding="utf-8")
+
+    double = _TestChatGPTAccountsDouble(
+        active={"known": True, "credential_id": "cred_other", "credential_label": "Other", "detail": "ok"}
+    )
+    monkeypatch.setattr(oc_usage, "_chatgpt_accounts", lambda: double)
+    rows = oc_usage.chatgpt_accounts_usage(fetch=lambda *a: WHAM_PAYLOAD, now=NOW, registry_path=reg)
+    assert [r["label"] for r in rows] == ["personal", "work"]
+    assert [r["selected"] for r in rows] == [False, False]
+    primary = oc_usage._primary_chatgpt_reading(rows, now=NOW)
+    assert primary["ok"] is False and primary["status"] == "not_known"
+    assert "cred_other" in primary["error"]
+
+
+def test_neon_single_account_usage_resolves_enrolled_identity_and_refuses_signed_out(tmp_path):
+    import oc_usage_neon as neon
+
+    carol_id = neon.identity_hash("carol@example.com")
+    subs = tmp_path / "subscriptions.json"
+    subs.write_text(json.dumps({
+        "schemaVersion": 1,
+        "accounts": [
+            {"provider": "neon", "label": "personal", "credentials": [{"kind": "local", "id": "alice@example.com"}]},
+            {"provider": "neon", "label": "third", "credentials": [{"kind": "local", "id": "carol@example.com"}]},
+        ],
+    }), encoding="utf-8")
+
+    signed_out = oc_usage._neon_single_account_usage(
+        "personal",
+        now=NOW,
+        registry_path=subs,
+        run=lambda: pytest.fail("signed-out Neon account must not call host quota_read"),
+        login_account=lambda: {"identity": carol_id, "status": "known", "reason": None},
+    )
+    assert signed_out["ok"] is False and signed_out["status"] == "not_known"
+    assert signed_out["provider_data"]["signed_in"] is False
+    assert "not readable while signed out" in signed_out["error"]
+    assert "third" in signed_out["error"]
+
+    unlisted = oc_usage._neon_single_account_usage(
+        "ghost",
+        now=NOW,
+        registry_path=subs,
+        run=lambda: pytest.fail("unlisted Neon account must not call host quota_read"),
+        login_account=lambda: {"identity": carol_id, "status": "known", "reason": None},
+    )
+    assert unlisted["ok"] is False and unlisted["status"] == "not_known"
+    assert "not enrolled" in unlisted["error"]
+
+

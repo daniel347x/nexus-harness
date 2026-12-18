@@ -87,6 +87,12 @@ def _chatgpt_accounts():
     return chatgpt_accounts
 
 
+def _subscriptions():
+    """Lazy import of oc_subscriptions (decoupled from non-registry callers)."""
+    import oc_subscriptions
+    return oc_subscriptions
+
+
 def _finite_number(value: Any) -> float | None:
     if type(value) in (int, float) and math.isfinite(value):
         return float(value)
@@ -923,6 +929,278 @@ def chatgpt_account_usage(
     return reading
 
 
+# @beacon[
+#   id=oc-usage@chatgpt_accounts_usage,
+#   slice_labels=opc-basic,opc-provider-billing,
+#   kind=ast,
+#   comment=Direct stateless read of every enrolled ChatGPT account in chatgpt-accounts.json order: loads the registry and live GET /api/integration active selection once, reads each account's auth.json via chatgpt_usage, and returns rows in the same {label, selected, status, reading} shape as claude_accounts_usage; propagates RegistryError loudly with zero caches or credential writes.,
+# ]
+def chatgpt_accounts_usage(
+    *,
+    fetch: Any = None,
+    now: float | None = None,
+    registry_path: Path | None = None,
+    get: Any = None,
+) -> list[dict[str, Any]]:
+    """Direct stateless read of every enrolled ChatGPT account in registry order."""
+    ca = _chatgpt_accounts()
+    current = time.time() if now is None else float(now)
+    registry = ca.load_registry(registry_path)
+    if registry is None:
+        raise ca.RegistryError(
+            "no ChatGPT account registry; enroll accounts in chatgpt-accounts.json"
+        )
+    active = ca.opencode_active(get)
+    rows: list[dict[str, Any]] = []
+    for account in registry.values():
+        reading = chatgpt_usage(fetch=fetch, auth_path=account.auth_path, now=current)
+        stamp = ca.account_stamp(account, active, registry)
+        if stamp.get("active") is True:
+            stamp["selected_by"] = "opencode-active"
+        reading["account"] = stamp
+        rows.append({
+            "label": account.label,
+            "selected": stamp.get("active"),
+            "status": reading["status"],
+            "reading": reading,
+        })
+    return rows
+
+
+def _primary_chatgpt_reading(rows: list[dict[str, Any]], *, now: float) -> dict[str, Any]:
+    """Select the live active ChatGPT reading from enrolled rows, or report active selection not_known."""
+    active_row = next((r["reading"] for r in rows if r.get("selected") is True and isinstance(r.get("reading"), dict)), None)
+    if active_row is not None:
+        return active_row
+    if not rows:
+        return _chatgpt_failure("no enrolled ChatGPT accounts", status="not_known", observed_at=now)
+    first_reading = rows[0].get("reading") if isinstance(rows[0].get("reading"), dict) else {}
+    stamp = first_reading.get("account") if isinstance(first_reading.get("account"), Mapping) else {}
+    active_cid = stamp.get("active_credential_id")
+    if active_cid:
+        reason = f"OpenCode's active OpenAI credential {active_cid} is not bound to a configured label"
+    else:
+        reason = str(stamp.get("detail") or "OpenCode's active OpenAI account is unknown")
+    error = (
+        f"cannot tell which configured ChatGPT account OpenCode is using: {reason}; "
+        "not reading any configured account (run `oc.sh usage --provider chatgpt --list-accounts`)"
+    )
+    return _chatgpt_failure(
+        error,
+        status="not_known",
+        observed_at=now,
+        account={
+            "label": None,
+            "codex_home": None,
+            "opencode_credential_id": None,
+            "active": None,
+            "active_credential_id": active_cid,
+            "active_credential_label": stamp.get("active_credential_label"),
+            "active_label": stamp.get("active_label"),
+            "detail": reason,
+        },
+    )
+
+
+# ------------------------------------------------------------------------------------ Neon accounts
+
+def _neon_labeled_login(
+    read_login: Callable[[], Any],
+    id_to_label: Mapping[str, str],
+) -> Callable[[], Any]:
+    """Attach the enrolled label onto live antigravity.login_account() dicts when its identity is known."""
+    def _reader() -> Any:
+        info = read_login()
+        if not isinstance(info, dict):
+            return info
+        if info.get("label") or ("status" in info and info.get("status") != "known"):
+            return info
+        ident = oc_usage_neon.identity_hash(info.get("identity"))
+        label = id_to_label.get(ident) if ident else None
+        return {**info, "label": f"neon:{label}"} if label else info
+    return _reader
+
+
+# @beacon[
+#   id=oc-usage@neon_accounts_usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
+#   kind=ast,
+#   comment=Direct stateless read of enrolled Neon accounts from oc_subscriptions.load(): invokes live host quota_read at most once for the active signed-in login and emits honest signed-out not_known rows for every other enrolled login without calling host or reading any cache; appends an unenrolled live active login when unmatched and falls back to one live read when subscriptions.json is absent.,
+# ]
+def neon_accounts_usage(
+    *,
+    now: float | None = None,
+    registry_path: Path | None = None,
+    host: Any = None,
+    run: Callable[..., Any] | None = None,
+    login_account: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Read enrolled Neon accounts from subscriptions.json: live quota for active login, signed-out status for others."""
+    current = time.time() if now is None else float(now)
+    registry = _subscriptions().load(registry_path)
+    enrolled = [
+        a for a in registry.accounts
+        if a.provider == "neon" and a.enabled and a.label not in ("host", "unattributed")
+    ]
+    if not enrolled:
+        reading = oc_usage_neon.neon_usage(now=current, host=host, run=run, login_account=login_account)
+        acct = reading.get("account") if isinstance(reading.get("account"), Mapping) else {}
+        return [{
+            "label": acct.get("label"),
+            "selected": acct.get("active"),
+            "status": reading["status"],
+            "reading": reading,
+        }]
+
+    read_login = login_account or oc_usage_neon._login_account
+    id_to_label: dict[str, str] = {}
+    for acct in enrolled:
+        cred_id = (acct.credentials[0] or {}).get("id") if acct.credentials else None
+        hashed = oc_usage_neon.identity_hash(cred_id)
+        if hashed:
+            id_to_label[hashed] = acct.label
+    labeled_login = _neon_labeled_login(read_login, id_to_label)
+
+    rows: list[dict[str, Any]] = []
+    matched_active = False
+    for acct in enrolled:
+        cred_id = (acct.credentials[0] or {}).get("id") if acct.credentials else None
+        if not cred_id:
+            stamp = oc_usage_api._account(
+                label=acct.label,
+                identity=None,
+                active=None,
+                binding="Enrolled Neon account has no public identity in subscriptions.json",
+            )
+            reading = oc_usage_api._base_reading(
+                oc_usage_api.PROVIDERS["neon"],
+                stamp,
+                "enrolled Neon account has no public identity in subscriptions.json; cannot match active login",
+                status="not_known",
+                observed_at=current,
+            )
+            reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+        else:
+            reading = oc_usage_neon.neon_usage(
+                account=acct.label,
+                identity=cred_id,
+                now=current,
+                host=host,
+                run=run,
+                login_account=labeled_login,
+            )
+        is_selected = (reading.get("account") or {}).get("active")
+        if is_selected is True:
+            matched_active = True
+        rows.append({
+            "label": acct.label,
+            "selected": is_selected,
+            "status": reading["status"],
+            "reading": reading,
+        })
+
+    if not matched_active:
+        active_id, _, _ = oc_usage_neon._login_account_parts(read_login())
+        if active_id is not None and active_id not in id_to_label:
+            extra = oc_usage_neon.neon_usage(now=current, host=host, run=run, login_account=labeled_login)
+            acct = extra.get("account") if isinstance(extra.get("account"), Mapping) else {}
+            rows.append({
+                "label": acct.get("label"),
+                "selected": acct.get("active"),
+                "status": extra["status"],
+                "reading": extra,
+            })
+    return rows
+
+
+def _neon_single_account_usage(
+    label: str,
+    *,
+    now: float | None = None,
+    registry_path: Path | None = None,
+    host: Any = None,
+    run: Callable[..., Any] | None = None,
+    login_account: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Read one explicitly named Neon account, resolving its enrolled identity from subscriptions.json."""
+    current = time.time() if now is None else float(now)
+    if label == "host":
+        return oc_usage_neon.neon_usage(account="host", now=current, host=host, run=run, login_account=login_account)
+    registry = _subscriptions().load(registry_path)
+    enrolled = [
+        a for a in registry.accounts
+        if a.provider == "neon" and a.label not in ("host", "unattributed")
+    ]
+    if registry.source == "no_registry":
+        return oc_usage_neon.neon_usage(account=label, now=current, host=host, run=run, login_account=login_account)
+    target = next((a for a in enrolled if a.label == label), None)
+    if target is None:
+        stamp = oc_usage_api._account(
+            label=label,
+            identity=None,
+            active=False,
+            binding="Neon account not enrolled in subscriptions.json",
+        )
+        reading = oc_usage_api._base_reading(
+            oc_usage_api.PROVIDERS["neon"],
+            stamp,
+            f"Neon account {label} is not enrolled; run oc.sh subscriptions enroll neon:{label} --identity EMAIL",
+            status="not_known",
+            observed_at=current,
+        )
+        reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+        return reading
+    cred_id = (target.credentials[0] or {}).get("id") if target.credentials else None
+    if not cred_id:
+        stamp = oc_usage_api._account(
+            label=label,
+            identity=None,
+            active=None,
+            binding="Enrolled Neon account has no public identity in subscriptions.json",
+        )
+        reading = oc_usage_api._base_reading(
+            oc_usage_api.PROVIDERS["neon"],
+            stamp,
+            "enrolled Neon account has no public identity in subscriptions.json; cannot match active login",
+            status="not_known",
+            observed_at=current,
+        )
+        reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+        return reading
+    id_to_label = {
+        hashed: a.label
+        for a in enrolled
+        if a.credentials and (hashed := oc_usage_neon.identity_hash((a.credentials[0] or {}).get("id")))
+    }
+    read_login = login_account or oc_usage_neon._login_account
+    return oc_usage_neon.neon_usage(
+        account=label,
+        identity=cred_id,
+        now=current,
+        host=host,
+        run=run,
+        login_account=_neon_labeled_login(read_login, id_to_label),
+    )
+
+
+def _primary_neon_reading(rows: list[dict[str, Any]], *, now: float) -> dict[str, Any]:
+    """Select the active Neon reading from enrolled rows, else the first row or honest not_known."""
+    active_row = next((r["reading"] for r in rows if r.get("selected") is True and isinstance(r.get("reading"), dict)), None)
+    if active_row is not None:
+        return active_row
+    if rows and isinstance(rows[0].get("reading"), dict):
+        return rows[0]["reading"]
+    reading = oc_usage_api._base_reading(
+        oc_usage_api.PROVIDERS["neon"],
+        oc_usage_api._account(label=None, identity=None, active=None, binding="No enrolled Neon accounts"),
+        "no Neon account reading available",
+        status="not_known",
+        observed_at=now,
+    )
+    reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+    return reading
+
+
 # ------------------------------------------------------------------------------------ Rendering
 
 def _pct(v: Any) -> str:
@@ -1112,6 +1390,22 @@ def render_claude_accounts(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def render_chatgpt_readings(rows: list[dict[str, Any]]) -> list[str]:
+    """Render one live ChatGPT block per enrolled account."""
+    lines: list[str] = []
+    for row in rows:
+        lines.extend(render_chatgpt(row.get("reading") or {}))
+    return lines
+
+
+def render_neon_readings(rows: list[dict[str, Any]]) -> list[str]:
+    """Render one Neon block per enrolled account."""
+    lines: list[str] = []
+    for row in rows:
+        lines.extend(oc_usage_neon.render_neon(row.get("reading") or {}))
+    return lines
+
+
 def _short_window_label(window: Mapping[str, Any]) -> str:
     wid = str(window.get("id") or "")
     lbl = str(window.get("label") or wid).strip()
@@ -1188,12 +1482,15 @@ def _compact_row(provider: str, reading: Mapping[str, Any]) -> str:
 #   id=oc-usage@render_compact_table,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Compact one-line-per-account live usage table for default oc.sh usage: shows explicit account label or credential identity (never main/default), status, live reported windows/balances, and explicit error details with zero projected pace or cache age.,
+#   comment=Compact one-line-per-account live usage table for default oc.sh usage: renders every enrolled Claude, ChatGPT, and Neon row alongside all active registered providers with explicit account labels or credential identities (never main/default), status, live reported windows/balances, and explicit error details with zero projected pace or cache age.,
 # ]
 def _render_compact_table(
     claude_rows: list[dict[str, Any]] | None = None,
     chatgpt: Mapping[str, Any] | None = None,
     api_readings: Mapping[str, dict[str, Any]] | None = None,
+    *,
+    chatgpt_rows: list[dict[str, Any]] | None = None,
+    neon_rows: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Compact one-line-per-account summary over direct live readings."""
     rows: list[str] = []
@@ -1201,11 +1498,23 @@ def _render_compact_table(
         reading = item.get("reading")
         if isinstance(reading, Mapping):
             rows.append(_compact_row("claude", reading))
-    if isinstance(chatgpt, Mapping):
+    if chatgpt_rows is not None:
+        for item in chatgpt_rows:
+            reading = item.get("reading")
+            if isinstance(reading, Mapping):
+                rows.append(_compact_row("chatgpt", reading))
+    elif isinstance(chatgpt, Mapping):
         rows.append(_compact_row("chatgpt", chatgpt))
     for provider, reading in (api_readings or {}).items():
+        if provider == "neon" and neon_rows is not None:
+            continue
         if isinstance(reading, Mapping):
             rows.append(_compact_row(provider, reading))
+    if neon_rows is not None:
+        for item in neon_rows:
+            reading = item.get("reading")
+            if isinstance(reading, Mapping):
+                rows.append(_compact_row("neon", reading))
     if not rows:
         return []
     header = "Account                  Status       Usage (live used · resets)  (* = active)"
@@ -1253,7 +1562,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only usage CLI with --provider, --account, --list-accounts, --json, --verbose, plus R19 --provider grok --renew routed exclusively to oc_usage_grok.refresh (refusing --renew on any other provider with exit 2 naming its owner act); zero caches, detached spawns, or synthetic main/default labels.,
+#   comment=Read-only usage CLI with --provider, --account, --list-accounts, --json, --verbose, plus R19 --provider grok --renew routed exclusively to oc_usage_grok.refresh (refusing --renew on any other provider with exit 2 naming its owner act): lists every enrolled Claude, ChatGPT, and Neon account beside all active registered providers (preserving top-level chatgpt and providers.neon while adding chatgpt_accounts and neon_accounts), with zero caches, detached spawns, or synthetic main/default labels.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Direct stateless provider usage CLI plus explicit R19 `--provider grok --renew`."""
@@ -1336,6 +1645,47 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(oc_usage_grok.render_grok(res.get("reading") or {})))
         return 0 if res.get("ok") else 1
 
+    if args.provider == "neon" or account_provider == "neon":
+        now = time.time()
+        if account_label is not None:
+            try:
+                reading = _neon_single_account_usage(account_label, now=now)
+            except Exception as exc:  # noqa: BLE001 - report registry errors loudly and exit 1
+                reading = oc_usage_api._base_reading(
+                    oc_usage_api.PROVIDERS["neon"],
+                    oc_usage_api._account(label=account_label, identity=None, active=None, binding="subscriptions.json error"),
+                    str(exc),
+                    status="not_known",
+                    observed_at=now,
+                )
+            if args.json:
+                print(json.dumps({"provider": "neon", "account_requested": args.account, "neon": reading}, indent=1))
+            else:
+                print("\n".join(oc_usage_neon.render_neon(reading)))
+            return 0 if reading.get("ok") else 1
+        try:
+            rows = neon_accounts_usage(now=now)
+        except Exception as exc:  # noqa: BLE001 - report malformed subscriptions.json loudly and exit 1
+            failed = oc_usage_api._base_reading(
+                oc_usage_api.PROVIDERS["neon"],
+                oc_usage_api._account(label=None, identity=None, active=None, binding="subscriptions.json error"),
+                str(exc),
+                status="not_known",
+                observed_at=now,
+            )
+            if args.json:
+                print(json.dumps({"provider": "neon", "neon": failed, "neon_accounts": []}, indent=1))
+            else:
+                print("\n".join(oc_usage_neon.render_neon(failed)))
+            return 1
+        primary = _primary_neon_reading(rows, now=now)
+        if args.json:
+            print(json.dumps({"provider": "neon", "neon": primary, "neon_accounts": rows}, indent=1))
+        else:
+            lines = render_neon_readings(rows) if args.verbose else _render_compact_table(neon_rows=rows)
+            print("\n".join(lines))
+        return 0 if any((r.get("reading") or {}).get("ok") for r in rows) else 1
+
     if args.provider in oc_usage_api.PROVIDERS or account_provider in oc_usage_api.PROVIDERS:
         provider = args.provider or account_provider
         reading = oc_usage_api.read_provider(provider, account=account_label)
@@ -1349,18 +1699,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if reading.get("ok") else 1
 
     if args.provider == "chatgpt" or account_provider == "chatgpt":
+        now = time.time()
+        if account_label is not None:
+            try:
+                reading = chatgpt_account_usage(account_label, now=now)
+            except Exception as exc:  # noqa: BLE001 - report registry/import errors loudly and exit 1
+                reading = _chatgpt_failure(str(exc), status="not_known", observed_at=now)
+            if args.json:
+                print(json.dumps({
+                    "provider": "chatgpt",
+                    "account_requested": args.account,
+                    "chatgpt": reading,
+                }, indent=1))
+            else:
+                print("\n".join(render_chatgpt(reading)))
+            return 0 if reading.get("ok") else 1
         try:
-            reading = chatgpt_account_usage(account_label)
+            rows = chatgpt_accounts_usage(now=now)
         except Exception as exc:  # noqa: BLE001 - report registry/import errors loudly and exit 1
-            reading = _chatgpt_failure(str(exc), status="not_known", observed_at=time.time())
+            failed = _chatgpt_failure(str(exc), status="not_known", observed_at=now)
+            if args.json:
+                print(json.dumps({"provider": "chatgpt", "chatgpt": failed, "chatgpt_accounts": []}, indent=1))
+            else:
+                print("\n".join(render_chatgpt(failed)))
+            return 1
+        primary = _primary_chatgpt_reading(rows, now=now)
         if args.json:
-            payload = {"provider": "chatgpt", "chatgpt": reading}
-            if args.account is not None:
-                payload["account_requested"] = args.account
-            print(json.dumps(payload, indent=1))
+            print(json.dumps({"provider": "chatgpt", "chatgpt": primary, "chatgpt_accounts": rows}, indent=1))
         else:
-            print("\n".join(render_chatgpt(reading)))
-        return 0 if reading.get("ok") else 1
+            lines = render_chatgpt_readings(rows) if args.verbose else _render_compact_table(chatgpt_rows=rows)
+            print("\n".join(lines))
+        return 0 if any((r.get("reading") or {}).get("ok") for r in rows) else 1
 
     if args.provider == "claude" or account_provider == "claude":
         if account_label is not None:
@@ -1414,32 +1783,70 @@ def main(argv: list[str] | None = None) -> int:
             "reading": _claude_failure(str(exc), status="not_known", observed_at=now),
         }]
     try:
-        chatgpt = chatgpt_account_usage(None, now=now)
+        chatgpt_rows = chatgpt_accounts_usage(now=now)
+        chatgpt = _primary_chatgpt_reading(chatgpt_rows, now=now)
     except Exception as exc:  # noqa: BLE001 - isolate ChatGPT registry failure from other meters
         chatgpt = _chatgpt_failure(str(exc), status="not_known", observed_at=now)
-    api_readings = oc_usage_api.read_all()
+        chatgpt_rows = [{
+            "label": None,
+            "selected": None,
+            "status": "not_known",
+            "reading": chatgpt,
+        }]
+    non_neon = [name for name in oc_usage_api.active_providers() if name != "neon"]
+    api_readings = oc_usage_api.read_all(providers=non_neon)
+    try:
+        neon_rows = neon_accounts_usage(now=now)
+        neon_primary = _primary_neon_reading(neon_rows, now=now)
+    except Exception as exc:  # noqa: BLE001 - isolate subscriptions.json error from other meters
+        neon_primary = oc_usage_api._base_reading(
+            oc_usage_api.PROVIDERS["neon"],
+            oc_usage_api._account(label=None, identity=None, active=None, binding="subscriptions.json error"),
+            str(exc),
+            status="not_known",
+            observed_at=now,
+        )
+        neon_rows = [{
+            "label": None,
+            "selected": None,
+            "status": "not_known",
+            "reading": neon_primary,
+        }]
+    api_readings["neon"] = neon_primary
 
     if args.json:
         payload = {
             "observed_at": now,
             "claude_accounts": claude_rows,
             "chatgpt": chatgpt,
+            "chatgpt_accounts": chatgpt_rows,
+            "neon_accounts": neon_rows,
             "providers": api_readings,
         }
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     elif args.verbose:
         lines = render_claude_accounts(claude_rows)
-        lines.extend(render_chatgpt(chatgpt))
+        lines.extend(render_chatgpt_readings(chatgpt_rows))
         for name, reading in api_readings.items():
+            if name == "neon":
+                continue
             lines.extend(oc_usage_api.PROVIDERS[name]["render"](reading))
+        lines.extend(render_neon_readings(neon_rows))
         print("\n".join(lines))
     else:
-        lines = _render_compact_table(claude_rows=claude_rows, chatgpt=chatgpt, api_readings=api_readings)
+        lines = _render_compact_table(
+            claude_rows=claude_rows,
+            chatgpt_rows=chatgpt_rows,
+            api_readings=api_readings,
+            neon_rows=neon_rows,
+        )
         print("\n".join(lines))
 
     any_ok = (
         any((row.get("reading") or {}).get("ok") for row in claude_rows)
+        or any((row.get("reading") or {}).get("ok") for row in chatgpt_rows)
         or bool(chatgpt.get("ok"))
+        or any((row.get("reading") or {}).get("ok") for row in neon_rows)
         or any(bool(r.get("ok")) for r in api_readings.values())
     )
     return 0 if any_ok else 1

@@ -20,6 +20,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
@@ -371,9 +372,9 @@ def active_providers() -> list[str]:
     return [name for name, spec in PROVIDERS.items() if not spec.get("registry_only")]
 
 
-def read_all() -> dict[str, dict]:
-    """Read every active-credential provider concurrently at the act, in registration order."""
-    names = active_providers()
+def read_all(providers: Sequence[str] | None = None) -> dict[str, dict]:
+    """Read every active-credential provider (or an explicit subset) concurrently at the act, in order."""
+    names = active_providers() if providers is None else list(providers)
     if not names:
         return {}
     readings: dict[str, dict] = {}
