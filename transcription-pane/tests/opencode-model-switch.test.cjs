@@ -87,6 +87,37 @@ function buildRealOpenCodePane({ modelsHandler, switchHandler, roomSessions }) {
   return { f, calls, extra };
 }
 
+for (const surface of ['opencode-effective', 'dictation-details-model']) {
+  test(`Historical NULL effort is not a Default fact on #${surface}`, async () => {
+    const roomSessions = new Map([
+      [SID_OC, {
+        id: SID_OC, runtime: 'opencode', role: 'manager', is_manager: true,
+        seat: 'role:primary', holds_seat: true, is_primary: true, state: 'open',
+        model: null, requested_model: 'openai/gpt-6.1-sol', effort: null,
+        close_requested_at: null, title: 'Historical OpenCode Manager', display_name: 'Historical OpenCode Manager',
+      }],
+    ]);
+    const { f, calls, extra } = buildRealOpenCodePane({
+      roomSessions,
+      modelsHandler: async () => jsonReply(MODELS_REPLY),
+      switchHandler: async () => { throw new Error('Historical readback must not switch models'); },
+    });
+
+    await extra.loadAppModelCatalog();
+    await f.api.acceptOpenCodeManager(SID_OC);
+    await flush();
+    await flush();
+
+    const text = f.el(surface).textContent;
+    assert.match(text, /openai\/gpt-6\.1-sol · requested \(not engine-confirmed\)/);
+    assert.doesNotMatch(text, /thinking Default/);
+    assert.doesNotMatch(text, / · thinking /, 'An unrecorded effort is omitted, not inferred');
+    assert.equal(f.el('dictation-details').dataset.state, 'recorded');
+    assert.equal(calls.some(c => c.url === '/api/opencode/model'), false);
+    assert.ok(calls.some(c => c.url === '/api/v2/sessions/' + SID_OC));
+  });
+}
+
 test('Real desktop OpenCode picker: lazy discovery from blank selects, per-model canonical variants, switch + truthful requested readback', async () => {
   const roomSessions = new Map([
     [SID_OC, {
@@ -141,6 +172,9 @@ test('Real desktop OpenCode picker: lazy discovery from blank selects, per-model
   // Selected model openai/gpt-6.1-sol has variants ['low','medium','high','xhigh'] (NOT 'max'!).
   assert.equal(modelSel.value, 'openai/gpt-6.1-sol');
   assert.deepEqual(variantSel.options.map(o => o.value), ['', 'low', 'medium', 'high', 'xhigh']);
+  assert.match(f.el('opencode-effective').textContent, /Model readback unknown/);
+  assert.equal(f.el('dictation-details-model').textContent, 'Model readback unknown');
+  assert.equal(f.el('dictation-details').dataset.state, 'pending');
 
   // Firing #opencode-model onchange to openrouter/anthropic/claude-opus-5.5 filters out non-canonical 'minimal'.
   modelSel.value = 'openrouter/anthropic/claude-opus-5.5';
@@ -178,15 +212,38 @@ test('Real desktop OpenCode picker: lazy discovery from blank selects, per-model
   await flush();
   assert.deepEqual(switchPosts[1], { targetRef: SID_OC, model: 'openai/gpt-6.1-sol' });
   assert.equal('variant' in switchPosts[1], false);
-  assert.match(f.el('dictation-details-model').textContent, /openai\/gpt-6\.1-sol · thinking Default · requested \(not engine-confirmed\)/);
+  assert.match(f.el('status').textContent, /OpenCode model switch requested: openai\/gpt-6\.1-sol · thinking Default/);
+  assert.match(f.el('opencode-effective').textContent, /openai\/gpt-6\.1-sol · requested \(not engine-confirmed\)/);
+  assert.equal(f.el('dictation-details-model').textContent, 'openai/gpt-6.1-sol · requested (not engine-confirmed)');
+  assert.doesNotMatch(f.el('opencode-effective').textContent, / · thinking /);
+  assert.doesNotMatch(f.el('dictation-details-model').textContent, / · thinking /);
+  assert.equal(f.el('dictation-details').dataset.state, 'recorded');
 
-  // Tower clarification #3: late Room reply for another session must NOT leak into #dictation-details-model!
+  // Tower clarification #3: another session's late Room reply must not leak into either surface.
   f.api.state.roomSession = {
     id: SID_OC_OTHER, runtime: 'opencode', model: 'wrong/other-model', requested_model: 'wrong/other-model', effort: 'low',
   };
+  f.api.renderTarget();
   f.api.paintDetailsSummary();
+  assert.doesNotMatch(f.el('opencode-effective').textContent, /wrong\/other-model/);
+  assert.match(f.el('opencode-effective').textContent, /openai\/gpt-6\.1-sol · requested \(not engine-confirmed\)/);
   assert.doesNotMatch(f.el('dictation-details-model').textContent, /wrong\/other-model/);
   assert.match(f.el('dictation-details-model').textContent, /openai\/gpt-6\.1-sol/);
+  assert.equal(f.el('dictation-details').dataset.state, 'recorded');
+
+  // Confirmed model readback remains distinct, with optional effort on the same Room path.
+  for (const effort of [null, 'high']) {
+    roomSessions.set(SID_OC, {
+      ...roomSessions.get(SID_OC),
+      model: 'openai/gpt-6.1-sol',
+      effort,
+    });
+    await f.api.refreshRoomState(SID_OC);
+    const expected = 'openai/gpt-6.1-sol' + (effort ? ' · thinking ' + effort : '') + ' · confirmed model';
+    assert.equal(f.el('dictation-details-model').textContent, expected);
+    assert.equal(f.el('opencode-effective').textContent, expected + ' · affects future calls, not a running call');
+    assert.equal(f.el('dictation-details').dataset.state, 'applied');
+  }
 });
 
 test('Real desktop OpenCode picker: 503 outage recovery via Refresh, empty 200 [], metadata error, error switch, and leaving OpenCode abort', async () => {

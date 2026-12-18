@@ -2175,6 +2175,7 @@ function openCodeModelId(selected) {
   if (typeof selected.id === 'string' && selected.id) return selected.providerID ? selected.providerID + '/' + selected.id : selected.id;
   return '';
 }
+// Both selected-session surfaces use Room facts: omit unrecorded effort, never infer Default.
 function openCodeEffectiveInfo(room) {
   if (room && typeof room.model === 'string' && room.model) {
     return {
@@ -2184,7 +2185,7 @@ function openCodeEffectiveInfo(room) {
   }
   if (room && typeof room.requested_model === 'string' && room.requested_model) {
     return {
-      text: room.requested_model + ' · thinking ' + (room.effort || 'Default') + ' · requested (not engine-confirmed)',
+      text: room.requested_model + (room.effort ? ' · thinking ' + room.effort : '') + ' · requested (not engine-confirmed)',
       state: 'recorded',
     };
   }
