@@ -354,7 +354,7 @@ def test_real_room_pagination_walks_past_first_100_programs_and_marks(tmp_path):
         store.close()
 
 
-def test_unrecorded_program_kind_skips_and_names_declare_kind_command(tmp_path):
+def test_unrecorded_program_kind_skips_and_names_current_kind_declaration(tmp_path):
     repo = Repo(tmp_path / "nexus-data")
     repo.init()
     src = FakeSource()
@@ -370,8 +370,11 @@ def test_unrecorded_program_kind_skips_and_names_declare_kind_command(tmp_path):
     assert out.error is None and out.commits == 0
     assert out.skipped is not None
     assert "[ap:UNK001]" in out.skipped
-    assert "oc.sh room declare-kind [ap:UNK001] quick|full" in out.skipped
-    assert any("oc.sh room declare-kind [ap:UNK001] quick|full" in line for line in logs)
+    declaration = "oc.sh room program-meta set [ap:UNK001] --kind quick|full"
+    assert declaration in out.skipped
+    assert any(declaration in line for line in logs)
+    assert "declare-kind" not in out.skipped
+    assert all("declare-kind" not in line for line in logs)
 
 
 def test_fail_closed_absence_removal_protects_frozen_archived_completed_and_failed_reads(tmp_path, monkeypatch):

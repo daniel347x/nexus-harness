@@ -440,7 +440,7 @@ def _room_program_kind(room, core: str) -> tuple[str | None, str | None]:
 
 def _kind_unrecorded_message(core: str, step: str, code: str) -> str:
     handle = f"[ap:{core}]"
-    return f"skipped {step} for {handle} ({code}): declare kind with `oc.sh room declare-kind {handle} quick|full`"
+    return f"skipped {step} for {handle} ({code}): declare kind with `oc.sh room program-meta set {handle} --kind quick|full`"
 
 
 def _room_card_markdown(room, core: str) -> str | None:
