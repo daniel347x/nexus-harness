@@ -262,31 +262,43 @@ def test_uncertain_press_never_retried(app, engine_store):
     assert [call["key"] for call in mail.calls] == ["uuid-uncertain", "uuid-uncertain"]
 
 
-def test_send_to_a_gone_session_resumes_before_it_sends(app, engine_store):
-    room = RoomDouble({"cc-gone": session_row("cc-gone")})
-    mail = MailDouble()
+def test_send_to_a_gone_session_resumes_before_it_sends(app, engine_store, tmp_path, monkeypatch):
+    setup_attested_app(tmp_path, monkeypatch, attest=True)
+    setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-app")
+    with engine_store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+            "pid, pid_start, boot_id, started_at) "
+            "VALUES ('cc-gone', 'claude', 'manager', 3, 0, 0, 0, 99123, 777, 'boot-app', 1000.0)"
+        )
     events = []
 
     def refuse_resume(sid, **kw):
         events.append(("resume_refused", sid, kw["expect_generation"], kw["door"]))
         raise oc_backend.SeatError("resume refused", oc_backend.EXIT_ERROR, code="door_required")
 
-    local = app(store=engine_store, room=room, mail=mail, resume_session=refuse_resume)
+    local = app(store=engine_store, resume_session=refuse_resume)
     status, reply = local.call("POST", "/api/send", {
         "target": "session:cc-gone", "messageUuid": "uuid-gone", "submitted": "hello"})
     assert (status, reply["status"]) == (403, "door_required")
-    assert mail.calls == [], "a send waits for the admitted resume; it never sends into a gone process"
+    assert engine_store.read("SELECT id FROM messages") == [], \
+        "a send waits for the admitted resume; it never sends into a gone process"
 
     def allow_resume(sid, **kw):
+        assert engine_store.read("SELECT id FROM messages") == [], \
+            "resume must run strictly before Mail insertion"
         events.append(("resume_ok", sid, kw["expect_generation"], kw["attested_actor"], kw["door"]))
         return {"session": sid, "generation": kw["expect_generation"] + 1}
 
-    dan = app(store=engine_store, room=room, mail=mail, access_verifier=verifier(), resume_session=allow_resume)
+    dan = app(store=engine_store, access_verifier=verifier(), resume_session=allow_resume)
     status, reply = dan.call("POST", "/api/send", {
         "target": "session:cc-gone", "messageUuid": "uuid-gone-2", "submitted": "hello"}, headers=dan_door())
-    assert status == 200 and reply["created"] is True
+    assert status == 200 and reply["created"] is True, (status, reply)
     assert events[-1] == ("resume_ok", "cc-gone", 3, True, "cloudflare_access:" + EMAIL)
-    assert len(mail.calls) == 1 and mail.calls[0]["to"] == "session:cc-gone"
+    stored = Room.over(engine_store).message(reply["message"]["id"])["data"]
+    assert stored["to"] == "cc-gone"
+    assert stored["door"] == "cloudflare_access:" + EMAIL
+    assert stored["author_kind"] == "dan_app"
 
 
 def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_store, tmp_path, monkeypatch):
