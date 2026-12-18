@@ -87,6 +87,7 @@ class FakeNode {
   }
   getBoundingClientRect() { return { left: 24, top: 24, right: 344, bottom: 120, width: 320, height: 96 }; }
   focus() {}
+  select() {}
   contains(other) {
     let cur = other;
     while (cur) { if (cur === this) return true; cur = cur.parentNode; }
@@ -115,7 +116,14 @@ function matchesSimple(node, sel) {
 
 function flush() { return new Promise(resolve => setImmediate(resolve)); }
 
-function buildHarness({ mode = 'desktop', programsPayload, sessionsHandler }) {
+function buildHarness({
+  mode = 'desktop',
+  programsPayload,
+  sessionsHandler,
+  markHandler,
+  sessionMarksHandler,
+  managersPayload,
+}) {
   const doc = {
     hidden: false, body: null, defaultView: null, listeners: new Map(),
     createElement(tag) { return new FakeNode(tag, doc); },
@@ -127,11 +135,23 @@ function buildHarness({ mode = 'desktop', programsPayload, sessionsHandler }) {
   const timers = [];
   const fetches = [];
 
-  const doFetch = async (urlStr) => {
+  const doFetch = async (urlStr, options = {}) => {
     fetches.push(urlStr);
     const parsed = new URL(urlStr, 'http://127.0.0.1:9911');
+    const method = String(options.method || 'GET').toUpperCase();
     if (parsed.pathname === '/api/v2/programs') {
-      return { ok: true, status: 200, json: async () => programsPayload };
+      const payload = typeof programsPayload === 'function' ? programsPayload() : programsPayload;
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    if (parsed.pathname === '/api/v2/marks' && method === 'POST' && markHandler) {
+      return markHandler(JSON.parse(options.body || '{}'), options);
+    }
+    if (parsed.pathname === '/api/v2/marks' && method === 'GET' && sessionMarksHandler) {
+      return sessionMarksHandler(parsed.searchParams.get('session'), parsed);
+    }
+    if (parsed.pathname === '/api/v2/managers') {
+      const payload = typeof managersPayload === 'function' ? managersPayload() : (managersPayload || { ok: true, managers: [] });
+      return { ok: true, status: 200, json: async () => payload };
     }
     if (parsed.pathname.endsWith('/card')) {
       return { ok: true, status: 200, json: async () => ({ ok: true, available: true, card: null, owed: [], reports: [] }) };
@@ -162,9 +182,9 @@ function buildHarness({ mode = 'desktop', programsPayload, sessionsHandler }) {
 
   const host = doc.createElement('div');
   doc.body.append(host);
-  const marksClient = sandbox.opcV2Marks.createMarksClient({ doc, fetchFn: doFetch });
+  const marksClient = sandbox.opcV2Marks.createMarksClient({ doc, fetchImpl: doFetch });
   const ctrl = sandbox.opcV2Programs.mountV2Programs(host, { marksClient, mode, pollMs: 60000 });
-  return { doc, host, ctrl, timers, fetches };
+  return { doc, host, ctrl, marksClient, timers, fetches };
 }
 
 function sampleProgramsPayload() {
@@ -172,7 +192,7 @@ function sampleProgramsPayload() {
   return {
     ok: true,
     rev: 100,
-    tag_defs: [{ tag_id: 't1', label: 'urgent', color: '#f00' }],
+    tag_defs: [{ tag_id: 't1', name: 'urgent', color: 'red', created_at: nowSec - 9000 }],
     capabilities: { card: true, program_cards: true, reports: true, owed: true, program_sessions: true },
     programs: [
       {
@@ -472,6 +492,545 @@ for (const mode of ['desktop', 'phone']) {
     assert.match(closedArea.allText(), /No closed sessions recorded in Room/i);
     assert.match(closedArea.allText(), /pre-cutover OpenCode sessions live in History only/i);
 
+    h.ctrl.destroy();
+  });
+}
+
+// Mirrors manager-v2/marks_bridge.py::read_global_marks() + manager-v2/server.py::_marks_post():
+// sessions with zero active marks are omitted from marks.sessions, matching _fold_session_rows.
+function createAuthoritativeMarksBackend(initialSessions = {}, tagDefs = null) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const defs = tagDefs || [
+    { tag_id: 'tag1', name: 'urgent', color: 'red', created_at: nowSec - 9000 },
+    { tag_id: 'tag2', name: 'followup', color: 'blue', created_at: nowSec - 8000 },
+  ];
+  const bySid = new Map();
+  for (const [sid, raw] of Object.entries(initialSessions)) {
+    bySid.set(sid, {
+      starred: Boolean(raw.starred),
+      pinned: Boolean(raw.pinned),
+      name: raw.name || null,
+      manager_session: raw.manager_session || null,
+      tags: Array.isArray(raw.tags) ? [...raw.tags] : [],
+    });
+  }
+  const posts = [];
+
+  function cloneEntry(sid) {
+    const cur = bySid.get(sid);
+    if (!cur) return { starred: false, pinned: false, name: null, manager_session: null, tags: [] };
+    return {
+      starred: Boolean(cur.starred),
+      pinned: Boolean(cur.pinned),
+      name: cur.name || null,
+      manager_session: cur.manager_session || null,
+      tags: [...cur.tags],
+    };
+  }
+
+  function hasAnyActiveMark(entry) {
+    return Boolean(entry.starred || entry.pinned || entry.name || entry.manager_session || entry.tags.length);
+  }
+
+  function globalMarksSnapshot() {
+    const sessions = {};
+    for (const [sid, entry] of bySid.entries()) {
+      if (hasAnyActiveMark(entry)) {
+        sessions[sid] = cloneEntry(sid);
+      }
+    }
+    return {
+      available: true,
+      tag_defs: defs.map(d => ({ ...d })),
+      round_reads_since: null,
+      programs: {},
+      sessions,
+    };
+  }
+
+  function handlePost(body) {
+    posts.push(body);
+    const subject = String(body.subject || '');
+    if (!subject.startsWith('session:')) {
+      return { ok: false, status: 400, json: async () => ({ ok: false, error: 'unexpected subject ' + subject }) };
+    }
+    const sid = subject.slice('session:'.length);
+    const entry = cloneEntry(sid);
+    let responseFields = {};
+    if (body.kind === 'star') {
+      entry.starred = body.action === 'toggle' ? !entry.starred : body.action === 'set';
+      responseFields = { active: entry.starred };
+    } else if (body.kind === 'showcase') {
+      entry.pinned = body.action === 'toggle' ? !entry.pinned : body.action === 'set';
+      responseFields = { active: entry.pinned };
+    } else if (body.kind === 'name') {
+      const clearing = body.action === 'clear' || body.value == null || !String(body.value).trim();
+      entry.name = clearing ? null : String(body.value).trim();
+      responseFields = { value: entry.name };
+    } else if (body.kind === 'tag') {
+      const want = body.action === 'toggle'
+        ? !entry.tags.includes(body.value)
+        : body.action === 'set';
+      entry.tags = want
+        ? [...new Set([...entry.tags, body.value])]
+        : entry.tags.filter(t => t !== body.value);
+      responseFields = { value: body.value, active: want };
+    } else {
+      return { ok: false, status: 400, json: async () => ({ ok: false, error: 'unsupported kind ' + body.kind }) };
+    }
+    if (hasAnyActiveMark(entry)) bySid.set(sid, entry);
+    else bySid.delete(sid);
+
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        subject,
+        kind: body.kind,
+        ...responseFields,
+        scope: 'global',
+        marks: globalMarksSnapshot(),
+      }),
+    };
+  }
+
+  return { defs, bySid, posts, cloneEntry, globalMarksSnapshot, handlePost };
+}
+
+for (const mode of ['desktop', 'phone']) {
+  test(`W1 (${mode}): loaded closed rows adopt authoritative star, pin, name and tag responses (including full clear & inverse tag) without refetching closed history`, async (t) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const witnessSid = 'ses_closed_witness';
+    const peerSid = 'ses_closed_peer';
+
+    const mountClosedFixture = async ({ holdProgramsPoll = null } = {}) => {
+      const backend = createAuthoritativeMarksBackend({
+        [peerSid]: { starred: true, pinned: false, name: 'Peer Closed', tags: ['tag2'] },
+      });
+      let closedReads = 0;
+
+      const makePrograms = () => {
+        const payload = sampleProgramsPayload();
+        payload.tag_defs = backend.defs.map(d => ({ ...d }));
+        return payload;
+      };
+
+      const h = buildHarness({
+        mode,
+        programsPayload: holdProgramsPoll
+          ? () => holdProgramsPoll(makePrograms)
+          : makePrograms,
+        sessionsHandler() {
+          closedReads += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              program: '[ap:ACT100]',
+              scope: 'closed',
+              count: 2,
+              has_more: false,
+              next_cursor: null,
+              sessions: [
+                {
+                  id: witnessSid,
+                  runtime: 'opencode',
+                  role: 'worker',
+                  row: 'IMPL.primary',
+                  state: 'closed',
+                  label: 'Original Worker Label',
+                  title: 'Original Worker Label',
+                  started_at: nowSec - 5000,
+                  started_ms: (nowSec - 5000) * 1000,
+                  close_requested_at: nowSec - 4000,
+                  last_recorded_at: nowSec - 4000,
+                  last_recorded_ms: (nowSec - 4000) * 1000,
+                  last_recorded_basis: 'close_requested_at',
+                  display_name: 'Original Worker Label',
+                  marks: backend.cloneEntry(witnessSid),
+                },
+                {
+                  id: peerSid,
+                  runtime: 'claude',
+                  role: 'worker',
+                  row: 'AUDIT_IMPL.findings',
+                  state: 'closed',
+                  label: 'Peer Raw',
+                  title: 'Peer Raw',
+                  started_at: nowSec - 6000,
+                  started_ms: (nowSec - 6000) * 1000,
+                  close_requested_at: nowSec - 5000,
+                  last_recorded_at: nowSec - 5000,
+                  last_recorded_ms: (nowSec - 5000) * 1000,
+                  last_recorded_basis: 'close_requested_at',
+                  display_name: 'Peer Closed',
+                  marks: backend.cloneEntry(peerSid),
+                },
+              ],
+            }),
+          };
+        },
+        markHandler: body => backend.handlePost(body),
+        sessionMarksHandler: sid => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            available: true,
+            session_id: sid,
+            round_reads_since: null,
+            tag_defs: backend.defs.map(d => ({ ...d })),
+            session: { starred: true, pinned: true, name: 'External Session Name', manager_session: null, tags: ['tag1'] },
+            turns: {},
+          }),
+        }),
+      });
+
+      await flush();
+      await flush();
+      h.ctrl.openProgram('[ap:ACT100]');
+      h.host.querySelector('.v2-load-closed-btn').onclick({ stopPropagation() {} });
+      await flush();
+      await flush();
+      assert.equal(closedReads, 1, 'Closed sessions load once on explicit tap');
+
+      const findClosedRow = sid => h.host
+        .querySelector('.v2-closed-sessions-list')
+        .querySelectorAll('.v2-sess-row')
+        .find(r => r.dataset.sid === sid);
+      const witnessRow = () => findClosedRow(witnessSid);
+      const peerRow = () => findClosedRow(peerSid);
+      const actionsOf = row => row.querySelector('.v2-sess-actions').children; // [rename, star, pin, tag]
+      return { h, backend, getClosedReads: () => closedReads, witnessRow, peerRow, actionsOf };
+    };
+
+    await t.test('star set, open-only poll persistence, and full-clear unstar', async () => {
+      const { h, backend, getClosedReads, witnessRow, peerRow, actionsOf } = await mountClosedFixture();
+      try {
+        assert.equal(actionsOf(witnessRow())[1].textContent, '☆');
+        await actionsOf(witnessRow())[1].onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(actionsOf(witnessRow())[1].textContent, '★', 'Star must adopt immediately without Reload closed');
+        assert.equal(actionsOf(witnessRow())[1].classList.contains('v2-star-on'), true);
+        await h.ctrl.refresh(true);
+        await flush();
+        assert.equal(actionsOf(witnessRow())[1].textContent, '★', 'Star must remain adopted after open-only poll');
+        assert.equal(actionsOf(peerRow())[1].textContent, '★', 'Peer closed row must remain intact');
+
+        await actionsOf(witnessRow())[1].onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(backend.bySid.has(witnessSid), false, 'Server omits fully cleared session from marks.sessions');
+        assert.equal(actionsOf(witnessRow())[1].textContent, '☆', 'Unstar must adopt absence from marks.sessions');
+        await h.ctrl.refresh(true);
+        await flush();
+        assert.equal(actionsOf(witnessRow())[1].textContent, '☆');
+        assert.equal(getClosedReads(), 1, 'Star operations must never refetch closed history');
+      } finally {
+        h.ctrl.destroy();
+      }
+    });
+
+    await t.test('pin set, open-only poll persistence, and full-clear unpin', async () => {
+      const { h, backend, getClosedReads, witnessRow, actionsOf } = await mountClosedFixture();
+      try {
+        assert.equal(actionsOf(witnessRow())[2].classList.contains('active'), false);
+        await actionsOf(witnessRow())[2].onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(actionsOf(witnessRow())[2].classList.contains('active'), true, 'Pin must adopt immediately');
+        assert.equal(actionsOf(witnessRow())[2].title, 'Unpin session');
+        await h.ctrl.refresh(true);
+        await flush();
+        assert.equal(actionsOf(witnessRow())[2].classList.contains('active'), true);
+
+        await actionsOf(witnessRow())[2].onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(backend.bySid.has(witnessSid), false);
+        assert.equal(actionsOf(witnessRow())[2].classList.contains('active'), false, 'Unpin must adopt immediately');
+        assert.equal(actionsOf(witnessRow())[2].title, 'Pin session');
+        assert.equal(getClosedReads(), 1, 'Pin operations must never refetch closed history');
+      } finally {
+        h.ctrl.destroy();
+      }
+    });
+
+    await t.test('name set adopts display_name and clear reverts to label', async () => {
+      const { h, backend, getClosedReads, witnessRow, actionsOf } = await mountClosedFixture();
+      try {
+        assert.equal(witnessRow().querySelector('.v2-sess-title').textContent, 'Original Worker Label');
+        actionsOf(witnessRow())[0].onclick({ stopPropagation() {} });
+        let renameForm = witnessRow().querySelector('.v2-row-rename');
+        assert.ok(renameForm, 'Rename inline form must open on closed row');
+        renameForm.querySelector('input').value = 'Renamed Closed Witness';
+        await renameForm.onsubmit({ preventDefault() {}, stopPropagation() {} });
+        await flush();
+        assert.equal(witnessRow().querySelector('.v2-sess-title').textContent, 'Renamed Closed Witness');
+        assert.equal(actionsOf(witnessRow())[0].classList.contains('active'), true);
+        assert.match(witnessRow().title, /Renamed Closed Witness[\s\S]*Raw: Original Worker Label/);
+        await h.ctrl.refresh(true);
+        await flush();
+        assert.equal(witnessRow().querySelector('.v2-sess-title').textContent, 'Renamed Closed Witness');
+
+        actionsOf(witnessRow())[0].onclick({ stopPropagation() {} });
+        renameForm = witnessRow().querySelector('.v2-row-rename');
+        renameForm.querySelector('input').value = '';
+        await renameForm.onsubmit({ preventDefault() {}, stopPropagation() {} });
+        await flush();
+        assert.equal(backend.bySid.has(witnessSid), false);
+        assert.equal(witnessRow().querySelector('.v2-sess-title').textContent, 'Original Worker Label');
+        assert.equal(actionsOf(witnessRow())[0].classList.contains('active'), false);
+        assert.equal(getClosedReads(), 1, 'Name operations must never refetch closed history');
+      } finally {
+        h.ctrl.destroy();
+      }
+    });
+
+    await t.test('tag set adopts in row and open popover, survives poll, and second press sends inverse clear', async () => {
+      const { h, backend, getClosedReads, witnessRow, actionsOf } = await mountClosedFixture();
+      try {
+        actionsOf(witnessRow())[3].onclick({ stopPropagation() {} });
+        const firstTagBtn = () => h.doc.body.querySelectorAll('.v2-tag-pop-row')[0];
+        assert.equal(firstTagBtn().querySelector('.v2-tag-pop-check').textContent, '');
+        await firstTagBtn().onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(firstTagBtn().querySelector('.v2-tag-pop-check').textContent, '✓', 'Open tag popover must show checkmark immediately');
+        assert.equal(actionsOf(witnessRow())[3].classList.contains('active'), true);
+        assert.match(witnessRow().querySelector('.v2-tags-inline').allText(), /\burgent\b/);
+
+        await h.ctrl.refresh(true);
+        await flush();
+        assert.equal(firstTagBtn().querySelector('.v2-tag-pop-check').textContent, '✓', 'Tag membership must survive open-only poll');
+        assert.match(witnessRow().querySelector('.v2-tags-inline').allText(), /\burgent\b/);
+
+        await firstTagBtn().onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(backend.bySid.has(witnessSid), false, 'Cleared sole tag omits session from marks.sessions');
+        assert.equal(firstTagBtn().querySelector('.v2-tag-pop-check').textContent, '', 'Inverse tag clear must clear popover checkmark');
+        assert.equal(actionsOf(witnessRow())[3].classList.contains('active'), false);
+        assert.equal(witnessRow().querySelector('.v2-tags-inline'), null);
+        await h.ctrl.refresh(true);
+        await flush();
+        assert.equal(firstTagBtn().querySelector('.v2-tag-pop-check').textContent, '');
+        assert.equal(witnessRow().querySelector('.v2-tags-inline'), null);
+
+        const tagActions = backend.posts.filter(p => p.kind === 'tag').map(p => p.action);
+        assert.deepEqual(tagActions, ['set', 'clear'], 'Second press on assigned tag must send clear, not set');
+        assert.equal(getClosedReads(), 1, 'Tag operations must never refetch closed history');
+      } finally {
+        h.ctrl.destroy();
+      }
+    });
+
+    await t.test('external session_marks readback and late in-flight open-only poll preserve adopted closed-row marks', async () => {
+      let releaseDelayedPoll = null;
+      let delayNextPoll = false;
+      const { h, getClosedReads, witnessRow, actionsOf } = await mountClosedFixture({
+        holdProgramsPoll(makePayload) {
+          if (!delayNextPoll) return makePayload();
+          delayNextPoll = false;
+          return new Promise(resolve => {
+            releaseDelayedPoll = () => resolve(makePayload());
+          });
+        },
+      });
+      try {
+        // Start an open-only poll that stays in flight across the closed-row mark write.
+        delayNextPoll = true;
+        const inFlightPoll = h.ctrl.refresh(true);
+        await flush();
+        assert.equal(typeof releaseDelayedPoll, 'function', 'Delayed open-only poll must be in flight');
+
+        // Acknowledge star while that older open-only poll is still pending.
+        await actionsOf(witnessRow())[1].onclick({ stopPropagation() {} });
+        await flush();
+        assert.equal(actionsOf(witnessRow())[1].textContent, '★', 'Star adopts while open-only poll is in flight');
+
+        // Let the older open-only poll finish afterward; it must NOT clobber the adopted closed row.
+        releaseDelayedPoll();
+        await inFlightPoll;
+        await flush();
+        assert.equal(actionsOf(witnessRow())[1].textContent, '★', 'Late open-only poll must preserve adopted closed marks');
+
+        // External single-session marks readback also updates the loaded closed row and open popover.
+        actionsOf(witnessRow())[3].onclick({ stopPropagation() {} });
+        await h.marksClient.fetchSessionMarks(witnessSid);
+        await flush();
+        assert.equal(witnessRow().querySelector('.v2-sess-title').textContent, 'External Session Name');
+        assert.equal(actionsOf(witnessRow())[1].textContent, '★');
+        assert.equal(actionsOf(witnessRow())[2].classList.contains('active'), true);
+        assert.match(witnessRow().querySelector('.v2-tags-inline').allText(), /\burgent\b/);
+        assert.equal(h.doc.body.querySelectorAll('.v2-tag-pop-row')[0].querySelector('.v2-tag-pop-check').textContent, '✓');
+        assert.equal(getClosedReads(), 1, 'No extra closed-history query across poll race or session_marks');
+      } finally {
+        h.ctrl.destroy();
+      }
+    });
+  });
+
+  test(`W1 (${mode}): open-row marks remain unchanged and closed-row write or snapshot errors fail visibly without guessing state`, async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const openSid = 'ses_oc_act_1';
+    const closedSid = 'ses_closed_err';
+    const backend = createAuthoritativeMarksBackend({
+      [openSid]: { starred: false, pinned: false, name: 'Builder One', tags: [] },
+    });
+    let closedReads = 0;
+    let markFailureMode = null;
+
+    const makePrograms = () => {
+      const payload = sampleProgramsPayload();
+      payload.tag_defs = backend.defs.map(d => ({ ...d }));
+      const openSess = payload.programs[0].sessions.find(s => s.id === openSid);
+      const m = backend.cloneEntry(openSid);
+      openSess.marks = m;
+      openSess.display_name = m.name || openSess.title || openSess.id;
+      return payload;
+    };
+
+    const h = buildHarness({
+      mode,
+      programsPayload: makePrograms,
+      sessionsHandler() {
+        closedReads += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            program: '[ap:ACT100]',
+            scope: 'closed',
+            count: 1,
+            has_more: false,
+            next_cursor: null,
+            sessions: [{
+              id: closedSid,
+              runtime: 'opencode',
+              role: 'worker',
+              row: 'IMPL.primary',
+              state: 'closed',
+              label: 'Closed Error Witness',
+              title: 'Closed Error Witness',
+              started_at: nowSec - 5000,
+              started_ms: (nowSec - 5000) * 1000,
+              close_requested_at: nowSec - 4000,
+              display_name: 'Closed Error Witness',
+              marks: backend.cloneEntry(closedSid),
+            }],
+          }),
+        };
+      },
+      markHandler(body) {
+        if (markFailureMode === 'dan_door_403') {
+          return { ok: false, status: 403, json: async () => ({ ok: false, error: 'dan_door_required' }) };
+        }
+        if (markFailureMode === 'server_500') {
+          return { ok: false, status: 500, json: async () => ({ ok: false, error: 'mark store busy' }) };
+        }
+        if (markFailureMode === 'snapshot_error') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              subject: body.subject,
+              kind: body.kind,
+              active: true,
+              scope: 'global',
+              snapshot_error: { code: 503, status: 'StoreError', error: 'readback failed' },
+            }),
+          };
+        }
+        return backend.handlePost(body);
+      },
+    });
+
+    await flush();
+    await flush();
+    h.ctrl.openProgram('[ap:ACT100]');
+    h.host.querySelector('.v2-load-closed-btn').onclick({ stopPropagation() {} });
+    await flush();
+    await flush();
+    assert.equal(closedReads, 1);
+
+    const openRow = () => h.host
+      .querySelector('.v2-program-sessions-list')
+      .querySelectorAll('.v2-sess-row')
+      .find(r => r.dataset.sid === openSid);
+    const closedRow = () => h.host
+      .querySelector('.v2-closed-sessions-list')
+      .querySelectorAll('.v2-sess-row')
+      .find(r => r.dataset.sid === closedSid);
+    const actionsOf = row => row.querySelector('.v2-sess-actions').children;
+    const statusText = () => h.host.querySelector('.v2-programs-status').textContent;
+
+    // 1. Open-row star, pin, rename, and tag still work cleanly through pollPrograms without affecting closed rows or refetching closed history.
+    assert.equal(actionsOf(openRow())[1].textContent, '☆');
+    await actionsOf(openRow())[1].onclick({ stopPropagation() {} });
+    await flush();
+    await flush();
+    assert.equal(actionsOf(openRow())[1].textContent, '★');
+    await actionsOf(openRow())[2].onclick({ stopPropagation() {} });
+    await flush();
+    await flush();
+    assert.equal(actionsOf(openRow())[2].classList.contains('active'), true);
+
+    actionsOf(openRow())[0].onclick({ stopPropagation() {} });
+    const openRenameForm = openRow().querySelector('.v2-row-rename');
+    openRenameForm.querySelector('input').value = 'Builder One Renamed';
+    await openRenameForm.onsubmit({ preventDefault() {}, stopPropagation() {} });
+    await flush();
+    await flush();
+    assert.equal(openRow().querySelector('.v2-sess-title').textContent, 'Builder One Renamed');
+
+    actionsOf(openRow())[3].onclick({ stopPropagation() {} });
+    await h.doc.body.querySelector('.v2-tag-pop-row').onclick({ stopPropagation() {} });
+    await flush();
+    await flush();
+    assert.match(openRow().querySelector('.v2-tags-inline').allText(), /\burgent\b/);
+    h.marksClient.closeTagPopover();
+
+    assert.equal(actionsOf(closedRow())[1].textContent, '☆', 'Open-row marks must not leak onto closed rows');
+    assert.equal(closedReads, 1);
+
+    // 2. HTTP 403 dan_door_required on closed row: visible status error, zero mutated marks.
+    markFailureMode = 'dan_door_403';
+    await actionsOf(closedRow())[1].onclick({ stopPropagation() {} });
+    await flush();
+    assert.match(statusText(), /requires a Dan door/i);
+    assert.equal(actionsOf(closedRow())[1].textContent, '☆');
+
+    await actionsOf(closedRow())[2].onclick({ stopPropagation() {} });
+    await flush();
+    assert.match(statusText(), /requires a Dan door/i);
+    assert.equal(actionsOf(closedRow())[2].classList.contains('active'), false);
+
+    actionsOf(closedRow())[3].onclick({ stopPropagation() {} });
+    const tagBtn = h.doc.body.querySelector('.v2-tag-pop-row');
+    await tagBtn.onclick({ stopPropagation() {} });
+    await flush();
+    assert.match(statusText(), /requires a Dan door/i);
+    assert.equal(h.doc.body.querySelector('.v2-tag-pop-check').textContent, '');
+    assert.equal(closedRow().querySelector('.v2-tags-inline'), null);
+
+    // 3. HTTP 500 on rename: visible status error, display name unchanged.
+    markFailureMode = 'server_500';
+    actionsOf(closedRow())[0].onclick({ stopPropagation() {} });
+    const form = closedRow().querySelector('.v2-row-rename');
+    form.querySelector('input').value = 'Should Not Apply';
+    await form.onsubmit({ preventDefault() {}, stopPropagation() {} });
+    await flush();
+    assert.match(statusText(), /mark store busy/i);
+    assert.equal(closedRow().querySelector('.v2-sess-title').textContent, 'Closed Error Witness');
+
+    // 4. Missing authoritative marks snapshot (snapshot_error): never infer starred=true from active:true.
+    markFailureMode = 'snapshot_error';
+    await actionsOf(closedRow())[1].onclick({ stopPropagation() {} });
+    await flush();
+    await flush();
+    assert.equal(actionsOf(closedRow())[1].textContent, '☆', 'Must not infer mark state when authoritative marks snapshot is absent');
+
+    assert.equal(closedReads, 1, 'Error paths must never trigger extra closed-history queries');
     h.ctrl.destroy();
   });
 }

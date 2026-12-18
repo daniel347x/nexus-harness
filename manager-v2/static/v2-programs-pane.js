@@ -169,6 +169,42 @@
     return { text: parts.join(' · '), title: tips.join(' · ') };
   }
 
+  function normalizeSessionMarks(entry) {
+    const src = (entry && typeof entry === 'object' && !Array.isArray(entry)) ? entry : null;
+    const name = (typeof src?.name === 'string' && src.name.trim()) ? src.name.trim() : null;
+    const managerSession = (typeof src?.manager_session === 'string' && src.manager_session.trim())
+      ? src.manager_session.trim()
+      : null;
+    const tags = Array.isArray(src?.tags)
+      ? src.tags.filter(t => typeof t === 'string' && t)
+      : [];
+    return {
+      starred: Boolean(src?.starred),
+      pinned: Boolean(src?.pinned),
+      name,
+      manager_session: managerSession,
+      tags,
+    };
+  }
+
+  function sessionMarksEqual(a, b) {
+    if (a.starred !== b.starred || a.pinned !== b.pinned) return false;
+    if (a.name !== b.name || a.manager_session !== b.manager_session) return false;
+    if (a.tags.length !== b.tags.length) return false;
+    for (let i = 0; i < a.tags.length; i += 1) {
+      if (a.tags[i] !== b.tags[i]) return false;
+    }
+    return true;
+  }
+
+  function resolveSessionDisplayName(sess, markName) {
+    if (markName) return markName;
+    const label = (typeof sess.label === 'string' && sess.label.trim())
+      ? sess.label.trim()
+      : ((typeof sess.title === 'string' && sess.title.trim()) ? sess.title.trim() : null);
+    return label || sess.id;
+  }
+
   function safeReportHref(raw) {
     if (typeof raw !== 'string') return null;
     const s = raw.trim();
@@ -275,7 +311,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: renders unambiguous N open counts (upgrading to M open · N closed once closed sessions load on explicit tap via cursor-paged GET /api/v2/programs/<handle>/sessions?scope=closed), verbatim sessions.row, confirmed vs requested (req) model, effort, truthful recorded times with basis, display_name on inline/hover seat_cards, ephemeral per-view closed state with visible error/retry/pre-C7 notes, zero eager closed polling, and all mark/lifecycle/report controls.,
+  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: renders unambiguous N open counts (upgrading to M open · N closed once closed sessions load on explicit tap via cursor-paged GET /api/v2/programs/<handle>/sessions?scope=closed), verbatim sessions.row, confirmed vs requested (req) model, effort, truthful recorded times with basis, display_name on inline/hover seat_cards, ephemeral per-view closed state that adopts authoritative marksClient responses without refetching closed history, visible error/retry/pre-C7 notes, zero eager closed polling, and all mark/lifecycle/report controls.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -1161,6 +1197,71 @@
       state.closedLoad = null;
     }
 
+    function applyMarksToClosedSession(sess, rawEntry) {
+      const prevMarks = normalizeSessionMarks(sess.marks);
+      const nextMarks = normalizeSessionMarks(rawEntry);
+      const nextDisplayName = resolveSessionDisplayName(sess, nextMarks.name);
+      const prevDisplayName = sess.display_name || prevMarks.name || sess.label || sess.title || sess.id;
+      const prevMgr = (typeof sess.manager_session === 'string' && sess.manager_session.trim())
+        ? sess.manager_session.trim()
+        : null;
+      if (sessionMarksEqual(prevMarks, nextMarks)
+        && prevDisplayName === nextDisplayName
+        && prevMgr === nextMarks.manager_session) {
+        return { sess, changed: false };
+      }
+      return {
+        sess: {
+          ...sess,
+          manager_session: nextMarks.manager_session,
+          marks: nextMarks,
+          display_name: nextDisplayName,
+        },
+        changed: true,
+      };
+    }
+
+    function adoptClosedMarksFromGlobal(sessionsMap) {
+      if (!sessionsMap || typeof sessionsMap !== 'object' || Array.isArray(sessionsMap)) return false;
+      const cl = state.closedLoad;
+      if (!cl || cl.status !== 'loaded' || !Array.isArray(cl.sessions) || !cl.sessions.length) return false;
+      let changed = false;
+      const nextSessions = cl.sessions.map(sess => {
+        if (!sess || !sess.id) return sess;
+        const raw = Object.prototype.hasOwnProperty.call(sessionsMap, sess.id) ? sessionsMap[sess.id] : null;
+        const res = applyMarksToClosedSession(sess, raw);
+        if (res.changed) changed = true;
+        return res.sess;
+      });
+      if (!changed) return false;
+      state.closedLoad = { ...cl, sessions: nextSessions };
+      if (state.activeProgramHandle === cl.handle) {
+        renderProgramDetail();
+      }
+      marksClient.refreshTagPopover();
+      return true;
+    }
+
+    function adoptClosedMarksForSession(sid, rawEntry) {
+      if (!sid || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return false;
+      const cl = state.closedLoad;
+      if (!cl || cl.status !== 'loaded' || !Array.isArray(cl.sessions) || !cl.sessions.length) return false;
+      let changed = false;
+      const nextSessions = cl.sessions.map(sess => {
+        if (!sess || sess.id !== sid) return sess;
+        const res = applyMarksToClosedSession(sess, rawEntry);
+        if (res.changed) changed = true;
+        return res.sess;
+      });
+      if (!changed) return false;
+      state.closedLoad = { ...cl, sessions: nextSessions };
+      if (state.activeProgramHandle === cl.handle) {
+        renderProgramDetail();
+      }
+      marksClient.refreshTagPopover();
+      return true;
+    }
+
     async function loadClosedSessions(handle) {
       if (state.destroyed || !handle) return;
       const caps = capabilities();
@@ -1901,7 +2002,31 @@
     doc.addEventListener('visibilitychange', onVisChange);
 
     const unsubMarks = marksClient.subscribe(ev => {
-      if (ev.type === 'marks') void pollPrograms(true);
+      if (state.destroyed || !ev) return;
+      if (ev.type === 'global_marks') {
+        if (ev.data && typeof ev.data.sessions === 'object') {
+          adoptClosedMarksFromGlobal(ev.data.sessions);
+        }
+        return;
+      }
+      if (ev.type === 'session_marks') {
+        const sid = ev.sessionId || ev.data?.session_id || null;
+        if (sid && ev.data && ev.data.session && typeof ev.data.session === 'object') {
+          adoptClosedMarksForSession(sid, ev.data.session);
+        }
+        return;
+      }
+      if (ev.type === 'marks') {
+        const res = ev.result;
+        if (res && !res.snapshot_error) {
+          if (res.marks && typeof res.marks.sessions === 'object') {
+            adoptClosedMarksFromGlobal(res.marks.sessions);
+          } else if (res.session_marks && res.session_marks.session_id && res.session_marks.session) {
+            adoptClosedMarksForSession(res.session_marks.session_id, res.session_marks.session);
+          }
+        }
+        void pollPrograms(true);
+      }
     });
 
     const timerId = win.setInterval(() => void pollPrograms(false), pollMs);
