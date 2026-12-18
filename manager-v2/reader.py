@@ -202,7 +202,7 @@ def session_context(row: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries role, seat, label/title, marks.name, and display_name (name or label or sid); currently omits sessions.row.,
+#   comment=Project one Room session dict for /api/v2 endpoints: carries role, verbatim sessions.row (or None), seat, label/title, marks.name, and display_name (name or label or sid).,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
@@ -221,6 +221,7 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "parent": row.get("parent"),
         "parent_id": row.get("parent"),
         "role": row.get("role"),
+        "row": row.get("row"),
         "seat": row.get("seat"),
         "seat_number": row.get("seat_number"),
         "state": "open" if row.get("close_requested_at") is None else "closed",
@@ -966,7 +967,7 @@ def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=opc-v2@programs_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
 #   kind=ast,
-#   comment=Builds /api/v2/programs from one request's Room reads: every program page, the unclosed sessions it attributes (projected through session_meta, currently omitting sessions.row), the global marks, and each program's own seat cards and start-time spark; the payload's own fingerprint is the poll marker and nothing is stored.,
+#   comment=Builds /api/v2/programs from one request's Room reads: every program page, the unclosed sessions it attributes (projected through session_meta including verbatim sessions.row or None), the global marks, and each program's own seat cards and start-time spark; the payload's own fingerprint is the poll marker and nothing is stored.,
 # ]
 def programs_payload(room: Room) -> dict[str, Any]:
     """`GET /api/v2/programs`: Room programs, their open sessions, and the global marks beside them."""

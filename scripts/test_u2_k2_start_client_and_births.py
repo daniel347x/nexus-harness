@@ -2036,3 +2036,210 @@ def test_k2e_start_engine_session_direct_session_caller_and_non_sealed_unchanged
         assert room.session(ord_res["session"], live=False)["data"]["close_requested_at"] is None
     finally:
         store.close()
+
+
+def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: Path, monkeypatch, capsys):
+    """Stage 2: explicit row births across all 3 engines, self-fork row forwarding/omission, and oc_seat.cmd_info projection."""
+    db_path = tmp_path / "stage2_births.sqlite3"
+    run_dir = tmp_path / "runs"
+    cwd = tmp_path / "cwd"
+    run_dir.mkdir()
+    cwd.mkdir()
+    cfg = tmp_path / ".oc_config.json"
+    cfg.write_text(
+        json.dumps({
+            "claude_backend": "claude-code",
+            "claude_max_seats": 10,
+            "claude_quota_seven_day": 0.97,
+            "max_live_manager_forks": 12,
+            "fork_context_limit": 0.65,
+            "openrouter_min_remaining_usd": 5.0,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oc_backend, "CONFIG_PATH", cfg)
+
+    store, room = _make_full_store(db_path)
+    try:
+        env = _seed_primary_and_programs(store)
+        set_neon_gate(store, state="open", expected_version=0, caller="ses_primary", env=env, now=105.0)
+        catalog = oc_seat.load_provider_catalog()
+        host = _RealStartHost(
+            store,
+            config_path=cfg,
+            claude_preflight=_healthy_claude_preflight(cfg),
+            run_dir=run_dir,
+            cwd=cwd,
+        )
+
+        # 1. All-three-engine production births with explicit row AND omitted row (zero SQL row seeding).
+        oc_seq = iter(["ses_s2_oc_row", "ses_s2_oc_null", "ses_s2_cond_oc"])
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": next(oc_seq)}))
+
+        res_oc_row = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program="[ap:K2OPEN]",
+            socket="[ap:S2OC1]", body="oc work", m1_key="s2:oc:row",
+            requested_model="openai/gpt-6.1-sol", row="IMPL.primary",
+            no_wait=True, env=env, catalog=catalog,
+        )
+        res_oc_null = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program="[ap:K2OPEN]",
+            socket="[ap:S2OC2]", body="oc null", m1_key="s2:oc:null",
+            requested_model="openai/gpt-6.1-sol", row=None,
+            no_wait=True, env=env, catalog=catalog,
+        )
+        res_cl_row = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="claude", role="worker", program="[ap:K2OPEN]",
+            socket="[ap:S2CL1]", body="cl work", m1_key="s2:cl:row",
+            model="anthropic/claude-opus-5-5", requested_model="anthropic/claude-opus-5-5", variant="high",
+            cwd=str(cwd), row="SPEC.author", no_wait=True, env=env, catalog=catalog, host=host,
+        )
+        res_ne_row = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="antigravity", role="worker", program="[ap:K2OPEN]",
+            socket="[ap:S2NE1]", body="ne work", m1_key="s2:ne:row",
+            model="antigravity/gemini-4-neon", requested_model="antigravity/gemini-4-neon", variant="xhigh",
+            cwd=str(cwd), row="AUDIT.findings", no_wait=True, env=env, catalog=catalog, host=host,
+        )
+        res_ne_null = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="antigravity", role="worker", program="[ap:K2OPEN]",
+            socket="[ap:S2NE2]", body="ne null", m1_key="s2:ne:null",
+            model="antigravity/gemini-4-neon", requested_model="antigravity/gemini-4-neon", variant="xhigh",
+            cwd=str(cwd), row=None, no_wait=True, env=env, catalog=catalog, host=host,
+        )
+
+        assert room.session(res_oc_row["session"], live=False)["data"]["row"] == "IMPL.primary"
+        assert room.session(res_oc_null["session"], live=False)["data"]["row"] is None
+        assert room.session(res_cl_row["session"], live=False)["data"]["row"] == "SPEC.author"
+        assert room.session(res_ne_row["session"], live=False)["data"]["row"] == "AUDIT.findings"
+        assert room.session(res_ne_null["session"], live=False)["data"]["row"] is None
+
+        # 2. Explicit self-fork row forwarding & omission across OpenCode Manager fork and OpenCode/Neon Conductor fork --self.
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, pool, requested_model, program_kind,
+                    close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES ('ses_s2_mgr', 'opencode', 'manager', 'chatgpt', 'openai/gpt-6.1-sol', 'freestanding', 0, 0, 0, 120.0)"""
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, program, pool, requested_model, program_kind,
+                    close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES ('ses_s2_cond', 'opencode', 'conductor', '[ap:K2OPEN]', 'chatgpt', 'openai/gpt-6.1-sol', 'program', 0, 0, 0, 121.0)"""
+            )
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, program, model, requested_model, generation, boot_id, binding_sha256,
+                    run_dir, cwd, effort, context_tokens, context_window, program_kind,
+                    close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES ('agy-s2-cond', 'antigravity', 'conductor', '[ap:K2OPEN]', 'antigravity/gemini-4-neon',
+                          'antigravity/gemini-4-neon', 1, 'boot-k2', ?, ?, ?, 'xhigh', 10000, 1000000, 'program', 0, 0, 0, 122.0)""",
+                (hashlib.sha256(b"agy-s2-cond-bind").hexdigest(), str(run_dir), str(cwd)),
+            )
+
+        monkeypatch.setattr(
+            oc_client,
+            "oc_recent_messages",
+            lambda sid, n=2, type=None: [
+                {"id": "msg_now", "time": {}},
+                {
+                    "id": "msg_prev",
+                    "time": {"completed": 1000},
+                    "model": {"providerID": "openai", "id": "gpt-6.1-sol"},
+                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                },
+            ],
+        )
+        monkeypatch.setattr(
+            oc_client,
+            "oc_models",
+            lambda: [{"providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 200000, "input": 100000}}],
+        )
+        fork_ids = iter(["ses_s2_mf_row", "ses_s2_mf_null", "ses_s2_cf_row", "ses_s2_cf_null"])
+        monkeypatch.setattr(oc_client, "oc_fork", lambda sid, before=None: (200, {"id": next(fork_ids)}))
+
+        # (a) OpenCode Manager self-fork with explicit row AND omitted row; preserves caller pool/model/parent.
+        mf_row = oc_seat.start_manager_fork(
+            title="triage fork", before="msg_now", row="FORK.triage", no_wait=True,
+            environ={"OPENCODE_SESSION_ID": "ses_s2_mgr"}, store=store, room=room,
+            config_path=cfg, catalog=catalog,
+        )
+        mf_row_data = room.session(mf_row["session"], live=False)["data"]
+        assert mf_row_data["row"] == "FORK.triage"
+        assert mf_row_data["pool"] == "chatgpt"
+        assert mf_row_data["requested_model"] == "openai/gpt-6.1-sol"
+        assert mf_row_data["parent"] == "ses_s2_mgr"
+
+        mf_null = oc_seat.start_manager_fork(
+            title="plain fork", before="msg_now", no_wait=True,
+            environ={"OPENCODE_SESSION_ID": "ses_s2_mgr"}, store=store, room=room,
+            config_path=cfg, catalog=catalog,
+        )
+        assert room.session(mf_null["session"], live=False)["data"]["row"] is None
+
+        # (b) Conductor `fork --self` through real parser + cmd_fork_self on OpenCode (with --row and without --row).
+        parser = oc_seat.build_parser()
+        args_cf_row = parser.parse_args(["fork", "--self", "--before", "msg_now", "--row", "COND.side", "--no-wait"])
+        capsys.readouterr()
+        assert oc_seat.cmd_fork_self(
+            args_cf_row, store=store, room=room, config_path=cfg, catalog=catalog,
+            env={"OPENCODE_SESSION_ID": "ses_s2_cond"},
+        ) == 0
+        cf_row_sid = capsys.readouterr().out.strip().split()[0]
+        cf_row_data = room.session(cf_row_sid, live=False)["data"]
+        assert cf_row_data["row"] == "COND.side"
+        assert cf_row_data["program"] == "[ap:K2OPEN]"
+        assert cf_row_data["pool"] == "chatgpt"
+
+        args_cf_null = parser.parse_args(["fork", "--self", "--before", "msg_now", "--no-wait"])
+        assert oc_seat.cmd_fork_self(
+            args_cf_null, store=store, room=room, config_path=cfg, catalog=catalog,
+            env={"OPENCODE_SESSION_ID": "ses_s2_cond"},
+        ) == 0
+        cf_null_sid = capsys.readouterr().out.strip().split()[0]
+        assert room.session(cf_null_sid, live=False)["data"]["row"] is None
+
+        # (c) Conductor `fork --self` through real parser + cmd_fork_self on Neon (with --row and without --row).
+        neon_cond_env = {
+            "AGY_CONTEXT_EXECUTION_ID": "agy-s2-cond",
+            "AGY_CONTEXT_GENERATION": "1",
+            "AGY_CONTEXT_BINDING": "agy-s2-cond-bind",
+        }
+        args_ne_cf = parser.parse_args(["fork", "--self", "--row", "COND.neon", "--no-wait"])
+        assert oc_seat.cmd_fork_self(
+            args_ne_cf, store=store, room=room, host=host, config_path=cfg, catalog=catalog,
+            env=neon_cond_env,
+        ) == 0
+        ne_cf_sid = capsys.readouterr().out.strip().split()[0]
+        assert room.session(ne_cf_sid, live=False)["data"]["row"] == "COND.neon"
+        assert room.session(ne_cf_sid, live=False)["data"]["program"] == "[ap:K2OPEN]"
+
+        args_ne_cf_null = parser.parse_args(["fork", "--self", "--no-wait"])
+        assert oc_seat.cmd_fork_self(
+            args_ne_cf_null, store=store, room=room, host=host, config_path=cfg, catalog=catalog,
+            env=neon_cond_env,
+        ) == 0
+        ne_cf_null_sid = capsys.readouterr().out.strip().split()[0]
+        assert room.session(ne_cf_null_sid, live=False)["data"]["row"] is None
+
+        # 3. oc_seat.cmd_info projects populated row and None in both --json and plain output.
+        capsys.readouterr()
+        info_json_args = parser.parse_args(["info", res_ne_row["session"], "--json"])
+        assert oc_seat.cmd_info(info_json_args, store=store, room=room, live=False) == 0
+        info_payload = json.loads(capsys.readouterr().out)
+        assert info_payload["role"] == "worker"
+        assert info_payload["row"] == "AUDIT.findings"
+
+        info_null_args = parser.parse_args(["info", res_oc_null["session"], "--json"])
+        assert oc_seat.cmd_info(info_null_args, store=store, room=room, live=False) == 0
+        info_null_payload = json.loads(capsys.readouterr().out)
+        assert info_null_payload["role"] == "worker"
+        assert info_null_payload["row"] is None
+
+        info_text_args = parser.parse_args(["info", res_oc_row["session"]])
+        assert oc_seat.cmd_info(info_text_args, store=store, room=room, live=False) == 0
+        info_text = capsys.readouterr().out
+        assert "role: worker" in info_text
+        assert "row: IMPL.primary" in info_text
+    finally:
+        store.close()

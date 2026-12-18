@@ -54,7 +54,7 @@ def _validate_event(
 #   id=engine.optimizer.store@record_pass_event,
 #   slice_labels=opc-optimizer-clock,opc-data-map,
 #   kind=ast,
-#   comment=The one optimizer writer: attests the caller, checks the locked event shape, program, current seat authority (or unseated caller row == ANALYST.wallclock for done) and any exact wallclock session id (target row == ANALYST.wallclock; refuses no_authority/wrong_row when birth row is NULL on non-Claude) inside one Store.write('optimizer'), then appends and returns one declaration; no start row, scheduling, release CAS, updates or deletes.,
+#   comment=The one optimizer writer: attests the caller, checks the locked event shape, program, current seat authority (or unseated caller row == ANALYST.wallclock for done) and any exact wallclock session id (target row == ANALYST.wallclock; historical pre-fix NULL rows stay honestly refused with no_authority/wrong_row) inside one Store.write('optimizer'), then appends and returns one declaration; no start row, scheduling, release CAS, updates or deletes.,
 # ]
 def record_pass_event(
     store: Store, *, program: str, kind: str, session: str | None = None,

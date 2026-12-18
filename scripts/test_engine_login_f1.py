@@ -715,3 +715,451 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
     finally:
         host.close_stores()
         store.close()
+
+
+def test_f1_row_birth_across_all_three_engines_gate_validation_immutability_and_toml(tmp_path: Path) -> None:
+    """Stage 2: F1 X1 persists explicit row across all 3 engines, omits honestly, gates malformed input, and keeps row birth-immutable."""
+    import tomllib
+    from engine.neon_gate import schema as neon_gate_schema, set_gate as set_neon_gate
+    from engine.state import resume_write_modules
+
+    cfg = _write_cfg(tmp_path, claude_max_seats=10)
+    store = _make_store(tmp_path)
+    neon_gate_schema.ensure(store)
+    try:
+        # Seed one OpenCode manager caller holding role:primary so OpenCode worker starts & neon_gate open have an attested caller.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("ses_row_mgr", engine="opencode", role="manager", seat="role:primary"),
+            )
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'ses_row_mgr'")
+        oc_caller = {"caller": "ses_row_mgr", "env": {"OPENCODE_SESSION_ID": "ses_row_mgr"}}
+        set_neon_gate(store, state="open", expected_version=0, caller="ses_row_mgr", env=oc_caller["env"])
+
+        # 1. Explicit row persisted across Claude, OpenCode, and Neon through real sessions.start + F1 X1.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("cc-row-1", engine="claude", role="worker"),
+                start_args={"row": "IMPL.primary"},
+                preflight=_ok_preflight(cfg),
+            )
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("ses_row_oc_1", engine="opencode", role="worker"),
+                caller_check=oc_caller,
+                start_args={"row": "ANALYST.tower"},
+            )
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("agy-row-1", engine="antigravity", role="worker"),
+                start_args={"row": "SPEC.author"},
+            )
+            # Omitted / None row stays honestly NULL across all 3 engines.
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("cc-row-none", engine="claude", role="worker"),
+                start_args={"row": None},
+                preflight=_ok_preflight(cfg),
+            )
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("ses_row_oc_none", engine="opencode", role="worker"),
+                caller_check=oc_caller,
+                start_args={},
+            )
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("agy-row-none", engine="antigravity", role="worker"),
+                start_args={"row": None},
+            )
+
+        room = Room(store)
+        assert room.session("cc-row-1", live=False)["data"]["row"] == "IMPL.primary"
+        assert room.session("ses_row_oc_1", live=False)["data"]["row"] == "ANALYST.tower"
+        assert room.session("agy-row-1", live=False)["data"]["row"] == "SPEC.author"
+        assert room.session("cc-row-none", live=False)["data"]["row"] is None
+        assert room.session("ses_row_oc_none", live=False)["data"]["row"] is None
+        assert room.session("agy-row-none", live=False)["data"]["row"] is None
+
+        # 2. Malformed row rejected in X1(phase='gate') before _insert_row on all 3 engines.
+        for bad_idx, bad_val in enumerate(("", "   ", " IMPL.primary ", 123)):
+            for eng, sid, pre, cc in (
+                ("claude", f"cc-bad-{bad_idx}", _ok_preflight(cfg), None),
+                ("opencode", f"ses_bad_{bad_idx}", None, oc_caller),
+                ("antigravity", f"agy-bad-{bad_idx}", None, None),
+            ):
+                with pytest.raises(StateRefused) as bad_exc:
+                    with store.write(start_write_modules()) as tx:
+                        state_sessions.start(
+                            tx,
+                            core_row=_base_core_row(sid, engine=eng, role="worker"),
+                            caller_check=cc,
+                            start_args={"row": bad_val},
+                            preflight=pre,
+                        )
+                assert bad_exc.value.code == "invalid_argument"
+                assert room.session(sid, live=False)["ok"] is False
+
+        # 3. OpenCode post_create_refusal_mode=True catches malformed row in X1(phase='gate') and writes closed row + X6.
+        with store.write(start_write_modules()) as tx:
+            res = state_sessions.start(
+                tx,
+                core_row=_base_core_row("ses_oc_closed_badrow", engine="opencode", role="worker"),
+                caller_check=oc_caller,
+                start_args={"row": "  "},
+                post_create_refusal_mode=True,
+            )
+        assert res["refused"] is True
+        assert res["code"] == "invalid_argument"
+        closed_data = room.session("ses_oc_closed_badrow", live=False)["data"]
+        assert closed_data["close_requested_at"] is not None
+        assert closed_data["row"] is None
+
+        # 4. Birth immutability on resume (next_generation) for Claude and Neon, and immutable existing['row'] in D5 quota gate.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("cc-held-imm", engine="claude", role="worker"),
+                start_args={"row": "RESEARCH.explain"},
+                preflight=_ok_preflight(cfg, seven_day=0.20),
+            )
+            tx.execute(
+                "UPDATE sessions SET drained_generation = 1, model = 'anthropic/claude-opus-5-5' "
+                "WHERE id IN ('cc-row-1', 'cc-held-imm')"
+            )
+            tx.execute(
+                "UPDATE sessions SET drained_generation = 1, model = 'antigravity/gemini-4-neon' "
+                "WHERE id = 'agy-row-1'"
+            )
+
+        # Resume cc-row-1 (born IMPL.primary) with extra-usage-only AND attempted override start_args['row']='RESEARCH.explain':
+        # must admit using immutable birth row IMPL.primary and leave stored row unchanged!
+        with store.write(resume_write_modules()) as tx:
+            state_sessions.next_generation(
+                tx,
+                session="cc-row-1",
+                expected_generation=1,
+                boot_id="boot-1",
+                binding_sha256=hashlib.sha256(b"bind-cc-row-1-g2").hexdigest(),
+                start_args={"row": "RESEARCH.explain"},
+                preflight=_ok_preflight(cfg, seven_day=0.99, extra_enabled=True),
+            )
+        assert room.session("cc-row-1", live=False)["data"]["generation"] == 2
+        assert room.session("cc-row-1", live=False)["data"]["row"] == "IMPL.primary"
+
+        # Resume cc-held-imm (born RESEARCH.explain) with extra-usage-only AND attempted override start_args['row']='IMPL.primary':
+        # must refuse quota_exhausted using immutable birth row RESEARCH.explain!
+        with pytest.raises(StateRefused) as held_res_exc:
+            with store.write(resume_write_modules()) as tx:
+                state_sessions.next_generation(
+                    tx,
+                    session="cc-held-imm",
+                    expected_generation=1,
+                    boot_id="boot-1",
+                    binding_sha256=hashlib.sha256(b"bind-cc-held-imm-g2a").hexdigest(),
+                    start_args={"row": "IMPL.primary"},
+                    preflight=_ok_preflight(cfg, seven_day=0.99, extra_enabled=True),
+                )
+        assert held_res_exc.value.code == "quota_exhausted"
+        assert room.session("cc-held-imm", live=False)["data"]["row"] == "RESEARCH.explain"
+
+        # Healthy resume on cc-held-imm with attempted override still keeps RESEARCH.explain unchanged.
+        with store.write(resume_write_modules()) as tx:
+            state_sessions.next_generation(
+                tx,
+                session="cc-held-imm",
+                expected_generation=1,
+                boot_id="boot-1",
+                binding_sha256=hashlib.sha256(b"bind-cc-held-imm-g2").hexdigest(),
+                start_args={"row": "IMPL.primary"},
+                preflight=_ok_preflight(cfg, seven_day=0.20),
+            )
+        assert room.session("cc-held-imm", live=False)["data"]["generation"] == 2
+        assert room.session("cc-held-imm", live=False)["data"]["row"] == "RESEARCH.explain"
+
+        # Neon resume also never mutates birth row.
+        with store.write(resume_write_modules()) as tx:
+            state_sessions.next_generation(
+                tx,
+                session="agy-row-1",
+                expected_generation=1,
+                boot_id="boot-1",
+                binding_sha256=hashlib.sha256(b"bind-agy-row-1-g2").hexdigest(),
+                start_args={"row": "MUTATED.row"},
+            )
+        assert room.session("agy-row-1", live=False)["data"]["generation"] == 2
+        assert room.session("agy-row-1", live=False)["data"]["row"] == "SPEC.author"
+
+        # 5. config/field_ownership.toml parses cleanly and aligns sessions.row moment with birth-only cross-engine contract.
+        toml_path = Path(__file__).resolve().parents[1] / "config" / "field_ownership.toml"
+        raw_toml = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        row_entries = [
+            f for f in raw_toml["fields"]
+            if f.get("block") == "engine.state.sessions" and f.get("column") == "row"
+        ]
+        assert len(row_entries) == 1
+        assert row_entries[0]["owner_script"] == "F1 X1(phase='record')"
+        assert "once at session birth" in row_entries[0]["moment"]
+        assert "across all engines" in row_entries[0]["moment"]
+        assert "immutable" in row_entries[0]["moment"]
+    finally:
+        store.close()
+
+
+def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage 2 T1: X1 resume, X3 claim (pass_one), X4 send (_SnapshotTx), and X15 resolve all read through Room in-tx and fail closed."""
+    from engine.msg import worker as msg_worker
+    from engine.room import _SnapshotTx
+    from engine.state import resume_write_modules
+
+    cfg = _write_cfg(tmp_path, claude_max_seats=10)
+    store = _make_store(tmp_path)
+    try:
+        # Spy delegates to real production Room.session and Room.messages so we prove real Room usage with zero substitute logic.
+        room_calls: list[tuple[str, str, type, bool | None]] = []
+        orig_session = Room.session
+        orig_messages = Room.messages
+
+        def spy_session(self: Room, session_id: str, *, tx=None, live: bool = True):
+            room_calls.append(("session", session_id, type(tx), live))
+            return orig_session(self, session_id, tx=tx, live=live)
+
+        def spy_messages(self: Room, **kw):
+            room_calls.append(("messages", f"{kw.get('passed_to')}:{kw.get('state')}:g{kw.get('generation')}:l{kw.get('limit')}", type(kw.get("tx")), None))
+            return orig_messages(self, **kw)
+
+        monkeypatch.setattr(Room, "session", spy_session)
+        monkeypatch.setattr(Room, "messages", spy_messages)
+
+        # Birth real sessions through production sessions.start + F1 X1 (zero SQL row seeding for sessions.row).
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("cc-mgr", role="manager", seat="role:primary"),
+                preflight={"config_path": str(cfg), "login": ID_A, "login_dir": "default", "login_scope": SCOPE_A},
+            )
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-mgr'")
+            state_sessions.start(
+                tx,
+                core_row=_base_core_row("cc-held", role="worker"),
+                start_args={"row": "RESEARCH.explain"},
+                preflight=_ok_preflight(cfg),
+            )
+            tx.execute(
+                "UPDATE sessions SET drained_generation = 1, pid = 4242, pid_start = 100, model = 'anthropic/claude-opus-5-5' "
+                "WHERE id = 'cc-held'"
+            )
+
+        exts = identity.load_extension_fillers()
+        x3 = dict(exts.hooks_for("X3"))["F1"]
+        x4 = dict(exts.hooks_for("X4"))["F1"]
+
+        # --- (A) X1 resume: expect_login CAS + Room.session(tx=Tx, live=False) ---
+        room_calls.clear()
+        with pytest.raises(StateRefused) as moved_exc:
+            with store.write(resume_write_modules()) as tx:
+                state_sessions.next_generation(
+                    tx,
+                    session="cc-held",
+                    expected_generation=1,
+                    boot_id="boot-1",
+                    binding_sha256=hashlib.sha256(b"bind-cc-held-g2a").hexdigest(),
+                    start_args={"expect_login": ID_B},
+                    preflight=_ok_preflight(cfg),
+                )
+        assert moved_exc.value.code == "login_moved"
+        assert any(c[0] == "session" and c[1] == "cc-held" and c[3] is False for c in room_calls)
+
+        # Advance to generation 2 cleanly so generation 1 messages can test older-generation exclusion.
+        with store.write(resume_write_modules()) as tx:
+            state_sessions.next_generation(
+                tx,
+                session="cc-held",
+                expected_generation=1,
+                boot_id="boot-1",
+                binding_sha256=hashlib.sha256(b"bind-cc-held-g2").hexdigest(),
+                start_args={"expect_login": ID_A},
+                preflight=_ok_preflight(cfg),
+            )
+            tx.execute(
+                "UPDATE sessions SET pid = 4243, pid_start = 101, boot_id = 'boot-1', model = 'anthropic/claude-opus-5-5' "
+                "WHERE id = 'cc-held'"
+            )
+
+        # Seed older-generation (gen 1) messages in BOTH 'passed' and 'not known' -> must NOT block generation 2!
+        with store.write("state") as tx:
+            m_old_passed, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="old passed", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:old:1",
+            )
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-held', generation = 1 WHERE id = ?", (m_old_passed["id"],))
+            m_old_nk, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="old nk", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:old:2",
+            )
+            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc-held', generation = 1 WHERE id = ?", (m_old_nk["id"],))
+
+        # --- (B) X4 send snapshot over real Store.read_snapshot() + _SnapshotTx(snap) ---
+        # No blocker on gen 2 (older gen 1 rows excluded in SQL before LIMIT) -> admitted, owes_work .execute() succeeds on _SnapshotTx!
+        room_calls.clear()
+        with store.read_snapshot() as snap:
+            ro_tx = _SnapshotTx(snap)
+            assert x4(ro_tx, phase="send", session="cc-held", generation=2) == {"ok": True}
+        assert any(c[0] == "session" and c[1] == "cc-held" and c[2] is _SnapshotTx and c[3] is False for c in room_calls)
+        assert any(c[0] == "messages" and c[1] == "cc-held:passed:g2:l1" and c[2] is _SnapshotTx for c in room_calls)
+        assert any(c[0] == "messages" and c[1] == "cc-held:not known:g2:l1" and c[2] is _SnapshotTx for c in room_calls)
+
+        # --- (C) X3/X4 exact held-input matrix: single blocker, excluded-only, excluded-first + second blocker in same & cross state ---
+        with store.write("state") as tx:
+            m_g2_p1, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 p1", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:p1",
+            )
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_p1["id"],))
+
+        # Unexcluded check sees 'passed' blocker -> refused; excluding m_g2_p1 alone -> admitted!
+        with store.read_snapshot() as snap:
+            ro_tx = _SnapshotTx(snap)
+            with pytest.raises(StateRefused) as blk_p:
+                x4(ro_tx, phase="send", session="cc-held", generation=2)
+            assert blk_p.value.code == "generation_held_to_subscription_room"
+            assert blk_p.value.details["prior_message"] == m_g2_p1["id"]
+            assert x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_p1["id"]) == {"ok": True}
+
+        # Excluded FIRST message + SECOND blocker in SAME state ('passed') -> limit=2 finds second blocker and refuses!
+        with store.write("state") as tx:
+            m_g2_p2, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 p2", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:p2",
+            )
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_p2["id"],))
+
+        room_calls.clear()
+        with store.read_snapshot() as snap:
+            ro_tx = _SnapshotTx(snap)
+            with pytest.raises(StateRefused) as excl_same:
+                x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_p1["id"])
+            assert excl_same.value.code == "generation_held_to_subscription_room"
+            assert excl_same.value.details["prior_message"] == m_g2_p2["id"]
+        assert any(c[0] == "messages" and c[1] == "cc-held:passed:g2:l2" for c in room_calls)
+
+        # Cross-state: m_g2_p1 is excluded in 'passed' (after removing m_g2_p2 from gen 2), while m_g2_nk is in 'not known' -> refuses!
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'returned' WHERE id = ?", (m_g2_p2["id"],))
+            m_g2_nk, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 nk", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:nk",
+            )
+            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_nk["id"],))
+
+        with store.read_snapshot() as snap:
+            ro_tx = _SnapshotTx(snap)
+            with pytest.raises(StateRefused) as excl_cross:
+                x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_p1["id"])
+            assert excl_cross.value.code == "generation_held_to_subscription_room"
+            assert excl_cross.value.details["prior_message"] == m_g2_nk["id"]
+
+        # Same-state 'not known': excluded FIRST 'not known' + SECOND 'not known' -> limit=2 refuses!
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'returned' WHERE id = ?", (m_g2_p1["id"],))
+            m_g2_nk2, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="g2 nk2", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:nk2",
+            )
+            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'cc-held', generation = 2 WHERE id = ?", (m_g2_nk2["id"],))
+
+        with store.read_snapshot() as snap:
+            ro_tx = _SnapshotTx(snap)
+            with pytest.raises(StateRefused) as excl_nk_same:
+                x4(ro_tx, phase="send", session="cc-held", generation=2, exclude_message_id=m_g2_nk["id"])
+            assert excl_nk_same.value.code == "generation_held_to_subscription_room"
+            assert excl_nk_same.value.details["prior_message"] == m_g2_nk2["id"]
+
+        # --- (D) Actual X3 production claim path via msg/worker.py::pass_one ---
+        with store.write("state") as tx:
+            m_wait, _ = state_messages.insert_message(
+                tx, kind="ask", sender="cc-mgr", to="cc-held", body="waiting claim", delivery="queue",
+                record=None, reply_to=None, supersedes=None, carry_of=None, wake="now", door=None, key="t1:g2:wait",
+            )
+        room_calls.clear()
+        claim_res = msg_worker.pass_one(
+            store,
+            m_wait["id"],
+            halt_lock_path=tmp_path / "no-halt.lock",
+            read_proc=lambda *a, **kw: "alive",
+            capture_self_witness=lambda *a, **kw: {"pid": 999, "pid_start": 10, "boot_id": "boot-1"},
+            host_send=lambda sid, payload: {"ok": True, "native_id": "should-not-deliver"},
+        )
+        assert claim_res["claimed"] is False
+        assert claim_res["outcome"] == "refused_by_gate"
+        assert claim_res["reason"] == "generation_held_to_subscription_room"
+        assert any(c[0] == "session" and c[1] == "cc-held" and c[3] is False for c in room_calls)
+        assert any(c[0] == "messages" and c[1].startswith("cc-held:") for c in room_calls)
+
+        # --- (E) Actual X15 production resolve_not_known: current-gen blocks drop AND resend; older-gen admits ---
+        mgr_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-mgr",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "bind-cc-mgr",
+        }
+        for action in ("drop", "resend"):
+            room_calls.clear()
+            with pytest.raises(StateRefused) as x15_cur:
+                with store.write("state") as tx:
+                    state_messages.resolve_not_known(tx, id=m_g2_nk["id"], action=action, caller="cc-mgr", env=mgr_env)
+            assert x15_cur.value.code == "generation_held_to_subscription_room"
+            assert any(c[0] == "session" and c[1] == "cc-held" and c[3] is False for c in room_calls)
+
+        # Older generation (gen 1) not known message CAN be resolved cleanly via drop!
+        with store.write("state") as tx:
+            old_res = state_messages.resolve_not_known(tx, id=m_old_nk["id"], action="drop", caller="cc-mgr", env=mgr_env)
+        assert old_res["state"] == "returned" and old_res["returned_why"] == "dropped"
+
+        # --- (F) Fail-closed on non-not_found Room failure (stale reader floor -> unknown_coverage on ALL 3 F1 readers!) ---
+        # Impossible if direct tx.execute SQL were still bypassing Room!
+        orig_floor = store.db.execute("SELECT min_reader_version FROM engine_schema WHERE name = 'state'").fetchone()[0]
+        try:
+            with store.write("engine") as tx:
+                tx.execute("UPDATE engine_schema SET min_reader_version = 999999 WHERE name = 'state'")
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET drained_generation = 2 WHERE id = 'cc-held'")
+
+            # 1) X1 resume fails closed with unknown_coverage
+            with pytest.raises(StateRefused) as stale_x1:
+                with store.write(resume_write_modules()) as tx:
+                    state_sessions.next_generation(
+                        tx,
+                        session="cc-held",
+                        expected_generation=2,
+                        boot_id="boot-1",
+                        binding_sha256=hashlib.sha256(b"bind-cc-held-g3").hexdigest(),
+                        preflight=_ok_preflight(cfg),
+                    )
+            assert stale_x1.value.code == "unknown_coverage"
+
+            # 2) X3 hook fails closed with unknown_coverage (never treats unread as no blocker!)
+            with pytest.raises(StateRefused) as stale_x3:
+                with store.write("state") as tx:
+                    x3(tx, message={"id": m_wait["id"]}, session={"id": "cc-held", "engine": "claude", "generation": 2}, generation=2)
+            assert stale_x3.value.code == "unknown_coverage"
+
+            # 3) X4 send over real _SnapshotTx fails closed with unknown_coverage
+            with pytest.raises(StateRefused) as stale_x4:
+                with store.read_snapshot() as snap:
+                    x4(_SnapshotTx(snap), phase="send", session="cc-held", generation=2)
+            assert stale_x4.value.code == "unknown_coverage"
+
+            # 4) X15 resolve_not_known fails closed with unknown_coverage
+            with pytest.raises(StateRefused) as stale_x15:
+                with store.write("state") as tx:
+                    state_messages.resolve_not_known(tx, id=m_g2_nk["id"], action="drop", caller="cc-mgr", env=mgr_env)
+            assert stale_x15.value.code == "unknown_coverage"
+        finally:
+            with store.write("engine") as tx:
+                tx.execute("UPDATE engine_schema SET min_reader_version = ? WHERE name = 'state'", (orig_floor,))
+    finally:
+        store.close()

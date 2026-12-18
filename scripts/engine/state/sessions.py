@@ -2074,7 +2074,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core (F1 currently lacks a mode=='start' guard on row), and returns {session, generation, carries, requested_model, cwd, effort, run_dir}.,
+#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core or F1, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}.,
 # ]
 def next_generation(
     tx: Any,

@@ -48,17 +48,17 @@ flowchart TB
 | `opc-v2-conversation` | `transcription-pane/static/{m,sessions,tool-inspector}.js` → `manager-v2/static/v2-conversation-core.js` | Live conversation turns and `showV2Tool` inspector over `/api/v2/sessions/<sid>` and pure decoders. |
 | `opc-v2-rounds` | `transcription-pane/static/{m,sessions,tag-filter}.js` → `manager-v2/static/v2-rounds-pane.js` | Unified rounds and starred items read live from `/api/v2/rounds` and `marks_bridge.py`. |
 
-## 3. Current Programs-pane session role/row projection (Before, `b4b8514e2`)
+## 3. Programs-pane session role/row projection
 
-`Room.open_sessions()` already returns `sessions.row` on every session, but the App's V2 projector and Programs pane currently drop `row` and display only `sessions.role` beside the existing name/label controls.
+`Room.open_sessions()` and `Room.session()` project `sessions.row` verbatim (or `null`), `manager-v2/reader.py::session_meta()` forwards `row` into `/api/v2/programs` and `/api/v2/sessions/<sid>`, and `manager-v2/static/v2-programs-pane.js` displays non-null `row` verbatim beside `role` while preserving `displayName`, `label`, marks, and all controls.
 
 ```mermaid
 flowchart LR
     ROOM["Room.open_sessions() / Room.session()<br/>projects 49 non-secret cols<br/>incl. role, row, label, seat"]
     MARKS["marks_bridge.read_global_marks()<br/>mark_marks kind='name', starred, pinned, tags"]
-    META["manager-v2/reader.py::session_meta() (lines 201-246)<br/>projects role, seat, label/title, marks.name, display_name<br/>BEFORE GAP: omits row"]
-    PROG["manager-v2/reader.py::programs_payload() (lines 965-1038)<br/>builds programs[].sessions[], seat_cards[] ([:3]), recent[]<br/>all projected via session_meta()"]
-    UI["manager-v2/static/v2-programs-pane.js (Before)<br/>buildSessionRow (:975): [sess.role, sess.state, ...]<br/>inline seat_cards (:1313): [seat.role || seat.kind, ...]<br/>hover seat_cards (:589): [seat.role, seat.state, ...]<br/>(preserves displayName & renameBtn; no row displayed)"]
+    META["manager-v2/reader.py::session_meta()<br/>projects role, row (exact or null), seat, label/title, marks.name, display_name"]
+    PROG["manager-v2/reader.py::programs_payload()<br/>builds programs[].sessions[], seat_cards[] ([:3]), recent[]<br/>all projected via session_meta()"]
+    UI["manager-v2/static/v2-programs-pane.js (After)<br/>buildSessionRow: [sess.role, sess.row, sess.state, ...]<br/>inline seat_cards: [seat.role || seat.kind, seat.row, ...]<br/>hover seat_cards: [seat.role, seat.row, seat.state, ...]<br/>(verbatim row when non-null, omitted when null; preserves displayName & renameBtn)"]
 
     ROOM --> META
     MARKS --> META

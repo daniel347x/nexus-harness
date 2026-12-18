@@ -77,36 +77,37 @@ flowchart TB
 - **494 `[[fields]]`**, **7 `[[extension_fillers]]`**, and **2 `[[message_key_families]]`** (`F5`: `deadline:`, `base-gone:`; `F1`: `login-expiring:`, `signin-age:`, `login-config-missing:`, `login-recover:`, `claude-refusal:`).
 - **23 retired schema names** (`seats.{tenures,duties,coverage,recoveries,mirror,waits,queue}`, `meta.{index,closes,records}`, `sb.{cursor,switch,actions,commitments,mirror,watches}`, `msg`, `strand`, `dk`, `prog.{bookkeeping,rows}`, `desk.w4e_fixture`, `mark.w4e_fixture`) remain listed in `SCHEMA_CODE_VERSIONS` strictly as `"retired"` until C7 step 7c drops them; zero live writers exist for them.
 
-## 4. Current `sessions.row` ownership, F1 X1 write seam, and actual readers (Before, `b4b8514e2`)
+## 4. `sessions.row` ownership, sole F1 X1 birth writer, and converged `Room` readers
 
-`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside the enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. Current code and `config/field_ownership.toml:1633-1640` disagree with Design §3.1's engine-agnostic immutable-birth rule, and `scripts/engine/login/fillers.py` neither imports nor calls `Room` today: F1's `sessions.row` and held-input readers execute direct in-transaction `tx.execute` SQL against `sessions` and `messages` (contradicting Design §12.3 Rules 4 and 6), unlike `F4`, `F3`, and the CLI/display Room clients that read `sessions.row` through `Room._project_session_core`:
+`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside `sessions.start`'s enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. `scripts/engine/login/fillers.py` validates and writes `row` beside `context_target` once at `mode == 'start'` across all three engines (immutable on resume, honest `NULL` when omitted), and every `sessions.row` and held-input reader — including F1's own `X1` resume, `X3`/`X4` held-input, and `X15` resolve hooks — reads strictly through `Room.over(store)` on the active transaction or read snapshot (`Room.session(..., tx=reader_tx, live=False)` and `Room.messages(..., tx=reader_tx)`):
 
 ```mermaid
 flowchart LR
-    subgraph CONTRACT["Declared vs. Actual Ownership (Before)"]
-        TOML["config/field_ownership.toml:1633-1640<br/>owner_script = F1 X1(phase='record')<br/>moment = Claude start or resume (stale vs Design §3.1 birth-immutable)"]
+    subgraph CONTRACT["Aligned Ownership (After)"]
+        TOML["config/field_ownership.toml:1633-1640<br/>owner_script = F1 X1(phase='record')<br/>moment = once at session birth inside sessions.start across all engines (immutable, nullable)"]
         SCHEMA["schema.py step 2 (CH-F1-1 / [ap:8F4HCI])<br/>sessions.row TEXT (nullable, zero default)<br/>beside sessions.context_target REAL"]
     end
 
-    subgraph WRITER["Sole Writer Today: scripts/engine/login/fillers.py (F1 X1)"]
-        CT["context_target (_record_f1_session_columns)<br/>mode == 'start' · ALL 3 engines<br/>gate-validated in x1_hook(phase='gate')"]
-        ROW["row (_record_f1_session_columns) — CURRENT WRITE BUG<br/>nested inside if engine == 'claude':<br/>omits mode == 'start' (resume overwrite seam)<br/>not validated in x1_hook(phase='gate')"]
+    subgraph WRITER["Sole Writer: scripts/engine/login/fillers.py (F1 X1, store_modules=[])"]
+        BIRTH["mode == 'start' · ALL 3 engines (Claude, OpenCode, Antigravity)<br/>gate-validated in x1_hook(phase='gate') before _insert_row<br/>writes context_target and row once at birth; never mutates row on resume"]
+        CLAUDE_ONLY["engine == 'claude' only<br/>writes login, login_dir, login_scope on start/resume"]
     end
 
-    subgraph DIRECT_READERS["F1 Direct In-Tx SQL Readers — BEFORE DEFECT (NOT Room)"]
-        F1_GATE["F1 _check_claude_gate (X1 resume, :255-258 & :306)<br/>direct tx.execute SELECT row,login,login_dir,login_scope FROM sessions<br/>+ args['row'] shadows existing['row'] on resume"]
-        F1_HOLD["F1 _check_held_generation_one_input (X3/X4, :114 & :124-138)<br/>direct tx.execute SELECT engine,row,generation FROM sessions<br/>+ direct SELECT id,state FROM messages (passed / not known)"]
-        F1_X15["F1 x15_hook (X15 resolve, :583)<br/>direct tx.execute SELECT row FROM sessions"]
+    subgraph ROOM_API["Single Authorized Read API: scripts/engine/room.py (Room)"]
+        ROOM_SESS["Room.session(sid, tx=reader_tx, live=False)<br/>projects 49 non-secret cols incl. row/engine/generation/login*<br/>over active Tx or _SnapshotTx"]
+        ROOM_MSG["Room.messages(passed_to, state, generation, limit, tx=reader_tx)<br/>indexed over idx_messages_passed_to_state (passed / not known)"]
     end
 
-    subgraph ROOM_READERS["Actual Room Readers via Room._project_session_core"]
+    subgraph READERS["All sessions.row Readers Converged Through Room"]
+        F1_R["F1 X1 resume (_check_claude_gate) · X3/X4 (_check_held_generation_one_input) · X15 (x15_hook)<br/>read sessions.row & held-input messages strictly via Room.over(store) on active tx/snapshot"]
         F4_R["F4 oc_optimizer & engine/optimizer/store.py<br/>ANALYST.{wallclock,tower,veto} guards"]
         F3_R["F3 background_seat_policy<br/>one-hop parent_row check (oc_seat, oc_desk, desk/store)"]
-        DISP["Room clients: oc_room · oc_telemetry · oc_view_sources<br/>OMITTED by manager-v2/reader.py::session_meta & oc_seat.cmd_info"]
+        DISP["Room clients: manager-v2/reader.py::session_meta · oc_seat.cmd_info<br/>oc_room · oc_telemetry · oc_view_sources"]
     end
 
-    SCHEMA --> CT & ROW
-    TOML -. "documents Before discrepancy" .-> ROW
-    ROW -. "direct tx.execute (bypasses Room)" .-> F1_GATE & F1_HOLD & F1_X15
-    ROW --> F4_R & F3_R & DISP
+    SCHEMA --> BIRTH & CLAUDE_ONLY
+    TOML -. "matches Design §3.1" .-> BIRTH
+    BIRTH --> ROOM_SESS
+    ROOM_SESS --> F1_R & F4_R & F3_R & DISP
+    ROOM_MSG --> F1_R
 ```

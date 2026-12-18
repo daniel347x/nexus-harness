@@ -991,7 +991,7 @@ def write_socket(parent: str, name: str, content: str, tags: tuple[str, ...] = (
 #   id=oc-optimizer@seat_command,
 #   slice_labels=opc-optimizer-clock,opc-program-core,
 #   kind=ast,
-#   comment=Build the U2-P5 oc_seat.sh quick command passing explicit --row (ANALYST.wallclock, ANALYST.tower, or ANALYST.veto) with --no-wait --json and never --keep-open; non-Claude births currently lose this row at F1 fillers.py.,
+#   comment=Build the U2-P5 oc_seat.sh quick command passing explicit --row (ANALYST.wallclock, ANALYST.tower, or ANALYST.veto) with --no-wait --json and never --keep-open.,
 # ]
 def seat_command(
     agent: str,
@@ -1342,7 +1342,7 @@ def cmd_start(
 #   id=oc-optimizer@cmd_resume,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: enforces I-3 caller hold, verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; currently refuses wrong_row on non-Claude seats whose birth row was dropped by F1) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and delivers via Core Mail.send (zero timeout).,
+#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: enforces I-3 caller hold, verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; historical pre-fix NULL rows stay honestly refused) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and delivers via Core Mail.send (zero timeout).,
 # ]
 def cmd_resume(
     program: str,
@@ -1682,7 +1682,7 @@ def open_programs(room: Any, *, include_sealed: bool = False) -> list[dict[str, 
 #   id=oc-optimizer@program_status,
 #   slice_labels=opc-optimizer-clock,opc-room-api,
 #   kind=ast,
-#   comment=Read one program's optimizer declarations and open clock/Tower/veto seats strictly via Room.open_sessions filtered by sessions.row == ANALYST.{wallclock,tower,veto} (currently misses non-Claude seats whose birth row was dropped to NULL by F1).,
+#   comment=Read one program's optimizer declarations and open clock/Tower/veto seats strictly via Room.open_sessions filtered by sessions.row == ANALYST.{wallclock,tower,veto} (historical pre-fix NULL rows stay honestly excluded).,
 # ]
 def program_status(
     program: str,
