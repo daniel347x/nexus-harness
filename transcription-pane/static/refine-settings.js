@@ -141,9 +141,6 @@
     views = models ? {
       providers: models.refine.providers,
       defaults: freeze(Object.fromEntries(Object.entries(models.refine.providers).map(([p, row]) => [p, row.default_model]))),
-      writerModels: freeze(models.claude_max.note_writer.options.map(row => [row.id, row.label])),
-      writerThinking: freeze(models.efforts.canonical.map(level => [level, models.efforts.labels[level]])),
-      writerDefaults: freeze({ model: models.claude_max.note_writer.default.model, thinking: models.claude_max.note_writer.default.effort }),
     } : null;
     settle?.(state); settle = null;
     notify();
@@ -217,10 +214,6 @@
     Object.freeze({ id: 'transcription', storage: 'refine_transcription_preamble', def: REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE, requires: Object.freeze(['{{transcription}}']) }),
     Object.freeze({ id: 'finalfence', storage: 'refine_final_fence', def: REFINE_DEFAULT_FINAL_FENCE, requires: Object.freeze([]) }),
   ]);
-
-  // Claude writes the note / the reply's blocks: the writer's own model and thinking
-  // (the sealed subscription route, never the browser API route). One table, one policy.
-  const WRITER_KEYS = Object.freeze({ model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' });
 
   const BUDGET_MIN_KB = 5, BUDGET_MAX_KB = 400, BUDGET_DEFAULT_KB = 50, OUTPUT_MIN_TOKENS = 1024;
 
@@ -327,7 +320,7 @@
   //   id=opc-pane@resolveRefineSettings,
   //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=Resolves every surface through the shared live models descriptor and injected storage; healthy stale values use marked catalog defaults while loading or failed metadata preserves explicit selections without fabricated model thinking or cap defaults, with descriptor provenance on every result.,
+  //   comment=Resolves Refine and both Reply and note block writers through the shared live models descriptor and injected storage. Provider model thinking and output allowance have one owner with no private writer preferences; loading or failed metadata preserves explicit selections without fabricated defaults and reports descriptor provenance.,
   // ]
   function resolveRefineSettings(storage, surface = 'app') {
     const invalidFields = {}, provenance = {};
@@ -389,34 +382,6 @@
       catalogue: catalogue.catalogue };
   }
 
-  // @beacon[
-  //   id=opc-pane@resolveWriterSettings,
-  //   slice_labels=opc-pane,opc-agents-prompts,
-  //   kind=ast,
-  //   comment=Resolves the sealed note and reply writer against live catalog choices; healthy invalid values are marked and substituted, while unavailable metadata requires both saved model and thinking and reports readiness without inventing defaults.,
-  // ]
-  function resolveWriterSettings(storage) {
-    const invalidFields = {}, provenance = {};
-    const read = (key) => { try { return storage?.getItem?.(key) ?? null; } catch (_) { return null; } };
-    provenance.descriptor = state.status;
-    if (!models()) {
-      const model = String(read(WRITER_KEYS.model) || '').trim() || null;
-      const thinking = String(read(WRITER_KEYS.thinking) || '').trim() || null;
-      return { model, thinking, provenance: { model: model ? 'saved' : 'unavailable',
-        thinking: thinking ? 'saved' : 'unavailable', descriptor: state.status }, invalidFields, ready: !!(model && thinking) };
-    }
-    const pick = (options, key) => {
-      const saved = read(WRITER_KEYS[key]);
-      const valid = options.some(([v]) => v === saved);
-      provenance[key] = valid && saved !== null ? 'saved' : 'default';
-      if (saved !== null && !valid)
-        invalidFields[key] = 'saved writer ' + key + ' "' + saved + '" is not one of the writer choices; using ' + views.writerDefaults[key];
-      return valid ? saved : views.writerDefaults[key];
-    };
-    return { model: pick(views.writerModels, 'model'), thinking: pick(views.writerThinking, 'thinking'),
-      provenance, invalidFields, ready: true };
-  }
-
   // The substitutions an outcome or *What Refine sends* states: one short phrase per
   // invalid supplied field, in a stable order; '' when nothing was substituted.
   function substitutionNote(resolved) {
@@ -438,15 +403,12 @@
   }
 
   globalThis.opcRefineResolver = Object.freeze({
-    resolveRefineSettings, resolveWriterSettings, substitutionNote,
+    resolveRefineSettings, substitutionNote,
     catalogueFor, modelFor, thinkingFor, outputTokensFor, budgetFor,
     readPart, savePart, restorePart,
     get PROVIDERS() { return views?.providers ?? emptyObject; },
     get DEFAULT_MODELS() { return views?.defaults ?? emptyObject; },
-    get WRITER_MODEL_OPTIONS() { return views?.writerModels ?? emptyArray; },
-    get WRITER_THINKING_OPTIONS() { return views?.writerThinking ?? emptyArray; },
-    get WRITER_DEFAULTS() { return views?.writerDefaults ?? null; },
-    PARTS, KEYS, WRITER_KEYS,
+    PARTS, KEYS,
   });
   if (typeof globalThis.document !== 'undefined' && typeof globalThis.fetch === 'function') {
     let inherited = null;

@@ -50,11 +50,11 @@ test('Reply keeps the existing pre-click thinking disclosures on Refine writers 
   assert.equal(f.q('.opc-note-refine').dataset.refineWarning, 'orange');
   assert.equal(f.q('.opc-note-after').dataset.refineWarning, 'orange');
   for (const selector of ['.opc-note-save', '.opc-reply-full', '.opc-note-ras']) {
-    assert.equal(f.q(selector).dataset.refineWarning, 'red');
+    assert.equal(f.q(selector).dataset.refineWarning, 'orange', 'writers share Refine thinking, not the obsolete max preference');
     assert.equal(f.q(selector).disabled, false);
   }
   for (const row of f.q('.opc-note-ras-menu').children.filter(n => n.classList.contains('opc-reply-rab-row')))
-    for (const choice of row.children) assert.equal(choice.dataset.refineWarning, 'red');
+    for (const choice of row.children) assert.equal(choice.dataset.refineWarning, 'orange');
   f.ctx.opcRefineSettings = () => ({...settings, thinking: 'medium'});
   f.ctx.localStorage.setItem('refine_note_writer_thinking', 'medium');
   f.ctx.opcReply.refreshDestination();
@@ -88,11 +88,11 @@ for (const mode of ['short', 'full']) {
     f.q(mode === 'short' ? '.opc-note-save' : '.opc-reply-full').click();
     await settle();
     assert.equal(f.state.writers.length, 1);
-    assert.match(f.q('.opc-note-status').textContent, new RegExp('^Claude is writing ' + mode + ' blocks'));
-    assert.match(f.q('.opc-note-status').textContent, /Opus 5\.5 · medium/);
+    assert.match(f.q('.opc-note-status').textContent, new RegExp('^Writing ' + mode + ' blocks'));
+    assert.match(f.q('.opc-note-status').textContent, /anthropic · claude-opus-5-5 · medium/);
     assert.equal(f.state.sends.length, 0);
     release(); await f.core.settled();
-    assert.match(f.q('.opc-note-status').textContent, new RegExp('^Claude wrote 2 ' + mode + ' blocks in \\d+ s'));
+    assert.match(f.q('.opc-note-status').textContent, new RegExp('^Wrote 2 ' + mode + ' blocks in \\d+ s'));
     assert.equal(f.state.sends.length, 0);
     assert.ok(Object.values(f.core.state().pills).some(p => p.role === 'instruction' && p.text === source.source));
   });
@@ -100,7 +100,7 @@ for (const mode of ['short', 'full']) {
 
 test('Reply keeps the retained action descriptions on its current core controls', () => {
   const f = open();
-  assert.match(f.q('.opc-note-refine').title, /instruction you will give Claude/);
+  assert.match(f.q('.opc-note-refine').title, /instruction you will give the block writer/);
   assert.match(f.q('.opc-note-after').title, /after the last break line \(---, \.\.\. or …\) or the selection/);
   assert.match(f.q('.opc-note-ras').title, /Refine and Blocks in one tap/);
   assert.match(f.q('.opc-note-save').title, /SHORT summary blocks/);

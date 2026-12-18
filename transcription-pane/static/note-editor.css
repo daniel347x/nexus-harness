@@ -108,20 +108,14 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-ras-menu .opc-note-ras-write { color: #d9ccff; }
 .opc-note-ras-menu .opc-note-button.opc-note-ras-write-full { border-top: 1px solid #4b3f78; }
 
-/* ✍️ Claude writes it (note-editor.js writeNote): one row at the top of a window whose note has a subject (an item or a
-   session): ✍️ Short, ✍️ Full (the same purple, outlined: the alternative; the reply view's ✍️ Full wears it too) and the
-   model and thinking chip, one line on a 390 px phone; the chip opens the two settings under it. Claude's blocks come back on a
+/* The block writer (note-editor.js writeNote): one row at the top of a window whose note has a subject (an item or a
+   session): ✍️ Short and ✍️ Full (the same purple, outlined: the alternative; the reply view's ✍️ Full wears it too),
+   using the global Refine settings. Written blocks come back on a
    sheet over the whole panel (the picker): one checkbox per block, its Markdown drawn as a note, OK and Cancel. */
 .opc-note-panel { position: relative; }
 .opc-note-writer { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .opc-note-write { border-color: #8a6fd1; background: #33295a; font-weight: 650; }
 .opc-note-write-full { border-color: #8a6fd1; background: transparent; color: #d9ccff; }
-.opc-note-writer-chip { min-height: 30px; padding: 3px 10px; font-size: 12.5px; color: var(--text-dim, #b8c2d4); }
-.opc-note-writer-settings { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--text-dim, #b8c2d4); }
-.opc-note-writer-settings[hidden] { display: none; }
-.opc-note-writer-settings select { min-height: 30px; border: 1px solid var(--control-border, #59667d); border-radius: 6px; background: var(--control, #202837);
-  color: var(--text, #e4e8ef); font: inherit; font-size: 14px; }
-.opc-note-writer-settings small { flex-basis: 100%; font-size: 12px; }
 .opc-note-picker { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; gap: 8px; min-height: 0; box-sizing: border-box;
   padding: inherit; border-radius: inherit; background: var(--surface-1, #151922); }
 .opc-note-picker-head { flex: none; margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }

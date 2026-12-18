@@ -127,10 +127,15 @@ function page(options = {}) {
   } };
   const userText = body => (body.messages || []).map(m => typeof m.content === 'string' ? m.content : (m.content || []).map(b => b.text || '').join('')).join('\n')
     || String(body.user ?? '');
-  // The shared subscription writer serves Refine, the structure pass and the note writer on one route; the request
-  // itself decides which: the structure preamble, Refine's saved output allowance, or an ordinary note-writing prompt.
+  // Read the real writer prompt prefixes after boot. Output allowance is shared by
+  // all inference jobs, so it cannot distinguish Refine from a block writer.
+  let writerSystems = [];
+  const systemText = body => {
+    const content = body.system ?? body.messages?.find(message => message.role === 'system')?.content ?? '';
+    return typeof content === 'string' ? content : content.map(part => part.text || '').join('');
+  };
   const kindOf = body => userText(body).includes('STRUCTURE MODE') ? 'structure'
-    : Object.hasOwn(body, 'outputTokens') ? 'refine' : 'writer';
+    : writerSystems.some(prefix => systemText(body).startsWith(prefix)) ? 'writer' : 'refine';
   const runKind = async (kind, said) => {
     if (kind === 'structure') {
       state.events.push('structure entered');
@@ -155,8 +160,8 @@ function page(options = {}) {
       if (kind === 'writer') {
         state.writers.push(body); state.events.push('writer');
         await options.beforeWriter?.(body);
-        return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
-          text: typeof options.writerText === 'function' ? options.writerText(body) : options.writerText ?? WRITER }) };
+        return { ok: true, status: 200, json: async () => envelope(routed,
+          typeof options.writerText === 'function' ? options.writerText(body) : options.writerText ?? WRITER) };
       }
       state.bodies.push({ kind, text: said, body });
       return { ok: true, status: 200, json: async () => envelope(routed, await runKind(kind, said)) };
@@ -187,6 +192,7 @@ function page(options = {}) {
         ? source.replace('globalThis.opcReply = Object.freeze({', 'globalThis.replyChainForTest = refineAndBlocks; globalThis.opcReply = Object.freeze({')
         : source;
     }).join('\n;\n'), ctx);
+  writerSystems = vm.runInContext('[NOTE_WRITER_SYSTEM_PROMPT, REPLY_WRITER_SYSTEM_ADDITION].map(text => text.split("{{block_mark}}")[0])', ctx);
   const structureClock = { now: () => c.t, timers: c };
   ctx.opcNoteEditor.configure({ structureClock, notify: (text, error) => state.notices.push({ text, error }) });
   ctx.opcReply.configure({ structureClock, prefix: 'test_replies_v1:',

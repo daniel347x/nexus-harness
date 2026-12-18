@@ -177,14 +177,13 @@ test('readPart/savePart/restorePart keep overrides byte-exact and mark a broken 
   assert.equal(f.api.readPart(f.store, listening).source, 'override');
 });
 
-test('resolveWriterSettings keeps the writer route separate: one table, defaults Opus 5.5 at medium, invalid marked', () => {
-  const f = boot({ refine_note_writer_model: 'claude-fable-5-1', refine_note_writer_thinking: 'high' });
-  assert.deepEqual(plain(f.api.resolveWriterSettings(f.store)), { model: 'claude-fable-5-1', thinking: 'high',
-    provenance: { model: 'saved', thinking: 'saved', descriptor: 'ready' }, invalidFields: {}, ready: true });
-  const bad = boot({ refine_note_writer_model: 'gpt-anything', refine_note_writer_thinking: 'ultra' });
-  const r = bad.api.resolveWriterSettings(bad.store);
-  assert.deepEqual([r.model, r.thinking], ['claude-opus-5-5', 'medium']);
-  assert.ok(r.invalidFields.model && r.invalidFields.thinking);
+test('obsolete private writer preferences are inert; the global Refine selection is the only settings route', () => {
+  const f = boot({ refine_provider: 'openrouter', refine_openrouter_model: 'anthropic/claude-sonnet-5',
+    refine_think_level: 'high', refine_note_writer_model: 'claude-fable-5-1', refine_note_writer_thinking: 'low' });
+  const r = f.api.resolveRefineSettings(f.store, 'note');
+  assert.deepEqual([r.provider, r.model, r.thinking], ['openrouter', 'anthropic/claude-sonnet-5', 'high']);
+  assert.equal(Object.hasOwn(f.api, 'resolveWriterSettings'), false);
+  assert.equal(Object.hasOwn(f.api, 'WRITER_KEYS'), false);
 });
 
 test('the provider/model table is one explicit tested table: Opus 5.5 defaults, the phone OpenRouter id included', () => {

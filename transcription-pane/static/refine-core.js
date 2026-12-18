@@ -1,4 +1,4 @@
-/* Shared browser Refine engine. Load refine-defaults.js first; callers own settings, context and UI. */
+/* Shared browser inference owner. Refine and block writers retain their distinct output contracts. Load refine-defaults.js first. */
 (() => {
   'use strict';
   const ENDPOINT = {
@@ -57,7 +57,7 @@
     globalThis.addEventListener?.('pageshow', paint);
     globalThis.addEventListener?.('storage', e => {
       const settings = globalThis.opcRefineResolver;
-      if (e.key === null || e.key === settings?.KEYS?.think || e.key === settings?.WRITER_KEYS?.thinking) paint();
+      if (e.key === null || e.key === settings?.KEYS?.think) paint();
     });
   }
   // @beacon[
@@ -211,7 +211,7 @@
   //   id=opc-pane@instructionEcho,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Every provider call refuses an answer that writes out its own instructions: three or more of the system prompt's long lines verbatim, or a <thinking_mode> tag at a line start. A model once returned the whole Refine system prompt inside Dan's cleaned message; refused, the original stays in the box.,
+  //   comment=Refine cleanup refuses an answer that writes out its own instructions: three or more long system lines verbatim or a thinking_mode tag at a line start. Block writers use their explicitly selected writer response contract and existing source-accounting parser instead of treating writer syntax as cleaned dictation.,
   // ]
   function instructionEcho(text, system) {
     if (/(?:^|[\r\n])[ \t>]*<\/?thinking_mode(?=[ \t\r\n/>]|$)/i.test(text)) return true;
@@ -245,10 +245,10 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude Refine sends the assembled system and user text through /api/note-writer on the login selected for new work, with the chosen model effort and output allowance; no browser Claude key or API fallback. Routers keep their existing bodies and billing. Completed text checks Dan's Cancel measured cache counts and the bounded caller retry stay with their owners; no timer ends a request.,
+  //   comment=One inference transport for Refine and both block writers. The selected provider owns endpoint model thinking output allowance billing and cancellation; only selected Claude uses /api/note-writer. The explicit responseKind keeps cleanup echo checking with Refine and block source accounting with the writer. Server note_parts pass through unchanged for the note owner to validate. No alternate provider or request timer.,
   // ]
   async function callOnce(options, dependencies = {}) {
-    const { provider: p, model, apiKey, system, user, anthropicUser,
+    const { provider: p, model, apiKey, system, user, anthropicUser, responseKind = 'refine',
       thinking: lvl = models()?.claude_max.note_writer.default.effort ?? null, routerCache = false,
       outputTokens = refineOutputPolicy(p, model)?.defaultTokens ?? null,
       controller: ctrl = new AbortController(), signal,
@@ -284,7 +284,7 @@
         if (!resp.ok) { const e = new Error((j && j.error && (j.error.message || j.error)) || 'HTTP ' + resp.status); e.status = resp.status; throw e; }
         if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         const txt = responseText(p, j);
-        if (instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
+        if (responseKind !== 'writer' && instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
         const cost = j.usage ? (typeof j.usage.estimated_cost === 'number' ? j.usage.estimated_cost : (typeof j.usage.cost === 'number' ? j.usage.cost : null)) : null;
         const details = routerCache && j.usage?.prompt_tokens_details;
         return { text: txt, cost, estimated: false,
@@ -304,8 +304,8 @@
       }
       if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const txt = responseText(p, j);
-      if (instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
-      return { text: txt, cost: null, estimated: false,
+      if (responseKind !== 'writer' && instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
+      return { text: txt, cost: null, estimated: false, ...(j.note_parts ? { note_parts: j.note_parts } : {}),
         cache: { read: j.usage?.cache_read_input_tokens ?? null, write: j.usage?.cache_creation_input_tokens ?? null } };
     } catch (err) {
       if (err && err.name === 'AbortError') {

@@ -673,11 +673,12 @@
       check('every window control is still there, the box focused',['.opc-note-write','.opc-note-refine','.opc-note-after','.opc-note-cancel','.opc-note-ras','.opc-note-save'].every(s=>!!$(s))&&document.activeElement===box());
       const writerButtons=['.opc-note-write','.opc-note-write-full','.opc-note-ras-write-short','.opc-note-ras-write-full'];
       check('the writer starts without a warning at its ordinary level',writerButtons.every(s=>!$(s).dataset.refineWarning));
-      const writerLevel=$('.opc-note-writer-thinking'), priorWriterLevel=writerLevel.value;
-      writerLevel.value='xhigh';writerLevel.dispatchEvent(new Event('change'));
-      check('the writer’s own xhigh immediately paints Short, Full and both writer saves, not ordinary Refine',
-        writerButtons.every(s=>$(s).dataset.refineWarning==='orange')&&!$('.opc-note-refine').dataset.refineWarning);
-      writerLevel.value=priorWriterLevel;writerLevel.dispatchEvent(new Event('change'));
+       const priorWriterLevel=localStorage.getItem('refine_think_level');
+       localStorage.setItem('refine_think_level','xhigh');opcRefineCore.thinkingChanged();
+       check('global Refine thinking immediately paints Short, Full, both writer saves and ordinary Refine',
+         writerButtons.every(s=>$(s).dataset.refineWarning==='orange')&&$('.opc-note-refine').dataset.refineWarning==='orange'&&!$('.opc-note-writer-thinking'));
+       if(priorWriterLevel===null)localStorage.removeItem('refine_think_level');else localStorage.setItem('refine_think_level',priorWriterLevel);
+       opcRefineCore.thinkingChanged();
       check('handles in it stay plain text: no tap there opens View under the window',view().matches('[data-opc-no-handles]'));
       box().blur();shown().click();
       check('desktop: a plain click in the message hands the focus back to the box',document.activeElement===box());

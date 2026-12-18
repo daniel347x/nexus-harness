@@ -42,7 +42,7 @@ test('note row status subscribe emits no spurious empty transitions while openin
   await c.destroy();
 });
 
-test('interactive picker Cancel clears the write job synchronously so an immediate next writer click starts and Stop Claude aborts it', async () => {
+test('interactive picker Cancel clears the write job synchronously so an immediate next writer click starts and Stop writer aborts it', async () => {
   const writes = [];
   const f = page();
   const json = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
@@ -77,7 +77,7 @@ test('interactive picker Cancel clears the write job synchronously so an immedia
   f.q('.opc-note-write').click();
   await settle(10);
   assert.equal(writes.length, 2, 'immediate click after picker Cancel must start a new writer request');
-  f.q('.opc-note-write').click(); // Stop Claude
+  f.q('.opc-note-write').click(); // Stop writer
   await settle(10);
   assert.equal(writes[1].init.signal.aborted, true);
   assert.equal(f.q('.opc-note-text').value, 'pricing');
@@ -135,7 +135,7 @@ test('open-window writer server refusal uses plain wording while closed backgrou
   await settle(10);
   writes[0].reply({ schemaVersion: 1, status: 'switching', error: 'a Claude account switch is in progress; try again once it settles' }, 409);
   await c.settled();
-  assert.match(f.q('.opc-note-status').textContent, /Claude couldn’t write the note: a Claude account switch is in progress/);
+  assert.match(f.q('.opc-note-status').textContent, /The writer couldn’t write the note: a Claude account switch is in progress/);
   assert.equal(f.q('.opc-note-status').dataset.error, 'true');
   E.close();
 
@@ -145,6 +145,11 @@ test('open-window writer server refusal uses plain wording while closed backgrou
   f.q('.opc-note-ras-write-full').click();
   await settle(10);
   writes[1].reply({ schemaVersion: 1, error: 'boom' }, 500);
+  // Writers now use Refine's existing retry owner, with the same virtual delays.
+  for (const delay of [500, 1000, 2000, 4000, 8000]) {
+    await settle(10); await f.advance(delay);
+    writes.at(-1).reply({ schemaVersion: 1, error: 'boom' }, 500);
+  }
   await c.settled();
   assert.equal(E.status(key2), 'failed');
   assert.match(said.at(-1).text, /^📝 Note · 💬 Answer \(This conversation\): The note writer failed: boom · words kept\. Open the note to save it again\.$/);

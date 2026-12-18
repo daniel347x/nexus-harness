@@ -6,7 +6,7 @@
  * source attribution or a second Send path [ap:BLE9XB]. */
 (() => {
   'use strict';
-  const BREAK = '\n\n---\n\n', WRITER_LIMIT = 8 * 1024 * 1024, EXCERPT = 160;
+  const BREAK = '\n\n---\n\n', EXCERPT = 160;
   const config = { sheet: false, setup: 'the editor’s ⚙ Refine settings (desktop)', host: null };
   const texts = new Map(), listeners = new Set();
   let view = null, subscribed = false, lastWrite = null, lastRequest = null, lastStructureRequest = null;
@@ -19,13 +19,6 @@
   // saved thinking level it names; an unanswered catalog leaves explicit saved values usable and the
   // core's callOnce refuses a missing one visibly against /api/app/metadata.
   async function catalogReady() { try { await globalThis.opcModelDescriptors?.ready?.(); } catch (_) {} }
-  function writerChoiceRefusal(settings) {
-    const missing = [!settings?.model && 'model', !settings?.thinking && 'thinking'].filter(Boolean).join(' and ') || 'model or thinking';
-    const status = globalThis.opcModelDescriptors?.state?.status || 'unavailable';
-    return 'Claude can’t write this reply: the writer has no ' + missing.replace(' and ', ' and no ') + ' chosen' + (status === 'ready'
-      ? ' — choose one in the note editor’s writer settings (⚙ beside ✍️ Short or ✍️ Full).'
-      : ' — the model catalog (/api/app/metadata) has not answered, so the writer choices are unavailable. Retry the catalog in ⚙ Refine settings, or choose a saved writer model there.');
-  }
    const instruction = box => {
      const list = pills(box), current = state().pills[state().shown[box]];
      return current?.role === 'instruction' ? current
@@ -241,7 +234,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register Reply Refine structure writer and delivery on the page core. Claude cleanup needs no browser key and uses the same subscription writer as block writing; routers retain keys. readTurn derives Reply writer kind strictly from resolved r.turn.who and data.kind === 'call' (never subjectKind's role-header regex) so non-Dan or unrecorded turns never receive REPLY_WRITER_USER_ADDITION. Saved model thinking prompts context source accounting emoji feedback cancellation and actual completion reporting keep their owners, even with Reply closed. Writer completion never acknowledges Send; no second words store or queue lives here.,
+  //   comment=Register Reply Refine structure writer and delivery on the page core. Both cleanup and block writing capture the existing Refine settings and call the shared inference owner with the selected provider model thinking and output allowance; no private writer route or preferences. readTurn derives writer kind from resolved r.turn.who and data.kind so non-Dan turns never receive the user addition. Prompts source accounting emoji feedback cancellation billing and completion reporting retain their owners even with Reply closed. Writer completion never acknowledges Send.,
   // ]
   function register(r) {
     const c = composer(), E = engine();
@@ -307,33 +300,29 @@
         return ops;
       },
       async write(context) {
-        const settings = E.writerSettings(), choice = context.to || choiceOf(r), started = Date.now(), mode = context.job.mode;
-        // A saved model and thinking are what /api/note-writer receives; an unanswered catalog with
-        // no explicit pair is refused by name instead of posted as undefined.
-        if (!settings.ready || !settings.model || !settings.thinking) throw new Error(writerChoiceRefusal(settings));
+        const settings = E.refineSettings(), choice = context.to || choiceOf(r), started = Date.now(), mode = context.job.mode;
         const label = E.writerLabel(settings);
-        said(r, 'Claude is writing ' + (r.turn.who === 'call' ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ')… reading the turn’s conversation');
-        const turn = await readTurn(r, E.refineSettings(), context.signal, choice.toCurrent);
+        said(r, 'Writing ' + (r.turn.who === 'call' ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ')… reading the turn’s conversation');
+        const turn = await readTurn(r, settings, context.signal, choice.toCurrent);
         if (!turn.item.trim()) throw new Error('the turn could not be read' + (turn.why ? ': ' + turn.why : ''));
         const request = blocksRequest(r.key, turn, context.text, mode, turn.kind, choice.toCurrent);
         lastWrite = request;
-        const body = JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking });
-        if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation are over the 8 MiB one call can take; choose Budgeted history or reply to a smaller turn');
         const call = turn.kind === 'call';
-        said(r, 'Claude is writing ' + (call ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ') ' +
+        said(r, 'Writing ' + (call ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ') ' +
           (call && !choice.toCurrent ? E.callSaid(turn) : turn.said) + ', ' +
           E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
-        const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: context.signal, headers: { 'Content-Type': 'application/json' }, body });
-        let reply = null; try { reply = await response.json(); } catch (_) {}
-        if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || 'HTTP ' + response.status);
+        const reply = await globalThis.opcRefineCore.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
+          thinking: settings.thinking, outputTokens: settings.outputTokens,
+          system: request.system, user: request.user, responseKind: 'writer', routerCache: true, signal: context.signal });
+        const paid = E.spent(reply);
         const blocks = writerBlocks(reply.text, context.text, turn.kind === 'call');
-        if (!blocks.length) throw new Error('Claude answered with no usable blocks; your instruction stays.');
+        if (!blocks.length) throw new Error('The writer answered with no usable blocks; your instruction stays.');
         afterJob(context, p => {
           if (p?.note) return report(p.note, /failed:/i.test(p.note));
           const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
           const done = blocks.length === 1 ? 'One ' + mode + ' block, in ' + seconds + ' s: open its pill, read your words, then Send.'
-            : 'Claude wrote ' + blocks.length + ' ' + mode + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.';
-          report(done);
+            : 'Wrote ' + blocks.length + ' ' + mode + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.';
+          report(done + paid);
         });
         return blocks.map(({ summary, draft, kind }) => ({ text: draft, meta: { summary, ...(kind ? { kind } : {}), ticked: true, chosen: context.job.through || blocks.length === 1,
           ...(draft && kind !== 'words' ? { unread: true } : {}), cleanedVersion: 0,
@@ -485,7 +474,7 @@
   //   id=opc-pane@replyPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints, preserving the ElevenLabs Scribe microphone tooltip and keeping an empty block pill focused when a stopped through-writer awaits words. THINK_LEVELS is guarded as a live array so pre-catalog paint has no TypeError and the Refine level stands in for the chain warning; opcModelDescriptors.subscribe repaints when the catalog settles. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
+  //   comment=Project core pills into Reply controls headings read marks summary destination and pending state after the shared binding paints. Preserve the ElevenLabs Scribe tooltip and focus an empty block pill when a stopped through-writer awaits words. One Refine thinking level paints cleanup block writing and every chain control; model descriptor settlement repaints it. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus and shown-pill Delete state. No words work list or Send owner lives here.,
   // ]
   function paint() {
     if (!view) return;
@@ -517,7 +506,7 @@
     view.structureBar.hidden = !waiting && !failed && !p?.work.length && !p?.note && p?.undo == null;
     view.tickRow.hidden = isInstruction || !p;
     view.tick.checked = !!p?.text.trim() && p.meta?.ticked !== false; view.tick.disabled = !p?.text.trim();
-    view.go.textContent = isInstruction ? writing ? 'Stop Claude' : '✍️ Short' : 'Send' + (pills(r.box).filter(actionable).length ? ' · ' + pills(r.box).filter(actionable).length : '');
+    view.go.textContent = isInstruction ? writing ? 'Stop writer' : '✍️ Short' : 'Send' + (pills(r.box).filter(actionable).length ? ' · ' + pills(r.box).filter(actionable).length : '');
     view.go.disabled = !state().owner || !isInstruction && !pills(r.box).some(actionable);
     view.full.hidden = !isInstruction;
     view.menu.classList.toggle('opc-reply-rab-menu',isInstruction);
@@ -568,7 +557,7 @@
     view.undo.title = view.undoFaces.has(p?.id) ? 'Put the refined text back.' : 'Put back the whole text from before the last Refine.';
     view.remove.disabled = !state().owner || ['waiting', 'sending'].includes(p?.phase);
     view.remove.title = 'Delete only this pill. Its words stay in the one Restore slot; other pills are untouched.';
-    const ordinary = isInstruction ? 'the instruction you will give Claude' : 'your words about this block';
+    const ordinary = isInstruction ? 'the instruction you will give the block writer' : 'your words about this block';
     view.refine.title = manualRefine && !job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
       : 'Tidy ' + ordinary + (isInstruction ? ', including what you want to ask' : '') + ': the selection, else the whole text; the turn and its conversation go as context. ' +
         (isInstruction ? 'This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
@@ -579,9 +568,9 @@
       : isInstruction ? 'Refine and Blocks in one tap: Refine → Short blocks, Refine → Full blocks, After --- → Short blocks, After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else its last passage outside code fences. The writer uses the complete instruction with only that passage replaced. Full keeps the full summary. → Send beside a choice goes on to Send only if every block has words and no words arrived meanwhile. Close keeps the work running; later words have their own pill.'
         : 'Choose Refine, then Send, or After ---, then Send. EVERY checked pill goes together after its own work; the passage choice applies to the pill shown here.';
     const destination = choiceOf(r).target?.name || 'the Manager';
-    view.go.title = isInstruction ? 'Ask Claude for SHORT summary blocks on your subscription (exactly one for a tool call, none if all your words are unrelated). Leave the box empty for one block per topic, or say what you want to ask. Claude drafts your words for that block from your exact source; where that is not clear, its box stays empty. Read the drafts before Send. Nothing is sent yet.'
+    view.go.title = isInstruction ? 'Ask the writer for SHORT summary blocks with your global Refine settings (exactly one for a tool call, none if all your words are unrelated). Leave the box empty for one block per topic, or say what you want to ask. The writer drafts your words for that block from your exact source; where that is not clear, its box stays empty. Read the drafts before Send. Nothing is sent yet.'
       : 'Once you have read the drafts, every pill with a check mark goes to ' + destination + ' as one message. Failed Send keeps its words and retained id; only acknowledgement removes them.';
-    view.full.title = 'Ask Claude for FULL summary blocks, one block per topic, on your subscription. Keep all source words; nothing is sent yet.';
+    view.full.title = 'Ask the writer for FULL summary blocks, one block per topic, with your global Refine settings. Keep all source words; nothing is sent yet.';
     view.tickRow.title = 'A checked pill goes with Send. Open a draft to read it; uncheck it to hold it back for a later message.';
     view.chain.setAttribute('aria-haspopup', 'menu'); view.chain.setAttribute('aria-expanded', String(!view.menu.hidden));
     for (const row of view.rabRows) for (let i = 0; i < row.children.length; i++) {
@@ -592,14 +581,9 @@
     }
     const E = engine(), core = globalThis.opcRefineCore, refineLevel = E.refineSettings().thinking;
     core.thinkingWarning(refineLevel, view.refine, view.after);
-    const writerLevel = E.writerSettings().thinking;
-    core.thinkingWarning(isInstruction ? writerLevel : '', view.go, view.full);
-    // Before the catalog settles THINK_LEVELS is [], so both indexes are -1 and the Refine level
-    // stands in: no TypeError, no invented writer level, and the pickers repaint on subscribe.
-    const levels = Array.isArray(core.THINK_LEVELS) ? core.THINK_LEVELS : [];
-    const chainLevel = isInstruction && levels.indexOf(writerLevel) > levels.indexOf(refineLevel) ? writerLevel : refineLevel;
-    core.thinkingWarning(chainLevel, view.chain);
-    for (const row of view.rabRows) core.thinkingWarning(chainLevel, ...row.children);
+    core.thinkingWarning(isInstruction ? refineLevel : '', view.go, view.full);
+    core.thinkingWarning(refineLevel, view.chain);
+    for (const row of view.rabRows) core.thinkingWarning(refineLevel, ...row.children);
     view.undo.hidden = p?.undo == null;
     view.box.placeholder = isInstruction ? (r.turn.who === 'call' ? 'What do you want to ask about this call? Leave it blank for one block.' : 'What do you want to ask? Leave it blank for one block per topic.') : 'Your words for this block, or another topic.';
     const choice = choiceOf(r); view.destination.hidden = !choice.verdict && !choice.toCurrent;
@@ -639,7 +623,7 @@
       finish();
     });
     cancel.addEventListener('click', () => { const p = instruction(r.box); if (p) composer().tapPill(p.id); finish(); });
-    sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
+    sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Written blocks');
     if (config.sheet) actions.append(helpButton());
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', 'What are you replying to? Check one or more.'), list, actions);
     view.picker = sheet; view.work.append(sheet);

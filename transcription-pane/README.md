@@ -3159,6 +3159,13 @@ protected-terms list, which an old export may still carry — it is quietly igno
 Unavailable browser storage resolves to the shared defaults and says so. The deprecated dictionary protect-list
 itself is gone (Dan's ruling, 2026-11-01).
 
+**The block writers use that same selection.** Reply and Add note's Short / Full writers read the existing
+`refineSettings()` port and call `opcRefineCore.callWithRetry`, carrying the selected provider, model, thinking,
+output allowance and router key. OpenRouter and DeepInfra go directly to their selected endpoints; only selected
+Claude uses the shared `/api/note-writer` subscription transport. There are no separate writer settings or fallback
+providers; obsolete `refine_note_writer_model` and `refine_note_writer_thinking` values are inert. Writer prompts,
+source accounting, block selection, cancellation and ordinary Send / Save stay with their existing owners.
+
 The default system prompt **requests document formatting** (section 5): a `#` lead heading summarizing anything
 meaningful (none for a short, in-passing message), `##`/`###` section headings where a long narration, brain dump,
 brainstorm, list or discussion separates into topics, and light bold/italic at key points. Headings are the only
@@ -3747,21 +3754,20 @@ Only explicit Finish runs the final structure pass. Nothing is saved until Save 
 Send. On a router with no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine
 setup; desktop: the editor's ⚙ Refine settings); Claude needs none.
 
-**✍️ Claude writes it** (`writeNote`, at the top of the window wherever the note has a subject Claude can read: a starred or
+**✍️ Write the note** (`writeNote`, at the top of the window wherever the note has a readable subject: a starred or
 retained item's note, from the conversation, the ★ list, the rounds list or its full view, and a session's note in Programs;
-and shared saved-view or Recent-root notes, whose subjects are their View renders) asks Claude to write the note itself, on Dan's Claude
-**subscription**, never an API key. It is two buttons, one per mode, so each tap says which and no mode is kept: **✍️ Short**
+and shared saved-view or Recent-root notes, whose subjects are their View renders) asks the globally selected Refine
+provider to write the note itself. It is two buttons, one per mode, so each tap says which and no mode is kept: **✍️ Short**
 (first, in the writer's purple) collapses each block to the topic and the one fact that places it, about a quarter of what it
 summarizes, a loose guide (nearly verbatim for a few sentences, a tenth for pages), since the item is one click away; **✍️ Full**
-(outlined) writes the blocks as they always were, every useful detail kept. Beside them, its chip names the model and thinking; ⚙ opens the two settings (Opus 5.5, Fable 5.1,
-Fable 5.2, Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
-`refine_note_writer_thinking`). The three fit one line on a 390 px phone. A tap reads the same context as the window's Refine (`note-context`: the conversation before
+(outlined) writes the blocks as they always were, every useful detail kept. Both use the global Refine settings beneath
+the main edit box; there is no separate model or thinking chip. A tap reads the same context as the window's Refine (`note-context`: the conversation before
 the item, the item whole up to 32 KiB else head and tail, a little of what followed; a session's whole conversation; nothing
 is sent when the item or the session's conversation cannot be read) and posts it, with the note's current text as Dan's hint,
-instruction or own words, to `POST /api/note-writer`. The window stays open and read-only meanwhile; the tapped button reads **Stop
-Claude** and the other waits (a tap, Escape or closing the window stops the call); the status line names the mode first (*a short
+instruction or own words, through the shared inference owner. The window stays open and read-only meanwhile; the tapped button reads **Stop
+writer** and the other waits (a tap, Escape or closing the window stops the call); the status line names the mode first (*a short
 note*, *a full note*), then the model, how much context went and, once done, how many short or full blocks came back in how long,
-which the sheet's heading and the status after OK repeat. Claude answers with **one or more blocks by meaning** (one topic, one block;
+which the sheet's heading and the status after OK repeat. The writer answers with **one or more blocks by meaning** (one topic, one block;
 a hint picks its topic; an instruction is followed; Dan's own words come back as a block of their own; a brain dump is read as
 his instruction). The blocks appear on a sheet over the window, one checkbox each (a single block comes checked): **OK**
 replaces the note's text with the checked blocks in order, separated by `---` lines, and the window's **Undo** then puts the
@@ -3881,8 +3887,9 @@ desktop page and `/m`.
    **RA&B** keeps the four Refine/After --- × Short/Full choices, each with **→ Send**.
    **✍️ Short** and **✍️ Full** call the existing writer without another initial Refine.
    Empty instructions still mean the whole turn.
-2. **Writer.** `POST /api/note-writer` keeps the existing `blocksRequest` and `REPLY_WRITER_*`
-   prompts. Short changes summaries only. `writerBlocks` remains the single source-accounting
+2. **Writer.** The existing Refine settings and `opcRefineCore.callWithRetry` select the endpoint, model, thinking
+   and output allowance, keeping `blocksRequest` and `REPLY_WRITER_*` prompts. Short changes summaries only.
+   `writerBlocks` remains the single source-accounting
    boundary: `<<<REPLY-DRAFT>>>` cites exact source passages, `<<<REPLY-INSTRUCTIONS>>>`
    identifies explicitly removed agent directions, and unmatched passages become
    `<<<REPLY-WORDS>>>` blocks with `kind: 'words'`. Model paraphrases or reasoning cannot
@@ -6490,6 +6497,12 @@ Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+`block-writer-refine-routing.test.cjs` exercises the real resolver, inference transport and Reply / note composer ports
+with inert HTTP answers on desktop and phone. It checks OpenRouter, DeepInfra and selected Claude, global thinking
+and output allowance, billing, source-backed Reply Send, note Save, explicit server-typed note parts, Cancel and
+failure without a provider fallback. Old private writer settings are deliberately seeded and must have no effect.
+It does not spend live credentials or claim physical iPhone / WebKit acceptance.
 
 Refresh observation checks are the `refresh_activity` selections in `test_glimpse_client.py`
 and `test_glimpse_routes.py`, plus `glimpse-view.test.cjs` and the existing `glimpse-view`,

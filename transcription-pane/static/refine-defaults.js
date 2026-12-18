@@ -491,8 +491,8 @@ const REFINE_STRUCTURE_FINAL_FENCE = [
   '- Operations must not overlap; at most 12. If nothing should change, output [].',
 ].join('\n');
 
-// ===== Claude writes the note (the Edit Note window's ✍️ button, note-editor.js writeNote): a fixed default =====
-// Not an editable part and no override: one sealed Claude Code call on Dan's subscription (POST /api/note-writer) writes
+// ===== The block writer (the Edit Note window's ✍️ button, note-editor.js writeNote): a fixed default =====
+// Not an editable part and no override: one call through the shared Refine settings and inference owner writes
 // the note as one or more blocks by meaning, which Dan then picks from. The system prompt below is the framing; the user
 // message is, in this order (stable first, for the prompt cache): the conversation before the subject · THE SUBJECT (the
 // item, or a session's whole conversation) · what followed it · the existing note text, when any · the task with the
@@ -834,8 +834,8 @@ const NOTE_WRITER_VIEW_PREAMBLE = [
 // ===== Reply to an earlier turn (reply.js): fixed defaults, not editable parts =====
 // Phase 1 and Phase 3 run the STANDARD Refine (the four editable parts, the standard draft wrappers): <chat-history> (the
 // turn's own conversation before it) · THE TURN · CHAT AFTER IT · REPLY MODE · draft before · <transcription> · draft after ·
-// final fence (opcRefineCore.replyContext; a tool call's turn is REPLY_TURN_CALL_PREAMBLE). Phase 2 is the note writer's sealed
-// call: the shared request composer with Reply's own system (REPLY_WRITER_SYSTEM_ADDITION, retained name), block parser and
+// final fence (opcRefineCore.replyContext; a tool call's turn is REPLY_TURN_CALL_PREAMBLE). Phase 2 uses the same selected
+// inference transport: the shared request composer with Reply's own system (REPLY_WRITER_SYSTEM_ADDITION, retained name), block parser and
 // REPLY_WRITER_KINDS. Drafts cite exact source passages after REPLY_DRAFT_MARK; writerBlocks materializes them from source.
 // REPLY_WORDS_MARK declares a words-only block; REPLY_OMIT_MARK lists removed directions. REPLY_FEEDBACK_MARK carries only
 // a requested agent emoji answer with its exact source request, separately from source quotations.

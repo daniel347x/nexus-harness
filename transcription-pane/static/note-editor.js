@@ -15,31 +15,7 @@
   let current = null, serial = 0, subscribed = false, unobserve = null;
   const statuses = new Map(), watchers = new Set(), announced = new Map(), descriptors = new Map(), pillAfterSave = new Map();
   const DONE_MS = 1600;
-  const WRITER_KEYS = opcRefineResolver.WRITER_KEYS;
-  // The writer's choices are live from the model catalog through the one resolver: nothing is
-  // snapshotted at parse time. A catalog that settles after this window opens repopulates the
-  // pickers, and one that fails leaves saved choices selectable and missing ones refused visibly.
-  function writerChoicePairs(get) {
-    let got = null;
-    try { got = get(); } catch (_) { return []; }
-    if (!Array.isArray(got)) return [];
-    const out = [];
-    for (const entry of got) {
-      const value = Array.isArray(entry) ? entry[0] : entry?.id !== undefined ? entry.id : null;
-      const text = Array.isArray(entry) ? entry[1] : entry?.label !== undefined ? entry.label : value;
-      if (typeof value === 'string' && value) out.push([value, typeof text === 'string' && text ? text : value]);
-    }
-    return out;
-  }
-  const writerModelChoices = () => writerChoicePairs(() => globalThis.opcRefineResolver?.WRITER_MODEL_OPTIONS);
-  const writerThinkingChoices = () => writerChoicePairs(() => globalThis.opcRefineResolver?.WRITER_THINKING_OPTIONS);
   async function catalogReady() { try { await globalThis.opcModelDescriptors?.ready?.(); } catch (_) {} }
-  function catalogRefusal(missing) {
-    const status = globalThis.opcModelDescriptors?.state?.status || 'unavailable';
-    return 'the writer has no ' + missing.replace(' and ', ' and no ') + ' chosen' + (status === 'ready'
-      ? ' — choose one in the writer settings (⚙ beside ✍️ Short or ✍️ Full).'
-      : ' — the model catalog (/api/app/metadata) has not answered, so the writer choices are unavailable. Retry the catalog in ⚙ Refine settings, or choose a saved writer model there.');
-  }
   const WRITER_MODES = { short: '✍️ Short', full: '✍️ Full' };
   const DRAW_AT_ONCE = 32 * 1024, MARKDOWN_LIMIT = 1024 * 1024, MESSAGE_BUDGET = 5 * 1024, VIEW_BUDGET = 400 * 1000;
   const el = (tag, cls, content) => { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; };
@@ -326,18 +302,7 @@
     const parts = opcRefineResolver.resolveRefineSettings(resolverStorage, 'note').parts;
     return { system: parts.system, context: parts.context, transcription: parts.transcription, finalfence: parts.finalfence };
   }
-  const writerSettings = () => opcRefineResolver.resolveWriterSettings(resolverStorage);
-  // The chip and the outcome lines name the saved writer choice; while the catalog is unavailable a
-  // raw saved id stands in for its label, and an unchosen field says so instead of inventing one.
-  const writerLabel = s => {
-    const descriptor = globalThis.opcModelDescriptors?.state;
-    if (!s?.ready && descriptor?.status !== 'ready')
-      return descriptor?.status === 'loading' ? 'Loading model catalog…' : 'Model catalog unavailable';
-    const model = s?.model ? (writerModelChoices().find(([value]) => value === s.model)?.[1] || s.model) : 'no model';
-    const thinking = s?.thinking ? (writerThinkingChoices().find(([value]) => value === s.thinking)?.[1] || s.thinking) : 'no thinking';
-    return model + ' · ' + thinking;
-  };
-  function writerReady(s) { return !!(s?.ready && s.model && s.thinking); }
+  const writerLabel = s => [s.provider, s.model, s.thinking].filter(Boolean).join(' · ');
   const fill = (template, values) => template.replace(/\{\{(\w+)\}\}/g, (whole, name) => Object.hasOwn(values, name) ? values[name] : whole);
   const USER_HEAD = /^A message from the user[\s:·]/;
   function subjectKind(data, fallback = 'assistant') {
@@ -459,7 +424,7 @@
   //   id=opc-pane@noteComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register note Refine structure writer and Save on the page composer. Claude cleanup needs no browser key and shares the subscription writer; routers retain keys. Model thinking output allowance prompts context feedback and cancellation retain their owners. The pill keeps base Undo words retained id and exact typed note_parts; Save forwards parts only while text still matches, distinguishes lost replies and runs afterSave only on acknowledgement. No new words store recorder or idle pass.,
+  //   comment=Register note Refine structure writer and Save on the page composer. Cleanup and block writing share the existing Refine settings and inference owner including provider model thinking output allowance and billing; no private writer settings or route. Prompts context feedback and cancellation retain their owners. The pill keeps base Undo words retained id and explicit typed note_parts; Save forwards parts only while text still matches and runs afterSave only on acknowledgement. No new words store recorder or idle pass.,
   // ]
   function register(open) {
     const c = composer();
@@ -540,33 +505,28 @@
     const mode = context.job.mode, release = holdAwake();
     let blocks, kind, done, joined = null, structured = null;
     try {
-      // A writer click waits for the catalog's own answer; a missing model or thinking is refused by
-      // name rather than posted as undefined to /api/note-writer.
+      // Resolve through the same owner as this window's Refine after the catalog answers.
       await catalogReady();
       if (context.signal.aborted) throw cancelled();
-      const settings = writerSettings(), started = Date.now(), label = writerLabel(settings);
-      if (!writerReady(settings)) {
-        const missing = [!settings.model && 'model', !settings.thinking && 'thinking'].filter(Boolean).join(' and ') || 'model or thinking';
-        throw new Error('Claude can’t write this note: ' + catalogRefusal(missing));
-      }
+      const settings = refineSettings(), started = Date.now(), label = writerLabel(settings);
       let data = null, why = '';
-      say(open, 'Claude is writing a ' + mode + ' note (' + label + ')… reading its conversation');
-      try { data = await noteConversation(open, refineSettings(), context.signal); } catch (error) { if (context.signal.aborted) throw error; why = error.message; }
+      say(open, 'Writing a ' + mode + ' note (' + label + ')… reading its conversation');
+      try { data = await noteConversation(open, settings, context.signal); } catch (error) { if (context.signal.aborted) throw error; why = error.message; }
       if (context.signal.aborted) throw cancelled();
       const subject = open.context.session ? data?.history : data?.item;
       if (!subject?.trim()) {
         const what = open.context.session ? (data && !data.unavailable ? 'its conversation has no messages yet' : 'its conversation could not be read')
           : open.context.view ? 'its View renders could not be read' : 'the item this note is about could not be read';
-        throw new Error('Claude can’t write this note: ' + what + (why ? ' (' + why + ')' : ''));
+        throw new Error('The writer can’t write this note: ' + what + (why ? ' (' + why + ')' : ''));
       }
       kind = open.context.session || open.context.view ? null : subjectKind(data);
       const request = writerRequest(open, data, context.text, { mode: context.job.mode, kind }); open.lastWrite = request;
       const said = (kind === 'call' ? callSaid(data) : contextSaid(open, data)) + (context.text.trim() ? ' and your note’s text' : '');
-      say(open, 'Claude is writing a ' + mode + ' note (' + label + ') ' + said + ', ' + sizeSaid(utf8Size(request.system) + utf8Size(request.user)) + ' in all… it usually takes under a minute.');
-      const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: context.signal,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking }) });
-      const reply = await response.json().catch(() => null);
-      if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || 'HTTP ' + response.status);
+      say(open, 'Writing a ' + mode + ' note (' + label + ') ' + said + ', ' + sizeSaid(utf8Size(request.system) + utf8Size(request.user)) + ' in all… it usually takes under a minute.');
+      const reply = await globalThis.opcRefineCore.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
+        thinking: settings.thinking, outputTokens: settings.outputTokens,
+        system: request.system, user: request.user, responseKind: 'writer', routerCache: true, signal: context.signal });
+      const paid = spent(reply);
       structured = validNoteParts(reply.note_parts);
       if (structured) {
         // A server-typed WriterResult: the joined text is the note, exact concatenation, with the parts kept on the pill
@@ -574,16 +534,17 @@
         joined = structured.map(part => part.text).join('');
         composer().annotate(context.pill, {parts: structured, partsText: joined});
         blocks = structured.map(part => part.text);
-        done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
+        done = 'Wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
       } else {
         // A plain reply still parses into blocks exactly as before and is saved as a plain note; any older parts
         // annotation is cleared, and no authorship is inferred from its words.
         composer().annotate(context.pill, {parts: null, partsText: null});
         blocks = parseBlocks(reply.text);
-        if (!blocks.length) throw new Error('Claude answered with no text');
+        if (!blocks.length) throw new Error('The writer answered with no text');
         if (kind === 'call' && blocks.length > 1) blocks = [blocks.join('\n\n')];
-        done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
+        done = 'Wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
       }
+      done += paid;
       say(open, done + ': check the ones to keep, then OK.');
     } finally { release(); }
     const through = composer().state().pills[context.pill]?.work.find(j => j.id === context.job.id)?.through;
@@ -601,7 +562,7 @@
     const signal = context.signal;
     return new Promise((resolve, reject) => {
       const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
-      sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
+      sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Written blocks');
       const ticks = blocks.map(text => {
         const row = el('label', 'opc-note-block'), tick = el('input'), body = el('div', 'opc-note-block-text opc-note-md');
         tick.type = 'checkbox'; tick.checked = blocks.length === 1; drawBlock(body, text); row.append(tick, body); list.append(row); return tick;
@@ -614,10 +575,10 @@
       };
       const dismiss = (fromUser = false) => {
         if (ended) return;
-        finish(null, Object.assign(new Error('Claude’s blocks were closed; your note is unchanged.'), { userCanceled: true }));
+        finish(null, Object.assign(new Error('The written blocks were closed; your note is unchanged.'), { userCanceled: true }));
         if (fromUser) {
           if (composer().state().pills[context.pill]?.work[0]?.id === context.job.id) composer().cancelSend(context.pill);
-          if (current === open) say(open, 'Claude’s blocks were closed; your note is unchanged.');
+          if (current === open) say(open, 'The written blocks were closed; your note is unchanged.');
         }
       };
       const onAbort = () => dismiss(false);
@@ -625,7 +586,7 @@
       const tell = chosen => {
         const what = mode + ' block' + (blocks.length === 1 ? '' : 's');
         if (open.picker === sheet && current === open) say(open, (chosen.length ? 'The note is now ' +
-          (chosen.length === blocks.length ? (blocks.length === 1 ? 'Claude’s ' + what : 'all ' + blocks.length + ' of Claude’s ' + what) : chosen.length + ' of Claude’s ' + blocks.length + ' ' + what)
+          (chosen.length === blocks.length ? (blocks.length === 1 ? 'the writer’s ' + what : 'all ' + blocks.length + ' of the writer’s ' + what) : chosen.length + ' of the writer’s ' + blocks.length + ' ' + what)
           : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
       };
       open.acceptPicker = () => {
@@ -694,7 +655,7 @@
   function writeNote(open, mode = 'short', through = false) {
     const c = composer(), p = shownPill(open); if (!p) return;
     if (p.phase === 'waiting' && p.work.some(j => j.kind === 'write')) {
-      const out = c.cancelSend(p.id); say(open, 'Stopped: Claude’s note was cancelled; your note is unchanged.'); return out;
+      const out = c.cancelSend(p.id); say(open, 'Stopped: the writer’s note was cancelled; your note is unchanged.'); return out;
     }
     open.undoWhat = 'writer'; open.redo = false;
     flush(open);
@@ -725,10 +686,9 @@
     open.deleteButton.disabled = frozen || !s.owner;
     if (open.write) {
       for (const [button, mode] of [[open.write, 'short'], [open.writeFull, 'full']]) {
-        button.textContent = !open.picker && head?.kind === 'write' && head.mode === mode ? 'Stop Claude' : WRITER_MODES[mode];
+        button.textContent = !open.picker && head?.kind === 'write' && head.mode === mode ? 'Stop writer' : WRITER_MODES[mode];
         button.disabled = !s.owner || !!open.picker || frozen && !(head?.kind === 'write' && head.mode === mode);
       }
-      open.writerChip.disabled = head?.kind === 'write';
     }
     if (p?.note) {
       let text;
@@ -736,9 +696,9 @@
       else if (p.note.startsWith('The reply did not arrive:')) text = p.note;
       else if (p.note.startsWith('The note writer failed: ')) {
         const why = p.note.slice('The note writer failed: '.length).replace(/ · words kept\.$/, '');
-        text = why.startsWith('Claude can’t write this note:') ? why + ' · your note is unchanged.'
-          : why.startsWith('Claude couldn’t write the note:') ? (/your note is unchanged\.$/.test(why) ? why : why + ' · your note is unchanged.')
-          : 'Claude couldn’t write the note: ' + why + ' · your note is unchanged.';
+        text = why.startsWith('The writer can’t write this note:') ? why + ' · your note is unchanged.'
+          : why.startsWith('The writer couldn’t write the note:') ? (/your note is unchanged\.$/.test(why) ? why : why + ' · your note is unchanged.')
+          : 'The writer couldn’t write the note: ' + why + ' · your note is unchanged.';
       } else text = c.status(p.id).replace(/^(Refine failed:.*) · words kept\.$/, '$1 · your note is unchanged.');
       say(open, text, true);
     }
@@ -755,9 +715,8 @@
     count(open);
     opcRefineCore.thinkingWarning(refineSettings().thinking, open.refine, open.after, open.ras, ...open.rasChoices);
     if (open.write) {
-      const settings = writerSettings();
+      const settings = refineSettings();
       opcRefineCore.thinkingWarning(settings.thinking, open.write, open.writeFull, ...open.writeThen);
-      open.writerChip.textContent = writerLabel(settings) + ' ⚙';
     }
   }
   function observe(s) {
@@ -826,61 +785,19 @@
     });
     const state = { key, boxId, noteText: saved, name: String(title) + (noteContext?.item && subtitle ? ' (' + subtitle + ')' : ''), context: noteContext, saver,
       afterSave: typeof afterSave === 'function' ? afterSave : null, box, layer, work, status, local, count: counter, shown, selection: null, opener: activeControl(), picker: null };
-    let write = null, writeFull = null, writerChip = null, writerPanel = null, paintWriterChoice = null;
+    let write = null, writeFull = null;
     if (noteContext) {
       const row = el('div', 'opc-note-writer');
       write = button('✍️ Short', 'opc-note-write', () => writeNote(state, 'short'));
       writeFull = button('✍️ Full', 'opc-note-write-full', () => writeNote(state, 'full'));
       for (const [b, mode] of [[write, 'SHORT blocks: each one the topic and the one fact that places it, about a quarter of what it summarizes.'], [writeFull, 'FULL blocks: each one a summary that keeps the detail, names, numbers and next steps.']]) {
-        b.title = 'Claude writes this note for you, on your Claude subscription, as ' + mode + ' It reads ' +
+        b.title = 'The writer uses your global Refine settings to write this note as ' + mode + ' It reads ' +
           (noteContext.call ? 'the tool call, its input and its output, and answers with one block, which you keep with OK.'
             : (noteContext.item ? 'the item and its conversation' : noteContext.view ? 'the renders of this View root and of every handle opened from it' : 'this session’s conversation') +
               ' and answers with one or more blocks by topic, and you check the ones to keep.') +
           ' Text already in the note is read as a hint, an instruction or your own words.';
       }
-      writerChip = button(writerLabel(writerSettings()) + ' ⚙', 'opc-note-writer-chip'); writerPanel = el('div', 'opc-note-writer-settings'); writerPanel.hidden = true;
-      const catalogStatus = el('span', 'opc-note-writer-catalog');
-      const catalogRetry = button('Retry', 'opc-note-writer-retry', () => { void globalThis.opcModelDescriptors.retry(); });
-      const catalogRow = el('div', 'opc-note-writer-catalog-row');
-      catalogRow.append(catalogStatus, catalogRetry); writerPanel.append(catalogRow);
-      const writerSelects = {};
-      for (const name of ['model', 'thinking']) {
-        const label = el('label', '', name + ' '), select = el('select', 'opc-note-writer-' + name);
-        select.addEventListener('change', () => {
-          if (!select.value) return; // the placeholder is not a choice
-          try { store()?.setItem(WRITER_KEYS[name], select.value); } catch (_) {}
-          opcRefineCore.thinkingChanged();
-        });
-        label.append(select); writerPanel.append(label); writerSelects[name] = select;
-      }
-      // Repopulate from the live catalog; an explicit saved choice stays selectable while the catalog
-      // is loading or failed, and the empty case says which metadata is missing instead of guessing.
-      paintWriterChoice = () => {
-        const settings = writerSettings();
-        const descriptor = globalThis.opcModelDescriptors?.state;
-        catalogRow.hidden = descriptor?.status === 'ready';
-        catalogStatus.textContent = descriptor?.status === 'loading' ? 'Loading model catalog…'
-          : 'Model catalog unavailable (' + (descriptor?.error || '/api/app/metadata') + ') · saved writer choices remain usable. ';
-        catalogRetry.hidden = descriptor?.status === 'loading';
-        writerChip.textContent = writerLabel(settings) + ' ⚙';
-        for (const [name, choices] of [['model', writerModelChoices()], ['thinking', writerThinkingChoices()]]) {
-          const select = writerSelects[name], saved = settings[name], list = choices.slice();
-          if (saved && !list.some(([value]) => value === saved)) list.push([saved, saved]);
-          select.replaceChildren();
-          if (!list.length) {
-            const missing = el('option', '', name === 'model' ? 'Model catalog unavailable' : 'Thinking levels unavailable');
-            missing.value = ''; missing.disabled = true; select.append(missing);
-          } else if (!saved) {
-            const choose = el('option', '', 'Choose…'); choose.value = ''; select.append(choose);
-          }
-          for (const [value, text] of list) { const option = el('option', '', text); option.value = value; select.append(option); }
-          select.value = saved || '';
-        }
-      };
-      paintWriterChoice();
-      writerChip.addEventListener('click', () => { writerPanel.hidden = !writerPanel.hidden; if (!writerPanel.hidden) paintWriterChoice(); writerChip.setAttribute('aria-expanded', String(!writerPanel.hidden)); });
-      row.append(write, writeFull, writerChip, writerPanel); work.append(row);
-      state.paintWriterChoice = paintWriterChoice;
+      row.append(write, writeFull); work.append(row);
     }
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const controls = opcComposerView.controls(document, { finishSend: true, finishLabel: 'Save note' });
@@ -893,8 +810,8 @@
     const undo = button('Undo', 'opc-note-undo', () => {
       const out = c.undo(shownPill(state)?.id); if (out.refused) return say(state, out.refused, true);
       state.redo = !state.redo; paint();
-      say(state, state.redo ? 'The text from before ' + (state.undoWhat === 'writer' ? 'Claude’s note' : 'Refine') + ' is back; Redo brings the result back.'
-        : state.undoWhat === 'writer' ? 'Claude’s blocks are back.' : 'The refined text is back.');
+      say(state, state.redo ? 'The text from before ' + (state.undoWhat === 'writer' ? 'the writer’s note' : 'Refine') + ' is back; Redo brings the result back.'
+        : state.undoWhat === 'writer' ? 'The written blocks are back.' : 'The refined text is back.');
     });
     const cancel = button('Cancel', 'opc-note-cancel', () => {
       const p = shownPill(state);
@@ -923,7 +840,7 @@
       b.setAttribute('role', 'menuitem'); b.title = text + ': ' + hint; b.append(el('small', '', hint)); rasMenu.append(b); return b;
     });
     const writeThen = !noteContext ? [] : ['full', 'short'].map(mode => {
-      const hint = mode === 'full' ? 'Every block Claude writes, full, becomes the note: no picking' : 'The same, with short blocks';
+      const hint = mode === 'full' ? 'Every written block, full, becomes the note: no picking' : 'The same, with short blocks';
       const b = button(WRITER_MODES[mode] + ', then Save', 'opc-note-ras-choice opc-note-ras-write opc-note-ras-write-' + mode, () => { menu(false); writeNote(state, mode, true); });
       b.setAttribute('role', 'menuitem'); b.title = WRITER_MODES[mode] + ', then Save: ' + hint;
       b.append(el('small', '', hint)); rasMenu.append(b); return b;
@@ -937,7 +854,7 @@
     structureNode.append(structureText, structureCancel);
     tools.append(controls.node, refineButton, after, undo, restore); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
     const retained = retainedPills(c, boxId), entry = textEntry(box); work.append(retained.node, entry.node, structureNode, ownerStatus, takeBack, local, status, actions); layer.append(panel);
-    Object.assign(state, { retained, entry, structureBar: structureNode, takeBack, microphone: controls.microphone, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
+    Object.assign(state, { retained, entry, structureBar: structureNode, takeBack, microphone: controls.microphone, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen });
     state.onKey = event => {
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation(); if (state.picker) state.cancelPicker?.(); else if (!rasMenu.hidden) menu(false); else close();
@@ -958,9 +875,9 @@
     state.mount = opcComposerView.mount(state.binding);
     if (!subscribed) { subscribed = true; unobserve = c.subscribe(observe); }
     state.unwatch = c.subscribe(paint);
-    if (paintWriterChoice) {
+    if (write) {
       try {
-        const off = globalThis.opcModelDescriptors?.subscribe?.(() => { if (current === state) { paintWriterChoice(); paint(); } });
+        const off = globalThis.opcModelDescriptors?.subscribe?.(() => { if (current === state) paint(); });
         if (typeof off === 'function') state.unwatchCatalog = off;
       } catch (_) {}
     }
@@ -1018,7 +935,7 @@
     pending: () => Object.values(composer().state().boxes).filter(b => b.kind === 'note' && boxPills(b.id).some(p => p.phase === 'waiting' || p.phase === 'sending')).map(b => b.to?.key).filter(key => typeof key === 'string' && key),
     status: noteStatus,
     subscribe(fn) { if (typeof fn !== 'function') return () => {}; watchers.add(fn); return () => watchers.delete(fn); },
-    engine: Object.freeze({ refineSettings, refineParts, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
+    engine: Object.freeze({ refineSettings, refineParts, noteConversation, contextSaid, writerLabel, writerRequest, parseBlocks,
       subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent, retainedPills,
       writerNoteText, validNoteParts }),
     text: () => current?.box.value ?? null, request: () => current?.lastRequest ?? null,
