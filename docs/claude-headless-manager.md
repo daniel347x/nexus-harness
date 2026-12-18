@@ -232,58 +232,29 @@ An unlabelled default stays `default`, never a label inferred by elimination. Th
 the intended account; `--email` merely pre-fills. Enrollment never logs out the default, changes
 the selector or restarts anything.
 
-**Renew before the early sign-in cutoff.** `oc.sh claude_accounts status --json` and
-`oc.sh usage` show each folder's sign-in window separately from its quota meters.
-The Claude host raises a topmost Windows popup and a notice to the Manager on duty
-or inbox starting three days before the unchanged earlier cutoff. Both app headers
-show the monthly warning in amber. `oc.sh managers` and
-`oc.sh posture` keep showing the warning until the date moves. Follow the
+**Read recorded sign-in health and renew explicitly.** `oc.sh claude_accounts status --json`
+reads `Room.login_selection`, `Room.login_signins` and `Room.login_watch_health`, alongside the
+enrollment registry. The watch reports ready, signed out, expired or unknown for each enrolled login.
+Recorded expiry and sign-in times are separate from quota meters; an absent expiry is not a computed
+cutoff. The App's account warning uses those records and the configured warning thresholds, not a
+fixed number of days inferred by this guide. Follow the
 [renewal steps in Workflowy](https://workflowy.com/#/a1b2c3d4e5f6) ([ap:MKM0TW]):
 
 ```sh
 bash scripts/oc.sh claude_accounts login LABEL
 ```
 
-Open the printed link in the browser signed into the intended account (a phone
-browser works), then paste Anthropic's code only at the waiting prompt. The command
-verifies that folder's stored Max login, never logs out or switches the default, and
-does not restart anything. Read `claude_accounts status` again to see the new date.
-The usage meter's zero-turn refresh only renews a short-lived access token; it
-cannot move the sign-in cutoff. The pane's renewal button is not part of this CLI.
+Open the printed link in the browser signed into the intended account, then paste Anthropic's
+code only at the waiting prompt. The login-flow owner verifies the enrolled folder's native
+authentication and records the interactive sign-in. Read `claude_accounts status` again for
+the actual result; a quota read is not a login renewal or a recovery receipt.
 
-If a witnessed stored login expires anyway, the host can resume the failed conversation only,
-on a different authorized login, leaving the default and healthy sessions alone. It sends a
-short reconciliation message, never a copy of the input that failed. If no healthy peer can be
-found or the resume fails, check that conversation's recovery receipt; it is not retried.
-The Manager on duty or inbox receives one labelled outcome for the failed login grant.
-Unknown readings do not trigger handoff, and quota exhaustion is a separate, manual path.
-When a particular annual generation instead proves an authentication failure, that same
-recovery path first tries verified monthly OAuth for its own account, then an authorized peer
-if its monthly login is unusable. The duty notice tells Dan which happened or why the
-conversation did not resume.
-
-**Capture an annual setup token for an existing registered label.**
-
-```sh
-bash scripts/oc.sh claude_accounts setup-token LABEL
-```
-
-Open the link from that command in the intended browser account and paste the approval
-code only into the hidden prompt. `setup-token` does not pin or verify the browser account.
-The token is stored owner-only and is never displayed. `claude_accounts status --json`
-reports `annual_enrollment` separately from the monthly sign-in: local mint time, an
-estimated deadline 365 days later, and an opaque revision. `stored` confirms capture,
-not account identity or successful model access. This command does not renew the monthly
-sign-in, change the default for new work, or change the credential of any running process.
-With the annual host code loaded, the next native generation for this account captures its
-then-current annual revision. Monthly meter availability does not determine annual model auth.
-
-Starting fourteen days before that estimate, the existing Windows popup and Manager notice
-identify the named annual token separately from its monthly sign-in. Both app headers show a
-violet warning whose faint glow grows each day. It flashes in the final 48 hours, or stays
-bright and still with reduced motion. The daily visual steps do not repeat the popup or notice.
-Choose **Renew annual token** on the named header, or use `setup-token LABEL` above.
-Dismissal and monthly renewal do not clear the annual warning.
+**Authentication route.** Launch admission uses the enrolled native Max login, its verified identity
+and billing scope. An annual credential admits no Claude start. This CLI exposes enrollment,
+list, status, login and selection; it supplies no annual-token capture, estimated annual expiry
+or annual-to-monthly credential substitution. Any intended annual-token or cross-account recovery
+feature needs its own current first-class owner; neither a stored token nor this account-selection
+command establishes that behavior.
 
 ```sh
 # Ordinary selection, including during the Manager's current turn:
@@ -299,13 +270,11 @@ inventory is not an empty fleet. Selection requires no quota check or confirmati
 judgment, not permission to select. (The App's account-switch cancel endpoint was cut by Dan
 `[ap:CDRNX9]`; only the switch itself stays.)
 
-Fresh workers/seats/new Managers, ordinary seat forks, and same-UUID resumes of ended sessions
-capture the new-work default account/revision from `Room.login_selection()`. An already-admitted
-launch keeps its capture across a concurrent selector change or annual enrollment replacement. A
-launch that cannot capture the annual credential reports a same-account monthly fallback and
-verifies it before spawn. Live follow-ups and idle Send stay on their process's account. The global
-cap is unchanged. A default change is not a restart receipt or session migration. Continue
-observing every account still in use.
+The new-work selection is read through `Room.login_selection()`. A launch or resume uses its actual
+admitted login facts and the owner's rules; a selector change does not rewrite a running process's
+credential, migrate a session or prove a restart. Native fork affinity is a separate launch rule,
+not permission to reconstruct an account from a label or an annual token. Continue observing every
+account still in use.
 
 Selection needs no restart.
 
@@ -352,12 +321,12 @@ One `oc.sh usage --json` call, reading `subscriptions.accounts`, therefore repla
 `--account` reads; its judgment is unchanged. The raw `claude`, `chatgpt`, `claude_accounts` and provider keys
 remain for existing consumers. Claude's raw, census and normalized readings share one provider read per account.
 
-A Claude login due for renewal gets one detached native zero-turn `/context` renewal per account: the call returns
-immediately with that account's last-good reading marked stale and its true age, or `not available yet — refresh
-triggered; retry in about a minute` with `retry_at`. A failed renewal has a short cooldown and an auth-needed/stale
-error rather than another native call on every poll. `--refresh` remains the deliberate synchronous renewal;
-`--refresh-only` forces only the primary read and never renews or triggers a background renewal. Unknown room stays
-unknown, never zero or another account's number.
+Claude quota reads are stateless owner reads: `oc_usage.claude_usage` verifies native authentication and
+uses the same token bytes for bound profile and usage, checking the enrolled identity and billing scope.
+The shared bound reader has one 60 s memo per exact token; it launches no native renewal and provides
+no annual-token fallback. Renew the named Claude login with `oc.sh claude_accounts login LABEL`.
+The usage command's only explicit renewal is `oc.sh usage --provider grok --renew`.
+Unknown room stays unknown, never zero or another account's number.
 Previously admitted legacy episodes keep their original exact receipts; no second legacy notice
 is staged for a new lifecycle request. Labels distinguish `ACCOUNT SWITCH FAILED — SERVICE RESTORED`
 from completion and `AUTOMATED RESTART RECOVERY`, each followed by “not a new message from Dan.”
