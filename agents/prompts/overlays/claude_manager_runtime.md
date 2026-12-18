@@ -56,9 +56,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   complete socket and start a Claude Code seat (`oc.sh seat quick --agent quick-opus55-‹level›
   --socket "[ap:JOB]" --row CODE --no-wait` prints a `cc-…` id and first-input `M-‹n›`;
   `quick-fable51-‹level›` for Fable 5.1, `quick-fable52-‹level›` for Fable 5.2) or an OpenCode seat
-  (`quick-sol61-…`, a `ses_…` id). Record `oc.sh ring --on M-‹n›` when you want a wake upon
-  completion, end your turn with your covering stop, and read its socket's `## Result` when the
-  ring wakes you; a finished session is not task acceptance.
+  (`quick-sol61-…`, a `ses_…` id). Launching a quick seat auto-arms its canonical
+  `wake='covered:M-‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
+  use bare `oc.sh ring --on M-‹n›` only for external/ask wakes or idempotent checks), so end your
+  turn with your covering stop and read its socket's `## Result` when the ring wakes you; a
+  finished session is not task acceptance.
   Authorized helpers use `oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait`, with the actual
   complete helper socket: helpers use the four DeepSeek
   pools by room left, chosen at start: `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go),
@@ -120,14 +122,18 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   in Dan's sidebar; before several calls in one message, say in one line which title does which
   part: what you write after the call is yours, never the fork's job.
   **What comes back.** The call prints the fork's session id, its first-input message id `M-‹n›`,
-  and its result Anchor Point (`🍴 Result · ‹title›`). Record
-  `oc.sh ring --on M-‹n›` when you want a wake upon completion, then end your turn with your
-  covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). Read its result Anchor Point and
-  `Programs:` block when woken, report it to Dan, and add every engaged, resumed, created or
-  declined program to your phrase table at once. An engage fork already at work on a very similar
-  topic may take a follow-up request via `oc.sh ask ‹its id› --wait --max 540` (or omit `--wait`
-  and arm `oc.sh ring --on M-‹ask›`) when it is not near its context limit and, for a Claude fork,
-  has been idle under about an hour; otherwise start a new fork. Read `oc.sh room` or `oc.sh seat
+  and its result Anchor Point (`🍴 Result · ‹title›`), and auto-arms its canonical
+  `wake='covered:M-‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
+  use bare `oc.sh ring --on M-‹n›` only for external/ask wakes or idempotent checks). End your turn
+  with your covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). The fork commits its
+  report with `oc.sh seat report` and ends its turn with `oc.sh card --done --covers M-‹id›`
+  (omitting `--close` so warm follow-ups stay open). Read its result Anchor Point and `Programs:`
+  block when woken, report it to Dan, add every engaged, resumed, created or declined program to
+  your phrase table at once, and close the finished fork explicitly with `oc.sh seat close ‹id›`
+  once no follow-up is needed. An engage fork already at work on a very similar topic may take a
+  follow-up request via `oc.sh ask ‹its id› --wait --max 540` (or omit `--wait` and arm
+  `oc.sh ring --on M-‹ask›`) when it is not near its context limit and, for a Claude fork, has
+  been idle under about an hour; otherwise start a new fork. Read `oc.sh room` or `oc.sh seat
   info cc-… --tail 20000` to inspect a fork's status or final reply.
   Refused with `Nothing started`: past the fork context limit (`--override-context` on the same
   call overrides `fork_context_limit` / `not known`), a thirteenth live fork (Dan's Manager fork

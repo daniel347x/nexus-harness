@@ -1641,6 +1641,15 @@ moment = "once at Claude birth from the explicit App act verified by Host peer a
 
 [[fields]]
 block = "engine.state.sessions"
+field = "stop_note"
+plane = "managed"
+table = "sessions"
+column = "stop_note"
+owner_script = "engine.state.sessions.stop; oc_card.run_stop"
+moment = "additive nullable current last-stop scalar (zero SQL default, zero index, no backfill); Phase A is schema-only with zero production readers or writers, and Phase B writes/clears it atomically inside sessions.stop's covering-stop CAS ([ap:X7XMQ5] rev 3)"
+
+[[fields]]
+block = "engine.state.sessions"
 field = "row"
 plane = "managed"
 table = "sessions"

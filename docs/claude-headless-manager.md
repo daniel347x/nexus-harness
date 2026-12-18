@@ -24,10 +24,10 @@ system, so the replacement resumes reading the same process at committed offsets
 its UUID, generation, account, actual credential and context bindings, and current turn. It receives
 **no automatic continue, resume or notice turn** because the host changed.
 
-Required launch/Send/steer calls wait through a host connection gap. Pane polls and an old
-context child can briefly report unavailable/UNKNOWN; a lost Send reply is reconciled from its
-original receipt, never sent again. The [host-gap contract](#host-gaps-commands-wait-observers-stay-bounded)
-describes the separate observation budgets.
+The native client makes one connection attempt; a host gap is reported rather than polled through.
+A possible-write reply loss remains uncertain, not a failed or absent input. The
+[host-gap contract](#host-gaps-one-attempt-transport-and-recorded-state) separates transport
+outcomes, Room facts and missing receipt evidence.
 
 Pipe generations are **pipe, interrupted**, never adopted. Host exit closes their pipes: an idle
 CLI ends, while a busy one can finish its current tool before a later tool meets the transport's
@@ -327,23 +327,20 @@ The shared bound reader has one 60 s memo per exact token; it launches no native
 no annual-token fallback. Renew the named Claude login with `oc.sh claude_accounts login LABEL`.
 The usage command's only explicit renewal is `oc.sh usage --provider grok --renew`.
 Unknown room stays unknown, never zero or another account's number.
-Previously admitted legacy episodes keep their original exact receipts; no second legacy notice
-is staged for a new lifecycle request. Labels distinguish `ACCOUNT SWITCH FAILED — SERVICE RESTORED`
-from completion and `AUTOMATED RESTART RECOVERY`, each followed by “not a new message from Dan.”
-New notices have a hard **4,096-byte UTF-8 ceiling**. They state requested/actual account and epoch,
-failed phase/error (short first/latest errors), exit/readiness proofs, Manager state, receipt/observer/program
-counts, master index, exact recovery/status commands and publication state; they never inline session maps
-or operation dumps. Full evidence stays in the local operation record, available through `--status`; quota is
-optional, not a recovery dependency. Scheduled/pending is not delivered; ACK is
-transport delivery, never program success. The Manager reconciles actual work through current
-Conductors on either backend, re-arms only wanted obligations and respects unrelated human HALTs.
-No leaf, original turn or uncertain mutation is automatically replayed. Notice episodes retain their
-exact defer/cancel controls.
+The current restart command runs synchronously and prints its operation result. Its CLI sends a
+terminal Windows pop-up for restart outcomes, not for status/history reads. Account restart
+records the actual `selection_answer`; a refused selection after the old host stops still
+starts a successor, then reports the refusal. If the new host demonstrably dies during spawn
+or before its ready line, the CLI attempts one plain host start as a separate operation and
+reports that outcome. None of this proves delivery of a Manager notice or completion of a
+program's work.
 
-The next queued restart/switch loads the updated code in its fresh restart job and replacement host.
-An already-running host keeps its loaded notice code until its
-next normal restart, including legacy switch notices. Previously retained/admitted notice
-bytes are not rewritten or replayed by this cap.
+Read `oc.sh claude_restart --status OPERATION-ID` or `--operations` for the recorded result.
+A host replacement is not a fleet migration or a replay of original turns. Manager-directed
+fleet notices, automatic continuation and coverage remain unresolved unless their own current
+owners supply evidence. Historical notice receipts keep their original meaning; they are not
+the contract for a new restart. Reconcile actual work through its current owner without
+repeating an uncertain input.
 
 #### Login folder is not cwd
 
@@ -621,7 +618,8 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   known-good version older than the current one; else the newest older version on disk), restoring
    it from the kept copy or with `claude install VERSION` if it is gone. New processes take that
    binary and trigger its automatic stdio check; **no host restart is required**. Running processes
-   keep the binary they started with. To move them all now, use the guarded restart, not `--warm`.
+    keep the binary they started with. A warm host replacement does not replace those native processes;
+    moving existing work to a new binary is a separate lifecycle decision, not a restart flag.
    `--no-freeze` switches without freezing.
 * **`freeze` / `unfreeze`:** set / remove `env.DISABLE_AUTOUPDATER = "1"` in
   `~/.claude/settings.json`, nothing else (the file is backed up to
@@ -653,8 +651,8 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 * **Nothing global:** the host writes only its private per-run state; the Max login, global Claude
   settings and OpenCode stay untouched. `map.refresh`, restarts and global settings are never this
   tool's job.
-* **A live host is required** for `launch`/`resume`; required callers wait through a connection gap
-  and disclose how to start it. A lost reply remains query-only. `prepare` needs no host at all.
+* **A live host is required** for `launch`/`resume`; the transport reports a failed connection
+  without polling or auto-start. A possible-write reply loss stays uncertain. `prepare` needs no host at all.
 
 ## Conversation and process lifecycle contract
 
@@ -669,65 +667,34 @@ launches. Core-closed Manager sessions (`close_requested_at IS NOT NULL`) refuse
 continuing (Cut 3 `[ap:CDRNX9]`; open/page-closed `NNN-x` sub-sessions and reopening `🔚` pages
 stay). Unmanaged history and other roles never gain pane resume authority.
 
-The generation is the host-side delivery identity for one process incarnation: receipts and
-controls retain the generation in which they were admitted. Claude Code's own conversation file
-has no such run ID; resuming the same native UUID restores its conversation, not a new persona.
-A missing/lost Send reply is still **query the original receipt, never replay**; resuming is not
-permission to repeat an uncertain semantic input. Native `--resume` has no file for a never-messaged
-UUID; only when the journal proves no accepted message and no native turn ever occurred does
-snapshot restoration use `--session-id` with that same UUID and original snapshots instead.
+The recorded generation identifies one process incarnation; native conversation identity is
+separate. A lost Send reply does not authorize repeating its semantic input. Read actual
+`Room.session` and, when an actual Mail input number exists, that message's recorded state.
+No universal host receipt, guessed input number or transcript-derived outcome is implied.
+Same-UUID generation resume preserves its birth snapshots; it is not another assignment.
 
-### Host gaps: commands wait, observers stay bounded
+### Host gaps: one-attempt transport and recorded state
 
-Required launch, resume, steer and Send callers wait when
-the host socket is missing or refuses a connection. There is **no elapsed cutoff on that
-connect wait**. Command-line callers print at five seconds and every thirty seconds after
-that, with the host start and recorded-operation recover commands. Ctrl-C ends the caller's
-wait; it does not cancel or stop a worker. Generic connections never start a host. New
-Manager retains its separate cold-start path and joins an existing warm start instead.
+`claude_headless.client.Client.request` makes one connect and one request, with no retry.
+`HostNotSent` means the connection failed before a request was written; `HostReplyLost` means
+the outcome of a possible write is unknown. Legacy `connect_wait` and `on_reconnect` arguments
+do not enable waiting or reconnection. `oc_backend.HostConnection` maps those outcomes to its
+named no-host and unknown/lost errors. Generic connections never start a host.
 
-Transport retry covers only a failed **connect**, before any request byte could be written. Once a
-write may have happened, the caller reads the **same** message receipt, control ID or
-allocated launch UUID. It never sends another copy or allocates another worker to replace
-an unanswered launch. A missing receipt after a lost reply means **UNKNOWN**, not “nothing
-happened”. Keep the draft and inspect the original receipt before deciding what to do next.
+Reconcile actual Room facts: the recorded session/generation and any actual Mail input number.
+A missing receipt is not proof of non-execution, and a host gap is not an automatic re-admission,
+new launch or replacement input. Missing producer receipts remain unresolved; do not invent a
+receipt reader, recover an id from a transcript or repeat a possibly written request.
 
-An account-admission ticket is held only by the host that issued it. If a restart expires
-it before launch/resume, the host's exact **pre-spawn refusal** proves nothing was created.
-The caller queries the same UUID; only when no new generation exists does it take **one**
-fresh admission and quota check and launch/resume that UUID on the post-gap default account.
-A resume's old ended conversation is retained, not mistaken for missing history. A second
-refusal reports; a lost or ambiguous reply only queries, never re-admits.
+The App's `ClaudeFacade` reads `Room.session` per request. The host accepts control acts;
+native Claude JSONL and Neon records supply conversation bodies. The old host-list follower
+and host receipt stream are not its current read contract. This does not certify every App
+caller or HTTP response as having complete delivery evidence.
 
-The launch-readiness observer keeps its existing one-hour budget. A Send/steer already
-accepted by the host keeps its last durable receipt through a gap in the 120-second
-acknowledgement watch; an expired watch returns that accepted receipt, not a failed Send.
-The boom and pane polls make fast attempts inside their own existing budgets and show
-unavailable/UNKNOWN, never “worker failed”, idle or done just because the host is away. Pane reads
-retain their twelve-second budget; Send/control preflight and connect waiting do not consume it.
-Losing an HTTP response only starts receipt observation, never another Send or cancellation of
-native work.
-
-The App's Claude lists are snapshot reads, not host polls: one follower follows `changes`,
-builds changed rows once and serves each tab's `since` token from its own change log.
-During a warm host restart, it serves the last list with `host.state: not-answering`, then
-`filling`, and diffs the refill without invalidating tab tokens. `host.rowsAsOf` is the last
-complete follow; `stalled` means the App's reader is behind, not that the host is down.
-Only the first fill waits for rows, Managers before the week. Exact `executionId` or `uuid`
-lookups replace whole-list searches. Visible turn details retain `/api/claude/turns`; host
-list replies do not read transcripts, even with `details=1`. Protocol: [ap:FVLKUJ].
-
-An existing host connection refreshes its capability health after an observed gap. Paged
-list cursors belong to one host incarnation: a stale continuation restarts the same
-read-only selection once, discarding the old prefix. Event and receipt cursors remain
-durable. Warm adoption must preserve the generation and context binding, so an open pane's
-target still names the same process. New context helpers wait under the existing one-hour
-MCP call budget; an old helper cannot acquire new code, so an in-gap call can report
-UNKNOWN and its next call works with the unchanged binding. No cached count is called fresh.
-
-A fixed background Manager fork has **no startup turn**. Its first input waits for native
-idle/readiness, not a result that will never arrive. A host gap alone never releases that
-fork's live-count slot or triggers another fork.
+`claude_context_mcp.bound_call` verifies the bound identity and reads stored context/model/role
+facts in one Room snapshot, with no host wait or context cache. Missing fields stay unknown.
+An already-running helper keeps its loaded code and binding until its own lifecycle changes;
+neither host availability nor a saved draft supplies a missing native fact.
 
 ### Automatic collection: three hours of verified settlement, not silence
 

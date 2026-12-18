@@ -515,21 +515,28 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
 
     assert not (REPO / "agents" / "AGENTS.md").exists(), "agents/AGENTS.md must be deleted in AP-P7"
 
-    # 1. install_files() stages marker-free ~/AGENTS.md and managed quick-worker AGENTS.md
+    # 1. install_files() stages marker-free ~/AGENTS.md, QUICK_WORKER_DIR/AGENTS.md, and legacy managed quick-worker AGENTS.md
     home_cfg = tmp_path / "cfg"
     user_home = tmp_path / "home"
+    quick_dir = tmp_path / "quick-worker"
     (home_cfg / "agents").mkdir(parents=True)
     (home_cfg / "plugins").mkdir(parents=True)
     user_home.mkdir()
+    quick_dir.mkdir()
     (home_cfg / "opencode.json").write_text("{}", encoding="utf-8")
 
-    with patch.object(s, "CONFIG_HOME", home_cfg), patch.object(s, "HOME", user_home):
+    with patch.object(s, "CONFIG_HOME", home_cfg), patch.object(s, "HOME", user_home), patch.object(
+        ac, "QUICK_WORKER_DIR", quick_dir
+    ):
         s.install_files()
 
     staged_wd = user_home / "AGENTS.md"
+    staged_new_qwd = quick_dir / "AGENTS.md"
     staged_qwd = user_home / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md"
     assert staged_wd.is_file(), f"install_files() did not stage {staged_wd}"
+    assert staged_new_qwd.is_file(), f"install_files() did not stage quick-worker doctrine {staged_new_qwd}"
     assert staged_qwd.is_file(), f"install_files() did not stage managed quick-worker doctrine {staged_qwd}"
+    assert staged_new_qwd.read_bytes() == staged_qwd.read_bytes()
     wd_text = staged_wd.read_text(encoding="utf-8")
     qwd_text = staged_qwd.read_text(encoding="utf-8")
     assert not LEAKED_MARKER_RE.search(wd_text)
