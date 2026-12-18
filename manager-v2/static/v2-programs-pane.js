@@ -149,7 +149,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: reads Room programs, cards (/api/v2/programs/<handle>/card), and reports (/api/v2/reports) fresh per request with zero client-side caches, wires Pause/Unpause/Seal/Unseal/Reopen (/api/program-seal) and session Close (/api/session/close), and surfaces all mark and action errors visibly.,
+  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: reads Room programs, cards (/api/v2/programs/<handle>/card), and reports (/api/v2/reports) fresh per request with zero client-side caches, currently renders role-only session metadata (omitting sessions.row) in buildSessionRow and inline/hover seat_cards while preserving displayName and rename controls, wires Pause/Unpause/Seal/Unseal/Reopen (/api/program-seal) and session Close (/api/session/close), and surfaces all mark and action errors visibly.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -842,6 +842,12 @@
     }
 
     // ---- Session row builder ----
+    // @beacon[
+    //   id=opc-v2@buildSessionRow,
+    //   slice_labels=opc-v2,opc-v2-programs,
+    //   kind=ast,
+    //   comment=Render one program or recent session row in the V2 Programs pane: displays displayName (name or label or id), rename/star/pin/tag/close actions, and a subline currently showing role, state, turn_count and relative time (omitting sessions.row).,
+    // ]
     function buildSessionRow(sess) {
       const row = doc.createElement('div');
       row.className = 'v2-sess-row' + (sess.id === state.activeSessionId ? ' selected' : '');

@@ -76,3 +76,31 @@ flowchart TB
 - **41 `[[units]]`** declared in ONE registry: `3` `continuous_service`, `3` `watchdog_daemon` (`oc-engine`, `oc-tripwire`, `oc-memory-cap-watch`), and `35` `timer_job` (`29` `pause`-class + `6` `run`-class: `oc-upgrade-watch`, `usage-db-sample`, `oc-infra-watch`, `oc-access-heal`, `oc-workflowy-tab`, `oc-windows-watch`).
 - **494 `[[fields]]`**, **7 `[[extension_fillers]]`**, and **2 `[[message_key_families]]`** (`F5`: `deadline:`, `base-gone:`; `F1`: `login-expiring:`, `signin-age:`, `login-config-missing:`, `login-recover:`, `claude-refusal:`).
 - **23 retired schema names** (`seats.{tenures,duties,coverage,recoveries,mirror,waits,queue}`, `meta.{index,closes,records}`, `sb.{cursor,switch,actions,commitments,mirror,watches}`, `msg`, `strand`, `dk`, `prog.{bookkeeping,rows}`, `desk.w4e_fixture`, `mark.w4e_fixture`) remain listed in `SCHEMA_CODE_VERSIONS` strictly as `"retired"` until C7 step 7c drops them; zero live writers exist for them.
+
+## 4. Current `sessions.row` ownership and F1 X1 write seam (Before, `b4b8514e2`)
+
+`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside the enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. Current code and `config/field_ownership.toml:1633-1640` disagree with Design §3.1's engine-agnostic immutable-birth rule:
+
+```mermaid
+flowchart LR
+    subgraph CONTRACT["Declared vs. Actual Ownership (Before)"]
+        TOML["config/field_ownership.toml:1633-1640<br/>owner_script = F1 X1(phase='record')<br/>moment = Claude start or resume (stale vs Design §3.1 birth-immutable)"]
+        SCHEMA["schema.py step 2 (CH-F1-1 / [ap:8F4HCI])<br/>sessions.row TEXT (nullable, zero default)<br/>beside sessions.context_target REAL"]
+    end
+
+    subgraph WRITER["Sole Writer Today: scripts/engine/login/fillers.py (F1 X1)"]
+        CT["context_target (lines 337-340)<br/>mode == 'start' · ALL 3 engines<br/>gate-validated in x1_hook(phase='gate')"]
+        ROW["row (lines 342-345) — CURRENT BUG<br/>nested inside if engine == 'claude':<br/>omits mode == 'start' (resume overwrite seam)<br/>not validated in x1_hook(phase='gate')"]
+    end
+
+    subgraph READERS["Authoritative Readers via Room._project_session_core"]
+        F1_R["F1 X1/X3/X4/X15 (Claude RESEARCH.explain hold;<br/>_check_claude_gate:306 lets args['row'] shadow existing['row'] on resume)"]
+        F4_R["F4 oc_optimizer & engine/optimizer/store.py<br/>ANALYST.{wallclock,tower,veto} guards"]
+        F3_R["F3 background_seat_policy<br/>one-hop parent_row check (oc_seat, oc_desk, desk/store)"]
+        DISP["Room clients: oc_room · oc_telemetry · oc_view_sources<br/>OMITTED by manager-v2/reader.py::session_meta & oc_seat.cmd_info"]
+    end
+
+    SCHEMA --> CT & ROW
+    TOML -. "documents Before discrepancy" .-> ROW
+    ROW --> F1_R & F4_R & F3_R & DISP
+```

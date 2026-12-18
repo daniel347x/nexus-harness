@@ -59,3 +59,42 @@ flowchart TB
 
 - **Deleted whole:** `scripts/engine/meta/**`, legacy program bookkeeping and row modules, `prog_meta`, all 8 retired control-plane kinds in `prog_records` (`wait`, `milestone`, `stop`, `resume`, `seal`, `seal_request`, `pause`, `program_config`), retired `oc.sh room` legacy verbs (purged in `C1`), and any `records` table or Workflowy type-label metadata (`[ap:ERM79I]`).
 - **Store opener safety (`C0`):** `Store.open(path=None, *, create=False)` and `Store.reader(path=None)` enforce F1's live-store refusals, hold U8-P9's shared non-blocking `flock` on `<resolved_store>.maintenance.lock`, and refuse `store_missing` unless `create=True`.
+
+## 3. Current `sessions.row` birth, forwarding, and consumer ground truth (Before, `b4b8514e2`)
+
+Actual current runtime behavior at `b4b8514e2` (distinct from any proposed Stage 2 change): explicit `--row` arguments reach `sessions.start` on all three engines for ordinary dispatch/quick/fork/step/optimizer starts, but F1's X1 record writer gates `row` behind `if engine == "claude":` (dropping OpenCode and Neon rows to `NULL` at birth) and lacks a `mode == "start"` birth-only guard.
+
+```mermaid
+flowchart TB
+    subgraph PROD["Current Producers & Explicit-Argument Seams (Before)"]
+        P_FWD["Forward explicit row:<br/>oc_quick (fresh/fork first worker) · oc_step (job.row)<br/>oc_seat (cmd_dispatch, cmd_fork --base, cmd_quick, start_manager_fork Claude/Neon)<br/>oc_optimizer (ANALYST.wallclock/tower/veto) · oc_desk · oc_html · oc_standing"]
+        P_DROP["Explicit-argument drops:<br/>oc_seat.cmd_fork_self / start_conductor_self_fork (drops parser --row)<br/>oc_seat._start_self_fork -> _run_opencode_self_fork (drops row on OpenCode)"]
+        P_NULL["Intentional NULL / no cast row:<br/>oc_launch.birth_program (role=conductor) · oc_seat.cmd_create (role=base)<br/>oc_relay.Runtime.start_stage (role=relay-leg|relay-auditor; no row arg)"]
+    end
+
+    subgraph WIRE["Engine Start Hops"]
+        SE["oc_seat._start_engine_session<br/>OpenCode: start_args['row'] -> sessions.start<br/>Claude/Neon: wire_start_args['row'] -> Host/Runtime launch|fork"]
+        HOST["Claude: Host.launch / Host.fork<br/>Neon: Runtime.launch / Runtime.fork<br/>forward start_args -> sessions.start"]
+    end
+
+    subgraph TX["Birth & Resume Transactions (scripts/engine/state/sessions.py + F1)"]
+        S_START["sessions.start (rejects row in core_row; Rule 7 requires F1 on Claude/manager_fork)<br/>inserts 43 core cols, then calls bound X1(phase='record', mode='start', start_args)"]
+        S_NEXT["sessions.next_generation (Claude/Neon resume)<br/>calls X1(phase='gate'|'record', mode='resume', start_args)"]
+        F1_BUG["F1 fillers.py::_record_f1_session_columns (BEFORE DEFECTS)<br/>1) if engine == 'claude': drops row on opencode & antigravity<br/>2) no mode=='start' guard on row (latent Claude resume overwrite)<br/>3) _check_claude_gate: args['row'] shadows existing['row'] on resume<br/>4) x1_hook(phase='gate') validates context_target only, not row"]
+    end
+
+    subgraph CONS["Current Room & Consumers (Before)"]
+        ROOM["Room._project_session_core -> Room.session / open_sessions / sessions<br/>projects all 49 non-secret cols INCLUDING row"]
+        OPT["oc_optimizer (cmd_start / cmd_resume / program_status) & optimizer/store.py<br/>require sessions.row == ANALYST.{wallclock,tower,veto}<br/>-> non-Claude null rows fail warm resume (wrong_row) & clock done/release"]
+        CLI_INFO["oc_seat.cmd_info (omits row & label)<br/>oc_room / oc_telemetry / background_seat_policy (read Room row)"]
+    end
+
+    P_FWD --> SE
+    P_DROP -. "row lost before X1" .-> SE
+    P_NULL -. "row=None" .-> SE
+    SE --> HOST --> S_START
+    SE --> S_START
+    S_START --> F1_BUG --> ROOM
+    S_NEXT --> F1_BUG
+    ROOM --> OPT & CLI_INFO
+```

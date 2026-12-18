@@ -321,6 +321,12 @@ def _check_claude_gate(
         )
 
 
+# @beacon[
+#   id=engine-login@_record_f1_session_columns,
+#   slice_labels=opc-data-map,opc-program-core,opc-claude-seats,
+#   kind=ast,
+#   comment=Writes F1's 5 additive sessions columns inside the enclosing state tx: records context_target at mode=='start' across all 3 engines, while currently nesting row inside if engine == 'claude': with no mode=='start' guard (dropping OpenCode/Neon row at birth and leaving a Claude resume overwrite seam) beside login/login_dir/login_scope.,
+# ]
 def _record_f1_session_columns(
     tx: Any,
     *,
@@ -364,7 +370,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; X3 one-input claim gate for held subscription-room rows; X4 unconditional initialize account.email + stored_login_organization_uuid check and send hold; X13 exact-spool-offset claude-refusal notice with native rate_limit_info to role:inbox; X15 resolve_not_known hold for held subscription-room rows).,
+#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; x1_hook currently gate-validates context_target only, lets args['row'] shadow existing['row'] on Claude resume in _check_claude_gate, and delegates phase='record' to _record_f1_session_columns where row is Claude-only without a mode=='start' guard; X3 one-input claim gate for held subscription-room rows; X4 unconditional initialize account.email + stored_login_organization_uuid check and send hold; X13 exact-spool-offset claude-refusal notice with native rate_limit_info to role:inbox; X15 resolve_not_known hold for held subscription-room rows).,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including X13 notices keyed by real spool offsets with rate-limit details."""

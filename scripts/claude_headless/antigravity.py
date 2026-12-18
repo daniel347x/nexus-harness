@@ -2287,7 +2287,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Launch Neon generation 1 with canonical model/effort, private root prompt and workspace-only hooks; check neon_gate and forward caller_check/require_seat into sessions.start in one transaction, preserving exclusive kernel-attested job starts, transient-scope spawn, pre-exec versus post-spawn failed-start handling, synchronous ACP setup and cleanup.,
+    #   comment=Launch Neon generation 1 with canonical model/effort, private root prompt and workspace-only hooks; check neon_gate and forward caller_check, require_seat and start_args (incl. row, currently dropped by F1's Claude-only branch) into sessions.start in one transaction, preserving exclusive kernel-attested job starts, transient-scope spawn, pre-exec versus post-spawn failed-start handling, synchronous ACP setup and cleanup.,
     # ]
     async def launch(
         self,
@@ -2586,7 +2586,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.fork,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt (and base prompt_source only when keeping base prompt bytes; zero xhigh default), passes native_source=base['engine_session_id'] to sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
+    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt (and base prompt_source only when keeping base prompt bytes; zero xhigh default), forwards launch_kwargs incl. start_args (row currently dropped by F1's Claude-only branch) and native_source=base['engine_session_id'] through launch() into sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
     # ]
     async def fork(
         self,

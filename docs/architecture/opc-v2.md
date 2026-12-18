@@ -47,3 +47,20 @@ flowchart TB
 | `opc-v2-programs` | `transcription-pane/static/{m,sessions}.js` → `manager-v2/static/v2-programs-pane.js` | Desktop `#v2-programs-host` and phone `#m-programs-host` program cards and session trees read live from `/api/v2/programs`. |
 | `opc-v2-conversation` | `transcription-pane/static/{m,sessions,tool-inspector}.js` → `manager-v2/static/v2-conversation-core.js` | Live conversation turns and `showV2Tool` inspector over `/api/v2/sessions/<sid>` and pure decoders. |
 | `opc-v2-rounds` | `transcription-pane/static/{m,sessions,tag-filter}.js` → `manager-v2/static/v2-rounds-pane.js` | Unified rounds and starred items read live from `/api/v2/rounds` and `marks_bridge.py`. |
+
+## 3. Current Programs-pane session role/row projection (Before, `b4b8514e2`)
+
+`Room.open_sessions()` already returns `sessions.row` on every session, but the App's V2 projector and Programs pane currently drop `row` and display only `sessions.role` beside the existing name/label controls.
+
+```mermaid
+flowchart LR
+    ROOM["Room.open_sessions() / Room.session()<br/>projects 49 non-secret cols<br/>incl. role, row, label, seat"]
+    MARKS["marks_bridge.read_global_marks()<br/>mark_marks kind='name', starred, pinned, tags"]
+    META["manager-v2/reader.py::session_meta() (lines 201-246)<br/>projects role, seat, label/title, marks.name, display_name<br/>BEFORE GAP: omits row"]
+    PROG["manager-v2/reader.py::programs_payload() (lines 965-1038)<br/>builds programs[].sessions[], seat_cards[] ([:3]), recent[]<br/>all projected via session_meta()"]
+    UI["manager-v2/static/v2-programs-pane.js (Before)<br/>buildSessionRow (:975): [sess.role, sess.state, ...]<br/>inline seat_cards (:1313): [seat.role || seat.kind, ...]<br/>hover seat_cards (:589): [seat.role, seat.state, ...]<br/>(preserves displayName & renameBtn; no row displayed)"]
+
+    ROOM --> META
+    MARKS --> META
+    META --> PROG --> UI
+```

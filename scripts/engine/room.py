@@ -411,6 +411,12 @@ def _is_paused(paused_until: Any, now: float) -> bool:
     return moment.timestamp() > now
 
 
+# @beacon[
+#   id=engine-room@_project_session_core,
+#   slice_labels=opc-room-api,opc-data-map,
+#   kind=ast,
+#   comment=Project all 49 non-secret sessions columns (42 core incl. role/label/cwd/effort + 7 locked F1/F3 cols incl. row and context_target; excluding binding_sha256) for Room.session, open_sessions, sessions, and sessions_by_parent.,
+# ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
     """Project all 49 non-secret columns of `sessions` (42 core incl. D-3 cwd/effort + 7 locked F1/F3; never `binding_sha256`)."""
     return {
