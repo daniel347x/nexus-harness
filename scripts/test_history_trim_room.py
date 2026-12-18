@@ -1190,3 +1190,116 @@ def test_resolve_claude_rowed_paths_fences_carried_lookup_to_null_boot_id(tmp_pa
         assert exc_missing.value.reason == 'transcript_path_not_recorded'
     finally:
         con.close()
+
+
+def test_format_plan_notice_body_inline_bounded_single_line_and_footer():
+    """Item 1C (R4): <= 25 held rows use single-line whitespace-collapsed UTF-8 bounded inline
+    display (< 4,096 bytes) with --list footer while keeping the complete planned list intact."""
+    planned = [
+        (f'cc-{_uuid(100 + i)}', f'[ap:PRG{i:03d}]' if i % 2 == 0 else None, 'claude', i + 1)
+        for i in range(30)
+    ]
+
+    # 1. Zero held rows -> complete planned list, no held section, no --list footer.
+    no_held_body = H._format_plan_notice_body(planned, [], actor='job:oc-history-sweep')
+    assert f'Planned for purge on next sweep ({len(planned)}):' in no_held_body
+    for target, _, _, _ in planned:
+        assert f'- {target} |' in no_held_body
+    assert 'Held active purges' not in no_held_body
+    assert 'Full held list:' not in no_held_body
+
+    # 2. Exact boundary 25 held rows with 10 KiB multiline HTTP bodies, Unicode line separators,
+    #    4-byte UTF-8 emojis across byte-clip boundaries, and missing/blank tokens -> 'unknown'.
+    multiline_10k = (
+        'opencode_delete_http_500:ses_1:<html>\n<body>\r\n\tline2\u2028line3\u2029line4\x85'
+        + ('🔥' * 3000)
+    )
+    held_25 = [
+        ('ses_http_1', 'opencode', multiline_10k),
+        ('🔥' * 25, '🔥' * 10, '🔥' * 35),
+        ('   \n\t  ', None, '  \r\n  '),
+    ] + [
+        (f'agy-{_uuid(200 + i)}-' + ('x' * 30), 'antigravity', f'sibling_held:agy-{i:04d}:' + ('R' * 500))
+        for i in range(22)
+    ]
+    assert len(held_25) == 25
+
+    body = H._format_plan_notice_body(planned, held_25, actor='job:oc-history-sweep')
+    # Complete planned list stays unclipped.
+    for target, _, _, _ in planned:
+        assert f'- {target} |' in body
+
+    held_marker = '\nHeld active purges (25):\n'
+    assert held_marker in body
+    held_section = body[body.index(held_marker):]
+    held_bytes = held_section.encode('utf-8')
+    assert len(held_bytes) < 4096
+    held_lines = [line for line in held_section.split('\n') if line]
+    assert len(held_lines) == 27  # header + 25 inline rows + footer
+    assert held_lines[-1] == 'Full held list: oc.sh history purge --list'
+    for row_line in held_lines[1:-1]:
+        assert row_line.startswith('- ')
+        assert '\r' not in row_line
+        assert '\u2028' not in row_line
+        assert '\u2029' not in row_line
+        assert '\x85' not in row_line
+        assert len(row_line.encode('utf-8')) <= 152
+    assert 'opencode_delete_http_500:ses_1:<html> <body> line2 line3 line4' in held_lines[1]
+    assert held_lines[1].endswith('...')
+    assert held_lines[2].count('...') == 3  # target, engine, and reason all cleanly UTF-8 clipped
+    assert held_lines[3] == '- unknown (unknown): unknown'
+
+
+def test_format_plan_notice_body_grouped_over_25_bounded_and_overflow():
+    """Item 1C (R4): > 25 held rows group by normalized, UTF-8-bounded (engine, reason_code),
+    collapse per-ID reasons and long multiline uncolonized prefixes into <= 25 groups + 1 overflow
+    line (< 4,096 bytes) + --list footer while keeping the complete planned list intact."""
+    planned = [('cc-' + _uuid(500), '[ap:PROG99]', 'claude', 1)]
+
+    # 2,500 distinct per-ID reasons + 40 distinct 500-char multiline uncolonized reasons (43 groups total).
+    held_many = []
+    for i in range(1500):
+        held_many.append((f'agy-{i:04d}', 'antigravity', f'sibling_held:agy-{i:04d}:not_closed'))
+    for i in range(500):
+        held_many.append((f'cc-{i:04d}', 'claude', f'active_purge_use:use-{i:04d}'))
+    for i in range(500):
+        held_many.append((f'agy-m-{i:04d}', 'antigravity', f'purge_engine_session_id_mismatch:agy-m-{i:04d}:a!=b'))
+    for i in range(40):
+        uncolonized = f'uncolonized_reason_{i:02d}\nline2\r\n\u2028' + ('🔥' * 150)
+        held_many.append((f'ses_u_{i:02d}', 'opencode', uncolonized))
+    assert len(held_many) == 2540
+
+    body = H._format_plan_notice_body(planned, held_many, actor='job:oc-history-sweep')
+    assert f'- cc-{_uuid(500)} | program=[ap:PROG99] | engine=claude | plan_count=1' in body
+
+    held_marker = '\nHeld active purges (2540):\n'
+    assert held_marker in body
+    held_section = body[body.index(held_marker):]
+    assert len(held_section.encode('utf-8')) < 4096
+    held_lines = [line for line in held_section.split('\n') if line]
+    assert len(held_lines) == 28  # header + 25 groups + 1 overflow + footer
+    assert held_lines[1] == '- antigravity | sibling_held: 1500'
+    assert held_lines[2] == '- antigravity | purge_engine_session_id_mismatch: 500'
+    assert held_lines[3] == '- claude | active_purge_use: 500'
+    assert held_lines[26] == '- ... and 18 more (engine, reason) group(s) covering 18 held purge(s)'
+    assert held_lines[27] == 'Full held list: oc.sh history purge --list'
+    for line in held_lines[1:-1]:
+        assert '\r' not in line and '\u2028' not in line and '\u2029' not in line and '\x85' not in line
+    # Every long uncolonized group line is clipped cleanly to <= 64 UTF-8 bytes for code.
+    for line in held_lines[4:26]:
+        assert line.startswith('- opencode | uncolonized_reason_')
+        assert line.endswith('...: 1')
+
+    # 26 held rows collapsing into 2 groups -> grouped format, zero overflow line, footer present.
+    held_26 = [(f'agy-{i:02d}', 'antigravity', 'transcript_path_not_recorded') for i in range(20)] + [
+        (f'cc-{i:02d}', 'claude', f'marked:keep:{i}') for i in range(6)
+    ]
+    body_26 = H._format_plan_notice_body(planned, held_26, actor='job:oc-history-sweep')
+    sec_26 = body_26[body_26.index('\nHeld active purges (26):\n'):]
+    lines_26 = [line for line in sec_26.split('\n') if line]
+    assert lines_26 == [
+        'Held active purges (26):',
+        '- antigravity | transcript_path_not_recorded: 20',
+        '- claude | marked: 6',
+        'Full held list: oc.sh history purge --list',
+    ]

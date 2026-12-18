@@ -3326,11 +3326,31 @@ def _page_active_rowed_purges(room, *, tx=None):
     return items
 
 
+HELD_INLINE_LIMIT = 25
+HELD_SUMMARY_GROUP_LIMIT = 25
+HELD_TARGET_MAX_BYTES = 48
+HELD_ENGINE_MAX_BYTES = 16
+HELD_REASON_MAX_BYTES = 80
+HELD_CODE_MAX_BYTES = 64
+
+
+def _clean_notice_token(value, max_bytes):
+    """Collapse all Unicode whitespace to single ASCII spaces and clip safely by UTF-8 bytes."""
+    text = ' '.join(str(value or '').split())
+    if not text:
+        return 'unknown'
+    encoded = text.encode('utf-8')
+    if len(encoded) <= max_bytes:
+        return text
+    clipped = encoded[:max(0, max_bytes - 3)].decode('utf-8', errors='ignore').rstrip()
+    return clipped + '...'
+
+
 # @beacon[
 #   id=history-trim@_format_plan_notice_body,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Format the purge-plan: Mail notice body for sweep_purges Step 3; currently lists every planned row and every held row inline without bounding.,
+#   comment=Format the purge-plan: Mail notice body for sweep_purges Step 3: lists all planned rows completely while bounding the held section under 4 KiB via single-line whitespace-collapsed UTF-8 caps (<=25 inline rows or >25 top-25 grouped by committed engine and canonical reason prefix plus overflow) and always appending the --list footer when held rows exist.,
 # ]
 def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-history-sweep'):
     lines = [f'History sweep purge plan ({actor}):', '']
@@ -3341,8 +3361,30 @@ def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-his
     if held_entries:
         lines.append('')
         lines.append(f'Held active purges ({len(held_entries)}):')
-        for target, reason in held_entries:
-            lines.append(f'- {target}: {reason}')
+        if len(held_entries) <= HELD_INLINE_LIMIT:
+            for target, engine, reason in held_entries:
+                t_disp = _clean_notice_token(target, HELD_TARGET_MAX_BYTES)
+                e_disp = _clean_notice_token(engine, HELD_ENGINE_MAX_BYTES)
+                r_disp = _clean_notice_token(reason, HELD_REASON_MAX_BYTES)
+                lines.append(f'- {t_disp} ({e_disp}): {r_disp}')
+        else:
+            grouped = {}
+            for _, engine, reason in held_entries:
+                e_disp = _clean_notice_token(engine, HELD_ENGINE_MAX_BYTES)
+                code_disp = _clean_notice_token(str(reason or '').partition(':')[0], HELD_CODE_MAX_BYTES)
+                key = (e_disp, code_disp)
+                grouped[key] = grouped.get(key, 0) + 1
+            ranked = sorted(grouped.items(), key=lambda item: (-item[1], item[0][0], item[0][1]))
+            for (e_disp, code_disp), count in ranked[:HELD_SUMMARY_GROUP_LIMIT]:
+                lines.append(f'- {e_disp} | {code_disp}: {count}')
+            overflow = ranked[HELD_SUMMARY_GROUP_LIMIT:]
+            if overflow:
+                rem_rows = sum(count for _, count in overflow)
+                lines.append(
+                    f'- ... and {len(overflow)} more (engine, reason) group(s) '
+                    f'covering {rem_rows} held purge(s)'
+                )
+        lines.append('Full held list: oc.sh history purge --list')
     return '\n'.join(lines)
 
 
@@ -3350,7 +3392,7 @@ def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-his
 #   id=history-trim@sweep_purges,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor), (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
+#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor), (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows, tracks committed purges.engine for bounded notice display while preserving unclipped result['held'] tuples and stored purges.why, and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
 # ]
 def sweep_purges(
     *,
@@ -3550,6 +3592,7 @@ def sweep_purges(
         fresh_active = _page_active_rowed_purges(reading)
         candidates = []
         held_map = {}
+        held_engine = {}
         for row in fresh_active:
             target = row['target']
             state = row['state']
@@ -3561,18 +3604,24 @@ def sweep_purges(
                         sess_esid = facts.get('engine_session_id') if isinstance(facts, dict) else None
                         if existing_esid is not None and existing_esid != sess_esid:
                             held_map[target] = f'purge_engine_session_id_mismatch:{target}:{existing_esid}!={sess_esid}'
+                            held_engine[target] = row['engine']
                             continue
                     candidates.append(target)
                 else:
                     held_map[target] = hold_reason
+                    held_engine[target] = row['engine']
             elif target in w_this_run:
                 held_map[target] = row.get('why') or 'withdrawn_this_run'
+                held_engine[target] = row['engine']
             elif state == 'plan_returned':
                 held_map[target] = row.get('why') or 'plan_returned'
+                held_engine[target] = row['engine']
             elif state == 'planned':
                 held_map[target] = notice_waiting_map.get(target, 'plan_notice_not_yet_delivered')
+                held_engine[target] = row['engine']
             elif state == 'deleting':
                 held_map[target] = row.get('why') or 'deleting_incomplete'
+                held_engine[target] = row['engine']
 
         candidates.sort()
         if candidates:
@@ -3592,12 +3641,14 @@ def sweep_purges(
                     hold_reason, facts = _eval_planning_predicate(reading, target, tx=tx)
                     if hold_reason is not None:
                         held_map[target] = hold_reason
+                        held_engine[target] = prow['engine']
                         continue
                     sess_esid = facts.get('engine_session_id') if isinstance(facts, dict) else None
                     if prow['engine'] == 'antigravity':
                         existing_esid = prow.get('engine_session_id')
                         if existing_esid is not None and existing_esid != sess_esid:
                             held_map[target] = f'purge_engine_session_id_mismatch:{target}:{existing_esid}!={sess_esid}'
+                            held_engine[target] = prow['engine']
                             continue
                     scope = facts.get('program_scope') if isinstance(facts, dict) else None
                     prog = scope[1] if (isinstance(scope, (tuple, list)) and len(scope) == 2 and scope[0] == 'program') else None
@@ -3607,7 +3658,7 @@ def sweep_purges(
                     committed.sort(key=lambda item: item[0])
                     notice_key = _plan_notice_key([(t, pc) for t, pc, _, _, _, _ in committed])
                     planned_entries = [(t, prog, eng, pc + 1) for t, pc, prog, eng, _, _ in committed]
-                    held_sorted = sorted(held_map.items())
+                    held_entries = [(t, held_engine.get(t, 'unknown'), held_map[t]) for t in sorted(held_map)]
                     for t, pc, _, eng, prow_snap, sess_esid in committed:
                         _sync_neon_purge_native_id(tx, prow_snap, eng, sess_esid)
                         tx.execute(
@@ -3616,7 +3667,7 @@ def sweep_purges(
                             "WHERE target=? AND state IN ('pending', 'withdrawn')",
                             (now_iso, notice_key, t),
                         )
-                    body = _format_plan_notice_body(planned_entries, held_sorted, actor=caller_id)
+                    body = _format_plan_notice_body(planned_entries, held_entries, actor=caller_id)
                     if caller_id == 'job:oc-history-sweep':
                         mail.send(
                             kind='notice',
