@@ -1658,7 +1658,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Launch Claude generation 1 with canonical model/effort/cwd and host-owned F1 preflight outside launch_lock and SQLite; forward caller_check and require_seat into the atomic sessions.start transaction, preserving exclusive kernel-attested job starts, sealed writers, root birth snapshots, exact admitted account, FIFO spawn, failed-start distinction and host-owned initialization.,
+    #   comment=Launch Claude generation 1 with canonical model/effort/cwd and host-owned F1 preflight outside launch_lock and SQLite; forward caller_check, require_seat and start_args (incl. row and context_target) into the atomic sessions.start transaction, preserving exclusive kernel-attested job starts, sealed writers, root birth snapshots, exact admitted account, FIFO spawn, failed-start distinction and host-owned initialization.,
     # ]
     async def launch(
         self,
@@ -2134,7 +2134,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=Fork Claude from Room.session and the verified root birth snapshot, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
+    #   comment=Fork Claude from Room.session and the verified root birth snapshot, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat, start_args (incl. row and context_target) and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
     # ]
     async def fork(
         self,

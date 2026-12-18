@@ -1637,7 +1637,7 @@ plane = "managed"
 table = "sessions"
 column = "row"
 owner_script = "F1 X1(phase='record')"
-moment = "at Claude session start or resume inside sessions.start or next_generation state transaction (nullable, zero SQL default)"
+moment = "once at session birth inside sessions.start state transaction from launch --row across all engines (nullable, immutable, zero SQL default)"
 
 [[fields]]
 block = "engine.state.sessions"

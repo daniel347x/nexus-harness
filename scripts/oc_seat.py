@@ -1410,7 +1410,7 @@ def _walk_choose_seat_and_start(
 #   id=oc-seat@_start_engine_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Create one session through its engine start owner; native launch and fork RPCs carry the I-3 identity-only caller check and required seat, mutually exclusive with attested job starts.,
+#   comment=Create one session through its engine start owner; forwards explicit row and context_target in start_args (OpenCode sessions.start) and wire_start_args (Claude/Neon host launch/fork IPC); native RPCs carry the I-3 identity-only caller check and required seat, mutually exclusive with attested job starts.,
 # ]
 def _start_engine_session(
     *,
@@ -3231,6 +3231,12 @@ def launch_manager_sub_session(
 
 # ------------------------------------------------------------------------------------ LOCKED R22 self-forks
 
+# @beacon[
+#   id=oc-seat@_run_opencode_self_fork,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
+# ]
 def _run_opencode_self_fork(
     *,
     store: Store,
@@ -3245,6 +3251,7 @@ def _run_opencode_self_fork(
     env: Mapping[str, Any] | None,
     config_path: Path | None,
     catalog: Mapping[str, Any] | None,
+    row: str | None = None,
     ring_to: str | None = None,
     provider_data_path: Path | str | None = None,
     openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
@@ -3281,6 +3288,7 @@ def _run_opencode_self_fork(
     start_key = f"self-fork:{caller_id}:{before_id}:{uuid.uuid4().hex[:8]}"
     start_args: dict[str, Any] = {
         "role": fork_role,
+        "row": row,
         "parent": caller_id,
         "program": program,
         "caller": caller_id,
@@ -3555,6 +3563,12 @@ def _run_opencode_self_fork(
     return out
 
 
+# @beacon[
+#   id=oc-seat@_start_self_fork,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=Unified Manager/Conductor self-fork across Claude, Neon, and OpenCode: accepts explicit row (staying None when omitted) and forwards it to both OpenCode _run_opencode_self_fork and Claude/Neon dispatch_two_tx.,
+# ]
 def _start_self_fork(
     *,
     fork_role: str,
@@ -3650,6 +3664,7 @@ def _start_self_fork(
                 env=env,
                 config_path=config_path,
                 catalog=eff_catalog,
+                row=row,
                 ring_to=ring_to,
                 provider_data_path=provider_data_path,
                 openrouter_preflight_reader=openrouter_preflight_reader,
@@ -3775,7 +3790,7 @@ def start_manager_fork(
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Conductor self-fork (role=conductor_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
+#   comment=Conductor self-fork (role=conductor_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool, explicit row (or None when omitted), and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
 # ]
 def start_conductor_self_fork(
     *,
@@ -3785,6 +3800,7 @@ def start_conductor_self_fork(
     override_context: bool = False,
     variant: str | None = None,
     cwd: str | None = None,
+    row: str | None = None,
     no_wait: bool = False,
     no_auto_resume: bool = False,
     environ: Mapping[str, Any] | None = None,
@@ -3805,6 +3821,7 @@ def start_conductor_self_fork(
         override_context=override_context,
         variant=variant,
         cwd=cwd,
+        row=row,
         no_wait=no_wait,
         no_auto_resume=no_auto_resume,
         env=environ,
@@ -3970,7 +3987,7 @@ def cmd_create(
 #   id=oc-seat@cmd_fork_self,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=CLI entry for Conductor fork --self: delegates to start_conductor_self_fork under LOCKED R9 (--override-context) and R22 (--before <messageID> on OpenCode).,
+#   comment=CLI entry for Conductor fork --self: delegates to start_conductor_self_fork under LOCKED R9 (--override-context) and R22 (--before <messageID> on OpenCode), forwarding explicit --row (or None when omitted).,
 # ]
 def cmd_fork_self(
     a: argparse.Namespace,
@@ -3991,6 +4008,7 @@ def cmd_fork_self(
         override_context=bool(getattr(a, "override_context", False)),
         variant=getattr(a, "variant", None),
         cwd=getattr(a, "cwd", None),
+        row=getattr(a, "row", None),
         no_wait=bool(getattr(a, "no_wait", False)),
         no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
         environ=env,
@@ -5151,7 +5169,7 @@ def cmd_state(
 #   id=oc-seat@cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project declared Room.session(S) fields for exact PK S (refusing no_session_row with zero prefix resolution) plus optional --tail N live engine display output stored nowhere.,
+#   comment=Project declared Room.session(S) fields including row beside role (or None when omitted) for exact PK S (refusing no_session_row with zero prefix resolution) plus optional --tail N live engine display output stored nowhere.,
 # ]
 def cmd_info(
     a: argparse.Namespace,
@@ -5169,6 +5187,7 @@ def cmd_info(
             "id": sess["id"],
             "engine": sess["engine"],
             "role": sess["role"],
+            "row": sess.get("row"),
             "program": sess.get("program"),
             "socket": sess.get("socket"),
             "parent": sess.get("parent"),

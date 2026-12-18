@@ -837,3 +837,169 @@ def test_opencode_rev_detects_token_partial_and_tool_preview_changes(monkeypatch
 
     same3 = poll(rev3)
     assert same3["changed"] is False and same3["turns"] == [] and same3["rev"] == rev3
+
+
+def test_programs_and_session_meta_carry_production_born_row_and_null_preserving_names_and_marks(tmp_path):
+    """Stage 2: real sessions.start + F1 X1 births flow verbatim row & None through session_meta and /api/v2/programs preserving marks/names."""
+    import hashlib
+    from engine.alloc import schema as alloc_schema
+    from engine.login import schema as login_schema
+    from engine.neon_gate import schema as neon_gate_schema, set_gate as set_neon_gate
+    from engine.operations import schema as operations_schema
+    from engine.state import sessions as state_sessions, start_write_modules
+    from engine.store import Store
+    from engine.supervision import schema as supervision_schema
+
+    _ensure_store(cards=True, marks=True)
+    with Store.open(_engine_path(), create=True) as store:
+        login_schema.ensure(store)
+        alloc_schema.ensure(store)
+        neon_gate_schema.ensure(store)
+        operations_schema.ensure(store)
+        supervision_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, title, lifecycle, excluded_families) "
+                "VALUES ('[ap:ROW123]', 'Row Program', 'open', '[]')"
+            )
+        # Birth every target session strictly via sessions.start + production F1 X1 (zero SQL seeding of sessions.row).
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row={
+                    "id": "ses_row_mgr_01",
+                    "engine": "opencode",
+                    "program": None,
+                    "program_kind": "freestanding",
+                    "role": "manager",
+                    "seat": "role:primary",
+                    "holds_seat": 0,
+                    "covered_seq": 0,
+                    "close_on_done": 0,
+                },
+                now=1_800_000_005.0,
+            )
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'ses_row_mgr_01'")
+        oc_caller = {"caller": "ses_row_mgr_01", "env": {"OPENCODE_SESSION_ID": "ses_row_mgr_01"}}
+        set_neon_gate(store, state="open", expected_version=0, caller="ses_row_mgr_01", env=oc_caller["env"])
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row={
+                    "id": "ses_row_impl_01",
+                    "engine": "opencode",
+                    "program": "[ap:ROW123]",
+                    "program_kind": "program",
+                    "role": "worker",
+                    "label": "impl-lbl",
+                    "holds_seat": 0,
+                    "covered_seq": 0,
+                    "close_on_done": 1,
+                },
+                caller_check=oc_caller,
+                start_args={"row": "IMPL.primary"},
+                now=1_800_000_010.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row={
+                    "id": "agy-row-audit-01",
+                    "engine": "antigravity",
+                    "program": "[ap:ROW123]",
+                    "program_kind": "program",
+                    "role": "worker",
+                    "generation": 1,
+                    "boot_id": "boot-v2",
+                    "binding_sha256": hashlib.sha256(b"agy-row-audit-01").hexdigest(),
+                    "run_dir": str(tmp_path / "run-audit"),
+                    "cwd": str(tmp_path),
+                    "effort": "xhigh",
+                    "holds_seat": 0,
+                    "covered_seq": 0,
+                    "close_on_done": 1,
+                },
+                start_args={"row": "AUDIT.findings"},
+                now=1_800_000_020.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row={
+                    "id": "ses_row_cond_01",
+                    "engine": "opencode",
+                    "program": "[ap:ROW123]",
+                    "program_kind": "program",
+                    "role": "conductor",
+                    "holds_seat": 0,
+                    "covered_seq": 0,
+                    "close_on_done": 0,
+                },
+                caller_check=oc_caller,
+                start_args={},
+                now=1_800_000_030.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row={
+                    "id": "ses_row_recent_01",
+                    "engine": "opencode",
+                    "program": None,
+                    "program_kind": "freestanding",
+                    "role": "helper",
+                    "holds_seat": 0,
+                    "covered_seq": 0,
+                    "close_on_done": 1,
+                },
+                caller_check=oc_caller,
+                start_args={"row": "HELPER.legwork"},
+                now=1_800_000_040.0,
+            )
+
+    mark_store = marks_bridge._open_mark_store(marks_bridge.USE_DEFAULT_ENGINE_DB)
+    try:
+        mark_store.set_mark("session:ses_row_impl_01", "name", value="Named Implementer")
+        mark_store.set_mark("session:ses_row_impl_01", "star")
+    finally:
+        mark_store.close()
+
+    # 1. /api/v2/programs carries populated row and None across sessions[], seat_cards[], and recent[] while preserving marks/names/label.
+    handler = FakeHandler()
+    assert v2server.dispatch(handler, "/api/v2/programs", "") is True
+    _kind, code, payload = handler.answer
+    assert code == 200
+    entry = payload["programs"][0]
+    assert entry["handle"] == "[ap:ROW123]"
+
+    by_id = {s["id"]: s for s in entry["sessions"]}
+    assert by_id["ses_row_impl_01"]["role"] == "worker"
+    assert by_id["ses_row_impl_01"]["row"] == "IMPL.primary"
+    assert by_id["ses_row_impl_01"]["label"] == "impl-lbl"
+    assert by_id["ses_row_impl_01"]["title"] == "impl-lbl"
+    assert by_id["ses_row_impl_01"]["marks"]["name"] == "Named Implementer"
+    assert by_id["ses_row_impl_01"]["marks"]["starred"] is True
+    assert by_id["ses_row_impl_01"]["display_name"] == "Named Implementer"
+
+    assert by_id["agy-row-audit-01"]["role"] == "worker"
+    assert by_id["agy-row-audit-01"]["row"] == "AUDIT.findings"
+    assert by_id["agy-row-audit-01"]["display_name"] == "agy-row-audit-01"
+
+    assert by_id["ses_row_cond_01"]["role"] == "conductor"
+    assert by_id["ses_row_cond_01"]["row"] is None
+    assert by_id["ses_row_cond_01"]["display_name"] == "ses_row_cond_01"
+
+    cards_by_id = {s["id"]: s for s in entry["seat_cards"]}
+    assert cards_by_id["ses_row_impl_01"]["row"] == "IMPL.primary"
+    assert cards_by_id["agy-row-audit-01"]["row"] == "AUDIT.findings"
+    assert cards_by_id["ses_row_cond_01"]["row"] is None
+    assert [s["row"] for s in payload["seat_cards"]["[ap:ROW123]"]] == [s["row"] for s in entry["seat_cards"]]
+
+    recent_by_id = {s["id"]: s for s in payload["recent"]}
+    assert recent_by_id["ses_row_recent_01"]["role"] == "helper"
+    assert recent_by_id["ses_row_recent_01"]["row"] == "HELPER.legwork"
+
+    # 2. /api/v2/sessions/<sid> also carries session_meta row and honest None.
+    for sid, expected_row in (("ses_row_impl_01", "IMPL.primary"), ("ses_row_cond_01", None)):
+        sh = FakeHandler()
+        assert v2server.dispatch(sh, f"/api/v2/sessions/{sid}", "") is True
+        _sk, scode, sbody = sh.answer
+        assert scode == 200
+        assert sbody["session"]["row"] == expected_row

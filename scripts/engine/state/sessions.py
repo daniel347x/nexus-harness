@@ -575,7 +575,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols in core_row): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
+#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols incl. row in core_row and forwards start_args to bound X1 gate/record hooks across all 3 engines): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 via Rule 7 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
 # ]
 def start(
     tx: Any,
@@ -2074,7 +2074,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}.,
+#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core or F1, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}.,
 # ]
 def next_generation(
     tx: Any,

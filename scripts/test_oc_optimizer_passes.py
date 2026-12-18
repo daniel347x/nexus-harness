@@ -613,3 +613,160 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
     assert len(m1s) == 1
     assert m1s[0]["sender"] == O.ONCE_OVER_JOB
     assert m1s[0]["record"] == SOCK_AP
+
+
+def test_production_birth_opencode_and_neon_optimizer_rows_satisfy_status_resume_and_done(
+    store: Store, start_seams, tmp_path: Path, monkeypatch, capsys
+):
+    """Stage 2: real production-born OpenCode & Neon optimizer seats (zero SQL row seeding) satisfy status/resume/done while null rows refuse."""
+    import hashlib
+    import oc_backend
+    import oc_client
+    import oc_seat
+    from engine import state as state_pkg
+    from engine.neon_gate import set_gate as set_neon_gate
+    from engine.state import StateRefused, sessions as state_sessions
+
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr11111111111"}
+    room = Room.over(store)
+    set_neon_gate(store, state="open", expected_version=0, caller="ses_mgr11111111111", env=mgr_env, now=NOW - 10.0)
+
+    # Fresh open program with zero pre-seeded optimizer sessions so status/resume/done see ONLY real production births.
+    p_prod = "[ap:OPTPRD]"
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO programs (id, kind, title, lifecycle, notes_ap, skyview, brief, project_map, excluded_families)
+               VALUES (?, 'full', '[ap:OPTPRD] PROGRAM · ProdBirth', 'open', '[ap:NOTEPR]', '[ap:SKYPR1]', '[ap:BRFPR1]', '[ap:MAPPR1]', '[]')""",
+            (p_prod,),
+        )
+        _seed_session(tx, "ses_lead_prod1111", program=p_prod, role="conductor", seat=f"program:{p_prod}", holds_seat=1)
+
+    prod_lead_env = {"OPENCODE_SESSION_ID": "ses_lead_prod1111"}
+    catalog = oc_seat.load_provider_catalog()
+    run_dir = tmp_path / "neon-runs"
+    cwd = tmp_path / "neon-cwd"
+    run_dir.mkdir()
+    cwd.mkdir()
+
+    # Minimal HostConnection test double that invokes real state_sessions.start + production F1 X1 (zero SQL row seeding).
+    class _NeonStartHost:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def call(self, method: str, **params: Any) -> dict[str, Any]:
+            assert method == "antigravity" and params.get("operation") == "launch"
+            self._n += 1
+            sid = f"agy-11111111-1111-1111-1111-11111111111{self._n}"
+            core_row = {
+                "id": sid,
+                "engine": "antigravity",
+                "program": params.get("program"),
+                "program_kind": "program",
+                "socket": params.get("socket_handle"),
+                "parent": params.get("parent"),
+                "role": params.get("role") or "worker",
+                "requested_model": params.get("model"),
+                "generation": 1,
+                "boot_id": "boot-opt",
+                "binding_sha256": hashlib.sha256(f"bind-{sid}".encode()).hexdigest(),
+                "run_dir": str(run_dir),
+                "cwd": str(params.get("cwd") or cwd),
+                "effort": params.get("effort") or "xhigh",
+                "close_on_done": params.get("close_on_done", 1),
+            }
+            with store.write(state_pkg.start_write_modules()) as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=core_row,
+                    caller_check=params.get("caller_check"),
+                    start_args=params.get("start_args"),
+                    catalog=catalog,
+                    now=NOW - 5.0 + self._n,
+                )
+            return {"session": sid}
+
+    neon_host = _NeonStartHost()
+    oc_ids = iter(["ses_prodocclock01", "ses_prodoctower01", "ses_prodocveto01", "ses_prodocnull01"])
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": next(oc_ids)}))
+
+    def birth_oc(row_val: str | None, key: str) -> str:
+        res = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program=p_prod,
+            socket=f"[ap:SK{key[-4:].upper()}]", body=f"work {key}", m1_key=key,
+            requested_model="openai/gpt-6.1-sol", row=row_val,
+            no_wait=True, env=prod_lead_env, catalog=catalog,
+        )
+        return res["session"]
+
+    def birth_neon(row_val: str | None, key: str) -> str:
+        res = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="antigravity", role="worker", program=p_prod,
+            socket=f"[ap:SN{key[-4:].upper()}]", body=f"work {key}", m1_key=key,
+            model="antigravity/gemini-4-neon", requested_model="antigravity/gemini-4-neon",
+            variant="xhigh", cwd=str(cwd), row=row_val,
+            no_wait=True, env=prod_lead_env, catalog=catalog, host=neon_host,
+        )
+        return res["session"]
+
+    oc_clock = birth_oc(O.ROW, "prod:oc:clk1")
+    oc_tower = birth_oc(O.TOWER_ROW, "prod:oc:twr1")
+    oc_veto = birth_oc(O.VETO_ROW, "prod:oc:vto1")
+    oc_null = birth_oc(None, "prod:oc:nul1")
+
+    ne_clock = birth_neon(O.ROW, "prod:ne:clk2")
+    ne_tower = birth_neon(O.TOWER_ROW, "prod:ne:twr2")
+    ne_veto = birth_neon(O.VETO_ROW, "prod:ne:vto2")
+    ne_null = birth_neon(None, "prod:ne:nul2")
+
+    # 1. program_status sees every newly born OpenCode and Neon optimizer seat and excludes honest NULL births.
+    st = O.program_status(p_prod, NOW, room=room)
+    open_clock_ids = [s["id"] for s in st["open_clock_passes"]]
+    open_tower_ids = [s["id"] for s in st["open_towers"]]
+    open_veto_ids = [s["id"] for s in st["open_vetoes"]]
+    assert sorted(open_clock_ids) == sorted([oc_clock, ne_clock])
+    assert sorted(open_tower_ids) == sorted([oc_tower, ne_tower])
+    assert sorted(open_veto_ids) == sorted([oc_veto, ne_veto])
+    assert oc_null not in open_clock_ids + open_tower_ids + open_veto_ids
+    assert ne_null not in open_clock_ids + open_tower_ids + open_veto_ids
+
+    # 2. Warm cmd_resume succeeds on real newly born OpenCode & Neon Tower/veto seats, and still refuses honest NULL births.
+    for sid, mode in ((oc_tower, "tower"), (ne_tower, "tower"), (oc_veto, "veto"), (ne_veto, "veto")):
+        capsys.readouterr()
+        assert O.cmd_resume(p_prod, sid, mode=mode, note="rev 2", store=store, env=prod_lead_env, now=NOW) == 0
+        assert f"resumed warm: {sid}" in capsys.readouterr().out
+
+    for null_sid in (oc_null, ne_null):
+        capsys.readouterr()
+        assert O.cmd_resume(p_prod, null_sid, mode="tower", store=store, env=prod_lead_env, now=NOW) == 2
+        assert "wrong_row" in capsys.readouterr().out
+
+    # 3. Unseated newly born OpenCode & Neon ANALYST.wallclock seats satisfy cmd_done / record_pass_event; NULL births refuse no_authority.
+    capsys.readouterr()
+    assert O.cmd_done(p_prod, HOT_AP, "3h", None, store=store, env={"OPENCODE_SESSION_ID": oc_clock}, now=NOW) == 0
+    assert "pass done recorded" in capsys.readouterr().out
+
+    ne_clock_env = {
+        "AGY_CONTEXT_EXECUTION_ID": ne_clock,
+        "AGY_CONTEXT_GENERATION": "1",
+        "AGY_CONTEXT_BINDING": f"bind-{ne_clock}",
+    }
+    capsys.readouterr()
+    assert O.cmd_done(p_prod, HOT_AP, "4h", None, store=store, env=ne_clock_env, now=NOW + 1) == 0
+    assert "pass done recorded" in capsys.readouterr().out
+
+    capsys.readouterr()
+    assert O.cmd_done(p_prod, HOT_AP, "3h", None, store=store, env={"OPENCODE_SESSION_ID": oc_null}, now=NOW + 2) != 0
+    assert "no_authority" in capsys.readouterr().out
+
+    ne_null_env = {
+        "AGY_CONTEXT_EXECUTION_ID": ne_null,
+        "AGY_CONTEXT_GENERATION": "1",
+        "AGY_CONTEXT_BINDING": f"bind-{ne_null}",
+    }
+    capsys.readouterr()
+    assert O.cmd_done(p_prod, HOT_AP, "3h", None, store=store, env=ne_null_env, now=NOW + 3) != 0
+    assert "no_authority" in capsys.readouterr().out
+
+    recorded = room.optimizer_passes(p_prod)["items"]
+    assert [r["session"] for r in recorded] == [ne_clock, oc_clock]

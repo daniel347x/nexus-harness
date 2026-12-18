@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import seat_roles
+from ..room import Room, _SnapshotTx
 from ..state import BoundFillerContext, StateRefused
 from ..state import messages as state_messages
 
@@ -103,6 +104,23 @@ def _require_nonempty_str(value: Any, field: str) -> str:
     return value
 
 
+def _room_for_tx(tx: Any) -> tuple[Room, Any]:
+    """Bind existing `Room` to an active `Tx`, `_SnapshotTx`, `_ReadOnlyTxView`, or `ReadSnapshot`."""
+    store = getattr(tx, "store", None)
+    if store is not None:
+        reader_tx = tx if hasattr(tx, "execute") else _SnapshotTx(tx)
+        return Room.over(store), reader_tx
+    snap = getattr(tx, "_snap", None)
+    store = getattr(snap, "store", None) if snap is not None else None
+    if store is not None:
+        reader_tx = tx if hasattr(tx, "execute") else _SnapshotTx(snap)
+        return Room.over(store), reader_tx
+    raise StateRefused(
+        "unknown_coverage",
+        "F1 cannot resolve Store from transaction or read snapshot",
+    )
+
+
 def _check_held_generation_one_input(
     tx: Any,
     *,
@@ -110,9 +128,15 @@ def _check_held_generation_one_input(
     generation: int | None,
     exclude_message_id: int | None = None,
 ) -> None:
-    """Enforce §3.7 one-input-per-generation hold for cast rows held to subscription room."""
-    sess_row = tx.execute("SELECT engine, row, generation FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    if sess_row is None or sess_row["engine"] != "claude":
+    """Enforce §3.7 one-input-per-generation hold via Room inside the active tx/snapshot."""
+    room, reader_tx = _room_for_tx(tx)
+    sess_ans = room.session(session_id, tx=reader_tx, live=False)
+    if not sess_ans["ok"]:
+        if sess_ans["code"] == "not_found":
+            return
+        raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
+    sess_row = sess_ans["data"]
+    if sess_row["id"] != session_id or sess_row["engine"] != "claude":
         return
     held_row = sess_row["row"]
     if held_row not in HELD_TO_SUBSCRIPTION_ROOM_ROWS:
@@ -120,22 +144,25 @@ def _check_held_generation_one_input(
     eff_gen = sess_row["generation"] if generation is None else generation
     if eff_gen is None:
         return
-    if exclude_message_id is not None:
-        prior = tx.execute(
-            """SELECT id, state FROM messages
-               WHERE passed_to = ? AND generation = ? AND id != ?
-                 AND state IN ('passed', 'not known')
-               LIMIT 1""",
-            (session_id, eff_gen, exclude_message_id),
-        ).fetchone()
-    else:
-        prior = tx.execute(
-            """SELECT id, state FROM messages
-               WHERE passed_to = ? AND generation = ?
-                 AND state IN ('passed', 'not known')
-               LIMIT 1""",
-            (session_id, eff_gen),
-        ).fetchone()
+    prior: dict[str, Any] | None = None
+    msg_limit = 2 if exclude_message_id is not None else 1
+    for msg_state in ("passed", "not known"):
+        msg_ans = room.messages(
+            passed_to=session_id,
+            state=msg_state,
+            generation=eff_gen,
+            limit=msg_limit,
+            tx=reader_tx,
+        )
+        if not msg_ans["ok"]:
+            raise StateRefused(str(msg_ans["code"]), str(msg_ans["message"]))
+        for item in msg_ans["items"]:
+            if exclude_message_id is not None and int(item["id"]) == int(exclude_message_id):
+                continue
+            prior = item
+            break
+        if prior is not None:
+            break
     if prior is not None:
         raise StateRefused(
             "generation_held_to_subscription_room",
@@ -250,14 +277,17 @@ def _check_claude_gate(
     """Enforce §3.7 Claude seat cap (50), expect_login CAS, and D5 bound-profile/quota admission."""
     from claude_headless import accounts
 
-    existing = None
+    existing: dict[str, Any] | None = None
     if mode == "resume":
-        existing = tx.execute(
-            "SELECT row, login, login_dir, login_scope FROM sessions WHERE id = ?",
-            (session,),
-        ).fetchone()
-        if existing is None:
+        room, reader_tx = _room_for_tx(tx)
+        sess_ans = room.session(session, tx=reader_tx, live=False)
+        if not sess_ans["ok"]:
+            if sess_ans["code"] == "not_found":
+                raise StateRefused("not_found", f"Claude session {session!r} not found")
+            raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
+        if sess_ans["data"]["id"] != session:
             raise StateRefused("not_found", f"Claude session {session!r} not found")
+        existing = sess_ans["data"]
         expect_login = args.get("expect_login")
         if expect_login is not None and existing["login"] != expect_login:
             raise StateRefused(
@@ -303,7 +333,7 @@ def _check_claude_gate(
             "Claude start/resume requires F1 bound login and quota preflight",
         )
     seven_day_limit = read_config_fraction("claude_quota_seven_day", config_path=config_path)
-    eff_row = args.get("row") if "row" in args else (existing["row"] if existing is not None else None)
+    eff_row = existing["row"] if mode == "resume" else args.get("row")
     held_row = eff_row in HELD_TO_SUBSCRIPTION_ROOM_ROWS
     follow_up = bool(args.get("follow_up", False)) and mode == "resume"
 
@@ -321,6 +351,12 @@ def _check_claude_gate(
         )
 
 
+# @beacon[
+#   id=engine-login@_record_f1_session_columns,
+#   slice_labels=opc-data-map,opc-program-core,opc-claude-seats,
+#   kind=ast,
+#   comment=Writes F1's 5 additive sessions columns inside the enclosing state tx: gate-validates and records context_target and row once at mode=='start' across all 3 engines (birth-immutable on resume; NULL when omitted), and writes Claude-only login/login_dir/login_scope on start/resume.,
+# ]
 def _record_f1_session_columns(
     tx: Any,
     *,
@@ -339,11 +375,11 @@ def _record_f1_session_columns(
         updates.append("context_target = ?")
         params.append(ct)
 
-    if engine == "claude":
-        if "row" in args and args["row"] is not None:
-            updates.append("row = ?")
-            params.append(_require_nonempty_str(args["row"], "row"))
+    if mode == "start" and "row" in args and args["row"] is not None:
+        updates.append("row = ?")
+        params.append(_require_nonempty_str(args["row"], "row"))
 
+    if engine == "claude":
         login_id = pre.get("login") if pre.get("login") is not None else pre.get("identity")
         login_dir = pre.get("login_dir") if pre.get("login_dir") is not None else pre.get("config_dir")
         login_scope = pre.get("login_scope") if pre.get("login_scope") is not None else pre.get("scope")
@@ -362,9 +398,9 @@ def _record_f1_session_columns(
 
 # @beacon[
 #   id=engine-login@build_fillers,
-#   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; X3 one-input claim gate for held subscription-room rows; X4 unconditional initialize account.email + stored_login_organization_uuid check and send hold; X13 exact-spool-offset claude-refusal notice with native rate_limit_info to role:inbox; X15 resolve_not_known hold for held subscription-room rows).,
+#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}: x1_hook(phase='gate') validates context_target and row at mode=='start' across all 3 engines, _record_f1_session_columns records both once at birth, _check_claude_gate reads immutable existing['row']/login on resume via Room.session(..., tx=reader_tx, live=False), X3/X4 _check_held_generation_one_input reads sessions and messages via Room.session/Room.messages on active Tx/_SnapshotTx, X15 x15_hook reads sessions.row via Room.session(..., tx=reader_tx, live=False), X4 initialize checks account.email + stored_login_organization_uuid, and X13 emits keyed spool-offset claude-refusal notice to role:inbox).,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including X13 notices keyed by real spool offsets with rate-limit details."""
@@ -401,6 +437,8 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         if phase == "gate":
             if mode == "start" and "context_target" in args:
                 _validate_context_target(args["context_target"])
+            if mode == "start" and "row" in args and args["row"] is not None:
+                _require_nonempty_str(args["row"], "row")
             if mode == "start":
                 _check_fork_gate(
                     tx,
@@ -574,15 +612,24 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         _ = (action, caller, now)
         if session.get("engine") != "claude":
             return
-        sess_row = tx.execute("SELECT row FROM sessions WHERE id = ?", (session["id"],)).fetchone()
-        if sess_row is None or sess_row["row"] not in HELD_TO_SUBSCRIPTION_ROOM_ROWS:
+        sid = str(session["id"])
+        room, reader_tx = _room_for_tx(tx)
+        sess_ans = room.session(sid, tx=reader_tx, live=False)
+        if not sess_ans["ok"]:
+            if sess_ans["code"] == "not_found":
+                return
+            raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
+        if sess_ans["data"]["id"] != sid:
+            return
+        held_row = sess_ans["data"]["row"]
+        if held_row not in HELD_TO_SUBSCRIPTION_ROOM_ROWS:
             return
         if message.get("generation") is not None and message["generation"] == session.get("generation"):
             raise StateRefused(
                 "generation_held_to_subscription_room",
-                f"Claude session {session['id']} generation {session['generation']} (row {sess_row['row']}) "
+                f"Claude session {session['id']} generation {session['generation']} (row {held_row}) "
                 f"holds not known M-{message.get('id')} until resumed",
-                details={"session": session["id"], "generation": session["generation"], "row": sess_row["row"]},
+                details={"session": session["id"], "generation": session["generation"], "row": held_row},
             )
 
     return {
