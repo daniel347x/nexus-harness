@@ -361,3 +361,30 @@ def test_manager_guide_distinguishes_cli_status_from_app_running_account_project
     for current in ("`selection` and `default_for_new_work`", "`signin` and `watch`",
                     "App-only", "not a process census"):
         assert current in " ".join(text.split())
+
+
+def test_reference_proxy_observation_does_not_teach_seat_wait_or_info_relay():
+    text = REFERENCE.read_text(encoding="utf-8")
+    text = " ".join(text.split("- **Workflowy daemon restarts:**", 1)[1]
+                    .split("Numerical accounting stays", 1)[0].split())
+    for obsolete in ("seat wait", "seat info SID --relay", "final text 2 min", "5 UNKNOWN",
+                     "raw retry", "still running at `--max`"):
+        assert obsolete not in text
+    for current in ("/_proxy/status", "no duration threshold", "Room.session",
+                    "not a completion or hang verdict", "oc_stream_status.status_lines"):
+        assert current in text
+
+
+def test_reference_native_info_has_only_room_fields_and_optional_display_tail():
+    text = " ".join(_section("Rings and native session inspection (`oc.sh ring`, `oc.sh seat info`)").split())
+    assert "--diagnostics" not in text
+    assert "committed `turn_reply`" not in text
+    for current in ("Room.session", "--tail N", "display-only", "not native delivery proof"):
+        assert current in text
+
+
+def test_pane_sub_session_guide_does_not_teach_a_caller_stamp():
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    assert "`--session 219-b`" not in text
+    assert "actual declaration outcome" in text
+    assert "attested caller identity" in text
