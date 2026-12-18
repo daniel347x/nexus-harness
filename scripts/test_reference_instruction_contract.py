@@ -258,3 +258,51 @@ def test_manager_collection_guide_does_not_teach_removed_host_flags_or_predicate
                     "channels.tail_tick", "F2 purge is not an idle-process collector",
                     "does not replace native processes", "no three-hour collection certificate"):
         assert current in " ".join(text.split())
+
+
+def _boom_readme() -> str:
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    return " ".join(text.split("### 💥 Boom in View:", 1)[1].split("\n### ", 1)[0].split())
+
+
+def test_boom_readme_separates_room_reads_from_the_only_list_child():
+    text = _boom_readme()
+    for obsolete in ("on a worker thread", "Identical requests in flight share one child",
+                     "kept 10 minutes", "through `--answer RUN --json`",
+                     "through `--wait-on`"):
+        assert obsolete not in text
+    for current in ("Room.boom", "Room.boom_run", "Room.boom_answer",
+                    "oc_view_cache.Cache.questions", "only CLI child",
+                    "cacheHit: false", "Boom.touch", "no bridge worker thread"):
+        assert current in text
+
+
+def test_boom_readme_does_not_certify_static_cast_as_program_admission():
+    text = _boom_readme()
+    for obsolete in ("restricted/company-facing program (rule:no_chinese) is offered no",
+                     "defaults and environment overrides decide",
+                     "one program's permitted agents"):
+        assert obsolete not in text
+    for current in ("companyFacing", "nonChinese", "null",
+                    "not a program-filtered permitted cast", "choose_boom_seat",
+                    "no environment override", "Program exclusions"):
+        assert current in text
+
+
+def test_boom_readme_preserves_the_actual_enqueue_integration_gap():
+    text = _boom_readme()
+    for current in ("account_key", "is_standing", "config_model", "config_effort",
+                    "config_policy", "TypeError", "nested `run`",
+                    "not evidence that a question or rebuild was queued"):
+        assert current in text
+    assert "boom_enqueue_unavailable" in text
+    assert "no substitute CLI launch" in text
+
+
+def test_boom_readme_preserves_browser_progress_gap_and_question_answer_shape():
+    text = _boom_readme()
+    for current in ("`running` or `done`", "`queued`", "`launching`",
+                    "record.answer", "verified non-standing question read supplies",
+                    "top-level", "integration gaps",
+                    "start.sh restart FIRST", "actual resident ancestry"):
+        assert current in text
