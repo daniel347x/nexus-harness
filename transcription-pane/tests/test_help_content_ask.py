@@ -330,13 +330,59 @@ def test_allocator_queue_and_ladders_do_not_invent_defaults_or_page_authority() 
         assert current in text
 
 
+def test_allocator_reading_separates_current_facts_from_unimplemented_policy_arithmetic() -> None:
+    text = "\n".join(_load_help_strings(entry_id="al-reading"))
+    for current in (
+        "provider windows", "recorded USD", "Room session roles", "display_pace",
+        "oc.sh usage_db pace --aim 95 --json", "not computed", "not known",
+        "no automatic burn", "no login proposal", "no background meter wake",
+    ):
+        assert current in text
+    for retired in ("`login_line`", "`family_table`", "`propose_logins`", "`_burns`",
+                    "oc.sh usage --wake", "heals itself", "governed at defaults"):
+        assert retired not in text
+
+
+def test_allocator_replay_does_not_promise_old_meter_or_policy_reconstruction() -> None:
+    for entry in ("al-posture", "al-example"):
+        text = "\n".join(_load_help_strings(entry_id=entry))
+        for current in ("recorded calls", "no provider meters", "current Room"):
+            assert current in text
+        assert "Every meter figure replays exactly" not in text
+    example = "\n".join(_load_help_strings(entry_id="al-example"))
+    assert "historical reading" in example
+    assert "not current output" in example
+
+
+def test_allocator_overview_does_not_assign_removed_arithmetic_to_the_reader() -> None:
+    text = "\n".join(_load_help_strings(entry_id="al-how"))
+    for current in ("reports facts", "does not compute bands", "Room.allocator",
+                    "not a band", "not known"):
+        assert current in text
+    for retired in ("The script computes the bands", "A sort in `oc.sh posture`",
+                    "`oc.sh posture` lists it under `runaways`"):
+        assert retired not in text
+
+
+def test_allocator_glossary_names_current_readers_and_keeps_missing_features_explicit() -> None:
+    text = "\n".join(_load_help_strings(entry_id="glossary"))
+    for retired in ("`login_line`", "`propose_logins`", "`posture_lines`",
+                    "oc.sh usage --wake", "`ordinary` reads as important"):
+        assert retired not in text
+    for current in ("display_pace", "commit_directive_and_notify", "Room.allocator_ladders",
+                    "automatic burn", "explicit class and care", "no band ranking"):
+        assert current in text
+
+
 def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
     text = "\n".join(_load_help_strings(entry_id="allocator"))
     for retired in (
         "allocator_agent", "oc.sh timer", "--queue-note", "--queue-hold", "--queue-class",
-        "--queue-care", "--keep-hold", "--self-resume", "--aim", "--buffer", "--next-wake", "--no-view",
+        "--queue-care", "--keep-hold", "--self-resume", "--buffer", "--next-wake", "--no-view",
     ):
         assert retired not in text
+    # --aim remains valid on usage_db pace, not on posture.
+    assert re.search(r"oc\.sh posture[^\n`]*--aim\b", text) is None
 
 
 def test_readme_standing_agents_describes_the_room_reader_without_child_cache() -> None:

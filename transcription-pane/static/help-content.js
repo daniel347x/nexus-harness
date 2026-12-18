@@ -1735,13 +1735,13 @@ window.opcHelpContent = {
           'Whenever you say it. Nothing waits on you.',
           'The **status page**: your programs in order, how much each matters, holds and notes. Your **seat ladders**: which models may fill each role, best first.',
         ]},
-        {section: 'al-reading', kind: '2 · The meters are read', sub: 'measured spend against a steady pace', cells: [
+        {section: 'al-reading', kind: '2 · The facts are read', sub: 'provider evidence and recorded spend', cells: [
           '**Scripts**, no model: `oc.sh posture`.',
-          'Every meter every 5 minutes; a fresh reading at every wake.',
-          'One word per subscription: **cold**, **on line**, **hot** or **wall**. It compares how fast the last six hours went with the steady pace that would use 95% exactly by its reset. And who spent it.',
+          'At the requested read; provider observations retain their own source and time.',
+          'Provider windows and balances, selected logins, recorded six-hour spend, Room program facts and typed queue records. It computes no band or login proposal.',
         ]},
         {section: 'al-decides', kind: '3 · The allocator decides', sub: 'one Opus agent, by default steps', cells: [
-          '**Allocator-NNN**: one Claude Opus 5.5 session at max, alone on the job.',
+          'The actual **role:allocator** holder, read through Room; its model is not inferred from an old session.',
           'About every 50 minutes: one *wake*.',
           'For each program, in your order: how many workers at once, which subscriptions are closed to it, which seats by default. And which Claude and ChatGPT login takes new work.',
         ]},
@@ -1753,14 +1753,14 @@ window.opcHelpContent = {
         {section: 'al-obeys', kind: '5 · The programs obey', sub: 'at their next start', cells: [
           'Each program\'s [[Conductor]]; a [[fork]] launching a new program.',
           'From the Conductor\'s next start of a worker. Nothing running is stopped.',
-          'Its next workers: how many, on which subscriptions and seats. A new program starts from *seed advice* written into its [[Brief]] from the same reading.',
+          'Its next workers follow the committed policy and declared start admission. Seed advice in a Brief is judgment, not an automatic policy writer.',
         ]},
       ],
       whyTitle: 'How it decides',
       why: [
         '**Measured, not forecast.** Every decision starts from what the meters really moved in the last six hours, never from a guess at a program\'s future. A wrong call is cheap: the next wake sees what followed. {{al-reading|The reading}}',
-        '**An agent decides: no solver, no objective function.** The script computes the bands and proposes logins. The allocator applies the default steps on its job page (hot: a cheaper seat first, then one worker fewer, then a pause) and may depart from them only with a stated reason. {{al-decides|What it decides}}',
-        '**Several logins, several windows:** every window of every login is measured on its own; the logins of one window kind are added; a subscription reads as its worst window. {{al-windows|Your windows question}}',
+        '**An agent decides: no solver, no objective function.** The reader reports facts. Band arithmetic, login proposals, runaways and planned-spike line adjustments are not computed by the current posture reader; their automatic production remains unresolved. The allocator\'s job rules do not prove those outputs exist. {{al-decides|What it decides}}',
+        '**Several logins, several windows:** each provider observation retains its account, windows and source evidence. The policy for combining them is separate from those recorded facts. {{al-windows|Your windows question}}',
         '**Live since 18 November 2026, about 14:40 UTC.** What is proven, what has not happened yet, what is still open: {{al-today|Where it stands}}',
       ],
     },
@@ -1770,7 +1770,7 @@ window.opcHelpContent = {
         title: 'How it works',
         sub: 'the five steps, one level down',
         lead: [
-          '**The allocator is one Opus agent that reads the meters about every 50 minutes and tells each program how hard it may run.** It does not plan your week or forecast your programs. It measures how fast each subscription was really spent in the last six hours, compares that with the steady pace that would use 95% of it exactly by its reset, and moves programs down when a subscription runs ahead of that pace, up when room would go unused.',
+          '**The standing allocator reads evidence and judges how hard each program may run.** `oc.sh posture` reports facts: provider observations, selected logins, recorded spend and Room records. It does not compute bands, login proposals or runaways. Their missing automatic production is unresolved, not permission to infer a result or recreate a reader in notes.',
           'This page walks the five steps of the table above one level down: the page each of your words lands on, the field it becomes, the command that computes or sends, and who reads it next. Each step ends with a link to its exact rules, its numbers and its code.',
         ],
         cards: [
@@ -1794,8 +1794,8 @@ window.opcHelpContent = {
           ]},
           {group: 'Step 2 · The meters are read', sub: 'every five minutes; a fresh reading at each wake', cat: 'al-ask'},
           {text: [
-            '**Two timers keep a ledger.** Every 5 minutes `usage-db-sample` reads every subscription\'s meter (each login\'s percent used in each of its windows, and when that window resets) into the usage database, `usage.sqlite`, table `quota_readings`. Every 15 minutes `usage-db-build` loads every model call, with its program, its role and its price at list rates.',
-            '**`oc.sh posture` turns that ledger into one table,** read-only, in a few seconds. For each window of each login: a [[line]], the points an hour that would land it on 95% exactly at its reset, and a [[burn]], the points an hour it really moved over the last hour and the last six. For each subscription: their [[ratio]] and its [[band]] (cold, on line, hot or wall), and which window *decided* it. Beside that: which login each subscription would rather use for new work, and each program\'s spend in the last six hours, by role.',
+            '**The usage database records calls and quota observations.** `oc.sh posture` reads recorded calls from `usage.sqlite` for the last six hours and groups their USD and counts by program, family and actual Room session role. A missing role stays not recorded; titles and agent names do not fill it.',
+            '**Provider evidence is read through its owners.** Live posture reads F1 Claude meters and the registered provider adapters, preserving windows, balances, status, source and observation time. A failed observation remains not known, not a band or available room. `usage_db pace` is a separate display-only latest-window calculation, not the old burn/ratio/band report.',
             '**Neon is account-aware, with an hourly native allowance.** The sampler and App reuse one saved observation per account; at most one actual `agy usage --json` command runs each hour in total, failures included. Native help exposes only the currently signed-in account. Other accounts keep their last figures and original times, shown as historical when old. A pooled token estimate is separate diagnostic evidence, never another named allowance; missing burn stays unknown, not zero. Desktop **Usage** and phone **Context** show the same account evidence. This cadence is the operator-selected interval, not vendor policy.',
             'Each formula, one by one: {{al-reading|The reading}}. Several logins and windows at once: {{al-windows|Your windows question}}. One real reading with every number traced: {{al-example|A worked example}}.',
           ]},
@@ -1828,17 +1828,17 @@ window.opcHelpContent = {
             rows: [
               ['Your programs\' order, how much each matters, how careful each must be, holds, notes, heavy days ahead', '**You**', 'Said to the Manager; written on the status page.'],
               ['Which models may fill each role, best first', '**You**', 'Your seat ladders page.'],
-              ['How fast each subscription is being spent against its pace: line, burn, ratio, band', '**Code**', '`oc.sh posture`: arithmetic on the meter readings. No model.'],
-              ['Which login should take new work', '**Code proposes; the allocator decides**', 'A sort in `oc.sh posture`; the allocator runs the switch.'],
+              ['Current provider windows, balances, selected logins and recorded spend', '**Code reads facts**', '`oc.sh posture`; missing evidence stays not known.'],
+              ['Pace, burn, ratio, band and which login should take new work', '**Policy judgment; automatic production unresolved**', 'The posture reader does not compute these decisions. A job-page formula is not a current output field.'],
               ['Each program\'s posture: how many workers, closed subscriptions, default seats, its next Conductor', '**The allocator**, by judgment', 'The default steps on its job page; it may depart from them with a stated reason.'],
-              ['Whether a meter reading is too old to trust: over 15 minutes old, or a failed read', '**Code**', '`oc.sh posture` flags it *stale*, and still prints its band.'],
-              ['Whether a jump is a measured runaway, and which programs drew it', '**Code**', '`oc.sh posture` lists it under `runaways`, each program with its last-hour spend.'],
+              ['Whether an observation is current enough for a decision', '**The allocator**, using actual source and time', 'The reader preserves provider status and observation time, not a synthetic band.'],
+              ['Whether a jump is a measured runaway, and which programs drew it', '**Automatic production unresolved**', 'Current posture has no runaway classification or last-hour cause list; absent evidence cannot be guessed.'],
               ['What a stale meter means for a decision (unknown, never room), pausing a measured runaway, how long a change must stand', '**The allocator**, by judgment', 'Rules on its job page.'],
               ['Starting, halting or sealing a program; spending a banked reset', '**You and the Manager**', 'Never the allocator: it only suggests.'],
               ['How a program shapes its work under its line', '**Its Conductor**', 'It obeys the line at its next start.'],
             ],
           }},
-          {note: '**Code or judgment: every entry in this tab says which.** The scripts measure and propose; nothing in them decides a program\'s posture. Every rule that decides is the allocator\'s own, written on its job page and applied by an Opus agent that may depart from it with a stated reason. Each entry\'s third column, *Who works it out*, says which it is.'},
+          {note: '**Facts, policy and acts have different owners.** The reader reports evidence; the allocator applies authorized judgment; typed acts commit policy. Missing automatic calculations remain missing features, not a grant to add a side channel, guess a band or treat silence as room.'},
         ],
       },
       {
@@ -2109,19 +2109,19 @@ window.opcHelpContent = {
       {
         id: 'al-reading',
         title: 'The reading',
-        sub: 'measured spend against a steady pace',
+        sub: 'current facts, policy arithmetic and explicit gaps',
         lead: [
-          '**The reading answers one question for each subscription: is it being spent faster or slower than the steady pace that would use 95% of it exactly by its reset?** It is plain arithmetic on the meter readings, done by a script with no model, `oc.sh posture`, in a few seconds. It writes nothing.',
-          '- **Per login and window:** the [[line]] is that steady pace, in points an hour; the [[burn]] is what the meter really moved, in points an hour, over the last six hours (and the last one).',
-          '- **Per subscription:** the lines and burns of the logins that share a window kind are added; burn ÷ line is the [[ratio]], which gives the [[band]]; the subscription takes the band of its worst window, and names it: *decided by*.',
+          '**The current reading reports evidence, not allocation arithmetic.** `oc.sh posture` returns provider windows and balances, selected logins, recorded USD and calls by family and Room session roles, typed queue/hold/spike records, and current Room program facts.',
+          '- **Policy concepts below:** line, burn, ratio, band, refill, reserve and login rescue define the intended allocation calculation. They are not computed by the current posture reader. Their automatic production remains unresolved; no automatic burn or band is supplied by a renamed field.',
+          '- **A separate current display:** `oc.sh usage_db pace --aim 95 --json` calls `display_pace` on each window\'s latest stored provider reading. It reports remaining percent divided by hours to reset; without `--aim`, the target is 100%. Missing used percent or reset stays not known. It supplies neither a burn history nor family banding.',
           '- **A point** is one percent of one login\'s window. Claude\'s three logins make 300 points a week; Kimi\'s one login, 100 a month.',
         ],
         cards: [
-          {cat: 'al-ask', title: 'The one formula', lines: [
-            '`ratio = six-hour burn ÷ line`, each summed over the logins of one window. **cold** under 0.7 · **on line** 0.7 to 1.3 · **hot** over 1.3 · **wall** when every login of the window is at 92% or more.',
+          {cat: 'al-ask', title: 'The policy formula', lines: [
+            '`ratio = six-hour burn ÷ line`, each summed over the logins of one window. **cold** under 0.7 · **on line** 0.7 to 1.3 · **hot** over 1.3 · **wall** when every login of the window is at 92% or more. These are policy definitions, not current posture output.',
           ]},
           {cat: 'al-correct', title: 'Claude, the one exception', lines: [
-            'Your own Claude use (your Managers, their forks and jobs, the allocator\'s own wakes among them) is your lane: 10 points a day come off Claude\'s line, and only the programs\' share of the burn is set against the rest.',
+            'The allocation policy reserves 10 Claude points a day for your own lane and compares only the programs\' share with the remainder. The current reader reports outside-program spend but does not subtract that reserve or compute the share-adjusted ratio.',
           ]},
         ],
         items: [
@@ -2130,7 +2130,7 @@ window.opcHelpContent = {
             id: 'al-line', cat: 'al-ask', name: 'Line', tag: 'the steady pace',
             in: 'The steady pace that would use 95% of a login\'s window exactly by its reset.',
             lives: '`max(95 − used, 0) ÷ hours left`, in points an hour. A weekly or monthly login within 3 hours of its reset: `95 ÷ (hours left + period)`.',
-            back: '**Code**: `oc.sh posture`.',
+            back: '**Policy definition**; current display-only pace is a separate reader.',
             brief: [
               {title: 'Why 95%', lines: [
                 'Your aim: land every login near full at its reset, without hitting the limit. A login already at or past 95% adds nothing.',
@@ -2148,26 +2148,26 @@ window.opcHelpContent = {
               '# Claude work, 18 November 20:23: (95 − 44) ÷ 115.609 h = 0.441 an hour',
             ],
             fields: [
-              ['Used', 'The meter\'s percent used. For Grok\'s meter while its newest reading has failed (status not ok), an estimate: its last good percent plus the tokens spent since, at 15,600,000 tokens a point.'],
+              ['Used', 'The actual provider-reported percent and status. A failed current observation is not replaced with a token-derived percent in posture.'],
               ['Several logins', 'A window\'s line is the **sum** of its logins\' lines: {{al-windows/al-w-logins|several logins, one window}}.'],
-              ['A planned spike', 'Multiplies the line by its `pace` until it starts or expires: the LOWERED column.'],
+              ['A planned spike', 'Its intended policy multiplies a covered line by `pace`. Posture reports the stored spike; it supplies no LOWERED column or automatic line adjustment.'],
             ],
             fine: [
-              '- The refill rule needs a window longer than a day (`period > 24`) with under 3 hours left (`REFILL_WITHIN_H = 3.0`): a five-hour window never refills this way.',
-              '- Code: `scripts/oc_posture.py` (`login_line`, `read_logins`, `AIM = 95.0`).',
+              '- The policy refill rule concerns windows longer than a day with under 3 hours left, not a five-hour window. Current `display_pace` does not synthesize a refill or a future reset.',
+              '- Current reader: `usage_db_quota.display_pace`; `oc_posture.build_posture` does not calculate this policy line.',
             ],
           },
           {
             id: 'al-burn', cat: 'al-ask', name: 'Burn', tag: 'what the meter really moved',
             in: 'How fast the meter really moved, in points an hour, over the last hour and the last six.',
             lives: '`(used now − used then) ÷ hours between`, from the last reading at or before 1 or 6 hours ago, **inside the current period only**.',
-            back: '**Code**: the usage database\'s pace report.',
+            back: '**Policy definition**; automatic burn-history production remains unresolved.',
             brief: [
               {title: 'Never across a reset', lines: [
                 'A window\'s readings are cut into periods wherever the percent falls, a reset time passes, or the reset time jumps by more than 6 hours (a banked reset). The starting reading is taken only inside the current period, so right after a reset the six-hour burn is measured over the shorter time since it. Kimi\'s five-hour window, reset at 17:58, had its six-hour burn measured over 2.3 hours at 20:23.',
               ]},
               {title: 'Why six hours decide', lines: [
-                'Only the six-hour burn sets a band. The one-hour burn is printed beside it and the allocator uses it to spot a runaway, or work that has already finished, but it never sets a band: one busy hour should not swing a subscription.',
+                'The policy uses six hours for a band and one hour for a possible runaway. Current posture prints neither burn and `display_pace` reads only the latest window value; a six-hour spend total is not a meter burn.',
               ]},
             ],
             runLabel: 'Exactly',
@@ -2182,9 +2182,8 @@ window.opcHelpContent = {
               ['Measured over', '`span_h6`: the hours the six-hour burn really covers, shorter after a reset.'],
             ],
             fine: [
-              '- The lookbacks are 1, 6 and 24 hours (`BURN_LOOKBACKS`); the reading uses the first two.',
-              '- A meter in credits (GLM) or dollars (Ollama) is stored in percent like every other. The pace report turns its movement into credits or dollars (× limit ÷ 100, in `_pace_from_segment`), and `read_logins` turns it back (× 100 ÷ limit): the two cancel, so the burn is points an hour.',
-              '- Code: `scripts/usage_db_quota.py` (`_segments`, `_reset_moved`, `_burns`, `_pace_from_segment`, `pace_report`); the reading takes them in `read_logins`.',
+              '- A credit or dollar allowance and a percent window have different units. Use the provider\'s actual unit, limit and observation rather than treating recorded API dollars as percent points.',
+              '- Current `usage_db_quota.display_pace` supplies latest-window pace only. Reset-segmented burn, its baseline and its coverage span are not current posture fields; the feature remains unresolved.',
             ],
           },
           {group: 'Per subscription', sub: 'logins added, windows compared', cat: 'al-ask'},
@@ -2192,7 +2191,7 @@ window.opcHelpContent = {
             id: 'al-band', cat: 'al-ask', name: 'Ratio and band', tag: 'cold · on line · hot',
             in: 'Is this window running ahead of its pace, or behind it? One word.',
             lives: '`ratio = Σ burn_h6 ÷ Σ line`. **cold** under 0.7 · **on line** 0.7 to 1.3 · **hot** over 1.3 · **wall**: next entry.',
-            back: '**Code**: `oc.sh posture`.',
+            back: '**Policy definition**, not an emitted posture band.',
             brief: [
               {title: 'What each word means for you', lines: [
                 '- **cold**: well under pace; room will go unused at the reset. The allocator may step programs up.',
@@ -2201,7 +2200,7 @@ window.opcHelpContent = {
                 '- **wall**: no login left with room: {{al-reading/al-wall|Wall}}.',
               ]},
               {title: 'Only six hours set it', lines: [
-                'The one-hour ratio is printed beside it (RATIO 6h · 1h) and never sets a band. At 20:23 on 18 November ChatGPT\'s one-hour ratio was 3.24, which would be hot; its six-hour ratio was 0.83: on line. The busy hour was two quick programs the Manager had started, both already landed.',
+                'The policy distinguishes the six-hour decision from one busy hour. In the historical 18 November example, ChatGPT\'s one-hour ratio was 3.24 and its six-hour ratio 0.83. Current posture emits neither ratio.',
               ]},
             ],
             runLabel: 'Exactly',
@@ -2211,18 +2210,18 @@ window.opcHelpContent = {
               '# no ratio (no line left after Claude\'s lane) while programs still burn → hot',
             ],
             fields: [
-              ['Constants', '`COLD_BELOW = 0.7`, `HOT_OVER = 1.3`.'],
-              ['A stale meter', 'Flagged *(stale)*, and banded all the same: treating it as unknown is the allocator\'s rule, not the code\'s. {{al-reading/al-stale|Stale meters}}'],
+              ['Policy thresholds', 'Cold below 0.7; hot above 1.3. They are not current posture constants or computed fields.'],
+              ['A stale meter', 'Use its actual status, source and observation time. Missing or unreadable evidence is unknown, never room. {{al-reading/al-stale|Stale meters}}'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`, `_band`, `BANDS`).',
+              '- Current `oc_posture.build_posture` and `render` report facts without ratio or band calculation.',
             ],
           },
           {
             id: 'al-wall', cat: 'al-ask', name: 'Wall',
             in: 'A window with no login left to move to.',
             lives: 'Every login of the window at 92% or more (95 − 3), or at 100%. Tested before the ratio.',
-            back: '**Code**.',
+            back: '**Policy definition**; no automatic wall classification in posture.',
             brief: [
               {title: 'Why every login', lines: [
                 'One spent login beside one with room is not a wall: new work moves to the login with room. Only when every login of that window is within 3 points of 95% is it a wall, and then the allocator closes that subscription to programs (`closed:` in a line).',
@@ -2234,15 +2233,15 @@ window.opcHelpContent = {
               ['Seen so far', 'No wall since the allocator went live.'],
             ],
             fine: [
-              '- The design pages speak of a wall *per family*; the code tests each window kind, and the subscription then takes its worst window.',
-              '- Code: `scripts/oc_posture.py` (`_band`, `WALL_MARGIN`).',
+              '- A provider limit, a policy wall and a start-admission refusal are different facts. Use each actual owner; no absent wall field means room.',
+              '- Current posture retains provider windows and status but does not classify their wall.',
             ],
           },
           {
             id: 'al-decided', cat: 'al-ask', name: 'Decided by',
             in: 'A subscription with several windows reads as its worst one, and names it.',
             lives: 'The worst band wins (cold < on line < hot < wall). A tie goes to the primary window: weekly for Claude, ChatGPT, Grok, GLM and Open Design; monthly for Kimi, Ollama, Go and Command Code.',
-            back: '**Code**.',
+            back: '**Policy aggregation**, not a current decided-by field.',
             brief: [
               {title: 'Example', lines: [
                 'Kimi at 20:23 on 18 November: its five-hour window cold (0.14), its month hot (1.58), and its monthly code quota hot (1.58). The worst band is hot; two windows tie; the primary, monthly, is named: *kimi hot (decided by monthly)*.',
@@ -2255,17 +2254,17 @@ window.opcHelpContent = {
               'primary_window (config/allocator-providers.json): claude, chatgpt, grok, glm, opendesign → weekly · kimi, ollama, go, cmdcode → monthly · neon → 5h',
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`, `BANDS`) and `config/allocator-providers.json` (`subscription_families.*.primary_window` via `allocator_providers.primary_windows()`).',
+              '- A configured primary window is policy data, not proof that the current reader compares window bands. `oc_posture.build_posture` emits no decided-by result.',
             ],
           },
           {
             id: 'al-claude', cat: 'al-correct', name: 'Claude: your lane', tag: 'the buffer and the programs\' share',
             in: 'Your own Claude use is kept out: Claude is judged on its programs only, against its line less 10 points a day.',
             lives: '`ratio = (burn_h6 × programs\' share) ÷ (line − 10 ÷ 24)`. The share: programs\' Claude API dollars ÷ all Claude API dollars, last six hours.',
-            back: '**Code**: `oc.sh posture`.',
+            back: '**Policy calculation**, not a current reserve or burn writer.',
             brief: [
               {title: 'Why', lines: [
-                'Your Managers, their forks and their jobs run on Claude too, and the allocator governs none of them: they are your lane. The allocator\'s own wakes are in it as well: it is started as a Manager\'s quick worker, so its calls are a Manager job (session root `job:manager-label:…`), not a program, about 1.3 points a day at the rate of 18 November. So 10 points a day (0.4167 an hour) are set aside for that lane from Claude\'s line, and only the programs\' part of the burn is set against what is left. A lane that spends more than its 10 a day still moves the meter: Claude\'s line shrinks, Claude can read hot with no program to blame, and the allocator tells the Manager so.',
+                'The policy separates your own use from governed program work. In the 18 November example the allocator\'s wakes were recorded as a Manager job, about 1.3 points a day; that historical attribution is not the current holder\'s identity. The intended reserve is 10 points a day (0.4167 an hour), with only the programs\' share of measured burn compared against the remainder. Current posture reports recorded lanes and spend but does not produce this reserve calculation.',
               ]},
               {title: 'How the programs\' part is measured', lines: [
                 'A meter cannot tell who spent it, so the code shares the burn out by API dollars: of every Claude call in the last six hours, priced at list rates, the part that belongs to a program. The rest is your Managers, Manager jobs (the allocator itself among them) and forks. At 20:23 on 18 November: $70.28 of $124.57, a share of 0.564.',
@@ -2281,25 +2280,25 @@ window.opcHelpContent = {
               'ratio             = programs_burn_h6 ÷ line_after_buffer',
             ],
             fields: [
-              ['As printed', 'The LINE column shows the whole line (0.9); the band adds *(programs 0.5, line less buffer 0.5)*.'],
-              ['The constant', '`BUFFER_POINTS_A_DAY = 10.0`, in the code. The ladders page\'s `claude_reserve_points_a_day: 10` says the same, but nothing reads it.'],
-              ['On the pages', 'The job page says *the programs\' own burn*; no allocator page says it is measured by API-dollar share. {{al-pages|Pages and the code}}'],
+              ['Current output', 'Recorded program and outside-program USD/call totals, not LINE, a reserve subtraction or a share-adjusted band.'],
+              ['The policy reserve', '10 points a day is a policy value; it is not subtracted by `oc_posture.build_posture`. A displayed ladder budget does not write it.'],
+              ['The calculation gap', 'Automatic reset-segmented burn, program share and reserve-adjusted ratio remain unresolved. Recorded API dollars alone do not supply a missing quota observation.'],
             ],
             fine: [
               '- A call belongs to a program when its session is stamped with one, or names a program root. Otherwise it falls in a lane by its root: `manager:` → Managers, `job:manager-label:` → Manager jobs, `job:manager:` → forks, else other.',
               '- A quick program is a program here, listed on the status page or not: its Claude spend counts in the programs\' share.',
               '- Calls are loaded every 15 minutes, so the share can lag the meter by up to 15 minutes.',
-              '- Code: `scripts/oc_posture.py` (`family_table`, `aggregate_spend`, `program_key`, `outside_lane`, `BUFFER_POINTS_A_DAY`).',
+              '- Current source: `oc_posture.aggregate_spend`, `outside_lane` and `build_posture`. They report recorded spend and lanes without the policy ratio.',
             ],
           },
           {
             id: 'al-peak', cat: 'al-ask', name: 'Peak hours',
             in: 'Hours when a provider counts every call double.',
-            lives: 'In its peak a subscription reads one band hotter: GLM (z.ai) on weekdays 06:00–10:00 UTC; Go (DeepSeek) on weekdays 01:00–04:00 and 06:00–10:00 UTC, on its estimated band.',
-            back: '**Code**; the allocator\'s rule also keeps DeepSeek seats out of the peak.',
+            lives: 'The allocation policy describes a one-band peak adjustment. Current posture does not calculate it. Provider price clocks and actual pool observations remain separate evidence; a clock is not a current band or admission decision.',
+            back: '**Provider price evidence and allocator policy**; posture computes no peak band bump.',
             brief: [
               {title: 'DeepSeek in its peak', lines: [
-                'Go has no real meter: its band comes from an estimate of our own calls, and is lifted in its peak like GLM\'s. What keeps DeepSeek seats out of the peak is a rule of the allocator\'s (among its *never* lines: no DeepSeek in its peak hours) and of the helper cast. `oc.sh usage` shows the peak as *⏰ ×2 peak*.',
+                'Follow the actual permitted pool and the program\'s current seat rules. A historical estimate or peak label is not a fresh pool observation, and posture supplies no band bump to decide a start.',
               ]},
             ],
             runLabel: 'Exactly',
@@ -2310,36 +2309,36 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Ollama, Command Code and Open Design have no peak clock.',
-              '- Code: `scripts/oc_posture.py` (`_band`) and `config/allocator-providers.json` (`subscription_families.*.peak_band_bump` via `allocator_providers.peak_families()`; clocks via `usage_db_prices` `PEAK_CLOCKS`).',
+              '- Provider peak clocks are separate price evidence. The current posture reader does not bump a band; do not infer current admission from a peak label.',
             ],
           },
           {
             id: 'al-stale', cat: 'al-ask', name: 'Stale meters',
             in: 'A meter that could not be read recently.',
-            lives: 'Stale: its reading is over 15 minutes old, or not ok. The code flags it and still prints a band; **the allocator treats it as unknown, never as room.**',
-            back: '**Code** flags it; the allocator\'s rule decides.',
+            lives: 'The allocator\'s rule treats an observation older than its permitted age, failed or unreadable, as unknown, never room. Read the actual status, source and observation time; posture does not manufacture a band.',
+            back: '**Provider owners** report observations; **the allocator** judges their fitness.',
             brief: [
-              {title: 'It heals itself', lines: [
-                'Every ordinary meter read wakes a stale meter that knows how: Grok\'s with one tiny Grok call; Open Design\'s by reading its billing again with the saved login; the Go and Command Code ledger by loading the calls, once its last load is 45 minutes old. The reading says *meter wake in flight; retry about HH:MM*, and the next sample is current. Claude and ChatGPT renew their own logins. Kimi, z.ai, Ollama and OpenRouter have no wake.',
+              {title: 'Read the actual owner', lines: [
+                '`oc.sh usage` reads the owning provider directly; there is no background meter wake or universal credential recovery promise. A failed read remains an explicit failure, not a pending repair job.',
               ]},
               {title: 'If it does not', lines: [
-                'Still stale at the allocator\'s next read after a wake, it runs `oc.sh usage --wake ‹provider›` once, and treats the meter as unknown until it reads current.',
+                'For a deliberate Grok renewal, the current provider-specific form is `oc.sh usage --provider grok --renew`. It is not a renewal command for other providers; a missing credential or unsupported recovery stays unresolved.',
               ]},
             ],
             fields: [
               ['Seen live', '18 November: Grok\'s meter stale for 181 minutes at 19:26 UTC, read as unknown; current again by 20:18 ([ap:AIKX9G], [ap:MYTJDR]).'],
-              ['The DeepSeek estimates', 'Their age is the age of the last call load, and calls load every 15 minutes, so Go\'s and Command Code\'s estimates read *STALE* for a few minutes of most quarter-hours, and for those minutes the allocator counts their bands as unknown. That is normal, not a fault.'],
+              ['DeepSeek pools', 'Start choice uses the pool owner\'s fresh observation where required. An old ledger estimate is not a substitute for that observation or proof of available capacity.'],
             ],
             fine: [
-              '- A wake claims the meter (a lock and a marker) and starts one worker in the background. Each wake has its own limits: Grok\'s gives up after 4 minutes, the call load after 16, Open Design\'s after 1; after a failure, Grok and the call load wait 15 minutes before the next try, Open Design 5.',
-              '- Code: `scripts/oc_posture.py` (`STALE_AFTER`, `stale` in `read_logins`); the ledger\'s own 45 minutes: `STALE_AFTER` in `scripts/oc_usage_ledger.py`. The rule: job page §1.',
+              '- Current source: `oc_posture.read_provider_meters` preserves each adapter\'s status, source, observation time and error. It starts no meter-healing worker.',
+              '- Automatic credential recovery and any absent provider observation remain explicit feature gaps; no compatibility route or inferred zero is authorized.',
             ],
           },
           {group: 'Who spent it, and which login', cat: 'al-ask'},
           {
             id: 'al-spend', cat: 'al-ask', name: 'Who spent it',
             in: 'Each program\'s spend in the last six hours, by subscription and by role.',
-            lives: 'A program\'s points = its API dollars × (points the meter moved ÷ the subscription\'s API dollars), six hours. Roles in five groups; *landed* = no call in 15 minutes.',
+            lives: 'Recorded six-hour USD and call counts by program, family and actual Room role. A missing role is not recorded; no title-based group or landed classification is inferred.',
             back: '**Code**; the allocator reads it to choose whom to step.',
             brief: [
               {title: 'Why it matters', lines: [
@@ -2354,22 +2353,22 @@ window.opcHelpContent = {
               '# Claude, 20:23: 0.836 × 6.0 = 5.0 points ÷ $124.57 = 0.040 a dollar; Conversation view $32.76 → 1.3 points',
             ],
             fields: [
-              ['The five groups', '*conductor* · *authors* (prompt authors, pre-passes) · *auditors* · *doing* (implementers, repair legs, quick workers) · *other*: by the session\'s row code first, then its role, then its agent and title.'],
+              ['Roles', 'The actual Room session role, or not recorded. Authors, auditors and doing-seat policy groups are not reconstructed from row codes, agent names or titles.'],
               ['Outside programs', 'Managers, Manager jobs, forks and other, per subscription.'],
             ],
             fine: [
               '- API dollars at list prices only share the meter out between programs; the meter is the measure.',
-              '- Code: `scripts/oc_posture.py` (`aggregate_spend`, `role_group`, `GROUPS`, `LANDED_AFTER`).',
+              '- Code: `oc_posture.read_spend` and `aggregate_spend`. The point-sharing formula above is policy arithmetic, not current output.',
             ],
           },
           {
             id: 'al-proposal', cat: 'al-ask', name: 'The login proposal',
-            in: 'Which login should take new work: the script\'s suggestion.',
-            lives: '*Stay*, unless the selected login crosses 95% within 50 minutes at its burn, or another login would lose room soon: then *switch*. The second is a rescue, printed as a switch whose reason says how many points would be lost. A sort, not a solve; no memory.',
-            back: '**Code** proposes; the allocator decides.',
+            in: 'Which login should take new work: a policy decision.',
+            lives: 'Current posture reports selected logins and no login proposal. Stay, switch and rescue are allocator judgments under the actual job rules; missing burn or expiry evidence cannot be inferred.',
+            back: '**The allocator** decides; automatic proposal production remains unresolved.',
             brief: [
               {title: 'Claude: three logins', lines: [
-                'Switch when the selected login crosses now, to another login under 90% with at least 10 points left to 95%, the soonest reset first. Rescue early to another login that resets within 36 hours, sooner than the selected one, and would otherwise lose 15 points or more. Else stay.',
+                'The current job policy switches at 92% of the weekly window, or before it would cross that line by the next wake; the next login must be under 90%, soonest reset first. The earlier threshold leaves room for already running sessions. Rescue is a policy choice for at least 15 points expiring within 36 hours, not an emitted proposal.',
               ]},
               {title: 'ChatGPT: two accounts', lines: [
                 'Switch when the selected one crosses now, if the other has at least 10 points. Rescue when the other resets within 24 hours and would lose 20 points or more; a week not yet started (0%, no burn) never counts as expiring. Else stay, naming when it will cross.',
@@ -2377,37 +2376,39 @@ window.opcHelpContent = {
             ],
             runLabel: 'Exactly',
             run: [
-              'crosses now = used ≥ 95, or (95 − used) ÷ burn_h6 ≤ 50 minutes',
+              'policy crossing time = (chosen switch percent − used) ÷ measured burn',
+              '# use the actual account policy: Claude weekly 92%; ChatGPT 95%',
               'room lost   = max(0, (95 − used) − burn_h6 × hours_left)       # if new work stays off it',
             ],
             fields: [
-              ['Which login is selected', 'Claude: the selection file, `claude-account.json`. ChatGPT: the billing account of the newest GPT call.'],
+              ['Which login is selected', '`read_selected_logins` reads Claude through `Room.login_selection` and ChatGPT through the live active selection. It does not infer selection from the newest billed call.'],
               ['What the allocator adds', 'Memory: a switch it did not make stands for six hours unless a wall forces otherwise; a rescue at most once per reset. {{al-decides/al-logins|Logins}}'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`propose_logins`, `_room_lost`, `selected_logins`).',
+              '- Source: `oc_posture.read_selected_logins`; it is a selected-state reader, not a switch or rescue calculator.',
             ],
           },
           {group: 'The command', cat: 'al-command'},
           {
             id: 'al-posture', cat: 'al-command', name: 'oc.sh posture', cmd: 'oc.sh posture',
             in: 'The whole reading, in one table.',
-            lives: 'Read-only, a few seconds. `--json` (schema `oc-posture/1`), `--at TIME` replays a past moment.',
+            lives: 'Read-only facts. `--json` uses schema `oc-posture/1`; `--at TIME` selects recorded calls before a past moment, not a reconstruction of all past state.',
             back: '**Code**: the allocator runs it first at every wake; launching forks and quick launches too; you may.',
             run: [
               'oc.sh posture                                    # the table',
               'oc.sh posture --json                             # the same, for a script',
-              'oc.sh posture --at 2026-11-18T20:23:28Z          # a replay: now = that moment',
+              'oc.sh posture --at 2026-11-18T20:23:28Z          # recorded calls in the six-hour window before that moment',
+              'oc.sh usage_db pace --aim 95 --json              # separate display-only latest-window pace',
             ],
             fields: [
-              ['Reads', 'The usage database, as one read-only snapshot; the status page, live; `oc.sh view --json` for which programs run; the program cards (done, halted, resumed).'],
-              ['Prints', 'Per subscription and login: used, reset, LINE, LOWERED (a spike), BURN 1h · 6h, RATIO 6h · 1h, BAND and *decided by*; then balances, the login proposals, spikes, each program\'s six-hour spend by role group with its governance (*governed*, *governed at defaults*, *done, dormant* or *not governed*) and any hold\'s release, spend outside programs, drift, released holds and measured runaways.'],
-              ['Governed', 'A program that is running (a call in the last 15 minutes, or a busy session; never a registry row alone), not held, not unlined and not sealed. One with no entry ranks below every listed one, as `important, flexible`.'],
+              ['Reads', 'Current Room programs, queue, holds, spikes and roles; read-only recorded usage spend; live provider observations and selected logins outside replay. It does not read mirror YAML or call view to infer governance.'],
+              ['Prints', 'Provider windows, balances and errors; selected logins; stored spikes; program rank, class/care, lifecycle, shows, pause and holds; recorded USD/calls by family and Room role; outside-program spend; stored contradictions and warnings.'],
+              ['Missing policy', 'A program without a queue entry has class, care and unlined not recorded. No governance classification or default policy is synthesized from activity.'],
               ['Options', '`--json`, `--all`, `--at TIME`, `--db FILE`, `--queue-file FILE`, `--no-queue`. The reader reports facts, not band or login decisions.'],
             ],
             fine: [
-              '- A replay is exact for the meters. Calls load up to 15 minutes late, so a replay can count calls that had not arrived at that moment, and a program\'s share can move a little.',
-              '- A replay reads today\'s status page (its order, holds and notes), not the page as it stood then, and no `oc.sh view`: whether a program was running comes from its calls alone.',
+              '- Replay returns no provider meters and selected logins not known. It selects recorded calls in the requested six-hour interval; current Room program and queue facts remain current, not historical snapshots.',
+              '- Stored calls may have arrived after the requested moment. Replay does not restore old burns, bands, login proposals, governance or release decisions.',
               '- Code: `scripts/oc_posture.py` (`build_posture`, `main`).',
             ],
           },
@@ -2568,7 +2569,7 @@ window.opcHelpContent = {
         title: 'A worked example',
         sub: '18 November, 20:23 UTC: every number traced',
         lead: [
-          '**One real reading, followed number by number.** `oc.sh posture` printed the table below at 20:22:49 UTC on 18 November 2026; its JSON at 20:23:28 UTC gives the figures traced here from the raw meter rows. Every number can be worked out again from the formulas in {{al-reading|The reading}}.',
+          '**A historical reading, followed number by number.** The retained 18 November 2026 table and trace below explain the policy arithmetic; they are not current output. Current posture reports provider evidence and recorded spend, without these band, burn or proposal fields. {{al-reading|The current reading and calculation gaps}}',
         ],
         cards: [
           {cat: 'al-ask', title: 'Claude: on line', lines: [
@@ -2579,7 +2580,7 @@ window.opcHelpContent = {
           ]},
         ],
         items: [
-          {group: 'The reading, as printed', sub: 'Claude and Kimi rows; the other subscriptions below', cat: 'al-command'},
+          {group: 'The historical reading, as printed', sub: 'Claude and Kimi rows; not current output', cat: 'al-command'},
           {code: [
             'Posture · 2026-11-18T20:22:49Z (live) · aim 95% · Claude buffer 10 points a day',
             'FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND',
@@ -2648,12 +2649,12 @@ window.opcHelpContent = {
             '**Nothing was sent.** Allocator-002 read the same figures at its 20:19 UTC wake (wake 7, [ap:MYTJDR]): Claude on line; ChatGPT on line, its busy hour finished; Grok\'s meter healed. Kimi read hot because of Conversation view\'s Kimi Conductor, as planned.',
             '**A default step, set aside with a reason.** The default step for a hot Kimi (that program\'s Conductor back to Opus at its next handoff) would have moved about 0.6 points an hour onto Claude, the scarcer subscription. So it took no step, and wrote down when to look again: when Kimi\'s 95% projects within 3 days. Its job page allows exactly that: the default steps, departed from with a stated reason.',
           ]},
-          {group: 'Run it again yourself', cat: 'al-command'},
+          {group: 'Read the recorded calls for that interval', cat: 'al-command'},
           {code: [
-            'oc.sh posture --at 2026-11-18T20:23:28Z            # the table, as of that moment',
-            'oc.sh posture --at 2026-11-18T20:23:28Z --json     # the figures, to two decimals',
+            'oc.sh posture --at 2026-11-18T20:23:28Z            # recorded calls before that moment, with current Room facts',
+            'oc.sh posture --at 2026-11-18T20:23:28Z --json     # no provider meters or selected-login reconstruction',
           ]},
-          {note: '**A replay is exact for the meters, not quite for the programs\' share.** Every meter figure replays exactly. But calls load up to 15 minutes late, so a replay counts calls that had not yet arrived at that moment: replayed at 20:41, Claude\'s dollars read $129.27 instead of $124.57, and its ratio 0.95 instead of 0.96. The figures on this page are the live ones. A replay also reads today\'s status page, not the page as it stood then, and no `oc.sh view`: a program counts as running from its calls alone.'},
+          {note: '**Replay is not historical state reconstruction.** It selects recorded calls in the six hours before the requested moment, with current Room program and queue facts. It returns no provider meters and selected logins not known. It cannot reproduce the historical table\'s meter burns, bands, proposals or governance; missing historical computation remains unresolved.'},
         ],
       },
       {
@@ -7330,45 +7331,45 @@ window.opcHelpContent = {
         {term: 'Receipt', text: 'A word the scripts use for several things, none of them an answer: a fork\'s result Anchor Point; the id of a sent message, which `--wait-on` takes to re-attach; the record of a test run. This Help says *report* and *delivery confirmation* instead.'},
       ]},
       {title: 'The allocator: the reading', terms: [
-        {term: 'Subscription', also: ['subscriptions', 'family', 'families', 'subscription family'], text: 'One plan with all its logins, as the allocator counts it: Claude (three Max logins), ChatGPT (two), Grok, Kimi, GLM on z.ai, Ollama and Open Design; and Go and Command Code, which have no meter and are banded from estimates. The code calls it a family: `allocator_providers.meter_families()` names them by meter and `call_families()` by a call\'s route, from `config/allocator-providers.json`.'},
-        {term: 'Login', also: ['logins'], text: 'One account on one plan: `personal`, `work` and `third` for Claude; `personal` and `work` for ChatGPT; `main` for a plan with one account. Each has its own meter.'},
-        {term: 'Window', also: ['windows', 'window kind', 'five-hour window', 'weekly window', 'monthly window'], text: 'One limit of a login\'s meter, with its own reset: `5h`, `weekly`, `monthly` (Kimi also reports `monthly:code`). Each window is read on its own; the windows of one kind are added across logins.'},
+        {term: 'Subscription', also: ['subscriptions', 'family', 'families', 'subscription family'], text: 'A declared subscription family and its actual accounts. Provider, model and family identities come from `config/allocator-providers.json`; a model\'s maker is not the plan that carried a call. Posture preserves provider evidence without producing a family band.'},
+        {term: 'Login', also: ['logins'], text: 'An actual registered account on a provider. Use its recorded label and observation; neither a historical account list nor an absent label proves a current identity.'},
+        {term: 'Window', also: ['windows', 'window kind', 'five-hour window', 'weekly window', 'monthly window'], text: 'A provider-reported allowance with its own identity, unit, usage and reset. Current observations retain each window separately; missing values remain unknown, not an inferred common period.'},
         {term: 'Point', also: ['points'], text: 'One percent of one login\'s window. Claude\'s three logins make 300 points a week; Kimi\'s one login, 100 a month. Lines and burns are in points an hour.'},
-        {term: 'Line', also: ['pace line', 'steady pace', 'line less buffer'], text: 'The steady pace that would land a login at 95% exactly at its reset: `max(95 − used, 0) ÷ hours left`, in points an hour (`login_line` in `oc_posture.py`). A window\'s line is the sum over its logins. Not the same as an allocator line (a message) or lines N (a ceiling).'},
-        {term: 'Refilled', text: 'A weekly or monthly login within 3 hours of its reset, counted as already refilled: its line is `95 ÷ (hours left + period)` (`REFILL_WITHIN_H = 3.0`).'},
-        {term: 'Burn', also: ['burns', 'six-hour burn', 'one-hour burn'], text: 'The points an hour a meter really moved over the last six hours (or the last one), never across a reset: `burn_h6` and `burn_h1`, from `_burns` and `_segments` in `usage_db_quota.py`.'},
-        {term: 'Ratio', also: ['ratios'], text: 'Six-hour burn ÷ line, each summed over a window\'s logins; for Claude, the programs\' burn ÷ the line less your lane. `ratio` in `oc_posture.py`. The one-hour ratio, `ratio_h1`, is printed and never sets a band.'},
-        {term: 'Band', also: ['bands', 'cold', 'on line', 'hot'], text: 'One word per window and per subscription: cold (ratio under 0.7), on line (0.7 to 1.3), hot (over 1.3), or wall. `_band`, `COLD_BELOW`, `HOT_OVER` in `oc_posture.py`.'},
-        {term: 'Wall', text: 'Every login of a window at 92% or more (95 − 3), or at its limit (`WALL_MARGIN = 3.0`). The allocator then closes that subscription to programs.'},
-        {term: 'Decided by', also: ['primary window'], text: 'The window whose band is the subscription\'s: the worst, a tie going to the primary window (weekly for Claude, ChatGPT, Grok, GLM and Open Design; monthly for Kimi, Ollama, Go and Command Code). `decided_by`, `allocator_providers.primary_windows()` (`config/allocator-providers.json`).'},
-        {term: 'Your lane', also: ['lane', 'buffer', 'Claude buffer'], text: 'Your own Claude use (your Managers, their forks and their jobs, the allocator\'s own wakes included), which the allocator does not govern: 10 points a day (0.4167 an hour) come off Claude\'s line for it, and only the programs\' share of the burn is set against the rest. `BUFFER_POINTS_A_DAY = 10.0`, a constant in `oc_posture.py`.'},
-        {term: 'Programs\' share', also: ['programs\' burn'], text: 'Of all Claude API dollars in the last six hours, the part spent by programs. Claude\'s burn × that share is the programs\' burn. `claude_program_share_h6`, `programs_burn_h6`.'},
-        {term: 'Peak hours', also: ['peak'], text: 'Hours a provider counts every call double: z.ai weekdays 06:00–10:00 UTC (GLM reads one band hotter); Go weekdays 01:00–04:00 and 06:00–10:00 UTC (on its estimated band; and the allocator names no DeepSeek seat then). `allocator_providers.peak_families()` (`config/allocator-providers.json`); `PEAK_CLOCKS` in `usage_db_prices.py`.'},
-        {term: 'Stale meter', also: ['stale', 'stale meters'], text: 'A meter whose reading is over 15 minutes old, or not ok: flagged, and still banded, by the code; unknown, never room, to the allocator. `STALE_AFTER`, `stale`.'},
-        {term: 'Meter wake', text: 'A reader renewing a stale meter by itself: one tiny Grok call for Grok, a fresh billing read for Open Design, a call load for the Go and Command Code ledger; by hand, `oc.sh usage --wake ‹provider›`.'},
-        {term: 'Ledger estimate', text: 'For Go and Command Code, which have no meter: a window\'s percent worked out from our own calls at list prices, model by model against each model\'s allowance. Stored every 5 minutes and banded by the reading, labelled *estimated* (`_share_used` in `oc_usage_ledger.py`).'},
-        {term: 'Role group', also: ['role groups', 'landed'], text: 'Who in a program spent it: conductor, authors, auditors, doing, other. A group is *landed* when its last call is over 15 minutes old. `role_group`, `GROUPS`, `LANDED_AFTER`.'},
-        {term: 'Login proposal', also: ['proposal'], text: 'The reading\'s suggestion of which login should take new work: stay, or switch, at 95% or early to rescue room about to expire (a rescue prints as a switch). A sort with no memory: `propose_logins`.'},
-        {term: 'Banked reset', also: ['banked resets'], text: 'A saved reset on a Claude login, which you may spend with a click. Never counted as room by the allocator; only `oc.sh usage` shows them.'},
+        {term: 'Line', also: ['pace line', 'steady pace', 'line less buffer'], text: 'Policy pace to an aim: remaining percent divided by hours left. Current `usage_db_quota.display_pace` uses the latest stored provider window, target 100% unless `--aim` is explicit; `oc.sh usage_db pace --aim 95 --json` requests 95%. It is display-only, not a band or an allocator directive.'},
+        {term: 'Refilled', text: 'The allocation policy\'s near-reset calculation: a long window within 3 hours of reset uses `95 ÷ (hours left + period)`. Current display pace does not synthesize that refill or a future reset; automatic production remains unresolved.'},
+        {term: 'Burn', also: ['burns', 'six-hour burn', 'one-hour burn'], text: 'The intended meter movement per hour inside one reset period. Current posture supplies recorded spend but no automatic burn history; reset-segmented burn remains unresolved, not zero.'},
+        {term: 'Ratio', also: ['ratios'], text: 'The allocation policy\'s burn divided by line, with its stated Claude reserve/share adjustment. Current posture emits neither ratio nor share-adjusted burn.'},
+        {term: 'Band', also: ['bands', 'cold', 'on line', 'hot'], text: 'The policy classification: cold below ratio 0.7, on line through 1.3, hot above it, or wall. Current posture does not compute it; missing band evidence is not available room.'},
+        {term: 'Wall', text: 'The allocation policy\'s near-limit condition, distinguished from a provider refusal and a start-admission gate. Current posture reports actual windows and errors but no automatic wall classification.'},
+        {term: 'Decided by', also: ['primary window'], text: 'The policy rule for selecting a family\'s worst window band, using the primary window to break a tie. Current posture emits no decided-by result; configuration alone is not a computed comparison.'},
+        {term: 'Your lane', also: ['lane', 'buffer', 'Claude buffer'], text: 'The policy reserve for your own Claude use, separate from program allocation. Current posture reports outside-program spend without subtracting the policy\'s 10 points a day or synthesizing a reserve-adjusted ratio.'},
+        {term: 'Programs\' share', also: ['programs\' burn'], text: 'The policy\'s program share of Claude API dollars, used to apportion a measured burn. Current posture records program and outside-program USD/calls; it does not compute that quota-share result.'},
+        {term: 'Peak hours', also: ['peak'], text: 'A provider\'s declared price clock, distinct from model-maker identity or launch admission. Current posture does not raise a band during a peak. Follow the actual provider evidence and current authorized seat policy.'},
+        {term: 'Stale meter', also: ['stale', 'stale meters'], text: 'An observation too old or unsuccessful for the decision. Read actual status, source and observation time; unknown is never room. A posture band is not manufactured for it.'},
+        {term: 'Meter wake', text: 'A provider-specific renewal act, not a universal automatic repair. The deliberate Grok form is `oc.sh usage --provider grok --renew`; ordinary usage reads have no background meter wake, and unsupported credential recovery remains unresolved.'},
+        {term: 'Ledger estimate', text: 'An estimate derived from recorded calls rather than a provider-reported allowance. It must retain its actual source and limitations; it is not a substitute for the fresh pool observation required at a start.'},
+        {term: 'Role group', also: ['role groups', 'landed'], text: 'An allocation-policy grouping, not a current title classifier. Posture groups recorded spend by the actual Room session role or not recorded; it infers neither a five-group role nor a landed status.'},
+        {term: 'Login proposal', also: ['proposal'], text: 'A stay, switch or rescue decision under the allocator\'s current job rules. Posture reports actual selected logins, not a computed proposal; automatic proposal production remains unresolved.'},
+        {term: 'Banked reset', also: ['banked resets'], text: 'A saved provider reset that needs your own authorized click, never inferred capacity. Missing banked-reset observations or display owners remain unresolved; a command name alone does not prove them.'},
       ]},
       {title: 'The allocator: deciding and telling', terms: [
         {term: 'Allocator', also: ['Allocator-NNN', 'Allocator-001', 'Allocator-002', 'allocator agent'], text: 'The standing `role:allocator` holder. `config/standing_roles.toml` declares its Dock, template, ladder, row and pass instructions; `oc.sh standing holder allocator` reads its actual holder from Room. A historical session or model is not current identity.'},
         {term: 'Wake', also: ['wakes'], text: 'One pass of the allocator, about every 50 minutes: read, judge, decide, act, record, set the next timer. Each leaves a `⏱️ HH:MM UTC` record under its page.'},
         {term: 'Covering', also: ['starting', 'overdue', 'stopped'], text: 'The standing-agent display\'s observation of a held role and its process. For allocator facts, `oc.sh standing holder allocator --json` reads held or no_holder, process, deadline and stand-down through Room; unknown process evidence remains not known.'},
-        {term: 'Posture', also: ['postures'], text: 'A program\'s standing orders from the allocator: `run` or `pause`, its lines, its closed subscriptions, its default seats, its next Conductor. Also the name of the reading, `oc.sh posture` (schema `oc-posture/1`).'},
+        {term: 'Posture', also: ['postures'], text: 'Allocation policy read through Room.allocator, distinct from the evidence report `oc.sh posture` (schema `oc-posture/1`). A displayed message or note is not a second policy store.'},
         {term: 'Status page', also: ['allocator queue', 'allocator-queue'], text: 'The one-way display mirror [ap:153CP4] of the typed allocator queue, holds and spikes in engine.sqlite3. Read it through Room or `oc.sh allocator_queue show`; change it through the typed writer, not by editing mirror YAML. A missing entry is not a recorded class or care.'},
-        {term: 'Class', also: ['critical', 'important', 'background'], text: 'How much a program matters: critical (never paused on a forecast), important (the default), background (only room that would go unused). `ordinary` reads as important.'},
-        {term: 'Care', also: ['strict', 'careful', 'flexible'], text: 'How far down a ladder a program\'s seats may go, from strict (the cast as written) to open (last resorts too); the default is flexible. It decides whether a hot subscription costs a program a cheaper seat or a worker.'},
-        {term: 'Hold', text: 'Your hold on one program, with why and what releases it (`release:`; `held_at` dates it): the allocator never starts or resumes it and sends it no line, and lifts it once its release is met.'},
+        {term: 'Class', also: ['critical', 'important', 'background'], text: 'How much a program matters under its chosen policy. A new queue entry requires explicit class and care; absent class is not recorded, and ordinary is not an accepted class alias.'},
+        {term: 'Care', also: ['strict', 'careful', 'flexible'], text: 'The explicit queue choice among strict, careful, flexible and open, interpreted by the allocator\'s job rules. Missing care stays not recorded, not flexible by inference.'},
+        {term: 'Hold', text: 'A typed hold with its actual reason, release kind and state. Timed and sealed releases have explicit transactional owners; automatic resume release is not established. An authorized lift needs the real program and reason.'},
         {term: 'Hold release', also: ['release:', 'released hold', 'released holds'], text: 'The explicit release chosen when creating a hold: resume, dan, sealed with actual blockers, or at a UTC time. The typed store owns release acts; automatic launch or steer release is not established by the current callers. Read the actual hold state. Not the archive\'s release.'},
         {term: 'Unlined', also: ['unlined: true'], text: 'A status-page entry for a program that runs on your terms: the allocator does not govern it and sends it no line. Neither a hold nor a release, so nothing lifts it.'},
-        {term: 'Governed at defaults', also: ['governance'], text: 'A running program with no status-page entry, governed as `important, flexible` and ranked below every listed entry: `governance` in `oc.sh posture`. Running means a call in the last 15 minutes or a busy session.'},
-        {term: 'Done, dormant', also: ['dormant'], text: 'A program whose card says done and that shows no sign of running: not governed and not drift; its entry goes at seal.'},
-        {term: 'Planned spike', also: ['spike', 'spikes'], text: 'Heavy use you plan: from when it is written until a named program spends (from `from` − 2 h on) or `release_by` passes, each covered line is multiplied by `pace`. `spikes:` on the status page; `spike_state`, `spike_factor`.'},
-        {term: 'Runaway spike', also: ['runaway'], text: 'A login burning far faster than its work explains: one-hour burn over 3 × the six-hour burn, and at least 3 points an hour, on a fresh meter. `runaways` in `oc.sh posture` names the programs drawing it; the allocator pauses the one drawing it at once, never a critical one.'},
-        {term: 'Drift', text: 'Where the status page and the machines disagree: a full program running but not listed, a listed one quiet for 24 hours with no hold (not one waiting on you, done or unlined), a held one running, a hold whose reason looks met. `drift[]` in `oc.sh posture`.'},
-        {term: 'Seat ladder', also: ['seat ladders', 'ladder', 'ladders', 'rung', 'rungs', 'preferred', 'acceptable', 'last resort'], text: 'For one kind of role, the seats you allow in three rungs: preferred, acceptable, last resort; a seat on no rung never runs there. 🪜 SEAT LADDERS [ap:UM3CSW], schema `seat-ladders/1`; its `roles:` say which role uses which ladder.'},
-        {term: 'Allocator line', also: ['🎛️ ALLOCATOR line'], text: 'The allocator\'s one-line message to a Conductor, `🎛️ ALLOCATOR · run|pause · …`, then advice: binding, default, advice. Sent with `oc.sh steer --allocator`; obeyed by the rules of the Allocator lines page [ap:1Z061L].'},
+        {term: 'Governed at defaults', also: ['governance'], text: 'A policy concept, not a current posture classification. A missing queue entry supplies no class, care or unlined choice; the reader does not synthesize important/flexible from activity.'},
+        {term: 'Done, dormant', also: ['dormant'], text: 'A work description that must not replace current Room lifecycle, shows or pause facts. A done card is not automatic queue removal; seal owns its explicit cleanup.'},
+        {term: 'Planned spike', also: ['spike', 'spikes'], text: 'A typed record of intended heavy use, with programs, families, starts_at, release_by, pace and state. Posture reports it; automatic line lowering and spend-based start recognition remain unresolved, not supplied by the mirror.'},
+        {term: 'Runaway spike', also: ['runaway'], text: 'The policy\'s exceptional measured burn increase. Current posture supplies no automatic runaway classification or last-hour cause list. Do not infer one from missing burn; the substantive detection feature remains unresolved.'},
+        {term: 'Drift', text: 'Current posture lists stored contradictions: a sealed program still queued, an active hold without a reason, or a spike stored as expired. It does not infer inactivity, governance or a release from prose.'},
+        {term: 'Seat ladder', also: ['seat ladders', 'ladder', 'ladders', 'rung', 'rungs', 'preferred', 'acceptable', 'last resort'], text: 'Typed seats and role mappings, read through Room.allocator_ladders in preferred, acceptable and last-resort order. 🪜 SEAT LADDERS [ap:UM3CSW] is a one-way mirror, not a launch reader or fallback cache.'},
+        {term: 'Allocator line', also: ['🎛️ ALLOCATOR line'], text: 'A directive committed with policy and core Mail by Allocator.commit_directive_and_notify. Use `oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V` with actual decision JSON and current version; a plain labeled steer is not a policy writer.'},
         {term: 'Lines N', also: ['lines', 'primary worker', 'primary workers'], text: 'In a line, a ceiling on the program\'s running primary workers: the roles your ladders map to implementers. Never a target.'},
         {term: 'Closed', also: ['closed:', 'closed subscriptions'], text: 'In a line, the subscriptions on which no new seat starts. Each line\'s list replaces the last; `closed: none` opens them all.'},
         {term: 'Default seats', also: ['seats:'], text: 'In a line, the seat for a role from its next start: swappable for another on the same ladder, the same class or cheaper.'},
@@ -7378,9 +7379,9 @@ window.opcHelpContent = {
         {term: 'Start ramp', text: 'A program\'s first 3 hours after a start or a restart: never stepped up, checked at every wake.'},
         {term: 'Never lines', also: ['never-lines'], text: 'What the allocator never does, checked before anything is sent: never stop, launch, halt or seal a program; never a seat off your ladders or against your rules; no DeepSeek in its peak hours.'},
         {term: 'Menu', also: ['recipe', 'recipes', 'shape library'], text: 'The priced menu [ap:XSCRU6]: 14 recipes (Q, S, B) and 5 modifiers, priced at one decimal in points from real programs. It prices a choice; it never forecasts a program.'},
-        {term: 'Seed advice', also: ['Allocator seed advice'], text: 'The block a fork that launches a program writes into its Brief, or a quick program\'s job, from `oc.sh posture` and the menu: a recipe, seats, lines and a price.'},
-        {term: 'Launch posture line', also: ['posture line'], text: 'What `oc.sh quick` and `oc.sh seat quick` print: each seat\'s subscription and band, and a ⚠️ line naming the next open seat when one reads hot or wall. `posture_lines` in `oc_seat_posture.py`.'},
-        {term: 'Login switch', text: 'A move of the login new work uses: Claude with `oc.sh claude_accounts use` (new work only), ChatGPT with `oc.sh chatgpt_accounts use` (every running GPT session\'s next calls). Made by the allocator on the reading\'s proposal; by the Manager only on your word.'},
+        {term: 'Seed advice', also: ['Allocator seed advice'], text: 'A launching fork\'s recorded judgment in the Brief: recipe, seats, lines and a price. It declares neither exclusions nor typed queue policy; those require their actual launch or queue acts.'},
+        {term: 'Launch posture line', also: ['posture line'], text: 'Start choice uses choose_seat over declared exclusions, closures and typed ladders, with no band ranking. An explicit model is admitted as requested or refused by name, not silently swapped after a warning.'},
+        {term: 'Login switch', text: 'An actual selection act: `oc.sh claude_accounts use LABEL` for new Claude work; `oc.sh chatgpt_accounts use LABEL` for GPT selection. The allocator decides under its job rules, not an emitted posture proposal. Resident account behavior requires its own actual owner evidence.'},
         {term: 'Manager notice', also: ['notice', 'notices'], text: 'The allocator\'s message to the Manager: at most one a wake, only when something needs it. It arrives as *Seat allocator writes:*.'},
         {term: 'Dry run', also: ['freeze'], text: 'The allocator deciding and recording as live, but sending no line and switching no login; the Manager still gets its notices. *Freeze* returns it to a dry run.'},
       ]},
