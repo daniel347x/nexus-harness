@@ -167,3 +167,23 @@ def test_engage_fails_visibly_on_room_error():
     room = FakeRoom(error={"code": "store_unreadable", "message": "corrupt store"})
     with pytest.raises(RuntimeError, match="Room.program failed"):
         engage.read_program(room, "[ap:T9Z3NQ]")
+
+
+@pytest.mark.parametrize("shows", ["prompt open", "running"])
+def test_busy_workers_are_askable_at_the_next_native_pause(shows):
+    workers, remaining = engage.workers_of({
+        "program": {"lead": "lead"},
+        "open_sessions": [{
+            "id": "busy-worker", "engine": "antigravity", "shows": shows,
+            "started_at": 1000.0, "context_tokens": 100, "context_window": 1000,
+            "context_target": 0.9,
+        }],
+    })
+    assert remaining == 0
+    assert workers[0]["askable"] is True
+    assert "turn closes" not in workers[0]["why"]
+
+
+def test_engagement_guidance_does_not_teach_queued_asks():
+    source = Path(engage.__file__).read_text(encoding="utf-8")
+    assert "queues for delivery after its turn closes" not in source
