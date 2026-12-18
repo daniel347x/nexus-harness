@@ -622,7 +622,7 @@ def test_dispatch_two_tx_and_self_fork_auto_ring_use_waiter_address_for_and_dedu
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6-sol"},
-                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                    "tokens": {"input": 10000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 },
             ],
         )
