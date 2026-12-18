@@ -1134,6 +1134,87 @@ def test_claude_delete_guard_pretooluse_and_can_use_tool_denial_notices(tmp_path
         eng.close()
 
 
+def test_claude_delete_guard_managed_store_denies_without_desk_notice_on_both_hooks(tmp_path: Path) -> None:
+    """Claude PreToolUse and can_use_tool deny managed_home_rel with purge hint and 0 Desk notices while rm -rf $HOME still notifies."""
+    eng = _open_full_engine(tmp_path)
+    h, sess, enqueued = _make_session_for_delete_guard(tmp_path, eng=eng)
+    try:
+        exec_id = sess.execution_id
+        managed_cmd = f'rm -rf "{Path.home()}/.local/state/opencode-companion/claude-headless/run-1"'
+
+        # (a) PreToolUse on managed claude-headless path: denies with purge hint and zero Desk notices.
+        pre_ev = {
+            "type": "control_request",
+            "request_id": "req-mgd-pre",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": host_mod.ROOT_SEARCH_HOOK,
+                "tool_use_id": "toolu_claude_mgd_pre",
+                "input": {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess.sid,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": managed_cmd},
+                    "cwd": str(tmp_path),
+                },
+            },
+        }
+        sess._handle_hook_callback(pre_ev)
+        hook_out = enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]
+        assert hook_out["permissionDecision"] == "deny"
+        assert "oc.sh history purge --key K [--apply]" in hook_out["permissionDecisionReason"]
+        assert "oc.sh backup decide" not in hook_out["permissionDecisionReason"]
+        assert 'oc.sh ask "role:desk"' not in hook_out["permissionDecisionReason"]
+        assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE key LIKE 'delete-guard:%'")[0]["n"] == 0
+
+        # (b) can_use_tool on managed claude-headless path: denies with purge hint and zero Desk notices.
+        can_ev = {
+            "type": "control_request",
+            "request_id": "req-mgd-can",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "tool_use_id": "toolu_claude_mgd_can",
+                "input": {"command": managed_cmd},
+            },
+        }
+        sess._handle_control_request(can_ev, json.dumps(can_ev))
+        can_resp = enqueued[-1]["frame"]["response"]["response"]
+        assert can_resp["behavior"] == "deny"
+        assert "oc.sh history purge --key K [--apply]" in can_resp["message"]
+        assert "oc.sh backup decide" not in can_resp["message"]
+        assert 'oc.sh ask "role:desk"' not in can_resp["message"]
+        assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE key LIKE 'delete-guard:%'")[0]["n"] == 0
+
+        # (c) Control: rm -rf "$HOME" still denies AND commits its Desk notice.
+        home_ev = {
+            "type": "control_request",
+            "request_id": "req-home-ctrl",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": host_mod.ROOT_SEARCH_HOOK,
+                "tool_use_id": "toolu_claude_home_ctrl",
+                "input": {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess.sid,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": 'rm -rf "$HOME"'},
+                    "cwd": str(tmp_path),
+                },
+            },
+        }
+        sess._handle_hook_callback(home_ev)
+        assert enqueued[-1]["frame"]["response"]["response"]["hookSpecificOutput"]["permissionDecision"] == "deny"
+        rows = eng.read("SELECT key, sender, \"to\" FROM messages WHERE key LIKE 'delete-guard:%' ORDER BY id ASC")
+        assert len(rows) == 1
+        assert rows[0]["key"] == f"delete-guard:{exec_id}:toolu_claude_home_ctrl"
+        assert rows[0]["sender"] == exec_id
+        assert rows[0]["to"] == "role:desk"
+    finally:
+        h.close_stores()
+        eng.close()
+
+
 def test_claude_delete_guard_notice_failure_never_overturns_denial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

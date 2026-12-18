@@ -235,7 +235,7 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
                 dec_dir,
             )
 
-    # P4 N1.5 MANAGED roots — exact bidirectional containment (self, child, AND ancestor!) + prune hint.
+    # P4 N1.5 MANAGED roots — exact bidirectional containment (self, child, AND ancestor!) + purge hint.
     managed_cases = [
         home / ".gemini" / "antigravity-cli",
         home / ".gemini" / "antigravity-cli" / "brain" / "sess-1",
@@ -247,12 +247,16 @@ def test_create_decision_refuses_bad_roles_refs_relative_globs_danger_managed_an
     ]
     for mpath in managed_cases:
         mpath.mkdir(parents=True, exist_ok=True)
-        with pytest.raises(bd.GuardError, match=r"oc\.sh history prune --key K \[--now\]"):
+        with pytest.raises(bd.GuardError) as exc_info:
             bd.create_decision(
                 bd.DecisionRequest("delete", [str(mpath)], "dan", "[ap:000001]", "test"),
                 cat,
                 dec_dir,
             )
+        msg = str(exc_info.value)
+        assert "oc.sh history purge --key K [--apply]" in msg
+        assert msg.endswith("; use: oc.sh history purge --key K [--apply]")
+        assert "history prune" not in msg
 
     # Configured Backup Vault / state / decisions roots — exact bidirectional containment.
     (cat.local_root / "snapshots" / "s1").mkdir(parents=True, exist_ok=True)

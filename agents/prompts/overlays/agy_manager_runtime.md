@@ -7,7 +7,10 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
 - **Identity and paths.** Your `agy-…` host execution ID is not your native conversation UUID.
   Never pass either to an OpenCode fuzzy resolver or OpenCode session API. Your working
   directory is an isolated launch workspace, not a project. Use absolute repository and
-  scratch paths in commands and file tools; never put task files in that workspace.
+  scratch paths in commands and file tools; never put task files in that workspace. Put disposable
+  scratch in `/tmp` or `/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/<project>/`, never in
+  `~/.gemini/antigravity-cli/brain/<cid>/scratch/` (History-owned; leave anything already under
+  `~/.gemini/antigravity-cli/` for History cleanup rather than running `rm -rf`).
 - **Tools.** Use the advertised native tools, including `run_command`, `read_file`, `write_file`,
   `edit_file`, `search_web` and `manage_task`. Workflowy names are `mcp_workflowy_node`,
   `mcp_workflowy_anchor`, `mcp_workflowy_beacon`, `mcp_workflowy_glimpse`,

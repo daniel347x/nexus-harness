@@ -585,6 +585,31 @@
     "@HOME@/.config/other-tool"
    ],
    "why": "step 4 admits only when every target is approved: one unapproved sibling keeps the whole command refused"
+  },
+  {
+   "id": "managed-antigravity-brain-scratch",
+   "command": "rm -rf @HOME@/.gemini/antigravity-cli/brain/58fcfebb/scratch",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "code": "managed",
+   "paths": [
+    "@HOME@/.gemini/antigravity-cli/brain/58fcfebb/scratch"
+   ],
+   "why": "History-owned managed_home_rel descendant refuses with code=managed"
+  },
+  {
+   "id": "managed-approved-does-not-lift",
+   "command": "rm -rf @HOME@/.gemini/antigravity-cli/brain/58fcfebb/scratch",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "code": "managed",
+   "approved": [
+    "@HOME@/.gemini/antigravity-cli/brain/58fcfebb/scratch"
+   ],
+   "paths": [
+    "@HOME@/.gemini/antigravity-cli/brain/58fcfebb/scratch"
+   ],
+   "why": "step 3 managed_hit runs strictly before allowed and step 4 approved: History-owned paths stay refused (code=managed) even when listed in approved"
   }
  ]
 }

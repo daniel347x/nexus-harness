@@ -688,3 +688,117 @@ def test_status_no_swallow_check_no_cli_check_and_retired_verbs_rejected(
             capsys.readouterr()
     finally:
         store.close()
+
+
+def test_bridge_managed_refusal_suppresses_desk_notice_and_send_denial_notice_body_is_truthful(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """OpenCode cmd_bridge routes notice emission through delete_guard.check (0 Desk notices on managed; danger still notifies with truthful body)."""
+    store = _make_full_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "mgr-1", role="manager", seat="role:primary", holds_seat=1)
+            _seed_session(tx, "desk-1", role="standing", seat="role:desk", seat_number=1, holds_seat=1)
+            _seed_session(tx, "ses_worker", role="worker")
+        set_delete_guard_mode(store, mode="enforce", expected_version=0, caller="mgr-1", env={}, now=400.0)
+        worker_env = {"OPENCODE_SESSION_ID": "ses_worker"}
+
+        # 1. Managed target through real cmd_bridge: denies with purge hint, notice is None, zero messages rows.
+        managed_path = f"{FIXTURE_ENV['home']}/.gemini/antigravity-cli/brain/abc/scratch"
+        rc_mgd, ans_mgd = _run_bridge(
+            {
+                "command": f"rm -rf {managed_path}",
+                "cwd": "/tmp",
+                "session": "ses_worker",
+                "chain": ["ses_worker"],
+                "call_id": "call_bridge_managed_1",
+                "backend": "opencode",
+                "environment": FIXTURE_ENV,
+            },
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            store=store,
+            env=worker_env,
+            decisions_dir=tmp_path / "decisions",
+        )
+        assert rc_mgd == 0
+        assert ans_mgd["deny"] is True
+        assert ans_mgd["outcome"] == "refused"
+        assert ans_mgd["notice"] is None
+        assert "oc.sh history purge --key K [--apply]" in ans_mgd["message"]
+        assert "oc.sh backup decide" not in ans_mgd["message"]
+        assert 'oc.sh ask "role:desk"' not in ans_mgd["message"]
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 2. Protected-root danger delete through real cmd_bridge still commits its Desk notice with truthful body.
+        rc_dng, ans_dng = _run_bridge(
+            {
+                "command": 'rm -rf "$HOME"',
+                "cwd": "/tmp",
+                "session": "ses_worker",
+                "chain": ["ses_worker"],
+                "call_id": "call_bridge_danger_1",
+                "backend": "opencode",
+                "environment": FIXTURE_ENV,
+            },
+            monkeypatch=monkeypatch,
+            capsys=capsys,
+            store=store,
+            env=worker_env,
+            decisions_dir=tmp_path / "decisions",
+        )
+        assert rc_dng == 0 and ans_dng["deny"] is True
+        assert ans_dng["notice"]["sent"] is True
+        assert ans_dng["notice"]["key"] == "delete-guard:ses_worker:call_bridge_danger_1"
+        row_dng = Room.over(store).message_by_key("delete-guard:ses_worker:call_bridge_danger_1")
+        assert row_dng["ok"] is True
+        assert "Review with `oc.sh backup decide`" not in row_dng["data"]["body"]
+        assert "Protected root — cannot be approved via `oc.sh backup decide`" in row_dng["data"]["body"]
+        assert "`oc.sh room answer`" in row_dng["data"]["body"]
+
+        # 3. Direct send_denial_notice body wording per refusal code.
+        oc_delete_guard.send_denial_notice(
+            store,
+            session="ses_worker",
+            call_id="call_direct_danger",
+            command_summary='rm -rf "$HOME"',
+            refusal={"code": "danger", "form": "rm -r", "target": '"$HOME"', "reason": "home folder"},
+            cwd="/tmp",
+            env=worker_env,
+            now=401.0,
+        )
+        body_danger = Room.over(store).message_by_key("delete-guard:ses_worker:call_direct_danger")["data"]["body"]
+        assert "Review with `oc.sh backup decide`" not in body_danger
+        assert "Protected root — cannot be approved via `oc.sh backup decide`" in body_danger
+
+        oc_delete_guard.send_denial_notice(
+            store,
+            session="ses_worker",
+            call_id="call_direct_managed",
+            command_summary=f"rm -rf {managed_path}",
+            refusal={"code": "managed", "form": "rm -r", "target": managed_path, "reason": "overlaps managed store"},
+            cwd="/tmp",
+            env=worker_env,
+            now=402.0,
+        )
+        body_managed = Room.over(store).message_by_key("delete-guard:ses_worker:call_direct_managed")["data"]["body"]
+        assert "Review with `oc.sh backup decide`" not in body_managed
+        assert "History-managed store — cannot be approved via `oc.sh backup decide`" in body_managed
+        assert "oc.sh history purge --key K [--apply]" in body_managed
+
+        oc_delete_guard.send_denial_notice(
+            store,
+            session="ses_worker",
+            call_id="call_direct_default",
+            command_summary="rm -rf ~/.config/other",
+            refusal={"code": "default", "form": "rm -r", "target": "~/.config/other", "reason": "outside scratch"},
+            cwd="/tmp",
+            env=worker_env,
+            now=403.0,
+        )
+        body_default = Room.over(store).message_by_key("delete-guard:ses_worker:call_direct_default")["data"]["body"]
+        assert "Review with `oc.sh backup decide` if justified and answer via `oc.sh room answer`." in body_default
+    finally:
+        store.close()
