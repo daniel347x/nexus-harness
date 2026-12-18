@@ -843,3 +843,48 @@ def test_allocator_plan_help_does_not_turn_estimates_into_bands_or_zero_defaults
     for current in ("own calls", "historical estimate", "not current output",
                     "no automatic bands", "unresolved"):
         assert current in deepseek
+
+
+def test_allocator_planned_spike_help_keeps_stored_schedule_separate_from_spend():
+    text = "\n".join(_load_help_strings(entry_id="al-spike"))
+    for obsolete in ("spike_state", "spike_factor", "Code** lowers", "LOWERED column",
+                     "first wake at which a named program spends"):
+        assert obsolete not in text
+    for current in ("reconcile_step", "pending", "late", "expired", "not compute",
+                    "spend-triggered", "unresolved", "historical"):
+        assert current in text
+
+
+def test_allocator_decision_help_does_not_claim_missing_automatic_policy_outputs():
+    text = "\n".join(_load_help_strings(entry_id="al-decides"))
+    for obsolete in ("allocator is an Opus agent", "else 2", "Code** measures it",
+                     "`runaways` in `build_posture`", "reading prints *Measured runaway:*"):
+        assert obsolete not in text
+    for current in ("policy intent", "current Room", "unresolved", "atomic directive",
+                    "does not compute", "DeepSeek", "historical"):
+        assert current in text
+    # Dan's quotations are not rewritten with the surrounding explanation.
+    assert '"Your job is to decide." "It\'s just best effort." "It just has to be in the right direction."' in text
+
+
+def test_allocator_coverage_matrix_names_current_owners_and_unresolved_features():
+    text = "\n".join(_load_help_strings(entry_id="al-covered"))
+    for obsolete in ("**Yes**: code flags and heals", "Governed at defaults:",
+                     "real resume lifts", "code lists it as drift", "estimate, banded"):
+        assert obsolete not in text
+    for current in ("display_pace", "not recorded", "reconcile_step",
+                    "release_on_resume", "unresolved", "no automatic band"):
+        assert current in text
+
+
+def test_allocator_status_and_page_comparisons_are_explicitly_dated_history():
+    today = "\n".join(_load_help_strings(entry_id="al-today"))
+    pages = "\n".join(_load_help_strings(entry_id="al-pages"))
+    for current in ("historical snapshot", "18 November 2026", "not current",
+                    "Room", "unresolved"):
+        assert current in today
+    assert "Today is true now" not in today
+    assert "Historical comparison" in pages
+    assert "not current implementation" in pages
+    for current in ("commit_directive_and_notify", "display_pace", "Room"):
+        assert current in pages
