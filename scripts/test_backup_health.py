@@ -880,3 +880,225 @@ def test_active_tree_sqlite_unknown_and_legacy_alarms_stay_latched_until_ack(tmp
         assert acked == [dom]
         assert load_alarms(local_root, cat) == {}
 
+
+# ---------------------------------------------------------------- WorkOrder [ap:SVL7L0] / F1 · Malformed v2 alarm structure
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload"),
+    [
+        ("domains_list", {"schema": "backup-alarms/2", "schema_version": 2, "domains": []}),
+        ("domains_null", {"schema": "backup-alarms/2", "schema_version": 2, "domains": None}),
+        ("domains_missing", {"schema": "backup-alarms/2", "schema_version": 2}),
+        ("engine_null", {"schema": "backup-alarms/2", "schema_version": 2, "domains": {"engine": None}}),
+        ("engine_nonobject", {"schema": "backup-alarms/2", "schema_version": 2, "domains": {"engine": "corrupt"}}),
+    ],
+)
+def test_malformed_v2_alarm_structure_is_red_in_health_and_app(tmp_path, case_name, payload):
+    """[ap:SVL7L0] F1 regression: malformed v2 domains container or non-object entry projects red in evaluate_health and App."""
+    backup_status = _load_backup_status_module()
+    cat, _cfg_path, _cfg, _home, local_root, _state, dec_dir = _make_lifecycle_env(
+        tmp_path, v_tiers=(), v_required=False, with_n=True
+    )
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+    assert engine.run_tier(cat, "15m", _no_due_ports(sd, t0))[0] == 0
+
+    alarms_path = local_root / "receipts" / "alarms.json"
+    alarms_path.write_text(json.dumps(payload), encoding="utf-8")
+    before_bytes = alarms_path.read_bytes()
+
+    verdict = evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=2), decisions_dir=dec_dir)
+    assert alarms_path.read_bytes() == before_bytes, case_name
+    assert verdict.state == "red", f"{case_name}: malformed alarms.json must project red, got {verdict.state}"
+    assert verdict.alarms == {}
+    assert any("alarms unreadable: not known" in p for p in verdict.problems), verdict.problems
+
+    rows, texts = backup_status._problems(verdict.to_dict())
+    assert rows, f"{case_name}: real App projection must surface a visible red row"
+    assert rows[0]["startedAt"] is None
+    assert "alarms unreadable: not known" in rows[0]["text"]
+    assert any("alarms unreadable: not known" in t for t in texts)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload"),
+    [
+        ("domains_list", {"schema": "backup-alarms/2", "schema_version": 2, "domains": []}),
+        ("domains_null", {"schema": "backup-alarms/2", "schema_version": 2, "domains": None}),
+        ("domains_missing", {"schema": "backup-alarms/2", "schema_version": 2}),
+        ("engine_null", {"schema": "backup-alarms/2", "schema_version": 2, "domains": {"engine": None}}),
+        ("engine_nonobject", {"schema": "backup-alarms/2", "schema_version": 2, "domains": {"engine": "corrupt"}}),
+    ],
+)
+def test_malformed_v2_alarm_structure_raises_guard_error_in_load_and_reconcile(tmp_path, case_name, payload):
+    """[ap:SVL7L0] F1 regression: both read-only load_alarms and locked reconcile_alarms reject malformed v2 structure."""
+    cat, _cfg_path, _cfg, _home, local_root, _state, _dec_dir = _make_lifecycle_env(
+        tmp_path, v_tiers=(), v_required=False, with_n=True
+    )
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    alarms_path = local_root / "receipts" / "alarms.json"
+    alarms_path.write_text(json.dumps(payload), encoding="utf-8")
+    before_bytes = alarms_path.read_bytes()
+
+    with pytest.raises(decisions.GuardError):
+        load_alarms(local_root, cat)
+
+    with vault.run_lock(cat, True, "f1-reconcile"):
+        with pytest.raises(decisions.GuardError):
+            reconcile_alarms(local_root, cat, t0 + timedelta(minutes=1))
+
+    assert alarms_path.read_bytes() == before_bytes, case_name
+    assert not list((local_root / "receipts").glob("alarm-*-superseded*.json")), case_name
+
+
+def test_retired_v_sibling_beside_malformed_engine_refuses_before_normalization_and_thinning(tmp_path):
+    """[ap:SVL7L0] F1 regression: valid retired V beside malformed engine entry refuses before archive, write, legacy rename, or thinning."""
+    cat, cfg_path, cfg, _home, local_root, _state, dec_dir = _make_lifecycle_env(
+        tmp_path, v_tiers=(), v_required=False, with_n=True
+    )
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+    for step in range(4):
+        assert engine.run_tier(cat, "15m", _no_due_ports(sd, t0 + timedelta(minutes=15 * step)))[0] == 0
+
+    # Tighten ladder 15m keep count so excess snapshots exist and would be thinned if an empty pause set were inferred.
+    cfg["retention_domains"]["ladder"]["keep"]["15m"] = 2
+    cfg["ladder"]["15m"] = 2
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat_tight = catalog.load_catalog(cfg_path, dec_dir)
+    snaps_before = [s["name"] for s in vault.list_snapshots(local_root)]
+    assert len([s for s in snaps_before if not s.endswith("-engine")]) == 4
+
+    receipts = local_root / "receipts"
+    alarms_path = receipts / "alarms.json"
+    alarms_path.write_text(
+        json.dumps(
+            {
+                "schema": "backup-alarms/2",
+                "schema_version": 2,
+                "domains": {
+                    "ladder": {"domain": "ladder", "group": "V", "kind": "missing_required"},
+                    "engine": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    before_bytes = alarms_path.read_bytes()
+
+    sup: list[str] = []
+    with vault.run_lock(cat_tight, True, "f1-mixed"):
+        with pytest.raises(decisions.GuardError):
+            reconcile_alarms(local_root, cat_tight, t0 + timedelta(hours=1, minutes=1), superseded_out=sup)
+    assert sup == []
+    assert alarms_path.read_bytes() == before_bytes
+    assert not list(receipts.glob("alarm-*-superseded*.json"))
+
+    with pytest.raises(decisions.GuardError):
+        load_alarms(local_root, cat_tight)
+
+    verdict = evaluate_health(cat_tight, local_root, sd, t0 + timedelta(hours=1), decisions_dir=dec_dir)
+    assert verdict.state == "red"
+    assert any("alarms unreadable: not known" in p for p in verdict.problems), verdict.problems
+    assert alarms_path.read_bytes() == before_bytes
+
+    # Retention callers (dry-run and locked apply) must abort on GuardError rather than thin with an inferred empty pause set.
+    with pytest.raises(decisions.GuardError):
+        engine.prune_now(cat_tight, _no_due_ports(sd, t0 + timedelta(hours=1, minutes=2)), apply=False)
+    with pytest.raises(decisions.GuardError):
+        engine.prune_now(cat_tight, _no_due_ports(sd, t0 + timedelta(hours=1, minutes=3)), apply=True)
+    assert alarms_path.read_bytes() == before_bytes
+    assert [s["name"] for s in vault.list_snapshots(local_root)] == snaps_before
+    assert not list(receipts.glob("alarm-*-superseded*.json"))
+
+    # Even with a valid legacy ALARM.json beside malformed alarms.json, validation precedes any archive, replacement, or legacy rename.
+    legacy_path = receipts / "ALARM.json"
+    legacy_path.write_text(
+        json.dumps({"since": "2026-12-17T15:00:00Z", "alarms": [{"group": "V", "kind": "missing", "detail": "retired V"}]}),
+        encoding="utf-8",
+    )
+    legacy_before = legacy_path.read_bytes()
+    with vault.run_lock(cat_tight, True, "f1-mixed-legacy"):
+        with pytest.raises(decisions.GuardError):
+            reconcile_alarms(local_root, cat_tight, t0 + timedelta(hours=1, minutes=4))
+    assert alarms_path.read_bytes() == before_bytes
+    assert legacy_path.exists() and legacy_path.read_bytes() == legacy_before
+    assert not list(receipts.glob("alarm-*-superseded*.json"))
+    assert not list(receipts.glob("alarm-*-migrated*.json"))
+
+
+def test_valid_empty_alarm_store_missing_file_and_legacy_rename_interruption_retry(tmp_path, monkeypatch):
+    """[ap:SVL7L0] Controls: missing file, legal empty domains:{} store, and C12 legacy-rename interruption/retry stay intact."""
+    cat, _cfg_path, _cfg, _home, local_root, _state, dec_dir = _make_lifecycle_env(
+        tmp_path, v_tiers=(), v_required=False, with_g=True
+    )
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+    assert engine.run_tier(cat, "15m", _no_due_ports(sd, t0))[0] == 0
+    assert engine.run_tier(cat, "1h", _no_due_ports(sd, t0 + timedelta(minutes=1)))[0] == 0
+
+    receipts = local_root / "receipts"
+    alarms_path = receipts / "alarms.json"
+    legacy_path = receipts / "ALARM.json"
+
+    # Control 1: missing alarms.json and ALARM.json remain healthy empty.
+    assert not alarms_path.exists() and not legacy_path.exists()
+    assert load_alarms(local_root, cat) == {}
+    with vault.run_lock(cat, True, "f1-control-missing"):
+        assert reconcile_alarms(local_root, cat, t0 + timedelta(minutes=2)) == {}
+    assert not alarms_path.exists()
+    assert evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=2), decisions_dir=dec_dir).state == "ok"
+
+    # Control 2: legal empty v2 store (domains: {}) remains healthy empty without error or mutation.
+    alarms_path.write_text(
+        json.dumps({"schema": "backup-alarms/2", "schema_version": 2, "domains": {}}),
+        encoding="utf-8",
+    )
+    empty_bytes = alarms_path.read_bytes()
+    assert load_alarms(local_root, cat) == {}
+    with vault.run_lock(cat, True, "f1-control-empty"):
+        assert reconcile_alarms(local_root, cat, t0 + timedelta(minutes=3)) == {}
+    assert alarms_path.read_bytes() == empty_bytes
+    assert evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=3), decisions_dir=dec_dir).state == "ok"
+
+    # Control 3: injected failure after v2 publication before legacy rename (ordering/retry evidence, not a real OS crash).
+    alarms_path.unlink()
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "since": "2026-12-17T15:00:00Z",
+                "alarms": [
+                    {"group": "V", "kind": "missing", "detail": "retired V missing"},
+                    {"group": "G", "kind": "shrink", "detail": "active G shrank"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    original_replace = health.os.replace
+
+    def fail_legacy_rename(src, dst):
+        if Path(src) == legacy_path:
+            raise OSError("injected interruption before legacy rename")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(health.os, "replace", fail_legacy_rename)
+    now_retry = t0 + timedelta(minutes=4)
+    with vault.run_lock(cat, True, "f1-control-rename-1"):
+        with pytest.raises(OSError, match="injected interruption"):
+            reconcile_alarms(local_root, cat, now_retry)
+
+    assert legacy_path.exists()
+    assert list(receipts.glob("alarm-*-ladder-superseded*.json"))
+    assert set(json.loads(alarms_path.read_text(encoding="utf-8"))["domains"]) == {"nodes"}
+    assert set(load_alarms(local_root, cat)) == {"nodes"}
+
+    monkeypatch.setattr(health.os, "replace", original_replace)
+    with vault.run_lock(cat, True, "f1-control-rename-2"):
+        assert set(reconcile_alarms(local_root, cat, now_retry)) == {"nodes"}
+    assert not legacy_path.exists()
+    assert list(receipts.glob("alarm-*-migrated*.json"))
+    assert set(load_alarms(local_root, cat)) == {"nodes"}
+
+
