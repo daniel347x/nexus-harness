@@ -262,7 +262,7 @@ def desk_page_text(
 #   id=opc-memory@desk_first_message,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Composes every Desk v4 run's M1 message carrying verbatim workflowy.desk_page standing instructions, explicit v4 CLI commands (rule --deliver, ask-proxy, finish), each claimed root/source message pair with prior_released_run_id retry notes and program bar/Grill Me mode, horizon pointer, and conversation feed.,
+#   comment=Composes every Desk v4 run's M1 message carrying verbatim workflowy.desk_page standing instructions, explicit v4 CLI commands (rule --deliver, ask-proxy, finish), each claimed root/source message pair with prior_released_run_id retry notes and program bar/Grill Me mode, horizon pointer, and conversation feed (currently omits agents/memory/desk.md).,
 # ]
 def first_message(
     run_id: str,
@@ -1097,9 +1097,9 @@ def _explain_brief(rid: str, ruling: Mapping[str, Any]) -> tuple[str, str]:
 
 # @beacon[
 #   id=opc-memory@desk_explain,
-#   slice_labels=opc-memory,opc-desk-rulings,
+#   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk_report', launcher='oc_desk.explain') before page capture or dispatch, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 with row='MGR_TOOL.desk_report' (never writing pre_c7_report).,
+#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk_report', launcher='oc_desk.explain') before page capture or dispatch, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 with row='MGR_TOOL.desk_report' (never writing pre_c7_report); currently dispatches directly with system_prompt=None, prompt_source=None, cwd=None, and requested_model=None when desk_reports.writer is a bare agent string (bypassing _compose_system_prompt and _validate_engine_launch_choice).,
 # ]
 def cmd_explain(
     args: Any,
@@ -1866,9 +1866,9 @@ def _find_grill_rounds(room: Room, run_id: str) -> list[tuple[int, dict[str, Any
 
 # @beacon[
 #   id=opc-memory@desk_ask_proxy,
-#   slice_labels=opc-memory,opc-desk-rulings,
+#   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Runs Grill Me rounds strictly on U2-P5 (role='desk-grill', row='MGR_TOOL' on agents/memory/proxy.md) enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session) before dispatch, core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
+#   comment=Runs Grill Me rounds on U2-P5 (role='desk-grill', row='MGR_TOOL') enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session) before dispatch, core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling; currently dispatches directly with system_prompt=None, prompt_source=None, and cwd=None (bypassing _compose_system_prompt and _validate_engine_launch_choice, and citing bare relative agents/memory/proxy.md only in M1).,
 # ]
 def cmd_ask_proxy(
     args: Any,

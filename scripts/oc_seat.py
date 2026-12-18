@@ -568,6 +568,12 @@ def _validate_engine_launch_choice(
     return {"model": model, "canonical_model": canonical, "effort": variant, "model_ref": model}
 
 
+# @beacon[
+#   id=oc-seat@_compose_system_prompt,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Composes fresh native system_prompt for ordinary oc_seat launches: returns None on OpenCode, routes Claude mode='quick' to quick-worker and any other mode to cast-worker via seat_prompt or prompt_composer, routes Antigravity to agy_quick_worker regardless of mode, and refuses unsupported engines; v4 Desk launch routes currently bypass this helper and pass system_prompt=None.,
+# ]
 def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str | None:
     """Compose fresh Claude/Neon launch system_prompt via the declared doctrine builders."""
     if engine == "opencode":
