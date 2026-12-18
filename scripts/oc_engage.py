@@ -113,8 +113,23 @@ def _status_from_shows(shows: Any) -> tuple[str, bool | None, str]:
     return "idle", True, s
 
 
+def _is_not_found(answer: Any) -> bool:
+    """Return True iff `answer` is Room's explicit `not_found` absence envelope."""
+    if not isinstance(answer, Mapping) or answer.get("ok") is True:
+        return False
+    top_code = answer.get("code")
+    err = answer.get("error")
+    if isinstance(err, Mapping) and err.get("code") is not None:
+        return err.get("code") == "not_found" and (top_code is None or top_code == "not_found")
+    return answer.get("ok") is False and top_code == "not_found"
+
+
 def _ask_lines_from_room(room: Any, program_ap: str, lead_id: str | None) -> list[dict[str, Any]]:
-    """Read recent ask messages for the program/lead from Room.messages + Room.active_answer_for."""
+    """Read recent ask messages for the program/lead from Room.messages + Room.active_answer_for.
+
+    Maps only Room.active_answer_for `not_found` to `active_answer = None`; every other Room error
+    and any malformed `ok=True` non-mapping payload raises RuntimeError.
+    """
     targets = [f"program:{program_ap}"]
     if lead_id:
         targets.append(lead_id)
@@ -130,8 +145,15 @@ def _ask_lines_from_room(room: Any, program_ap: str, lead_id: str | None) -> lis
                 continue
             if mid is not None:
                 seen_ids.add(mid)
-            active_ans = _check_room(room.active_answer_for(mid), "active_answer_for") if mid is not None else {}
-            answer_row = (active_ans or {}).get("data")
+            answer_row: dict[str, Any] | None = None
+            if mid is not None:
+                raw_ans = room.active_answer_for(mid)
+                if not _is_not_found(raw_ans):
+                    active_ans = _check_room(raw_ans, "active_answer_for")
+                    data = active_ans.get("data")
+                    if not isinstance(data, Mapping):
+                        raise RuntimeError("Room.active_answer_for returned malformed data")
+                    answer_row = dict(data)
             rows.append(
                 {
                     "id": mid,
@@ -175,10 +197,10 @@ def _read_card_and_owed(room: Any, program_ap: str) -> tuple[dict[str, Any], lis
 #   id=oc-engage@read_program,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Read one program's engagement facts strictly from Room (program, program_kind, seat, open_sessions, card, owed, reports, messages, active_answer_for, resolve_boom_program); zero Workflowy YAML/tag scraping and zero Room swallows.,
+#   comment=Read one program's engagement facts strictly from Room (program, program_kind, seat, open_sessions, card, owed, reports, messages, active_answer_for, resolve_boom_program); maps active_answer_for not_found to active_answer=None while every other Room error and malformed envelope raises loudly.,
 # ]
 def read_program(room: Any, handle: str) -> dict[str, Any]:
-    """Read one program strictly from Room. Raises RuntimeError on Room errors; returns {handle, error} on not_found."""
+    """Read one program strictly from Room. Maps active_answer_for not_found to active_answer=None and program not_found to {handle, error}; raises RuntimeError on other Room errors or malformed envelopes."""
     ap = normal_handle(handle)
     prog_ans = room.program(ap, live=True)
     err = (prog_ans or {}).get("error") if isinstance(prog_ans, dict) else None
@@ -522,7 +544,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=Build one engagement view strictly from a Room read_program look (conductor, open workers, card, open owed, Room ask messages + active_answer_for, Boom cache questions, excluded_families, and open moves); zero swallows.,
+#   comment=Build one engagement view strictly from a Room read_program look (conductor, open workers, card, open owed, Room ask messages with active_answer_for not_found as unanswered absence and other errors/malformed envelopes raising loudly, Boom cache questions, excluded_families, and open moves); zero swallows.,
 # ]
 def build_card(look: Mapping[str, Any], *, questions=None, all_workers: bool = False) -> dict[str, Any]:
     prog = look.get("program") or {}

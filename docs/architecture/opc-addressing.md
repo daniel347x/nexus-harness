@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-addressing`, `opc-mail`, `opc-marks`, `opc-room-api`, `opc-engage`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [return loop](opc-return-loop.md) (`opc-mail`), [Desk](opc-desk.md) (`opc-desk-delivery`), [Boom](opc-boom.md) (`opc-boom`), [tripwire](opc-tripwire.md) (`opc-tripwire`).
-**Status:** §§1–3 replaced whole against merged `2a578068a` source (`scripts/engine/msg/vocab.py`, `scripts/engine/room.py`, `scripts/engine/identity.py`, `scripts/engine/state/{schema,sessions}.py` v10 (`sessions` 51 cols incl. step-10 `app_act`, `Room.session` 50 non-secret cols), `scripts/engine/mark/{addresses,store}.py`, `scripts/mark_files.py`, `scripts/manager_session_ids.py`, `scripts/claude_headless/{host,antigravity}.py`, `config/field_ownership.toml`; `C0`, `K1`, `O1`, `O4`, `H4 C2b`, and `H6` applied). §4 (`opc-engage` Before ground truth) added against `26f417e9f` (`scripts/oc_engage.py`, `scripts/engine/room.py`, `scripts/oc_view_cache.py`; `38d5b2e59` next-pause delivery and `eb3bf2071` move wording applied; depicts live `Room.active_answer_for` `not_found` crash as current Before behavior).
+**Status:** §§1–3 replaced whole against merged `2a578068a` source (`scripts/engine/msg/vocab.py`, `scripts/engine/room.py`, `scripts/engine/identity.py`, `scripts/engine/state/{schema,sessions}.py` v10 (`sessions` 51 cols incl. step-10 `app_act`, `Room.session` 50 non-secret cols), `scripts/engine/mark/{addresses,store}.py`, `scripts/mark_files.py`, `scripts/manager_session_ids.py`, `scripts/claude_headless/{host,antigravity}.py`, `config/field_ownership.toml`; `C0`, `K1`, `O1`, `O4`, `H4 C2b`, and `H6` applied). §4 (`opc-engage` After, Track 1) updated against `scripts/oc_engage.py`, `scripts/engine/room.py` (unchanged), and `scripts/oc_view_cache.py` (`38d5b2e59` next-pause delivery and `eb3bf2071` move wording preserved; `_ask_lines_from_room` maps `Room.active_answer_for` `not_found` to `active_answer = None` while every other Room error and malformed `ok=True` non-mapping payload raises `RuntimeError`).
 
 Every address, caller identity, seat lookup, and liveness check routes through one strict syntax layer and one read path (`Room` over `engine.sqlite3`, `135` public methods). No module derives an engine from a session-id prefix (`cc-`, `agy-`, `ses_`), redirects a landed socket or retired Conductor, walks a process tree to guess the caller, or probes a shadow table.
 
@@ -92,7 +92,7 @@ flowchart TB
 - Prefix engine guessers (`is_claude_handle`, `is_agy_handle`, `backend_of_sid`, `parse_legacy_view_key`, `legacy_view_id`).
 - `host.sqlite3` tombstone/session-table lookups and any ambient caller override (`--by`, `--via`, default actor names).
 
-## 4. Program engagement reader (`oc.sh engage` · `opc-engage`, Before ground truth at `26f417e9f`)
+## 4. Program engagement reader (`oc.sh engage` · `opc-engage`)
 
 `scripts/oc_engage.py` gives a fork or Manager one read-only look at a program strictly through `Room` (10 queries) plus the local Boom question cache (`oc_view_cache.Cache(uuid).questions()`), with zero Workflowy YAML/tag scraping and zero prefix engine inference. Busy workers (`idle`, `background`, `mid-turn`) are askable within their recorded context line via native next-pause delivery (`38d5b2e59`), and `moves_of` emits canonical `OC_SH` commands (`room program-meta set --exclusions`, `room reopen`, `launch --resume --model ... --variant ...`, `quick ... --exclusions`).
 
@@ -106,18 +106,20 @@ flowchart LR
         R_SEAT["Room.seat('program:<ap>')<br/>Room.open_sessions(program=ap, live=True)"]
         R_CRD["Room.card(ap) (not_found -> None)<br/>Room.owed(state='open') · Room.reports(include_briefs=True)"]
         R_MSG["Room.messages(to='program:<ap>' | lead, kind='ask', newest=True, limit=5)"]
-        R_ANS["Room.active_answer_for(mid) (room.py:2504)<br/>no answer row -> ok=False, code='not_found'"]
+        R_ANS["Room.active_answer_for(mid) (room.py:2504 · UNCHANGED)<br/>no answer row -> ok=False, code='not_found'"]
         R_BOOM["Room.resolve_boom_program(ap)<br/>not_found | invalid_argument -> uuid=None"]
     end
 
     RP --> R_PROG & R_KIND & R_SEAT & R_CRD & R_BOOM
-    RP --> ASKS["_ask_lines_from_room (oc_engage.py:116–148)"]
+    RP --> ASKS["_ask_lines_from_room + _is_not_found<br/>scripts/oc_engage.py"]
     ASKS --> R_MSG
-    ASKS -->|"oc_engage.py:133 feeds envelope directly into _check_room"| R_ANS
-    R_ANS -->|"BEFORE DEFECT: code='not_found' raises RuntimeError<br/>(oc_peek.py:114 & desk/store.py:279 handle not_found as None)"| CRASH["100% crash on any program<br/>with an unanswered ask"]
+    ASKS --> R_ANS
+    R_ANS -->|"ok=False, code='not_found'"| ABS["active_answer = None<br/>ordinary unanswered ask row"]
+    R_ANS -->|"ok=True, data=Mapping"| ANS["active_answer = dict(data)<br/>formatted with answer #id (state)"]
+    R_ANS -->|"any other error or malformed ok=True non-mapping"| ERR["_check_room / malformed guard -> RuntimeError<br/>zero swallow"]
 
     RP --> BC["build_card(look)<br/>conductor_card · workers_of (idle|background|mid-turn askable)<br/>owed_question · state_of · moves_of (9 moves)"]
     BC -. "when uuid recorded" .-> CACHE["oc_view_cache.Cache(uuid).questions(limit=5)"]
 ```
 
-- **Current Before absence handling across `Room.active_answer_for` callers (`26f417e9f`):** `scripts/oc_peek.py:114–127` (`_check_reply`) and `scripts/engine/desk/store.py:279–285` (`_active_answer_in_tx`) map `code == "not_found"` to unanswered absence while propagating real errors (`corrupt_answer_chain`, `unknown_coverage`, `stale_build`); `scripts/oc_engage.py:133` does not yet handle `not_found` and crashes on every unanswered ask.
+- **Consistent `Room.active_answer_for` absence handling across all three callers:** `scripts/oc_engage.py` (`_ask_lines_from_room` + `_is_not_found`), `scripts/oc_peek.py:114–127` (`_check_reply`), and `scripts/engine/desk/store.py:279–285` (`_active_answer_in_tx`) all map `Room.active_answer_for` `code == "not_found"` to unanswered absence (`None`) without altering `Room.active_answer_for`, while propagating real errors (`corrupt_answer_chain`, `unknown_coverage`, `stale_build`, `invalid_argument`, `store_unreadable`) and rejecting malformed `ok=True` non-mapping payloads with `RuntimeError`.

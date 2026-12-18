@@ -89,7 +89,15 @@ class FakeRoom:
     def active_answer_for(self, mid):
         if self._error:
             return {"ok": False, "error": self._error}
-        return {"ok": True, "data": self._answers.get(mid)}
+        if mid not in self._answers:
+            msg = f"no answer for ask M-{mid}"
+            return {
+                "ok": False,
+                "code": "not_found",
+                "message": msg,
+                "error": {"code": "not_found", "message": msg},
+            }
+        return {"ok": True, "data": self._answers[mid]}
 
     def resolve_boom_program(self, handle):
         return {"ok": False, "error": {"code": "not_found", "message": "not registered"}}
@@ -218,3 +226,282 @@ def test_engagement_hints_use_current_cli(lifecycle, move, expected, retired):
         assert "[--row ‹CODE›]" in hint["command"]
     if move == "follow-up":
         assert "words in file A" not in text
+
+
+def _open_real_engage_store(tmp_path: Path, name: str = "engine.sqlite3"):
+    from engine.prog.boom import Boom
+    from engine.prog.cards import CardsStore
+    from engine.prog import reports as prog_reports
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.open(tmp_path / name, create=True)
+    state_schema.ensure(store)
+    CardsStore(store)
+    prog_reports.ensure(store)
+    Boom.ensure(store)
+    return store, Room.over(store)
+
+
+def _seed_program_with_lead(store, program_ap: str, lead_id: str) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """
+            INSERT INTO programs (id, kind, title, started_at, lifecycle)
+            VALUES (?, 'full', ?, 1000.0, 'open')
+            """,
+            (program_ap, f"Real Room test {program_ap}"),
+        )
+        tx.execute(
+            """
+            INSERT INTO sessions (
+                id, engine, program, role, seat, seat_number, holds_seat,
+                covered_seq, close_on_done, started_at,
+                context_tokens, context_window, context_target
+            )
+            VALUES (?, 'claude', ?, 'conductor', ?, 1, 1, 0, 0, 1000.0, 20000, 200000, 0.75)
+            """,
+            (lead_id, program_ap, f"program:{program_ap}"),
+        )
+
+
+def test_engage_imports_from_checkout_under_test():
+    from engine.prog import boom as prog_boom
+    from engine.prog import cards as prog_cards
+    from engine.prog import reports as prog_reports
+    from engine import room as engine_room
+    from engine.state import schema as state_schema
+    from engine import store as engine_store
+
+    scripts_dir = Path(__file__).resolve().parent
+    for mod in (engage, engine_room, engine_store, state_schema, prog_cards, prog_reports, prog_boom):
+        mod_path = Path(mod.__file__).resolve()
+        assert mod_path.is_relative_to(scripts_dir), f"{mod.__name__} loaded from {mod_path}, expected under {scripts_dir}"
+
+
+def test_engage_unanswered_ask_succeeds_against_real_room(tmp_path, capsys):
+    store, room = _open_real_engage_store(tmp_path, "unanswered.sqlite3")
+    try:
+        _seed_program_with_lead(store, "[ap:ENG001]", "cc-cond-eng1")
+        # Real Room.messages(to=target, state=None, newest=True) returns the newest ask per target,
+        # so seeding M-1 (answered) on the Conductor and M-2 (unanswered) on program:[ap:ENG001]
+        # exercises both _ask_lines_from_room targets in a single real-Room engage call.
+        with store.write("state") as tx:
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                )
+                VALUES (1, 'ask:eng1:1', 'ask', 'cc-mgr', 'cc-cond-eng1', 'First answered ask', 'now', 'steer', 1010.0, 'waiting', 0)
+                """
+            )
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, reply_to, wake, delivery, created_at, state, claims
+                )
+                VALUES (10, 'answer:1', 'answer', 'cc-cond-eng1', 'cc-mgr', 'Answered cleanly', 1, 'now', 'steer', 1015.0, 'passed', 1)
+                """
+            )
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                )
+                VALUES (2, 'ask:eng1:2', 'ask', 'cc-mgr', 'program:[ap:ENG001]', 'Second unanswered ask', 'now', 'steer', 1020.0, 'waiting', 0)
+                """
+            )
+
+        # Prove Room.active_answer_for itself remains unchanged and emits real not_found.
+        raw_missing = room.active_answer_for(2)
+        assert raw_missing["ok"] is False
+        assert raw_missing["code"] == "not_found"
+        assert raw_missing["error"]["code"] == "not_found"
+
+        rc_json = engage.main(["[ap:ENG001]", "--json"], room=room)
+        assert rc_json == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert len(payload) == 1
+        card = payload[0]
+        assert card["resolved"] is True
+        assert [row["id"] for row in card["asks"]] == [2, 1]
+        unanswered, answered = card["asks"]
+        assert unanswered["active_answer"] is None
+        assert unanswered["row"] == "M-2 · waiting · Second unanswered ask"
+        assert "answer #" not in unanswered["row"]
+        assert isinstance(answered["active_answer"], dict)
+        assert answered["active_answer"]["id"] == 10
+        assert answered["active_answer"]["state"] == "passed"
+        assert answered["row"] == "M-1 · waiting · answer #10 (passed) · First answered ask"
+
+        rc_text = engage.main(["[ap:ENG001]"], room=room)
+        assert rc_text == 0
+        text_out = capsys.readouterr().out
+        assert "  - M-2 · waiting · Second unanswered ask" in text_out
+        assert "  - M-1 · waiting · answer #10 (passed) · First answered ask" in text_out
+    finally:
+        store.close()
+
+
+def test_engage_fake_room_unanswered_ask_uses_not_found_envelope(capsys):
+    prog = {
+        "id": "[ap:T9Z3NQ]",
+        "title": "FakeRoom contract",
+        "kind": "full",
+        "lifecycle": "open",
+        "shows": "no prompt open",
+        "lead": None,
+        "lead_state": None,
+    }
+    msgs = [
+        {"id": 99, "to": "program:[ap:T9Z3NQ]", "kind": "ask", "state": "waiting", "sender": "cc-mgr", "created_at": 600.0, "body": "Pending question"},
+    ]
+    room = FakeRoom(programs={"[ap:T9Z3NQ]": prog}, messages=msgs, answers={})
+
+    missing_ans = room.active_answer_for(99)
+    assert missing_ans["ok"] is False
+    assert missing_ans["code"] == "not_found"
+    assert missing_ans["error"]["code"] == "not_found"
+
+    rc = engage.main(["[ap:T9Z3NQ]", "--json"], room=room)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[0]["asks"][0]["active_answer"] is None
+    assert payload[0]["asks"][0]["row"] == "M-99 · waiting · Pending question"
+
+
+def test_engage_non_not_found_active_answer_errors_still_raise(tmp_path):
+    # 1. Real Room corrupt_answer_chain (wrong kind='steer' on key='answer:1').
+    store1, room1 = _open_real_engage_store(tmp_path, "corrupt_kind.sqlite3")
+    try:
+        _seed_program_with_lead(store1, "[ap:ENG002]", "cc-cond-eng2")
+        with store1.write("state") as tx:
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                )
+                VALUES (1, 'ask:eng2:1', 'ask', 'cc-mgr', 'program:[ap:ENG002]', 'Corrupt kind ask', 'now', 'steer', 1010.0, 'waiting', 0)
+                """
+            )
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, reply_to, wake, delivery, created_at, state, claims
+                )
+                VALUES (11, 'answer:1', 'steer', 'cc-cond-eng2', 'cc-mgr', 'Not an answer', 1, 'now', 'steer', 1015.0, 'passed', 1)
+                """
+            )
+        assert room1.active_answer_for(1)["code"] == "corrupt_answer_chain"
+        with pytest.raises(RuntimeError, match=r"Room\.active_answer_for failed \(corrupt_answer_chain\)"):
+            engage.read_program(room1, "[ap:ENG002]")
+    finally:
+        store1.close()
+
+    # 2. Real Room corrupt_answer_chain (wrong reply_to on key='answer:2').
+    store2, room2 = _open_real_engage_store(tmp_path, "corrupt_reply.sqlite3")
+    try:
+        _seed_program_with_lead(store2, "[ap:ENG003]", "cc-cond-eng3")
+        with store2.write("state") as tx:
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                )
+                VALUES (2, 'ask:eng3:2', 'ask', 'cc-mgr', 'program:[ap:ENG003]', 'Corrupt reply_to ask', 'now', 'steer', 1010.0, 'waiting', 0)
+                """
+            )
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, reply_to, wake, delivery, created_at, state, claims
+                )
+                VALUES (12, 'answer:2', 'answer', 'cc-cond-eng3', 'cc-mgr', 'Wrong reply_to', 999, 'now', 'steer', 1015.0, 'passed', 1)
+                """
+            )
+        assert room2.active_answer_for(2)["code"] == "corrupt_answer_chain"
+        with pytest.raises(RuntimeError, match=r"Room\.active_answer_for failed \(corrupt_answer_chain\)"):
+            engage.read_program(room2, "[ap:ENG003]")
+    finally:
+        store2.close()
+
+    # 3. Real Room unknown_coverage when store closes before active_answer_for runs.
+    store3, room3 = _open_real_engage_store(tmp_path, "unknown_cov.sqlite3")
+    try:
+        _seed_program_with_lead(store3, "[ap:ENG004]", "cc-cond-eng4")
+        with store3.write("state") as tx:
+            tx.execute(
+                """
+                INSERT INTO messages (
+                    id, key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                )
+                VALUES (3, 'ask:eng4:3', 'ask', 'cc-mgr', 'program:[ap:ENG004]', 'Coverage failure ask', 'now', 'steer', 1010.0, 'waiting', 0)
+                """
+            )
+
+        class _CloseBeforeAnswerRoom:
+            def messages(self, **kwargs):
+                return room3.messages(**kwargs)
+
+            def active_answer_for(self, mid):
+                store3.close()
+                ans = room3.active_answer_for(mid)
+                assert ans["ok"] is False and ans["code"] == "unknown_coverage"
+                return ans
+
+        with pytest.raises(RuntimeError, match=r"Room\.active_answer_for failed \(unknown_coverage\)"):
+            engage._ask_lines_from_room(_CloseBeforeAnswerRoom(), "[ap:ENG004]", "cc-cond-eng4")
+    finally:
+        store3.close()
+
+    # 4. Explicit non-not_found error codes and non-mapping envelopes always raise.
+    for code in ("unknown_coverage", "stale_build", "invalid_argument", "store_unreadable"):
+        class _ErrorAnswerRoom:
+            def messages(self, **kwargs):
+                return {"ok": True, "items": [{"id": 5, "to": kwargs.get("to"), "kind": "ask", "state": "waiting", "body": "Q"}]}
+
+            def active_answer_for(self, mid):
+                return {
+                    "ok": False,
+                    "code": code,
+                    "message": f"boom {code} {mid}",
+                    "error": {"code": code, "message": f"boom {code} {mid}"},
+                }
+
+        with pytest.raises(RuntimeError, match=rf"Room\.active_answer_for failed \({code}\)"):
+            engage._ask_lines_from_room(_ErrorAnswerRoom(), "[ap:ENG005]", None)
+
+    for bad_envelope in (None, "not-a-dict", ["not", "a", "dict"]):
+        class _BadEnvelopeRoom:
+            def messages(self, **kwargs):
+                return {"ok": True, "items": [{"id": 6, "to": kwargs.get("to"), "kind": "ask", "state": "waiting", "body": "Q"}]}
+
+            def active_answer_for(self, mid):
+                return bad_envelope
+
+        with pytest.raises(RuntimeError, match=r"Room\.active_answer_for failed"):
+            engage._ask_lines_from_room(_BadEnvelopeRoom(), "[ap:ENG006]", None)
+
+
+@pytest.mark.parametrize(
+    "malformed_payload",
+    [
+        {"ok": True, "data": None},
+        {"ok": True, "data": "not-a-mapping"},
+        {"ok": True, "data": []},
+        {"ok": True},
+        {"ok": True, "code": "not_found", "data": None},
+        {"ok": True, "error": {"code": "not_found"}, "data": None},
+    ],
+)
+def test_engage_malformed_ok_active_answer_raises(malformed_payload):
+    class _MalformedOkRoom:
+        def messages(self, **kwargs):
+            return {"ok": True, "items": [{"id": 7, "to": kwargs.get("to"), "kind": "ask", "state": "waiting", "body": "Q"}]}
+
+        def active_answer_for(self, mid):
+            return malformed_payload
+
+    with pytest.raises(RuntimeError, match=r"Room\.active_answer_for (returned malformed data|failed)"):
+        engage._ask_lines_from_room(_MalformedOkRoom(), "[ap:ENG007]", None)
