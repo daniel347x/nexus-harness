@@ -991,3 +991,88 @@ def test_live_private_fork_duplicate_hooks_production_bridge_preinvocation_and_p
     finally:
         _terminate_sessions(h)
         eng.close()
+
+
+def test_neon_pretooluse_managed_store_denies_with_purge_hint_and_zero_desk_notice(
+    tmp_path: Path,
+) -> None:
+    """Real Neon hooks.json -> agy_hooks.py -> AF_UNIX host -> _hook denies managed_home_rel with purge hint and 0 Desk notices."""
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _seed_delete_guard_mode(eng, "enforce")
+    h = _make_host(tmp_path, eng)
+
+    async def _run() -> None:
+        server = await asyncio.start_unix_server(h.connection, path=str(h.socket_path))
+        try:
+            launched = await h.antigravity.launch(
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                system_prompt="neon managed store test",
+                role="worker",
+                auto_setup=False,
+            )
+            exec_id = launched["execution_id"]
+            sid = exec_id[4:]
+            sess = h.antigravity.sessions[sid]
+            assert isinstance(sess.binding, str)
+
+            hooks_path = Path(launched["run_dir"]) / "workspace" / ".agents" / "hooks.json"
+            hook_cmd = json.loads(hooks_path.read_text(encoding="utf-8"))["engine-room"]["PreToolUse"][0]["hooks"][0]["command"]
+            hook_env = {
+                **os.environ,
+                "AGY_CONTEXT_EXECUTION_ID": exec_id,
+                "AGY_CONTEXT_GENERATION": "1",
+                "AGY_CONTEXT_BINDING": sess.binding,
+                "AGY_CONTEXT_HOST_SOCKET": str(h.socket_path),
+                "AGY_SCRIPTS": _SCRIPTS,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+
+            async def _invoke_hook(payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+                return await asyncio.to_thread(
+                    subprocess.run,
+                    ["sh", "-c", hook_cmd],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    env=hook_env,
+                    cwd=str(hooks_path.parent),
+                    check=False,
+                )
+
+            # 1. Managed brain scratch delete: exit 0 deny with History purge hint, no backup decide, 0 Desk notices.
+            managed_cmd = f'rm -rf "{Path.home()}/.gemini/antigravity-cli/brain/58fc/scratch"'
+            res_mgd = await _invoke_hook(
+                _pretool_payload(command=managed_cmd, call_id="toolu_neon_managed_1", cwd=str(tmp_path))
+            )
+            assert res_mgd.returncode == 0, res_mgd.stderr
+            out_mgd = json.loads(res_mgd.stdout)
+            assert set(out_mgd.keys()) == {"decision", "reason"}
+            assert out_mgd["decision"] == "deny"
+            assert "oc.sh history purge --key K [--apply]" in out_mgd["reason"]
+            assert "oc.sh backup decide" not in out_mgd["reason"]
+            assert 'oc.sh ask "role:desk"' not in out_mgd["reason"]
+            assert eng.read("SELECT COUNT(*) AS n FROM messages WHERE key LIKE 'delete-guard:%'")[0]["n"] == 0
+
+            # 2. Protected-root control: rm -rf "$HOME" still denies AND commits its I-3 Desk notice.
+            res_home = await _invoke_hook(
+                _pretool_payload(command='rm -rf "$HOME"', call_id="toolu_neon_home_ctrl", cwd=str(tmp_path))
+            )
+            assert res_home.returncode == 0, res_home.stderr
+            out_home = json.loads(res_home.stdout)
+            assert out_home["decision"] == "deny"
+            rows = eng.read("SELECT key, sender, \"to\", body FROM messages WHERE key LIKE 'delete-guard:%' ORDER BY id ASC")
+            assert len(rows) == 1
+            assert rows[0]["key"] == f"delete-guard:{exec_id}:toolu_neon_home_ctrl"
+            assert rows[0]["sender"] == exec_id
+            assert rows[0]["to"] == "role:desk"
+            assert "Review with `oc.sh backup decide`" not in rows[0]["body"]
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        _terminate_sessions(h)
+        eng.close()

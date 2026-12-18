@@ -55,9 +55,13 @@ ALL_12_ROUTES = (
     "claude_cast_worker",
     "claude_conductor",
     "claude_manager",
+    "claude_desk_run",
+    "claude_desk_grill",
     "agy_quick_worker",
     "agy_conductor",
     "agy_manager",
+    "agy_desk_run",
+    "agy_desk_grill",
 )
 CONDUCTOR_AND_MANAGER_ROUTES = frozenset({
     "opencode_conductor",
@@ -221,10 +225,14 @@ def test_at_ap12_all_14_routes_structural_composition():
     r_cc_cw = sp.compose_cast_worker_prompt("opus55", strict=True)
     r_cc_cd = sp.compose_conductor_prompt(strict=True)
     r_cc_mg = mg.compose_manager_prompt(strict=True)
+    r_cc_dr = pc.compose("claude_desk_run", strict=True)
+    r_cc_dg = pc.compose("claude_desk_grill", strict=True)
     r_ag_qw = agy.compose_quick_worker_prompt("quick-neon-xhigh", strict=True)
     r_ag_cd = sp.compose_agy_conductor_prompt(strict=True)
     r_ag_cd_via_agy = agy.compose_conductor_prompt(strict=True)
     r_ag_mg = mg.compose_agy_manager_prompt(strict=True)
+    r_ag_dr = pc.compose("agy_desk_run", strict=True)
+    r_ag_dg = pc.compose("agy_desk_grill", strict=True)
 
     composed_records = {
         "opencode_worker_doctrine": r_oc_wd,
@@ -236,9 +244,13 @@ def test_at_ap12_all_14_routes_structural_composition():
         "claude_cast_worker": r_cc_cw,
         "claude_conductor": r_cc_cd,
         "claude_manager": r_cc_mg,
+        "claude_desk_run": r_cc_dr,
+        "claude_desk_grill": r_cc_dg,
         "agy_quick_worker": r_ag_qw,
         "agy_conductor": r_ag_cd,
         "agy_manager": r_ag_mg,
+        "agy_desk_run": r_ag_dr,
+        "agy_desk_grill": r_ag_dg,
     }
     for route in ALL_12_ROUTES:
         overlays = tuple(

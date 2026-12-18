@@ -12,6 +12,9 @@
   Missing Workflowy or context tools: say so in one line and stop.
 - **Paths & root searches:** paths are WSL (`/mnt/e/…`); pass absolute paths. Never run whole-tree
   walks (`grep -r`, `find`, `ls -R`, `du`, `tree`, `rg -u`) from `__repos`, `$HOME`, or a repo root.
+  Put disposable scratch in `/tmp` or `/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/<project>/`,
+  never in `~/.gemini/antigravity-cli/brain/<cid>/scratch/` (History-owned; leave anything already
+  under `~/.gemini/antigravity-cli/` for History cleanup rather than running `rm -rf`).
 - **Every worker is started by a script, never a subagent or swarm.** Each start prints the session
   id (`ses_…`/`cc-…`/`agy-…`) and first-input `M-‹n›`:
   - **Keyed return jobs:** `oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F` (immediate return,

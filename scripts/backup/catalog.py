@@ -436,7 +436,7 @@ def validate_backup_due_s(cat: Catalog) -> dict[str, int]:
 #   id=backup@load_catalog,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Loads config/backup.json v2 merged with active allowlist decisions (no env overrides); treats explicit empty tiers: [] as a retired group excluded from tier capture while historical snapshots remain restorable (e.g. Group V); refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, retention_domains, and strict positive-int backup_due_s; resolves library_repository.source strictly from export.json (default_source ONLY when that file is absent; any unreadable, malformed, non-object, empty or relative repository fails closed).,
+#   comment=Loads config/backup.json v2 merged with active allowlist decisions (no env overrides); treats explicit empty tiers: [] as a retired group excluded from tier capture while historical snapshots remain restorable (e.g. Group V); populates Asset.required as the missing_required owner for tree/sqlite kinds while kind == "git" leaves Asset.required == (); refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, retention_domains, and strict positive-int backup_due_s; resolves library_repository.source strictly from export.json (default_source ONLY when that file is absent; any unreadable, malformed, non-object, empty or relative repository fails closed).,
 # ]
 def load_catalog(
     config_path: Path | str | None = None,

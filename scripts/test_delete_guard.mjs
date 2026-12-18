@@ -5,7 +5,7 @@ import test, { after } from "node:test"
 import { execFileSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { registerHooks } from "node:module"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -281,6 +281,9 @@ test("the shared vectors pass through the plugin's real Effect runScopedJSON bri
       ),
     )
     assert.equal(answer.refuse ? "refuse" : "allow", vector.expect, `${vector.id}: ${vector.why}`)
+    if (vector.code) {
+      assert.equal(answer.refusal?.code, vector.code, `${vector.id}: ${vector.why}`)
+    }
   }
 })
 
@@ -594,6 +597,26 @@ finally:
       notices.map((n) => n.key),
       ["delete-guard:ses_oc_dg:call_dg_1", "delete-guard:ses_oc_dg:call_dg_2"],
     )
+
+    // 4. Managed store delete denies via Tool.Error with purge hint, emits zero 'denial notice not sent' warnings, and commits zero new Desk notices.
+    const warns = []
+    const origWarn = console.warn
+    console.warn = (msg) => warns.push(String(msg))
+    try {
+      const managedScratch = `${homedir()}/.gemini/antigravity-cli/brain/58fc/scratch`
+      const rManaged = await runBefore(f.hooks, `rm -rf "${managedScratch}"`, {
+        sessionID: "ses_oc_dg",
+        id: "call_dg_managed",
+      })
+      assert.equal(rManaged.allowed, false)
+      assert.ok(rManaged.message.includes("oc.sh history purge --key K [--apply]"), rManaged.message)
+      assert.equal(rManaged.message.includes("oc.sh backup decide"), false, rManaged.message)
+      assert.equal(rManaged.message.includes('oc.sh ask "role:desk"'), false, rManaged.message)
+    } finally {
+      console.warn = origWarn
+    }
+    assert.equal(warns.some((w) => w.includes("denial notice not sent")), false, warns.join("\n"))
+    assert.equal(queryNotices().length, 2)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
