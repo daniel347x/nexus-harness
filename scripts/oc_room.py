@@ -7,6 +7,8 @@ import asyncio
 from datetime import datetime, timezone
 import io
 import json
+import math
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -123,6 +125,8 @@ def parser():
 
     p_close = verbs.add_parser("close", parents=[common])
     p_close.add_argument("target")
+
+    verbs.add_parser("report-turn-failure", parents=[common])
 
     p_pause = verbs.add_parser("pause", parents=[common])
     p_pause.add_argument("target")
@@ -480,7 +484,8 @@ def _command_verb(args) -> bool:
     if verb == "mail":
         return getattr(args, "sub", None) == "resolve"
     if verb in (
-        "program-meta", "session-meta", "close", "pause", "unpause", "seal", "reopen", "send", "withdraw", "answer",
+        "program-meta", "session-meta", "close", "report-turn-failure",
+        "pause", "unpause", "seal", "reopen", "send", "withdraw", "answer",
     ):
         return True
     if verb == "seat":
@@ -746,6 +751,202 @@ def _session_meta_set(room: Room, a: dict, *, env=None) -> dict:
                     details={"id": sid, "socket": stored, "requested_socket": socket_ap},
                 )
     return room._answer(data=res)
+
+
+def _validate_turn_failure_payload(raw_text: str) -> dict:
+    """Validate stdin JSON payload for `oc.sh room report-turn-failure` (fail closed on malformed fields)."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("report-turn-failure requires a JSON object on stdin")
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"report-turn-failure stdin is not valid JSON: {exc}") from None
+    if not isinstance(payload, dict):
+        raise ValueError("report-turn-failure stdin must be a JSON object")
+
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip() or any(ch.isspace() for ch in session_id):
+        raise ValueError(f"invalid session_id: {session_id!r}")
+    session_id = session_id.strip()
+
+    event_id = payload.get("event_id")
+    if (
+        not isinstance(event_id, str)
+        or not event_id.startswith("evt_")
+        or len(event_id) <= 4
+        or any(ch.isspace() for ch in event_id)
+    ):
+        raise ValueError(f"invalid event_id (must start with 'evt_'): {event_id!r}")
+
+    created_ms = payload.get("created_ms")
+    if isinstance(created_ms, bool) or not isinstance(created_ms, (int, float)) or not math.isfinite(float(created_ms)):
+        raise ValueError(f"invalid created_ms: {created_ms!r}")
+
+    err = payload.get("error")
+    if not isinstance(err, dict):
+        raise ValueError("report-turn-failure error must be a JSON object")
+    err_type = err.get("type")
+    if not isinstance(err_type, str) or not err_type.strip():
+        raise ValueError(f"invalid error.type: {err_type!r}")
+    err_message = err.get("message")
+    if not isinstance(err_message, str):
+        raise ValueError(f"invalid error.message: {err_message!r}")
+
+    err_status = err.get("status")
+    if err_status is not None:
+        if isinstance(err_status, bool) or not isinstance(err_status, int) or not (100 <= err_status <= 599):
+            raise ValueError(f"invalid error.status: {err_status!r}")
+
+    err_retry_after_ms = err.get("retry_after_ms")
+    if err_retry_after_ms is not None:
+        if (
+            isinstance(err_retry_after_ms, bool)
+            or not isinstance(err_retry_after_ms, (int, float))
+            or not math.isfinite(float(err_retry_after_ms))
+            or float(err_retry_after_ms) < 0
+        ):
+            raise ValueError(f"invalid error.retry_after_ms: {err_retry_after_ms!r}")
+
+    return {
+        "session_id": session_id,
+        "event_id": event_id,
+        "created_ms": int(created_ms) if isinstance(created_ms, int) else float(created_ms),
+        "error": {
+            "type": err_type.strip(),
+            "message": err_message,
+            "status": err_status,
+            "retry_after_ms": err_retry_after_ms,
+        },
+    }
+
+
+# @beacon[
+#   id=oc-room@_report_turn_failure,
+#   slice_labels=opc-room-api,opc-session-lifecycle,opc-opencode-sessions,
+#   kind=ast,
+#   comment=CLI door for oc.sh room report-turn-failure: validates OpenCode session.execution.failed stdin JSON, attests OPENCODE_SESSION_ID == session_id off-tx and pre-checks Room.session(live=False) to skip foreign/closed rows cleanly, enriches the factual notice body off-tx via Room.opencode_live_context (falling back to honest not-known on absence/failure without blocking notice emission), and delegates in one Store.write('state') tx to sessions.report_native_turn_failure.,
+# ]
+def _report_turn_failure(room: Room, a: dict, *, env=None) -> dict:
+    """Validate OpenCode turn-failure stdin JSON, pre-check Room and enrich live context off-tx via `Room.opencode_live_context`, and emit via `sessions.report_native_turn_failure`."""
+    from engine import identity
+    from engine.state import StateRefused, sessions as state_sessions
+
+    _ = a
+    parsed = _validate_turn_failure_payload(sys.stdin.read())
+    sid = parsed["session_id"]
+    event_id = parsed["event_id"]
+    created_ms = parsed["created_ms"]
+    err = parsed["error"]
+
+    # Off-transaction caller identity attestation (I-3) and existence/close pre-check.
+    check_env = os.environ if env is None else env
+    caller_sid = identity.session_identity(check_env)
+    if caller_sid != sid:
+        raise StateRefused(
+            "identity_mismatch",
+            f"caller {caller_sid!r} disagrees with payload session_id {sid!r}",
+        )
+
+    sess_ans = room.session(sid, live=False)
+    if not sess_ans.get("ok"):
+        if sess_ans.get("code") == "not_found":
+            return room._answer(data={"emitted": False, "skipped": "no_session_row", "notices": []})
+        return sess_ans
+
+    sess_data = sess_ans["data"]
+    if sess_data.get("close_requested_at") is not None:
+        return room._answer(data={"emitted": False, "skipped": "close_requested", "notices": []})
+    if sess_data.get("engine") != "opencode":
+        raise StateRefused(
+            "invalid_argument",
+            f"report-turn-failure admits only engine='opencode', got {sess_data.get('engine')!r}",
+        )
+
+    # Off-transaction live context enrichment via Room's single OpenCode reader (never blocks notice emission).
+    try:
+        lc_ans = room.opencode_live_context(sid)
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc).strip() or type(exc).__name__
+        context_summary = f"not known (Room.opencode_live_context failed: {detail})"
+    else:
+        if not isinstance(lc_ans, dict) or not lc_ans.get("ok"):
+            err_obj = lc_ans.get("error") if isinstance(lc_ans, dict) and isinstance(lc_ans.get("error"), dict) else {}
+            err_code = (lc_ans.get("code") if isinstance(lc_ans, dict) else None) or err_obj.get("code") or "room_error"
+            err_msg = (lc_ans.get("message") if isinstance(lc_ans, dict) else None) or err_obj.get("message") or ""
+            reason = f"{err_code}: {err_msg}".strip(": ") if err_msg else str(err_code)
+            context_summary = f"not known ({reason})"
+        else:
+            lc = lc_ans.get("data")
+            if not isinstance(lc, dict):
+                context_summary = "not known (Room.opencode_live_context returned malformed data)"
+            elif lc.get("state") == "measured":
+                tokens = lc.get("tokens")
+                window = lc.get("window")
+                model = lc.get("model")
+                if (
+                    isinstance(tokens, int)
+                    and not isinstance(tokens, bool)
+                    and tokens >= 0
+                    and isinstance(window, int)
+                    and not isinstance(window, bool)
+                    and window > 0
+                    and isinstance(model, str)
+                    and model.strip()
+                ):
+                    pct = (tokens / window) * 100.0
+                    context_summary = f"{tokens} / {window} ({pct:.1f}%) · model: {model.strip()}"
+                else:
+                    context_summary = "not known (Room.opencode_live_context returned incomplete measured payload)"
+            else:
+                raw_reason = lc.get("reason")
+                reason = (
+                    raw_reason.strip()
+                    if isinstance(raw_reason, str) and raw_reason.strip()
+                    else "opencode live_context is not known"
+                )
+                context_summary = f"not known ({reason})"
+
+    role_txt = sess_data.get("role") or "not recorded"
+    scope_parts: list[str] = []
+    if sess_data.get("seat"):
+        scope_parts.append(f"seat={sess_data['seat']}")
+    if sess_data.get("program"):
+        scope_parts.append(f"program={sess_data['program']}")
+    scope_txt = ", ".join(scope_parts) if scope_parts else "standalone"
+    status_txt = str(err["status"]) if err["status"] is not None else "none"
+    retry_txt = f" · retry_after_ms: {err['retry_after_ms']}" if err["retry_after_ms"] is not None else ""
+    msg_excerpt = err["message"].strip()[:500] or "(no error message)"
+    body = (
+        "NATIVE TURN FAILURE (OpenCode session.execution.failed observation, not authored by the agent)\n"
+        f"session_id: {sid} · role: {role_txt} · {scope_txt}\n"
+        f"event_id: {event_id} · created_ms: {created_ms}\n"
+        f"error: {err['type']} (status={status_txt}{retry_txt}): {msg_excerpt}\n"
+        f"last measured context: {context_summary}\n"
+        "Observed native turn failure; does not prove permanent incapacity and did not auto-close the session. "
+        f"Inspect via: oc.sh room session {sid}."
+    )
+
+    try:
+        with room.store.write("state") as tx:
+            notices = state_sessions.report_native_turn_failure(
+                tx,
+                session_id=sid,
+                event_id=event_id,
+                body=body,
+                env=env,
+            )
+    except StateRefused as exc:
+        if exc.code in ("no_session_row", "close_requested"):
+            return room._answer(data={"emitted": False, "skipped": exc.code, "notices": []})
+        raise
+
+    return room._answer(
+        data={
+            "emitted": any(item["created"] for item in notices),
+            "skipped": None,
+            "notices": notices,
+        }
+    )
 
 
 class _LazyFactoryWF:
@@ -2067,7 +2268,7 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
     fresh, indexed = a.get("fresh", False), a.get("index_only", False)
     if fresh and indexed:
         raise ValueError("fresh and index_only are mutually exclusive")
-    if fresh and verb in ("session", "sessions", "programs", "allocator", "purge", *_MAIL_VERBS):
+    if fresh and verb in ("session", "sessions", "programs", "allocator", "purge", "report-turn-failure", *_MAIL_VERBS):
         raise ValueError(f"--fresh is not supported for {verb}")
     live = not indexed
     page = {"limit": a.get("limit", 20), "cursor": a.get("cursor")}
@@ -2122,6 +2323,8 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
         return room.purge(a["target"])
     if verb == "close":
         return _room_close(room, a, env=env)
+    if verb == "report-turn-failure":
+        return _report_turn_failure(room, a, env=env)
     if verb in ("pause", "unpause"):
         return _room_pause(room, a, undo=(verb == "unpause"), env=env, wf_factory=wf_factory)
     if verb == "seal":
@@ -2478,6 +2681,13 @@ def present(answer: dict, verb: str) -> str:
             f"purge:{data.get('target') or '?'} · {data.get('engine') or '?'}"
             f" · {data.get('state') or '?'}{extra}{why} · as of {at}"
         )
+    elif verb == "report-turn-failure" and data:
+        if data.get("skipped"):
+            lines.append(f"report-turn-failure · skipped ({data['skipped']}) · as of {at}")
+        else:
+            targets = ", ".join(item.get("to") or "?" for item in (data.get("notices") or ())) or "none"
+            state_lbl = "emitted" if data.get("emitted") else "unchanged"
+            lines.append(f"report-turn-failure · {state_lbl} -> {targets} · as of {at}")
     elif verb == "program" and data:
         kind = data.get("kind") or "not recorded"
         lifecycle = data.get("lifecycle") or "not recorded"
@@ -2786,7 +2996,7 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads (including read-only primary-key purge <target> lookup via Room.purge returning exit 4 on not_found and exit 5 on unknown_coverage) and Store.open(create=False) for I-3 attested writes including session-meta set (delegated to engine.state.sessions.declare_socket), program-meta set, mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing/not_found(entity), 5 conflict/unknown_coverage/not_known, 75 stale_build).,
+#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads (including read-only primary-key purge <target> lookup via Room.purge returning exit 4 on not_found and exit 5 on unknown_coverage) and Store.open(create=False) for I-3 attested writes including session-meta set (delegated to engine.state.sessions.declare_socket), program-meta set, report-turn-failure (delegated to engine.state.sessions.report_native_turn_failure), mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing/not_found(entity), 5 conflict/unknown_coverage/not_known, 75 stale_build).,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
     """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""

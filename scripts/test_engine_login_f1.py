@@ -522,7 +522,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
                 state_messages.resolve_not_known(tx, id=msg1["id"], action="resend", caller="cc-mgr", env=mgr_env)
             assert x15_exc.value.code == "generation_held_to_subscription_room"
 
-            # X13 keyed wire refusal notice via sessions.advance_output -> role:inbox, idempotent.
+            # X13 keyed wire refusal notice via sessions.record_output -> birth-column target (unparented worker -> role:primary), idempotent.
             tx.execute(
                 "UPDATE sessions SET spool = '/tmp/s.bin', read_offset = 0, pid = 123, pid_start = 1 WHERE id = 'cc-exp'"
             )
@@ -535,11 +535,11 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
                 wire_refusal={"offset": 42, "summary": "weekly_rejected"},
             )
             notices = tx.execute(
-                "SELECT key, sender, \"to\" FROM messages WHERE key = 'claude-refusal:cc-exp:1:42'"
+                "SELECT key, sender, \"to\" FROM messages WHERE key = 'claude-refusal:cc-exp:1:42:role:primary'"
             ).fetchall()
             assert len(notices) == 1
             assert notices[0]["sender"] == "claude-host"
-            assert notices[0]["to"] == "role:inbox"
+            assert notices[0]["to"] == "role:primary"
 
         # login_flow.renew_login writes login_signins in Store.write("login").
         res = login_flow.renew_login(
@@ -586,7 +586,10 @@ def test_f1_x13_distinct_spool_offsets_commit_distinct_rate_limit_notices(tmp_pa
                 )
                 assert result["updated"] is True
         notices = store.read("SELECT key, body FROM messages WHERE kind = 'notice' ORDER BY id")
-        assert [row["key"] for row in notices] == ["claude-refusal:cc-rate:1:120", "claude-refusal:cc-rate:1:480"]
+        assert [row["key"] for row in notices] == [
+            "claude-refusal:cc-rate:1:120:role:primary",
+            "claude-refusal:cc-rate:1:480:role:primary",
+        ]
         for row, offset in zip(notices, (120, 480)):
             assert f"(offset {offset})" in row["body"]
             assert '"status": "rejected"' in row["body"]
@@ -599,10 +602,15 @@ def test_f1_x13_accepts_real_wire_offset_and_deduplicates(tmp_path: Path, offset
     with _make_store(tmp_path) as store:
         x13 = dict(identity.load_extension_fillers().hooks_for("X13"))["F1"]
         with store.write(start_write_modules()) as tx:
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, "
+                "generation, spool, pid, pid_start, started_at) "
+                "VALUES ('cc-rate', 'claude', 'worker', 0, 0, 0, 1, '/tmp/rate.bin', 123, 1, 1)"
+            )
             first = x13(tx, session="cc-rate", generation=1, wire_refusal={"offset": offset, "summary": "Refused"})
             second = x13(tx, session="cc-rate", generation=1, wire_refusal={"offset": offset, "summary": "Refused"})
             assert first["sent"] is True and second["duplicate"] is True
-            assert first["key"] == second["key"] == f"claude-refusal:cc-rate:1:{offset}"
+            assert first["key"] == second["key"] == f"claude-refusal:cc-rate:1:{offset}:role:primary"
 
 
 @pytest.mark.parametrize("bad", [None, True, -1, 1.5, "120"])

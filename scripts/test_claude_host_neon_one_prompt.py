@@ -245,8 +245,8 @@ def test_error_reply_sends_one_notice(tmp_path):
             notices = eng.read("SELECT key, kind, sender, \"to\", body FROM messages WHERE kind = 'notice'")
             assert len(notices) == 1
             assert notices[0]["sender"] == "claude-host"
-            assert notices[0]["key"].startswith(f"neon-reply-error:{m1}:")
-            assert notices[0]["to"] == "ses_sender"
+            assert notices[0]["key"] == f"neon-reply-error:{m1}:role:primary"
+            assert notices[0]["to"] == "role:primary"
 
             await h.antigravity.close(execution_id=exec_id, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
             await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)

@@ -68,6 +68,14 @@ export const Effect = {
     rt.signal?.addEventListener("abort", onAbort, { once: true });
     register(finish);
   })),
+  addFinalizer: (fn) => make(async (rt) => {
+    rt.finalizers.push(() => fn().run({ ...rt, signal: new AbortController().signal, finalizers: [], uninterruptible: true }));
+  }),
+  forkDetach: (eff) => make(async () => {
+    const controller = new AbortController();
+    const promise = eff.run({ signal: controller.signal, finalizers: [] }).catch(() => undefined);
+    return { async interrupt() { controller.abort(); try { await promise; } catch {} } };
+  }),
   acquireRelease: (acquire, release) => make(async (rt) => {
     const resource = await acquire.run({ ...rt, signal: new AbortController().signal });
     rt.finalizers.push(() => release(resource).run({ ...rt, signal: new AbortController().signal, finalizers: [] }));
@@ -97,6 +105,20 @@ export const Effect = {
     return step.value;
   }),
   runPromise: (eff, opts = {}) => eff.run({ signal: opts.signal ?? new AbortController().signal, finalizers: [] }),
+};
+export const Fiber = {
+  interrupt: (fiber) => make(async () => { if (fiber && fiber.interrupt) await fiber.interrupt(); }),
+};
+export const Stream = {
+  runForEach: (fn) => (stream) => make(async (rt) => {
+    const iter = stream[Symbol.asyncIterator]();
+    while (!rt.signal?.aborted) {
+      const next = await iter.next();
+      if (next.done) break;
+      const eff = fn(next.value);
+      if (eff && eff._eff) await eff.run(rt);
+    }
+  }),
 };
 `;
 
@@ -277,7 +299,7 @@ def test_at_pb12_companion_schema_fail_closed_and_expected_plugins(tmp_path):
         "missing": "CompanionSchemaError",
     }
 
-    # plugins/index.ts registers exact COMPANION_EXPECTED_PLUGIN_IDS (10 active children; companion-schema.ts is NOT a plugin).
+    # plugins/index.ts registers exact COMPANION_EXPECTED_PLUGIN_IDS (11 active children; companion-schema.ts is NOT a plugin).
     bundle_snap = _stage_bound_snapshot(tmp_path / "bundle_snap")
     index_url = (bundle_snap / "plugins" / "index.ts").as_uri()
     js_bundle = (
