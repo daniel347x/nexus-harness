@@ -909,3 +909,45 @@ def test_promotion_help_names_the_existing_lead_only_managed_act():
     modes = "\n".join(_load_help_strings(entry_id="cd-modes"))
     assert "missing transition writer remains unresolved" not in modes
     assert "oc.sh promote" in modes
+
+
+def test_archive_overview_does_not_promise_an_implemented_work_day_wait():
+    text = "\n".join(_load_help_strings(entry_id="ab-workflowy"))
+    for current in ("explicit cut", "Room.open_sessions", "work-day", "unresolved"):
+        assert current in text
+    assert "frozen pages that have waited out their window" not in text
+    overview = "\n".join(_load_help_strings(entry_id="ab-how"))
+    assert "stayed untouched through two work days" not in overview
+    assert "config/archive.toml" in overview
+
+
+def test_archive_work_day_help_preserves_policy_without_claiming_a_journal_planner():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-window"))
+    for obsolete in ("Counted at each plan", "top 20 ripe roots", "`work_days`, `waited`"):
+        assert obsolete not in text
+    for current in ("policy intent", "not implemented", "frozen_report",
+                    "no write-journal", "release", "unresolved"):
+        assert current in text
+
+
+def test_archive_export_help_names_current_verified_files_and_retry_ownership():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-export") +
+                     _load_help_strings(entry_id="ab-y-delete"))
+    for obsolete in ("export_pending", "a repeat cut gets a dated name",
+                     "fewer nodes than the cut recorded is thrown away", "after the one cache refresh"):
+        assert obsolete not in text
+    for current in ("export_cut_dock", "-retry-N", "verified export kept",
+                    "archive_delete", "node_count", "role:primary"):
+        assert current in text
+
+
+def test_carry_forward_help_names_room_selection_and_explicit_retry_handles():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-carry"))
+    for obsolete in ("--forward", "Planner", "keep_targets", "window_problem",
+                     "last 24 hours", "Never within an hour", "keep_writable",
+                     "Residue and the Board", "finished programs that only await a seal"):
+        assert obsolete not in text
+    for current in ("Room", "--from BLOCK --to DOCK", "--container DOCK --handles PAGE",
+                    "--handles-none", "role:primary", "sealed and unkept",
+                    "not a pure status read", "missing"):
+        assert current in text

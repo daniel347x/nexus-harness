@@ -5754,9 +5754,9 @@ window.opcHelpContent = {
           '**The seal.** And a ★ on a program keeps its conversations live.',
         ]},
         {section: 'ab-workflowy', kind: '8 · Workflowy', sub: 'cut, export, delete', cells: [
-          'Finished pages are frozen. After two work days untouched, they move into archive files.',
-          'Once a day while its timer is on: the cut, the export and the delete, in one run.',
-          '**Switching the daily archive on**, each **release**, and **the seal** on a full program.',
+          'The accepting owner freezes finished pages; explicit cut and attested daily archive have separate selection owners.',
+          'Read the actual timer and archive receipt. The intended work-day and release-grace selection remains unresolved.',
+          '**Installation**, each **release**, and **the seal** remain separate authorized acts.',
         ]},
       ],
       whyTitle: 'What to hold on to',
@@ -5774,7 +5774,7 @@ window.opcHelpContent = {
         sub: 'the big picture, in plain words',
         lead: [
           '**The work is kept safe in three ways, and kept small in two.** A guard reads every agent\'s command and refuses a dangerous delete. A tripwire freezes every agent the moment a precious folder starts to go. And backups on a timer mean that a loss costs minutes, not months.',
-          'Old material does not pile up either. The conversations of a program you have sealed are removed from OpenCode and Claude Code a week later, and a finished program record leaves Workflowy once it is frozen and has stayed untouched through two work days of its program (a daily run takes it, whenever the archive\'s timer is on). Nothing goes before a verified copy exists, and everything stays readable.',
+          'Conversation trimming and Workflowy archiving have separate owners. Workflowy pages move through an explicit cut or the attested daily job; sealed-kind retention belongs to config/archive.toml. The intended work-day and release-grace selection is not implemented by the current cut or daily path. A release record is not proof that a grace was enforced. Nothing is deleted without the protected verified-export act.',
           'All of it runs by itself. This tab takes the eight layers of the table above one at a time. Each section opens with the short answer. The rows under it open to the details, the exact paths and commands, and the file or page that owns each number.',
         ],
         cards: [
@@ -6733,7 +6733,7 @@ window.opcHelpContent = {
         ],
         cards: [
           {cat: 'ab-archive', title: '1 · The cut', lines: [
-            'A script moves a running program\'s frozen pages that have waited out their window into a new Dock beside it. It never decides what is finished: a freeze does. The program stays where it is, and keeps running. Nothing has left Workflowy yet.',
+            'An explicit cut names actual frozen pages and exactly one destination. The daily job separately selects registered roots using freeze facts and Room.open_sessions holds. Neither path implements the intended work-day or release-grace wait; that selection feature remains unresolved. Moving selected pages does not move the live root or leave Workflowy.',
           ]},
           {cat: 'ab-archive', title: '2 · The export', lines: [
             'That Dock is written to one new archive file in the Manager Library, and the file is verified. The pieces are now in both places.',
@@ -6844,19 +6844,19 @@ window.opcHelpContent = {
             ['`oc.sh unfreeze "[ap:X]" … --reason-file F`', 'Reopens a page whose work continues. A page that is only inside a frozen page is refused, naming the page to unfreeze.'],
             ['`oc.sh pin "[ap:X]" … --reason-file F` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
             ['`oc.sh card "[ap:PROG]" --result-file F --halted --pin "[ap:X]"`', 'The one act at a halt: the card is written, and each named page is pinned for the resume. `--pin` repeats.'],
-            ['`oc.sh frozen "[ap:PROG]" [--all] [--json]`', 'A summary: ripe and waiting counts for the program\'s frozen roots, any root needing attention, the top 20 ripe roots with the complete work days each has waited (`--all` for every frozen root), its pins, its release, and the journal lines counted and left out.'],
+            ['`oc.sh frozen "[ap:PROG]" [--all] [--json]`', 'A pure Room plus NEXUS listing: program metadata, frozen roots, unmarked anomalies, pins, release and reported problems. It computes no work-day eligibility, ripe count or journal plan.'],
             ['`oc.sh release "[ap:PROG]" --reason-file F [--revoke]`', 'Records your word for a program that is not running: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}. The caller is attested; no actor flag supplies your identity.'],
             ['The daemon\'s verbs, for agents', '`node.freeze`, `node.unfreeze`, `node.pin`, `node.unpin`, `node.freeze.reaffirm`, `node.freeze.release` and `node.freeze.release_revoked` change a mark or the record. `node.freeze.status` and `node.activity` only read. `node.freeze.verify` reads, and records a page it finds changed as contested.'],
           ]},
           {group: 'The wait', sub: 'work days, a release, a seal', cat: 'ab-archive'},
           {
             id: 'ab-y-window', cat: 'ab-archive', name: 'Work days, and the two-day wait', toc: 'Work days',
-            in: 'A frozen page waits until its program has really worked on two more days. Idle time does not count, so a holiday moves nothing.',
-            lives: 'The daemon keeps a journal of every agent write, accepted or refused. A [[work day]] of a program is a calendar day, New York time, with at least one write of real work. A frozen page has waited once two complete work days lie after the day it was frozen. Today never counts as complete.',
-            back: '**Counted at each plan**, from the journal, by the script. Nobody keeps a list.',
+            in: 'The policy intent is to wait for two complete work days after freezing, not merely two idle calendar days.',
+            lives: 'That policy defines a work day as a New York calendar day containing real program work; today is incomplete. Current explicit cut and daily selection do not implement that journal-based wait. It remains unresolved, not guaranteed by a freeze mark, release record or timer.',
+            back: '**Policy intent, not implemented eligibility.** The current listing reads recorded facts only.',
             brief: [
               {title: 'What counts as work', lines: [
-                'A job page created, a result written, a decision recorded: any accepted write in the program that is not on the list below.',
+                'Under the intended policy: a job page created, a result written or a decision recorded, excluding the maintenance acts below. This is not a classification produced by current frozen_report.',
               ]},
               {title: 'What does not', lines: [
                 '- A Conductor keeping its own records: its state, the Ledger, the card, its list of sessions, its reports and settings.',
@@ -6866,16 +6866,16 @@ window.opcHelpContent = {
                 '- The archive\'s own moves and deletes.',
               ]},
               {title: 'So an idle program never empties by itself', lines: [
-                'No work days, no wait completed. Its frozen pages stay until it resumes and works, until you seal it, or until you release it.',
+                'That is the intended work-day rule, not a current enforcement receipt. The daily selector checks registered roots, pins, contests and actual session-socket overlap; it does not count work days or apply release grace.',
               ]},
               {title: 'If the journal has a gap', lines: [
-                'Pages wait longer. A missing day never makes a page leave sooner.',
+                'The intended rule would keep uncertain days from shortening the wait. No missing journal fact may be reconstructed from a title, note or transcript; the implementation gap remains explicit.',
               ]},
             ],
             fields: [
-              ['The numbers', 'Two work days, New York time: `window_work_days` and `day_zone` in `config/session-history.json`.'],
-              ['See it for one program', '`oc.sh frozen "[ap:PROG]"` summarizes ripe and waiting counts, any root needing attention, and the top 20 ripe roots with the work days each has waited (`--all` for every frozen root), alongside the work days themselves.'],
-              ['Where it is written', 'MasterSpec [ap:NMAS6N] §5. Code: `work_days`, `waited` and `program_facts` in `scripts/oc_freeze.py`.'],
+              ['The intended numbers', 'Two work days, New York time, from MasterSpec [ap:NMAS6N] §5. A policy value alone does not establish a current reader or enforcement path.'],
+              ['See recorded facts', '`oc.sh frozen "[ap:PROG]"` uses frozen_report: Room program metadata and NEXUS freeze status, with no write-journal read or work-day calculation.'],
+              ['Current source', '`scripts/oc_freeze.py` frozen_report; `scripts/oc_archive_daily.py` _plan_and_cut_open_program; `scripts/oc_archive_cut.py` apply_cut. Release-grace selection is likewise unresolved.'],
             ],
           },
           {
@@ -6975,25 +6975,25 @@ window.opcHelpContent = {
           {
             id: 'ab-y-export', cat: 'ab-archive', name: 'The export',
             in: 'The earlier-record Dock is written to one new file on E:, and the file is checked.',
-            lives: 'The Workflowy daemon writes the Dock, and everything under it, to a file in the Library\'s `workflowy\\` folder, and reports it verified, with its node count. A file is never overwritten: a repeat cut gets a dated name.',
-            back: '**In the daily run**, for every pending cut at once, whenever its timer is on.',
+            lives: '`export_cut_dock` writes the actual Dock through node.export, checks its verified reply, node identity, byte size and node_count against the decoded file, and installs a new archive. An existing file is not overwritten: collisions use -retry-N.',
+            back: '**The role:primary explicit export act**, or **the attested daily job** after its cut, checks the actual Dock.',
             fields: [
               ['Still in Workflowy', 'After the export the pieces are in both places.'],
-              ['If the check fails', 'An export that holds fewer nodes than the cut recorded is thrown away, and tried again at the next run. Nothing is deleted.'],
-              ['Where it is written', '[ap:8Z49BK], *Archiving a live program*. Code: `export_pending` in `scripts/oc_archive_daily.py`; `archive_target` in `scripts/oc_archive_cut.py`.'],
+              ['If the check fails', 'No archive deletion follows an unverified export. Temporary pre-delete output is cleaned by its owner; after a deletion attempt, a verified export kept on refusal or a lost reply remains recovery evidence. Inspect the actual receipt rather than assuming a retry succeeded.'],
+              ['Where it is written', '`scripts/oc_archive_cut.py` export_cut_dock; `scripts/oc_archive_daily.py` _plan_and_cut_open_program. The explicit preview is `oc.sh archive_cut export DOCK`; the chosen act adds --apply.'],
             ],
           },
           {group: 'Stage 3 · The delete', cat: 'ab-archive'},
           {
             id: 'ab-y-delete', cat: 'ab-archive', name: 'The delete',
             in: 'Only now do the pieces leave Workflowy, and the document gets smaller.',
-            lives: 'The Dock is deleted only when its export came back verified, with exactly the number of nodes that the cut recorded, and after the one cache refresh the daemon\'s `freeze.verify` answers *equal* for every frozen page in it. The delete names that verified file, so the daemon refuses it if anything changed.',
-            back: '**In the daily run**, right after each verified export, whenever its timer is on.',
+            lives: 'The verified file and its node_count are checked, then a witness cache refresh precedes archive_delete. That owner checks current freeze/register/pin facts and supplies the verified export to NEXUS. A failed or uncertain deletion is not a success; the verified export is kept and the actual outcome is reported.',
+            back: '**The protected archive_delete owner**, called by the explicit export or attested daily job.',
             fields: [
               ['What you can still do', 'Open any archived [[Anchor Point|handle]]: it reads from the file, under a ⚠️ ARCHIVED banner. Search and render with the archives included. You cannot edit it.'],
               ['No reference breaks', 'A move keeps every handle, and an archived handle still opens. So nothing that cites those pages goes dead.'],
               ['If a frozen page changed', 'A *changed* or unknown answer deletes nothing, and a daemon that does not know the check yet deletes nothing either.'],
-              ['Where it is written', '[ap:6DVSJP], *Why*; 📦 ARCHIVING, the whole picture [ap:8AWIWO]. Code: `export_pending` in `scripts/oc_archive_daily.py`; `check_frozen` and `archive_delete` in `scripts/oc_freeze.py`.'],
+              ['Where it is written', '`scripts/oc_archive_cut.py` export_cut_dock; `scripts/oc_freeze.py` check_frozen and archive_delete. No archive action is authorized merely by reading this guide.'],
             ],
           },
           {group: 'All three, once a day', cat: 'ab-clock'},
@@ -7090,38 +7090,42 @@ window.opcHelpContent = {
           ]},
           {group: 'Old Manager Sessions', cat: 'ab-archive'},
           {
-            id: 'ab-y-carry', cat: 'ab-archive', name: 'Old Manager Sessions', cmd: 'oc.sh carry_forward --from … --to …',
+            id: 'ab-y-carry', cat: 'ab-archive', name: 'Old Manager Sessions', cmd: 'oc.sh carry_forward --from BLOCK --to DOCK',
             in: 'A block of old Manager Sessions is archived in one go. What is still live moves forward first, and the rest goes to one file.',
-            lives: 'Live or uncertain work moves into the current session\'s Dock, handles unchanged. Everything else, finished programs included, is exported to one file, `manager-sessions-NNN-MMM.json`, verified twice, then deleted. A block holding a frozen page is deleted only after the daemon confirms that page is unchanged, naming its verified file.',
-            back: '**The Manager**, by hand, when a block is ready. It is on no timer.',
+            lives: 'Room open programs and program keep marks select automatic carry candidates; actual --handles add explicit pages. Maximal roots move with handles unchanged into an acknowledged carry container. The remainder must have only sealed and unkept programs before protected verified-export deletion. A done card alone is not sealed lifecycle.',
+            back: '**The attested role:primary holder**, using actual source, destination and selections; no timer is implied.',
+            runLabel: 'Preview one block · retries name the acknowledged container and actual carry set',
+            run: [
+              'oc.sh carry_forward --from BLOCK --to DOCK',
+              'oc.sh carry_forward --from BLOCK --container DOCK --handles PAGE',
+              'oc.sh carry_forward --from BLOCK --container DOCK --handles-none',
+            ],
             brief: [
               {title: 'The check: can this block go?', lines: [
-                'Run it without `--apply`, on one old session Dock, or on one container that holds only old session Docks. It prints the whole plan and changes nothing in Workflowy: every program in the block on one of two lists, *moves forward* or *archived with the block*, each with its size and its reason.',
+                'Without --apply, read the Room inventory, maximal carry roots, subsumed handles and retry hint. This is not a pure status read: it refreshes the cache, validates topology and freeze locks and writes its own receipt. No carry move or archive deletion occurs in that preview.',
               ]},
               {title: 'What moves forward', lines: [
-                '- A program that is not finished, or that it cannot judge.',
-                '- A finished one that still owes you something besides its seal, has a Keep mark, owes a quick follow-up, or may have a live session.',
-                '- Any page that Residue, the Manager\'s agenda, still points at, and anything you name with `--forward`.',
-                '- The pages outside its own root that a program moving forward still writes.',
-                '- The newest curation checkpoint.',
+                '- Programs recorded open in Room and programs named by active program keep marks.',
+                '- Additional actual pages supplied with --handles; duplicate or overlapping explicit handles are refused before any move.',
+                '- Candidates collapse to maximal roots, so a carried ancestor includes its descendants. Extra pages are not inferred from prose, an agenda or an authored outside-page list.',
               ]},
               {title: 'What is archived', lines: [
-                'Everything else in the block: the sessions\' own pages, and the finished programs that only await a seal. Those can still be sealed afterwards, never resumed.',
+                'The verified remainder of the one source block. Every remaining Room program must already be sealed and unkept; unknown or open lifecycle is not inferred finished from a card or note.',
               ]},
               {title: 'What the plan rests on', lines: [
-                'Records, read the same way every time: each program\'s card and status, its seal, Residue and the Board, Keep marks, a check for live sessions, and each program\'s own list of outside pages it still writes (`keep_writable`, in its state note). No model is asked, so the same records give the same plan.',
-                'But it is only as good as those records. It is **not** the frozen state\'s proof: the cut reads no such note, and this command still does. A stale list moves the wrong pages forward, or leaves behind one the program still writes. And a page in the block that a program *outside* the block still writes is not seen at all, unless Residue points at it or you pass `--forward`. So read the plan before you apply it.',
+                'Room program lifecycle and active program keep marks, actual Workflowy ancestry, explicit handles and NEXUS freeze locks. Missing required facts remain reported problems, not a model judgment or inferred completion.',
+                'This is not the old note-based planner. The caller still chooses the actual block, destination and explicit extra pages; the command does not discover every outside dependency from instructions or conversation history.',
               ]},
               {title: 'Why there is no range form', lines: [
-                'A block is one Workflowy subtree: the command exports, verifies and deletes exactly one. A range of sessions becomes a block only once its Docks sit in one container, and `--apply` accepts only a dry run of that same block. A range check would be a second plan, one the real run never uses and could contradict. So: one Dock at a time, or the container.',
+                'A block is one source subtree. Use exactly one destination: --to creates a carry container when needed; --container names the existing container for a retry. No session-number range or prior-plan token is a current argument.',
               ]},
             ],
             fields: [
               ['This is the one that carries forward', 'Here, and only here, the live work moves, and the finished work stays behind to be archived.'],
-              ['Always a dry run first', 'Without `--apply` it prints the plan, writes nothing in Workflowy and contests nothing. `--apply` needs that dry run from the last 24 hours, and stops if anything it showed moving forward would now be archived.'],
+              ['Complete retry identity', 'A --container retry requires the actual --handles selection or explicit --handles-none. A positively archived source is accepted only on that verified retry path; missing source is not proof that it was archived. Add --apply only for the actual authorized act.'],
               ['A frozen page inside', 'The block is deleted only after the daemon\'s `freeze.verify` answers equal for it, naming its verified file. A daemon that does not know that check deletes nothing: the file is kept, and the run stops with that reason.'],
-              ['When it will not start', 'Never within an hour before 19:00 UTC or while the daily run works, nor during a Seal all. While the archive\'s timer is off its 19:00 slot never runs, so `--apply` answers *not now* from 18:00 UTC to midnight UTC, every day.'],
-              ['Where it is written', 'The Engine Room map [ap:K8FSEV], its 📦 ARCHIVING entry; [ap:8AWIWO]. Code: `Planner`, `keep_targets` and `window_problem` in `scripts/oc_carry_forward.py`.'],
+              ['Before effects', 'The source, destination, selected ancestry and freeze locks are checked before container creation or moves. Moves are sequential and stop on an unconfirmed result. The current path has no calendar blackout or old stored-plan age check.'],
+              ['Where it is written', '`scripts/oc_carry_forward.py` carry, move_forward, archive_block and main; `scripts/oc_freeze.py` archive_delete. Receipts retain the actual selection and outcome.'],
             ],
           },
           {group: 'How many files', sub: 'today, and the plan', cat: 'ab-tell'},
