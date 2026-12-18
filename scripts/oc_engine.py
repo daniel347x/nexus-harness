@@ -1954,7 +1954,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 #   id=oc-engine@_main,
 #   slice_labels=opc-engine,opc-engine-check,opc-runtime-code,
 #   kind=ast,
-#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one (each loading the declared provider catalog loudly via allocator_providers.load_provider_data for X11 proofs), settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, seat-cutoff, access-heal, workflowy-tab, windows-watch, and install.,
+#   comment=Destination 2 engine CLI dispatcher covering keeper/delivery, supervision and Windows duties, capture/restart, daily and install; windows-watch prints its validated executing source commit even in the installed unit's compact output.,
 # ]
 def _main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -2194,7 +2194,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
             else:
-                print(f"windows-watch: observed={res['observed']}")
+                source = res.get("companion_source") or {}
+                print(f"windows-watch: observed={res['observed']} source commit: {source.get('commit', 'not known')}")
             return int(res["code"])
 
     return 2

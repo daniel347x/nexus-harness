@@ -25,6 +25,18 @@ from engine.store import Store
 from engine.supervision import schema as supervision_schema
 
 
+@pytest.fixture(autouse=True)
+def _isolate_added_integration_observation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """These existing duty tests fake the added OS edge; integration production paths have their own tests."""
+    from engine import wsl_integration
+
+    monkeypatch.setattr(wsl_integration, "sample", lambda: {
+        **{key: {"outcome": "success"} for key in ("wsl_app", "windows_app", "windows_control")},
+        "mounts": {key: {"outcome": "success"} for key in ("fresh_c", "fresh_e", "keeper_c", "keeper_e")},
+    })
+    monkeypatch.setattr(wsl_integration, "evidence_folder", lambda: tmp_path / "integration")
+
+
 def _memory_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)

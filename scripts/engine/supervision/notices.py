@@ -304,10 +304,18 @@ def _clear_open_fault(tx: Any, norm: Mapping[str, Any]) -> dict[str, Any]:
 #   id=engine.supervision.notices@UnitNotices,
 #   slice_labels=opc-engine,opc-engine-check,opc-mail,
 #   kind=ast,
-#   comment=Single-head unit outage notice owner (F5, Design §3.15.4): unconditional stopped() publish (zero equal-cause dedup, zero boot_id), open-fault-only completed_run()/completed_pass() all-clears, canonical fault-identity observe() (invocation_id excluded from fault identity), and non-mutating final_failure() deduplicated on unit-final:<mgr>:<unit>:<inv|fault_msg_id>.,
+#   comment=Single-head unit outage notice owner (F5, Design §3.15.4): unconditional stopped() publish, open-fault-only all-clears, canonical same_fault/observe comparison shared with first-fault evidence callers (invocation_id excluded), and independent final_failure() deduplicated on unit-final:<mgr>:<unit>:<inv|fault_msg_id>.,
 # ]
 class UnitNotices:
     """Single-owner writer of `unit_notices` and unit-outage `messages` rows (`supervision` + `state`)."""
+
+    @staticmethod
+    def same_fault(prior: Mapping[str, Any] | None, fact: Mapping[str, Any]) -> bool:
+        """Use the core identity for first-fault evidence as well as recurring notice admission."""
+        return (
+            prior is not None and prior["meaning"] == "fault" and fact["meaning"] == "fault"
+            and _fault_identity(prior) == _fault_identity(fact)
+        )
 
     @staticmethod
     def stopped(tx: Any, fact: Mapping[str, Any]) -> dict[str, Any]:
@@ -375,7 +383,7 @@ class UnitNotices:
 
         prior = _read_head(tx, norm["manager"], norm["unit"])
         new_ident = _fault_identity(norm)
-        if prior is not None and prior["meaning"] == "fault" and _fault_identity(prior) == new_ident:
+        if UnitNotices.same_fault(prior, norm):
             return {
                 "published": False,
                 "message_id": int(prior["message_id"]),

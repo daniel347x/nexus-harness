@@ -29,7 +29,9 @@ flowchart TB
     subgraph JOBS["Unit 4 & Sister Scheduled Supervision Duties"]
         DAILY["oc-engine-daily.{service,timer} (11:30 UTC) -> oc.sh engine daily<br/>act-5 seat via oc_seat_posture.choose_seat + Room.open_sessions"]
         CUT["oc-seat-cutoff.{service,timer} (5m) -> oc.sh engine seat-cutoff<br/>1h no-data-loss cutoff client over standing seats & cohort"]
-        WIN["scripts/engine/windows_duties.py (config/windows_watch.toml · halt_class='run')<br/>oc-access-heal (Tailscale/Serve 1-shot heal) · oc-workflowy-tab (1-attempt tab)<br/>oc-windows-watch (Tailscale, NEXUS ping/broker, Task Scheduler)"]
+         WIN["scripts/engine/windows_duties.py (config/windows_watch.toml · halt_class='run')<br/>oc-access-heal (Tailscale/Serve 1-shot heal) · oc-workflowy-tab (1-attempt tab)<br/>oc-windows-watch (WSL HTTP/mounts, Tailscale, NEXUS, Task Scheduler)"]
+         WSL["engine/wsl_integration.py + windows/wsl_integration_probe.ps1<br/>Parallel Windows/WSL App GETs (20 s) · Windows 4096 control<br/>Fresh and witnessed keeper C:/E: byte reads · no repair"]
+         EVID["Engine captures/wsl-integration/<br/>First-fault JSON + SHA-256 · latest successful sample (diagnostics only)<br/>Same duty removes bundles older than 30 days"]
         RET["oc-engine-retention.{service,timer} (daily · oc_engine_retention.py)<br/>3 independent single-module steps: messages.drop_body + incremental_vacuum,<br/>proxy_exchanges prune, refusals_events 30d prune"]
         STND["oc-standing-recover & oc-check-in (oc_standing.py)<br/>oc-tripwire.service (oc_tripwire.py) · oc-memory-cap-watch.service (oc_memory_cap.py)"]
     end
@@ -40,7 +42,9 @@ flowchart TB
     KPR --> PASS
     KPR -- "ExecStopPost" --> STOP
     KPR -- "OnFailure" --> ALERT
-    STOP & ALERT & IW & WIN --> STORE
+     STOP & ALERT & IW & WIN --> STORE
+     WIN --> WSL
+     WSL -- "UnitNotices.same_fault over Room.unit_notice predecessor" --> EVID
     F5 --> STORE
     DAILY & CUT & RET --> STORE
 ```
@@ -59,3 +63,9 @@ flowchart TB
 - **14 Unit 4 system unit files (`oc.sh engine install`):** `oc-engine.service`, `oc-engine-alert.service`, `oc-infra-watch.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-seat-cutoff.{service,timer}`, `oc-access-heal.{service,timer}`, `oc-workflowy-tab.{service,timer}`, `oc-windows-watch.{service,timer}` (every timer validated against `config/field_ownership.toml` `[[units]]`).
 - **Four `UnitNotices` verbs (`engine/supervision/notices.py`):** `stopped` (unconditional non-success publish), `completed_run`/`completed_pass` (all-clear only when an open fault stands), `observe` (dedup over canonical fault identity excluding `invocation_id`), and `final_failure` (independent `unit-final:` escalation that never touches `unit_notices`).
 - **Display-only status (`oc.sh engine status --json`):** queries live `systemctl show` and loopback probes (`_probe_loopback`); zero heartbeat files and zero side stores.
+
+## 4. WSL integration recorder (revision 1, [ap:X2LJEU])
+
+The existing five-minute `windows_watch` owns the recorder and its cleanup. Direct outcomes alone form the existing core fault identity; timestamps, raw errors, sockets and evidence paths stay in notice detail. Unavailable observations remain faults and never clear one. The latest successful compact sample is evidence only, never a live status reader. Windows capture may be unavailable when C: prevents interop; Linux evidence and Room Mail still run. No new daemon, native Windows task, private latch or repair path is added.
+
+Each GET has a 20-second budget; its subprocess has a 25-second launch/collection envelope. Diagnostic Linux commands have 20 seconds each, in parallel; the native Windows evidence collection has a 60-second envelope. Expiry means unavailable evidence, not a root-cause judgment or a repair. Existing infrastructure observations retain their original execution policy. The installed unit's compact journal output now names the validated executing source commit. Publication to `origin/main` activates the new code on the next timer pass; a worker branch alone does not. Build, upgrade preparation and the Manager's activation checks are recorded in [ap:69WP3T].
