@@ -341,3 +341,76 @@ def test_inbox_command_reference_only_lists_the_current_cli_and_owners() -> None
                     "inbox_agent queue", "inbox_agent log", "inbox_agent relay",
                     "--to desk|primary --items", "--key KEY", "Desk.record_inbox_relay"):
         assert current in text
+
+
+def test_archive_cut_help_requires_explicit_pages_and_a_chosen_destination() -> None:
+    import oc_archive_cut
+
+    strings = _load_help_strings(entry_id="ab-y-cut")
+    text = "\n".join(strings)
+    for retired in ("freeze_sweep", "--snapshot", "quick program]] is never cut", "plan_cut"):
+        assert retired not in text
+    for current in ("--pages", "--target", "--create-target --parent", "--attest-snapshot",
+                    "--attest-dock", "--move-root-to", "actual", "freeze.verify"):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh archive_cut ")]
+    assert commands
+    for command in commands:
+        args = oc_archive_cut._build_main_parser().parse_args(shlex.split(command.removeprefix("oc.sh archive_cut ")))
+        assert args.pages
+        assert bool(args.target) != bool(args.create_target)
+        if args.create_target:
+            assert args.parent
+
+
+def test_daily_archive_help_names_the_attested_job_not_a_sweep_or_auto_seal() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-y-daily"))
+    for retired in ("archive_schedule", "--sweep-apply", "--export-only", "1 MiB", "seals the quick"):
+        assert retired not in text
+    for current in ("job:oc-archive-daily", "Room.open_sessions", "config/archive.toml",
+                    "dev_artifacts", "role:inbox", "archive_daily --status", "systemd"):
+        assert current in text
+    assert "does not freeze pages or seal programs" in text
+
+
+def test_archive_install_help_names_the_combined_history_installer() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-y-on"))
+    for retired in ("archive_schedule", "--sweep-apply", "newest due slot ran"):
+        assert retired not in text
+    for current in ("history install-capture", "History", "census", "archive_daily --status",
+                    "systemd", "not proof"):
+        assert current in text
+
+
+def test_archive_release_help_has_current_pause_modes_and_no_actor_flag() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-y-release"))
+    assert "--by Dan" not in text
+    assert "--undo" not in text
+    for current in ("--until T", "--forever", "--clear", "--status", "--reason-file F"):
+        assert current in text
+
+
+def test_archive_finished_help_uses_writer_freezes_without_a_retired_sweep() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-y-finished"))
+    for retired in ("freeze_sweep", "five work days", "--sweep-apply", "close_evidence"):
+        assert retired not in text
+    for current in ("at the act", "--basis CODE", "--basis-ref", "pinned", "node.freeze.status"):
+        assert current in text
+
+
+def test_sealed_archive_help_distinguishes_retention_from_automatic_sealing() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-y-sealed"))
+    for retired in ("seals itself", "--sealed-only", "self_seal", "QUIET_SECONDS"):
+        assert retired not in text
+    for current in ("config/archive.toml", "sealed_at", "Room.open_sessions", "keep",
+                    "oc.sh archive_sealed", "--apply"):
+        assert current in text
+
+
+def test_archive_command_index_uses_current_forms_and_retention_owners() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-pages"))
+    for retired in ("archive_schedule", "freeze_sweep", "--sweep-apply", "--by …", "--min-mib", "QUIET_SECONDS"):
+        assert retired not in text
+    for current in ("archive_daily --status", "history install-capture", "--pages PAGE --target DOCK",
+                    "--basis CODE", "config/archive.toml", "archive_sealed_after_days"):
+        assert current in text
