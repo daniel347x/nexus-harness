@@ -1130,7 +1130,7 @@ def completion_hint(sid: str) -> str:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, selects seat through oc_seat_posture.choose_seat(..., prefer_quick=True), forwards --ladder without --agent on default ladder starts, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row; completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
+#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, selects seat through oc_seat_posture.choose_seat(..., prefer_quick=True), forwards the exact resolved qualified --ladder (SeatChoice.ladder) without --agent on default ladder starts, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row; completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
 # ]
 def cmd_start(
     program: str,
@@ -1337,7 +1337,7 @@ def cmd_start(
                 mode="clock",
             )
 
-        launch_ladder = ladder_name if seat.get("ladder") else None
+        launch_ladder = seat.get("ladder") or None
         launch_agent = explicit if explicit else (None if launch_ladder else seat["agent"])
 
         if dry_run:
@@ -2101,7 +2101,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=LADDER.,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=seat.get('ladder') or LADDER (exact resolved qualified SeatChoice.ladder).,
 # ]
 def cmd_once_over(
     *,
@@ -2257,7 +2257,7 @@ def cmd_once_over(
             standing_role=None,
             model=None,
             variant=None,
-            ladder=LADDER,
+            ladder=seat.get("ladder") or LADDER,
             title=title,
             row=ROW,
             target=None,

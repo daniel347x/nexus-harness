@@ -926,7 +926,7 @@ def _open_real_veto_env(
                 "id": sid,
                 "engine": engine,
                 "program": params.get("program"),
-                "program_kind": params.get("program_kind") or "program",
+                "program_kind": params.get("program_kind") or ("program" if params.get("program") else "freestanding"),
                 "socket": params.get("socket_handle"),
                 "parent": params.get("parent"),
                 "role": params.get("role") or "worker",
@@ -941,6 +941,7 @@ def _open_real_veto_env(
                 "effort": params.get("effort") or "xhigh",
                 "close_on_done": params.get("close_on_done", 1),
             }
+            attested_peer = "job:oc-optimizer" if params.get("attested_job_start") else None
             try:
                 with st.write(state_pkg.start_write_modules()) as tx:
                     if is_neon:
@@ -952,6 +953,7 @@ def _open_real_veto_env(
                         preflight=None if is_neon else claude_preflight,
                         start_args=params.get("start_args"),
                         catalog=catalog,
+                        attested_peer=attested_peer,
                         now=NOW + self.n,
                     )
             except StateRefused as exc:
@@ -1025,6 +1027,7 @@ def _open_real_veto_env(
         "launched_receipts": launched_receipts,
         "host_events": host_events,
         "host_agents": birth_host.agents,
+        "birth_host": birth_host,
     }
 
 
@@ -1037,7 +1040,7 @@ def test_veto_start_commissioned_via_room_cli_bare_rungs_and_ladder_flag(tmp_pat
         assert rc == 0
         assert len(ctx["subproc_cmds"]) == 1
         cmd = ctx["subproc_cmds"][0]
-        assert "--ladder" in cmd and cmd[cmd.index("--ladder") + 1] == "side_channel_veto"
+        assert "--ladder" in cmd and cmd[cmd.index("--ladder") + 1] == "global:*:side_channel_veto"
         assert "--agent" not in cmd
         assert cmd[cmd.index("--row") + 1] == O.VETO_ROW
 
@@ -1059,7 +1062,7 @@ def test_veto_start_commissioned_via_room_cli_bare_rungs_and_ladder_flag(tmp_pat
         assert rc_explicit == 0
         assert len(ctx["subproc_cmds"]) == 2
         cmd2 = ctx["subproc_cmds"][1]
-        assert "--ladder" in cmd2 and cmd2[cmd2.index("--ladder") + 1] == "side_channel_veto"
+        assert "--ladder" in cmd2 and cmd2[cmd2.index("--ladder") + 1] == "global:*:side_channel_veto"
         assert "--agent" in cmd2 and cmd2[cmd2.index("--agent") + 1] == "quick-opus55-xhigh"
         rec2 = ctx["launched_receipts"][1]
         sid2 = rec2["session"]
@@ -1086,7 +1089,7 @@ def test_veto_start_steps_down_to_quick_opus55_when_neon_gate_closed(tmp_path: P
         assert ctx["socket_writes"] == []
         assert "quick-opus55-xhigh" in dry_out
         assert "neon_gate_closed" in dry_out
-        assert "--ladder side_channel_veto" in dry_out
+        assert "--ladder global:*:side_channel_veto" in dry_out
         assert "--agent " not in dry_out
 
         rc_live = O.cmd_start(
@@ -1263,5 +1266,244 @@ def test_veto_warm_resume_preserved_after_ladder_start(tmp_path: Path, monkeypat
         msgs = ctx["room"].messages(to=sid, state="waiting")["items"]
         steer_msgs = [m for m in msgs if m["kind"] == "steer" and m["record"] == resume_sock]
         assert len(steer_msgs) == 1
+    finally:
+        ctx["store"].close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "role_name", "local_name", "expected_row", "note"),
+    [
+        ("veto", "side_channel_veto", "local_veto_review", O.VETO_ROW, "draft [ap:SPEC01] rev 3"),
+        ("tower", "wallclock_optimizers", "local_tower_review", O.TOWER_ROW, "flight rev 3"),
+        ("clock", "wallclock_optimizers", "local_tower_review", O.ROW, None),
+    ],
+    ids=["veto", "tower", "clock"],
+)
+def test_program_scoped_role_mapped_ladder_identity_preserved_at_launch(
+    tmp_path: Path, monkeypatch, capsys, mode: str, role_name: str, local_name: str, expected_row: str, note: str | None
+):
+    """T9: differently named R14 program-scoped role ladders survive cmd_start -> oc_seat.cmd_quick for veto, tower, and clock."""
+    import oc_seat
+    import oc_seat_posture
+
+    ctx = _open_real_veto_env(
+        tmp_path,
+        monkeypatch,
+        seed_veto_ladder=True,
+        neon_gate_state="open",
+    )
+    try:
+        catalog = oc_seat.load_provider_catalog()
+        # Commission canonical global wallclock_optimizers alongside canonical global side_channel_veto.
+        assert oc_room.main(
+            [
+                "allocator", "ladders", "set", "wallclock_optimizers",
+                "--scope", "global",
+                "--preferred", "sol61-xhigh,opus55-xhigh",
+                "--acceptable", "sol61-max,opus55-max",
+                "--last-resort", "neon-xhigh",
+                "--db", str(ctx["db_path"]), "--json",
+            ],
+            env=ctx["mgr_env"],
+        ) == 0
+
+        # Commission differently named R14 program-scoped role ladder as program holder.
+        expected_ladder = f"program:{P}:{local_name}"
+        assert oc_room.main(
+            [
+                "allocator", "ladders", "set", local_name,
+                "--scope", f"program:{P}",
+                "--roles", role_name,
+                "--preferred", "opus55-xhigh",
+                "--db", str(ctx["db_path"]), "--json",
+            ],
+            env=ctx["lead_env"],
+        ) == 0
+
+        if mode == "clock":
+            monkeypatch.setattr(
+                O,
+                "digest",
+                lambda program, since=None, until=None, out=None, use_cache=True, *, room=None: (
+                    tmp_path / "digest.md",
+                    {"window": {"since": int((NOW - 3 * HOUR) * 1000)}},
+                ),
+            )
+
+        selected = oc_seat_posture.choose_seat(
+            role_name,
+            P,
+            None,
+            None,
+            None,
+            True,
+            room=ctx["room"],
+            catalog=catalog,
+            prefer_quick=True,
+        )
+        assert selected.ladder == expected_ladder
+        assert selected.agent == "quick-opus55-xhigh"
+        assert selected.rung == "preferred:0"
+
+        # Live launch first so pre-fix red proof exercises real oc_seat.cmd_quick birth end-to-end.
+        capsys.readouterr()
+        rc_live = O.cmd_start(
+            P, mode=mode, note=note, dry_run=False, store=ctx["store"], env=ctx["lead_env"], now=NOW
+        )
+        assert rc_live == 0
+        rec = ctx["launched_receipts"][-1]
+        sid = rec["session"]
+        sess = ctx["room"].session(sid, live=False)["data"]
+        assert sess["requested_ladder"] == expected_ladder
+        assert sess["requested_rung"] == "preferred:0"
+        assert rec["agent"] == "quick-opus55-xhigh"
+        assert ctx["host_agents"][sid] == "quick-opus55-xhigh"
+        assert sess["engine"] == "claude"
+        assert sess["row"] == expected_row
+        assert ctx["socket_writes"][-1]["title"].endswith(" · quick-opus55-xhigh")
+
+        cmd = ctx["subproc_cmds"][-1]
+        assert "--ladder" in cmd and cmd[cmd.index("--ladder") + 1] == expected_ladder
+        assert "--agent" not in cmd
+        assert cmd[cmd.index("--row") + 1] == expected_row
+
+        # Dry-run also prints the exact qualified --ladder with zero --agent and zero socket writes.
+        if mode == "clock":
+            assert O.cmd_release(P, sid, "free slot for dry-run check", store=ctx["store"], env=ctx["lead_env"], now=NOW + 1) == 0
+        sockets_before = len(ctx["socket_writes"])
+        capsys.readouterr()
+        rc_dry = O.cmd_start(
+            P, mode=mode, note=note, dry_run=True, store=ctx["store"], env=ctx["lead_env"], now=NOW + 2
+        )
+        dry_out = capsys.readouterr().out
+        assert rc_dry == 0
+        assert len(ctx["socket_writes"]) == sockets_before
+        assert f"--ladder {expected_ladder}" in dry_out
+        assert "--agent " not in dry_out
+    finally:
+        ctx["store"].close()
+
+
+def test_program_scoped_role_mapped_ladder_walks_local_rungs_on_toctou_gate_close(tmp_path: Path, monkeypatch, capsys):
+    """T9 walk proof: closing neon_gate during capture walks the local R14 role ladder (can_walk=True), not the canonical global ladder."""
+    p_walk = "[ap:OPTWLK]"
+    lead_walk_sid = "ses_lead_walk_0001"
+    lead_walk_env = {"OPENCODE_SESSION_ID": lead_walk_sid}
+    ctx = _open_real_veto_env(
+        tmp_path,
+        monkeypatch,
+        seed_veto_ladder=True,
+        neon_gate_state="open",
+        extra_programs=((p_walk, "[]", lead_walk_sid),),
+    )
+    try:
+        # local_walk_veto prefers neon-xhigh and falls back to sol61-xhigh (whereas global side_channel_veto falls back to opus55-xhigh).
+        expected_walk_ladder = f"program:{p_walk}:local_walk_veto"
+        assert oc_room.main(
+            [
+                "allocator", "ladders", "set", "local_walk_veto",
+                "--scope", f"program:{p_walk}",
+                "--roles", "side_channel_veto",
+                "--preferred", "neon-xhigh",
+                "--acceptable", "sol61-xhigh",
+                "--db", str(ctx["db_path"]), "--json",
+            ],
+            env=lead_walk_env,
+        ) == 0
+
+        def _close_gate_during_capture():
+            set_neon_gate(
+                ctx["store"],
+                state="closed",
+                expected_version=1,
+                caller=ctx["mgr_sid"],
+                env=ctx["mgr_env"],
+                now=NOW + 50.0,
+            )
+
+        ctx["active_env_ref"][0] = lead_walk_env
+        ctx["on_write_hook"][0] = _close_gate_during_capture
+        capsys.readouterr()
+        rc_walk = O.cmd_start(
+            p_walk, mode="veto", note="walk local ladder", store=ctx["store"], env=lead_walk_env, now=NOW + 40
+        )
+        assert rc_walk == 0
+        assert ("antigravity", "refused", "neon_gate_closed") in ctx["host_events"]
+        walk_rec = ctx["launched_receipts"][-1]
+        walk_sess = ctx["room"].session(walk_rec["session"], live=False)["data"]
+        assert walk_sess["requested_ladder"] == expected_walk_ladder
+        assert walk_sess["requested_rung"] == "acceptable:0"
+        assert walk_rec["agent"] == "quick-sol61-xhigh"
+        assert walk_sess["engine"] == "opencode"
+        assert walk_sess["row"] == O.VETO_ROW
+        walk_cmd = ctx["subproc_cmds"][-1]
+        assert "--ladder" in walk_cmd and walk_cmd[walk_cmd.index("--ladder") + 1] == expected_walk_ladder
+        assert "--agent" not in walk_cmd
+    finally:
+        ctx["store"].close()
+
+
+def test_once_over_preserves_resolved_qualified_role_mapped_ladder(tmp_path: Path, monkeypatch, capsys):
+    """T9 once-over companion: cmd_once_over forwards exact resolved SeatChoice.ladder when a differently named global ladder maps wallclock_optimizers."""
+    import oc_seat
+
+    p2 = "[ap:OPT002]"
+    ctx = _open_real_veto_env(
+        tmp_path,
+        monkeypatch,
+        seed_veto_ladder=False,
+        neon_gate_state="open",
+        extra_programs=((p2, "[]", "ses_lead_two_0001"),),
+    )
+    try:
+        # Canonical global wallclock_optimizers prefers neon-xhigh, while differently named global custom_once_over_clock
+        # explicitly maps role wallclock_optimizers with preferred sol61-xhigh.
+        assert oc_room.main(
+            [
+                "allocator", "ladders", "set", "wallclock_optimizers",
+                "--scope", "global",
+                "--preferred", "neon-xhigh",
+                "--db", str(ctx["db_path"]), "--json",
+            ],
+            env=ctx["mgr_env"],
+        ) == 0
+        assert oc_room.main(
+            [
+                "allocator", "ladders", "set", "custom_once_over_clock",
+                "--scope", "global",
+                "--roles", "wallclock_optimizers",
+                "--preferred", "sol61-xhigh",
+                "--db", str(ctx["db_path"]), "--json",
+            ],
+            env=ctx["mgr_env"],
+        ) == 0
+
+        _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
+        catalog = oc_seat.load_provider_catalog()
+        capsys.readouterr()
+
+        rc = O.cmd_once_over(
+            store=ctx["store"],
+            now=NOW,
+            env={},
+            write=lambda parent, title, content, tags=(): (
+                ctx["socket_writes"].append({"parent": parent, "title": title, "content": content, "tags": tags})
+                or SOCK_AP
+            ),
+            host=ctx["birth_host"],
+            catalog=catalog,
+        )
+        assert rc == 0
+        assert ctx["socket_writes"][-1]["title"].endswith(" · quick-sol61-xhigh")
+        oo_sids = [
+            s["id"]
+            for s in ctx["room"].open_sessions(live=False)["items"]
+            if s.get("started_by_job") == O.ONCE_OVER_JOB
+        ]
+        assert len(oo_sids) == 1
+        oo_row = ctx["room"].session(oo_sids[0], live=False)["data"]
+        assert oo_row["requested_ladder"] == "global:*:custom_once_over_clock"
+        assert oo_row["requested_rung"] == "preferred:0"
+        assert oo_row["engine"] == "opencode"
     finally:
         ctx["store"].close()

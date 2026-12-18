@@ -415,11 +415,11 @@ def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, 
 
         env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
         assert O.cmd_start(P, mode="tower", note="grill spec", store=st, env=env, now=NOW) == 0
-        assert seen["row"] == O.TOWER_ROW and seen["ladder"] == "wallclock_optimizers" and seen["agent"] is None
+        assert seen["row"] == O.TOWER_ROW and seen["ladder"] == "global:*:wallclock_optimizers" and seen["agent"] is None
         assert "quick-sol61-xhigh" in seen["name"]
         seen.clear()
         assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC02] rev 1", store=st, env=env, now=NOW) == 0
-        assert seen["row"] == O.VETO_ROW and seen["ladder"] == "side_channel_veto" and seen["agent"] is None
+        assert seen["row"] == O.VETO_ROW and seen["ladder"] == "global:*:side_channel_veto" and seen["agent"] is None
         assert "quick-neon-xhigh" in seen["name"]
         # Dry run writes nothing.
         seen.clear()
@@ -606,8 +606,8 @@ def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_
         # all three resolve quick-sol61-xhigh (not bare sol61-xhigh), forward ladder, and stamp provenance.
         assert O.cmd_start(P, mode="clock", store=st, env=lead_env, now=NOW) == 0
         assert O.cmd_start(P, mode="tower", note="flight", store=st, env=lead_env, now=NOW + 1) == 0
-        assert "--ladder" in launched_cmds[0] and "wallclock_optimizers" in launched_cmds[0] and "--agent" not in launched_cmds[0]
-        assert "--ladder" in launched_cmds[1] and "wallclock_optimizers" in launched_cmds[1] and "--agent" not in launched_cmds[1]
+        assert "--ladder" in launched_cmds[0] and launched_cmds[0][launched_cmds[0].index("--ladder") + 1] == "global:*:wallclock_optimizers" and "--agent" not in launched_cmds[0]
+        assert "--ladder" in launched_cmds[1] and launched_cmds[1][launched_cmds[1].index("--ladder") + 1] == "global:*:wallclock_optimizers" and "--agent" not in launched_cmds[1]
         assert launched_receipts[0]["agent"] == "quick-sol61-xhigh"
         assert launched_receipts[1]["agent"] == "quick-sol61-xhigh"
         assert socket_calls[0]["title"].endswith(" · quick-sol61-xhigh")
