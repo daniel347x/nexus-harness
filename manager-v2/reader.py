@@ -202,7 +202,7 @@ def session_context(row: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, state, process, turn, turn_live, context, model, label/title, generation, close_requested_at, marks, is_manager, and display_name; currently omits holds_seat and is_primary.,
+#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state, process, turn, turn_live, context, model, label/title, generation, close_requested_at, marks, is_manager, and display_name.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
@@ -212,6 +212,10 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
     label = row.get("label") if isinstance(row.get("label"), str) and row["label"].strip() else None
     ctx = session_context(row)
     role = row.get("role")
+    raw_holds = row.get("holds_seat")
+    holds_seat = bool(raw_holds) if isinstance(raw_holds, (bool, int)) else None
+    seat = row.get("seat")
+    is_primary = (seat == "role:primary" and holds_seat is True) if holds_seat is not None else None
     return {
         "id": sid,
         "runtime": row.get("engine"),
@@ -222,8 +226,10 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "parent_id": row.get("parent"),
         "role": row.get("role"),
         "row": row.get("row"),
-        "seat": row.get("seat"),
+        "seat": seat,
         "seat_number": row.get("seat_number"),
+        "holds_seat": holds_seat,
+        "is_primary": is_primary,
         "state": "open" if row.get("close_requested_at") is None else "closed",
         "shows": row.get("shows"),
         "process": row.get("process"),
@@ -797,6 +803,8 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "role": role,
         "seat": None,
         "seat_number": None,
+        "holds_seat": None,
+        "is_primary": None,
         "state": state,
         "shows": None,
         "process": "not known",
@@ -1094,7 +1102,7 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
 #   id=opc-v2@managers_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-manager,
 #   kind=ast,
-#   comment=GET /api/v2/managers reads the primary holder and open Managers (every seat_roles manager_conversations role: primary and sub-session) from Room; sets is_primary by comparing entry id against Room.seat role:primary holder while currently omitting holds_seat and seat on each manager row, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
+#   comment=GET /api/v2/managers reads the primary holder and open Managers (every seat_roles manager_conversations role: primary and sub-session) from Room; forwards seat and holds_seat beside is_primary (entry id == Room.seat role:primary holder) for exact parity with /api/v2/sessions/<sid>, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
 # ]
 def managers_payload(room: Room) -> dict[str, Any]:
     """Open Managers and Room's exact primary seat number, retaining closed-primary sub-session starts."""
@@ -1123,6 +1131,8 @@ def managers_payload(room: Room) -> dict[str, Any]:
             "account": None,
             "resumable": None,
             "can_receive_now": None,
+            "seat": entry["seat"],
+            "holds_seat": entry["holds_seat"],
             "is_primary": entry["id"] == primary,
             "tenure_state": None,
             "tenure_number": entry["seat_number"],
@@ -1363,7 +1373,7 @@ def _docket_decision(decision_id: str, settings_path: Path | str | None = None) 
 #   id=opc-v2@session_payload,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Serve GET /api/v2/sessions/<sid>: returns ok, session, context, source, copy, and rev from Room via session_meta (live or historical copy_decision) or archived history_meta (404 no_session_row when absent); never emits retired target, top-level title, or witness fields.,
+#   comment=Serve GET /api/v2/sessions/<sid>: returns ok, session, context, source, copy, and rev from Room via session_meta (carrying holds_seat and is_primary for live or historical copy_decision) or archived history_meta (honest None for holds_seat/is_primary; 404 no_session_row when absent); never emits retired target, top-level title, or witness fields.,
 # ]
 def session_payload(room: Room, sid: str) -> dict[str, Any]:
     """`GET /api/v2/sessions/<sid>`: the recorded row with its chosen copy, or the archive's own record."""

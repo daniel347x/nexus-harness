@@ -1003,3 +1003,136 @@ def test_programs_and_session_meta_carry_production_born_row_and_null_preserving
         _sk, scode, sbody = sh.answer
         assert scode == 200
         assert sbody["session"]["row"] == expected_row
+
+
+# --------------------------------------------------------------------------- Send rev 3 Test 1: Room holds_seat & is_primary projection
+
+
+def test_send_r3_imports_resolve_to_this_worktree():
+    """Guardrail: verify manager-v2 reader/server and engine.room resolve inside this checkout."""
+    import engine.room as engine_room_mod
+
+    repo_root = str(REPO.resolve())
+    for mod in (reader, v2server, engine_room_mod):
+        resolved = str(Path(mod.__file__).resolve())
+        assert resolved.startswith(repo_root), f"{mod.__name__} imported outside worktree: {resolved}"
+
+
+def test_send_r3_control_session_meta_projects_recorded_seat_and_seat_number():
+    """Positive control (passes pre- and post-fix): Room seat and seat_number already project through session_meta."""
+    _ensure_store()
+    ctrl_sid = "cc-44500000-0000-4000-8000-000000000001"
+    _write_state(
+        "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
+        "covered_seq, close_on_done, started_at) "
+        "VALUES (?, 'claude', 'manager', 'role:primary', 445, 1, 1, 0, 0, 1800000100.0)",
+        (ctrl_sid,),
+    )
+    h = FakeHandler()
+    assert v2server.dispatch(h, f"/api/v2/sessions/{ctrl_sid}", "") is True
+    _k, code, body = h.answer
+    assert code == 200
+    assert body["ok"] is True
+    assert body["session"]["seat"] == "role:primary"
+    assert body["session"]["seat_number"] == 445
+    assert "target" not in body
+    assert "witness" not in body
+
+
+def test_send_r3_room_holds_seat_and_is_primary_projection_on_sessions_and_managers():
+    """Test 1 ([ap:40FSLF]): real Store + Room projection of holds_seat and is_primary across
+    open current primary, open former primary, open sub-session, OpenCode/Neon Managers,
+    non-primary seat holder, and parity on /api/v2/managers; zero retired target/witness keys.
+    """
+    _ensure_store()
+    pri_sid = "cc-44500000-1111-4111-8111-111111111111"
+    former_sid = "cc-44400000-2222-4222-8222-222222222222"
+    sub_sid = "cc-445a0000-3333-4333-8333-333333333333"
+    oc_sid = "ses_ocmgr445000001"
+    neon_sid = "agy-445b0000-4444-4444-8444-444444444444"
+    inbox_sid = "cc-10b00000-5555-4555-8555-555555555555"
+    rows = [
+        (pri_sid, "claude", "manager", "role:primary", 445, 1, 1800000500.0, "Manager-Session-445"),
+        (former_sid, "claude", "manager", "role:primary", 444, 0, 1800000400.0, "Manager-Session-444"),
+        (sub_sid, "claude", "manager_sub", None, None, 0, 1800000450.0, "Manager-Session-445-a"),
+        (oc_sid, "opencode", "manager", None, None, 0, 1800000420.0, "OpenCode Manager 445"),
+        (neon_sid, "antigravity", "manager_sub", None, None, 0, 1800000410.0, "Manager-Session-445-b"),
+        (inbox_sid, "claude", "inbox", "role:inbox", 1, 1, 1800000300.0, "Inbox-1"),
+    ]
+    for sid, eng, role, seat, snum, holds, started, label in rows:
+        _write_state(
+            "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
+            "covered_seq, close_on_done, started_at, label) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)",
+            (sid, eng, role, seat, snum, holds, started, label),
+        )
+
+    expected_sessions = {
+        pri_sid: ("role:primary", True, True, "open"),
+        former_sid: ("role:primary", False, False, "open"),
+        sub_sid: (None, False, False, "open"),
+        oc_sid: (None, False, False, "open"),
+        neon_sid: (None, False, False, "open"),
+        inbox_sid: ("role:inbox", True, False, "open"),
+    }
+    for sid, (exp_seat, exp_holds, exp_pri, exp_state) in expected_sessions.items():
+        h = FakeHandler()
+        assert v2server.dispatch(h, f"/api/v2/sessions/{sid}", "") is True
+        _k, code, body = h.answer
+        assert code == 200, f"unexpected status for {sid}: {code} {body}"
+        assert body["ok"] is True
+        assert "target" not in body and "witness" not in body
+        meta = body["session"]
+        assert meta["id"] == sid
+        assert meta["seat"] == exp_seat
+        assert meta["holds_seat"] is exp_holds, f"{sid}: expected holds_seat={exp_holds!r}, got {meta.get('holds_seat')!r}"
+        assert meta["is_primary"] is exp_pri, f"{sid}: expected is_primary={exp_pri!r}, got {meta.get('is_primary')!r}"
+        assert meta["state"] == exp_state
+
+    # /api/v2/managers parity for all open Managers (primary + former primary + sub-sessions across runtimes)
+    mh = FakeHandler()
+    assert v2server.dispatch(mh, "/api/v2/managers", "") is True
+    _mk, mcode, mbody = mh.answer
+    assert mcode == 200
+    assert mbody["ok"] is True
+    by_id = {m["id"]: m for m in mbody["managers"]}
+    assert set(by_id) == {pri_sid, former_sid, sub_sid, oc_sid, neon_sid}
+    for sid in by_id:
+        exp_seat, exp_holds, exp_pri, _ = expected_sessions[sid]
+        assert by_id[sid]["seat"] == exp_seat
+        assert by_id[sid]["holds_seat"] is exp_holds
+        assert by_id[sid]["is_primary"] is exp_pri
+
+
+def test_send_r3_closed_primary_and_archived_history_meta_honest_absence():
+    """Test 1 ([ap:40FSLF]): closed primary retains holds_seat=True, is_primary=True with state='closed'
+    (orthogonal to sendability); unrowed history_meta keeps honest None for holds_seat and is_primary.
+    """
+    _ensure_store()
+    closed_pri = "cc-44300000-6666-4666-8666-666666666666"
+    _write_state(
+        "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
+        "covered_seq, close_on_done, started_at, close_requested_at, close_requested_by, label) "
+        "VALUES (?, 'claude', 'manager', 'role:primary', 443, 1, 1, 0, 0, "
+        "1800000100.0, 1800000200.0, 'app:oc-manager-app', 'Manager-Session-443')",
+        (closed_pri,),
+    )
+    h = FakeHandler()
+    assert v2server.dispatch(h, f"/api/v2/sessions/{closed_pri}", "") is True
+    _k, code, body = h.answer
+    assert code == 200
+    meta = body["session"]
+    assert meta["seat"] == "role:primary"
+    assert meta["holds_seat"] is True
+    assert meta["is_primary"] is True
+    assert meta["state"] == "closed"
+    assert meta["close_requested_at"] == 1800000200.0
+
+    # Archived unrowed history_meta must project honest None (never False)
+    hist_sid = "cc-40000000-7777-4777-8777-777777777777"
+    hist = reader.history_meta(hist_sid, {"id": hist_sid, "backend": "claude", "role": "manager", "title": "Archived"})
+    assert hist["seat"] is None
+    assert hist["holds_seat"] is None
+    assert hist["is_primary"] is None
+    assert hist["archived"] is True
+    assert hist["copy"] == "historical"

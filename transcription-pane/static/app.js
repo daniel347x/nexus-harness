@@ -359,7 +359,7 @@ function draftChanged() {
 //   id=opc-pane@freezeRefineTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze the selected Manager target with monotonic target/page/draft revisions (with drafts, also the draft, its own text revision and the persisted version's key and bytes) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation so sameRefineTarget never asks whether it is still the selection; currently captures state.ocManagerTarget/state.claudeTarget only and omits #send-target-select.,
+//   comment=Freeze the selected Manager target and press-time sendTarget (#send-target-select) with monotonic target/page/draft revisions (with drafts, also the draft, its own text revision and the persisted version's key and bytes) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation and its captured sendTarget so sameRefineTarget never asks whether it is still the selection.,
 // ]
 function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = false) {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
@@ -367,6 +367,7 @@ function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = fal
     ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1, draftWitness: drafts.witnessOf?.(id) || null} : {}),
     ...(origin && drafts ? {origin: true} : {}),
     noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
+    sendTarget: sendTargetValue(),
     target: state.ocManagerTarget ? Object.freeze({...state.ocManagerTarget}) : state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null});
 }
 
@@ -408,8 +409,9 @@ function sameRefineTarget(frozen, draft = false) {
 async function revalidateRefineTarget(frozen, signal, context = null, draft = true) {
   if (!sameRefineTarget(frozen, draft)) throw new Error('Refine target/draft changed; original retained');
   if (frozen.target?.backend === 'opencode' && !frozen.noContext) {
-    const actual=await openCodeManagerApi().validate(frozen.target.sessionId,signal);
-    if (!openCodeManagerApi().same(actual.target,frozen.target)) throw new Error('OpenCode Manager witness changed; original retained');
+    const data = await openCodeManagerApi().validate(frozen.target.sessionId, signal);
+    const actual = roomOpenCodeTargetFromSession(data, frozen.target.sessionId);
+    if (!openCodeManagerApi().same(actual, frozen.target)) throw new Error('OpenCode Manager identity changed; original retained');
   } else if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
     if (frozen.target.source === 'room') {
       const actual = await fetchClaudeTarget(frozen.target.executionId, signal);
@@ -464,7 +466,7 @@ function hostExecutionMatches(t) {
 //   id=opc-pane@roomTargetFromSession,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Normalize a live GET /api/v2/sessions/<sid> Room payload into a desktop Claude/Antigravity target object (id, targetRef, executionId, role, generation, lifecycle, state, process, turn, turnLive, model, capabilities); currently reads neither holds_seat nor is_primary.,
+//   comment=Normalize a live GET /api/v2/sessions/<sid> Room payload into a desktop Claude/Antigravity target object (id, targetRef, executionId, role, seat, holdsSeat, isPrimary with honest null absence on archived rows, generation, lifecycle, state, process, turn, turnLive, model, capabilities).,
 // ]
 function roomTargetFromSession(data, sid) {
   const fail = reason => { throw new Error('Room Manager target validation failed: ' + reason + '; reselect'); };
@@ -499,6 +501,9 @@ function roomTargetFromSession(data, sid) {
     title: String(meta.display_name || meta.title || meta.label || sid),
     role,
     rawRole,
+    seat: typeof meta.seat === 'string' && meta.seat ? meta.seat : null,
+    holdsSeat: typeof meta.holds_seat === 'boolean' ? meta.holds_seat : null,
+    isPrimary: typeof meta.is_primary === 'boolean' ? meta.is_primary : null,
     generation,
     lifecycle,
     state: typeof meta.state === 'string' ? meta.state : null,
@@ -514,6 +519,39 @@ function roomTargetFromSession(data, sid) {
     copy: archived ? 'historical' : 'live',
     bindingRef: null,
     capabilities: { nativeInput: canSend, controls: canControl, reconnect: canReconnect },
+  };
+}
+function roomOpenCodeTargetFromSession(data, sid) {
+  const fail = reason => { throw new Error('OpenCode Manager target validation failed: ' + reason + '; reselect'); };
+  if (!data || typeof data !== 'object' || data.ok !== true) fail('response missing ok=true');
+  const meta = data.session;
+  if (!meta || typeof meta !== 'object') fail('session object missing');
+  if (meta.id !== sid) fail('session identity mismatch');
+  if (engineOf(meta) !== 'opencode') fail('recorded engine is not opencode');
+  const archived = data.copy === 'historical' || meta.copy === 'historical' || meta.archived === true;
+  const rawRole = typeof meta.role === 'string' && meta.role ? meta.role : null;
+  const lowerRole = rawRole ? rawRole.toLowerCase() : '';
+  const isMgr = meta.is_manager === true || lowerRole === 'manager' || lowerRole === 'manager_sub';
+  const notMgr = meta.is_manager === false || (rawRole !== null && !isMgr);
+  return {
+    schemaVersion: 1,
+    backend: 'opencode',
+    engine: 'opencode',
+    source: 'room',
+    id: sid,
+    sessionId: sid,
+    targetRef: sid,
+    title: String(meta.display_name || meta.title || meta.label || sid),
+    role: isMgr ? 'Manager' : rawRole,
+    rawRole,
+    isManager: notMgr ? false : true,
+    seat: typeof meta.seat === 'string' && meta.seat ? meta.seat : null,
+    holdsSeat: typeof meta.holds_seat === 'boolean' ? meta.holds_seat : null,
+    isPrimary: typeof meta.is_primary === 'boolean' ? meta.is_primary : null,
+    state: typeof meta.state === 'string' ? meta.state : null,
+    closeRequestedAt: meta.close_requested_at ?? null,
+    archived,
+    copy: archived ? 'historical' : 'live',
   };
 }
 function validatedClaudeTarget(data, ref) {
@@ -647,9 +685,9 @@ async function reselectCurrentManager() {
 }
 
 function targetStatusText(target) {
-  return isClaudeManager(target) ? 'Ready: sending to '+target.title :
+  return isClaudeManager(target) ? 'Ready: sending to ' + sendTargetLabel() + ' (selected: ' + target.title + ')' :
     (target.lifecycle === 'ended' || target.lifecycle === 'sleeping') ? endedManagerText(target) :
-    target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
+    target.source === 'host' && target.role === 'Manager' ? 'Connecting to ' + target.title + ' · checking readiness automatically' : 'read-only history context';
 }
 // @beacon[
 //   id=opc-pane@acceptClaudeTarget,
@@ -836,6 +874,7 @@ async function initializeTargetState() {
   try {
     const managerSaved = JSON.parse(ls.get(K.managerTarget,'null'));
     if (managerSaved?.backend === 'opencode') {
+      if (typeof managerSaved.target?.sessionId !== 'string' || !managerSaved.target.sessionId) throw new Error('invalid saved OpenCode target');
       await acceptOpenCodeManager(managerSaved.target.sessionId,start.revision,()=>true,true,managerSaved.target,start);
       renderTarget(); return;
     }
@@ -1002,19 +1041,20 @@ function columnDivider(divider, container, property, key, initial, minimum, maxi
 //   id=opc-pane@paintDetailsSummary,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied (#claude-effective, or an OpenCode Manager's Room model readback, with Neon labelled confirmed at setup), then Send -> the current raw #send-target-select value (role:primary by default, or raw session:<id> when selected). data-state on the details gives the edge its colour (green applied, amber pending or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
+//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied (#claude-effective, or an OpenCode Manager's Room session model readback, with Neon labelled confirmed at setup), then Send -> the active #send-target-select display label (role:primary for current primary default, <title> (<short>) for exact session targets, or any manual override). data-state on the details gives the edge its colour (green applied, amber pending or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
 // ]
 function paintDetailsSummary() {
   const details = $('dictation-details'), line1 = $('dictation-details-model'), line2 = $('dictation-details-target');
   if (!details || !line1 || !line2) return;
   const native = state.backend === 'claude', oc = native && !!state.ocManagerTarget, panel = $('claude-manager-panel');
   const effective = native && !oc && panel?.hidden === false ? $('claude-effective') : null;
-  const model = oc ? openCodeEffective(state.ocManager?.model || state.roomSession?.model) : effective ? String(effective.textContent || '') : 'No live Manager selected';
+  const ocModel = state.roomSession?.model || state.ocManager?.session?.model || null;
+  const model = oc ? openCodeEffective(ocModel) : effective ? String(effective.textContent || '') : 'No live Manager selected';
   const send = 'Send → ' + sendTargetLabel();
   if (line1.textContent !== model) line1.textContent = model;
   if (line2.textContent !== send) line2.textContent = send;
   line1.title = effective?.title || model; line2.title = sendTargetTitle();
-  if (details.dataset) details.dataset.state = oc ? ((state.ocManager?.model || state.roomSession?.model) ? 'applied' : 'pending') : effective?.dataset?.state || '';
+  if (details.dataset) details.dataset.state = oc ? (ocModel ? 'applied' : 'pending') : effective?.dataset?.state || '';
 }
 
 // The text box's own Send state (status-toast.js sendCue), made on first use: on while one Send is in flight.
@@ -1038,20 +1078,21 @@ function currentManagerFrame() {
 //   id=opc-pane@replyManagerOrigin,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Capture an explicit Reply Manager as the ordinary Send origin without changing the composer or running Programs selection: Claude/Antigravity reads fetchClaudeTarget, while the OpenCode branch currently reads .target from openCodeManagerApi().validate(row.id) (absent on live GET /api/v2/sessions/<sid> responses).,
+//   comment=Capture an explicit Reply Manager as the ordinary Send origin without changing the composer or running Programs selection: OpenCode validates via openCodeManagerApi().validate(row.id) and normalizes strictly from Room data.session via roomOpenCodeTargetFromSession (zero data.target/witness), Claude/Antigravity reads fetchClaudeTarget, and both stamp exact sendTarget session:<sid> on the frozen origin.,
 // ]
 async function replyManagerOrigin(row) {
   const origin = freezeRefineTarget(null, true);
   const engine = engineOf(row);
   if (!engine) throw new Error('Reply Manager row names no explicit engine');
   if (engine === 'opencode') {
-    const target = (await openCodeManagerApi().validate(row.id)).target;
-    return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
+    const data = await openCodeManagerApi().validate(row.id);
+    const target = roomOpenCodeTargetFromSession(data, row.id);
+    return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target}), sendTarget: replyTargetRef({ target })});
   }
   const sid = row.targetRef || row.id;
   const fetched = await fetchClaudeTarget(sid, null);
   const target = fetched.source === 'room' ? fetched : claudeEnvelope(fetched, row);
-  return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
+  return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target}), sendTarget: replyTargetRef({ target })});
 }
 function replyTargetRef(to) {
   const t = to && typeof to === 'object' ? (to.target && typeof to.target === 'object' ? to.target : to) : null;
@@ -1069,7 +1110,7 @@ function replyTargetRef(to) {
 //   id=opc-pane@deliverCoreReply,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Desktop Reply's thin direct adapter into retained-id delivery: resolves session:<id> via replyTargetRef and sends one POST /api/send with the pill's retained send id as messageUuid, original and submitted words, recorded reply_segments, and delivery, then reads live Room state once; words stay on refusal (current server _send_route passes session:<id> unstripped to Mail.send, returning 503). No retry, receipt loop, journal, or engine guess.,
+//   comment=Desktop Reply's thin direct adapter into retained-id delivery: resolves exact session:<id> via replyTargetRef and sends one POST /api/send with the pill's retained send id as messageUuid, original and submitted words, recorded reply_segments, and delivery, then reads live Room state once; words stay on refusal. No retry, receipt loop, journal, or engine guess.,
 // ]
 async function deliverCoreReply(context) {
   const target = replyTargetRef(context.to);
@@ -1124,7 +1165,7 @@ function olderManagerView() {
   const read = currentManagerFrame()?.read(oc ? {sessionId: oc.sessionId} : {executionId: t.executionId}) || null;
   if (read) lastCurrentManager = read;
   const info = read || (lastCurrentManager && {...lastCurrentManager, sendable: false, targetNames: null});
-  const verdict = info && lib.judge(managerOrder(), info.targetNames || [oc ? state.ocManager?.title : t.title], info.names);
+  const verdict = info && lib.judge(managerOrder(), info.targetNames || [oc ? (oc.title || state.roomSession?.display_name || state.roomSession?.title) : t.title], info.names);
   if (!verdict) return null;
   const active = drafts ? drafts.activeId() : null, draft = $('transcript').value;
   const unresolved = !!state.sending;
@@ -1145,7 +1186,7 @@ function renderOlderManager() {
 //   id=opc-pane@moveToCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner invokes currentManagerFrame().open(info.id) without awaiting the Claude/Antigravity Promise, immediately checks state.pendingTarget, and calls ordinary send(id) for an unsent draft (send() reads sendTargetValue() without waiting on state.pendingTarget); an empty box navigates without sending. Keeps move lock, draft-change check, and focus isolation.,
+//   comment=The older-Manager banner awaits currentManagerFrame().open(info.id), verifies selection initiation/completion (state.pendingTarget or matching target id), and for an unsent draft passes explicit press-time moveTarget (role:primary when info.isPrimary===true, else session:<id>) to send(); an empty box navigates without sending. Keeps move lock, draft-change check, and focus isolation.,
 // ]
 async function moveToCurrentManager() {
   const view = state.managerMove ? null : olderManagerView();
@@ -1156,11 +1197,13 @@ async function moveToCurrentManager() {
   const focused = document.activeElement; // after the moving button's own synchronous disable/blur
   try {
     const text = choice.kind === 'go' ? null : draftText(id);
-    if (!currentManagerFrame()?.open(info.id)) throw new Error('it could not be opened');
-    if (!state.pendingTarget) throw new Error('it could not be selected');
+    const opened = await currentManagerFrame()?.open(info.id);
+    if (!opened) throw new Error('it could not be opened');
+    if (!state.pendingTarget && sessionIdOfTarget(state.ocManagerTarget || state.claudeTarget) !== info.id) throw new Error('it could not be selected');
     if (choice.kind === 'go') return;
     if (draftText(id) !== text) throw new Error('the text changed while moving');
-    await send(id);
+    const moveTarget = info.isPrimary === true ? 'role:primary' : 'session:' + info.id;
+    await send(id, false, undefined, null, null, { target: moveTarget });
   } catch (e) {
     status('Not moved to Manager-Session-' + verdict.current + ': ' + e.message + ' · your words are kept', 'err');
   } finally {
@@ -1186,27 +1229,73 @@ function generationOf(t) {
   if (ref && state.roomSession && state.roomSession.id === ref && Number.isSafeInteger(state.roomSession.generation)) return state.roomSession.generation;
   return null;
 }
+function selectedSendableManager() {
+  if (state.ocManagerTarget) {
+    const t = state.ocManagerTarget;
+    const id = sessionIdOfTarget(t);
+    if (id && t.isManager !== false && t.closeRequestedAt == null && t.state !== 'closed' && t.archived !== true) {
+      return { id, title: t.title || id, isPrimary: t.isPrimary === true };
+    }
+  }
+  if (state.claudeTarget && (isClaudeManager(state.claudeTarget) || reconnectableManager(state.claudeTarget))) {
+    const t = state.claudeTarget;
+    const id = sessionIdOfTarget(t);
+    if (id && t.closeRequestedAt == null && t.state !== 'closed' && t.archived !== true) {
+      return { id, title: t.title || id, isPrimary: t.isPrimary === true };
+    }
+  }
+  return null;
+}
+function shortSessionId(id) {
+  const s = String(id || '');
+  const bare = s.replace(/^(?:cc-|agy-|ses_)/, '');
+  return (bare || s).slice(0, 8);
+}
+function sessionTargetOptionLabel(selected) {
+  if (!selected || !selected.id) return 'session:';
+  const title = typeof selected.title === 'string' && selected.title.trim() ? selected.title.trim() : '';
+  if (!title || title === selected.id) return 'session:' + selected.id;
+  return title + ' (' + shortSessionId(selected.id) + ')';
+}
+let lastBoundTargetSid = null, lastAutoDefault = null;
 // @beacon[
 //   id=opc-pane@ensureSendTargetOptions,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Populate desktop #send-target-select with fixed role:primary, role:inbox, role:desk plus raw session:<sid> from state.ocManagerTarget or state.claudeTarget without filtering read-only/closed sessions; currently keeps sel.value stuck on role:primary when selecting a non-primary Manager because role:primary remains in wanted, switching only when a session: value was already selected.,
+//   comment=Populate desktop #send-target-select with role:primary, role:inbox, role:desk plus readable <title> (<short>) for selectedSendableManager() (excluding read-only/closed/archived targets): current primary defaults to role:primary (preserving handover carry), open former primary/sub-session defaults to exact session:<sid>, manual overrides stick while selection is unchanged, same-session primary demotion advances an untouched default to session:<sid>, and deselection resets stale session:* to role:primary.,
 // ]
 function ensureSendTargetOptions() {
   const sel = $('send-target-select'); if (!sel) return;
-  const fixed = ['role:primary', 'role:inbox', 'role:desk'];
-  const sid = state.ocManagerTarget ? sessionIdOfTarget(state.ocManagerTarget) : sessionIdOfTarget(state.claudeTarget);
-  const wanted = sid ? fixed.concat(['session:' + sid]) : fixed;
-  const current = [...sel.options].map(o => o.value);
-  const hadSession = sel.value && sel.value.startsWith('session:');
-  if (current.join('|') !== wanted.join('|')) {
-    const keep = sel.value;
-    sel.replaceChildren(...wanted.map(v => new Option(v, v)));
-    if (wanted.includes(keep)) sel.value = keep;
-    else if (hadSession && sid) sel.value = 'session:' + sid;
-    else sel.value = 'role:primary';
+  const selected = selectedSendableManager();
+  const sid = selected ? selected.id : null;
+  const wanted = [
+    { value: 'role:primary', label: 'role:primary' },
+    { value: 'role:inbox', label: 'role:inbox' },
+    { value: 'role:desk', label: 'role:desk' },
+    ...(sid ? [{ value: 'session:' + sid, label: sessionTargetOptionLabel(selected) }] : []),
+  ];
+  const wantedValues = wanted.map(o => o.value);
+  const autoDefault = selected ? (selected.isPrimary === true ? 'role:primary' : 'session:' + sid) : 'role:primary';
+  const prevValue = sel.value;
+  const hadSession = typeof prevValue === 'string' && prevValue.startsWith('session:');
+  const curOpts = [...(sel.options || [])];
+  const changed = curOpts.length !== wanted.length ||
+    wanted.some((w, i) => curOpts[i].value !== w.value || (curOpts[i].text ?? curOpts[i].textContent ?? '') !== w.label);
+  if (changed) {
+    sel.replaceChildren(...wanted.map(o => new Option(o.label, o.value)));
   }
-  if (sid && hadSession && sel.value !== 'session:' + sid) sel.value = 'session:' + sid;
+  if (sid !== lastBoundTargetSid) {
+    lastBoundTargetSid = sid;
+    lastAutoDefault = autoDefault;
+    if (sid) sel.value = autoDefault;
+    else sel.value = hadSession ? 'role:primary' : (wantedValues.includes(prevValue) ? prevValue : 'role:primary');
+  } else if (sid && autoDefault !== lastAutoDefault) {
+    const prevDefault = lastAutoDefault;
+    lastAutoDefault = autoDefault;
+    sel.value = prevValue === prevDefault ? autoDefault : (wantedValues.includes(prevValue) ? prevValue : autoDefault);
+  } else {
+    sel.value = wantedValues.includes(prevValue) ? prevValue : autoDefault;
+  }
   if (!sel.value) sel.value = 'role:primary';
 }
 function sendTargetValue() {
@@ -1217,7 +1306,9 @@ function sendTargetValue() {
 function sendTargetLabel() {
   ensureSendTargetOptions();
   const sel = $('send-target-select');
-  return sel && sel.value ? sel.value : 'role:primary';
+  if (!sel) return 'role:primary';
+  const picked = [...(sel.options || [])].find(o => o.value === sel.value);
+  return (picked && (picked.text || picked.textContent)) || sel.value || 'role:primary';
 }
 function sendTargetTitle() {
   const v = sendTargetValue();
@@ -1245,6 +1336,13 @@ function renderTarget() {
   renderClaudeLayout(native);
   if ($('backend-select')) $('backend-select').value = 'claude';
   ensureSendTargetOptions();
+  if (native && !state.pendingTarget && !state.targetValidationAbort) {
+    if (state.ocManagerTarget && !state.ocManagerError) {
+      state.nativeTargetStatus = 'Ready: sending to ' + sendTargetLabel() + ' (OpenCode Manager: ' + state.ocManagerTarget.title + ')';
+    } else if (state.claudeTarget && isClaudeManager() && !state.claudeTargetError) {
+      state.nativeTargetStatus = targetStatusText(state.claudeTarget);
+    }
+  }
   $('send-btn').disabled = !!(state.sending || coreSending() || state.refineAbort);
   if ($('refine-send-btn')) $('refine-send-btn').disabled = $('send-btn').disabled;
   if (!state.refineAbort) $('refine-btn').disabled = native && !state.ocManagerTarget && !state.claudeTarget && ls.get(K.nativeNoContext, 'false') !== 'true';
@@ -1264,7 +1362,7 @@ function renderTarget() {
   if (native && state.ocManagerTarget) {
     const t = state.ocManagerTarget;
     pill.className = 'pill pill-manual';
-    pill.textContent = 'OpenCode · Manager · ' + ((state.roomSession?.title || state.ocManager?.title || t.title) || t.sessionId);
+    pill.textContent = 'OpenCode · Manager · ' + (state.roomSession?.display_name || state.roomSession?.title || t.title || t.sessionId);
     pill.title = [t.sessionId || 'session id not recorded', state.roomSession?.runtime || 'opencode', 'TargetRevision ' + state.targetRevision].join('\n');
     if (ls.get(K.nativeNoContext, 'false') === 'true') $('ctx-info').textContent = 'Conversation context omitted by explicit choice';
     else if (state.ctx?.backend !== 'opencode') $('ctx-info').textContent = '— · refresh OpenCode main conversation context';
@@ -1789,12 +1887,14 @@ function structureApplied(id, info) {
   const box = $('transcript'); box.classList?.remove('structured'); void box.offsetWidth; box.classList?.add('structured');
   structureBar('🧱 ' + info.summary, { undo: true });
 }
-// Send (its button and keys) waits for a pass running on its draft, then sends THAT draft by id (a draft switched to during
-// the wait is not the one sent); currently captures only draft id at press time and reads sendTargetValue() late inside send(). A second Send meanwhile is Send now.
+// Send (its button and keys) guards against mid-switch pendingTarget/targetValidationAbort, captures both draft id and
+// #send-target-select target at press time before sendGate waits, then sends THAT draft to THAT press-time target. A second Send meanwhile is Send now.
 function sendWithStructure() {
+  if (state.pendingTarget || state.targetValidationAbort) return send();
   const id = drafts ? drafts.activeId() : null;
-  if (!sendGate) return send();
-  return sendGate.send(id, () => send(id ?? undefined, false, undefined, null, null, null));
+  const target = sendTargetValue();
+  if (!sendGate) return send(id ?? undefined, false, undefined, null, null, { target });
+  return sendGate.send(id, () => send(id ?? undefined, false, undefined, null, null, { target }));
 }
 
 // The core formats the provider's own reported cache tokens; routers report none, and undefined adds nothing.
@@ -1898,7 +1998,7 @@ function openCodeManagerApi() {
 //   id=opc-pane@acceptOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validates a desktop OpenCode Manager via openCodeManagerApi().validate(sid) (GET /api/v2/sessions/<sid>) under choice-fence and targetRevision guards without a browser journal or receipt loop; currently still reads retired data.target, data.title, and witness checks (absent from live /api/v2/sessions/<sid> responses).,
+//   comment=Validates a desktop OpenCode Manager strictly from live Room GET /api/v2/sessions/<sid> data.session via openCodeManagerApi().validate(sid) and roomOpenCodeTargetFromSession(data, sid) under choice-fence and targetRevision guards (zero data.target/witness); refuses non-Manager sessions and persists Room target without witness.,
 // ]
 async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null, fence=choiceTicket(expectedRevision)) {
   const {choice, epoch}=fence, mine={backend:'opencode', sessionId:sid};
@@ -1909,14 +2009,18 @@ async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision,
   const ctrl=new AbortController(), validation=++state.targetValidation;
   state.targetValidationAbort=ctrl; renderTarget();
   try {
-    let data;
-    try { data=await openCodeManagerApi().validate(sid,ctrl.signal); }
+    let data, target;
+    try {
+      data=await openCodeManagerApi().validate(sid,ctrl.signal);
+      target=roomOpenCodeTargetFromSession(data, sid);
+    }
     catch(e) { if(!belongs() || validation !== state.targetValidation) throw supersededError(); throw e; }
     if(!belongs()) throw supersededError();
-    if (saved && !openCodeManagerApi().same(saved,data.target)) throw new Error('Saved OpenCode Manager witness changed; select it deliberately');
+    if (target.isManager === false) throw new Error('OpenCode session is not a Manager');
+    if (saved && !openCodeManagerApi().same(saved,target)) throw new Error('Saved OpenCode Manager identity changed; select it deliberately');
     if (ctrl.signal.aborted || validation !== state.targetValidation || expectedRevision !== state.targetRevision || !current()) { const e=new Error('newer target action won; not applied'); e.superseded=true; throw e; }
     if (!revalidate) {
-      ls.set(K.managerTarget,JSON.stringify({backend:'opencode',target:data.target,selection:crypto.randomUUID()}));
+      ls.set(K.managerTarget,JSON.stringify({backend:'opencode',target,selection:crypto.randomUUID()}));
       invalidateTarget(); state.backend='claude';
       if (state.claudeLaunch) {
         if (state.claudeLaunch.opening) openingNotSent(state.claudeLaunch.opening, 'you chose an OpenCode Manager first');
@@ -1924,11 +2028,10 @@ async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision,
       }
     }
     if (choice && state.pendingTarget === choice) state.pendingTarget = null;
-    state.ocManagerTarget=data.target; state.ocManager=data; state.ocManagerError=null;
+    state.ocManagerTarget=target; state.ocManager=data; state.roomSession=data.session; state.roomSessionError=null; state.ocManagerError=null;
     state.claudeTarget=null; state.claudeTargetHint=null; state.claudeTargetError=null;
-    state.nativeTargetStatus='Ready: sending directly to OpenCode Manager '+data.title;
-    void refreshRoomState(sid);
-    return data.target;
+    state.nativeTargetStatus='Ready: sending to '+sendTargetLabel()+' (OpenCode Manager: '+target.title+')';
+    return target;
   } finally { if (state.targetValidationAbort === ctrl) state.targetValidationAbort=null; renderTarget(); }
 }
 function selectedOpenCodeModel(select, variants) {
@@ -1950,11 +2053,12 @@ function openCodeEffective(model) {
 }
 function renderOpenCodeManager() {
   const t=state.ocManagerTarget, panel=$('opencode-manager-panel'); if (!t || !panel) return;
-  const data=state.ocManager, room=state.roomSession && state.roomSession.id === sessionIdOfTarget(t) ? state.roomSession : null;
-  const model=data?.model || room?.model || null;
+  const sid=sessionIdOfTarget(t), data=state.ocManager;
+  const room=state.roomSession && state.roomSession.id === sid ? state.roomSession : (data?.session && data.session.id === sid ? data.session : null);
+  const model=room?.model || null;
   $('opencode-effective').textContent=openCodeEffective(model)+' · affects future calls, not a running call';
   $('opencode-context').textContent=data?.context ? opcOpenCodeManager.contextLabel(data.context) : 'OpenCode context not known';
-  const busy = typeof data?.busy === 'boolean' ? data.busy : (room?.turn_live === true ? true : room?.turn_live === false ? false : null);
+  const busy = room?.turn_live === true ? true : room?.turn_live === false ? false : null;
   $('opencode-observation').textContent=(busy === true ? 'Working · Send steers at the next step boundary' : busy === false ? 'Idle · Send goes directly to this Manager' : 'Activity unknown · Send remains available')+
     (state.ocManagerError ? ' · '+state.ocManagerError : '');
   const quick=$('claude-interrupt-now'); if (quick) { quick.hidden=false; quick.disabled=false; quick.classList?.toggle('busy',busy === true); quick.title='Interrupt this OpenCode Manager once; your draft stays'; }
@@ -2860,7 +2964,7 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Ordinary Send of one draft by id: one POST /api/send with a client-minted messageUuid, original/submitted words, reply_segments null, and delivery queue only when explicitly queued; keeps words on failure, clears only an unchanged sent draft, refreshes Room state once, and never retries. Uses replyTargetRef(origin.target) for origin-bound Sends (ignoring #send-target-select) and sendTargetValue() otherwise, currently without guarding against in-flight state.pendingTarget or state.targetValidationAbort.,
+//   comment=Ordinary Send of one draft by id: one POST /api/send with a client-minted messageUuid, original/submitted words, reply_segments null, and delivery queue only when explicitly queued; keeps words on failure, clears only an unchanged sent draft, refreshes Room state once, and never retries. Refuses visibly while state.pendingTarget or state.targetValidationAbort is active without an explicit press-time target or origin; resolves origin.sendTarget (RA&S/Reply), pressed.target (Structure-Send/Move), or synchronous sendTargetValue().,
 // ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null, pressed = null) {
   const chained = chainFocus !== undefined;
@@ -2881,7 +2985,11 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
       if (!text) return sendStopped('nothing to send');
       if (replyCurrent && !replyCurrent()) return { reason: 'the Reply choice changed; words stay' };
     }
-    const target = origin ? replyTargetRef({ target: origin.target }) : sendTargetValue();
+    if (!origin && !(pressed && typeof pressed.target === 'string' && pressed.target) && (state.pendingTarget || state.targetValidationAbort)) {
+      return sendStopped('Selecting · wait for the newly selected Manager to confirm', 'err');
+    }
+    const target = origin ? (origin.sendTarget || replyTargetRef({ target: origin.target }))
+      : (pressed && typeof pressed.target === 'string' && pressed.target ? pressed.target : sendTargetValue());
     if (!target) return sendStopped('missing_target: choose a Send target', 'err');
     if (!retainOriginal(full, 'Send')) return { reason: 'the original could not be saved to Recovery; see Status messages for details' };
     let draftSavedAtSend = true;
@@ -2926,7 +3034,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): runs refine('send', passage) and, only when applied, calls send() on that draft after any structure pass (sendGate: Send now, ✕ Cancel send) passing chainFocus.origin (which currently resolves session:<id> from origin.target via replyTargetRef rather than #send-target-select). Refine's checks are the only stops, keeping the focus witness captured when Refine started.,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): runs refine('send', passage) and, only when applied, calls send() on that draft after any structure pass (sendGate: Send now, ✕ Cancel send) passing chainFocus.origin carrying the press-time sendTarget frozen before Refine began. Refine's checks are the only stops, keeping the focus witness captured when Refine started.,
 // ]
 async function refineAndSend(passage) {
   // The draft it began on is the one it sends, even after the box moved to another draft meanwhile, to the conversation it
@@ -3386,6 +3494,14 @@ async function refreshRoomState(sid = null) {
         state.claudeTargetHint = refreshed;
         state.nativeTargetStatus = targetStatusText(refreshed);
       }
+      if (state.ocManagerTarget && sessionIdOfTarget(state.ocManagerTarget) === sid &&
+          !state.pendingTarget && !state.targetValidationAbort && data.ok === true && data.session?.id === sid) {
+        const refreshed = roomOpenCodeTargetFromSession(data, sid);
+        state.ocManagerTarget = refreshed;
+        state.ocManager = data;
+        state.ocManagerError = null;
+        state.nativeTargetStatus = 'Ready: sending to ' + sendTargetLabel() + ' (OpenCode Manager: ' + refreshed.title + ')';
+      }
     }
     catch (e) { state.roomSessionError = apiErrorText(e); errors.push('session ' + sid + ': ' + state.roomSessionError); }
   }
@@ -3400,8 +3516,20 @@ async function refreshSelectedSession() {
   const sid = sessionIdOfTarget(state.ocManagerTarget || state.claudeTarget);
   if (!sid) return status('No session selected to refresh','info');
   const res = await refreshRoomState(sid);
-  if (state.ocManagerTarget && sessionIdOfTarget(state.ocManagerTarget) === sid) {
-    try { state.ocManager = await openCodeManagerApi().validate(sid); state.ocManagerError = null; }
+  if (state.ocManagerTarget && sessionIdOfTarget(state.ocManagerTarget) === sid &&
+      !state.pendingTarget && !state.targetValidationAbort) {
+    try {
+      const data = await openCodeManagerApi().validate(sid);
+      if (state.ocManagerTarget && sessionIdOfTarget(state.ocManagerTarget) === sid &&
+          !state.pendingTarget && !state.targetValidationAbort) {
+        const refreshed = roomOpenCodeTargetFromSession(data, sid);
+        state.ocManagerTarget = refreshed;
+        state.ocManager = data;
+        state.roomSession = data.session;
+        state.ocManagerError = null;
+        state.nativeTargetStatus = 'Ready: sending to ' + sendTargetLabel() + ' (OpenCode Manager: ' + refreshed.title + ')';
+      }
+    }
     catch (e) { state.ocManagerError = apiErrorText(e); }
     renderTarget();
   }

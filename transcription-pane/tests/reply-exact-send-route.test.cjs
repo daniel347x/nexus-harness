@@ -18,6 +18,7 @@ const WT_PANE = path.resolve(__dirname, '..');
 const WT_ROOT = path.resolve(WT_PANE, '..');
 const SID_444 = 'cc-800e5e88-ddad-46e2-8e38-b448f0693b40';
 const SID_CLOSED = 'cc-closed44-ddad-46e2-8e38-b448f0693b40';
+const SID_OC_MGR = 'ses_ocreply444001';
 
 const readStatic = name => fs.readFileSync(path.join(WT_PANE, 'static', name), 'utf8');
 
@@ -52,6 +53,7 @@ import time
 from cloudflare_access import AccessVerifier
 from engine import identity, room as room_mod
 from engine.app import schema as app_schema
+from engine.mark import schema as mark_schema
 from engine.msg import vocab
 from engine.purge import schema as purge_schema
 from engine.refusals import schema as refusals_schema
@@ -104,6 +106,7 @@ def write_stat(pid, ticks):
 store = Store.open(create=True)
 state_schema.ensure(store)
 app_schema.ensure(store)
+mark_schema.ensure(store)
 purge_schema.ensure(store)
 refusals_schema.ensure(store)
 
@@ -121,6 +124,12 @@ with store.write("state") as tx:
         "pid, pid_start, boot_id, started_at, close_requested_at, close_requested_by) "
         "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, 6102, 1112, 'boot-node-route', 1700000000.0, 1700000100.0, 'app:oc-manager-app')",
         (sys.argv[4],),
+    )
+    tx.execute(
+        "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done, "
+        "started_at, label) "
+        "VALUES (?, 'opencode', 'manager_sub', 1, 0, 0, 0, 1700000050.0, 'OpenCode Sub 444-a')",
+        (sys.argv[5],),
     )
 
 team = "fixture-team.cloudflareaccess.com"
@@ -172,7 +181,7 @@ async function startRealServer() {
   const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
   delete env.PYTHONPATH;
   delete env.AGY_SCRIPTS;
-  const child = spawn(pickPython(), ['-u', '-c', PY_SERVER_HARNESS, WT_PANE, tmpDir, SID_444, SID_CLOSED], {
+  const child = spawn(pickPython(), ['-u', '-c', PY_SERVER_HARNESS, WT_PANE, tmpDir, SID_444, SID_CLOSED, SID_OC_MGR], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -210,7 +219,7 @@ const appHttpSlice = appSrc.slice(appSrc.indexOf('function apiErrorText('), appS
 
 const mSrc = readStatic('m.js');
 const mMidSlice = mSrc.slice(mSrc.indexOf('  function mid('), mSrc.indexOf('  function noContext('));
-const mApiSlice = mSrc.slice(mSrc.indexOf('  function apiErrorText('), mSrc.indexOf('  // @beacon[\n  //   id=opc-pane@phoneEnsureSendTargetOptions'));
+const mApiSlice = mSrc.slice(mSrc.indexOf('  function apiErrorText('), mSrc.indexOf('  function selectedSendableManager('));
 const mDeliverySlice = mSrc.slice(mSrc.indexOf('  function deliveryTargetOf('), mSrc.indexOf('  // The main box captures'));
 
 function mountDesktopDelivery(f, srv, sendLog) {
@@ -385,7 +394,7 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
       sheet: true,
       host: {
         target: () => ({ session: SID_444, name: 'Manager-Session-444' }),
-        origin: () => ({ id: SID_444, title: 'Manager-Session-444', turnLive: true }),
+        origin: () => ({ id: SID_444, title: 'Manager-Session-444', turnLive: false }),
         deliver: context => f.ctx.phoneSendDelivery(context),
         focus() {},
       },
@@ -409,6 +418,78 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
     const msgs = await srv.messages();
     assert.equal(msgs.length, 1);
     assert.equal(msgs[0].to, SID_444);
+    assert.equal(msgs[0].delivery, 'steer', 'phone Reply defaults to steer even when turnLive=false (sendDeliveryFor deleted)');
+    assert.equal(msgs[0].author_kind, 'dan_app');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('desktop OpenCode live Room Reply (opencode-manager.js::validate -> roomOpenCodeTargetFromSession -> deliverCoreReply -> real server.py) commits bare <sid>', async () => {
+  const srv = await startRealServer();
+  try {
+    const sendLog = [];
+    const oneBlockWriter = [
+      '<<<NOTE-BLOCK>>>',
+      '### OpenCode Reply check',
+      'Summary.',
+      '<<<REPLY-DRAFT>>>',
+      '["Reply directly to OpenCode sub-session."]',
+    ].join('\n');
+    const f = page({ writerText: oneBlockWriter, refineText: t => t });
+    const baseFetch = f.ctx.fetch;
+    f.ctx.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === '/api/send' || u.startsWith('/api/v2/sessions/')) {
+        const headers = { ...(init.headers || {}), 'Cf-Access-Jwt-Assertion': srv.jwt };
+        const res = await globalThis.fetch(srv.baseUrl + u, { ...init, headers });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (_) {}
+        if (u === '/api/send') sendLog.push({ url: u, request: JSON.parse(String(init.body || '{}')), status: res.status, data });
+        return { ok: res.ok, status: res.status, text: async () => text, json: async () => data };
+      }
+      return baseFetch(url, init);
+    };
+    f.ctx.refreshRoomState = async sid => { f.state.roomRefreshes = (f.state.roomRefreshes || []).concat([sid]); };
+    const ocMgrSrc = readStatic('opencode-manager.js');
+    const engineOfSlice = appSrc.slice(appSrc.indexOf('function engineOf('), appSrc.indexOf('function hostExecutionMatches('));
+    const ocNormSlice = appSrc.slice(appSrc.indexOf('function roomOpenCodeTargetFromSession('), appSrc.indexOf('function validatedClaudeTarget('));
+    vm.runInContext(ocMgrSrc + '\n' + engineOfSlice + '\n' + ocNormSlice + '\n' + appHttpSlice + '\n' + appReplyAdapterSlice, f.ctx);
+
+    const validatedData = await f.ctx.opcOpenCodeManager.validate(SID_OC_MGR, undefined, f.ctx.fetch);
+    const ocTarget = f.ctx.roomOpenCodeTargetFromSession(validatedData, SID_OC_MGR);
+    assert.equal(ocTarget.sessionId, SID_OC_MGR);
+    assert.equal(ocTarget.isPrimary, false);
+    assert.equal(ocTarget.holdsSeat, false);
+
+    const key = 'item:opencode:' + SID_OC_MGR + '@turn-oc-1';
+    f.ctx.opcReply.configure({
+      host: {
+        target: () => ({ session: 'opencode:' + SID_OC_MGR, name: ocTarget.title }),
+        origin: () => ({ backend: 'claude', target: ocTarget, sendTarget: 'session:' + SID_OC_MGR }),
+        deliver: context => f.ctx.deliverCoreReply(context),
+        focus() {},
+      },
+    });
+
+    assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'OpenCode turn.' }), true);
+    const c = f.ctx.opcComposer.get();
+    const box = f.q('textarea');
+    box.value = 'Reply directly to OpenCode sub-session.';
+    box.fire('input');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    f.q('.opc-note-save').click();
+    await c.settled();
+
+    assert.equal(sendLog.length, 1);
+    assert.equal(sendLog[0].status, 200);
+    assert.equal(sendLog[0].request.target, 'session:' + SID_OC_MGR);
+    const msgs = await srv.messages();
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].to, SID_OC_MGR);
+    assert.equal(msgs[0].delivery, 'steer');
     assert.equal(msgs[0].author_kind, 'dan_app');
   } finally {
     await srv.close();

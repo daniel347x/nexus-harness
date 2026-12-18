@@ -90,14 +90,23 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
       requests.push([url, options?.body && JSON.parse(options.body)]);
       if (fetchHook) await fetchHook(ctx, url);
       if (url === '/api/send') return jsonReply({ schemaVersion: 1, message: { id: 'offline-id', key: 'offline-id' } });
-      if (url === '/api/v2/managers') return jsonReply({ schemaVersion: 1, managers: [] });
+      if (url === '/api/v2/managers') return jsonReply({ ok: true, available: true, managers: [] });
       if (url.startsWith('/api/v2/sessions/')) {
         const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length).split('?')[0]);
-        if (!plainSessions.has(sid)) return jsonReply({ schemaVersion: 1, session: null });
-        const spec = plainSessions.get(sid);
-        const witness = (spec && typeof spec === 'object' && spec.witness) || 'w-offline';
-        return jsonReply({ schemaVersion: 1, session: { id: sid, engine: 'opencode', title: 'Offline Manager' },
-          target: { backend: 'opencode', sessionId: sid, witness } });
+        if (!plainSessions.has(sid)) {
+          return jsonReply({ ok: false, status: 'no_session_row', error: 'no recorded session or archived copy for ' + sid }, 404);
+        }
+        return jsonReply({
+          ok: true,
+          session: {
+            id: sid, runtime: 'opencode', role: 'manager', is_manager: true,
+            seat: null, holds_seat: false, is_primary: false, state: 'open',
+            close_requested_at: null, title: 'Offline Manager', display_name: 'Offline Manager',
+          },
+          context: null,
+          source: 'room',
+          copy: 'live',
+        });
       }
       if (url.startsWith('/api/opencode/context?')) {
         const query = new URLSearchParams(url.slice(url.indexOf('?') + 1)), sid = query.get('id');

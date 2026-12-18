@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
 //   kind=ast,
-//   comment=Phone /m direct-mount shell on Destination 2 routes: one POST /api/send with explicit target from #m-send-target (role:primary sticky default, role:inbox, role:desk, or raw session:<id>; sendDeliveryFor currently infers steer vs queue from turnLive), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1, Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model), Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (sessionTarget currently infers isPrimary from meta.seat === role:primary), dynamic model lists from GET /api/app/metadata (Neon labelled confirmed at setup), and V2 modules loaded from the same published snapshot. No browser delivery journal, engine id guess, timer budget, or automatic retry; failures surface visibly beside live Room state.,
+//   comment=Phone /m direct-mount shell on Destination 2 routes: one POST /api/send with explicit target from #m-send-target (current primary defaults to role:primary for handover carry; former primaries and sub-sessions default to exact session:<id>; manual choices stick; delivery defaults to steer with explicit queue only, zero turnLive inference), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1, Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model), Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (using Room holds_seat/is_primary directly, fresh reads winning on merge), dynamic model lists from GET /api/app/metadata (Neon labelled confirmed at setup), and V2 modules loaded from the same published snapshot. No browser delivery journal, engine id guess, timer budget, or automatic retry; failures surface visibly beside live Room state.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -150,27 +150,63 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return data;
   }
 
+  function selectedSendableManager() {
+    const t=state.target;
+    if (!t || typeof t !== 'object') return null;
+    const id=(typeof t.id === 'string' && t.id) || (typeof t.sessionId === 'string' && t.sessionId) || state.selected || mid(t);
+    if (!id || t.closeRequestedAt != null || t.state === 'closed' || t.archived === true) return null;
+    return {id, title:t.title || id, isPrimary:t.isPrimary === true};
+  }
+  function shortSessionId(id) {
+    const s=String(id || '');
+    const bare=s.replace(/^(?:cc-|agy-|ses_)/,'');
+    return (bare || s).slice(0,8);
+  }
+  function sessionTargetOptionLabel(selected) {
+    if (!selected || !selected.id) return 'session:';
+    const title=typeof selected.title === 'string' && selected.title.trim() ? selected.title.trim() : '';
+    if (!title || title === selected.id) return 'session:'+selected.id;
+    return title+' ('+shortSessionId(selected.id)+')';
+  }
+  let lastBoundTargetSid=null, lastAutoDefault=null;
   // @beacon[
   //   id=opc-pane@phoneEnsureSendTargetOptions,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Populate phone #m-send-target with fixed role:primary, role:inbox, role:desk plus raw session:<sid> for state.selected/state.target; currently keeps sel.value stuck on role:primary when selecting a non-primary Manager because role:primary remains in wanted, switching only when a session: value was already selected.,
+  //   comment=Populate phone #m-send-target with role:primary, role:inbox, role:desk plus readable <title> (<short>) for selectedSendableManager() (ignoring read-only state.viewing and excluding closed/archived targets): current primary defaults to role:primary (preserving handover carry), open former primary/sub-session defaults to exact session:<sid>, manual overrides stick while selection is unchanged, same-session primary demotion advances an untouched default to session:<sid>, and deselection resets stale session:* to role:primary.,
   // ]
   function ensureSendTargetOptions() {
     const sel=$('send-target'); if (!sel) return;
-    const fixed=['role:primary','role:inbox','role:desk'];
-    const sid=state.selected || (state.target ? mid(state.target) : null);
-    const wanted=sid ? fixed.concat(['session:'+sid]) : fixed;
-    const current=[...(sel.options || [])].map(o=>o.value);
-    const hadSession=typeof sel.value === 'string' && sel.value.startsWith('session:');
-    if (current.join('|') !== wanted.join('|')) {
-      const keep=sel.value;
-      if (typeof sel.replaceChildren === 'function') sel.replaceChildren(...wanted.map(v=>{ const o=element('option',v); o.value=v; return o; }));
-      if (wanted.includes(keep)) sel.value=keep;
-      else if (hadSession && sid) sel.value='session:'+sid;
-      else sel.value='role:primary';
+    const selected=selectedSendableManager();
+    const sid=selected ? selected.id : null;
+    const wanted=[
+      {value:'role:primary', label:'role:primary'},
+      {value:'role:inbox', label:'role:inbox'},
+      {value:'role:desk', label:'role:desk'},
+      ...(sid ? [{value:'session:'+sid, label:sessionTargetOptionLabel(selected)}] : []),
+    ];
+    const wantedValues=wanted.map(o=>o.value);
+    const autoDefault=selected ? (selected.isPrimary === true ? 'role:primary' : 'session:'+sid) : 'role:primary';
+    const prevValue=sel.value;
+    const hadSession=typeof prevValue === 'string' && prevValue.startsWith('session:');
+    const curOpts=[...(sel.options || [])];
+    const changed=curOpts.length !== wanted.length ||
+      wanted.some((w,i)=>curOpts[i].value !== w.value || (curOpts[i].text || curOpts[i].textContent || '') !== w.label);
+    if (changed && typeof sel.replaceChildren === 'function') {
+      sel.replaceChildren(...wanted.map(item=>{ const o=element('option',item.label); o.value=item.value; o.text=item.label; return o; }));
     }
-    if (sid && hadSession && sel.value !== 'session:'+sid) sel.value='session:'+sid;
+    if (sid !== lastBoundTargetSid) {
+      lastBoundTargetSid=sid;
+      lastAutoDefault=autoDefault;
+      if (sid) sel.value=autoDefault;
+      else sel.value=hadSession ? 'role:primary' : (wantedValues.includes(prevValue) ? prevValue : 'role:primary');
+    } else if (sid && autoDefault !== lastAutoDefault) {
+      const prevDefault=lastAutoDefault;
+      lastAutoDefault=autoDefault;
+      sel.value=prevValue === prevDefault ? autoDefault : (wantedValues.includes(prevValue) ? prevValue : autoDefault);
+    } else {
+      sel.value=wantedValues.includes(prevValue) ? prevValue : autoDefault;
+    }
     if (!sel.value) sel.value='role:primary';
   }
   function sendTargetValue() {
@@ -178,6 +214,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sel=$('send-target');
     const value=sel && sel.value;
     return value || 'role:primary';
+  }
+  function sendTargetLabel() {
+    ensureSendTargetOptions();
+    const sel=$('send-target');
+    if (!sel) return 'role:primary';
+    const picked=[...(sel.options || [])].find(o=>o.value === sel.value);
+    return (picked && (picked.text || picked.textContent)) || sel.value || 'role:primary';
   }
   function deliveryTargetOf(to) {
     const valid=value=>typeof value === 'string' && (/^role:(?:primary|inbox|desk)$/.test(value) || /^session:.+$/.test(value));
@@ -187,32 +230,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sid=mid(to);
     return sid ? 'session:'+sid : null;
   }
-  // A message to a session whose recorded turn is live steers it; every other Send is queued for the target's next turn.
-  function sendDeliveryFor(target, manager) {
-    if (typeof target === 'string' && target.startsWith('session:') && manager && manager.turnLive === true) return 'steer';
-    return 'queue';
-  }
   function sendBodyFor(context) {
     const target=deliveryTargetOf(context.to);
     if (!target) throw new Error('Choose a Send target first; words stay.');
     if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('A Send needs its retained send id; words stay.');
     if (typeof context.text !== 'string') throw new Error('A Send needs the text it carries; words stay.');
-    const manager=context.to && typeof context.to === 'object'
-      ? (context.to.manager || (context.to.target ? null : context.to)) : null;
     return {
       target,
       messageUuid:context.sendId,
       original:context.text,
       submitted:context.text.trim(),
       reply_segments:Array.isArray(context.replySegments) ? context.replySegments : null,
-      delivery:typeof context.delivery === 'string' && context.delivery ? context.delivery : sendDeliveryFor(target, manager),
+      delivery:typeof context.delivery === 'string' && context.delivery ? context.delivery : 'steer',
     };
   }
   // @beacon[
   //   id=opc-pane@phoneSendDelivery,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One phone Send is one POST /api/send with the target from sendBodyFor (role:primary, role:inbox, role:desk, or session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and delivery (explicit context.delivery, else sendDeliveryFor currently infers steer iff target starts with session: and manager.turnLive === true, otherwise queue), then one live Room read for session: targets. A 200 with the message row is the acknowledgement; refusals or transport errors throw visibly and words stay (current server _send_route passes session:<id> unstripped to Mail.send, returning 503). No retry, receipt loop, journal, or engine id guess.,
+  //   comment=One phone Send is one POST /api/send with the explicit target from sendBodyFor (role:primary, role:inbox, role:desk, or exact session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and explicit delivery (context.delivery when set, else default 'steer'; zero turnLive inference), then one live Room read for session: targets. A 200 with the message row is durable Mail acceptance; refusals or transport errors throw visibly and words stay. No retry, receipt loop, journal, or engine id guess.,
   // ]
   async function phoneSendDelivery(context) {
     const body=sendBodyFor(context);
@@ -222,7 +258,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (body.target.startsWith('session:')) await refreshRoomState(body.target.slice('session:'.length));
     return {acknowledged:true, sendId:context.sendId, reply};
   }
-  // The main box captures the explicit Send target and the selected Manager (for Refine context and delivery mode).
+  // The main box captures the explicit Send target and the selected Manager (for Refine context).
   function capturedSendTarget() {
     return {target:sendTargetValue(), manager:capturedManager()};
   }
@@ -615,7 +651,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRenderTarget,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The target chip at the right end of the draft chips: displays the selected Manager (state.target: gauge, Manager-Session index, elided name via markManager) outside Chat and in Chat while viewing another session; its tooltip currently claims Send and Refine go to that Manager even though Send reads #m-send-target (sticky role:primary by default). Tap goes to Chat or leaves read-only viewer; display only.,
+  //   comment=The target chip at the right end of the draft chips: displays the selected Manager (state.target: gauge, Manager-Session index, elided name via markManager) outside Chat and in Chat while viewing another session; its tooltip reports the exact active Send target (sendTargetLabel()) beside the selected Refine context Manager. Tap goes to Chat or leaves read-only viewer; display only.,
   // ]
   function renderTarget() {
     renderOlder();
@@ -629,7 +665,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     markManager(chip,row);
     const name=row.title || mid(row), back=state.view === 'chat';
-    chip.title='Send and Refine… go to '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
+    chip.title='Send → '+sendTargetLabel()+' · Refine context: '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
     chip.setAttribute('aria-label',chip.title);
   }
   // Can the composer's Send reach this Manager: any listed Room session (open, or a recorded older/closed session id).
@@ -822,6 +858,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return {
       source:'room', id, engine,
       title, sessionLabel, managerSession:raw.manager_session || null,
+      seat:typeof raw.seat === 'string' && raw.seat ? raw.seat : null,
+      holdsSeat:typeof raw.holds_seat === 'boolean' ? raw.holds_seat : null,
       isPrimary:raw.is_primary === true,
       state:typeof raw.state === 'string' && raw.state ? raw.state : null,
       generation:Number.isSafeInteger(raw.generation) ? raw.generation : null,
@@ -832,8 +870,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       createdAt, updatedAt, display,
     };
   }
-  // A fresh GET /api/v2/sessions/<sid> session object mapped as it stands; the engine is its recorded runtime
-  // (isPrimary is currently inferred from meta.seat === 'role:primary' because session_meta omits holds_seat/is_primary).
+  // A fresh GET /api/v2/sessions/<sid> session object mapped directly from Room facts (seat, holds_seat, is_primary with honest null absence on archived rows; zero seat-string primary inference).
   function sessionTarget(meta) {
     if (!meta || typeof meta !== 'object') return null;
     const id=typeof meta.id === 'string' && meta.id ? meta.id : null; if (!id) return null;
@@ -853,14 +890,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return {
       source:'room', id, engine,
       title, sessionLabel, managerSession:meta.manager_session || meta.marks?.manager_session || null,
-      role:meta.role || null, seat:meta.seat || null, isPrimary:meta.seat === 'role:primary',
+      role:meta.role || null,
+      seat:typeof meta.seat === 'string' && meta.seat ? meta.seat : null,
+      holdsSeat:typeof meta.holds_seat === 'boolean' ? meta.holds_seat : null,
+      isPrimary:typeof meta.is_primary === 'boolean' ? meta.is_primary : null,
+      archived:meta.copy === 'historical' || meta.archived === true,
       state:typeof meta.state === 'string' && meta.state ? meta.state : null,
       generation:Number.isSafeInteger(meta.generation) ? meta.generation : null,
       turnLive:typeof meta.turn_live === 'boolean' ? meta.turn_live : null,
       turn:meta.turn ?? null, process:meta.process ?? null, shows:meta.shows ?? null,
       closeRequestedAt:meta.close_requested_at ?? null,
       context, model:meta.model || context?.model || null, requestedModel:meta.requested_model || null,
-      isManager:meta.is_manager === true || meta.role === 'manager',
+      isManager:meta.is_manager === true || meta.role === 'manager' || meta.role === 'manager_sub',
       account:null, display:null,
     };
   }
@@ -875,7 +916,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefreshRoomState,
   //   slice_labels=opc-pane,opc-v2,
   //   kind=ast,
-  //   comment=Read live GET /api/v2/sessions/<sid> (cache no-store), map via sessionTarget, and bind into state.target when still selected (surfacing errors visibly); currently merges listed.isPrimary || fresh.isPrimary over the listed manager row, allowing a stale true primary flag to override a fresh demotion.,
+  //   comment=Read live GET /api/v2/sessions/<sid> (cache no-store), map via sessionTarget, and bind into state.target when still selected (surfacing errors visibly); fresh Room isPrimary and holdsSeat win unconditionally over older listed manager rows while keeping display-label fallbacks.,
   // ]
   async function refreshRoomState(sid=null) {
     const id=sid || state.selected || (state.target ? mid(state.target) : null);
@@ -904,7 +945,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const merged={...fresh};
     if (listed) {
       merged.title=listed.title || fresh.title; merged.sessionLabel=listed.sessionLabel || fresh.sessionLabel;
-      merged.managerSession=listed.managerSession || fresh.managerSession; merged.isPrimary=listed.isPrimary || fresh.isPrimary;
+      merged.managerSession=listed.managerSession || fresh.managerSession;
     }
     bindManager(merged);
     renderList();
@@ -930,7 +971,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSelectManager,
   //   slice_labels=opc-pane,opc-v2-toggle,
   //   kind=ast,
-  //   comment=Selects a Manager chip synchronously: leaves any read-only viewer, persists the selection and draft, switches direct-mounted V2 Conversation and Rounds to that session id, binds the row as state.target (calling ensureSendTargetOptions, which keeps #m-send-target stuck on role:primary unless already on a session: option), and reads its live Room session once via refreshRoomState (no timer, no retry).,
+  //   comment=Selects a Manager chip synchronously: leaves any read-only viewer, persists the selection and draft, switches direct-mounted V2 Conversation and Rounds to that session id, binds the row as state.target (calling ensureSendTargetOptions to default current primary to role:primary and open former primary/sub-session to exact session:<sid>), and reads its live Room session once via refreshRoomState (no timer, no retry).,
   // ]
   async function selectManager(executionId) {
     const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
@@ -952,7 +993,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
   //   kind=ast,
-  //   comment=Loads #m-managers exclusively from GET /api/v2/managers (cache no-store), mapping each row via managerRow (with raw.is_primary) and binding the selected Manager to its listed row or, when unlisted, one fresh GET /api/v2/sessions/<sid> read; when state.roomSession matches the selected row, currently spreads {...row, ...state.roomSession}, allowing stale roomSession fields including isPrimary to overwrite fresh /api/v2/managers values. Failures surface visibly; no other route is polled.,
+  //   comment=Loads #m-managers exclusively from GET /api/v2/managers (cache no-store), mapping each row via managerRow (with Room seat, holds_seat, and is_primary) and binding the selected Manager to its listed row or, when unlisted, one fresh GET /api/v2/sessions/<sid> read; when merging with older state.roomSession, fresh /api/v2/managers isPrimary, holdsSeat, seat, and state win unconditionally. Failures surface visibly; no other route is polled.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -975,7 +1016,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const row=state.managers.find(r=>mid(r) === state.selected);
         if (row) {
           state.selectedLookup=null;
-          const merged=state.roomSession && state.roomSession.id === row.id ? {...row,...state.roomSession} : row;
+          const merged=state.roomSession && state.roomSession.id === row.id
+            ? {...row,...state.roomSession,isPrimary:row.isPrimary,holdsSeat:row.holdsSeat,seat:row.seat ?? state.roomSession.seat,state:row.state ?? state.roomSession.state}
+            : row;
           bindManager(merged);
         } else if (state.selectedLookup !== state.selected) {
           state.selectedLookup=state.selected;
@@ -3791,6 +3834,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('refine').addEventListener('click',()=>void phoneRefine());
     $('refine-break').addEventListener('click',()=>void phoneRefine('break'));
     $('send').addEventListener('click',()=>void phoneSend());
+    $('send-target')?.addEventListener('change',()=>renderTarget());
     for (const [id,mode] of [['ras-refine','refine'],['ras-break','break']])
       $(id).addEventListener('click',()=>{ if (!$(id).disabled) return phoneRefineAndSend(mode); });
     $('structure-pass').addEventListener('click',()=>coreStructure());
@@ -3901,7 +3945,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,
     v2Direct:()=>({marks:v2MarksClient,conv:v2ConvCtrl,rounds:v2RoundsCtrl,programs:v2ProgramsCtrl}),
     // Pure rules for the targeted Node checks: engine identity, Room row mapping, send target and control evidence.
-    rules:{engineOf,mid,formatModelLabel,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,managerRow,sessionTarget,v2CanonicalId,sendBodyFor,sendTargetValue,deliveryTargetOf,phoneDiagnosticReport}};
+    rules:{engineOf,mid,formatModelLabel,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,managerRow,sessionTarget,v2CanonicalId,selectedSendableManager,ensureSendTargetOptions,sendBodyFor,sendTargetValue,sendTargetLabel,deliveryTargetOf,phoneDiagnosticReport}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root.

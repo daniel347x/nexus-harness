@@ -5,11 +5,11 @@
  */
 'use strict';
 (function(root) {
-  // Two OpenCode Manager targets are the same Manager when both name OpenCode and agree on the session and its witness.
+  // Two OpenCode Manager targets are the same Manager when both name OpenCode and agree on the Room sessionId.
   const same=(a,b)=>!!a && !!b && a.backend === 'opencode' && b.backend === 'opencode' &&
-    ['sessionId','witness'].every(k=>a[k] === b[k]);
-  // The shape of one OpenCode Manager target: an explicit OpenCode backend, its session id and the directory witness.
-  const valid=t=>t?.backend === 'opencode' && /^ses_[A-Za-z0-9]{8,64}$/.test(t.sessionId || '') && /^[a-f0-9]{64}$/.test(t.witness || '');
+    typeof a.sessionId === 'string' && !!a.sessionId && a.sessionId === b.sessionId;
+  // The shape of one OpenCode Manager target: an explicit OpenCode backend and its canonical Room session id.
+  const valid=t=>t?.backend === 'opencode' && /^ses_[A-Za-z0-9]{8,64}$/.test(t.sessionId || '');
   // One plain read against the pane server's OpenCode Manager surface. The reply's own error is raised unchanged with
   // its status and parsed body, so a caller reports the server's words instead of inventing a state.
   async function request(path,body,signal,fetcher=root.fetch.bind(root),onTransport) {
@@ -29,7 +29,7 @@
   //   id=opc-pane@openCodeManagerValidate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One first-class OpenCode Manager read on demand via Room (GET /api/v2/sessions/<sid>, cache no-store): verifies engine is opencode and id matches, refusing visibly on mismatch or error with zero cached witness and zero retry.,
+  //   comment=One first-class OpenCode Manager read on demand via Room (GET /api/v2/sessions/<sid>, cache no-store): strictly requires ok=true and data.session with opencode engine and exact id (zero data.session || data fallback); same/valid compare Room sessionId with zero deleted witness.,
   // ]
   async function validate(sid, signal, fetcher = root.fetch.bind(root)) {
     const options = { method: 'GET', cache: 'no-store' };
@@ -38,15 +38,18 @@
     let data;
     try { data = await response.json(); }
     catch (_) { throw new Error('The pane server answered HTTP ' + response.status + ' without readable JSON'); }
-    if (!response.ok || data?.ok === false) {
+    if (!response.ok || data?.ok !== true) {
       const e = new Error(data?.error || 'Room HTTP ' + response.status);
       e.status = response.status;
       e.data = data;
       throw e;
     }
-    const sess = data.session || data;
-    const engine = sess.engine || sess.runtime;
-    if (engine !== 'opencode' || (sess.id && sess.id !== sid)) {
+    const sess = data.session;
+    if (!sess || typeof sess !== 'object') {
+      throw new Error('OpenCode Manager response missing session object');
+    }
+    const engine = sess.runtime || sess.engine;
+    if (engine !== 'opencode' || sess.id !== sid) {
       throw new Error('OpenCode Manager identity/engine did not validate in Room');
     }
     return data;

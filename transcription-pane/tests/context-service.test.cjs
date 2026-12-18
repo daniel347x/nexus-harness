@@ -201,7 +201,7 @@ for (const kind of ['opencode','opencode-session']) {
   });
   test(`U31-P3 OpenCode reply checks / ${kind} target`,async()=>{
     const id=identity(kind), data=envelope(id);
-    if (kind === 'opencode') data.target={...data.target,witness:'b'.repeat(64)};
+    if (kind === 'opencode') data.target={...data.target,sessionId:'ses_someother01'};
     else data.sessionId='ses_someother01';
     const {api}=service({opencode:async()=>data});
     await assert.rejects(api.readConversation(id,whole()),{message:ocMessage});
@@ -433,7 +433,7 @@ test('U31-P5 OpenCode Manager validation is pure and hash independent',async()=>
   const {api}=service({claude:deny,opencode:deny,note:deny}), t=manager();
   const slice={text:'old',contextHash:'old hash',sourceWitness:{kind:'opencode-manager',target:t}};
   assert.equal(await api.validateSnapshot(slice,{...t,contextHash:'new hash'}),true);
-  await assert.rejects(api.validateSnapshot(slice,{...t,witness:'b'.repeat(64)}),
+  await assert.rejects(api.validateSnapshot(slice,{...t,sessionId:'ses_someother01'}),
     {message:'OpenCode Manager witness changed; original retained',stale:true});
   assert.equal(calls,0);
 });
