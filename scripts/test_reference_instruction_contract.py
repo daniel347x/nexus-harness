@@ -413,3 +413,9 @@ def test_login_folder_guide_separates_enrollment_host_and_app_preparation():
                     "cross-account parity remains operator acceptance",
                     "login_dir", "login_scope"):
         assert current in text
+
+
+def test_running_recent_reference_points_to_proxy_facts_not_a_removed_info_flag():
+    text = REFERENCE.read_text(encoding="utf-8")
+    assert "seat info SID --relay" not in text
+    assert "exact proxy inventory is at `/_proxy/status?session=SID`" in text
