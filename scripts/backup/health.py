@@ -356,6 +356,8 @@ class HealthVerdict:
 # ---------------------------------------------------------------- helpers
 
 
+# Current behavior: queries only git -C HERE rev-parse --short HEAD (does not read published_source.identity_from_file);
+# inside materialized published runtime snapshots lacking .git this returns "not known (...)" and forces evaluate_health red.
 def _tool_commit() -> str:
     try:
         done = subprocess.run(
@@ -1138,7 +1140,7 @@ def evaluate_status_with_due(cat: Catalog, ports: Any) -> HealthVerdict:
 #   id=backup@evaluate_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: serializes systemd ExecMainExitTimestamp as units[u].exited_at (U9K-2) and 'not known'+red on unknown/empty unit Result without reconciling runs.jsonl, reads Room.backup_deadline(key) into due with ISO-8601 renewed_at, due_at, and passed_at, computes display-only last_good_at fresh from vault records only, and fails closed red on any unreadable figure, corrupt decision, runs.jsonl error, _tool_commit error, or systemd_port error.,
+#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: serializes systemd ExecMainExitTimestamp as units[u].exited_at ('not known'+red on unknown/empty unit Result without reconciling runs.jsonl), reads Room.backup_deadline(key) into due with ISO-8601 timestamps, computes display-only last_good_at fresh from vault records, and fails closed red on unreadable figures, corrupt decisions, runs.jsonl errors, systemd_port errors, or _tool_commit errors. Current gaps: _tool_commit() queries git -C HERE only (returning 'not known' -> red in published snapshots lacking .git); load_alarms() and _strict_critical_alarm_exists() do not reconcile retired tiers: [] groups (short-circuiting red on any missing_required); carried notices/unaccounted and standard-group no-copy warnings do not filter retired groups.,
 # ]
 def evaluate_health(
     cat: Catalog,
@@ -1714,7 +1716,7 @@ def read_health_observer(vault_root: Path | str) -> dict[str, Any]:
 #   id=backup@ack_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Acknowledges one domain alarm or all latched alarms in receipts/alarms.json under run.lock, archives each acknowledged entry to alarm-<STAMP>-<domain>-acknowledged.json, migrates any legacy ALARM.json, and republishes receipts/health.json atomically.,
+#   comment=Acknowledges one domain alarm or all latched alarms in receipts/alarms.json under run.lock (currently the only path that removes latched entries, as no Catalog retirement reconciliation runs automatically), archives each acknowledged entry to alarm-<STAMP>-<domain>-acknowledged.json, migrates any legacy ALARM.json, and republishes receipts/health.json atomically.,
 # ]
 def ack_alarms(
     cat: Catalog,

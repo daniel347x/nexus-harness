@@ -1051,7 +1051,7 @@ def pack_tree_group(
 #   id=backup@pack_sqlite_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one declared SQLite Asset (every catalog group of kind "sqlite": today B, D, E, F, M, N and the claims Group P) via online sqlite_snapshot with zero inline-size cap, catalog_fingerprint stamping, and optional only_when_changed reuse against an earlier clean receipt only.,
+#   comment=Packs one active declared SQLite Asset (catalog groups of kind "sqlite" with non-empty tiers: today B, D, E, F, M, N, and claims Group P; retired tiers: [] groups such as V are skipped by assets_for_tier) via online sqlite_snapshot with zero inline-size cap, catalog_fingerprint stamping, and optional only_when_changed reuse against an earlier clean receipt only.,
 # ]
 def pack_sqlite_group(
     cat: Catalog,
@@ -1898,7 +1898,7 @@ def previous_by_group(snaps: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=backup@shrink_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits the scoped missing_required alarm for every group BEFORE any status gate (a failed critical tree is never silenced), compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with incremental high-water shrink-credits.json deltas.,
+#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits scoped missing_required alarms (including source, which health.latch_domain_alarms currently drops when persisting alarms.json) BEFORE any status gate, compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with incremental high-water shrink-credits.json deltas.,
 # ]
 def shrink_alarms(
     current: dict[str, Any],
@@ -2415,7 +2415,7 @@ def _probable_owner(name: str) -> str:
 #   id=backup@scan_unaccounted,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Shallow-scans watched_roots excluding Asset sources, known_unbacked, known_ephemeral, and active ignore/allowlist decisions; persists unaccounted-seen.json for transient active-process suppression; emits persistent consecutive >=2 cataloged DegradedItem notices with source_kind='degraded_capture'.,
+#   comment=Shallow-scans watched_roots excluding Asset sources, known_unbacked, known_ephemeral, and active ignore/allowlist decisions; persists unaccounted-seen.json for transient active-process suppression; emits persistent consecutive >=2 DegradedItem notices with source_kind='degraded_capture' without filtering retired tiers: [] groups (so a carried SQLite failure whose path is $HOME is walked every run).,
 # ]
 def scan_unaccounted(
     cat: Catalog,
@@ -2871,7 +2871,7 @@ def _merge_notices(
 #   id=backup@run_tier,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes one backup tier (15m|1h|6h|daily) under kernel flock run.lock (15m non-blocking busy-skip; 1h/6h/daily blocking flock bounded by systemd TimeoutStartSec=): migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted, records and publishes health.json atomically, and renews vouched N-10 backup-due rings strictly after durable receipt fsync; only after that lock is released does it delegate --library/--library-catch-up to run_library under the tier="library" lock.,
+#   comment=Executes one backup tier (15m|1h|6h|daily) under kernel flock run.lock (15m non-blocking busy-skip; 1h/6h/daily blocking): migrates legacy ALARM.json without reconciling retired-group alarms against the Catalog, reconciles shell-admitted decisions, syncs delete receipts, captures assets (writing health._tool_commit() into receipts and path=resolved_root on SQLite failures), carries uncaptured groups' degraded notices via _merge_notices (including retired tiers: [] groups), commits shrink credits, runs per-domain thinning (paused on any latched domain in alarms.json), scans unaccounted, publishes health.json atomically, renews backup-due rings after fsync, and delegates --library/--library-catch-up to run_library after releasing the tier lock.,
 # ]
 def run_tier(
     cat: Catalog,
@@ -3360,7 +3360,7 @@ def _pack_unit(
 #   id=backup@prune_now,
 #   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
-#   comment=CLI entry behind oc.sh backup prune (--dry-run | --apply): loads latched domain alarms and degraded Last-Good Pins, plans unconditional per-domain thinning via plan_thinning, and when --apply holds run.lock removes only unlatched expired snapshots via guarded_delete.,
+#   comment=CLI entry behind oc.sh backup prune (--dry-run | --apply): loads latched domain alarms via load_alarms (--dry-run) or migrate_legacy_alarm (--apply) without Catalog retirement reconciliation and pins degraded snapshots from health.json notices (including carried retired-group notices), plans per-domain thinning via plan_thinning, and when --apply holds run.lock removes only unlatched expired snapshots via guarded_delete.,
 # ]
 def prune_now(
     cat: Catalog,
@@ -4547,7 +4547,7 @@ def _library_guarded(
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Library job under kernel flock run.lock, always labelled tier="library" (standalone: blocking flock bounded by systemd TimeoutStartSec=; catch-up from 1h: fast-path skip when not due, non-blocking flock and clean-skips when the lock is taken): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, renews N-10 backup-due rings for each clean built set strictly after durable receipts, and republishes health.json atomically.,
+#   comment=Library job under kernel flock run.lock (tier="library"; standalone blocking, 1h catch-up fast-path/non-blocking): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window (recording health._tool_commit() in receipts), reads migrate_legacy_alarm without Catalog retirement reconciliation to pause alarmed upstream domains in plan_library_thinning, renews backup-due rings for clean built sets after durable receipts, and republishes health.json atomically.,
 # ]
 def run_library(
     cat: Catalog,
@@ -5130,7 +5130,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
 #   id=backup@run_verify,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Full or single-snapshot verification under blocking kernel flock run.lock (bounded by systemd TimeoutStartSec=): picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the N-10 verify due ring strictly after durable receipts on full verify success.,
+#   comment=Full or single-snapshot verification under blocking kernel flock run.lock: picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass; _verify_plan_local checks absent critical groups across cat.groups without gating on asset.tiers), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the verify due ring after durable receipts on full verify success.,
 # ]
 def run_verify(
     cat: Catalog,
