@@ -93,16 +93,12 @@ class Input:
         self.path = Path(path)
         self.writer: asyncio.StreamWriter | None = None
         self.closed = False
-        self.identity: dict[str, int] | None = None
 
     async def connect(self) -> None:
         if self.writer is not None or self.closed:
             return
         loop = asyncio.get_running_loop()
         fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
-        if self.identity is not None and not _same_file(os.fstat(fd), self.identity):
-            os.close(fd)
-            raise ValueError("native input channel changed before writer connection")
         pipe = os.fdopen(fd, "wb", buffering=0)
         try:
             transport, protocol = await loop.connect_write_pipe(WriteProtocol, pipe)
@@ -242,7 +238,6 @@ class Process:
         self.pidfd: int | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.paused = False
-        self.channel_identity: dict[str, dict[str, int]] | None = None
         self.run_scope: str | None = None
         self.stdin = Input(Path(run_dir) / "stdin.fifo")
         self.stdout = Reader(self, Path(run_dir) / "stdout.bin", stdout_offset)
@@ -375,23 +370,6 @@ class Process:
         self.paused = False
 
 
-def _identity(value: os.stat_result, flags: int) -> dict[str, int]:
-    return {
-        "device": value.st_dev,
-        "inode": value.st_ino,
-        "mode": value.st_mode,
-        "flags": flags & ~os.O_CLOEXEC,
-    }
-
-
-def _same_file(value: os.stat_result, identity: dict[str, int]) -> bool:
-    return (value.st_dev, value.st_ino, value.st_mode) == (
-        identity["device"],
-        identity["inode"],
-        identity["mode"],
-    )
-
-
 # @beacon[
 #   id=opc-channels@spawn,
 #   slice_labels=opc-basic,opc-claude-restart,
@@ -429,10 +407,6 @@ def spawn(
                 fds.append(os.open(run_path / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
             sync_directory(run_path)
             process = Process(0, run_path, None, proc=proc, boot_id_path=boot_id_path)
-            process.channel_identity = {
-                name: _identity(os.fstat(fd), fcntl.fcntl(fd, fcntl.F_GETFL))
-                for name, fd in zip(("stdin", "stdout", "stderr"), fds)
-            }
         except OSError as error:
             setup_err = SetupError(*error.args)
             setattr(setup_err, "before_process_ran", True)
@@ -486,62 +460,41 @@ def spawn(
 
 
 # @beacon[
-#   id=opc-channels@_retained_fds,
+#   id=opc-channels@_held_channels,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Match each recorded channel to exactly one current descriptor in its witnessed process by device, inode, mode and open status flags; reads only proc metadata and refuses missing or ambiguous matches.,
+#   comment=The one adoption channel check for every engine: the live process must hold its own run folder's stdin.fifo (a readable FIFO) and stdout.bin/stderr.bin (append-writable files) on at least one descriptor each, matched by device and inode with flags from /proc fdinfo. Which descriptor is free: Claude keeps them on 0/1/2 (and duplicates), Neon's agy moves stdout/stderr to higher descriptors and points 1/2 at its own log.,
 # ]
-def _retained_fds(
-    pid: int,
-    run_dir: Path,
-    identity: dict[str, Any],
-    *,
-    proc: Path = PROC,
-) -> dict[str, int]:
-    """Find unique live descriptors for recorded channels by device/inode/mode/flags."""
-    names = ("stdin", "stdout", "stderr")
-    if not isinstance(identity, dict) or set(identity) != set(names):
-        raise ValueError("recorded native channel identities are unavailable")
-    for name, filename in zip(names, ("stdin.fifo", "stdout.bin", "stderr.bin")):
-        expected = identity[name]
-        if (
-            not isinstance(expected, dict)
-            or set(expected) != {"device", "inode", "mode", "flags"}
-            or any(type(value) is not int or value < 0 for value in expected.values())
-        ):
-            raise ValueError("invalid recorded native channel identity: " + name)
-        if not _same_file((run_dir / filename).stat(), expected):
-            raise ValueError("recorded native channel identity differs: " + name)
-        if name == "stdin":
-            valid = stat.S_ISFIFO(expected["mode"]) and expected["flags"] & os.O_ACCMODE == os.O_RDWR
-        else:
-            valid = (
-                stat.S_ISREG(expected["mode"])
-                and expected["flags"] & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR)
-                and bool(expected["flags"] & os.O_APPEND)
-            )
-        if not valid:
-            raise ValueError("recorded native channel type or flags differ: " + name)
-    matches: dict[str, list[int]] = {name: [] for name in names}
+def _held_channels(pid: int, run_dir: Path, *, proc: Path = PROC) -> dict[str, list[int]]:
+    """Every descriptor of ``pid`` that holds each of the run folder's three channels, refusing a channel it lacks."""
+    wanted = {}
+    for name in ("stdin.fifo", "stdout.bin", "stderr.bin"):
+        st = (run_dir / name).stat()
+        if not (stat.S_ISFIFO(st.st_mode) if name == "stdin.fifo" else stat.S_ISREG(st.st_mode)):
+            raise ValueError("native channel type differs: " + name)
+        wanted[name] = (st.st_dev, st.st_ino)
+    held: dict[str, list[int]] = {name: [] for name in wanted}
     proc_dir = Path(proc) / str(pid)
     for path in (proc_dir / "fd").iterdir():
         try:
             value = path.stat()
-            candidates = [name for name in names if _same_file(value, identity[name])]
-            if not candidates:
+            names = [name for name, key in wanted.items() if (value.st_dev, value.st_ino) == key]
+            if not names:
                 continue
             info = (proc_dir / "fdinfo" / path.name).read_text(encoding="utf-8", errors="replace")
             flags = int(next(line.split()[1] for line in info.splitlines() if line.startswith("flags:")), 8)
-            current = _identity(path.stat(), flags)
-            for name in candidates:
-                if current == identity[name]:
-                    matches[name].append(int(path.name))
-        except FileNotFoundError:
+        except (FileNotFoundError, StopIteration):
             continue
-    for name, fds in matches.items():
-        if len(fds) != 1:
-            raise ValueError("native channel descriptor match is missing or ambiguous: " + name)
-    return {name: fds[0] for name, fds in matches.items()}
+        for name in names:
+            access = flags & os.O_ACCMODE
+            ok = (access in (os.O_RDONLY, os.O_RDWR)) if name == "stdin.fifo" else (
+                access in (os.O_WRONLY, os.O_RDWR) and bool(flags & os.O_APPEND))
+            if ok:
+                held[name].append(int(path.name))
+    for name, fds in held.items():
+        if not fds:
+            raise ValueError("native process does not hold its channel: " + name)
+    return held
 
 
 # @beacon[
@@ -557,7 +510,6 @@ def attach(
     proof: dict[str, Any] | None,
     stdout_offset: int = 0,
     stderr_offset: int = 0,
-    identity: dict[str, Any] | None = None,
     proc: Path = PROC,
     boot_id_path: Path = BOOT_ID_PATH,
 ) -> Process:
@@ -576,16 +528,7 @@ def attach(
 
     if state == "alive":
         assert pid is not None
-        if identity is not None:
-            _retained_fds(pid, run_path, identity, proc=proc_root)
-        else:
-            for fd, name in enumerate(("stdin.fifo", "stdout.bin", "stderr.bin")):
-                actual = os.stat(proc_root / str(pid) / "fd" / str(fd))
-                expected = (run_path / name).stat()
-                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
-                    raise ValueError("native channel identity differs")
-                if not (stat.S_ISFIFO(expected.st_mode) if fd == 0 else stat.S_ISREG(expected.st_mode)):
-                    raise ValueError("native channel type differs")
+        _held_channels(pid, run_path, proc=proc_root)
         _, pid_start, boot_id = _witness_fields(proof)
         confirm = read_process(pid, pid_start, boot_id, proc=proc_root, boot_id_path=boot_path)
         if confirm == "not known":
@@ -607,16 +550,6 @@ def attach(
         proc=proc_root,
         boot_id_path=boot_path,
     )
-    if identity is not None:
-        try:
-            for name in ("stdout", "stderr"):
-                reader = getattr(process, name)
-                if reader.fd is None or not _same_file(os.fstat(reader.fd), identity[name]):
-                    raise ValueError("native output channel changed during attachment")
-            process.stdin.identity = identity["stdin"]
-        except BaseException:
-            process.close_readers()
-            raise
     if state == "gone":
         process.returncode = 0
         process.exit_code_unknown = True
