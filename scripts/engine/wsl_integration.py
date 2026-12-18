@@ -213,7 +213,7 @@ def capture(folder: Path, observation: dict[str, Any]) -> dict[str, str]:
     commands = {
         "listeners": ["ss", "-ltnp"], "connections": ["ss", "-tnp"],
         "units": ["systemctl", "show", "oc-manager-app.service", "cloudflared.service",
-                  "-p", "MainPID", "-p", "ExecMainStartTimestamp", "-p", "ActiveState", "-p", "SubState"],
+                  "-p", "Id", "-p", "MainPID", "-p", "ExecMainStartTimestamp", "-p", "ActiveState", "-p", "SubState"],
         "app_journal": ["journalctl", "-u", "oc-manager-app.service", "--since", "1 hour ago", "--no-pager", "-o", "short-iso-precise"],
         "kernel_errors": ["journalctl", "-k", "-p", "err", "--since", "1 hour ago", "--no-pager", "-o", "short-iso-precise"],
         "kernel_version": ["uname", "-a"],

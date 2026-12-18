@@ -84,6 +84,7 @@ def test_first_fault_core_suppression_positive_recovery_and_retention(edges):
     bundle = json.loads(path.read_text())
     assert bundle["windows"]["data"]["netstat"].count("LISTENING") == 2
     assert len(bundle["windows"]["data"]["tcp"]) == 2
+    assert "-p Id -p MainPID" in bundle["linux"]["units"]["stdout"]
     assert json.loads(bundle["preceding_success"]["text"])["windows_app"]["outcome"] == "success"
     head = Room.over(store).unit_notice("windows", "wsl-integration")["data"]
     assert head["reason"] == "infrastructure_failed"
