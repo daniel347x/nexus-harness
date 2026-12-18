@@ -72,7 +72,7 @@
       JSON.stringify(content.glance.columns)===JSON.stringify(['The question','You','The Manager','Then'])&&
       content.glance.rows.map(r=>r.section).join(' ')==='how jobs back later questions messages'&&
       content.glance.rows.every((r,i)=>r.kind.startsWith((i+1)+' · ')&&r.sub&&r.cells.length===3&&r.cells.every(Boolean))&&
-      has(content.glance.rows[0].cells.join(' '),/"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool, the Universal Program tool/,/\*\*One call\*\*/,/back with you in seconds/)&&
+      has(content.glance.rows[0].cells.join(' '),/"Engage …", "fork it", "fork boom", the Universal Engage tool, the Universal Program tool/,/\*\*One call\*\*/,/back with you in seconds/)&&!/forklift …/.test(content.glance.rows[0].cells.join(' '))&&
       has(content.glance.rows[1].cells.join(' '),/Nothing to choose/,/\*\*Answers it itself\*\*/,/\*\*starts quick programs\*\* \(a full one only on your words\)/,/A program you named takes it as a follow-up; one it chose is \*\*offered\*\* it, and may decline/)&&
       has(content.glance.rows[2].cells.join(' '),/\*\*A short report\*\* and a For the human page/,/in its list for you/,/`Programs:` lines\*\* name each program it engaged, resumed, created or was declined by, or say `none`/)&&
       has(content.glance.rows[3].cells.join(' '),/the fork that handled something similar/,/`oc\.sh view --find` finds a fork's work as well as programs/)&&
@@ -91,9 +91,9 @@
       kinds.sections.slice(0,6).every(s=>(s.lead||[]).length>=1&&(s.lead||[]).length<=3&&(s.cards||[]).length>=2&&(s.cards||[]).length<=3));
     check('content: every entry has an id, a name and the three cells; no id twice ('+ids.length+' entries)',ids.length>=28&&new Set(ids).size===ids.length&&
       all.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1])));
-    check('content: Jobs runs the fork family first (a fork, one that engages your programs, a forklift, a fork boom), the forklift-is-the-default note, then the workers the Manager writes for, the program, and inside a program; the forks share one colour, the two workers another, and a fork, a worker, the program, a program worker and a follow-up each have their own',
+    check('content: Jobs runs the fork family first (a fork, one that engages your programs, one that launches a program, a fork boom), the forking-is-the-default note, then the workers the Manager writes for, the program, and inside a program; the forks share one colour, the two workers another, and a fork, a worker, the program, a program worker and a follow-up each have their own',
       entriesOf(ksec('jobs')).map(e=>e.id).join(' ')==='fork fork-programs forklift fork-boom quick-worker subagent quick-program program-worker follow-up'&&
-      (()=>{const items=ksec('jobs').items,at=id=>items.findIndex(i=>i.id===id),note=items.findIndex(i=>i.note);return note>at('fork-boom')&&note<at('quick-worker')&&/forklift is the default/.test(items[note].note);})()&&
+      (()=>{const items=ksec('jobs').items,at=id=>items.findIndex(i=>i.id===id),note=items.findIndex(i=>i.note);return note>at('fork-boom')&&note<at('quick-worker')&&/Forking is the default for launching a program/.test(items[note].note)&&!/forklift/i.test(items[note].note);})()&&
       new Set(['fork','fork-programs','forklift','fork-boom'].map(id=>all.find(e=>e.id===id).cat)).size===1&&
       new Set(['quick-worker','subagent'].map(id=>all.find(e=>e.id===id).cat)).size===1&&
       new Set(['fork','quick-worker','quick-program','program-worker','follow-up'].map(id=>all.find(e=>e.id===id).cat)).size===5&&
@@ -113,8 +113,8 @@
     const missing=[...new Set(refs.filter(r=>!terms.has(r)))];
     check('content: every [[term]] used anywhere is in the Glossary ('+refs.length+' uses'+(missing.length?'; missing: '+missing.join(', '):'')+')',refs.length>=30&&!missing.length);
     check('content: the Glossary defines job and the internal words the entries use',
-      ['job','registry','conductorstate','quick_state','policy','receipt','socket','seat','round','turn','doorbell','anchor point','conductor','program','fork','forklift','boom','steer','delivery confirmation']
-        .every(t=>terms.has(t))&&/worker/.test(terms.get('job').text)&&/program/.test(terms.get('job').text));
+      ['job','registry','conductorstate','quick_state','policy','receipt','socket','seat','round','turn','doorbell','anchor point','conductor','program','fork','boom','steer','delivery confirmation']
+        .every(t=>terms.has(t))&&!terms.has('forklift')&&!terms.has('🚜 forklift report')&&/worker/.test(terms.get('job').text)&&/program/.test(terms.get('job').text));
     const closed=all.flatMap(e=>[e.name,e.tag||'',e.in,e.lives,e.back]).join('\n').replace(/\[\[[^\]]*\]\]/g,'');
     check('content: no bare internal name in a closed row',!/registry|ConductorState|quick_state|policy|StageConfiguration|\breceipt\b/i.test(closed));
     check('content: the steer entry says delivery confirmation, never receipt',(()=>{const s=JSON.stringify(all.find(e=>e.id==='steer'));return /delivery confirmation/.test(s)&&!/receipt/i.test(s);})());
@@ -202,26 +202,29 @@
         .every(t=>terms.has(t))&&/sessions/.test(terms.get('other-sources index').text)&&!/outside references its decisions name/.test(everything));
     // ---- The kinds tab's new truths: the one fork call, what comes back, again or later, the boom's history (main 9dcbab2b)
     const kcode=id=>ksec(id).items.filter(i=>i.code).map(i=>i.code.join('\n')).join('\n'),ktables=id=>ksec(id).items.filter(i=>i.table).map(i=>i.table);
-    check('content: How it works says it in plain words first (your six names, one call, the fork deciding as it goes, a report whose Programs lines the Manager keeps), then a flow sketch with the real commands and a who-does-what table',
-      has(ksec('how').lead.join(' '),/"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool, the Universal Program tool: all six mean the same thing/,/\*\*The fork decides as it goes\.\*\*/,/a full program only when you ask for one/,/You never choose the tool/,/`Programs:` lines/)&&
+    check('content: How it works says it in plain words first (your names, one call, the fork deciding as it goes, a report whose Programs lines the Manager keeps), then a flow sketch with the real commands and a who-does-what table',
+      has(ksec('how').lead.join(' '),/"Engage …", "fork it", "fork boom", the Universal Engage tool, the Universal Program tool: all mean the same thing/,/\*\*The fork decides as it goes\.\*\*/,/a full program only when you ask for one/,/You never choose the tool/,/`Programs:` lines/)&&
       ksec('how').cards.map(c=>c.title).join('|')==='What you do|What the fork does|What comes back'&&!entriesOf(ksec('how')).length&&
-      has(kcode('how'),/oc\.sh seat quick --fork-self --row CODE/,/oc\.sh seat fork-reads --group routing/,/oc\.sh engage "\[ap:PROG\]"/,/oc\.sh seat report --receipt/,/oc\.sh ask ‹fork id›/,/oc\.sh view --find/)&&
+      has(kcode('how'),/oc\.sh seat quick --fork-self --row CODE/,/oc\.sh view --running --records/,/oc\.sh engage "\[ap:PROG\]"/,/oc\.sh seat report --receipt/,/oc\.sh ask ‹fork id›/,/oc\.sh view --find/)&&
       (()=>{const t=ktables('how')[0];return !!t&&t.columns.join('|')==='What|Who|How'&&t.rows.length>=8&&t.rows.every(r=>/^\*\*/.test(r[1]));})());
-    check('content: a fork: your six names are one call; what it may turn into; its room choice, (c) only near 70%; its two groups of reads and fork-reads; its refusals; the session title as it still is; its result page and its bell',
-      has(said('fork'),/Engage …\\", \\"fork it\\", \\"forklift …\\", \\"fork boom\\", the Universal Engage tool and the Universal Program tool all mean this one call/,/`--forklift` is only a hint/,
-        /\*\*It answers you itself\*\*/,/a full program only when your words ask for one/,/First, your room/,/\(c\), only when it is approaching 70%/,/oc\.sh seat fork-reads --group routing\|launch\|all/,
-        /12 forks already live/,/past 65% of the Manager's context/,/`--allow-high-context`/,/Manager-Session-NNN ▸ ⚡ quick fork worker · ‹title›/,/`… ▸ 🚜 forklift · ‹title›`/,/`🍴 Result · ‹title›`/,/manager_fork_prompt/)&&
+    check('content: a fork: your names are one call with no dead --forklift or --allow-high-context flags; what it may turn into; its room choice, (c) only near 70%; its reads; its refusals; its result page and completion ring',
+      has(said('fork'),/Engage …\\", \\"fork it\\", \\"fork boom\\", the Universal Engage tool and the Universal Program tool all mean this one call/,/`FORKLIFT\.seed_launch`/,
+        /\*\*It answers you itself\*\*/,/a full program only when your words ask for one/,/First, your room/,/\(c\), only when it is approaching 70%/,/scripts\/oc_fork_packet\.py/,
+        /`fork_context_limit`/,/`--override-context`/,/`🍴 Result · ‹title›`/,/start_manager_fork/)&&
+      !/--forklift|--allow-high-context|--doorbell|🚜 Forklift|🚜 forklift|oc\.sh seat fork-reads|manager_fork_prompt/.test(said('fork'))&&
       has(said('fork-programs'),/A program you named takes your request as its follow-up/,/A program the fork chose is offered it/,/Offer from fork ‹sid› \(Manager-Session-NNN\): Dan did not name your program/,/TAKE/,/DECLINE/,
         /Chosen by fork ‹sid›; taken by Conductor -NNN \(Q&A \[ap:…\]\)/,/the request is still the fork's/,/With no live Conductor there is no offer/,/FWSV8B/)&&
-      has(said('forklift'),/Why we forklift/,/Forklift\\" is your word, not a separate tool/,/Any fork may launch/,/None, one or several/,/a full program only when your words ask for one/,/retitled `🚜 Forklift · ‹title›`/,
-        /only on Claude Conductors/,/no \*Forks\* rows of their own/)&&
+      has(said('forklift'),/Why a fork launches a program/,/Not a separate tool/,/Any fork may launch/,/None, one or several/,/a full program only when your words ask for one/,/FORKLIFT\.seed_launch/,/oc\.sh ring --on M-‹n›/)&&
+      !/--forklift|--doorbell|🚜 Forklift|oc\.sh doorbells|fork_wait|manager_fork_prompt/.test(said('forklift'))&&
       has(said('fork-boom'),/byte for byte/,/--no-human/,/--keep-under \\"\[ap:RESULT\]\\"/,/its `Programs:` lines naming each program it asked/));
-    check('content: what comes back: the report in its order (the Worker line the Manager asks it by, the Programs block, For the human), refused without Programs lines, the retitle; every Programs kind and the Manager\'s phrase table; one bell for every fork with its outcomes and its re-arm',
-      has(said('fork-report'),/`Worker: ‹fork id› · fork of Manager-Session-NNN/,/the id the Manager uses to ask it again/,/the `Programs:` lines/,/a line `For the human →`/,/`RING:` line, last/,
-        /the fix is one line under `Programs:`: `- none · ‹why›`\. Nothing was written\./,/renamed `🚜 Forklift · ‹title›`/,/`--no-human`/,/cmd_report/)&&
+    check('content: what comes back: the report in its order (fork session id, Programs block, For the human, no dead tractor retitle), refused on invalid payload; every Programs kind and the Manager\'s phrase table; one completion ring for every fork via oc.sh ring and oc.sh room',
+      has(said('fork-report'),/seats_fork_reports\.fork_session/,/oc\.sh room fork get/,/the `Programs:` lines/,/a line `For the human →`/,/`RING:` line, last/,
+        /the fix is one line under `Programs:`: `- none · ‹why›`\. Nothing was written\./,/`--no-human`/,/cmd_report/,/ForkReports\.record/)&&
+      !/🚜 Forklift|forklift of|manager_fork_prompt|PROGRAMS_BLOCK/.test(said('fork-report'))&&
       has(said('programs-block'),/- engaged \[ap:ROOT\]/,/- resumed \[ap:ROOT\]/,/- created \[ap:ROOT\] · ‹a new phrase, 4–20 words›/,/- declined \[ap:ROOT\]/,/- none · ‹why no program was needed›/,
-        /🏷️ Program phrases in use · Manager-Session-NNN/,/Add every program on its `Programs:` lines to your phrase table at once/)&&
-      has(said('fork-bell'),/\*\*The fork launched nothing\*\* \(whatever its ROUTE\)/,/\*\*One full program:\*\* at its launch/,/`RING: AT END · why`/,/\*\*Two or more programs:\*\* once/,/exit 4/,/oc\.sh seat wait --fork ‹fork id› --max 3000/,/fork_wait/));
+        /🏷️ Program phrases in use · Manager-Session-NNN/,/add every engaged, resumed, created or declined program to your phrase table at once/)&&
+      has(said('fork-bell'),/\*\*When the fork ends\*\*/,/\*\*One full program:\*\*/,/`RING: NOW · why`/,/`RING: AT END · why`/,/\*\*Two or more programs:\*\* once/,/oc\.sh ring --on M-‹n›/,/oc\.sh seat list --role manager_fork/,/oc\.sh room fork get/)&&
+      !/seat wait --fork|--doorbell|--forklift|oc\.sh doorbells|forklift_wait/.test(said('fork-bell')));
     check('content: again, or later: the Manager may hand a follow-on to the fork that handled something similar, by its Worker id, under about an hour idle; --find finds fork results as well as programs; a fork\'s page and its human account, read-only',
       has(said('fork-again'),/oc\.sh ask ‹fork id, from its report's Worker: line› --wait --max 540/,/idle under about an hour/,/ends its reply with its `Programs:` lines/)&&
       has(said('find'),/every fork's result page/,/`🍴 Result` or `🚜 Forklift`, live or archived/,/N programs and M fork results indexed/,/oc\.sh ask ‹fork id›/)&&!/It never returns a quick worker or a fork/.test(everything)&&
@@ -238,17 +241,18 @@
       has(said('engage'),/`read`, `ask`, `boom`, `tell`, `follow-up`, `offer`, `resume`, `reopen`, `new`/,/`--force-context`/,/‹handle› · unresolved · ‹why›/,/FWSV8B\] §2/)&&
       entriesOf(ksec('questions')).map(e=>e.id).join(' ')==='ask compact-boom verbose-boom no-summary-boom tool-mode named-boom asked answer boom-inside engage boom-pane'&&
       has(ksec('questions').lead.join(' '),/\*\*Every boom answer is kept for good,\*\*/,/brought up to date/,/strongly encouraged to ask it too, never required/,/everyone shares one history/));
-    check('content: doorbells: one row for every fork call; edge cases name a fork still at work, a declined offer, a fork that stopped before reporting, the rare unchanged answer on a running quick program, and the fork\'s own room choice; a worked example and a pages aside, each rule with its owner',
+    check('content: doorbells: one row for every fork call; edge cases name a fork still at work, a declined offer, a fork that stopped before reporting, the rare unchanged answer on a running quick program, and the fork\'s own room choice; a worked example and a pages aside, each rule with its owner; zero dead forklift flags anywhere',
       (()=>{const d=kinds.sections.find(s=>s.id==='doorbells'),rows=(d.items.find(i=>i.table)||{table:{rows:[]}}).table.rows;
-        return rows.filter(r=>/fork/i.test(r[0])).length===1&&/any fork, a forklift or a fork boom/.test(rows.find(r=>/fork/i.test(r[0]))[0])&&!rows.some(r=>/^A forklift call/.test(r[0]));})()&&
+        return rows.filter(r=>/fork/i.test(r[0])).length===1&&/any fork or fork boom/.test(rows.find(r=>/fork/i.test(r[0]))[0])&&!rows.some(r=>/^A forklift call/.test(r[0]));})()&&
       (()=>{const cases=(ksec('edges').items.find(i=>i.list)||{list:[]}).list,names=cases.map(c=>c[0]).join('|');
         return /^Asking an agent that is in the middle of its work/.test(names)&&has(names,/A fork still at work/,/A program the fork chose said no/,/A fork that stopped before reporting/,/"Nothing has changed", on a running quick program/)&&
-          /only when it is approaching 70%/.test((cases.find(c=>/nearly full/.test(c[0]))||['',''])[1])&&!/forklift window|A forklift that stopped/.test(names);})()&&
+          /only when it is approaching 70%/.test((cases.find(c=>/nearly full/.test(c[0]))||['',''])[1])&&!/forklift window|A forklift that stopped/.test(names)&&!/--allow-high-context|--doorbell|oc\.sh doorbells|seat wait --fork/.test(JSON.stringify(ksec('edges')));})()&&
       has(kcode('example'),/Offer from fork cc-…/,/DECLINE: /,/- engaged \[ap:PAGING\]/,/- declined \[ap:ARCHIVE\]/,/- created \[ap:TIMER\]/,/Worker: cc-… · fork of Manager-Session-NNN/,/oc\.sh view --find/,/oc\.sh human/)&&!entriesOf(ksec('example')).length&&
       !entriesOf(ksec('pages')).length&&ksec('pages').items.filter(i=>i.list).length===2&&ktables('pages').length===1&&
       ksec('pages').items.filter(i=>i.list)[0].list.every(x=>/\[ap:[A-Z0-9]{6}\]/.test(x[0]))&&
       /the Jobs · Questions · Messages tab rewritten in the Conductors tab's shape/.test(content.checked)&&/9dcbab2b/.test(content.checked)&&
-      ['offer','programs block','oc.sh engage','fork','forklift','thread','delta'].every(t=>terms.has(t)));
+      ['offer','programs block','oc.sh engage','fork','thread','delta'].every(t=>terms.has(t))&&
+      !/--forklift|--allow-high-context|--doorbell|oc\.sh seat wait --fork|oc\.sh doorbells|forklift_wait/.test(everything));
     // ---- The allocator tab: the allocator as it runs from 18 November 2026 (Allocator-NNN, one Opus agent), checked against the
     // code on main at 995bc532 (oc_posture.py, usage_db_quota.py, oc_allocator_agent.py, oc_seat_posture.py, oc_kimi_seats.py) and its own pages,
     // then corrected against its factual check [ap:T9JZIE] on main at 887f3eae; the pins marked "factual check" keep its three errors from returning
@@ -275,7 +279,7 @@
           !rows.some(r=>/too old to trust/.test(r[0])&&/No code computes/.test(r[2]))&&rows.some(r=>/runaway/.test(r[0])&&/^\*\*The allocator\*\*/.test(r[1]));})());
     check('allocator: every entry has an id, a category, a name and the three cells (its third saying whose it is: code, the allocator, you, a Conductor), its fields in pairs, and the reading\'s fine print ends on the code ('+aall.length+' entries)',
       aall.length>=45&&aall.every(e=>e.id&&e.cat&&e.name&&e.in&&e.lives&&e.back&&(e.fields||[]).every(f=>Array.isArray(f)&&f.length===2&&f[0]&&f[1]))&&
-      aall.every(e=>/^\*\*(Code|You|The allocator|The Conductor|The forklift|Its Conductor|Nobody)\*\*/.test(e.back))&&
+      aall.every(e=>/^\*\*(Code|You|The allocator|The Conductor|The launching fork|Its Conductor|Nobody)\*\*/.test(e.back))&&
       entriesOf(asec('al-reading')).map(e=>e.id).join(' ')==='al-line al-burn al-band al-wall al-decided al-claude al-peak al-stale al-spend al-proposal al-posture'&&
       entriesOf(asec('al-you')).map(e=>e.id).join(' ')==='al-order al-class al-care al-hold al-note al-spike al-ladders al-ruling al-duty'&&
       ['al-line','al-burn','al-band','al-wall','al-decided','al-claude','al-peak','al-stale','al-spend','al-proposal','al-posture','al-duty','al-ladders','al-spike'].every(id=>/Code: `scripts\//.test(aent(id))));
@@ -445,10 +449,11 @@
         /`oc\.sh standing health` · `holder inbox`/,/`oc\.sh standing delivery` · `wait-on "\[ap:PROG\]"`/)&&!/inbox_agent start --page|`beat` · `stop`/.test(c)&&
         /its finish, HALT, death or error stop goes at once, and its question at once to the Desk first/.test(all)&&!/HALT, question, death/.test(all)&&
         has(all,/The launch template \[ap:MUYUJ9\]/,/`scripts\/oc_standing\.py`/,/engine\.sqlite3/)&&!/state\.json/.test(JSON.stringify(inbox));})());
-    check('inbox: the engine\'s keeper watches every Conductor start, whether or not the inbox covers, and rings only on a change of state, waking the inbox only for a HALT; a forklift waiting at the end can deliver it instead of the batch, but only the stop text counts; every undelivered stop still goes to the batch; the halt bar, watch and launch registration are unchanged',
-      has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/a stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/📥 The engine watches \[ap:PROG\] … for the Manager on duty/,/rings when the fork ends/,/\[\[keeper\]\]/,
+    check('inbox: the engine\'s keeper watches every Conductor start, whether or not the inbox covers, and rings only on a change of state, waking the inbox only for a HALT; a fork\'s --fork-self call wakes the Manager via its covered:M-‹n› ring while launched programs\' stops flow through the delivery table and batch; the halt bar, watch and launch registration are unchanged',
+      has(ient('ib-r-finish'),/`\[ap:X\] finished, Result ready`/,/a stop without a Result or a HALT/,/Never settled silently/,/--fork-self/,/📥 The engine watches \[ap:PROG\] … for the Manager on duty/,/covered:M-‹n›/,/\[\[keeper\]\]/,
         /whether or not the inbox covers/,/Only when the program's state changed/,/While the inbox covers, wakes it for its \[\[halt bar\]\]/,/without waking the inbox/,/Only while the keeper is down does the Manager arm its own doorbells/)&&
-      has(ient('ib-r-finish'),/RING: AT END/,/only once the stop's own text is in the Manager's conversation/,/its notice only points to it/,/the inbox's batch carries the stop/)&&
+      has(ient('ib-r-finish'),/role:primary/,/delivery table/,/oc\.sh inbox_agent status/,/oc\.sh engine status/)&&
+      !/forklift|--doorbell|oc\.sh doorbells|forklift_wait|engine\.switchboard\.watches/.test(ient('ib-r-finish'))&&
       /Never a finish/.test(ient('ib-s-done'))&&
       has(ient('ib-s-halt'),/Inbox-NNN rules, under \[ap:9YT8P2\]/,/\[ap:Z08PJ3\], \*The halt bar\*/,/held for the batch/,/doubt means batch/)&&!/5VA448|Being built/.test(ient('ib-s-halt'))&&
       entriesOf(isec('ib-reaches')).map(e=>e.id).join(' ')==='ib-r-program ib-r-allocator ib-r-finish ib-r-checkin ib-r-replies ib-r-inbox'&&
@@ -458,9 +463,9 @@
       !/oc\.sh timer 50m|its timer armed/.test(ient('ib-r-checkin'))&&
       !/mgr-inbox|halt-watch|halt watch sub-session|halt watch's sub-session/i.test(everything)&&!/halt watch|old halt bar|old bar|retired|being built/i.test(JSON.stringify(inbox))&&
       (()=>{const d=JSON.stringify(kinds.sections.find(s=>s.id==='doorbells'));return has(d,/The engine's \[\[keeper\]\] watches every program the Manager starts/,/whether or not the \[\[inbox agent\]\] covers/,
-        /📥 The engine watches \[ap:PROG\]/,/The Manager does not arm a separate wait/,/While the keeper is down, the start says so/,/--fork-self/,/RING: AT END/,
-        /only once the stop's own text is in the Manager's conversation/,/its notice only points to it/,/the inbox's batch carries the stop/,
-        /\{\{ib-reaches\/ib-r-finish\|/,/the engine's keeper \(live or down\) and the programs it watches/)&&!/being built|moving to the inbox|inbox's bell|\[\[bell\]\]/i.test(d);})());
+        /📥 The engine watches \[ap:PROG\]/,/The Manager does not arm a separate wait/,/While the keeper is down, the start says so/,/--fork-self/,/covered:M-‹n›/,
+        /oc\.sh ring --on M-‹n›/,/oc\.sh engine status/,
+        /\{\{ib-reaches\/ib-r-finish\|/)&&!/being built|moving to the inbox|inbox's bell|\[\[bell\]\]|--doorbell|seat wait --fork|oc\.sh doorbells|forklift/i.test(d);})());
     check('inbox: where it stands: how you tell whether it covers (oc.sh standing health, oc.sh inbox_agent status, the Standing agents row) and what follows from each reading, unknown included, and who keeps it covering: runtime documentation, never a snapshot (no mark, no date, nothing "not started"); its Glossary terms (halt bar, keeper, watch among them; the batch window 15 minutes, always); no receipt; checked names the tab, its commits and the ruling; the kinds tab\'s An agent asks the Manager and the allocator\'s notice say where the inbox takes their messages',
       (()=>{const s=isec('ib-today'),t=(s.items.find(i=>i.table)||{table:{rows:[]}}).table,n=(s.items.find(i=>i.note)||{}).note||'';
         return !s.items.some(i=>i.mark)&&!/Not started|not yet started|All of it is built|20\d\d/.test(JSON.stringify(s))&&
@@ -588,7 +593,7 @@
     check('conductors: a Conductor that works with forks handles each return in a fork of itself, the Conductor at work and not a second Conductor: beneath its Conductor with its own badge and title, steered through the program as before, its tokens the Conductor fork slice beside Conductor; not the Manager\'s fork, and no promise of where forks run',
       has(cdEnt('cd-c-fork'),/A Conductor that works with forks handles each return in a \[\[Conductor fork\|fork of itself\]\]/,/not a second Conductor/,
         /`\[ap:PROG\]-NNN ▸ 🍴 Conductor fork · ‹what returned›`/,/oc\.sh steer \\"\[ap:ROOT\]\\"` reaches the Conductor itself/,/Do not steer a fork yourself/,
-        /one account per return/,/\*Conductor fork\* slice, right beside \*Conductor\*/,/Add the two together/,/\[\[fork\]\] or a \[\[forklift\]\]/,/\[ap:KBE3LV\]/)&&
+        /one account per return/,/\*Conductor fork\* slice, right beside \*Conductor\*/,/Add the two together/,/a \[\[fork\]\] is a copy of the Manager's conversation/,/\[ap:KBE3LV\]/)&&
       !/turned (them|forks) on|for now|only on Claude|default in full/.test(cdEnt('cd-c-fork'))&&
       !!gloss.glossary.flatMap(g=>g.terms).find(t=>t.term==='Conductor fork'&&/not a second Conductor, and not the Manager's \[\[fork\]\]/.test(t.text)));
     check('conductors: reaching it: a Brief (full programs; named per session, never inherited), a steer and what each opening label means, a follow-up (written under the job, taken once, a new leg even on a done program), and how it asks back (a message with its recommendation, 1,500 characters by the side channel\'s rule, a halt as the last resort); a worker\'s question; the Jobs and inbox entries linked',
@@ -891,8 +896,8 @@
       qa('.opc-help-page').filter(shown).length===1&&shown(pageOf('how'))&&qa('tbody tr',table())[0].classList.contains('opc-help-here'));
     const entries=id=>qa('details.opc-help-entry',pageOf(id)),entry=id=>q('#opc-help-e-'+id);
     const jobs=()=>pageOf('jobs'),how=()=>pageOf('how');
-    check('desktop: How it works says it plainly first: your six names, one call, the fork deciding, the report; three cards, the flow sketch with its commands, who does what, and its two headings as chips',
-      /all six mean the same thing/.test(q('.opc-help-sec-head',how()).textContent)&&qa('.opc-help-card',how()).length===3&&shown(q('.opc-help-run',how()))&&
+    check('desktop: How it works says it plainly first: your names, one call, the fork deciding, the report; three cards, the flow sketch with its commands, who does what, and its two headings as chips',
+      /all mean the same thing/.test(q('.opc-help-sec-head',how()).textContent)&&qa('.opc-help-card',how()).length===3&&shown(q('.opc-help-run',how()))&&
       /oc\.sh seat quick --fork-self/.test(q('.opc-help-run',how()).textContent)&&qa('.opc-help-table thead th',how()).map(t=>t.textContent).join('|')==='What|Who|How'&&
       qa('.opc-help-jump button',how()).length===2&&!qa('details.opc-help-entry',how()).length);
     secs()[1].click();await sleep(10);
@@ -902,7 +907,7 @@
       qa('.opc-help-toc-items:not([hidden]) .opc-help-toc-item',pane()).length===9);
     check('desktop: its entries in order, the fork family first, all closed, the plain note between the fork boom and the quick worker not an expander',
       entries('jobs').map(e=>e.id.replace('opc-help-e-','')).join(' ')==='fork fork-programs forklift fork-boom quick-worker subagent quick-program program-worker follow-up'&&
-      entries('jobs').every(e=>!e.open)&&(()=>{const note=q('.opc-help-note',jobs());return note&&note.tagName==='P'&&/forklift is the default/.test(note.textContent)&&
+      entries('jobs').every(e=>!e.open)&&(()=>{const note=q('.opc-help-note',jobs());return note&&note.tagName==='P'&&/Forking is the default for launching a program/.test(note.textContent)&&
         (entry('fork-boom').compareDocumentPosition(note)&4)&&(note.compareDocumentPosition(entry('quick-worker'))&4);})());
     const colour=id=>dw.getComputedStyle(entry(id)).borderLeftColor;
     check('desktop: a colour to each category: the forks share one, the workers another; a fork, a worker, the quick program, the program worker and the follow-up each have their own',
@@ -922,9 +927,9 @@
       dts.includes('The long answer lives')&&dts.includes('What comes back')&&q('.opc-help-fine',qw)&&!q('.opc-help-fine',qw).open&&
       rect(q('.opc-help-fine',qw)).top>=rect(q('.opc-help-fields',qw)).bottom-1&&
       (()=>{const [t,d]=[q('.opc-help-fields dt',qw),q('.opc-help-fields dd',qw)].map(rect);return d.left>t.right&&Math.abs(d.top-t.top)<3;})());
-    check('desktop: the forklift says why we forklift, and that "forklift" is your word; the quick program explains the doorbell option and its caveat',
-      /Why we forklift/.test(q('.opc-help-block h4',entry('forklift')).textContent)&&/Good to know/.test(entry('forklift').textContent)&&/is your word, not a separate tool/.test(entry('forklift').textContent)&&
-      /--doorbell program/.test(entry('quick-program').textContent)&&/before the work is done/.test(entry('quick-program').textContent));
+    check('desktop: the launching-fork card explains why a fork launches a program and that it is not a separate tool; the quick program explains the ring option and its caveat',
+      /Why a fork launches a program/.test(q('.opc-help-block h4',entry('forklift')).textContent)&&/Good to know/.test(entry('forklift').textContent)&&/Not a separate tool/.test(entry('forklift').textContent)&&
+      /oc\.sh ring --on M-‹n›/.test(entry('quick-program').textContent)&&/before the work is done/.test(entry('quick-program').textContent));
     check('desktop: inline code renders as <code>, every [[term]] as a dotted term ('+qa('.opc-help-term').length+'), and nothing is left as raw backticks, ** or [[',q('dd code',qw)&&
       qa('.opc-help-term').length===refs.length&&!/`|\*\*|\[\[|\]\]/.test(q('.opc-help-box').textContent));
 

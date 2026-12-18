@@ -74,7 +74,8 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-15 · Destination 2 help-content cleanup: retired internal symbols removed, affected entries updated for the Room-recorded `engine` field, the daily archive in `scripts/oc_archive_daily.py`, and the stateless native-onset backup warning against `docs/backup.md` and `static/backup-warning.js`; 2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
+  checked: '2026-12-18 · fork launch, reporting, ring and Room wording checked against scripts/oc_seat.py, scripts/oc_ring.py, scripts/oc_room.py, scripts/oc_fork_packet.py and scripts/engine/seats/forks.py; '
+    + '2026-12-15 · Destination 2 help-content cleanup: retired internal symbols removed, affected entries updated for the Room-recorded `engine` field, the daily archive in `scripts/oc_archive_daily.py`, and the stateless native-onset backup warning against `docs/backup.md` and `static/backup-warning.js`; 2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
     + '2026-12-04 · Desk routing icons, Sent to you, the explanation/report slot, Generate report, the attention ring and three-line titles against `desk-history.js`, `desk-history.css`, `message-markdown.js`, `desk_history.py` and `server.py`; 2026-12-03 · compact Desk conversation messages and direct ruling links against `desk_records.py`, `message-markdown.js`, `handle-links.js`, `desk-history.js` and `glimpse.js`; shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
     + '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
@@ -89,10 +90,10 @@ window.opcHelpContent = {
     + '`docs/REFERENCE.md`; *An agent asks the Manager* and the allocator\'s notice now say where the inbox takes their messages; '
     + 'the same day, Dan\'s ruling recorded in [ap:257TAC] written in (every program finish batched, the halt bar applied by the inbox, '
     + 'the fallback straight to the primary, three pass-through cases only); later that day, the tab brought to the inbox as landed on `main` at `1850b0ce`: '
-    + 'its bell (`oc_inbox_agent.bell`, `watch`, `ring_facts`, `oc_launch.inbox_watch`, `oc_seat.forklift_wait`, `oc.sh doorbells`), its halt bar and `rule N` '
+    + 'its bell (`oc_inbox_agent.bell`, `watch`, `ring_facts`, `oc_launch.inbox_watch`), its halt bar and `rule N` '
     + '(its job page\'s *The halt bar*), its hourly check-in while no `#mgr-watch` page is open (`finding`, `oc_managers.current_watch`), '
     + 'Inbox-001\'s start-up [ap:P4IUX5] and the Standing agents history (`standing-agents.js`); '
-    + '2026-11-22 · quick program legs and forklift stop delivery against companion commits `e72f0491`, `441b4a20` and `9790e5d1`; '
+    + '2026-11-22 · quick program legs and fork stop delivery against companion commits `e72f0491`, `441b4a20` and `9790e5d1`; '
     + '2026-11-23 · the program shapes tab (🧭 Program shapes) written against the live pages: the Universal Brief Template [ap:CDRDBM], '
     + 'its DeepSeek variant [ap:64LSA4], PRE-PASS AND FORKS, SEATS §4c, PROMPT AUTHOR, SPEC AUTHOR, UNIT SPEC, SPEC AUDITOR, READINESS READING, '
     + 'FINDINGS AUDITOR and ADJUDICATOR §2a, RELAY SERIES [ap:L3WEGW] with its guidance and LEG IN A SERIES, CAST and the seat ladders; '
@@ -110,11 +111,10 @@ window.opcHelpContent = {
     + ' 2026-11-25 · command memory cap and its Manager notice, from `docs/command-memory-cap.md`.'
     + ' 2026-11-25 · one fork call, outside the Jobs tab\'s coming rewrite: the allocator, inbox and Conductors tabs\' fork lines, '
     + 'the Jobs tab where it misled (any fork may launch; the `--fork` re-arm; a question\'s boom answer kept for good) and the Glossary\'s fork terms '
-    + '(*Fork* with Dan\'s six names, *Forklift*, *Offer*, *Programs block*, *oc.sh engage*), against `oc_seat.py` (`manager_fork_prompt`, '
-    + '`launch_doctrine`, `fork_wait`), `oc_engage.py` and `oc_view_cache.py` on `main` at `3acf3a2d`.'
+    + '(*Fork*, *Offer*, *Programs block*, *oc.sh engage*), against `oc_seat.py`, `oc_engage.py` and `oc_view_cache.py` on `main` at `3acf3a2d`.'
     + ' 2026-11-25 · the Jobs · Questions · Messages tab rewritten in the Conductors tab\'s shape (its glance of six questions, six sections, a worked example, '
     + 'three asides: the one fork and its family, what comes back, again or later, the boom\'s history, `oc.sh engage`), against the shipped-behaviour page [ap:E4TLRL] '
-    + 'and, where they differ, the code on `main` at `9dcbab2b`: `oc_seat.py` (`manager_fork_prompt`, `cmd_report`, `fork_wait`, `cmd_fork_reads`), `oc_engage.py`, '
+    + 'and, where they differ, the code on `main` at `9dcbab2b`: `oc_seat.py` (`cmd_report`), `oc_engage.py`, '
     + '`oc_ask.py` (`qa_home`, `asked_from_outside`, `write_pointer`), `oc_view_run.py` (`show_asked`, `show_answer`, `keep_answer`), `oc_view_find.py`, '
     + '`claude_headless/manager.py` (`NATIVE_RUNTIME`) and the `--help` texts of `oc.sh view`, `seat`, `engage` and `human`.'
     + ' 2026-11-26 · the Archiving and backups tab\'s Workflowy layer brought to the frozen state as built and running: the two marks and who sets them, the refusal, work days, a release against a seal, the halted daily archive and the one command that turns it on, previews that are not write-free, and the check for old Manager Sessions; against `scripts/oc_freeze.py`, `oc_freeze_sweep.py`, `oc_archive_cut.py`, `oc_archive_daily.py`, `oc_carry_forward.py` and `oc_card.py` on `main` at `d1735c06`, the daemon\'s own descriptions of its `node` freeze verbs, and MasterSpec [ap:NMAS6N] rev 4.'
@@ -137,7 +137,7 @@ window.opcHelpContent = {
     columns: ['The question', 'You', 'The Manager', 'Then'],
     rows: [
       {section: 'how', kind: '1 · What do I say?', sub: 'your own words; you never pick a tool', cells: [
-        '**Say it your way.** "Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool, the Universal Program tool: all one thing.',
+        '**Say it your way.** "Engage …", "fork it", "fork boom", the Universal Engage tool, the Universal Program tool: all one thing.',
         '**One call**, in the background, and it is back with you in seconds.',
         'A **[[fork]]**, a copy of your conversation, takes your request as you said it. Nothing is retold.',
       ]},
@@ -186,7 +186,7 @@ window.opcHelpContent = {
         title: 'How it works',
         sub: 'what you say, what happens, what comes back',
         lead: [
-          '**You say what you want, in your own words, and the Manager makes one call.** "Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool, the Universal Program tool: all six mean the same thing. The Manager starts a [[fork]], a copy of your conversation with it, and is back with you in seconds.',
+          '**You say what you want, in your own words, and the Manager makes one call.** "Engage …", "fork it", "fork boom", the Universal Engage tool, the Universal Program tool: all mean the same thing. The Manager starts a [[fork]], a copy of your conversation with it, and is back with you in seconds.',
           '**The fork decides as it goes.** It may answer you itself; ask, tell, follow up with or resume the programs your topic belongs to; ask the [[boom]]; or start one or more quick programs (a full program only when you ask for one). You never choose the tool, and you never have to know which programs exist.',
           '**What comes back is a short report and a For the human page.** The report\'s `Programs:` lines name every program the fork touched, and the Manager puts each one in its list for you. This tab follows that path, then questions and messages. Each section opens with the short answer; the rows under it open to the commands, the records and the page or code that owns each rule.',
         ],
@@ -205,10 +205,10 @@ window.opcHelpContent = {
           {group: 'One request, start to finish', sub: 'what runs after you speak', cat: 'forklift'},
           {code: [
             '# 1 · you say it, in your own words:  "engage the phone paging work: is it done, and what is left?"',
-            '# 2 · the Manager makes one call, in the background, and is back with you in seconds',
+            '# 2 · the Manager makes one call and is back with you in seconds (prints ‹fork id› M-‹n› and registers a completion ring)',
             "oc.sh seat quick --fork-self --row CODE --title 'Phone paging: done, and what is left'",
-            '# 3 · the fork checks its room, reads its routing reads, and finds the programs the topic belongs to',
-            'oc.sh seat fork-reads --group routing',
+            '# 3 · the fork checks its room and finds the programs the topic belongs to',
+            'oc.sh view --running --records',
             '# 4 · one look at each program: its state, its Conductor, its card, what was asked, and every move open now',
             'oc.sh engage "[ap:PROG]"',
             '# 5 · it chooses, program by program: read the record, ask an agent, ask the boom, tell, follow up, offer, resume, start',
@@ -216,7 +216,7 @@ window.opcHelpContent = {
             'oc.sh view "[ap:PROG]" -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:RESULT]"',
             '# 6 · it saves its report, with a Programs: line for every program it touched, and its For the human page',
             'oc.sh seat report --receipt "[ap:RESULT]" --title "‹title›" --human-file ‹human file› --report-file ‹report file›',
-            '# 7 · the call rings; the Manager reads the report, puts each program in its list, and tells you',
+            '# 7 · the completion ring wakes the Manager; it reads the report, puts each program in its list, and tells you',
             '# 8 · later: the same fork can be asked again, and its page is found again',
             'oc.sh ask ‹fork id› --wait --max 540',
             'oc.sh view --find "the fork that looked at phone paging"',
@@ -245,7 +245,7 @@ window.opcHelpContent = {
         sub: 'an agent works for you',
         lead: [
           '**A job is work handed to an agent:** you ask it to *do* something. Nearly always that agent is a [[fork]]. Whatever words you use, the Manager makes one call, and the fork does the rest, deciding as it goes.',
-          'It may answer you itself; ask, tell, follow up with or resume your programs; ask the boom; or start quick programs (a full program only on your words). **"Forklift" and "fork boom" stay your words:** a forklift is a fork that launched a program, or one you asked to launch one; a fork boom is a fork whose job is a question to the boom.',
+          'It may answer you itself; ask, tell, follow up with or resume your programs; ask the boom; or start quick programs (a full program only on your words). A **fork** handles both ordinary engagement and launching a program; a **fork boom** is a fork whose job is a question to the boom.',
           'Below the forks: the other ways work is handed out. A quick worker the Manager writes a prompt for, and a program a Conductor owns.',
         ],
         cards: [
@@ -263,9 +263,9 @@ window.opcHelpContent = {
           {group: 'Forks', sub: 'one call, whatever you call it', cat: 'forklift'},
           {
             id: 'fork', cat: 'forklift', name: '🍴 A fork', tag: 'one call, whatever you call it', cmd: 'oc.sh seat quick --fork-self',
-            in: '"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage or Program tool: any of them, or none. Your request is already in the conversation.',
-            lives: 'The Manager makes one call in its background. The fork, a copy of the conversation, checks its room, reads what it needs and does the job, deciding as it goes.',
-            back: 'Its report and a For the human page, in its result page. The call itself is the bell.',
+            in: '"Engage …", "fork it", "fork boom", the Universal Engage or Program tool: any of them, or none. Your request is already in the conversation.',
+            lives: 'The Manager makes one call. The fork, a copy of the conversation, checks its room, reads what it needs and does the job, deciding as it goes.',
+            back: 'Its report and a For the human page, in its result page. Its completion ring wakes the Manager.',
             brief: [
               {title: 'What you gain', lines: [
                 'A [[fork]] is a copy of the Manager\'s conversation, set to work. There is no prompt to write: one call, so it is much faster on the clock and much cheaper in the Manager\'s own tokens. And nothing is lost in a retelling: it has 100% of what the Manager knew at that moment, your own words included.',
@@ -274,7 +274,7 @@ window.opcHelpContent = {
                 '- **It answers you itself**, when it can.',
                 '- **It asks, tells, follows up with or resumes the programs your topic belongs to.** {{jobs/fork-programs|A fork that engages your programs}}',
                 '- **It asks the boom.** {{jobs/fork-boom|A fork boom}}',
-                '- **It starts zero, one or several quick programs**; a full program only when your words ask for one. {{jobs/forklift|A forklift}}',
+                '- **It starts zero, one or several quick programs**; a full program only when your words ask for one. {{jobs/forklift|A fork that launches a program}}',
                 'Which of these, and for which programs, is its own judgment, made as it goes. One duty is fixed: its report names every program it touched.',
               ]},
               {title: 'What it costs', lines: [
@@ -282,29 +282,28 @@ window.opcHelpContent = {
               ]},
             ],
             run: [
-              '# one call, in the Manager\'s background: the call itself is the doorbell',
+              '# one call: prints ‹fork id› M-‹n› and registers a covered:M-‹n› ring (OpenCode adds --before ‹messageID› via oc_self_fork)',
               "oc.sh seat quick --fork-self --row CODE --title '‹what›'",
-              '# with the hint that you asked for a program:',
-              "oc.sh seat quick --fork-self --forklift --title '‹what›'",
+              '# for a program-launching fork, pass the seed-launch row:',
+              "oc.sh seat quick --fork-self --row FORKLIFT.seed_launch --title '‹what›'",
             ],
             fields: [
-              ['Your six names', '"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool and the Universal Program tool all mean this one call. `--forklift` is only a hint that you asked for a program: the fork reads its launch reads at once, and its row defaults to `FORKLIFT.seed_launch`. Without it, `--row` is required (a fork boom\'s is `MGR_TOOL.boom`).'],
+              ['What you say', '"Engage …", "fork it", "fork boom", the Universal Engage tool and the Universal Program tool all mean this one call. Pass `--row CODE` for the fork\'s work (`FORKLIFT.seed_launch` for a program-launching fork; `MGR_TOOL.boom` for a fork boom).'],
               ['Two named inline exceptions', "The Manager self-fork title and the Conductor self-fork note stay short, one line, and single-quoted: `--title 'Dan'\\''s $58'` shows the apostrophe escape. No file or heredoc form for those two: their caller proofs refuse if Bash changes the words. Desk-031 decided this under [ap:9CZAZP], ruling [ap:X0ML97], not Dan."],
-              ['The prompt goes in', 'Nothing is written for it: no socket and no job text. Its job is what was asked just before the call, and `--title` names it. The script finds its own call in the Manager\'s conversation and sends the copy one fixed first message (`You are a FORK …`): the job, what it may turn into, its reads, and how to report.'],
-              ['First, your room', 'Its first act is `context_status`. Too full to do the job properly, the choice is its own: (a) a quick, narrow version, saying what it left out; (b) a thorough prompt, in an Anchor Point in the session Dock, for a fresh top-level quick worker that takes its role, its report naming that worker\'s id and wait line; or (c), only when it is approaching 70%, back to the Manager at once, saying there is not enough room.'],
-              ['Its reads', 'The call gathers two groups of reads as the fork starts and saves each as a file. *Routing*: 🚦 PARALLEL PROGRAMS, PROGRAM ENGAGEMENT and the two program views (`oc.sh view --running --records`, `oc.sh view --recent 30 --records`). *Launch*: posture, Manager and host health, the codebook, ⚡ QUICK PROGRAM\'s Manager part, the Project Maps index, the shape library, the seed-advice rules, the seat ladders and the launch doctrine. The fork reads routing before it routes and launch before it launches: `oc.sh seat fork-reads --group routing|launch|all` waits for them and lists the files.'],
-              ['The long answer lives', 'Its result page, `🍴 Result · ‹title›` (with the hint, `🚜 Forklift · ‹title›`): the call creates it in the Manager\'s [[session Dock]] before the first message and prints its handle. The fork saves its report and its For the human page there with `oc.sh seat report`. {{back/fork-report|The report}}'],
-              ['What comes back', 'Its final message: the result page\'s handle, then the report, under 20,000 characters. The doorbell prints it; the Manager reads the page. {{back|What comes back}}'],
-              ['The doorbell', 'The call itself, run in the Manager\'s background: it rings when the fork is done, or, when it launched one quick program, as that program\'s bell says. {{back/fork-bell|The bell}}'],
-              ['Where it is written', 'The fork\'s first message: `manager_fork_prompt` in `scripts/oc_seat.py`; the call: `cmd_quick` and `start_manager_fork`; its reads: `READS` in `scripts/oc_fork_packet.py`. The guidelines: PROGRAM ENGAGEMENT [ap:FWSV8B]. The Manager\'s side: `NATIVE_RUNTIME` in `scripts/claude_headless/manager.py`.'],
+              ['The prompt goes in', 'Nothing is written for it: no socket and no job text. Its job is what was asked just before the call, and `--title` names it. Caller identity is attested by the host (`I-3`), and the call sends the fork its first input `M-‹n›`.'],
+              ['First, your room', 'Its first act is `context_status`. Too full to do the job properly, the choice is its own: (a) a quick, narrow version, saying what it left out; (b) a thorough prompt, in an Anchor Point in the session Dock, for a fresh top-level quick worker that takes its role, its report naming that worker\'s id and message id; or (c), only when it is approaching 70%, back to the Manager at once, saying there is not enough room.'],
+              ['Its reads', 'Two groups of reads (`READS` in `scripts/oc_fork_packet.py`): *Routing* covers 🚦 PARALLEL PROGRAMS, PROGRAM ENGAGEMENT and the two program views (`oc.sh view --running --records`, `oc.sh view --recent 30 --records`). *Launch* covers posture, Manager and host health, ⚡ QUICK PROGRAM\'s Manager part, the Project Maps index, the shape library, the seed-advice rules, the seat ladders and the launch doctrine.'],
+              ['The long answer lives', 'Its result page, `🍴 Result · ‹title›`, in the Manager\'s [[session Dock]]. The fork commits its report and mirrors its Markdown summary and For the human page there with `oc.sh seat report`. {{back/fork-report|The report}}'],
+              ['What comes back', 'The start prints `‹fork id› M-‹n›`; when the fork finishes, its completion ring wakes the Manager, which reads the result page and committed report (`oc.sh room fork get ‹fork id›`). {{back|What comes back}}'],
+              ['The ring', 'The call registers a `covered:M-‹n›` ring on the fork\'s first input (routed to `role:primary` when started by the primary Manager). Use `oc.sh ring --on M-‹n›` when you need an explicit wake, then end your turn. {{back/fork-bell|The ring}}'],
+              ['Where it is written', 'The call: `cmd_quick`, `start_manager_fork` and `_start_self_fork` in `scripts/oc_seat.py`; its reads: `READS` in `scripts/oc_fork_packet.py`; structured reports: `scripts/engine/seats/forks.py`. The guidelines: PROGRAM ENGAGEMENT [ap:FWSV8B]. The Manager\'s side: `agents/prompts/manager.md` and `agents/prompts/overlays/claude_manager_runtime.md`.'],
             ],
             fine: [
-              '- Refused, with `Nothing started`, for anyone but a Manager (a fork never forks); past 65% of the Manager\'s context (`--allow-high-context` forks anyway, with one ⚠️ line); with 12 forks already live; for a call that already made a fork; and with `--socket`, `--no-wait`, `--timeout`, `--force` or a seat flag. The fallback is a quick worker with the context written into its socket.',
-              '- `--variant` sets another thinking level. `--model anthropic/…` (Claude only) sets another model, which costs one full re-read of the conversation. `--login parent|default|LABEL` picks the Claude login.',
+              '- Refused for anyone but a Manager (`not_a_forking_role`, a fork never forks); past `fork_context_limit` (65% of the Manager\'s context; `--override-context` overrides `fork_context_limit` / `not known`); with `--standing-role`; or on OpenCode without `--before ‹messageID›` from `oc_self_fork`. The fallback is a quick worker with the context written into its socket.',
+              '- `--variant` sets another thinking level. `--model anthropic/…` (Claude only) sets another model, which costs one full re-read of the conversation. `--no-wait` returns after committing `M1` without waiting for delivery.',
               '- A fork may start helpers. It never talks to you, edits no Residue or Board, and steers, seals, resumes or cancels nothing beyond your request.',
-              '- **Its session\'s title is still** `Manager-Session-NNN ▸ ⚡ quick fork worker · ‹title›`, and `… ▸ 🚜 forklift · ‹title›` with the hint. Its result page is retitled `🚜 Forklift · …` once it has launched a program.',
               '- With no certain session Dock, or a Workflowy failure, the call makes no result page, and the fork creates its own.',
-              '- An OpenCode Manager\'s fork gets the same first message, reads and bell (`oc_manager_fork.start`).',
+              '- An OpenCode Manager\'s fork uses `_run_opencode_self_fork` in `scripts/oc_seat.py` with `--before ‹messageID›` from `oc_self_fork`.',
               '- The held-back reads are saved as `‹fork id›.‹group›.md` beside a receipt; the newest 300 forks are kept.',
             ],
           },
@@ -342,7 +341,7 @@ window.opcHelpContent = {
               ['On TAKE', 'The fork writes the program\'s `↪ Follow-up` child, your words verbatim, with the line `Chosen by fork ‹sid›; taken by Conductor -NNN (Q&A [ap:…])`, then steers it as any follow-up. {{cd-reach/cd-r-followup|A follow-up}}'],
               ['One look first', '`oc.sh engage` prints each program\'s state, Conductor, newest workers, card, questions asked, whether it is company-facing, and every move open now with its exact command. {{questions/engage|oc.sh engage}}'],
               ['Before it reports', 'An answer that changes what a program should do next (a defect, a contradiction, a decision you took on reading it) goes to its Conductor now, by one recorded steer naming the boom\'s run id.'],
-              ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B] (§1 which programs, §3 to know, §4 to tell, §5 to do and the offer, §6 before you report); the fork\'s first message, *What this fork may turn into* (`manager_fork_prompt` in `scripts/oc_seat.py`); ⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups*; 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] for a program whose current work the request overlaps.'],
+              ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B] (§1 which programs, §3 to know, §4 to tell, §5 to do and the offer, §6 before you report); `start_manager_fork` in `scripts/oc_seat.py`; ⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups*; 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] for a program whose current work the request overlaps.'],
             ],
             fine: [
               '- The offer has no code of its own: it is an ordinary `oc.sh ask` with a fixed text, so its 💬 Q&A is filed in the program offered.',
@@ -352,19 +351,19 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'forklift', cat: 'forklift', name: '🚜 A fork that launches: a forklift', toc: '🚜 A forklift', tag: 'your word for a fork that starts a program', cmd: 'oc.sh seat quick --fork-self --forklift',
-            in: '"Forklift …", or run, kick off, launch or start a program. Or nothing at all: any fork may launch when the work needs a program.',
-            lives: 'The fork prepares and launches: zero, one or several quick programs, or a full program when your words ask for one. Its result page becomes `🚜 Forklift · …`.',
+            id: 'forklift', cat: 'forklift', name: '🚀 A fork that launches a program', toc: '🚀 Launching a program', tag: 'a fork that starts a quick or full program', cmd: 'oc.sh seat quick --fork-self --row FORKLIFT.seed_launch',
+            in: 'Run, kick off, launch or start a program — or nothing at all: any fork may launch when the work needs a program.',
+            lives: 'The fork prepares and launches: zero, one or several quick programs, or a full program when your words ask for one, and records each on its `🍴 Result` page.',
             back: 'Its report: what it started and why, each new program on a `created` line. The program\'s own result comes later, from the program.',
             brief: [
-              {title: 'Why we forklift to start a program', lines: [
-                '- **Your words go straight in.** You have to explain a program to the Manager anyway, and that explanation is the best source material there is. A [[forklift]] is a copy of that conversation: a straight line from your words to the program, with nothing watered down.',
+              {title: 'Why a fork launches a program', lines: [
+                '- **Your words go straight in.** You have to explain a program to the Manager anyway, and that explanation is the best source material there is. A [[fork]] is a copy of that conversation: a straight line from your words to the program, with nothing watered down.',
                 '- **It spares the Manager\'s context.** Once a program exists, the program is the source of truth. Setting it up in a fork costs the same as doing it in the Manager, without filling the Manager\'s own conversation.',
-                '- **It knows how, and its checks are done for it.** Every fork\'s call gathers the know-how for starting a program and the usual checks as it starts, so a fork never has to look them up round trip by round trip; the forklift hint has it read them in its first batch, so it reads only what this program needs, planned in one go.',
+                '- **It knows how, and its checks are ready.** Its launch reads gather the know-how for starting a program and the usual checks (posture, running programs, ladders, shape library), so it reads only what this program needs.',
                 '- **A quick worker would water it down.** The Manager would have to write it a prompt: an intermediary between your words and the program. Why not avoid it?',
               ]},
               {title: 'Good to know', lines: [
-                '- **"Forklift" is your word, not a separate tool.** A forklift is a fork that launched a program, or one you asked to launch one (the call\'s `--forklift` hint). Any fork may launch on its own judgment; the hint only says you asked, so it reads its launch reads at once.',
+                '- **Not a separate tool.** Launching a program uses the same `oc.sh seat quick --fork-self` call as any other fork, with `--row FORKLIFT.seed_launch` when you ask for a program. Any fork may launch on its own judgment.',
                 '- **None, one or several.** Usually none or one quick program; two or more when the work truly divides; a full program only when your words ask for one. Each new program gets a descriptive name of 4 to 20 words, which the Manager uses with you.',
                 '- **It prepares, and it may dig.** It does its own preparation and can read and look things up to set the program up well. Usually that takes 3 to 5 minutes, occasionally 15 to 20.',
                 '- **Catch it in time, and it can still be steered.** While it is still preparing, a message from you reaches it: the Manager sends it as a steer (see Messages). You would not usually ask it a question.',
@@ -372,24 +371,22 @@ window.opcHelpContent = {
               ]},
             ],
             run: [
-              '# one call, in the background: the call itself is the doorbell',
-              "oc.sh seat quick --fork-self --forklift --row FORKLIFT.seed_launch --title '‹what›'",
-              '# --forklift is only the hint: without it, any fork may still launch',
-              '# to be woken by the quick program instead of by the launch, add:  --doorbell program',
+              '# one call: prints ‹fork id› M-‹n› and registers a covered:M-‹n› completion ring',
+              "oc.sh seat quick --fork-self --row FORKLIFT.seed_launch --title '‹what›'",
+              '# any fork may still launch a program on its own judgment; arm an explicit wake with:',
+              'oc.sh ring --on M-‹n›',
             ],
             fields: [
               ['The prompt goes in', 'Nothing is written for it. The conversation up to the call (your request and your go) is the request. After its launch reads, the fork writes each program\'s own records itself, exactly as the Manager would: a quick program\'s job, or everything a full program starts from.'],
-              ['The long answer lives', 'Its result page, retitled `🚜 Forklift · ‹title›` once a program it launched has a Conductor (named so from the start with the hint). `oc.sh seat report` saves the report and its short For the human page together. The report gives its [[ROUTE]], a Purpose paragraph for each program it launched, its `Programs:` lines (a `created` line for each new program), the program and worker handles, and any choices, issues, or question for you.'],
-              ['What comes back', 'Its final message: the same report, the page\'s handle first. For a forklift the chat copy is nearly the whole report.'],
-              ['The doorbell', 'The call, once. Nothing launched, or a full program: it rings when the fork ends, each launch with a `🚀 launched: ‹Conductor id› · ‹root› · full` line. One quick program: by `--doorbell` (by default its report\'s `RING:` line decides). Two or more: once, when the fork ends, with every launch line. {{back/fork-bell|The bell}}'],
+              ['The long answer lives', 'Its `🍴 Result · ‹title›` page in the session Dock. `oc.sh seat report` commits the structured report and mirrors it with its short For the human page together. The report gives its [[ROUTE]], a Purpose paragraph for each program it launched, its `Programs:` lines (a `created` line for each new program), the program and worker handles, and any choices, issues, or question for you.'],
+              ['What comes back', 'Its final message and completion ring, pointing to the result page and committed report (`oc.sh room fork get ‹fork id›`).'],
+              ['The ring', 'The call registers a `covered:M-‹n›` ring on the fork\'s first input `M-‹n›`. Its committed report records `ring_mode` (`now` or `at_end`) alongside each launched program; use `oc.sh ring --on M-‹n›` to await completion. {{back/fork-bell|The ring}}'],
               ['Steering it', 'While it prepares: `oc.sh steer "[ap:REPORT]" --sid ‹fork id› --socket "[ap:REPORT]" --rules --record --file …`, where REPORT is its result page. Once it has launched, steer the program\'s Conductor instead.'],
-              ['Where it is written', 'The fork\'s first message (`manager_fork_prompt`) and the launch doctrine it reads before any launch (`launch_doctrine`); the bell (`fork_wait`); the retitle (`cmd_report`, by `launched_conductors`): all in `scripts/oc_seat.py`. The overlap rules: 🚦 PARALLEL PROGRAMS [ap:8TRTVQ]. Launching a quick program: ⚡ QUICK PROGRAM [ap:XUWU84], *For the Manager*; PROGRAM ENGAGEMENT [ap:FWSV8B] §5.'],
+              ['Where it is written', '`cmd_quick`, `start_manager_fork` and `cmd_report` in `scripts/oc_seat.py`; `ForkReports` in `scripts/engine/seats/forks.py`; `READS` in `scripts/oc_fork_packet.py`. The overlap rules: 🚦 PARALLEL PROGRAMS [ap:8TRTVQ]. Launching a quick program: ⚡ QUICK PROGRAM [ap:XUWU84], *For the Manager*; PROGRAM ENGAGEMENT [ap:FWSV8B] §5.'],
             ],
             fine: [
               '- Its call gathers the usual checks as it starts (quota, the health of the hosts, programs already running on the same ground), and the fork reads them before it launches. Its ROUTE line says what it did about any overlap: PROCEED (it launched), PROCEED+NOTE (launched, with one spot named for care), STEERED → a program (a running program already owns the subject, so it passed your request to that program\'s Conductor instead), WAITING for a named event (it launches the program with that event as its gate; if the event is far off, it launches nothing), or ASK DAN (two of your requests contradict; it launched nothing and asks).',
               '- A reported STEERED, ASK DAN or far-off WAITING route ends cleanly, with the outcome first. The Manager tells you what happened in one line. Missing Results and unconfirmed launches still need attention.',
-              '- **What "forklift" means in every view:** a fork that launched a program, by the `launched_by` its Conductor records, never by a title: the running list (`oc.sh view`), `oc.sh doorbells`, and the App\'s *Forklifts* rows and Running strip. The App sees `launched_by` only on Claude Conductors: a program launched onto an OpenCode Conductor leaves its fork a plain fork in the App.',
-              '- The App lists a fork under *Quick workers and helpers*, and under *Forklifts* once it has launched; there are no *Forks* rows of their own.',
             ],
           },
           {
@@ -418,8 +415,8 @@ window.opcHelpContent = {
               ['The prompt goes in', 'No socket. The fork passes your question, in your words where you gave them, to the boom on stdin.'],
               ['The long answer lives', '`🍴 Result · Boom · ‹what›` in the session Dock, with the boom\'s output appended byte for byte (`node.append_note` from the output file); the answer\'s `🧾 Answer` node beneath it when the fork passed `--keep-under`; and the boom\'s own record, for good.'],
               ['What comes back', 'The fork\'s final message, up to 20,000 characters: the page\'s handle first.'],
-              ['The doorbell', 'The fork call\'s own ring, as for any fork. It finishes with `oc.sh seat report --no-human`: a boom-only result, no For the human page, its `Programs:` lines naming each program it asked (`engaged … · asked the boom (run ‹id›, 🧾 [ap:…])`).'],
-              ['Where it is written', 'The fork\'s first message, *Your report* (`manager_fork_prompt` in `scripts/oc_seat.py`, which states the byte-for-byte rule and `--no-human`); PROGRAM ENGAGEMENT [ap:FWSV8B] §3; THE BOOM [ap:2BZ6DY].'],
+              ['The ring', 'The fork call\'s completion ring, as for any fork. It finishes with `oc.sh seat report --no-human`: a boom-only result, no For the human page, its `Programs:` lines naming each program it asked (`engaged … · asked the boom (run ‹id›, 🧾 [ap:…])`).'],
+              ['Where it is written', '`cmd_report` in `scripts/oc_seat.py`; `scripts/engine/seats/forks.py`; PROGRAM ENGAGEMENT [ap:FWSV8B] §3; THE BOOM [ap:2BZ6DY].'],
             ],
             fine: [
               '- The byte-for-byte copy is the fork\'s instruction, in its first message; the script checks the report\'s shape, not the copy.',
@@ -427,7 +424,7 @@ window.opcHelpContent = {
               '- With no question to draw on, the Manager simply runs a plain boom itself.',
             ],
           },
-          {note: '**The forklift is the default.** Ask the Manager to run, kick off, launch or start a quick or a full program and it forks, whether or not you say "forklift", and the fork launches it. The Manager prepares and launches one itself only when you ask it to, or when a fork can\'t take it (the call is refused, or a full program comes too late in the Manager\'s window). Any fork may launch a program on its own judgment; the forklift hint only says you asked for one.'},
+          {note: '**Forking is the default for launching a program.** Ask the Manager to run, kick off, launch or start a quick or a full program and it starts a fork, and the fork launches it. The Manager prepares and launches one itself only when you ask it to, or when a fork can\'t take it (the call is refused, or a full program comes too late in the Manager\'s window). Any fork may launch a program on its own judgment.'},
           {group: 'Workers the Manager writes for', sub: 'one agent, one result · not programs', cat: 'worker'},
           {
             id: 'quick-worker', cat: 'worker', name: '⚡ Quick worker', cmd: 'oc.sh seat quick',
@@ -496,7 +493,7 @@ window.opcHelpContent = {
           },
           {group: 'Programs', sub: 'what a fork starts', cat: 'quick-program'},
           {
-            id: 'quick-program', cat: 'quick-program', name: '⚡ Quick program', tag: 'generally started by a fork (a forklift)', cmd: 'oc.sh quick',
+            id: 'quick-program', cat: 'quick-program', name: '⚡ Quick program', tag: 'generally started by a fork', cmd: 'oc.sh quick',
             in: '"Run it as a quick program", or nothing: a fork starts one when the work needs it.',
             lives: 'A job note, a [[Conductor]] that owns it, and one worker at a time, in a program root of its own that keeps every record.',
             back: 'The Conductor\'s closing message: the outcome and the newest Result\'s handle. The [[📇 Card]] keeps the result.',
@@ -504,26 +501,26 @@ window.opcHelpContent = {
               {title: 'What it is', lines: [
                 'The shape of programs is beyond this Help. But in the simplest case, a [[quick program]] is a Conductor with one worker: one bounded job, light records, and a Conductor that owns what happens next.',
               ]},
-              {title: 'Why it is here: the fork\'s doorbell', lines: [
-                'A fork that launches one quick program, started with `--doorbell program`, waits on that program\'s one Conductor and rings at its first stop. So the Manager is woken by the program\'s result, not by its launch.',
-                '**The caveat.** A quick program can continue itself: a further worker on the same job (a [[continuation|continuation leg]]), or [[promotion]] to a full program. The bell waits through further legs, because they run inside the same Conductor conversation. But a Conductor that hands over to a successor, when its context is full or after a promotion, stops while the program goes on. So the bell can ring before the work is done. That is part of the nature of a program.',
+              {title: 'Why it is here: how it reports back', lines: [
+                'A fork that launches one quick program records `ring_mode` (`now` or `at_end`) in its report and prints the program\'s root and Conductor message id `M-‹n›`. Arm `oc.sh ring --on M-‹n›` on the Conductor\'s input to wake when that Conductor stops.',
+                '**The caveat.** A quick program can continue itself: a further worker on the same job (a [[continuation|continuation leg]]), or [[promotion]] to a full program. A Conductor that hands over to a successor, when its context is full or after a promotion, stops while the program goes on, so a ring on that Conductor can fire before the work is done. That is part of the nature of a program.',
               ]},
             ],
             run: [
               '# usually run for you by a fork, after its launch reads; the Manager can run it too, in the background',
               '# the words go in files, never in the command\'s quotes: A holds Dan\'s words, P the Purpose',
               'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route fresh|scouted|fork --row CODE --authority-file A --purpose-file P',
-              '# the doorbell is a wait on the Conductor, not on the worker',
-              'oc.sh seat wait ‹Conductor id› --max 3000',
+              '# to wake when the Conductor stops, arm a ring on its first input message M-<n>:',
+              'oc.sh ring --on M-‹n›',
             ],
             fields: [
               ['The prompt goes in', 'A file (`--job FILE`). The script creates the program\'s root, its 📇 Card and the job Anchor Point `⚡ QUICK · ‹title›`, whose note is the job file word for word: it is the contract, the first worker\'s prompt and the place of its result. Then, on the fresh and fork routes, it starts the first worker, and last the Conductor.'],
               ['The long answer lives', 'Under the program\'s root, for good. The first worker writes `## Result` into the job itself; each later leg writes into a new socket beside it. The Conductor keeps the newest one named in the program\'s state record ([[quick_state|`quick_state`]]) and writes the Card\'s Result.'],
-              ['What comes back', 'The Conductor\'s closing message: one line with the outcome and the newest Result\'s handle. The wait adds `📌 result [ap:…] · quick_state ‹state› · program [ap:ROOT]`.'],
-              ['The doorbell', 'A wait on the Conductor: yours (`oc.sh seat wait ‹Conductor id›`), or the fork\'s `--doorbell program`. It rings when the Conductor\'s conversation stops: no turn running and no background task of its own.'],
+              ['What comes back', 'The Conductor\'s closing message: one line with the outcome and the newest Result\'s handle.'],
+              ['The ring', 'A ring on the Conductor\'s input (`oc.sh ring --on M-‹n›`), waking when that message is covered, gone, closed or returned; the engine also watches the program\'s Conductor.'],
               ['The routes', 'Who writes the first worker\'s prompt is the whole difference. `fresh`: a new worker reads the job and chooses its own reading. `scouted`: the Conductor scouts first, adds its findings to the job, then starts the worker. `fork`: the worker is a fork of the Manager\'s conversation (OpenCode Managers only, with `--fork-from ses_…`).'],
               ['Your next request', 'To a program you name, it is a follow-up: a new leg of the same program, even when it is done. To a program a fork chose for you, it is an offer, which its Conductor may decline. {{jobs/fork-programs|Follow-up or offer}}'],
-              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]. Code: `scripts/oc_quick.py`; the bell\'s result line is `quick_result` in `scripts/oc_seat.py`.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]. Code: `scripts/oc_quick.py`, `scripts/oc_ring.py`.'],
             ],
             fine: [
               '- One primary worker at a time. When a worker stops with more to do, the Conductor starts the next leg on a new socket, as many legs as the work needs.',
@@ -610,7 +607,7 @@ window.opcHelpContent = {
         sub: 'a report, and every program it touched',
         lead: [
           '**A fork brings back a short report and a For the human page.** The report\'s `Programs:` lines name every program it engaged, resumed, created or was declined by, or say `none`. The Manager puts each of those programs in its table of program phrases at once, so you never have to remember a quick program a fork started: name it the way the report did, and the Manager knows which one you mean.',
-          '**What wakes the Manager is the fork\'s bell:** the call itself, ringing once when the fork is done, or, when it launched one quick program, when that program stops. The Manager reads the report and tells you what came of it. A job\'s last message is a summary of its page: the report itself is the record.',
+          '**What wakes the Manager is the fork\'s ring:** the `covered:M-‹n›` ring recorded when the fork starts (or `oc.sh ring --on M-‹n›`). The Manager reads the report and tells you what came of it. A job\'s last message is a summary of its page: the report itself is the record.',
         ],
         cards: [
           {cat: 'forklift', title: '📋 The report', lines: [
@@ -619,8 +616,8 @@ window.opcHelpContent = {
           {cat: 'quick-program', title: '🗂️ Every program, by name', lines: [
             'One `Programs:` line for each program the fork touched, with its handle and the phrase you will know it by. A report without them is refused before anything is written.',
           ]},
-          {cat: '', title: '🔔 The bell', lines: [
-            'One bell for every fork. It rings once: when the fork is done, or when the quick program it launched stops. Still running at its limit, it prints the line that re-arms it.',
+          {cat: '', title: '🔔 The ring', lines: [
+            'One completion ring for every fork, registered on its first input `M-‹n›` (and re-armable with `oc.sh ring --on M-‹n›`).',
           ]},
         ],
         items: [
@@ -628,18 +625,18 @@ window.opcHelpContent = {
           {
             id: 'fork-report', cat: 'forklift', name: '📋 The report', cmd: 'oc.sh seat report',
             in: 'Nothing: the fork writes it when it is done.',
-            lives: 'The fork saves its report and its For the human page together, onto the result page the call made for it.',
+            lives: 'The fork commits its structured report and mirrors its Markdown summary and For the human page onto its result page.',
             back: 'Its final message: the page\'s handle, then the report. The Manager reads the page and tells you.',
             brief: [
               {title: 'What it holds, in order', lines: [
                 '- the result page\'s handle;',
                 '- `ROUTE: …` and one sentence comparing it with what else is running;',
-                '- `Worker: ‹fork id› · fork of Manager-Session-NNN (…)` (`forklift of` when the call carried the hint): the id the Manager uses to ask it again;',
+                '- the fork\'s session id (`seats_fork_reports.fork_session`, readable via `oc.sh room fork get ‹fork id›`), the id the Manager uses to ask it again;',
                 '- a Purpose paragraph for each program it launched;',
                 '- the `Programs:` lines;',
                 '- a line `For the human →`, linking the page for you;',
                 '- the rest: what it did and why, the answer in the words of whoever gave it, **Records** (every handle and run id it made or used) and **Owed** (each program\'s question to you, your decisions, work it could start and did not);',
-                '- a `RING:` line, last, when its launch doctrine asks for one.',
+                '- a `RING:` line, last, when `ring_mode` (`now` or `at_end`) is set.',
               ]},
               {title: 'The For the human page', lines: [
                 'Short, and it stands alone: what the fork did or found, each program it created by its phrase, and anything you must decide. The Manager quotes it and links it to you. `oc.sh human "[ap:RESULT]"` prints it again whenever you want it.',
@@ -653,15 +650,14 @@ window.opcHelpContent = {
             ],
             fields: [
               ['The prompt goes in', 'Nothing: it is the fork\'s own last step.'],
-              ['The long answer lives', 'On the result page: the command appends the report below the page\'s first line, creates its one `🗣️ For the human` child (tagged `prog-human`) with a `Full record →` link back, and fills that child\'s handle into the report\'s `For the human →` line.'],
-              ['What comes back', 'Exactly the command\'s output, as the fork\'s final message, under 20,000 characters: the page\'s handle first, then the report from `ROUTE:` on. The bell prints it.'],
-              ['Refused', 'A report that does not start with `ROUTE:`; without `--no-human`, one with no human page or not exactly one `For the human →` line; and one with no `Programs:` line followed by a `- ` line: "the fix is one line under `Programs:`: `- none · ‹why›`. Nothing was written."'],
-              ['The retitle', 'When a program the fork launched has a Conductor (by the `launched_by` it records, from the `Worker:` line\'s id), the page is renamed `🚜 Forklift · ‹title›`, its handle and tags kept. It comes last, and a failure is one ⚠️ line, never a failed report.'],
-              ['Where it is written', 'The fork\'s first message, *Your report* (`manager_fork_prompt`); the command: `cmd_report` and `PROGRAMS_BLOCK` in `scripts/oc_seat.py`. PROGRAM ENGAGEMENT [ap:FWSV8B] §7. The Manager\'s side: *What comes back* in `NATIVE_RUNTIME`, `scripts/claude_headless/manager.py`.'],
+              ['The long answer lives', 'In `seats_fork_reports` and on the result page: the command commits the structured report, creates its one `🗣️ For the human` child (tagged `prog-human`) with a `Full record →` link back, and appends the rendered Markdown summary below the stub line.'],
+              ['What comes back', 'A confirmation naming the receipt page, human child and mirrored bytes; the Manager reads the result page and committed report (`oc.sh room fork get ‹fork id›`).'],
+              ['Refused', 'An invalid route or report payload, a mismatched `--fork-session`, or without `--no-human` a missing or empty `--human-file` writes nothing. For a report that touched no program, record `- none · ‹why›` under `Programs:` ("the fix is one line under `Programs:`: `- none · ‹why›`. Nothing was written.").'],
+              ['Where it is written', 'The command: `cmd_report` in `scripts/oc_seat.py`; structured store and renderer: `ForkReports.record` and `render_report_markdown` in `scripts/engine/seats/forks.py`. PROGRAM ENGAGEMENT [ap:FWSV8B] §7. The Manager\'s side: `agents/prompts/manager.md` and `agents/prompts/overlays/claude_manager_runtime.md`.'],
             ],
             fine: [
               '- The result page starts with one stub line naming the fork (`Created by …`). Only that line, after the fork has ended, means it stopped before reporting.',
-              '- A fork whose room was too short for the job says so here: what it left out, the fresh worker it handed the job to (with that worker\'s wait line), or that it gave the job back to the Manager. {{jobs/fork|First, your room}}',
+              '- A fork whose room was too short for the job says so here: what it left out, the fresh worker it handed the job to (with that worker\'s id and message id), or that it gave the job back to the Manager. {{jobs/fork|First, your room}}',
               '- `--no-human` is a boom-only result: no human page, the boom\'s output on the page above the report.',
             ],
           },
@@ -685,51 +681,52 @@ window.opcHelpContent = {
               '- none · ‹why no program was needed›',
             ],
             fields: [
-              ['The prompt goes in', 'Nothing: the fork writes it, below the Purpose paragraphs and above `For the human →`.'],
-              ['The long answer lives', 'In the report, and in the Manager\'s table of program phrases (`🏷️ Program phrases in use · Manager-Session-NNN`), which its Residue points at.'],
+              ['The prompt goes in', 'Nothing: the fork records it in `oc.sh seat report`.'],
+              ['The long answer lives', 'In `seats_fork_programs`, on the result page, and in the Manager\'s table of program phrases (`🏷️ Program phrases in use · Manager-Session-NNN`), which its Residue points at.'],
               ['What comes back', 'One line a program. A fork asked again ends its reply with its own `Programs:` lines too.'],
               ['The phrase', 'A program you named keeps the phrase you have been using. A program the fork created gets a descriptive name of 4 to 20 words: the Manager uses it with you.'],
-              ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B] §7; the fork\'s first message, *Your report*; the refusal: `PROGRAMS_BLOCK` and `cmd_report` in `scripts/oc_seat.py`. The Manager\'s side: *What comes back* in `NATIVE_RUNTIME` (`scripts/claude_headless/manager.py`): "Add every program on its `Programs:` lines to your phrase table at once."'],
+              ['Where it is written', 'PROGRAM ENGAGEMENT [ap:FWSV8B] §7; `cmd_report` in `scripts/oc_seat.py` and `ForkReports` in `scripts/engine/seats/forks.py`. The Manager\'s side: `agents/prompts/overlays/claude_manager_runtime.md` ("add every engaged, resumed, created or declined program to your phrase table at once").'],
             ],
             fine: [
               '- A line is the record of what happened, not a plan: a program offered and declined is a `declined` line, with what the fork did instead.',
               '- A fork whose room was too short, and which touched no program, writes `- none · ‹why›`.',
             ],
           },
-          {group: 'The bell', sub: 'one bell for every fork', cat: 'forklift'},
+          {group: 'The ring', sub: 'one completion ring for every fork', cat: 'forklift'},
           {
-            id: 'fork-bell', cat: 'forklift', name: '🔔 The bell', tag: 'the call itself, ringing once', cmd: 'oc.sh seat wait --fork ‹id› --max 3000',
-            in: 'Nothing: the Manager runs the call in its background, and that is the bell.',
-            lives: 'The call watches the fork. It rings once: when the fork is done, or, for one quick program it launched, as the report\'s `RING:` line or `--doorbell` says.',
-            back: 'The fork\'s final message, and a `🚀 launched:` line for each program it launched.',
+            id: 'fork-bell', cat: 'forklift', name: '🔔 The ring', tag: 'covered:M-<n> ring via Mail', cmd: 'oc.sh ring --on M-‹n›',
+            in: 'Nothing: `oc.sh seat quick --fork-self` prints `‹fork id› M-‹n›` and registers the ring automatically.',
+            lives: 'The engine watches `M-‹n›` and delivers a wake when the fork finishes, closes, goes gone or returns. For a launched quick program, the fork\'s report records `RING: NOW` or `RING: AT END`.',
+            back: 'A ring into the Manager\'s conversation (`role:primary` for the primary Manager); the Manager reads the fork\'s result page and committed report.',
             brief: [
-              {title: 'When it rings', lines: [
-                '- **The fork launched nothing** (whatever its ROUTE): when it ends, with its final message.',
-                '- **One full program:** at its launch, when the fork ends.',
-                '- **One quick program:** by `--doorbell`. The default, `auto`, follows the report\'s last line: `RING: NOW · why` rings when the fork ends; `RING: AT END · why` waits for the program to stop, then rings with the fork\'s report first and the Conductor\'s closing message after it. `launch` rings now; `program` waits for the program\'s stop.',
-                '- **Two or more programs:** once, when the fork ends, with every launch line.',
+              {title: 'When it wakes', lines: [
+                '- **When the fork ends** (whatever its ROUTE): the `covered:M-‹n›` ring wakes the Manager (`role:primary` when started by the primary Manager).',
+                '- **One full program:** when the fork ends with its launch report; the engine watches the new program separately.',
+                '- **One quick program:** the fork\'s report records `RING: NOW · why` or `RING: AT END · why` (`--ring-mode now|at_end` on `oc.sh seat report`), and the Manager can arm `oc.sh ring --on M-‹n›` on any Conductor input it wants to wait on.',
+                '- **Two or more programs:** once, when the fork ends, with every program named on its `Programs:` lines.',
               ]},
-              {title: 'What its outcome means', lines: [
-                'Ended with its own report: exit 0. A reported STEERED, WAITING or ASK DAN route ends cleanly too, with the outcome first. No report: needs attention (exit 4). Still running at its limit: it prints the line that re-arms it (exit 2; 0 for a Manager). Handed over to a newer Manager: 9.',
+              {title: 'Checking status', lines: [
+                'Inspect open forks and committed reports through `oc.sh room`: `oc.sh seat list --role manager_fork`, `oc.sh seat info ‹fork id›`, `oc.sh room fork get ‹fork id›`, and `oc.sh room fork list`.',
               ]},
             ],
             run: [
-              '# the call itself is the bell; past its 3,000 s it prints the re-arm:',
-              'oc.sh seat wait --fork ‹fork id› --max 3000',
-              '# with the doorbell choice kept, when one was asked:',
-              'oc.sh seat wait --fork ‹fork id› --doorbell program --max 3000',
+              '# oc.sh seat quick --fork-self prints ‹fork id› M-‹n› and registers a covered:M-‹n› ring;',
+              '# to arm an explicit wake on that message (or on a launched Conductor\'s input):',
+              'oc.sh ring --on M-‹n›',
+              '# to inspect open forks or read a committed fork report:',
+              'oc.sh seat list --role manager_fork',
+              'oc.sh room fork get ‹fork id›',
             ],
             fields: [
-              ['The prompt goes in', 'Nothing. `--doorbell none|auto|launch|program` on the call picks when it rings; `none` returns as soon as the fork has started.'],
-              ['The long answer lives', 'On the fork\'s result page. The bell carries the final message, not the page.'],
-              ['What comes back', 'The fork\'s final message, up to 20,000 characters, then a `🚀 launched: ‹Conductor id› · ‹root› · quick|full` line for each launch; with `RING: AT END` or `--doorbell program`, the Conductor\'s closing message after it.'],
-              ['While the inbox covers', 'A fork that waits for its quick program\'s end claims that stop from the [[inbox agent]] and brings it with its report. The stop counts as delivered only once its text is in the Manager\'s conversation; otherwise the inbox\'s batch carries it. Without a covering inbox, `auto` rings when the fork ends. {{doorbells|Doorbells}}'],
-              ['Where it is written', '`fork_wait` in `scripts/oc_seat.py` (`forklift_wait` is the older name); the bell table of the contract [ap:NO3P6I] §2.7; the Manager\'s side: *The call is the doorbell* in `NATIVE_RUNTIME`, `scripts/claude_headless/manager.py`.'],
+              ['The prompt goes in', 'Nothing. Pass `--on M-‹n›` to `oc.sh ring` when arming an explicit wake, then end your turn with your covering stop.'],
+              ['The long answer lives', 'On the fork\'s `🍴 Result` page and in `seats_fork_reports` (`oc.sh room fork get ‹fork id›`).'],
+              ['What comes back', 'The completion wake naming the finished session and message `M-‹n›`; read the result page and committed report for the full account and `Programs:` lines.'],
+              ['While the inbox covers', 'A fork\'s own `covered:M-‹n›` ring wakes the Manager directly (`role:primary` for the primary Manager); programs\' own stops flow through the engine\'s delivery table and inbox batch. {{doorbells|Doorbells}}'],
+              ['Where it is written', '`dispatch_two_tx` and `_start_self_fork` in `scripts/oc_seat.py`; `scripts/oc_ring.py`; `ForkReports` in `scripts/engine/seats/forks.py`; `agents/prompts/overlays/claude_manager_runtime.md`.'],
             ],
             fine: [
-              '- `--forklift ‹id›` is the older spelling of the re-arm. Once the bell has moved to a Conductor, the re-arm is a plain wait on that Conductor.',
-              '- A Conductor the fork created that never started, with none that did, is needs attention (exit 4).',
-              '- `oc.sh doorbells` lists every fork still at work with its re-arm line.',
+              '- `oc.sh seat info ‹fork id›` reads the fork\'s Room session record; `oc.sh room fork list` lists committed fork reports.',
+              '- If a fork ends without committing a report, its result page holds only its stub line and `oc.sh peek --sid ‹fork id›` shows its history.',
             ],
           },
         ],
@@ -864,7 +861,7 @@ window.opcHelpContent = {
             back: 'The whole answer: every message of the agent\'s turn, the last marked final. A word-for-word [[💬 Q&A]] is filed too.',
             brief: [
               {title: 'What it is for', lines: [
-                'A question to an agent that already holds the context: usually one that has finished its job (a quick worker, a fork, a forklift), or a program\'s Conductor. It changes nothing in the agent\'s job.',
+                'A question to an agent that already holds the context: usually one that has finished its job (a quick worker or a fork), or a program\'s Conductor. It changes nothing in the agent\'s job.',
               ]},
               {title: 'Queued through Mail, never into a running turn', lines: [
                 '`ask` always writes one keyed queued Mail row (`delivery=\'queue\'` on every engine) rather than polling for an idle turn or refusing a busy agent. If the target is in the middle of a turn, Mail delivers the question cleanly once that turn closes.',
@@ -882,7 +879,7 @@ window.opcHelpContent = {
               '# every ask queues through Mail (delivery=queue); omit --wait to return after sending, or re-attach with --wait-on M-<n>',
             ],
             fields: [
-              ['Who can be asked', 'Any agent that is not a Manager and still has its conversation, once its turn has ended: a quick worker, helper, fork or forklift, finished ones included; a program worker; a Conductor (`"[ap:PROG]"` means the program\'s current Conductor). A socket\'s handle means the newest session on that socket.'],
+              ['Who can be asked', 'Any agent that is not a Manager and still has its conversation, once its turn has ended: a quick worker, helper or fork, finished ones included; a program worker; a Conductor (`"[ap:PROG]"` means the program\'s current Conductor). A socket\'s handle means the newest session on that socket.'],
               ['Who can ask', 'Anyone. The question is labelled with who really asks, from the asker\'s own session, never from a flag: a Manager\'s reads `Dan\'s question (relayed by Manager-Session-NNN).`; anyone else\'s reads `Question from ‹who› (not Dan).`'],
               ['The prompt goes in', 'The question, on stdin (a quoted heredoc) or with `--file F`. The script puts its fixed words in front: a question only; answer it here, in chat, in a few sentences or more if the question needs them, not in an Anchor Point; it changes nothing in your job.'],
               ['The long answer lives', 'In the call\'s output, whole. The script also creates a `💬 Q&A · ‹first words›` Anchor Point the moment the question is sent, and fills it in with the answer, word for word. Its last output line names it.'],
@@ -1293,18 +1290,18 @@ window.opcHelpContent = {
               'oc.sh steer "[ap:PROG]" --file steer.md --rules',
               '# to one worker inside a program: add its id',
               'oc.sh steer "[ap:PROG]" --sid ‹id› --file steer.md --rules',
-              '# to a quick worker, a fork or a forklift: its own socket or result Anchor Point, and its id',
+              '# to a quick worker or a fork: its own socket or result Anchor Point, and its id',
               'oc.sh steer "[ap:RESULT]" --sid ‹id› --socket "[ap:RESULT]" --rules --record --file steer.md',
             ],
             fields: [
               ['The prompt goes in', 'The message: `--file F`, or `--file -` for stdin. No socket. One of two flags says what it is: `--rules` for a ruling, `--asks` for anything else (a question, a piece of news). Beside a ruling of yours, `--adds-file F` carries the Manager\'s own reading of it, sent below your words under its own label; it goes with `--rules` alone, never with `--under` or `--asks`. A ruling of yours that quotes nothing is sent as written, with a warning.'],
-              ['The long answer lives', 'Nowhere: a steer collects no answer. Into a program, your words and the Manager\'s steers are kept as a `📨 Steer · …` Anchor Point even without `--record`: in the program\'s [[📁 Working notes]], or under a worker\'s socket. That includes a primary or sub-session Manager\'s own words, delegated rulings, its reading below your words, and its fork or forklift relays. Other senders still use `--record`. The report writer\'s list of your words remains yours alone.'],
+              ['The long answer lives', 'Nowhere: a steer collects no answer. Into a program, your words and the Manager\'s steers are kept as a `📨 Steer · …` Anchor Point even without `--record`: in the program\'s [[📁 Working notes]], or under a worker\'s socket. That includes a primary or sub-session Manager\'s own words, delegated rulings, its reading below your words, and its fork relays. Other senders still use `--record`. The report writer\'s list of your words remains yours alone.'],
               ['What comes back', 'The delivery confirmation: one status line. ✅ `delivered`: the message is in the agent\'s conversation. ✅ `pending`, or ⏳ `queued`: it is held for the agent\'s next step. ✅ `acknowledged`: a Claude agent echoed it and is reading it now. Every one of them means the steer worked; none is an answer.'],
               ['The doorbell', 'Nothing. A reply, if there is one, arrives later as a steer into the sender\'s own conversation.'],
               ['Where it is written', 'THE SIDE CHANNEL [ap:RIXJ62], *The labels*. Code: `scripts/oc_steer.py` (`compose`, `voice`). In the Conductors tab: {{cd-reach/cd-r-steer|A steer}}.'],
             ],
             fine: [
-              '- A steer wakes an idle Conductor or Manager. An idle worker, fork or forklift is refused unless `--force`: nobody is waiting on it. A busy agent reads the steer at its next step.',
+              '- A steer wakes an idle Conductor or Manager. An idle worker or fork is refused unless `--force`: nobody is waiting on it. A busy agent reads the steer at its next step.',
               '- `--queue` holds the message until the agent\'s current turn has ended, then sends it.',
               '- A steer arms no doorbell: to know when the agent stops, start a wait on it.',
               '- Exit 0 delivered, pending or queued · 1 refused, not sent or not confirmed (also: delivered, but `--record` failed) · 2 and 5 only with `--queue`: nothing was sent.',
@@ -1357,8 +1354,8 @@ window.opcHelpContent = {
             '# the Manager, in its background, and back with you at once:',
             "oc.sh seat quick --fork-self --row CODE --title 'Paging status and the archive timer'",
             '🍴 Result · Paging status and the archive timer  [ap:R7K2QF]',
-            '# the fork: its room first, then its routing reads, then one look at each program',
-            'oc.sh seat fork-reads --group routing',
+            '# the fork: its room first, then running programs, then one look at each program',
+            'oc.sh view --running --records',
             'oc.sh engage "[ap:PAGING]" "[ap:ARCHIVE]"',
             '# paging, which you named: its Conductor is idle, so the fork asks it; the Q&A is filed in that program',
             'oc.sh ask "[ap:PAGING]" --wait --max 540',
@@ -1366,13 +1363,13 @@ window.opcHelpContent = {
             'oc.sh ask "[ap:ARCHIVE]" --wait --max 540',
             'Offer from fork cc-… (Manager-Session-NNN): Dan did not name your program; I chose it for his request below. Reply TAKE and I record it as your follow-up, or DECLINE: ‹your reason›.',
             '# its Conductor answers:  DECLINE: this program only cuts records; the timer is not its work',
-            '# so the request stays the fork\'s: it reads its launch group, then starts a quick program for the timer',
-            'oc.sh seat fork-reads --group launch',
+            '# so the request stays the fork\'s: it checks posture, then starts a quick program for the timer',
+            'oc.sh posture',
             '# A holds Dan\'s words, P the Purpose: words go in files, never in the command\'s quotes',
             'oc.sh quick --parent "‹session Dock›" --title "Archive timer missed run fix" --job FILE --route fresh --row CODE --authority-file A --purpose-file P',
             '# last, its report and its For the human page, together',
             'oc.sh seat report --receipt "[ap:R7K2QF]" --title "Paging status and the archive timer" --human-file ‹human file› --report-file ‹report file›',
-            '# the bell rings; the Manager reads the page, adds the three programs to its list, and tells you',
+            '# the completion ring wakes the Manager; it reads the page, adds the three programs to its list, and tells you',
           ]},
           {group: 'The report\'s head', sub: 'as the Manager reads it', cat: 'forklift'},
           {code: [
@@ -1399,7 +1396,7 @@ window.opcHelpContent = {
             '# or the boom: the same words within the hour come back as stored; later, brought up to date',
             'oc.sh view "[ap:PAGING]" -v --no-modal --hint-file - --wait 3000',
           ]},
-          {note: '**Where it is written:** PROGRAM ENGAGEMENT [ap:FWSV8B] (§2 the look, §3 to know, §5 the offer, §7 the report); the fork\'s first message (`manager_fork_prompt` in `scripts/oc_seat.py`); ⚡ QUICK PROGRAM [ap:XUWU84], *For the Manager*.'},
+          {note: '**Where it is written:** PROGRAM ENGAGEMENT [ap:FWSV8B] (§2 the look, §3 to know, §5 the offer, §7 the report); `start_manager_fork` and `cmd_report` in `scripts/oc_seat.py`; `scripts/engine/seats/forks.py`; ⚡ QUICK PROGRAM [ap:XUWU84], *For the Manager*.'},
         ],
       },
       {
@@ -1615,7 +1612,7 @@ window.opcHelpContent = {
             columns: ['The wait', 'Rings when', 'Carries'],
             rows: [
               ['`oc.sh seat wait ‹id›`: on a quick worker, a quick program\'s Conductor or a program worker', 'that session stops', 'the end of its final message'],
-              ['A fork call, in the background: any fork, a forklift or a fork boom', 'once: when the fork ends; for one full program, at its launch; for one quick program it launched, when that program stops if its `RING: AT END` line or `--doorbell program` says so', 'its final message, the result page\'s handle first, with a `🚀 launched:` line for each launch; waiting on a quick program, that Conductor\'s closing message after it'],
+              ['A fork call (`oc.sh seat quick --fork-self`, any fork or fork boom)', 'when the fork\'s first input `M-‹n›` is covered, gone, closed or returned (via its recorded `covered:M-‹n›` ring, or `oc.sh ring --on M-‹n›`)', 'the completion wake naming the fork session and `M-‹n›`; read its `🍴 Result` page and `oc.sh room fork get ‹fork id›`'],
               ['A `manager-quick` subagent', 'it finishes: the notice is built in', 'its final reply'],
               ['`oc.sh ask`, `oc.sh view … --wait`, `oc.sh view --find`', 'the call ends', 'the whole answer'],
               ['A steer', 'never: it has no doorbell', 'nothing; a reply is a steer back'],
@@ -1625,15 +1622,12 @@ window.opcHelpContent = {
             '**A ring gives the outcome, not a verdict on the job.** Still running needs a re-arm; handed over belongs to the newer Manager; stopped means read the job\'s Anchor Point.',
             '**Where you see it.** The text lands in the Manager\'s conversation as the result of a background task. The Manager App shows that a doorbell woke the Manager (a 🔔 on that round), not the text itself: the Manager reads the result and tells you.',
             '**A session of its own never rings by itself.** A quick worker, a program worker and a Conductor send no notice when they stop. Only a wait someone started brings the news.',
-            '**The engine\'s [[keeper]] watches every program the Manager starts.** Every Conductor start (`oc.sh quick`, `oc.sh launch`, a fork\'s, a self-resume) registers the program with it, whether or not the [[inbox agent]] covers, and prints `📥 The engine watches [ap:PROG] …` in place of the 🛎️ line. The Manager does not arm a separate wait: a stop that changed the program\'s state reaches the primary at once or in the inbox\'s batch, as the delivery table says. While the keeper is down, the start says so and the Manager arms its own wait too. A fork\'s own `--fork-self` call remains its doorbell. A fork waiting for its quick program\'s end (`RING: AT END` or `--doorbell program`) can claim that stop and bring it with its own report. The stop counts as delivered only once the stop\'s own text is in the Manager\'s conversation (on Claude Code, once the Manager has read the call\'s output; its notice only points to it). If the call ends before the program stops, or if its report never reaches the Manager, the inbox\'s batch carries the stop. {{ib-reaches/ib-r-finish|A program finishing}}',
+            '**The engine\'s [[keeper]] watches every program the Manager starts.** Every Conductor start (`oc.sh quick`, `oc.sh launch`, a fork\'s, a self-resume) registers the program with it, whether or not the [[inbox agent]] covers, and prints `📥 The engine watches [ap:PROG] …` in place of the 🛎️ line. The Manager does not arm a separate wait: a stop that changed the program\'s state reaches the primary at once or in the inbox\'s batch, as the delivery table says. While the keeper is down, the start says so and the Manager arms its own wait too. A fork\'s own `--fork-self` call registers a `covered:M-‹n›` ring to the Manager (`role:primary` for the primary Manager), while each launched program\'s own stops flow through the engine and inbox delivery table. {{ib-reaches/ib-r-finish|A program finishing}}',
           ]},
           {group: 'Fine print'},
           {text: [
-            '- `oc.sh seat wait ‹id›` prints the last 1,500 characters of the final message; 20,000 when it is a Manager that waits; `--tail N` sets it. A fork call prints up to 20,000.',
-            '- `oc.sh seat wait --socket "[ap:JOB]"` waits on whatever runs on that socket. For a Claude `manager-quick` child, which has no id, it reads the socket every 90 s until a `## Result` or `## PARTIAL` holds still, then prints the last 1,500 characters of that section.',
-            '- Manager notifications end cleanly for stopped, still running or handed over: read the first outcome, re-arm only still running and stop on handover. Other callers and internal waits retain 2 running and 9 handed over. Refused launches, missing Results and real errors stay non-zero; genuine needs attention stays 4 and unknown stays 5, never done.',
-            '- A wait that runs out prints one 🛎️ line with the exact command that re-arms it; a fork\'s is `oc.sh seat wait --fork ‹id› --max 3000`. {{back/fork-bell|The bell}}',
-            '- `oc.sh doorbells` lists the waits that are running, and every fork, forklift and quick worker still at work, each with its re-arm line; under a heading of its own, the engine\'s keeper (live or down) and the programs it watches.',
+            '- `oc.sh ring --on M-‹n›` (or `--at ‹TIME›`) is the wake for any worker, fork, Conductor or timer; end your turn after arming it. {{back/fork-bell|The ring}}',
+            '- `oc.sh room` (`oc.sh seat list`, `oc.sh room fork list`, `oc.sh engine status`) shows open sessions, forks, committed reports and the engine\'s keeper status.',
           ]},
         ],
       },
@@ -1648,17 +1642,17 @@ window.opcHelpContent = {
         items: [
           {list: [
             ['Asking an agent that is in the middle of its work', '`oc.sh ask` always queues the question through Mail (`delivery=queue` on every engine), so the target finishes its turn in progress and picks up the ask cleanly between turns. Pass `--wait --max 540` to observe Room until the answer lands, or re-attach later with `oc.sh ask --wait-on M-‹n›` without resending. To tell a working agent something immediately instead, steer it.'],
-            ['A fork still at work', 'While a fork prepares, usually for a few minutes, a change of mind goes to the fork itself, as a steer. Once it has launched, steer the program\'s Conductor instead; `oc.sh doorbells` lists a fork that is still at work. A steer brings nothing back by itself: the fork\'s report still comes at the end, with its bell.'],
-            ['A fork that stopped to ask you', 'Its report ends with the question, and the call rings cleanly with ASK DAN. Your answer goes back as a plain message into the fork\'s own conversation (`oc.sh claude follow-up cc-… --prompt-file F --no-wait`: not the Follow-up of the Jobs section, which sends a fixed text); then its doorbell is re-armed with `oc.sh seat wait --fork ‹id› --max 3000`.'],
+            ['A fork still at work', 'While a fork prepares, usually for a few minutes, a change of mind goes to the fork itself, as a steer. Once it has launched, steer the program\'s Conductor instead; `oc.sh seat list --role manager_fork` lists open forks. A steer brings nothing back by itself: the fork\'s report still comes at the end, with its ring.'],
+            ['A fork that stopped to ask you', 'Its report ends with the question (`ROUTE: ASK_DAN`). Your answer goes back as a plain message into the fork\'s own conversation (`oc.sh claude follow-up ‹id› --prompt-file F`: not the Follow-up of the Jobs section, which sends a fixed text), and you arm `oc.sh ring --on M-‹n›` on the new message if you want a wake when it finishes.'],
             ['A program the fork chose said no', 'Its Conductor declined the offer, with a reason, or did not answer within the wait. Your request stays the fork\'s: it starts a new quick program, tries another program that fits, or brings it back to the Manager with what it tried. The report says so on a `declined` line.'],
-            ['A fork that stopped before reporting', 'Its result page holds only its first line, `Created by …`, after the fork has ended, and its bell says it needs attention (exit 4). Read its history (`oc.sh peek --sid ‹id›`), and start a new fork for what is left.'],
-            ['A doorbell that rings before the program is done', 'A fork\'s `--doorbell program` (or its `RING: AT END`) rings when the quick program\'s Conductor first stops. A Conductor that hands over to a successor, because its context is full or after promoting the job to a full program, stops while the program goes on.'],
+            ['A fork that stopped before reporting', 'Its result page holds only its first line, `Created by …`, after the fork has ended, with no committed report in `oc.sh room fork get ‹id›`. Read its history (`oc.sh peek --sid ‹id›`), and start a new fork for what is left.'],
+            ['A ring that fires before the program is done', 'A ring on a quick program\'s Conductor (`oc.sh ring --on M-‹n›`) fires when that Conductor stops. A Conductor that hands over to a successor, because its context is full or after promoting the job to a full program, stops while the program goes on.'],
             ['"Nothing has changed", on a running quick program', 'Rare. The boom reads a program\'s root note as one record, and a running quick program\'s Conductor rewrites its state there as it works. So a question asked again about a running quick program nearly always finds a change, and is brought up to date rather than shown unchanged.'],
             ['Asking an agent that finished long ago', 'A finished agent can still be asked, until its conversation is [[trimmed]] to History. After that it can be read, not asked. A Claude `manager-quick` subagent can never be asked: it has no id.'],
             ['A very long answer to `ask`', 'Over 40,000 bytes, the output shows the first 4,000 characters and the path of a file that holds all of it. The 💬 Q&A still has the whole answer.'],
             ['Managers can\'t be asked', 'They are steered (`oc.sh steer --manager --asks`), and they answer by steering back.'],
             ['A named-program boom on a long program with no Navigator', 'With no Navigator account to show, the Markdown modal gets every human account the program has: a hundred or more on a long one. `--no-modal` skips the push; `--modal navigator` shows only Navigator accounts.'],
-            ['Forking a Manager that is nearly full', 'Past 65% of the Manager\'s context the fork call refuses, because the fork would start nearly full too (`--allow-high-context` forks anyway). The fallback is a quick worker with the context written into its socket. A fork that does start and finds itself too full chooses for itself: a narrow version of the job, a thorough prompt for a fresh quick worker that takes its role, or, only when it is approaching 70%, the job handed straight back to the Manager. {{jobs/fork|First, your room}}'],
+            ['Forking a Manager that is nearly full', 'Past `fork_context_limit` (65% of the Manager\'s context) the fork call refuses, because the fork would start nearly full too (`--override-context` overrides `fork_context_limit` / `not known`). The fallback is a quick worker with the context written into its socket. A fork that does start and finds itself too full chooses for itself: a narrow version of the job, a thorough prompt for a fresh quick worker that takes its role, or, only when it is approaching 70%, the job handed straight back to the Manager. {{jobs/fork|First, your room}}'],
           ]},
         ],
       },
@@ -1685,26 +1679,26 @@ window.opcHelpContent = {
           {table: {
             columns: ['Command', 'What it does', 'Who runs it'],
             rows: [
-              ["`oc.sh seat quick --fork-self --row CODE --title '…'`", 'Starts a fork: one call, whatever you call it. The call is its bell.', 'The Manager'],
-              ['`oc.sh seat fork-reads --group routing|launch|all`', 'Waits for the fork\'s saved reads and lists them; exit 2 names what is missing.', 'A fork'],
+              ["`oc.sh seat quick --fork-self --row CODE --title '…'`", 'Starts a fork: one call, prints `‹fork id› M-‹n›` and registers a completion ring.', 'The Manager'],
+              ['`oc.sh ring --on M-‹n›`', 'Arms a completion wake on a fork, worker or Conductor message (`--at ‹TIME›` for a timer).', 'The Manager; any agent'],
               ['`oc.sh engage "[ap:PROG]" …`', 'One look at each program, with every move open now.', 'A fork; the Manager'],
-              ['`oc.sh seat report --receipt "[ap:R]" …`', 'Saves a fork\'s report and its For the human page; refuses a report without `Programs:` lines.', 'A fork'],
-              ['`oc.sh seat wait --fork ‹id› --max 3000`', 'Re-arms a fork\'s bell.', 'The Manager'],
+              ['`oc.sh seat report --receipt "[ap:R]" …`', 'Commits a fork\'s structured report and mirrors its summary and For the human page.', 'A fork'],
+              ['`oc.sh room fork get ‹id›` · `list`', 'Reads committed fork reports and their `Programs:` rows from Room.', 'The Manager; anyone'],
               ['`oc.sh ask ‹id› | "[ap:PROG]" --wait --max 540`', 'A question to one agent (queued through Mail); an offer; the same fork again.', 'Anyone (a Manager is never asked: it is steered)'],
               ['`oc.sh view …`', 'The boom: a look, a question, `--asked`, `--answer RUN`, `--find`, a program or a fork\'s page.', 'The Manager, a fork, a program\'s agents'],
               ['`oc.sh human "[ap:RESULT]"`', 'Prints a fork\'s For the human page (or a program\'s).', 'Anyone'],
               ['`oc.sh seat quick --agent … --socket "[ap:JOB]"`', 'Starts a quick worker on a socket.', 'The Manager; a worker, for its helpers'],
               ['`oc.sh quick …`', 'Makes a quick program and starts its Conductor.', 'A fork; the Manager'],
               ['`oc.sh steer …`', 'A message into an agent\'s conversation; with `--manager --asks`, a question up to the Manager.', 'The Manager; any agent, to the Manager'],
-              ['`oc.sh doorbells`', 'Every wait running, and every fork and quick worker still at work, each with its re-arm line.', 'The Manager'],
+              ['`oc.sh seat list --role manager_fork`', 'Lists open Manager forks via Room.', 'The Manager; anyone'],
             ],
           }},
           {group: 'Code', cat: 'forklift'},
           {list: [
-            ['`scripts/oc_seat.py`', '`cmd_quick` and `start_manager_fork` (the fork call), `manager_fork_prompt` (its first message), `launch_doctrine`, `cmd_fork_reads`, `cmd_report` and `PROGRAMS_BLOCK` (the report), `fork_wait` (the bell), `launched_conductors` (what makes a fork a forklift).'],
+            ['`scripts/oc_seat.py`', '`cmd_quick`, `start_manager_fork`, `_start_self_fork` and `_run_opencode_self_fork` (the fork call across Claude, Neon and OpenCode), `cmd_report` (committing a fork report and mirroring its Markdown summary and human child).'],
             ['`scripts/oc_fork_packet.py`', '`READS`: the fork\'s held-back reads, and how they are saved.'],
-            ['`scripts/oc_manager_fork.py`', 'The same fork for an OpenCode Manager.'],
-            ['`scripts/claude_headless/manager.py`', '`NATIVE_RUNTIME`: what the Manager is told about the fork call, what comes back, and the bell.'],
+            ['`scripts/engine/seats/forks.py`', '`ForkReports.record` and `render_report_markdown`: structured fork reports and their `Programs:` rows.'],
+            ['`scripts/oc_ring.py` · `scripts/oc_room.py`', 'Completion rings (`oc.sh ring --on M-‹n›`) and Room reads for open forks and committed reports (`oc.sh room fork get|list`).'],
             ['`scripts/oc_engage.py`', '`main` and `build_card`: one look at each program.'],
             ['`scripts/oc_ask.py`', 'The ask, and where its Q&A goes (`qa_home`, `asked_from_outside`, `write_pointer`).'],
             ['`scripts/oc_view.py` · `oc_view_run.py` · `oc_view_cache.py` · `oc_view_summary.py`', 'The boom; its history (`show_asked`, `show_answer`, `keep_answer`); asked again (`question_action`); the question selector (`combine_questions`).'],
@@ -1746,7 +1740,7 @@ window.opcHelpContent = {
           'A one-line order to a program\'s [[Conductor]]; a login switch; a notice to the Manager when something needs you; a record of every wake.',
         ]},
         {section: 'al-obeys', kind: '5 · The programs obey', sub: 'at their next start', cells: [
-          'Each program\'s [[Conductor]]; a [[forklift]] launching a new program.',
+          'Each program\'s [[Conductor]]; a [[fork]] launching a new program.',
           'From the Conductor\'s next start of a worker. Nothing running is stopped.',
           'Its next workers: how many, on which subscriptions and seats. A new program starts from *seed advice* written into its [[Brief]] from the same reading.',
         ]},
@@ -1807,13 +1801,13 @@ window.opcHelpContent = {
             '**Logins:** it moves new Claude work with `oc.sh claude_accounts use ‹login›` and the ChatGPT account with `oc.sh chatgpt_accounts use ‹login›`. While it covers, the Manager no longer switches logins.',
             '**Neon stays yours to switch.** Enroll a label with `oc.sh subscriptions enroll neon:LABEL`. You sign in at your keyboard through the official `agy acp --login` flow, then `oc.sh subscriptions use neon:LABEL --mode record` records your declaration for future readings. That metadata action changes no authentication and is not native identity verification; older unattributed readings are not assigned retroactively. No program or App signs in or rotates accounts. Hand fallback: `oc.sh usage_neon --account neon:LABEL --import-reading /absolute/reading.json --json`.',
             '**To the Manager:** at most one batched notice a wake, only when something needs it (a start worth making, a wall, a runaway it paused, a login moved, a planned spike, the status page out of date). It arrives as *Seat allocator writes: …*, and the Manager acts as it judges and brings you what needs you.',
-            '**To a forklift that asks:** seed advice for the program it is launching. **To itself:** a ⏱️ record of every wake, quiet ones included, under its page.',
+            '**To a launching fork that asks:** seed advice for the program it is launching. **To itself:** a ⏱️ record of every wake, quiet ones included, under its page.',
             'Each message, word for word: {{al-sends|What it sends}}.',
           ]},
           {group: 'Step 5 · The programs obey', sub: 'at the next start, never by stopping work', cat: 'al-program'},
           {text: [
             '**A Conductor obeys a line from its next start of a worker.** It keeps the line in its program\'s state record (the `allocator:` block of its [[ConductorState]], or `quick_state.allocator` in a quick program), so a successor obeys it too. Running workers land on the seats they started on.',
-            '**A fork that launches a program (a forklift) seeds it from the same reading:** its call gathers `oc.sh posture` and the priced menu as it starts, among its launch reads; it writes an *Allocator seed advice* block, the cast and the lines into the new program\'s [[Brief]].',
+            '**A fork that launches a program seeds it from the same reading:** it reads `oc.sh posture` and the priced menu and writes an *Allocator seed advice* block, the cast and the lines into the new program\'s [[Brief]].',
             '**A quick launch prints its seats\' posture:** one line naming each seat\'s subscription and band, and a warning that names the next open seat when one reads hot or wall.',
             'How each one reads it: {{al-obeys|How programs obey}}.',
           ]},
@@ -2394,7 +2388,7 @@ window.opcHelpContent = {
             id: 'al-posture', cat: 'al-command', name: 'oc.sh posture', cmd: 'oc.sh posture',
             in: 'The whole reading, in one table.',
             lives: 'Read-only, a few seconds. `--json` (schema `oc-posture/1`), `--at TIME` replays a past moment.',
-            back: '**Code**: the allocator runs it first at every wake; forklifts and quick launches too; you may.',
+            back: '**Code**: the allocator runs it first at every wake; launching forks and quick launches too; you may.',
             run: [
               'oc.sh posture                                    # the table',
               'oc.sh posture --json                             # the same, for a script',
@@ -2913,15 +2907,15 @@ window.opcHelpContent = {
               '- Code: drift in `build_posture` (`scripts/oc_posture.py`); the notice: job page §9 C and §P5c.',
             ],
           },
-          {group: 'To a forklift, and to itself', cat: 'al-layer'},
+          {group: 'To a launching fork, and to itself', cat: 'al-layer'},
           {
-            id: 'al-answer', cat: 'al-program', name: 'An answer to a forklift', toc: 'A forklift\'s question',
-            in: 'Seed advice for a program a forklift is launching, when it asks.',
-            lives: 'The same block the forklift would write itself: a priced recipe, seats, lines, a cost.',
-            back: '**The allocator**, when asked; the forklift never has to ask.',
+            id: 'al-answer', cat: 'al-program', name: 'An answer to a launching fork', toc: 'A launching fork\'s question',
+            in: 'Seed advice for a program a fork is launching, when it asks.',
+            lives: 'The same block the launching fork would write itself: a priced recipe, seats, lines, a cost.',
+            back: '**The allocator**, when asked; the launching fork never has to ask.',
             run: ['oc.sh ask ‹allocator id› --wait --max 540'],
             fields: [
-              ['The block', '{{al-obeys/al-o-seed|A forklift\'s seed step}}'],
+              ['The block', '{{al-obeys/al-o-seed|A launching fork\'s seed step}}'],
             ],
             fine: ['- None has been asked yet.'],
           },
@@ -3056,10 +3050,10 @@ window.opcHelpContent = {
           },
           {group: 'A new program', cat: 'al-once'},
           {
-            id: 'al-o-seed', cat: 'al-once', name: 'A forklift\'s seed step', toc: 'Seed advice',
-            in: 'A new program starts from the same reading. It binds any fork that launches a program (a forklift).',
-            lives: 'The forklift reads `oc.sh posture` and the priced menu (its call gathers both as it starts, among its launch reads) and writes an *Allocator seed advice* block, the cast and the lines into the Brief; your words for the status page go in the launch\'s `--queue-note-file` (`--queue-note` for a short note).',
-            back: '**The forklift**; it may ask the allocator.',
+            id: 'al-o-seed', cat: 'al-once', name: 'A launching fork\'s seed step', toc: 'Seed advice',
+            in: 'A new program starts from the same reading. It binds any fork that launches a program.',
+            lives: 'The launching fork reads `oc.sh posture` and the priced menu and writes an *Allocator seed advice* block, the cast and the lines into the Brief; your words for the status page go in the launch\'s `--queue-note-file` (`--queue-note` for a short note).',
+            back: '**The launching fork**; it may ask the allocator.',
             brief: [
               {title: 'Its rules', lines: [
                 'Your own words about audits, seats and lines always win. With no word about audits, it adds none and prices an end audit as an option instead. The seats come from the ladders\' rungs that the reading leaves open.',
@@ -3082,7 +3076,7 @@ window.opcHelpContent = {
               ['Asking the allocator', 'Optional: `oc.sh ask ‹allocator id› --wait --max 540`.'],
             ],
             fine: [
-              '- The seed step is in every fork\'s launch doctrine (`oc_seat.launch_doctrine`, read before any launch), and in ⚡ QUICK PROGRAM\'s *For the Manager*; the block\'s rules are the job page\'s §P5a.',
+              '- The seed step is in every fork\'s launch reads (`scripts/oc_fork_packet.py`), and in ⚡ QUICK PROGRAM\'s *For the Manager*; the block\'s rules are the job page\'s §P5a.',
             ],
           },
           {group: 'A quick launch', cat: 'al-command'},
@@ -3194,7 +3188,7 @@ window.opcHelpContent = {
           {group: 'Not yet', sub: 'never happened so far', cat: 'al-layer'},
           {mark: 'Not yet', note: '**No `pause` has been sent, and no subscription closed.** Every line so far is `run`, with `closed: none`. No Conductor has yet obeyed a pause or moved a role off a closed subscription.'},
           {mark: 'Not yet', note: '**No login switch by the allocator.** Every proposal so far has been *stay*; Claude\'s new work has been on `work` since 08:29 UTC on 18 November, set before the allocator went live.'},
-          {mark: 'Not yet', note: '**No planned spike, no mechanical edit of the status page by the allocator, no forklift question.** No spike written; the allocator has removed no entry or spike and lifted no hold; no forklift has asked it for seed advice.'},
+          {mark: 'Not yet', note: '**No planned spike, no mechanical edit of the status page by the allocator, no launching-fork question.** No spike written; the allocator has removed no entry or spike and lifted no hold; no launching fork has asked it for seed advice.'},
           {group: 'Not settled', sub: 'still open, with what would settle it', cat: 'al-once'},
           {mark: 'Not settled', note: '**Whether a Kimi or DeepSeek Conductor reads a line as meant:** the design\'s least-certain risk. So far, one reading test with DeepSeek playing a Conductor (it did nothing harmful and asked the right question; three phrases were fixed; *"one reading test is one data point, not a proof"*, [ap:N5V4W0] §2), and one live Kimi Conductor that applied a `run` line correctly ([ap:P2BJYD]: one primary line, nothing closed). No pause and no closed subscription has been sent yet, and no record yet shows a Conductor starting a role on a line\'s default seat. Settled by the first of each, read correctly.'},
           {mark: 'Not settled', note: '**Whether 10 Claude points a day is the right lane for you.** A constant in the code; the design said to look at it again after a week ([ap:FCRFQ6], decision 5).'},
@@ -3242,7 +3236,7 @@ window.opcHelpContent = {
           {table: {
             columns: ['Command', 'What it does', 'Who runs it'],
             rows: [
-              ['`oc.sh posture`', 'The reading. Read-only. `--json` (schema `oc-posture/1`), `--at TIME` (a replay), `--aim`, `--buffer`, `--no-view`, `--no-queue`.', 'The allocator, first at every wake; a forklift; a quick launch; you'],
+              ['`oc.sh posture`', 'The reading. Read-only. `--json` (schema `oc-posture/1`), `--at TIME` (a replay), `--aim`, `--buffer`, `--no-view`, `--no-queue`.', 'The allocator, first at every wake; a launching fork; a quick launch; you'],
               ['`oc.sh allocator_queue show` · `check`', 'The status page\'s entries; a prompt to reread a note older than your newest recorded ruling on that program. Read-only.', 'The allocator; the Manager; you'],
               ['`oc.sh allocator_queue add` · `set` · `hold` · `lift` · `remove` · `move` · `spike add` · `spike remove`', 'Edits one entry of the live status page by search and replace, printing it before and after; re-reads and retries once; warns, never refuses. Only `--note`/`--note-file` and `--why`/`--why-file` carry words; the file form takes anything, and `-` reads stdin.', 'Launches, resumes and seals, by themselves; the Manager, for your words; the allocator, for its three mechanical edits'],
               ['`oc.sh allocator_agent status`', 'Who is on duty: covering · starting · overdue · stopped.', 'The Manager; you'],
@@ -3274,7 +3268,7 @@ window.opcHelpContent = {
             ['The job page [ap:51IP7G]', 'The agent\'s whole instruction: every rule in *What it decides*.'],
             ['The status page [ap:153CP4]', 'Your order and your words.'],
             ['The seat ladders [ap:UM3CSW]', 'Your seats, role by role.'],
-            ['The menu [ap:XSCRU6]', 'Prices at one decimal; the recipes a forklift seeds from.'],
+            ['The menu [ap:XSCRU6]', 'Prices at one decimal; the recipes a launching fork seeds from.'],
             ['Allocator lines [ap:1Z061L]', 'How a Conductor obeys a line.'],
           ]},
           {group: 'Code', cat: 'al-layer'},
@@ -3474,16 +3468,16 @@ window.opcHelpContent = {
             lives: 'The engine\'s [[keeper]] holds it for the next batch, or sends it at once as the delivery table says (for a program you are marked as waiting on, or a critical one): a clean finish as `[ap:X] finished, Result ready`, so the primary relays it; any other stop with what the script found. Never settled silently.',
             back: '**Code**: the keeper puts it in the batch; the primary relays it.',
             fields: [
-              ['How it is watched', 'Every Conductor start (`oc.sh quick`, `oc.sh launch`, a forklift\'s, a self-resume) registers its program with the engine for the Manager on duty, whether or not the inbox covers, and prints `📥 The engine watches [ap:PROG] … for the Manager on duty: … arm no doorbell of your own.` in place of the 🛎️ line. Anything else: `oc.sh inbox_agent watch ‹id›`.'],
+              ['How it is watched', 'Every Conductor start (`oc.sh quick`, `oc.sh launch`, a fork\'s, a self-resume) registers its program with the engine for the Manager on duty, whether or not the inbox covers, and prints `📥 The engine watches [ap:PROG] … for the Manager on duty: … arm no doorbell of your own.` in place of the 🛎️ line. Anything else: `oc.sh inbox_agent watch ‹id›`.'],
               ['When it rings', 'Only when the program\'s state changed: a new Result, a HALT, a PARTIAL, a question, a death. A turn that changed nothing after a relay, an `oc.sh ask` or a resume is only logged; after your word or a Manager\'s, it rings once; in doubt, it rings.'],
               ['A HALT', 'While the inbox covers, wakes it for its [[halt bar]]: it rules on it, or leaves it held for the batch. Any other stop is held by script, without waking the inbox.'],
-              ['A forklift\'s own call', 'Its `--fork-self` call stays the Manager\'s doorbell. When it waits for its quick program\'s end (`RING: AT END` or `--doorbell program`), it can claim the stop from the inbox and bring it with its own report. If it cannot claim the stop, it rings when the fork ends. The inbox counts the stop as delivered only once the stop\'s own text is in the Manager\'s conversation (on Claude Code, once the Manager has read the call\'s output; its notice only points to it). If the call ends before the program stops, or if its report never reaches the Manager, the inbox\'s batch carries the stop.'],
+              ['A fork\'s own call', 'Its `--fork-self` call registers a `covered:M-‹n›` completion ring directly to the Manager (`role:primary` for the primary Manager), while each launched program\'s own stops flow through the engine and the inbox\'s batch according to the delivery table.'],
               ['Not covering', 'The engine still watches, for the Manager on duty: its stops still reach the primary at once or in the batch. Only while the keeper is down does the Manager arm its own doorbells.'],
             ],
             fine: [
               '- The keeper looks at each watched Conductor every pass and follows a handover to the program\'s newest Conductor; a repeat never rings.',
-              '- `oc.sh inbox_agent watches` and `oc.sh doorbells` list what it watches, and whether the keeper is live.',
-              '- Code: `engine.switchboard.watches`; `oc_inbox_agent.watch`, `ring`, `ring_facts`; `oc_launch.inbox_watch`; `oc_seat.fork_wait` (`forklift_wait` is its older name).',
+              '- `oc.sh inbox_agent status` and `oc.sh engine status` show the inbox and engine keeper status; `oc.sh room` reads open sessions and messages.',
+              '- Code: `scripts/oc_inbox_agent.py`; `scripts/oc_ring.py`; `scripts/engine/seats/forks.py`; `scripts/oc_seat.py`.',
             ],
           },
           {
@@ -3520,7 +3514,7 @@ window.opcHelpContent = {
               ['Your own words to the Manager', 'The primary, as always', 'You talk to the Manager; the inbox takes only what programs send.'],
               ['`--manager primary` from anyone but the allocator', 'The primary itself', 'The watch\'s escalations use it, and so do the inbox\'s own batches.'],
               ['A Manager\'s own plain `--manager`', 'The current primary', 'A Manager never reaches the inbox by accident.'],
-              ['A fork\'s own call (`--fork-self`)', 'The Manager', 'It stays the Manager\'s doorbell, one for every fork; programs\' finishes go to the batch.'],
+              ['A fork\'s own call (`--fork-self`)', 'The Manager', 'Its `covered:M-‹n›` ring wakes the Manager directly; programs\' finishes go through the delivery table and batch.'],
               ['Watch-coverage notices', 'The current primary', 'Only the primary can stop or restore its own check-in.'],
             ],
           }},
@@ -4641,7 +4635,7 @@ window.opcHelpContent = {
             columns: ['What', 'Who', 'How'],
             rows: [
               ['Saying what the program is for, and judging what comes back', '**You**', 'To the Manager, in your own words. Your launch words are kept on the program as its authority.'],
-              ['Writing the job (quick) or the seed and the Briefs (full), and launching', '**The Manager**, usually through a fork', '`oc.sh quick` for a quick program; `oc.sh launch` for a full one. {{jobs/forklift|Forklift}}'],
+              ['Writing the job (quick) or the seed and the Briefs (full), and launching', '**The Manager**, usually through a fork', '`oc.sh quick` for a quick program; `oc.sh launch` for a full one. {{jobs/forklift|A fork that launches a program}}'],
               ['The start message, the session\'s number and title, binding its id', '**A script**', 'Fixed words, no model. {{cd-start|How it starts}}'],
               ['Reading in, and deciding each next step', '**The Conductor**', 'By the page its start message names.'],
               ['Each worker\'s prompt', '**The Conductor**, the Manager, or a prompt author', '{{cd-prompts|Who writes the prompts}}'],
@@ -4683,7 +4677,7 @@ window.opcHelpContent = {
             back: '**A script** reads it at every launch, before it writes the start message.',
             brief: [
               {title: 'Why one field', lines: [
-                'The launch script reads the root\'s note first and looks at this one field. `quick`: it sends the quick start message. Anything else: the full one. So the Conductor is told which page to follow before it has read a word, and who started it (the Manager, a forklift, or the outgoing Conductor) changes nothing.',
+                'The launch script reads the root\'s note first and looks at this one field. `quick`: it sends the quick start message. Anything else: the full one. So the Conductor is told which page to follow before it has read a word, and who started it (the Manager, a fork, or the outgoing Conductor) changes nothing.',
               ]},
               {title: 'What it is not', lines: [
                 'Not the root\'s title, not the ⚡ in it, and not a flag in the Conductor\'s state record: [[ConductorState]] has no such field. While a program is quick it has no ConductorState at all. Its state is the [[quick_state|`quick_state`]] block beside the policy.',
@@ -5061,7 +5055,7 @@ window.opcHelpContent = {
               ['Where it is written', '🍴 CONDUCTOR FORK [ap:KBE3LV] in the Toolkit; the specification [ap:CCKOJZ] §9.4 and §9.9. Code: `fork --self` in `scripts/oc_seat.py`; the badge in `transcription-pane/claude_live.py` (`_display_role`, `_lineage`), `opencode_programs.py` (`opencode_row`) and `static/sessions.js` (`nodeRole`); the slice in `scripts/usage_db_sources.py` (`role`).'],
             ],
             fine: [
-              '- Not the Manager\'s fork: a [[fork]] or a [[forklift]] is a copy of the Manager\'s conversation, for a job of yours. A Conductor fork is a copy of its Conductor\'s, for one return of its program.',
+              '- Not the Manager\'s fork: a [[fork]] is a copy of the Manager\'s conversation, for a job of yours. A Conductor fork is a copy of its Conductor\'s, for one return of its program.',
             ],
           },
           {mark: 'Not settled', note: '**Who starts a quick Conductor\'s successor when its context is full.** The quick page says: save `quick_state`, close your row and stop; *"a successor is launched with `oc_launch --resume`"*. It does not say by whom. A Claude Conductor\'s own standing instructions, the same in both modes, tell it to seat its successor itself with the self-resume script. The launch script accepts either on a quick root and sends the same quick start message. Which is meant is yours to rule: this Help states the page\'s rule and does not choose.'},
@@ -6575,7 +6569,7 @@ window.opcHelpContent = {
                 'Look carefully at what happened. Restore deleted material from the backups. Cross-check everything. Resume the frozen programs when, in its best judgment, that is reasonably safe. Or keep everything frozen until you return.',
               ]},
               {title: 'Why a worker, and why max thinking', lines: [
-                'The Manager\'s own conversation may be nearly full, and this has to be right. So it forks a worker, or forklifts a quick program when its own context is low.',
+                'The Manager\'s own conversation may be nearly full, and this has to be right. So it starts a fork, or launches a quick program through a fork when its own context is low.',
               ]},
             ],
             fields: [
@@ -6594,7 +6588,7 @@ window.opcHelpContent = {
                 '*"I want the Manager empowered every time it learns a program failed to archive. Use your judgment to decide what\'s a real problem. If the fix is dangerous or unclear, or there\'s real ambiguity, halt and show it to me. Otherwise just make the fix."*',
               ]},
               {title: 'In practice', lines: [
-                'The Manager repairs the program\'s records itself, whether its Conductor is alive or not, or forklifts a program on Claude Opus 5.5 to do it. The next daily run archives whatever is then clean.',
+                'The Manager repairs the program\'s records itself, whether its Conductor is alive or not, or launches a program on Claude Opus 5.5 through a fork to do it. The next daily run archives whatever is then clean.',
               ]},
               {title: 'Which holds are worth a message', lines: [
                 'A real error (a quick program\'s records that do not parse, a freeze register or journal the daemon cannot read, a failed `freeze.verify`) is named at every run. Any other hold, such as a daemon that does not know the freeze verbs yet or live sessions that cannot be read, is named only once the program is large and has been held about a day. An ordinary wait, such as a frozen page still waiting out its window or a done quick program not yet quiet for two days, is never named.',
@@ -7284,11 +7278,10 @@ window.opcHelpContent = {
       ]},
       {title: 'Where answers live', terms: [
         {term: 'Anchor Point', also: ['AP', 'Anchor Points', 'handle'], text: 'A Workflowy node with a handle you can cite, `[ap:XXXXXX]`. Results are written into Anchor Points, so a result is found again by its handle. Often written AP.'},
-        {term: 'Session Dock', text: 'A Manager Session\'s own place in Workflowy, `Manager-Session-NNN`. Everything that Manager conversation makes lands there: sockets, fork Results, forklift reports, Q&As.'},
+        {term: 'Session Dock', text: 'A Manager Session\'s own place in Workflowy, `Manager-Session-NNN`. Everything that Manager conversation makes lands there: sockets, fork Results, Q&As.'},
         {term: 'Socket', text: 'The Anchor Point made for one run of one worker. Its note is the worker\'s prompt, and the worker writes its `## Result` into the same note.'},
         {term: '`## Result`', also: ['Result', '## PARTIAL', 'PARTIAL'], text: 'The heading under which a worker writes its finished answer into its socket. `## PARTIAL` is the same for interrupted work: what landed, and what remains.'},
-        {term: '🍴 Result', text: 'The Anchor Point a fork call creates in the session Dock, for the fork to write its result into. Renamed `🚜 Forklift · …` once the fork has launched a program.'},
-        {term: '🚜 Forklift report', also: ['Forklift report'], text: 'A fork\'s result Anchor Point once the fork has launched a program (`oc.sh seat report` renames its `🍴 Result`), or from the start when the call carried the forklift hint. The fork fills it with what it started (the program\'s root, job and ids), or why it started nothing. It reports the starting of a program; it is not the program\'s result.'},
+        {term: '🍴 Result', text: 'The Anchor Point in the session Dock where a fork saves its report: what it did, any programs it engaged or launched, and its For the human link.'},
         {term: '💬 Q&A', also: ['Q&A'], text: 'The Anchor Point `oc.sh ask` creates for one question and its answer, word for word.'},
         {term: 'Human account', also: ['human accounts', '🗣️ For the human'], text: 'A short plain-words page a worker or a Conductor writes for you beside its technical result, titled `🗣️ For the human` and tagged `prog-human`.'},
         {term: 'Navigator account', also: ['Navigator', 'Navigator accounts'], text: 'In a full program, the human account written by its Navigator: the role that reads the technical record and says what it amounts to.'},
@@ -7309,8 +7302,7 @@ window.opcHelpContent = {
       {title: 'Jobs and programs', terms: [
         {term: 'Job', text: 'Work you hand to an agent: you ask it to do something, not to tell you about something. Nearly always a [[fork]] takes it, whatever you call it; otherwise it is a worker the Manager writes a prompt for (a quick worker), or a program (a quick program or a full program), which a fork usually starts.'},
         {term: 'Quick worker', text: 'A fresh agent started on a socket the Manager writes. One agent, one result. Not a program.'},
-        {term: 'Fork', also: ['fork worker', 'fork it', 'engage', 'Universal Engage tool', 'Universal Program tool'], text: 'A copy of the Manager\'s conversation, started as a worker by one call, whatever you call it: "engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool or the Universal Program tool. It knows everything the Manager knew, and does the job asked just before the call, deciding as it goes: it answers it itself, asks or tells the programs the topic belongs to, follows up with a program you named, makes an [[offer]] to one it chose, or launches quick programs (a full program only on your words). Its report\'s [[Programs block]] names each program it touched. Not a program itself.'},
-        {term: 'Forklift', text: 'Your word for a fork that launched a program, or one you asked to launch one (the call\'s `--forklift` hint). Any fork may launch; the hint only says you asked for a program.'},
+        {term: 'Fork', also: ['fork worker', 'fork it', 'engage', 'Universal Engage tool', 'Universal Program tool'], text: 'A copy of the Manager\'s conversation, started by one call (`oc.sh seat quick --fork-self`), whatever you call it: "engage …", "fork it", "fork boom", the Universal Engage tool or the Universal Program tool. It knows everything the Manager knew, and does the job asked just before the call, deciding as it goes: it answers it itself, asks or tells the programs the topic belongs to, follows up with a program you named, makes an [[offer]] to one it chose, or launches quick programs (a full program only on your words). Its report\'s [[Programs block]] names each program it touched. Not a program itself.'},
         {term: 'Offer', text: 'A fork\'s request to a program it chose, which you did not name, to take your request as its follow-up: an `oc.sh ask` to its Conductor beginning `Offer from fork`. TAKE: the fork writes the follow-up and steers it. DECLINE, with a reason, or no answer: the fork still owns your request, and starts a new quick program, tries another program, or brings it back to the Manager.'},
         {term: 'Programs block', also: ['Programs:'], text: 'The lines near the top of a fork\'s report naming every program it engaged, resumed, created or was declined by, or `none`. The Manager adds each to its table of program phrases at once; `oc.sh seat report` refuses a report without it.'},
         {term: 'oc.sh engage', also: ['engagement card'], text: 'One look at each program before a fork engages it: its state, Conductor, workers, card, questions asked, company-facing, and every move open now with its exact command. Seconds; it sends and writes nothing.'},
@@ -7368,8 +7360,8 @@ window.opcHelpContent = {
         {term: 'Steer', text: 'A one-way message into an agent\'s conversation (`oc.sh steer`). It gets a delivery confirmation, never an answer.'},
         {term: 'Label', text: 'The opening words of a steer or a question, saying who really sent it. `Dan rules: …` appears only when a Manager (or its fork) relays your ruling.'},
         {term: 'Delivery confirmation', text: 'The status line a steer prints once the message has reached the agent\'s conversation (✅), or is held for its next step (✅ pending, ⏳ queued). It carries no answer.'},
-        {term: 'Doorbell', text: 'Whatever wakes the Manager when work it started stops: a background wait, a fork call, a subagent\'s completion notice. Its text is what that call printed.'},
-        {term: 'Wait', text: '`oc.sh seat wait ‹id›`: a background command that ends when a session stops, and prints the end of that session\'s final message.'},
+        {term: 'Doorbell', text: 'Whatever wakes the Manager when work it started stops: a `covered:M-‹n›` ring (`oc.sh ring`), a fork\'s completion ring, or a kept `--wait` observation.'},
+        {term: 'Wait', text: 'Waking when another session finishes: arm `oc.sh ring --on M-‹n›` on its input message (or `--wait` / `--wait-on` on `oc.sh ask` and `oc.sh view`) and end your turn.'},
         {term: 'ROUTE', text: 'The line at the top of a fork\'s report, just after its handle: what it did about programs already running on the same ground. PROCEED, PROCEED+NOTE, STEERED (it passed the request to the program that owns the subject), WAITING, or ASK DAN.'},
         {term: 'Receipt', text: 'A word the scripts use for several things, none of them an answer: a fork\'s result Anchor Point; the id of a sent message, which `--wait-on` takes to re-attach; the record of a test run. This Help says *report* and *delivery confirmation* instead.'},
       ]},
@@ -7422,7 +7414,7 @@ window.opcHelpContent = {
         {term: 'Start ramp', text: 'A program\'s first 3 hours after a start or a restart: never stepped up, checked at every wake.'},
         {term: 'Never lines', also: ['never-lines'], text: 'What the allocator never does, checked before anything is sent: never stop, launch, halt or seal a program; never a seat off your ladders or against your rules; no DeepSeek in its peak hours.'},
         {term: 'Menu', also: ['recipe', 'recipes', 'shape library'], text: 'The priced menu [ap:XSCRU6]: 14 recipes (Q, S, B) and 5 modifiers, priced at one decimal in points from real programs. It prices a choice; it never forecasts a program.'},
-        {term: 'Seed advice', also: ['Allocator seed advice'], text: 'The block a fork that launches a program (a forklift) writes into its Brief, or a quick program\'s job, from `oc.sh posture` and the menu: a recipe, seats, lines and a price.'},
+        {term: 'Seed advice', also: ['Allocator seed advice'], text: 'The block a fork that launches a program writes into its Brief, or a quick program\'s job, from `oc.sh posture` and the menu: a recipe, seats, lines and a price.'},
         {term: 'Launch posture line', also: ['posture line'], text: 'What `oc.sh quick` and `oc.sh seat quick` print: each seat\'s subscription and band, and a ⚠️ line naming the next open seat when one reads hot or wall. `posture_lines` in `oc_seat_posture.py`.'},
         {term: 'Login switch', text: 'A move of the login new work uses: Claude with `oc.sh claude_accounts use` (new work only), ChatGPT with `oc.sh chatgpt_accounts use` (every running GPT session\'s next calls). Made by the allocator on the reading\'s proposal; by the Manager only on your word.'},
         {term: 'Manager notice', also: ['notice', 'notices'], text: 'The allocator\'s message to the Manager: at most one a wake, only when something needs it. It arrives as *Seat allocator writes:*.'},
@@ -7434,7 +7426,7 @@ window.opcHelpContent = {
         {term: 'Item', also: ['items', '📥N'], text: 'One message to the inbox, numbered as it arrives: it reads `‹sender› writes: 📥7 · …`, and the inbox names it by that number.'},
         {term: 'Disposition', also: ['dispositions'], text: 'What the inbox does with one message, within 20 minutes: settle it (`done`), answer it (`reply`), rule on a clear halt (`rule`), hold it for the batch (`hold`), or send it on at once (`hold --urgent`). Holding is the default.'},
         {term: 'Halt bar', also: ['its halt bar', 'the halt bar'], text: 'The test the inbox applies to a program\'s HALT or question before it rules itself: only a request to look, a route or stop the Conductor set for itself, or a halt answered by its own recommendation; never your guardrails, a new project, a ceiling you fixed, a conflict or a doubt. Doubt means batch. Its ruling reads `Inbox-NNN rules, under [ap:9YT8P2]:`. On its job page [ap:Z08PJ3], *The halt bar*.'},
-        {term: 'Keeper', also: ['the keeper', 'its keeper', 'the engine\'s keeper'], text: 'The engine\'s keeper: one background service with no model (`oc-engine.service`; `oc.sh engine status`) that makes a pass every five seconds. It watches every program the Manager starts (every Conductor start registers one) and rings only when a program\'s state changed: at once to the primary, or held for the batch, as the delivery table says (a stop wakes the inbox only for a HALT). It sends the batch when its window closes, once the primary\'s turn has closed, reads the reply and sends each answer line on, and wakes the [[watch]] for its hourly check-in. `oc.sh inbox_agent watches` and `oc.sh doorbells` show it, live or down.'},
+        {term: 'Keeper', also: ['the keeper', 'its keeper', 'the engine\'s keeper'], text: 'The engine\'s keeper: one background service with no model (`oc-engine.service`; `oc.sh engine status`) that makes a pass every five seconds. It watches every program the Manager starts (every Conductor start registers one) and rings only when a program\'s state changed: at once to the primary, or held for the batch, as the delivery table says (a stop wakes the inbox only for a HALT). It sends the batch when its window closes, once the primary\'s turn has closed, reads the reply and sends each answer line on, and wakes the [[watch]] for its hourly check-in. `oc.sh engine status` and `oc.sh inbox_agent status` show it, live or down.'},
         {term: 'Watch', also: ['the watch', '#mgr-watch'], text: 'Your about-hourly check that every program is alive, and quota, so the primary need not wake for it: a `#mgr-watch` sub-session page when one is open, else the inbox, whose findings ride its batch. `oc.sh managers` names it on its `Watch:` line.'},
         {term: 'Batch', also: ['batches', 'B0007'], text: 'The inbox\'s one message to the primary carrying everything held: `📦 Batch B0007 · N items` (`⚡ Urgent` for an urgent one), a line per item, `B0007.1`, `B0007.2` … Not a boom packet\'s block id, which looks the same.'},
         {term: 'Batch window', text: 'How long held messages wait to go to the primary together: 15 minutes from the first one held, always. The `window` line of the delivery table, `config/delivery.toml`, sets it.'},
