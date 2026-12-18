@@ -1,10 +1,10 @@
-# Program Core: managed vs. unmanaged plane, `state` v9, `prog.*`, `Room` (135 methods), and `C0`/`C1`/`K1`/`K2`
+# Program Core: managed vs. unmanaged plane, `state` v9, `prog.*`, `Room` (130 methods), and `C0`/`C1`/`K1`/`K2`
 
 **Beacon tags:** `opc-program-core`, `opc-room-api`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Workflowy archiving](opc-archive.md) (`opc-archive`).
-**Status:** Replaced whole against merged `2a578068a` source and updated on `d2/followup-optimizer-socket` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/sessions.py` `declare_socket`/`declare_label`, `scripts/oc_room.py` `session-meta set`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
+**Status:** Ground truth verified at `173201ba2` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/programs.py`, `scripts/engine/state/sessions.py`, `scripts/engine/room.py` 130 public methods, `scripts/oc_room.py`, `scripts/oc_seal_status.py`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
 
-By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v9 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `135` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
+By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v9 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `130` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
 
 ## 1. Core `state` v9 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
 
@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph READ["One Read Path & Unmanaged Workflowy Boundary"]
-        ROOM["Room (I-4 · scripts/engine/room.py · 135 public methods · K1)<br/>Room.program · Room.program_kind · Room.programs · Room.seat_latest_number<br/>Room.session (49 non-secret cols) · Room.open_sessions · Room.seat · Room.seat_holders<br/>Room.prog_records · Room.card · Room.cards · Room.owed · Room.reports · Room.program_archive"]
+        ROOM["Room (I-4 · scripts/engine/room.py · 130 public methods · K1)<br/>Room.program · Room.program_kind · Room.programs · Room.seat_latest_number<br/>Room.session (49 non-secret cols) · Room.open_sessions · Room.seat · Room.seat_holders<br/>Room.prog_records · Room.card · Room.cards · Room.owed · Room.reports · Room.program_archive"]
         WF["Workflowy (unmanaged program records · one-way card/report display)<br/>StageConfiguration · specs · briefs · results stay program-internal;<br/>managed state is NEVER scraped from Workflowy titles or tags"]
     end
 
@@ -95,4 +95,38 @@ flowchart TB
     S_START --> F1_OK --> ROOM
     S_NEXT --> F1_OK
     ROOM --> OPT & CLI_INFO
+```
+
+## 4. `programs.title` writers, `program-meta set`, `Room` readers, and structured `node.scry` source read (Before, `173201ba2`)
+
+Today `programs.title` (nullable `TEXT`, zero SQL default) is written only by `programs.birth` (at program birth) and `programs.promote` (optional `--title` on `quick -> full`); **no `declare_title` act exists**, and `oc.sh room program-meta set` (`oc_room._program_meta_set`) accepts only `--kind`, `--exclusions`, or `--export-opt-out`. Carried pre-C7 programs therefore remain `title = NULL` even though `Room.program` / `Room.programs` already project `title` to all CLI and App readers and `oc_seal_status.read_root` already performs cache/archive-only `node.scry(depth=0, size_limit=1, allow_anchor_dock=True)` structured root-name reads.
+
+```mermaid
+flowchart TB
+    subgraph WRITERS["Current programs.title Writers & Set-Once Patterns (Before)"]
+        BIRTH["oc_quick.seed_program_birth · oc_launch.seed_program_birth<br/>-> programs.birth (optional title at row insert)"]
+        PROMO["oc_promote.main (--title)<br/>-> programs.promote (quick -> full CAS; optional title update)"]
+        PM_CLI["oc.sh room program-meta set (oc_room._program_meta_set)<br/>mutually exclusive --kind | --exclusions | --export-opt-out ONLY<br/>(no --title / --title-file; no declare_title act)"]
+        TWINS["Existing set-once twins in programs.py (no title twin yet)<br/>declare_kind (role:primary in tx, CAS WHERE kind IS NULL)<br/>declare_notes_ap (lead or role:primary, CAS WHERE notes_ap IS NULL)"]
+    end
+
+    subgraph STORE["Core state Table (v9, unchanged)"]
+        T_PROG[("programs.title TEXT (nullable, zero SQL default)<br/>post-C7 births titled · 799 carried rows title = NULL")]
+    end
+
+    subgraph READERS["Single Read Path (Room) & Display Readers"]
+        ROOM_P["Room.program / Room.programs (room.py:1177)<br/>projects programs.title directly; zero fallback"]
+        CONS_P["Display consumers:<br/>oc_room · oc_running · oc_starred · oc_human · oc_freeze · oc_view_now<br/>oc_archive_sealed · oc_seal_status · pane_program_cards · pane_tokens"]
+    end
+
+    subgraph WF_SRC["Existing Structured Workflowy Source Read (Unconnected to programs.title)"]
+        SCRY["oc_seal_status.read_root(wf, handle) over oc_common.WorkflowyHTTP<br/>node.scry(root_handle, depth=0, size_limit=1, allow_anchor_dock=True)<br/>returns {name: root.name, id, archived, error: unreadable|transient, detail}<br/>separate from archive_warning and archived[].archive_name"]
+    end
+
+    BIRTH --> T_PROG
+    PROMO --> T_PROG
+    PM_CLI --> TWINS
+    TWINS -. "writes kind / notes_ap only" .-> T_PROG
+    T_PROG --> ROOM_P --> CONS_P
+    SCRY -. "display/archive reads only; not wired to declare_title" .-> CONS_P
 ```
