@@ -55,7 +55,7 @@ The note shows Purpose, Progress, Result, Seal request, Reports and Owed as appl
 
 - `oc.sh pause "[ap:P]" --until T` or `--forever` records the pause; `--clear` removes it. The card refresh shows it. The program root is not a second pause display.
 - `oc.sh seal "[ap:P]"` calls the one seal act, then `oc_seal.finish` on exactly the cohort that transaction returned. It records lifecycle, returns waiting messages, ends the program's seat hold and requests closes; it does not scan sessions again after commit.
-- The X7 seal hook removes the allocator queue entry and lifts the program's holds in the admitted transaction. CH-W clears `operations.program_waits` through X7; a non-sealing lead done-stop clears that mark through X5.
+- The X7 seal hook removes the allocator queue entry and lifts the program's holds in the admitted transaction. F8 X7 clears `operations.program_waits` strictly when the sealing caller holds `role:primary` or is an attested `app:*` actor; F8 X5 does not delete `operations.program_waits` (preserving Dan's wait-on mark across lead done-stops and quick-lead auto-seals until `role:primary` clears it or primary/App seals the program).
 - `oc.sh room reopen "[ap:P]"` is the primary's reopen act (calling `X12`'s purge fence; it makes no archive check, while archiving refuses any program that is still open under `[ap:95BZJ7]` — an archived quick program's follow-up is a new quick program citing it).
 - `oc.sh promote "[ap:P]"` changes quick to full through the owning act, without replacing its card.
 

@@ -3713,7 +3713,7 @@ plane = "managed"
 table = "program_waits"
 column = "program"
 owner_script = "engine.operations.store.set_program_wait"
-moment = "canonical [ap:CORE] program id upserted by role:primary and deleted by clear_program_wait, F8 X7 seal, or F8 X5 non-sealing lead done stop"
+moment = "canonical [ap:CORE] program id upserted by role:primary and deleted strictly by clear_program_wait or F8 X7 seal when caller is app:* or holds role:primary (never by F8 X5 done-stop or non-primary lead seal)"
 
 [[fields]]
 block = "engine.operations.program_waits"

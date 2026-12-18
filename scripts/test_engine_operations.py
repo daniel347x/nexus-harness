@@ -670,24 +670,29 @@ def test_program_waits_writers_x7_seal_and_x5_lead_done_rules() -> None:
         sessions.stop(store, caller="lead-f1", covers=m_f1_fail, kind="failed", env={}, now=211.0)
         assert room.program_wait("[ap:PW0001]")["ok"] is True
 
-        # Non-sealing full-program lead done stop clears program_waits via F8 X5.
+        # Non-sealing full-program lead done stop preserves program_waits (F8 X5 does not clear it).
         sessions.stop(store, caller="lead-f1", covers=m_f1_done, kind="done", env={}, now=212.0)
-        assert room.program_wait("[ap:PW0001]")["code"] == "not_found"
+        assert room.program_wait("[ap:PW0001]")["ok"] is True
 
-        # Quick-lead done stop auto-seals and clears program_waits via F8 X7 before X5.
+        # Quick-lead done stop auto-seals while preserving program_waits (F8 X7 ignores non-primary/non-app caller).
         stop_q = sessions.stop(store, caller="lead-q2", covers=m_q2_done, kind="done", env={}, now=213.0)
         assert stop_q["seal"]["sealed"] is True
-        assert room.program_wait("[ap:PW0002]")["code"] == "not_found"
+        assert room.program_wait("[ap:PW0002]")["ok"] is True
 
-        # Explicit programs.seal clears program_waits via F8 X7.
+        # Non-primary program lead explicit programs.seal preserves program_waits via F8 X7.
+        with store.write(seal_write_modules()) as tx:
+            sres_lead = programs.seal(tx, id="[ap:PW0001]", caller="lead-f1", env={}, now=213.5)
+            assert sres_lead["sealed"] is True
+        assert room.program_wait("[ap:PW0001]")["ok"] is True
+
+        # Primary (role:primary) explicit programs.seal clears program_waits via F8 X7.
         assert "operations" in seal_write_modules()
         with store.write(seal_write_modules()) as tx:
             sres = programs.seal(tx, id="[ap:PW0003]", caller="mgr-1", env={}, now=214.0)
             assert sres["sealed"] is True
         assert room.program_wait("[ap:PW0003]")["code"] == "not_found"
 
-        # Explicit clear_program_wait returns cleared=True then cleared=False.
-        set_program_wait(store, program="[ap:PW0001]", caller="mgr-1", env={}, now=220.0)
+        # Explicit clear_program_wait clears preserved [ap:PW0001] (cleared=True then cleared=False).
         assert clear_program_wait(store, program="[ap:PW0001]", caller="mgr-1", env={}) == {
             "program": "[ap:PW0001]",
             "cleared": True,

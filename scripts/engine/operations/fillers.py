@@ -79,7 +79,7 @@ def read_halt_recovery_preflight(halt_lock_path: Path | str = DEFAULT_HALT_LOCK)
 #   id=engine.operations.fillers@build_f8_fillers,
 #   slice_labels=opc-engine,opc-data-map,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=F8 CoreExtensions filler factory binding X1 (halt-recovery gate and incident-scoped registration/inheritance), X5 (OpenCode restart waiting->ready transition and non-sealing lead done program_waits clear), X7 (seal program_waits clear, CH-W Rule 7), and strictly read-only X21 (two-case halt-delivery gate over both Tx and Mail.step _ReadOnlyTxView).,
+#   comment=F8 CoreExtensions filler factory binding X1 (halt-recovery gate and incident-scoped registration/inheritance), X5 (OpenCode restart waiting->ready transition only; leaves program_waits intact), X7 (clears operations.program_waits strictly when caller starts with app: or holds role:primary, CH-W Rule 7), and strictly read-only X21 (two-case halt-delivery gate over both Tx and Mail.step _ReadOnlyTxView).,
 # ]
 def build_f8_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F8's 4 executable `CoreExtensions` hooks (`X1`, `X5`, `X7`, `X21`)."""
@@ -195,7 +195,7 @@ def build_f8_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         close: bool,
         now: float,
     ) -> None:
-        del covers, owes_work, close
+        del kind, covers, owes_work, close
 
         if now is None:
             ts = time.time()
@@ -205,7 +205,7 @@ def build_f8_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             ts = float(now)
 
         srow = tx.execute(
-            "SELECT generation, program, seat, holds_seat FROM sessions WHERE id = ?",
+            "SELECT generation FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
         stop_gen = srow["generation"] if srow is not None else None
@@ -217,16 +217,6 @@ def build_f8_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             (ts, stop_gen, caller),
         )
 
-        if (
-            kind == "done"
-            and srow is not None
-            and srow["program"] is not None
-            and srow["seat"] == f"program:{srow['program']}"
-            and srow["holds_seat"] == 1
-            and sessions.holds(tx, caller, f"program:{srow['program']}")
-        ):
-            tx.execute("DELETE FROM program_waits WHERE program = ?", (srow["program"],))
-
     def x7_seal_clear_program_wait(
         tx: Any,
         *,
@@ -235,8 +225,11 @@ def build_f8_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         door: str | None,
         now: float,
     ) -> None:
-        del caller, door, now
-        tx.execute("DELETE FROM program_waits WHERE program = ?", (program,))
+        del door, now
+        if isinstance(caller, str) and (
+            caller.startswith("app:") or sessions.holds(tx, caller, "role:primary")
+        ):
+            tx.execute("DELETE FROM program_waits WHERE program = ?", (program,))
 
     def x21_halt_delivery_gate(
         tx: Any,
