@@ -1537,7 +1537,7 @@ def test_single_wake_evaluator_parity_carry_of_chains(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """worker.evaluate_wake, messages._wake_is_due, first_due_waiting_message, and Room.recovery_work agree identically across multi-hop carry_of chains."""
+    """worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work agree identically across multi-hop carry_of chains."""
     from engine.room import Room, _SnapshotTx
 
     proc_root, boot_path = _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-1", live_pids={5001: 7001})
@@ -1620,7 +1620,8 @@ def test_single_wake_evaluator_parity_carry_of_chains(
                         expected_detail,
                     )
                     assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is expected_due
-                due_mid = state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0)
+                due_rows = state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1)
+                due_mid = due_rows[0]["id"] if due_rows else None
                 assert due_mid == (ring_id if expected_due else None)
             rec = room.recovery_work("cc-cond")
             assert rec["ok"] is True
@@ -1761,9 +1762,12 @@ def test_single_wake_evaluator_parity_pre_pass_close(
                 None,
             )
             assert state_messages._wake_is_due(rtx, wake_str, 1100.0, read_proc=_forbid_proc) is True
-            assert state_messages.first_due_waiting_message(
-                rtx, ["cc-cond"], now=1100.0, read_proc=_forbid_proc
-            ) == ring_id
+            assert [
+                row["id"]
+                for row in state_messages.due_waiting_messages(
+                    rtx, ["cc-cond"], now=1100.0, limit=1, read_proc=_forbid_proc
+                )
+            ] == [ring_id]
 
         rec = room.recovery_work("cc-cond")
         assert rec["ok"] is True
@@ -1840,7 +1844,7 @@ def test_single_wake_evaluator_parity_covered_waiting_and_done(
             rtx = _SnapshotTx(snap)
             assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0) == (False, None, None)
             assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is False
-            assert state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0) is None
+            assert state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1) == []
         assert room.recovery_work("cc-cond")["data"] == {"session": "cc-cond", "status": "none", "message_id": None}
 
         # After cover (covered_seq=1 >= passed_seq=1): all agree True with exact stop_kind rang_on.
@@ -1854,7 +1858,7 @@ def test_single_wake_evaluator_parity_covered_waiting_and_done(
                 None,
             )
             assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is True
-            assert state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0) == ring_id
+            assert [row["id"] for row in state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1)] == [ring_id]
         assert room.recovery_work("cc-cond")["data"] == {"session": "cc-cond", "status": "due", "message_id": ring_id}
     finally:
         store.close()
@@ -1868,7 +1872,7 @@ def test_single_wake_evaluator_parity_process_gone_and_not_known(
     engine: str,
     m1_state: str,
 ) -> None:
-    """I-9 alive, not known, process gone, and host rebooted agree identically across worker.evaluate_wake, _wake_is_due, first_due_waiting_message, and Room.recovery_work."""
+    """I-9 alive, not known, process gone, and host rebooted agree identically across worker.evaluate_wake, _wake_is_due, due_waiting_messages, and Room.recovery_work."""
     from engine.room import Room, _SnapshotTx
 
     proc_root, boot_path = _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-pg1", live_pids={5001: 7001})
@@ -1935,7 +1939,8 @@ def test_single_wake_evaluator_parity_process_gone_and_not_known(
                 )
                 assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is expected_due
                 assert state_messages._wake_is_due(rtx, gone_wake, 1100.0) is expected_due
-                assert state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0) == (
+                due_rows = state_messages.due_waiting_messages(rtx, ["cc-cond"], now=1100.0, limit=1)
+                assert (due_rows[0]["id"] if due_rows else None) == (
                     ring_id if expected_due else None
                 )
             rec = room.recovery_work("cc-cond")

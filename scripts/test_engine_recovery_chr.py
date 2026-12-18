@@ -1,4 +1,4 @@
-"""Unit 2 checkpoint 2c-hooks tests for X20 + CH-R (SO_PEERPIDFD attestation, first_due_waiting_message, recovery_work, next_generation).
+"""Unit 2 checkpoint 2c-hooks tests for X20 + CH-R (SO_PEERPIDFD attestation, due_waiting_messages, recovery_work, next_generation).
 
 Private temporary / in-memory SQLite stores only.
 """
@@ -200,11 +200,11 @@ def test_attested_peer_unit_so_peerpidfd_p1_and_pid_reuse(
     assert exc_reuse.value.code == "not_attested"
 
 
-def test_first_due_waiting_message_and_recovery_work_and_room(
+def test_due_waiting_messages_and_recovery_work_and_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """first_due_waiting_message, sessions.recovery_work, and Room.recovery_work evaluate core facts uniformly."""
+    """due_waiting_messages(..., limit=1), sessions.recovery_work, and Room.recovery_work evaluate core facts uniformly."""
     _setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-1")
     store = Store.memory()
     state_schema.ensure(store)
@@ -250,8 +250,9 @@ def test_first_due_waiting_message_and_recovery_work_and_room(
                 "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                 "VALUES ('w1', 'steer', 'job:oc-base-warm', 'ses_cond', 'w', 'now', 'queue', 100.0, 'waiting', 0)"
             ).lastrowid
-            assert messages.first_due_waiting_message(tx, ["ses_cond"], now=1000.0, exclude_warm=True) is None
-            assert messages.first_due_waiting_message(tx, ["ses_cond"], now=1000.0, exclude_warm=False) == m_warm
+            assert messages.due_waiting_messages(tx, ["ses_cond"], now=1000.0, exclude_warm=True, limit=1) == []
+            due_warm = messages.due_waiting_messages(tx, ["ses_cond"], now=1000.0, exclude_warm=False, limit=1)
+            assert [row["id"] for row in due_warm] == [m_warm]
 
             # Future at:T skipped; superseded skipped; gone:<open> skipped; sealed program skipped
             m_future = tx.execute(
@@ -275,11 +276,12 @@ def test_first_due_waiting_message_and_recovery_work_and_room(
                 "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
                 "VALUES ('sealed-m', 'steer', 'ses_primary', 'program:[ap:PRGSEAL]', 'sp', 'now', 'steer', 105.0, 'waiting', 0)"
             )
-            assert messages.first_due_waiting_message(tx, ["ses_cond", "program:[ap:PRGSEAL]"], now=1000.0) is None
+            assert messages.due_waiting_messages(tx, ["ses_cond", "program:[ap:PRGSEAL]"], now=1000.0, limit=1) == []
             assert sessions.recovery_work(tx, "ses_cond", now=1000.0) == {"status": "none", "message_id": None}
 
             # Advance clock past at:2000 -> m_future becomes due!
-            assert messages.first_due_waiting_message(tx, ["ses_cond"], now=2000.0) == m_future
+            due_future = messages.due_waiting_messages(tx, ["ses_cond"], now=2000.0, limit=1)
+            assert [row["id"] for row in due_future] == [m_future]
 
             # NULL sender (C7 carried) on held program:[ap:PRGOPEN] is KEPT even when exclude_warm=True!
             m_prog_null = tx.execute(

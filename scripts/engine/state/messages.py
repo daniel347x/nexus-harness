@@ -815,7 +815,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, first_due_waiting_message, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, pre/post-pass close_requested_at, and I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
+#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, pre/post-pass close_requested_at, and I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
 # ]
 def evaluate_wake(
     tx: Any,
@@ -957,21 +957,31 @@ def _wake_is_due(
 
 
 # @beacon[
-#   id=engine.state.messages@first_due_waiting_message,
+#   id=engine.state.messages@due_waiting_messages,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE shared core due-waiting-message admissibility evaluator (CH-R; consumed by sessions.recovery_work and Room.recovery_work): scans idx_messages_to_state_id across addresses ordered by id ASC, optionally excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, delegates all wake checks to the single shared evaluate_wake (via _wake_is_due, excluding recipient liveness), and returns lowest admissible id or None.,
+#   comment=ONE shared core due-waiting-message admissibility scanner (CH-R and Neon turn-boundary stop guard; consumed by sessions.recovery_work, Room.recovery_work, and sessions.stop): scans idx_messages_to_state_id across deduplicated addresses ordered by id ASC, optionally filtering kinds and excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, delegates all wake checks to the single shared evaluate_wake (via _wake_is_due, excluding recipient liveness), and returns admissible row dicts up to limit.,
 # ]
-def first_due_waiting_message(
+def due_waiting_messages(
     tx: Any,
     addresses: Sequence[str],
     *,
     now: float,
+    kinds: Sequence[str] | None = None,
     exclude_warm: bool = True,
+    limit: int | None = None,
     read_proc: Callable[..., str] | None = None,
     boot_id_path: Path | None = None,
-) -> int | None:
-    """Return the lowest admissible due waiting message id across `addresses`, or `None`."""
+) -> list[dict[str, Any]]:
+    """Return admissible due waiting message rows across `addresses` ordered by `id ASC`, up to `limit`."""
+    if limit is not None and limit <= 0:
+        return []
+    allowed_kinds: frozenset[str] | None = None
+    if kinds is not None:
+        allowed_kinds = frozenset(kinds)
+        if not allowed_kinds:
+            return []
+
     unique_addrs: list[str] = []
     seen_addrs: set[str] = set()
     for addr in addresses:
@@ -979,13 +989,13 @@ def first_due_waiting_message(
             seen_addrs.add(addr)
             unique_addrs.append(addr)
     if not unique_addrs:
-        return None
+        return []
 
     candidates: list[Any] = []
     for addr in unique_addrs:
         if exclude_warm:
             rows = tx.execute(
-                """SELECT id, "to", wake, carry_of FROM messages
+                """SELECT id, kind, "to", wake, carry_of FROM messages
                    WHERE "to" = ? AND state = 'waiting'
                      AND (sender IS NULL OR sender != 'job:oc-base-warm')
                    ORDER BY id ASC""",
@@ -993,7 +1003,7 @@ def first_due_waiting_message(
             ).fetchall()
         else:
             rows = tx.execute(
-                """SELECT id, "to", wake, carry_of FROM messages
+                """SELECT id, kind, "to", wake, carry_of FROM messages
                    WHERE "to" = ? AND state = 'waiting'
                    ORDER BY id ASC""",
                 (addr,),
@@ -1001,12 +1011,15 @@ def first_due_waiting_message(
         candidates.extend(rows)
 
     if not candidates:
-        return None
+        return []
     candidates.sort(key=lambda r: int(r["id"]))
 
     prog_open_cache: dict[str, bool] = {}
     ts = float(now)
+    due: list[dict[str, Any]] = []
     for row in candidates:
+        if allowed_kinds is not None and row["kind"] not in allowed_kinds:
+            continue
         to_addr = row["to"]
         if isinstance(to_addr, str) and to_addr.startswith("program:"):
             prog_id = to_addr[len("program:") :]
@@ -1021,8 +1034,18 @@ def first_due_waiting_message(
         if is_superseded(tx, root_id):
             continue
         if _wake_is_due(tx, row["wake"], ts, read_proc=read_proc, boot_id_path=boot_id_path):
-            return int(row["id"])
-    return None
+            due.append(
+                {
+                    "id": int(row["id"]),
+                    "kind": str(row["kind"]),
+                    "to": str(row["to"]),
+                    "wake": str(row["wake"]),
+                    "carry_of": row["carry_of"],
+                }
+            )
+            if limit is not None and len(due) >= limit:
+                break
+    return due
 
 
 # @beacon[

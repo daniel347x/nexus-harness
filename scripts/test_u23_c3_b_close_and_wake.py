@@ -663,8 +663,8 @@ def test_wo5_case_a_dead_gone_worker_makes_covered_ring_due(
                 tx, key=f"ring:cc-cond:{m1['id']}", kind="ring", sender="cc-cond",
                 to="cc-cond", body="wake", wake=f"covered:{m1['id']}", delivery="steer",
             )
-            due_id = state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0)
-            assert due_id == ring["id"]
+            due_rows = state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1)
+            assert [row["id"] for row in due_rows] == [ring["id"]]
 
         rec = Room.over(store).recovery_work("cc-cond")
         assert rec["ok"] is True
@@ -710,7 +710,7 @@ def test_wo5_case_b_not_known_process_holds_covered_ring_false(
                 tx, key=f"ring:cc-cond:{m1['id']}", kind="ring", sender="cc-cond",
                 to="cc-cond", body="wake", wake=f"covered:{m1['id']}", delivery="steer",
             )
-            assert state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0) is None
+            assert state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1) == []
 
         rec = Room.over(store).recovery_work("cc-cond")
         assert rec["ok"] is True
@@ -758,7 +758,7 @@ def test_wo5_case_c_closed_worker_makes_waiting_covered_ring_due(tmp_path: Path,
                     to="cc-cond", body="wake", wake=f"covered:{m1['id']}", delivery="steer",
                 )
                 ring_id = ring["id"]
-            assert state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0) == ring_id
+            assert [row["id"] for row in state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1)] == [ring_id]
 
         rec = Room.over(store).recovery_work("cc-cond")
         assert rec["ok"] is True
@@ -802,7 +802,7 @@ def test_wo5_case_d_carried_m1_holds_false_until_carry_covered_returned_closed_o
                 to="cc-cond", body="wake", wake=f"covered:{m1['id']}", delivery="steer",
             )
             # Must stay False even though covered_seq (2) >= M1.passed_seq (1) because newest carry C1 is still waiting!
-            assert state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0) is None
+            assert state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1) == []
 
         rec_wait = Room.over(store).recovery_work("cc-cond")
         assert rec_wait["ok"] is True and rec_wait["data"]["status"] == "none"
@@ -813,19 +813,19 @@ def test_wo5_case_d_carried_m1_holds_false_until_carry_covered_returned_closed_o
                 "UPDATE messages SET state = 'passed', passed_to = 'wk-carry', passed_seq = 3, generation = 2 WHERE id = ?",
                 (c1["id"],),
             )
-            assert state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0) is None
+            assert state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1) == []
 
         # Once C1 itself is covered (covered_seq=3 >= 3), ring becomes due!
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET covered_seq = 3 WHERE id = 'wk-carry'")
-            assert state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0) == ring["id"]
+            assert [row["id"] for row in state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1)] == [ring["id"]]
         assert Room.over(store).recovery_work("cc-cond")["data"]["message_id"] == ring["id"]
 
         # Reset covered_seq back to 2 and mark C1 returned -> also makes ring due!
         with store.write("state") as tx:
             tx.execute("UPDATE sessions SET covered_seq = 2 WHERE id = 'wk-carry'")
             tx.execute("UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ?", (c1["id"],))
-            assert state_messages.first_due_waiting_message(tx, ["cc-cond"], now=200.0) == ring["id"]
+            assert [row["id"] for row in state_messages.due_waiting_messages(tx, ["cc-cond"], now=200.0, limit=1)] == [ring["id"]]
         assert Room.over(store).recovery_work("cc-cond")["data"]["message_id"] == ring["id"]
 
 

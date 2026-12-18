@@ -3400,3 +3400,543 @@ def test_one_answer_rule_idempotent_on_root_key(tmp_path, monkeypatch):
             assert warm_msg["delivery"] == "queue"
     finally:
         store.close()
+
+
+# ==============================================================================
+# [ap:AOSNVP] B2 / B7 · Neon stop guard, _owed_messages, and due_waiting_messages
+# ==============================================================================
+
+
+def _b2_caller_env(sid: str, *, engine: str = "antigravity", generation: int = 1) -> dict[str, str]:
+    if engine == "antigravity":
+        return {
+            "AGY_CONTEXT_GENERATION": str(generation),
+            "AGY_CONTEXT_BINDING": f"tok-{sid}",
+        }
+    if engine == "claude":
+        return {
+            "CC_CONTEXT_GENERATION": str(generation),
+            "CC_CONTEXT_BINDING": f"tok-{sid}",
+        }
+    return {}
+
+
+def test_neon_stop_guard_blocks_due_waiting_kinds_and_rolls_back_all_effects(tmp_path, monkeypatch):
+    """B2: Neon self-close and quick-lead auto-seal refuse due steer/ask/answer/carry (incl. held seat & covered wake) with full rollback."""
+    from engine.mark import schema as mark_schema
+
+    mod_name = "_test_aosnvp_b2_stop_rollback"
+    x5_calls: list[dict[str, Any]] = []
+    x6_calls: list[dict[str, Any]] = []
+    x7_calls: list[dict[str, Any]] = []
+
+    def make_f3(ctx: Any) -> dict[str, Any]:
+        def x7_hook(tx: Any, **kw: Any) -> None:
+            tx.execute("INSERT INTO alloc_b2_log(program) VALUES (?)", (kw["program"],))
+            x7_calls.append(kw)
+
+        return {"X7": x7_hook}
+
+    _reg_mod(
+        monkeypatch,
+        mod_name,
+        {
+            "make_f2": lambda ctx: {"X6": lambda tx, **kw: x6_calls.append(kw)},
+            "make_f3": make_f3,
+            "make_f5": lambda ctx: {"X5": lambda tx, **kw: x5_calls.append(kw)},
+        },
+    )
+    cfg = _write_ownership_toml(
+        tmp_path,
+        fillers_toml=(
+            f'[[extension_fillers]]\npiece = "F2"\nfactory = "{mod_name}:make_f2"\ninterfaces = ["X6"]\n\n'
+            f'[[extension_fillers]]\npiece = "F3"\nfactory = "{mod_name}:make_f3"\ninterfaces = ["X7"]\nstore_modules = ["alloc"]\n\n'
+            f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X5"]\n'
+        ),
+    )
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store(tmp_path / "b2_wait.sqlite3")
+    try:
+        mark_schema.ensure(store)
+        with store.write("alloc") as atx:
+            atx.execute("CREATE TABLE IF NOT EXISTS alloc_b2_log (program TEXT NOT NULL)")
+
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+            programs.birth(tx, id="[ap:B2Q001]", kind="quick", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+            # Quick-lead Neon session (close_on_done=0, close=False -> will_auto_seal_quick=True on --done)
+            _seed_session(
+                tx,
+                "agy_qlead",
+                engine="antigravity",
+                role="conductor",
+                program="[ap:B2Q001]",
+                seat="program:[ap:B2Q001]",
+                seat_number=1,
+                holds_seat=1,
+                close_on_done=0,
+            )
+            m_q1, _ = messages.insert_message(
+                tx, key="b2-q1", kind="steer", sender="ses_mgr", to="agy_qlead", body="work", delivery="steer"
+            )
+            _mark_passed(tx, m_q1["id"], passed_to="agy_qlead", passed_seq=1, generation=1)
+            # Due waiting steer addressed to held program seat
+            m_seat_steer, _ = messages.insert_message(
+                tx, key="b2-seat-steer", kind="steer", sender="ses_mgr", to="program:[ap:B2Q001]", body="veto", delivery="steer"
+            )
+
+        with pytest.raises(StateRefused) as exc_seal:
+            sessions.stop(
+                store, caller="agy_qlead", covers=m_q1["id"], kind="done", close=False,
+                env=_b2_caller_env("agy_qlead"), now=200.0,
+            )
+        assert exc_seal.value.code == "waiting_mail_pending"
+        assert exc_seal.value.details["message_ids"] == [m_seat_steer["id"]]
+        assert exc_seal.value.details["uncovered_message_ids"] == []
+        assert exc_seal.value.details["waiting_message_ids"] == [m_seat_steer["id"]]
+        assert exc_seal.value.details["kinds"] == ["steer"]
+        assert exc_seal.value.details["addresses"] == ["program:[ap:B2Q001]"]
+        assert f"oc.sh card --waiting --covers M-{m_q1['id']}" in exc_seal.value.message
+
+        # Full atomic rollback: zero cover/stop/stance/notice/seal/close/extension writes committed.
+        srow = store.read("SELECT covered_seq, stop_kind, stopped_at, close_requested_at FROM sessions WHERE id = 'agy_qlead'")[0]
+        assert srow["covered_seq"] == 0
+        assert srow["stop_kind"] is None
+        assert srow["stopped_at"] is None
+        assert srow["close_requested_at"] is None
+        prow = store.read("SELECT lifecycle, stance FROM programs WHERE id = '[ap:B2Q001]'")[0]
+        assert prow["lifecycle"] == "open"
+        assert prow["stance"] is None
+        assert store.read("SELECT id FROM messages WHERE key LIKE 'stop-done:%'") == []
+        assert store.read("SELECT program FROM alloc_b2_log") == []
+        assert x5_calls == [] and x6_calls == [] and x7_calls == []
+
+        # Each of ask, answer, carry on direct Neon session blocks close_on_done=1 and explicit close=True.
+        for idx, wait_kind in enumerate(("ask", "answer", "carry"), start=1):
+            sid = f"agy_w_{wait_kind}"
+            with store.write("state") as tx:
+                _seed_session(tx, sid, engine="antigravity", role="worker", close_on_done=1 if idx % 2 else 0)
+                m_base, _ = messages.insert_message(
+                    tx, key=f"b2-base-{wait_kind}", kind="steer", sender="ses_mgr", to=sid, body="init", delivery="steer"
+                )
+                _mark_passed(tx, m_base["id"], passed_to=sid, passed_seq=1, generation=1)
+                if wait_kind == "ask":
+                    m_wait, _ = messages.insert_message(
+                        tx, key=f"b2-w-{wait_kind}", kind="ask", sender="ses_mgr", to=sid, body="q?", delivery="queue"
+                    )
+                elif wait_kind == "answer":
+                    m_ask, _ = messages.insert_message(
+                        tx, key=f"b2-ask-for-ans-{idx}", kind="ask", sender=sid, to="ses_mgr", body="help", delivery="queue"
+                    )
+                    m_wait, _ = messages.insert_message(
+                        tx, key=f"b2-w-{wait_kind}", kind="answer", sender="ses_mgr", to=sid, reply_to=m_ask["id"], body="ans", delivery="steer"
+                    )
+                else:
+                    m_orig, _ = messages.insert_message(
+                        tx, key=f"b2-orig-carry-{idx}", kind="steer", sender="ses_mgr", to=sid, body="orig", delivery="steer"
+                    )
+                    _mark_passed(tx, m_orig["id"], passed_to=sid, passed_seq=0, generation=1)
+                    carry_res = messages.carry(tx, m_orig["id"], now=150.0)
+                    assert carry_res is not None
+                    m_wait = carry_res[0]
+
+            with pytest.raises(StateRefused) as exc_k:
+                sessions.stop(
+                    store,
+                    caller=sid,
+                    covers=m_base["id"],
+                    kind="done",
+                    close=(idx % 2 == 0),
+                    env=_b2_caller_env(sid),
+                    now=210.0,
+                )
+            assert exc_k.value.code == "waiting_mail_pending"
+            assert exc_k.value.details["waiting_message_ids"] == [m_wait["id"]]
+            assert exc_k.value.details["kinds"] == [wait_kind]
+            assert store.read("SELECT covered_seq, close_requested_at FROM sessions WHERE id = ?", (sid,))[0]["covered_seq"] == 0
+            assert store.read("SELECT close_requested_at FROM sessions WHERE id = ?", (sid,))[0]["close_requested_at"] is None
+
+        # Naturally due wake='covered:<covers>' waiting steer triggers waiting_mail_pending and rolls back covered_seq.
+        with store.write("state") as tx:
+            _seed_session(tx, "agy_covwake", engine="antigravity", role="worker", close_on_done=1)
+            m_c1, _ = messages.insert_message(
+                tx, key="b2-cw-1", kind="steer", sender="ses_mgr", to="agy_covwake", body="step 1", delivery="steer"
+            )
+            _mark_passed(tx, m_c1["id"], passed_to="agy_covwake", passed_seq=1, generation=1)
+            m_cw, _ = messages.insert_message(
+                tx,
+                key="b2-cw-2",
+                kind="steer",
+                sender="ses_mgr",
+                to="agy_covwake",
+                body="after cover",
+                wake=f"covered:{m_c1['id']}",
+                delivery="steer",
+            )
+        with pytest.raises(StateRefused) as exc_cw:
+            sessions.stop(
+                store, caller="agy_covwake", covers=m_c1["id"], kind="done", close=True,
+                env=_b2_caller_env("agy_covwake"), now=220.0,
+            )
+        assert exc_cw.value.code == "waiting_mail_pending"
+        assert exc_cw.value.details["waiting_message_ids"] == [m_cw["id"]]
+        cw_srow = store.read("SELECT covered_seq, close_requested_at FROM sessions WHERE id = 'agy_covwake'")[0]
+        assert cw_srow["covered_seq"] == 0 and cw_srow["close_requested_at"] is None
+
+        # Replaced holder (holds_seat=0) is NOT blocked by mail addressed to its former seat.
+        with store.write("state") as tx:
+            _seed_session(
+                tx,
+                "agy_former",
+                engine="antigravity",
+                role="conductor",
+                program="[ap:B2Q001]",
+                seat="program:[ap:B2Q001]",
+                seat_number=0,
+                holds_seat=0,
+                close_on_done=1,
+            )
+            m_f1, _ = messages.insert_message(
+                tx, key="b2-former-1", kind="steer", sender="ses_mgr", to="agy_former", body="old", delivery="steer"
+            )
+            _mark_passed(tx, m_f1["id"], passed_to="agy_former", passed_seq=1, generation=1)
+        res_former = sessions.stop(
+            store, caller="agy_former", covers=m_f1["id"], kind="done", close=True,
+            env=_b2_caller_env("agy_former"), now=230.0,
+        )
+        assert res_former["changed"] is True
+        assert res_former["closes"] == [("agy_former", 1)]
+    finally:
+        store.close()
+
+
+def test_neon_stop_guard_blocks_delivered_uncovered_and_passing_rows_with_zero_writes(tmp_path, monkeypatch):
+    """B2: Neon self-close and quick auto-seal refuse uncovered passed (incl. null-sender) and non-warm passing rows, excluding warm."""
+    from engine.mark import schema as mark_schema
+
+    cfg = _write_ownership_toml(tmp_path)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store(tmp_path / "b2_owed.sqlite3")
+    try:
+        mark_schema.ensure(store)
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+            programs.birth(tx, id="[ap:B2Q002]", kind="quick", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+
+            # 1. Delivered uncovered passed row + combined due waiting row
+            _seed_session(tx, "agy_owed", engine="antigravity", role="worker", close_on_done=1)
+            m1, _ = messages.insert_message(tx, key="b2-o1", kind="steer", sender="ses_mgr", to="agy_owed", body="1", delivery="steer")
+            m2, _ = messages.insert_message(tx, key="b2-o2", kind="carry", sender=None, to="agy_owed", body="2", delivery="steer")
+            _mark_passed(tx, m1["id"], passed_to="agy_owed", passed_seq=1, generation=1)
+            _mark_passed(tx, m2["id"], passed_to="agy_owed", passed_seq=2, generation=1)
+            m3_wait, _ = messages.insert_message(tx, key="b2-o3", kind="steer", sender="ses_mgr", to="agy_owed", body="3", delivery="steer")
+
+            # 2. Non-warm passing row
+            _seed_session(tx, "agy_passing", engine="antigravity", role="worker", close_on_done=1)
+            mp1, _ = messages.insert_message(tx, key="b2-p1", kind="steer", sender="ses_mgr", to="agy_passing", body="1", delivery="steer")
+            _mark_passed(tx, mp1["id"], passed_to="agy_passing", passed_seq=1, generation=1)
+            mp2, _ = messages.insert_message(tx, key="b2-p2", kind="steer", sender="ses_mgr", to="agy_passing", body="2", delivery="steer")
+            tx.execute("UPDATE messages SET state = 'passing', passed_to = 'agy_passing', generation = 1 WHERE id = ?", (mp2["id"],))
+
+            # 3. Quick-lead auto-seal with delivered uncovered row
+            _seed_session(
+                tx,
+                "agy_qowed",
+                engine="antigravity",
+                role="conductor",
+                program="[ap:B2Q002]",
+                seat="program:[ap:B2Q002]",
+                seat_number=1,
+                holds_seat=1,
+                close_on_done=0,
+            )
+            mq1, _ = messages.insert_message(tx, key="b2-qo1", kind="steer", sender="ses_mgr", to="agy_qowed", body="1", delivery="steer")
+            mq2, _ = messages.insert_message(tx, key="b2-qo2", kind="steer", sender="ses_mgr", to="agy_qowed", body="2", delivery="steer")
+            _mark_passed(tx, mq1["id"], passed_to="agy_qowed", passed_seq=1, generation=1)
+            _mark_passed(tx, mq2["id"], passed_to="agy_qowed", passed_seq=2, generation=1)
+
+            # 4. Warm-only uncovered passed row does NOT block
+            _seed_session(tx, "agy_warm_only", engine="antigravity", role="worker", close_on_done=1)
+            mw1, _ = messages.insert_message(tx, key="b2-wo1", kind="steer", sender="ses_mgr", to="agy_warm_only", body="1", delivery="steer")
+            mw_warm, _ = messages.insert_message(
+                tx, key="b2-wo-warm", kind="steer", sender="job:oc-base-warm", to="agy_warm_only", body="w", delivery="queue"
+            )
+            _mark_passed(tx, mw1["id"], passed_to="agy_warm_only", passed_seq=1, generation=1)
+            _mark_passed(tx, mw_warm["id"], passed_to="agy_warm_only", passed_seq=2, generation=1)
+
+        with pytest.raises(StateRefused) as exc_owed:
+            sessions.stop(
+                store, caller="agy_owed", covers=m1["id"], kind="done", close=True,
+                env=_b2_caller_env("agy_owed"), now=200.0,
+            )
+        assert exc_owed.value.code == "waiting_mail_pending"
+        assert exc_owed.value.details["uncovered_message_ids"] == [m2["id"]]
+        assert exc_owed.value.details["waiting_message_ids"] == [m3_wait["id"]]
+        assert exc_owed.value.details["message_ids"] == [m2["id"], m3_wait["id"]]
+        assert f"M-{m2['id']}" in exc_owed.value.message
+        assert f"oc.sh card --waiting --covers M-{m1['id']}" in exc_owed.value.message
+        assert store.read("SELECT covered_seq, close_requested_at FROM sessions WHERE id = 'agy_owed'")[0]["covered_seq"] == 0
+
+        with pytest.raises(StateRefused) as exc_pass:
+            sessions.stop(
+                store, caller="agy_passing", covers=mp1["id"], kind="done", close=True,
+                env=_b2_caller_env("agy_passing"), now=205.0,
+            )
+        assert exc_pass.value.code == "waiting_mail_pending"
+        assert exc_pass.value.details["uncovered_message_ids"] == [mp2["id"]]
+        assert exc_pass.value.details["waiting_message_ids"] == []
+        assert store.read("SELECT covered_seq, close_requested_at FROM sessions WHERE id = 'agy_passing'")[0]["covered_seq"] == 0
+
+        with pytest.raises(StateRefused) as exc_qowed:
+            sessions.stop(
+                store, caller="agy_qowed", covers=mq1["id"], kind="done", close=False,
+                env=_b2_caller_env("agy_qowed"), now=210.0,
+            )
+        assert exc_qowed.value.code == "waiting_mail_pending"
+        assert exc_qowed.value.details["uncovered_message_ids"] == [mq2["id"]]
+        assert store.read("SELECT covered_seq FROM sessions WHERE id = 'agy_qowed'")[0]["covered_seq"] == 0
+        assert store.read("SELECT lifecycle FROM programs WHERE id = '[ap:B2Q002]'")[0]["lifecycle"] == "open"
+
+        res_warm = sessions.stop(
+            store, caller="agy_warm_only", covers=mw1["id"], kind="done", close=True,
+            env=_b2_caller_env("agy_warm_only"), now=215.0,
+        )
+        assert res_warm["changed"] is True
+        assert res_warm["closes"] == [("agy_warm_only", 1)]
+    finally:
+        store.close()
+
+
+def test_neon_stop_guard_controls_exclusions_not_known_and_non_neon_engines(tmp_path, monkeypatch):
+    """B2 controls: non-due/superseded/sealed/warm/notice/ring excluded; waiting/already-covered/not-known/non-Neon preserved."""
+    cfg = _write_ownership_toml(tmp_path)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store(tmp_path / "b2_ctrl.sqlite3")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+            _seed_session(tx, "ses_alive", engine="opencode", role="worker")
+            tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:B2SEAL]', 'full', 'sealed')")
+
+            # 1. Neon session with only excluded waiting rows (future, non-due gone, superseded, sealed seat, warm, notice, ring)
+            _seed_session(
+                tx,
+                "agy_excl",
+                engine="antigravity",
+                role="conductor",
+                program="[ap:B2SEAL]",
+                seat="program:[ap:B2SEAL]",
+                seat_number=1,
+                holds_seat=1,
+                close_on_done=1,
+            )
+            m_ex1, _ = messages.insert_message(tx, key="b2-ex1", kind="steer", sender="ses_mgr", to="agy_excl", body="1", delivery="steer")
+            _mark_passed(tx, m_ex1["id"], passed_to="agy_excl", passed_seq=1, generation=1)
+            messages.insert_message(tx, key="b2-fut", kind="steer", sender="ses_mgr", to="agy_excl", body="f", wake="at:9999", delivery="steer")
+            messages.insert_message(tx, key="b2-gone-open", kind="steer", sender="ses_mgr", to="agy_excl", body="g", wake="gone:ses_alive", delivery="steer")
+            m_sup_root, _ = messages.insert_message(tx, key="b2-sup1", kind="steer", sender="ses_mgr", to="agy_excl", body="s1", delivery="steer")
+            messages.insert_message(tx, key="b2-sup2", kind="steer", sender="ses_mgr", to="agy_excl", body="s2", supersedes=m_sup_root["id"], wake="at:9999", delivery="steer")
+            tx.execute(
+                "INSERT INTO messages(key, kind, sender, \"to\", body, wake, delivery, created_at, state, claims) "
+                "VALUES ('b2-sealed-m', 'steer', 'ses_mgr', 'program:[ap:B2SEAL]', 'sp', 'now', 'steer', 100.0, 'waiting', 0)"
+            )
+            messages.insert_message(tx, key="b2-warm", kind="steer", sender="job:oc-base-warm", to="agy_excl", body="w", delivery="queue")
+            messages.notice(tx, key="b2-notice", sender="engine", to="agy_excl", body="info", now=100.0)
+            messages.insert_message(tx, key="b2-ring", kind="ring", sender="ses_mgr", to="agy_excl", body="r", wake="at:50", delivery="steer")
+
+            # 2. Ordinary non-closing --waiting and already-covered total no-op controls on Neon with due steer
+            _seed_session(tx, "agy_wait_ctrl", engine="antigravity", role="worker", close_on_done=1)
+            m_wc1, _ = messages.insert_message(tx, key="b2-wc1", kind="steer", sender="ses_mgr", to="agy_wait_ctrl", body="1", delivery="steer")
+            _mark_passed(tx, m_wc1["id"], passed_to="agy_wait_ctrl", passed_seq=1, generation=1)
+            messages.insert_message(tx, key="b2-wc-due", kind="steer", sender="ses_mgr", to="agy_wait_ctrl", body="due", delivery="steer")
+
+            # 3. Current-generation 'not known' exception vs stale-generation 'not known'
+            _seed_session(tx, "agy_nk_cur", engine="antigravity", role="worker", generation=2, close_on_done=1)
+            m_nkc1, _ = messages.insert_message(tx, key="b2-nkc1", kind="steer", sender="ses_mgr", to="agy_nk_cur", body="1", delivery="steer")
+            _mark_passed(tx, m_nkc1["id"], passed_to="agy_nk_cur", passed_seq=1, generation=2)
+            m_nkc_unk, _ = messages.insert_message(tx, key="b2-nkc-unk", kind="steer", sender="ses_mgr", to="agy_nk_cur", body="u", delivery="steer")
+            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'agy_nk_cur', generation = 2 WHERE id = ?", (m_nkc_unk["id"],))
+            messages.insert_message(tx, key="b2-nkc-wait", kind="steer", sender="ses_mgr", to="agy_nk_cur", body="w", delivery="steer")
+
+            _seed_session(tx, "agy_nk_old", engine="antigravity", role="worker", generation=2, close_on_done=1)
+            m_nko1, _ = messages.insert_message(tx, key="b2-nko1", kind="steer", sender="ses_mgr", to="agy_nk_old", body="1", delivery="steer")
+            _mark_passed(tx, m_nko1["id"], passed_to="agy_nk_old", passed_seq=1, generation=2)
+            m_nko_unk, _ = messages.insert_message(tx, key="b2-nko-unk", kind="steer", sender="ses_mgr", to="agy_nk_old", body="u", delivery="steer")
+            tx.execute("UPDATE messages SET state = 'not known', passed_to = 'agy_nk_old', generation = 1 WHERE id = ?", (m_nko_unk["id"],))
+            m_nko_wait, _ = messages.insert_message(tx, key="b2-nko-wait", kind="steer", sender="ses_mgr", to="agy_nk_old", body="w", delivery="steer")
+
+            # 4. Non-Neon engines (claude, opencode) unaffected
+            for eng, sid in (("claude", "cc_ctrl"), ("opencode", "ses_ctrl")):
+                _seed_session(tx, sid, engine=eng, role="worker", close_on_done=1)
+                m_e1, _ = messages.insert_message(tx, key=f"b2-{eng}-1", kind="steer", sender="ses_mgr", to=sid, body="1", delivery="steer")
+                _mark_passed(tx, m_e1["id"], passed_to=sid, passed_seq=1, generation=1 if eng == "claude" else None)
+                messages.insert_message(tx, key=f"b2-{eng}-due", kind="steer", sender="ses_mgr", to=sid, body="due", delivery="steer")
+
+        # Excluded rows only -> Neon self-close succeeds!
+        res_ex = sessions.stop(
+            store, caller="agy_excl", covers=m_ex1["id"], kind="done", close=True,
+            env=_b2_caller_env("agy_excl"), now=200.0,
+        )
+        assert res_ex["changed"] is True
+        assert res_ex["closes"] == [("agy_excl", 1)]
+
+        # Ordinary non-closing --waiting succeeds with due steer; repeating it (already covered) is a total no-op even with --close!
+        res_wc = sessions.stop(
+            store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="waiting", close=False,
+            env=_b2_caller_env("agy_wait_ctrl"), now=205.0,
+        )
+        assert res_wc["changed"] is True and res_wc["closes"] == []
+        res_noop = sessions.stop(
+            store, caller="agy_wait_ctrl", covers=m_wc1["id"], kind="done", close=True,
+            env=_b2_caller_env("agy_wait_ctrl"), now=210.0,
+        )
+        assert res_noop == {"covered_seq": 1, "changed": False, "closes": [], "seal": None}
+
+        # Current-gen not known -> self-close allowed; older-gen not known -> still guarded!
+        res_nkc = sessions.stop(
+            store, caller="agy_nk_cur", covers=m_nkc1["id"], kind="done", close=True,
+            env=_b2_caller_env("agy_nk_cur", generation=2), now=215.0,
+        )
+        assert res_nkc["changed"] is True and res_nkc["closes"] == [("agy_nk_cur", 2)]
+
+        with pytest.raises(StateRefused) as exc_nko:
+            sessions.stop(
+                store, caller="agy_nk_old", covers=m_nko1["id"], kind="done", close=True,
+                env=_b2_caller_env("agy_nk_old", generation=2), now=220.0,
+            )
+        assert exc_nko.value.code == "waiting_mail_pending"
+        assert exc_nko.value.details["waiting_message_ids"] == [m_nko_wait["id"]]
+
+        # Claude and OpenCode unaffected by Neon-only guard.
+        for eng, sid in (("claude", "cc_ctrl"), ("opencode", "ses_ctrl")):
+            m_id = store.read("SELECT id FROM messages WHERE key = ?", (f"b2-{eng}-1",))[0]["id"]
+            res_eng = sessions.stop(
+                store, caller=sid, covers=m_id, kind="done", close=True,
+                env=_b2_caller_env(sid, engine=eng), now=225.0,
+            )
+            assert res_eng["changed"] is True
+            assert len(res_eng["closes"]) == 1
+    finally:
+        store.close()
+
+
+def test_b7_first_due_waiting_message_deleted():
+    """B7 deletion test: shallow wrapper messages.first_due_waiting_message must be deleted."""
+    assert not hasattr(messages, "first_due_waiting_message")
+
+
+def test_due_waiting_messages_and_owed_index_plans(tmp_path):
+    """B2/B7: due_waiting_messages (dedup, kinds, limit, order), recovery_work parity, and indexed query plans."""
+    from engine.room import Room
+
+    store = _open_store(tmp_path / "b2_b7_plans.sqlite3")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+            programs.birth(tx, id="[ap:B7PRG1]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
+            _seed_session(
+                tx,
+                "agy_scan",
+                engine="antigravity",
+                role="conductor",
+                program="[ap:B7PRG1]",
+                seat="program:[ap:B7PRG1]",
+                seat_number=1,
+                holds_seat=1,
+            )
+            m_note, _ = messages.notice(tx, key="b7-n1", sender="engine", to="agy_scan", body="note", now=100.0)
+            m_st1, _ = messages.insert_message(tx, key="b7-s1", kind="steer", sender="ses_mgr", to="agy_scan", body="s1", delivery="steer")
+            m_st2, _ = messages.insert_message(tx, key="b7-s2", kind="ask", sender="ses_mgr", to="program:[ap:B7PRG1]", body="s2", delivery="queue")
+            m_warm, _ = messages.insert_message(tx, key="b7-w1", kind="steer", sender="job:oc-base-warm", to="agy_scan", body="w", delivery="queue")
+
+            # Deduplicates addresses, orders by id ASC, filters kinds, honors limit and exclude_warm.
+            all_due = messages.due_waiting_messages(
+                tx, ["agy_scan", "agy_scan", "", "program:[ap:B7PRG1]"], now=200.0, exclude_warm=True
+            )
+            assert [r["id"] for r in all_due] == [m_note["id"], m_st1["id"], m_st2["id"]]
+
+            work_due = messages.due_waiting_messages(
+                tx,
+                ["agy_scan", "program:[ap:B7PRG1]"],
+                now=200.0,
+                kinds=("steer", "ask", "answer", "carry"),
+                exclude_warm=True,
+            )
+            assert [(r["id"], r["kind"], r["to"]) for r in work_due] == [
+                (m_st1["id"], "steer", "agy_scan"),
+                (m_st2["id"], "ask", "program:[ap:B7PRG1]"),
+            ]
+
+            lim1 = messages.due_waiting_messages(
+                tx, ["agy_scan", "program:[ap:B7PRG1]"], now=200.0, kinds=("steer", "ask"), limit=1
+            )
+            assert [r["id"] for r in lim1] == [m_st1["id"]]
+            assert messages.due_waiting_messages(tx, ["agy_scan"], now=200.0, limit=0) == []
+            assert messages.due_waiting_messages(tx, ["agy_scan"], now=200.0, kinds=()) == []
+
+            with_warm = messages.due_waiting_messages(tx, ["agy_scan"], now=200.0, exclude_warm=False)
+            assert m_warm["id"] in [r["id"] for r in with_warm]
+
+            # sessions.recovery_work and Room.recovery_work parity via due_waiting_messages(..., limit=1).
+            rec_state = sessions.recovery_work(tx, "agy_scan", now=200.0)
+            assert rec_state == {"status": "due", "message_id": m_note["id"]}
+
+            # _owed_messages and owes_work share single-source semantics.
+            assert sessions.owes_work(tx, "agy_scan") is False
+            m_passed, _ = messages.insert_message(tx, key="b7-p1", kind="steer", sender="ses_mgr", to="agy_scan", body="p", delivery="steer")
+            _mark_passed(tx, m_passed["id"], passed_to="agy_scan", passed_seq=1, generation=1)
+            owed_rows = sessions._owed_messages(tx, "agy_scan", after_seq=0)
+            assert [int(r["id"]) for r in owed_rows] == [m_passed["id"]]
+            assert sessions.owes_work(tx, "agy_scan") is True
+
+        rec_room = Room(store, clock=lambda: 200.0).recovery_work("agy_scan")
+        assert rec_room["ok"] is True
+        assert rec_room["data"] == {"session": "agy_scan", "status": "owed", "message_id": None}
+
+        # EXPLAIN QUERY PLAN checks: zero SCAN messages across _owed_messages and due_waiting_messages queries.
+        eqp_passing = " ".join(
+            r[3]
+            for r in store.read(
+                'EXPLAIN QUERY PLAN SELECT id, kind, "to", state, passed_seq FROM messages '
+                "WHERE passed_to = ? AND state = 'passing' "
+                "AND (sender IS NULL OR sender != 'job:oc-base-warm') ORDER BY id ASC",
+                ("agy_scan",),
+            )
+        )
+        assert (
+            "idx_messages_passing_passed_to" in eqp_passing
+            or "idx_messages_passed_to_state" in eqp_passing
+        ), eqp_passing
+        assert "SCAN messages" not in eqp_passing
+        assert "TEMP B-TREE" not in eqp_passing
+
+        eqp_passed = " ".join(
+            r[3]
+            for r in store.read(
+                'EXPLAIN QUERY PLAN SELECT id, kind, "to", state, passed_seq FROM messages '
+                "WHERE passed_to = ? AND state = 'passed' "
+                "AND (sender IS NULL OR sender != 'job:oc-base-warm') AND passed_seq > ? ORDER BY passed_seq ASC",
+                ("agy_scan", 0),
+            )
+        )
+        assert "idx_messages_owes_work" in eqp_passed
+        assert "SCAN messages" not in eqp_passed
+
+        eqp_due = " ".join(
+            r[3]
+            for r in store.read(
+                'EXPLAIN QUERY PLAN SELECT id, kind, "to", wake, carry_of FROM messages '
+                'WHERE "to" = ? AND state = \'waiting\' '
+                "AND (sender IS NULL OR sender != 'job:oc-base-warm') ORDER BY id ASC",
+                ("agy_scan",),
+            )
+        )
+        assert "idx_messages_to_state_id" in eqp_due
+        assert "SCAN messages" not in eqp_due
+    finally:
+        store.close()
+
+

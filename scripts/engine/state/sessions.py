@@ -244,37 +244,54 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
     return row is not None and row["id"] == session_id
 
 
+def _owed_messages(
+    tx: Any,
+    session_id: str,
+    *,
+    after_seq: int,
+    limit: int | None = None,
+) -> list[Any]:
+    """Single-source indexed query for non-warm `passing` or uncovered `passed` rows owed by `session_id`."""
+    if limit is not None and limit <= 0:
+        return []
+    sql_passing = (
+        'SELECT id, kind, "to", state, passed_seq FROM messages '
+        "WHERE passed_to = ? AND state = 'passing' "
+        "  AND (sender IS NULL OR sender != 'job:oc-base-warm') "
+        "ORDER BY id ASC"
+    )
+    sql_passed = (
+        'SELECT id, kind, "to", state, passed_seq FROM messages '
+        "WHERE passed_to = ? AND state = 'passed' "
+        "  AND (sender IS NULL OR sender != 'job:oc-base-warm') "
+        "  AND passed_seq > ? "
+        "ORDER BY passed_seq ASC"
+    )
+    if limit is not None:
+        passing_rows = tx.execute(f"{sql_passing} LIMIT ?", (session_id, limit)).fetchall()
+        rem = limit - len(passing_rows)
+        if rem <= 0:
+            return list(passing_rows)
+        passed_rows = tx.execute(f"{sql_passed} LIMIT ?", (session_id, after_seq, rem)).fetchall()
+        return [*passing_rows, *passed_rows]
+    return [
+        *tx.execute(sql_passing, (session_id,)).fetchall(),
+        *tx.execute(sql_passed, (session_id, after_seq)).fetchall(),
+    ]
+
+
 # @beacon[
 #   id=engine.state.sessions@owes_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source two-probe bounded owes_work predicate shared with Room.session_owes_work: probes the passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
+#   comment=Single-source two-probe bounded owes_work predicate shared with Room.session_owes_work and Neon sessions.stop via _owed_messages(limit=1): probes the passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
 # ]
 def owes_work(tx: Any, session_id: str) -> bool:
     """Return True iff `session_id` has a non-warm `passing` or uncovered `passed` message."""
     sess = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (session_id,)).fetchone()
     if sess is None:
         raise StateRefused("no_session_row", f"session {session_id!r} has no row")
-
-    passing = tx.execute(
-        """SELECT 1 FROM messages
-           WHERE passed_to = ? AND state = 'passing'
-             AND (sender IS NULL OR sender != 'job:oc-base-warm')
-           LIMIT 1""",
-        (session_id,),
-    ).fetchone()
-    if passing is not None:
-        return True
-
-    uncovered = tx.execute(
-        """SELECT 1 FROM messages
-           WHERE passed_to = ? AND state = 'passed'
-             AND (sender IS NULL OR sender != 'job:oc-base-warm')
-             AND passed_seq > ?
-           LIMIT 1""",
-        (session_id, sess["covered_seq"]),
-    ).fetchone()
-    return uncovered is not None
+    return bool(_owed_messages(tx, session_id, after_seq=int(sess["covered_seq"]), limit=1))
 
 
 def _expand_exclusions(
@@ -1583,7 +1600,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout Room.open_state_watch/Room.message level wait while covers is passing (zero sleep/direct read), Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
+#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout Room.open_state_watch/Room.message level wait while covers is passing (zero sleep/direct read), Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, Neon-only turn-boundary guard before stance/seal/close/X5 refusing waiting_mail_pending (full tx rollback) on closing_self or will_auto_seal_quick when _owed_messages or due_waiting_messages finds non-warm uncovered/due steer/ask/answer/carry (preserving current-gen not known exception), program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
 # ]
 def stop(
     store: Any,
@@ -1711,6 +1728,107 @@ def stop(
         stop_ifaces = ("X5", "X6", "X7") if kind == "done" else (("X5", "X6") if closing_self else ("X5",))
         check_tx_modules(tx, exts, stop_ifaces)
 
+        # Compute quick-lead auto-seal predicate once (preserving loud keep-mark errors) before B2 guard & step 2.
+        will_auto_seal_quick = False
+        if kind == "done" and held_program is not None:
+            prog = tx.execute(
+                "SELECT kind, lifecycle, paused_until FROM programs WHERE id = ?",
+                (held_program,),
+            ).fetchone()
+            from ..room import Room, _is_paused
+
+            if (
+                prog is not None
+                and prog["kind"] == "quick"
+                and prog["lifecycle"] == "open"
+                and not _is_paused(prog["paused_until"], ts)
+            ):
+                marks_res = Room(tx.store).marks(kind="keep", subject=f"program:{held_program}", tx=tx)
+                if not isinstance(marks_res, Mapping) or not marks_res.get("ok"):
+                    code = (
+                        marks_res.get("code", "unknown_coverage")
+                        if isinstance(marks_res, Mapping)
+                        else "unknown_coverage"
+                    )
+                    message = (
+                        marks_res.get("message", "cannot read keep marks")
+                        if isinstance(marks_res, Mapping)
+                        else "cannot read keep marks"
+                    )
+                    raise StateRefused(str(code), str(message))
+                keep_items = marks_res.get("items")
+                if keep_items is None:
+                    keep_items = marks_res.get("data") or []
+                if not keep_items:
+                    will_auto_seal_quick = True
+
+        # Neon turn-boundary stop guard (Items 3 & 4 / B2): before stance, stop-done notice, seal, close, or X5.
+        if caller_row["engine"] == "antigravity" and (closing_self or will_auto_seal_quick):
+            gen = caller_row["generation"]
+            has_not_known = (
+                gen is not None
+                and tx.execute(
+                    "SELECT 1 FROM messages WHERE passed_to = ? AND generation = ? AND state = 'not known' LIMIT 1",
+                    (caller, gen),
+                ).fetchone()
+                is not None
+            )
+            if not has_not_known:
+                owed = _owed_messages(tx, caller, after_seq=int(msg["passed_seq"]))
+                addresses = [caller]
+                if caller_row["holds_seat"] == 1 and isinstance(caller_seat, str) and caller_seat:
+                    addresses.append(caller_seat)
+                pending = messages.due_waiting_messages(
+                    tx,
+                    addresses,
+                    now=ts,
+                    kinds=("steer", "ask", "answer", "carry"),
+                    exclude_warm=True,
+                )
+                if owed or pending:
+                    combined = [*owed, *pending]
+                    owed_ids = [int(r["id"]) for r in owed]
+                    wait_ids = [int(r["id"]) for r in pending]
+                    passed_owed = [r for r in owed if r["state"] == "passed"]
+                    parts: list[str] = []
+                    if owed_ids:
+                        parts.append(
+                            f"{len(owed_ids)} uncovered delivered/in-flight message(s) "
+                            f"({', '.join(f'M-{i}' for i in owed_ids)})"
+                        )
+                    if wait_ids:
+                        parts.append(
+                            f"{len(wait_ids)} due waiting message(s) "
+                            f"({', '.join(f'M-{i}' for i in wait_ids)})"
+                        )
+                    if passed_owed:
+                        newest_passed = int(passed_owed[-1]["id"])
+                        remedy = (
+                            f"cover the newest delivered message (M-{newest_passed}) or run "
+                            f"`oc.sh card --waiting --covers M-{covers}` (without --close) and end this turn before closing"
+                        )
+                    elif owed_ids:
+                        remedy = (
+                            f"run `oc.sh card --waiting --covers M-{covers}` (without --close) "
+                            "and end this turn before closing"
+                        )
+                    else:
+                        remedy = (
+                            f"run `oc.sh card --waiting --covers M-{covers}` (without --close) "
+                            "and end this turn to receive them before closing"
+                        )
+                    raise StateRefused(
+                        "waiting_mail_pending",
+                        f"Neon session {caller} has {' and '.join(parts)}; {remedy}",
+                        details={
+                            "message_ids": [int(r["id"]) for r in combined],
+                            "uncovered_message_ids": owed_ids,
+                            "waiting_message_ids": wait_ids,
+                            "kinds": [str(r["kind"]) for r in combined],
+                            "addresses": sorted({str(r["to"]) for r in combined}),
+                        },
+                    )
+
         # 2. Lead stance + --done finish notice to role:inbox (Design §5.4, Unit 5 B8).
         if held_program is not None:
             programs.set_stance(
@@ -1737,40 +1855,15 @@ def stop(
 
         # 3. Quick-lead --done seal BEFORE own close and X5 (Design §3.1:52, F5 R35b-2, F8 CH-W, Unit 5 B8/D1).
         seal_answer: dict[str, Any] | None = None
-        if kind == "done" and held_program is not None:
-            prog = tx.execute(
-                "SELECT kind, lifecycle, paused_until FROM programs WHERE id = ?",
-                (held_program,),
-            ).fetchone()
-            from ..room import Room, _is_paused
-
-            if (
-                prog is not None
-                and prog["kind"] == "quick"
-                and prog["lifecycle"] == "open"
-                and not _is_paused(prog["paused_until"], ts)
-            ):
-                marks_res = Room(tx.store).marks(kind="keep", subject=f"program:{held_program}", tx=tx)
-                if not isinstance(marks_res, Mapping) or not marks_res.get("ok"):
-                    code = marks_res.get("code", "unknown_coverage") if isinstance(marks_res, Mapping) else "unknown_coverage"
-                    message = (
-                        marks_res.get("message", "cannot read keep marks")
-                        if isinstance(marks_res, Mapping)
-                        else "cannot read keep marks"
-                    )
-                    raise StateRefused(str(code), str(message))
-                keep_items = marks_res.get("items")
-                if keep_items is None:
-                    keep_items = marks_res.get("data") or []
-                if not keep_items:
-                    seal_answer = programs._seal_attested(
-                        tx,
-                        id=held_program,
-                        actor=caller,
-                        door=None,
-                        now=ts,
-                        exts=exts,
-                    )
+        if will_auto_seal_quick and held_program is not None:
+            seal_answer = programs._seal_attested(
+                tx,
+                id=held_program,
+                actor=caller,
+                door=None,
+                now=ts,
+                exts=exts,
+            )
 
         # 4. Own close (--close or close_on_done=1 at --done); no-op if quick-lead seal already closed caller.
         own_close: dict[str, Any] | None = None
@@ -2043,7 +2136,7 @@ def wait_for_no_passing(
 #   id=engine.state.sessions@recovery_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source recovery work evaluator (CH-R; shared with Room.recovery_work and sessions.next_generation): checks owes_work first ('owed'), then messages.first_due_waiting_message over [session_id] plus held non-standing seat (program:[ap:P] or role:primary, excluding job:oc-base-warm while keeping NULL sender) returning {'status': 'owed'|'due'|'none', 'message_id': int|None}.,
+#   comment=Single-source recovery work evaluator (CH-R; shared with Room.recovery_work and sessions.next_generation): checks owes_work first ('owed'), then messages.due_waiting_messages(..., limit=1) over [session_id] plus held non-standing seat (program:[ap:P] or role:primary, excluding job:oc-base-warm while keeping NULL sender) returning {'status': 'owed'|'due'|'none', 'message_id': int|None}.,
 # ]
 def recovery_work(
     tx: Any,
@@ -2064,9 +2157,9 @@ def recovery_work(
     if row["holds_seat"] == 1 and seat_val is not None and seat_val not in _RECOVERABLE_STANDING_SEATS:
         addresses.append(seat_val)
     ts = time.time() if now is None else float(now)
-    mid = messages.first_due_waiting_message(tx, addresses, now=ts, exclude_warm=True)
-    if mid is not None:
-        return {"status": "due", "message_id": mid}
+    due = messages.due_waiting_messages(tx, addresses, now=ts, exclude_warm=True, limit=1)
+    if due:
+        return {"status": "due", "message_id": int(due[0]["id"])}
     return {"status": "none", "message_id": None}
 
 
