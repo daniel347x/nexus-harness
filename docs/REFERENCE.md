@@ -1006,7 +1006,7 @@ role/agent, model/thinking and title. Recent shows active sessions, or the newes
 up to two newest workers when none are active. It fetches no histories. Program headers use the
 same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
 at most one relay marker per busy session from one proxy status batch (a footer line explains it), without
-acquiring history reads; `seat info SID --relay` has the exact relay list.
+acquiring history reads; the exact proxy inventory is at `/_proxy/status?session=SID` on the configured proxy.
 `oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
 the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
