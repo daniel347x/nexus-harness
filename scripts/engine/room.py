@@ -2476,43 +2476,77 @@ class Room:
             db_names=frozenset({db_name, f"{db_name}-wal"}),
         )
 
-    def _walk_answer_chain(
+    def _resolve_answer_chain(
         self,
         reader: Any,
         root_id: int,
-    ) -> tuple[list[dict[str, Any]] | None, tuple[str, str] | None]:
-        """Look up the single answer:<root_id> row via idx_messages_key."""
+    ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+        """Resolve answer:<root_id> and its full supersedes chain via idx_messages_key and idx_messages_supersedes."""
         initial = self._sql_read(
             "SELECT * FROM messages WHERE key = ?",
             (f"answer:{root_id}",),
             tx=reader,
         )
         if not initial:
-            return [], None
+            return {
+                "initial_answer": None,
+                "latest_answer": None,
+                "chain": [],
+                "chain_len": 0,
+                "returned_only": False,
+            }, None
         first_row = initial[0]
         if first_row["kind"] != "answer" or first_row["reply_to"] != root_id:
             return None, ("corrupt_answer_chain", f"initial key answer:{root_id} does not belong to ask M-{root_id}")
-        return [_project_message(first_row)], None
+        first = _project_message(first_row)
+        chain: list[dict[str, Any]] = [first]
+        cur = first
+        visited: set[int] = {int(cur["id"])}
+        while True:
+            sup_rows = self._sql_read(
+                "SELECT * FROM messages WHERE supersedes = ? ORDER BY id ASC",
+                (int(cur["id"]),),
+                tx=reader,
+            )
+            if not sup_rows:
+                break
+            fresh = [_project_message(r) for r in sup_rows if int(r["id"]) not in visited]
+            if not fresh:
+                break
+            non_returned = [item for item in fresh if item["state"] != "returned"]
+            nxt = non_returned[-1] if non_returned else fresh[-1]
+            visited.add(int(nxt["id"]))
+            chain.append(nxt)
+            cur = nxt
+        latest = chain[-1]
+        return {
+            "initial_answer": chain[0],
+            "latest_answer": latest,
+            "chain": chain,
+            "chain_len": len(chain),
+            "returned_only": latest["state"] == "returned",
+        }, None
 
     # @beacon[
     #   id=engine-room@Room.active_answer_for,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Reads the single answer:<root_id> row via idx_messages_key (corrupt_answer_chain on kind/reply_to mismatch) returning the answer or not_found; paired with Room.answers_for.,
+    #   comment=Resolves answer:<root_id> and its supersedes chain via _resolve_answer_chain (corrupt_answer_chain on kind/reply_to mismatch), returning the latest non-returned answer or not_found; paired with Room.answers_for and Room.ask_obligation.,
     # ]
     @_query
     def active_answer_for(self, root_id: int | str, *, tx: Any = None) -> dict[str, Any]:
-        """Return the answer for ask `root_id`, or not_found."""
+        """Return the latest non-returned answer for ask `root_id`, or not_found."""
         rid = _parse_message_id(root_id)
 
         def run(reader: Any) -> dict[str, Any]:
-            chain, err = self._walk_answer_chain(reader, rid)
+            info, err = self._resolve_answer_chain(reader, rid)
             if err is not None:
                 return self._answer(error=err)
-            assert chain is not None
-            if not chain:
+            assert info is not None
+            latest = info["latest_answer"]
+            if latest is None or info["returned_only"]:
                 return self._answer(error=("not_found", f"no answer for ask M-{rid}"))
-            return self._answer(data=chain[-1])
+            return self._answer(data=latest)
 
         if tx is not None:
             return run(tx)
@@ -2528,7 +2562,7 @@ class Room:
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Return the answer list (empty or single answer) for ask `root_id`, paged."""
+        """Return the answer chain for ask `root_id`, paged."""
         rid = _parse_message_id(root_id)
         lim = _limit(limit)
         start = self._id_cursor("answers_for", cursor)
@@ -2538,10 +2572,11 @@ class Room:
             raise ValueError("invalid cursor for this question")
 
         def run(reader: Any) -> dict[str, Any]:
-            chain, err = self._walk_answer_chain(reader, rid)
+            info, err = self._resolve_answer_chain(reader, rid)
             if err is not None:
                 return self._answer(error=err)
-            assert chain is not None
+            assert info is not None
+            chain = info["chain"]
             page = chain[start : start + lim]
             more = (start + lim) < len(chain)
             next_cursor = _cursor("answers_for", start + lim) if (more and page) else None
@@ -2551,6 +2586,241 @@ class Room:
             return run(tx)
         with self.store.read_snapshot() as snap:
             return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.recipient_disposition,
+    #   slice_labels=opc-room-api,opc-mail,opc-data-questions,
+    #   kind=ast,
+    #   comment=Sole delivery-aware Room disposition reader delegating strictly to engine.msg.worker.inspect_recipient: validates recipient and delivery ('steer'|'queue'), returns typed not_found on missing program/session, projects holder_state via _project_session_view, reads fail-closed scheduled_period_s only for scheduled seats, and reports orthogonal last_turn_failed advisories without blocking deliverability.,
+    # ]
+    @_query
+    def recipient_disposition(
+        self,
+        target: str,
+        *,
+        delivery: str = "steer",
+        live: bool = True,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Evaluate delivery-aware recipient disposition via single core evaluator inspect_recipient."""
+        from .desk.fillers import ALLOWED_SCHEDULED_SEATS, _load_scheduled_seats
+        from .msg import vocab, worker
+
+        try:
+            canonical_target = vocab.parse_recipient(target)
+        except vocab.InvalidRecipient as err:
+            raise ValueError(str(err)) from None
+        if not isinstance(delivery, str) or delivery not in vocab.DELIVERIES:
+            raise ValueError(f"delivery must be 'steer' or 'queue', got {delivery!r}")
+
+        live_enabled = bool(live) and tx is None
+
+        def run(reader: Any, work_reader: Any) -> dict[str, Any]:
+            insp = worker.inspect_recipient(work_reader, canonical_target, delivery=delivery)
+            disposition = insp["disposition"]
+            if disposition in ("no_program", "no_session_row"):
+                return self._answer(error=("not_found", f"{disposition}: {canonical_target}"))
+
+            holder_row = insp["holder_row"]
+            holder_state = (
+                self._project_session_view(
+                    holder_row,
+                    reader=reader,
+                    live_enabled=live_enabled,
+                    include_opencode_messages=live_enabled,
+                )
+                if holder_row is not None
+                else None
+            )
+
+            scheduled_period_s: int | None = None
+            if insp["target_kind"] == "standing_seat" and canonical_target in ALLOWED_SCHEDULED_SEATS:
+                schedule = _load_scheduled_seats()
+                scheduled_period_s = schedule.get(canonical_target)
+
+            advisories: list[str] = []
+            if holder_state is not None and holder_state.get("close_requested_at") is None:
+                if holder_state.get("engine") == "antigravity" and holder_state.get("generation") is not None:
+                    latest_reply: sqlite3.Row | None = None
+                    for st in ("passed", "not known"):
+                        rows = self._sql_read(
+                            "SELECT id, reply_error FROM messages INDEXED BY idx_messages_passed_to_state "
+                            "WHERE passed_to = ? AND state = ? AND generation = ? AND replied_at IS NOT NULL "
+                            "ORDER BY id DESC LIMIT 1",
+                            (holder_state["id"], st, holder_state["generation"]),
+                            tx=reader,
+                        )
+                        if rows and (latest_reply is None or int(rows[0]["id"]) > int(latest_reply["id"])):
+                            latest_reply = rows[0]
+                    if latest_reply is not None and latest_reply["reply_error"] is not None:
+                        advisories.append("last_turn_failed")
+                lto = holder_state.get("last_turn_outcome")
+                if lto == "failed" or (isinstance(lto, Mapping) and lto.get("outcome") == "failed"):
+                    if "last_turn_failed" not in advisories:
+                        advisories.append("last_turn_failed")
+
+            return self._answer(
+                data={
+                    "target": insp["target"],
+                    "target_kind": insp["target_kind"],
+                    "delivery": insp["delivery"],
+                    "disposition": disposition,
+                    "blocking_state": insp["blocking_state"],
+                    "deliverable_now": insp["deliverable_now"],
+                    "action_needed": insp["action_needed"],
+                    "program": insp["program"],
+                    "program_lifecycle": insp["program_lifecycle"],
+                    "holder": insp["holder"],
+                    "holder_state": holder_state,
+                    "scheduled_period_s": scheduled_period_s,
+                    "advisories": advisories,
+                }
+            )
+
+        if tx is not None:
+            return run(tx, tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap, _SnapshotTx(snap))
+
+    # @beacon[
+    #   id=engine-room@Room.ask_obligation,
+    #   slice_labels=opc-room-api,opc-mail,opc-data-questions,
+    #   kind=ast,
+    #   comment=Explicit Priority 1-7 ask obligation reader separating mail_state, covered, custodian, sender_disposition (delivery='steer'), answer chain (_resolve_answer_chain), and qualifying recorded desk_rulings; Priority 5 recorded_sender_closed wins over Priority 6 answer_returned while keeping returned answer evidence separately visible, never reading messages.replied_at as answeredness.,
+    # ]
+    @_query
+    def ask_obligation(self, message_id: int | str, *, tx: Any = None) -> dict[str, Any]:
+        """Return orthogonal mail state, coverage, custody, sender disposition, answer evidence, and Priority 1-7 obligation_state for an ask."""
+        from .msg import vocab, worker
+
+        mid = _parse_message_id(message_id)
+
+        def run(reader: Any, work_reader: Any) -> dict[str, Any]:
+            msg_rows = self._sql_read("SELECT * FROM messages WHERE id = ?", (mid,), tx=reader)
+            if not msg_rows:
+                return self._answer(error=("not_found", f"message not found: M-{mid}"))
+            row = msg_rows[0]
+            if row["carry_of"] is not None:
+                root_rows = self._sql_read("SELECT * FROM messages WHERE id = ?", (int(row["carry_of"]),), tx=reader)
+                if not root_rows:
+                    return self._answer(error=("not_found", f"root message not found: M-{row['carry_of']}"))
+                root = root_rows[0]
+            else:
+                root = row
+            root_id = int(root["id"])
+            if root["kind"] != "ask":
+                return self._answer(
+                    error=("invalid_argument", f"not_an_ask: message M-{root_id} has kind {root['kind']!r}, expected 'ask'")
+                )
+
+            carry_rows = self._sql_read(
+                "SELECT * FROM messages WHERE carry_of = ? ORDER BY id DESC LIMIT 1",
+                (root_id,),
+                tx=reader,
+            )
+            latest_env = carry_rows[0] if carry_rows else root
+            mail_state = {
+                "state": latest_env["state"],
+                "latest_message_id": int(latest_env["id"]),
+                "passed_to": latest_env["passed_to"],
+                "passed_seq": latest_env["passed_seq"],
+                "passed_at": latest_env["passed_at"],
+                "returned_why": latest_env["returned_why"],
+            }
+
+            env_state = latest_env["state"]
+            covered: bool | None
+            if env_state == "passed":
+                if latest_env["passed_to"] is not None and latest_env["passed_seq"] is not None:
+                    srows = self._sql_read(
+                        "SELECT covered_seq FROM sessions WHERE id = ?",
+                        (latest_env["passed_to"],),
+                        tx=reader,
+                    )
+                    covered = (srows[0]["covered_seq"] >= latest_env["passed_seq"]) if srows else None
+                else:
+                    covered = False
+            elif env_state in ("waiting", "passing"):
+                covered = False
+            else:
+                covered = None
+
+            relay_rows = self._sql_read(
+                "SELECT to_seat FROM desk_relays INDEXED BY desk_relays_root "
+                "WHERE root_message_id = ? ORDER BY seq DESC LIMIT 1",
+                (root_id,),
+                tx=reader,
+            )
+            custodian = relay_rows[0]["to_seat"] if relay_rows else root["to"]
+
+            sender_disposition: str | None = None
+            if root["sender"]:
+                try:
+                    sender_insp = worker.inspect_recipient(work_reader, root["sender"], delivery="steer")
+                except vocab.InvalidRecipient:
+                    sender_disposition = None
+                else:
+                    sender_disposition = sender_insp["disposition"]
+
+            ans_info, ans_err = self._resolve_answer_chain(reader, root_id)
+            if ans_err is not None:
+                return self._answer(error=ans_err)
+            assert ans_info is not None
+            latest_answer = ans_info["latest_answer"]
+            answer_id = int(latest_answer["id"]) if latest_answer is not None else None
+            answer_state = latest_answer["state"] if latest_answer is not None else None
+            answer_returned_why = latest_answer["returned_why"] if latest_answer is not None else None
+            has_active_answer = latest_answer is not None and latest_answer["state"] != "returned"
+
+            rec_rows = self._sql_read(
+                "SELECT ruling_id FROM desk_rulings INDEXED BY desk_rulings_root "
+                "WHERE root_message_id = ? AND deliver = 'recorded' AND found_answer_id IS NULL "
+                "AND state NOT IN ('overruled', 'wiped') "
+                "ORDER BY written_at_ms DESC, ruling_id DESC LIMIT 1",
+                (root_id,),
+                tx=reader,
+            )
+            recorded_ruling_id = rec_rows[0]["ruling_id"] if rec_rows else None
+
+            # Normative Priority 1-7 precedence table ([ap:TDTYRZ] §3.6 / Tower B2):
+            if root["state"] == "returned":
+                obligation_state = "ask_returned"
+            elif has_active_answer and latest_answer["state"] == "passed":
+                obligation_state = "answered_passed"
+            elif has_active_answer and latest_answer["state"] in ("waiting", "passing"):
+                obligation_state = "answered_waiting"
+            elif has_active_answer and latest_answer["state"] == "not known":
+                obligation_state = "answer_not_known"
+            elif (not has_active_answer) and recorded_ruling_id is not None:
+                obligation_state = "recorded_sender_closed"
+            elif latest_answer is not None and recorded_ruling_id is None:
+                obligation_state = "answer_returned"
+            else:
+                obligation_state = "unanswered"
+
+            return self._answer(
+                data={
+                    "root_id": root_id,
+                    "to": root["to"],
+                    "sender": root["sender"],
+                    "delivery": root["delivery"],
+                    "created_at": root["created_at"],
+                    "mail_state": mail_state,
+                    "covered": covered,
+                    "custodian": custodian,
+                    "sender_disposition": sender_disposition,
+                    "answer_id": answer_id,
+                    "answer_state": answer_state,
+                    "answer_returned_why": answer_returned_why,
+                    "recorded_ruling_id": recorded_ruling_id,
+                    "obligation_state": obligation_state,
+                }
+            )
+
+        if tx is not None:
+            return run(tx, tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap, _SnapshotTx(snap))
 
     @_query
     def recovery_work(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:

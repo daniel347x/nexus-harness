@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-mail`, `opc-engine`, `opc-basic`.
 **Related diagrams:** [fork lane](opc-fork-lane.md) (`opc-fork-lane`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/msg/{vocab,store,worker}.py`, `scripts/oc_steer.py`, `scripts/oc_ask.py`, `scripts/oc_ring.py`, `scripts/oc_inbox_agent.py`, `scripts/oc_runon_alert.py`, `scripts/oc_engine.py`, `scripts/engine/windows_duties.py`, `scripts/oc_standing.py`, `scripts/oc_step.py`, `scripts/conductor_loads.py`, `scripts/oc_relay.py`, `scripts/oc_desk.py`, `config/windows_watch.toml`; `M2`, `M3`, `O1`, `O5`, Wave 30 Unit 4 Chain 1 chunks 2–3, Dan `[ap:U2PV19]`, and Dan `[ap:CDRNX9]` applied; run-on safeguard kept intact). Pending final changed-dependency check: any final Unit 4 Chain 1 delta on `engine/msg/*` / `keeper.py` / `oc_engine.py` / `oc_ask.py` / `oc_steer.py` / `oc_ring.py`.
+**Status:** Updated against `d2/followup-mail-range-2` (Range 2A of `[ap:TDTYRZ]` rev 4 over `b05a11513`: `scripts/engine/msg/worker.py`, `scripts/engine/room.py`, `scripts/oc_steer.py`, `scripts/oc_ask.py`, `scripts/oc_room.py`, `scripts/oc_engage.py`), preserving `M2`/`M3`/`O1`/`O5`, Wave 30 Unit 4 Chain 1 cuts, `[ap:SDBV8V]` `38d5b2e59` next-pause delivery, and the run-on safeguard. *(Range 2B `Mail.step` Step 2 `program-blocked:` notice is deferred pending Context Split B and is not depicted here.)*
 
 All message passing, worker-return wakes, timers, standing-seat check-ins, and Conductor handoffs run through **one** table (`state.messages`), **one** send/loop path (`Mail.send` + `oc_engine.py` `Mail.step` -> `MailWorker.pass_one` / `settle_one`), **one** wake verb (`oc.sh ring`), and **one** page-blind Conductor dispatch step (`oc.sh step`). Switchboard, legacy bookkeeping, G-U10-12 automatic PAGE/COMMITMENT starts (`[ap:U2PV19]`), and Dan's Cuts 1/2/3/5/7 (`[ap:CDRNX9]`) are removed; the `fork_return` lane, Dan's 5-minute Desk intake flow, and the rebuilt run-on safeguard (`plugins/runon-safeguard.ts`, `runon_detector.py`, `oc_runon_alert.py`, `config/runon-vocabulary.json`) stay intact.
 
@@ -11,8 +11,8 @@ All message passing, worker-return wakes, timers, standing-seat check-ins, and C
 ```mermaid
 flowchart TB
     subgraph PROD["Producers · I-3 Attested Callers & Landed M1 / M2 / C3 / O1 / O5 CLIs"]
-        STEER["scripts/oc_steer.py (M2 · Wave 30 [ap:CDRNX9])<br/>--manager | --sid | --socket | --queue | --record | --about | --key<br/>--wait / --max / --deliver-wait (read-only Room observer) · --tripwire | --allocator | --desk<br/>manager_admission (X-8) · ZERO steer offer / fallback-program / note / D4-24 continuation"]
-        ASK["scripts/oc_ask.py<br/>Mail.send(kind='ask') · steer default, explicit --queue<br/>--wait / --wait-on / --max -> correlated Room answer<br/>oc.sh room answer M-<n> --file F"]
+        STEER["scripts/oc_steer.py (M2 · Range 2A)<br/>--manager | --sid | --socket | --queue | --record | --about | --key<br/>Room.recipient_disposition + advisory program G7 · --wait/--max/--deliver-wait<br/>manager_admission (X-8) · ZERO duplicate visibility helper or fallback-program"]
+        ASK["scripts/oc_ask.py (Range 2A)<br/>Mail.send(kind='ask') · steer default, explicit --queue<br/>Room.recipient_disposition + advisory program G7 · --wait/--wait-on -> Room.active_answer_for<br/>oc.sh room answer M-<n> --file F (with Room.recipient_disposition)"]
         RING["scripts/oc_ring.py (M1 · I-10 & F5)<br/>oc.sh ring --on M-<n> (wake='covered:<n>') · --at <time> (wake='at:<canonical>')<br/>oc.sh checkin [--until T] -> Deadlines.checkin ('state','supervision')"]
         STEP["scripts/oc_step.py + conductor_loads.py (C3) · scripts/oc_relay.py (O5)<br/>oc.sh step [ap:P] --return [ap:R] --jobs-file F (page-blind keyed dispatch)<br/>oc.sh relay start | step | wait (ring-and-exit) | status | cancel"]
         INB["scripts/oc_inbox_agent.py (M1) · scripts/oc_standing.py (O1)<br/>inbox_agent: status | beat | show | queue | log | relay (Desk.record_inbox_relay)<br/>standing (6 kept verbs): holder | hand-over | recover | stop | wait-on | check-in"]
@@ -25,13 +25,13 @@ flowchart TB
         TBL[("engine.sqlite3 · state.messages (state v10)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS])<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-seat-cutoff (pause, X19 1 h [ap:MGS0KW]) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
-        WORK["MailWorker (scripts/engine/msg/worker.py)<br/>pass_one (U4-P3): delivers claimed message to Claude/Neon host or OpenCode<br/>settle_one (U4-P4): settles OpenCode delivery via exact inbox match"]
+        WORK["MailWorker (scripts/engine/msg/worker.py · Range 2A)<br/>inspect_recipient + format_delivery_disposition (single delivery-aware owner)<br/>compose_delivered_text: appends stored reply_to on kind='answer' &amp; carried answers<br/>pass_one (U4-P3) · settle_one (U4-P4)"]
     end
 
     subgraph CONS["Recipients & Kept Lanes"]
         COND["program:[ap:P] Conductor & Kept fork_return Lane<br/>receives covered:M1 / gone: rings & steers<br/>(G-U10-12 auto PAGE/COMMITMENT starts cut [ap:U2PV19])"]
         DESK["5-Minute Desk Intake (config/seat_roles.toml period_s=300)<br/>role:inbox -> role:desk (dispatcher -> fresh desk-run) -> role:primary<br/>(opc-desk.md)"]
-        ROOM["Room (I-4 · 135 public methods)<br/>Room.message · Room.messages · Room.answers_for · Room.rings · Room.open_state_watch"]
+        ROOM["Room (I-4 · 132 public methods · Range 2A)<br/>Room.recipient_disposition · Room.ask_obligation (Priority 1-7) · _resolve_answer_chain<br/>Room.message · Room.messages · Room.active_answer_for · Room.answers_for · Room.rings · open_state_watch<br/>oc.sh room mail obligation M-<n> · mail asks --unanswered · _format_mail_row stored reply_to"]
     end
 
     STEER --> SEND

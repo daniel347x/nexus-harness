@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import oc_claude  # noqa: E402
 from published_source import stable_entry  # noqa: E402
 
 OC_SH = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
@@ -74,23 +75,36 @@ def _check_room(answer: Any, verb: str) -> dict[str, Any]:
     return answer
 
 
-def _room_context(session: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Read stored context fill strictly from Room.session fields (zero 1M fallback, zero oc_ask)."""
+def _guard_context_view(session: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project G7 context fill strictly via oc_claude.evaluate_context_guard (zero local threshold math)."""
     if not isinstance(session, Mapping):
-        return {"used": None, "land_by": None, "past": False, "text": "room not known"}
-    tokens = session.get("context_tokens")
-    window = session.get("context_window")
-    target = session.get("context_target")
-    if not isinstance(tokens, (int, float)) or not isinstance(window, (int, float)) or window <= 0:
-        return {"used": None, "land_by": None, "past": False, "text": "room not known"}
-    used = float(tokens) / float(window)
-    land_by = float(target) if isinstance(target, (int, float)) and 0 < float(target) <= 1.0 else None
-    past = bool(land_by is not None and used >= land_by)
+        return {"used": None, "land_by": None, "past": False, "state": "not_known", "text": "room not known"}
+    ev = oc_claude.evaluate_context_guard(session)
+    state = ev.get("state")
+    fraction = ev.get("fraction")
+    land_by = ev.get("land_by")
+    if state == "not_known" or not isinstance(fraction, (int, float)):
+        return {
+            "used": round(float(fraction), 3) if isinstance(fraction, (int, float)) else None,
+            "land_by": land_by,
+            "past": False,
+            "state": "not_known",
+            "reason": ev.get("reason"),
+            "text": "room not known",
+        }
+    past = state == "refuse"
     if land_by is not None:
-        text = f"{used:.0%} of its window, " + ("past its " if past else "") + f"land-by {land_by:.0%}"
+        text = f"{fraction:.0%} of its window, " + ("past its " if past else "") + f"land-by {land_by:.0%}"
     else:
-        text = f"{used:.0%} of its window (land-by not recorded)"
-    return {"used": round(used, 3), "land_by": land_by, "past": past, "text": text}
+        text = f"{fraction:.0%} of its window (land-by not recorded)"
+    return {
+        "used": round(float(fraction), 3),
+        "land_by": land_by,
+        "handoff": ev.get("handoff"),
+        "past": past,
+        "state": state,
+        "text": text,
+    }
 
 
 def _status_from_shows(shows: Any) -> tuple[str, bool | None, str]:
@@ -175,7 +189,7 @@ def _read_card_and_owed(room: Any, program_ap: str) -> tuple[dict[str, Any], lis
 #   id=oc-engage@read_program,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Read one program's engagement facts strictly from Room (program, program_kind, seat, open_sessions, card, owed, reports, messages, active_answer_for, resolve_boom_program); zero Workflowy YAML/tag scraping and zero Room swallows.,
+#   comment=Read one program's engagement facts strictly from Room (program, program_kind, recipient_disposition(delivery='steer'), seat, open_sessions, card, owed, reports, messages, active_answer_for, resolve_boom_program); zero Workflowy YAML/tag scraping and zero Room swallows.,
 # ]
 def read_program(room: Any, handle: str) -> dict[str, Any]:
     """Read one program strictly from Room. Raises RuntimeError on Room errors; returns {handle, error} on not_found."""
@@ -192,6 +206,12 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
         kind = "not recorded"
     else:
         kind = (_check_room(kind_ans, "program_kind").get("data") or {}).get("kind") or "not recorded"
+
+    disp_ans = room.recipient_disposition(f"program:{ap}", delivery="steer", live=True)
+    disp_err = (disp_ans or {}).get("error") if isinstance(disp_ans, dict) else None
+    if isinstance(disp_err, dict) and disp_err.get("code") == "not_found":
+        return {"handle": handle, "ap": ap, "error": f"not_found: {disp_err.get('message') or ap}"}
+    recipient_disp = _check_room(disp_ans, "recipient_disposition").get("data") or {}
 
     seat_ans = _check_room(room.seat(f"program:{ap}"), "seat")
     seat = seat_ans.get("data") or {}
@@ -218,6 +238,7 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
         "title": str(prog.get("title") or prog.get("id") or ap),
         "kind": kind,
         "program": prog,
+        "recipient_disposition": recipient_disp,
         "seat": seat,
         "open_sessions": open_sessions,
         "card": card,
@@ -231,30 +252,65 @@ def read_program(room: Any, handle: str) -> dict[str, Any]:
 #   id=oc-engage@conductor_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Project a program's Conductor strictly from Room.program(P).lead_state and Room.seat('program:<P>'); zero legacy meta rules, zero prefix inference, and zero external context probes.,
+#   comment=Project a program's Conductor strictly from Room.recipient_disposition(delivery='steer') and oc_claude.evaluate_context_guard: checks holder_closed/no_holder/program_sealed/holder_process_gone/process_not_known FIRST so a closed OpenCode Conductor with shows='idle' never reads live=True.,
 # ]
 def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
     prog = look.get("program") or {}
     seat = look.get("seat") or {}
-    lead_id = prog.get("lead") or (seat.get("holder") if seat.get("status") == "held" else None)
-    lead_state = prog.get("lead_state") if isinstance(prog.get("lead_state"), Mapping) else None
-    if not lead_id:
+    disp = look.get("recipient_disposition") if isinstance(look.get("recipient_disposition"), Mapping) else None
+    disposition = disp.get("disposition") if disp is not None else None
+    lead_id = (
+        (disp.get("holder") if disp is not None else None)
+        or prog.get("lead")
+        or (seat.get("holder") if seat.get("status") == "held" else None)
+    )
+    lead_state = (
+        disp.get("holder_state")
+        if (disp is not None and isinstance(disp.get("holder_state"), Mapping))
+        else (prog.get("lead_state") if isinstance(prog.get("lead_state"), Mapping) else None)
+    )
+    if disposition == "no_holder" or not lead_id:
+        why = (
+            "program is sealed"
+            if disposition == "program_sealed"
+            else "program lifecycle not recorded"
+            if disposition == "lifecycle_not_recorded"
+            else "no lead holds program seat"
+        )
         return {
             "session": None,
             "engine": None,
             "number": None,
             "status": "none",
             "live": False,
-            "why": "no lead holds program seat",
+            "why": why,
             "model": None,
             "room": None,
+            "disposition": disposition,
         }
+
     shows = lead_state.get("shows") if lead_state else None
-    status, is_live, why = _status_from_shows(shows)
+    if disposition == "holder_closed" or (lead_state and lead_state.get("close_requested_at") is not None):
+        status, is_live, why = "closed", False, "close requested on Conductor"
+    elif disposition == "holder_process_gone":
+        status, is_live, why = "gone", False, "process is gone"
+    elif disposition == "process_not_known":
+        status, is_live, why = "not known", None, "process is not known"
+    elif disposition == "program_sealed":
+        status, is_live, why = "closed", False, "program is sealed"
+    elif disposition == "lifecycle_not_recorded":
+        status, is_live, why = "not known", None, "program lifecycle not recorded"
+    elif disposition == "generation_not_recorded":
+        status, is_live, why = "not known", None, "generation not recorded"
+    elif disposition == "unknown_engine":
+        status, is_live, why = "not known", None, "unknown engine"
+    else:
+        status, is_live, why = _status_from_shows(shows)
+
     engine = (lead_state.get("engine") if lead_state else None) or seat.get("engine")
     number = (lead_state.get("seat_number") if lead_state else None) or seat.get("seat_number")
     model = (lead_state.get("model") or lead_state.get("requested_model")) if lead_state else None
-    room = _room_context(lead_state) if is_live else None
+    room = _guard_context_view(lead_state) if is_live else None
     return {
         "session": lead_id,
         "engine": engine or "not recorded",
@@ -265,6 +321,7 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
         "why": why,
         "model": model,
         "room": room,
+        "disposition": disposition,
     }
 
 
@@ -272,7 +329,7 @@ def conductor_card(look: Mapping[str, Any]) -> dict[str, Any]:
 #   id=oc-engage@workers_of,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Project non-lead open sessions from Room newest-first: idle, background and mid-turn recipients are askable within the existing recorded context line, using native next-pause delivery.,
+#   comment=Project non-lead open sessions from Room newest-first using oc_claude.evaluate_context_guard: idle, background and mid-turn recipients are askable within their recorded context line, using native next-pause delivery.,
 # ]
 def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict[str, Any]], int]:
     prog = look.get("program") or {}
@@ -284,7 +341,7 @@ def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) ->
     for session in selected:
         shows = session.get("shows")
         status, is_live, why = _status_from_shows(shows)
-        room = _room_context(session) if is_live else None
+        room = _guard_context_view(session) if is_live else None
         if status in ("idle", "background", "mid-turn") and room and room["past"]:
             askable: bool | None = False
             why = f"past its land-by line ({room['land_by']:.0%}): --force-context asks it anyway"
@@ -370,7 +427,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate engagement moves from Room lifecycle, Conductor liveness, recorded context and worker askability; busy asks use native next-pause steering. Emit canonical OC_SH paths with current launch model/variant, program-meta exclusions, Room reopen and quick exclusions templates; optional row stays optional.,
+#   comment=Evaluate engagement moves from Room lifecycle, Conductor disposition/liveness (closing tell/offer and opening resume on closed Conductors), G7 context and worker askability; busy asks use native next-pause steering. Emit canonical OC_SH paths with current launch model/variant, program-meta exclusions, Room reopen and quick exclusions templates; optional row stays optional.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'
@@ -384,6 +441,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     roomy = not room.get("past")
     target = P if live else (c.get("session") or P)
     not_live = {
+        "closed": f"{who} is closed: {c.get('why')}",
         "gone": f"{who} is gone: {c.get('why')}",
         "none": f"no Conductor ({c.get('why')})",
         "not known": f"not known whether {who} is live ({c.get('why')})",

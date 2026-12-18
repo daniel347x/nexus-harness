@@ -85,6 +85,8 @@ def _seed_session(
     context_window: int | None = None,
     context_at: float | None = None,
     context_target: float | None = None,
+    pid: int | None = None,
+    pid_start: int | None = None,
 ) -> dict[str, str]:
     gen = generation
     bhash = None
@@ -104,11 +106,11 @@ def _seed_session(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
                 model, requested_model,
-                generation, boot_id, binding_sha256, run_dir,
+                generation, pid, pid_start, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
                 context_tokens, context_window, context_at, context_target,
                 started_at, close_requested_at, program_kind, close_on_done, label
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0, ?)""",
             (
                 sid,
                 engine,
@@ -119,6 +121,8 @@ def _seed_session(
                 model,
                 requested_model,
                 gen,
+                pid,
+                pid_start,
                 boot_id,
                 bhash,
                 run_dir,
@@ -2567,9 +2571,20 @@ def test_tripwire_enforces_job_identity_primary_target_asks_only_and_cap_uncondi
 
 def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """WO 17 / F15 (11-s11:174): oc_steer enforces G7 over real Room.session facts via oc_ask."""
+    from engine.state import process as state_process
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "7731").mkdir(parents=True, exist_ok=True)
+    (fake_proc / "7731" / "stat").write_text("7731 (claude) S " + "0 " * 18 + "8831\n", encoding="utf-8")
+    fake_boot = tmp_path / "boot_id"
+    fake_boot.write_text("boot-test-1\n", encoding="utf-8")
+    monkeypatch.setattr(state_process, "PROC", fake_proc)
+    monkeypatch.setattr(state_process, "BOOT_ID_PATH", fake_boot)
+
     store = _open_store(tmp_path)
     try:
         caller_env = _seed_session(store, "ses_g7_steer_caller")
@@ -2583,6 +2598,8 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
             context_tokens=660_000,
             context_window=1_000_000,
             context_at=1797354000.0,
+            pid=7731,
+            pid_start=8831,
         )
         _seed_session(
             store,
@@ -2593,6 +2610,8 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
             context_tokens=620_000,
             context_window=1_000_000,
             context_at=1797354000.0,
+            pid=7731,
+            pid_start=8831,
         )
         f = _write_text(tmp_path, "sg7.md", "Steer G7 test.")
         captures: list[str] = []

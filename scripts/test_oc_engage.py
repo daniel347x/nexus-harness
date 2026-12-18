@@ -59,6 +59,44 @@ class FakeRoom:
                 }
         return {"ok": True, "data": {"seat": seat, "status": "no_holder", "holder": None}}
 
+    def recipient_disposition(self, target, *, delivery="steer", live=True):
+        if self._error:
+            return {"ok": False, "error": self._error}
+        if target.startswith("program:"):
+            ap = target[len("program:") :]
+            p = self._programs.get(ap)
+            if p is None:
+                return {"ok": False, "error": {"code": "not_found", "message": f"missing {ap}"}}
+            ls = p.get("lead_state") or None
+            lead = p.get("lead")
+            if p.get("lifecycle") == "sealed":
+                disp = "program_sealed"
+            elif not lead:
+                disp = "no_holder"
+            elif isinstance(ls, dict) and ls.get("close_requested_at") is not None:
+                disp = "holder_closed"
+            else:
+                disp = "deliverable"
+            return {
+                "ok": True,
+                "data": {
+                    "target": target,
+                    "target_kind": "program",
+                    "delivery": delivery,
+                    "disposition": disp,
+                    "blocking_state": None,
+                    "deliverable_now": disp == "deliverable",
+                    "action_needed": "none" if disp == "deliverable" else "resume_required",
+                    "program": ap,
+                    "program_lifecycle": p.get("lifecycle"),
+                    "holder": lead,
+                    "holder_state": dict(ls) if isinstance(ls, dict) else None,
+                    "scheduled_period_s": None,
+                    "advisories": [],
+                },
+            }
+        return {"ok": False, "error": {"code": "not_found", "message": f"missing {target}"}}
+
     def open_sessions(self, *, program=None, live=True):
         if self._error:
             return {"ok": False, "error": self._error}

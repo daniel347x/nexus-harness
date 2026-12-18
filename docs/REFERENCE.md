@@ -449,8 +449,12 @@ conversation (`--manager`), labelled with its true sender.
   words) are recorded with or without `--record`; the report door still gathers only Dan's words. For worker steers,
   `--force` sends even if the worker is idle (normally refused because nobody awaits an idle worker), and
   `--no-reminder` omits the one-line `steers_received` reminder appended to the message.
-- **Delivery, queueing & dry run:** asks and steers default to the next supported native pause between tool calls.
+- **Delivery, queueing, disposition & dry run:** asks and steers default to the next supported native pause between tool calls.
   Explicit `--queue` holds the message until the current turn ends; it does not change an ask's correlation.
+  Post-commit and keyed-retry receipts read `Room.recipient_disposition` (the single delivery-aware evaluator shared with
+  `MailWorker.check_claim_predicates`) to warn honestly on `holder_closed`, `no_holder`, `program_sealed`, `target_closed`,
+  explicit `--queue` Neon turn-boundary holds, and `not known`/`passing` holds without dropping rulings or issuing false
+  holds on ordinary steering; open `program:` targets also print an advisory-only context note without refusing.
   `--wait --max SECONDS` and `--deliver-wait SECONDS` observe committed Mail state read-only; neither chooses
   a different delivery path or resends the message. `--dry-run` validates and previews without sending.
   Allocator queue inputs are separate typed writes through `oc.sh allocator_queue`;
@@ -1344,6 +1348,12 @@ Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in on
 
 - **One read path (`Room` / `I-4`):** `oc.sh room` is the sole managed-state reader across programs, sessions,
   messages, rings, cards, reports, marks, Desk rulings, allocator policy/ladders, proxy exchanges and refusals.
+  `oc.sh room mail obligation M-‹n›` reads `Room.ask_obligation` (explicit Priority 1–7 precedence separating `mail_state`,
+  `covered`, `custodian`, `sender_disposition`, answer-chain evidence, and qualifying closed-sender recorded Desk rulings;
+  `messages.replied_at` is Neon prompt-RPC bookkeeping and never answeredness). `oc.sh room mail asks --unanswered [--to T | --from S]`
+  lists bounded indexed asks filtered strictly to `unanswered` and `answer_returned`. Text-mode mail rows (`oc.sh room mail`)
+  display `· reply_to M-‹id›` whenever stored `messages.reply_to` is present, and delivered `kind='answer'` (and carried answer)
+  messages append `Answer to ask M-‹id› (kind=answer · reply_to=M-‹id›)` strictly from stored `reply_to`.
 - **One write discipline (`I-3`):** every managed write attests caller identity inside its transaction; `oc.sh room
   answer M-‹n› --file F` writes the answer to an ask; `oc.sh room session-meta set ‹S› --socket [ap:X]` declares a
   session's Workflowy socket once (`WHERE socket IS NULL`, by self or `role:primary`, delegated to
