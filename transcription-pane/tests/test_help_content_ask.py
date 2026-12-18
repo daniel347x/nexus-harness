@@ -294,3 +294,50 @@ def test_readme_standing_agents_describes_the_room_reader_without_child_cache() 
         "recorded engine", "Items", "Batches", "Log",
     ):
         assert current in text
+
+
+def test_inbox_lifecycle_help_uses_standing_acts_without_removed_shims() -> None:
+    start = "\n".join(_load_help_strings(entry_id="ib-c-start"))
+    stop = "\n".join(_load_help_strings(entry_id="ib-c-stop"))
+    for retired in ("inbox_agent start", "inbox_agent stop", "standing health", "--successor-of",
+                    "--page", "Grok 4.7", "30 minutes", "ends no process"):
+        assert retired not in start + stop
+    for current in ("--number N", "first bind", "--to SESSION", "--carry F", "config/standing_roles.toml"):
+        assert current in start
+    assert "request_close" in stop
+    assert "job:oc-standing-recover" in stop
+
+
+def test_inbox_status_help_names_the_actual_process_exit_codes() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ib-c-status"))
+    for retired in ("standing health", "batch due", "watching", "exit 0 · 3 · 4 · 5", "**overdue**"):
+        assert retired not in text
+    for current in ("held", "no_holder", "alive", "not known", "gone", "close_requested_at",
+                    "0", "3", "4", "5", "Room.seat", "Room.session", "Room.deadline"):
+        assert current in text
+
+
+def test_inbox_log_help_describes_bounded_core_messages_and_explicit_publication() -> None:
+    import oc_inbox_agent
+
+    strings = _load_help_strings(entry_id="ib-c-log")
+    text = "\n".join(strings)
+    for retired in ("--all", "--limit 0", "6 hours", "log.jsonl", "After each batch", "B0007"):
+        assert retired not in text
+    for current in ("50", "1 to 500", "Room.messages", "--publish --parent", "--window T",
+                    "waiting", "passing", "passed", "not known", "returned"):
+        assert current in text
+    for command in (line for line in strings if line.startswith("oc.sh inbox_agent ")):
+        oc_inbox_agent.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh inbox_agent ")))
+
+
+def test_inbox_command_reference_only_lists_the_current_cli_and_owners() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ib-commands"))
+    for retired in ("standing health", "standing delivery", "inbox_agent start", "inbox_agent stop",
+                    "inbox_agent watches", "inbox_agent finding", "inbox_agent tick", "inbox_agent done",
+                    "engine/seats/batch.py", "switchboard/watches.py", "config/delivery.toml", "log.jsonl"):
+        assert retired not in text
+    for current in ("inbox_agent status", "inbox_agent beat", "inbox_agent show M-",
+                    "inbox_agent queue", "inbox_agent log", "inbox_agent relay",
+                    "--to desk|primary --items", "--key KEY", "Desk.record_inbox_relay"):
+        assert current in text
