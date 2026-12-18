@@ -264,6 +264,47 @@ def test_notices_go_to_inbox(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize("weekly, extra", [(0.98, False), (0.99, True)])
+def test_watch_uses_each_sessions_subscription_policy(tmp_path, weekly, extra):
+    """Ordinary exhaustion cannot move an eligible writer; extra usage cannot hide writer exhaustion."""
+    store, reg, cfg, folder_b = _setup_env(tmp_path)
+    try:
+        _select(store, label="work", config_dir=folder_b, ident=ID_B, scope=SCOPE_B)
+        for sid, role in (("cc-ordinary", "worker"), ("cc-writer", "worker"), ("cc-manager", "manager")):
+            _seed_session(store, cfg, sid, role=role, login_id=ID_A, login_dir="default", login_scope=SCOPE_A)
+        # Seed the first-class fact directly; production birth propagation has real IPC coverage.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET app_act = 'note_writer' WHERE id = 'cc-writer'")
+        moved, sent = [], []
+        result = oc_login_watch.run_once(
+            store=store, now=NOW, registry_file=reg, config_path=cfg,
+            auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
+            bound_reader=lambda d: _bound_ok(SCOPE_A, seven_day=weekly, extra_enabled=extra)
+            if d is None else _bound_ok(SCOPE_B, seven_day=0.2),
+            resume_caller=lambda **kw: moved.append(kw) or {"generation": 2},
+            mail_sender=lambda **kw: sent.append(kw) or {"ok": True},
+        )
+        assert {item["session"] for item in moved} == ({"cc-writer"} if extra else {"cc-ordinary"})
+        assert not any(item["session"] == "cc-manager" for item in moved)
+        manager_notices = [n for n in sent if "Managers are not moved automatically" in n["body"]]
+        assert bool(manager_notices) is extra
+        assert result["accounts"][0]["exhausted"] is (not extra)
+    finally:
+        store.close()
+
+
+def test_recovery_peer_uses_the_same_policy_for_privileged_work():
+    rows = [{
+        "label": "work", "status": "ready", "seven_day_utilization": 0.98,
+        "subscription_room": False,
+        "metrics": {"seven_day_utilization": 0.98, "max_window_utilization": 0.98, "extra_usage_room": True},
+    }]
+    assert oc_login_watch._pick_recovery_peer("personal", rows, seven_day_limit=0.97) is None
+    assert oc_login_watch._pick_recovery_peer(
+        "personal", rows, seven_day_limit=0.97, role="worker", app_act="note_writer",
+    )["label"] == "work"
+
+
 def test_sign_in_age_reminder_never_claims_expiry(tmp_path: Path) -> None:
     """Locked ID: sign-in age reminder states age only and never claims an expiry time."""
     store, reg, cfg, _folder_b = _setup_env(tmp_path)
@@ -339,6 +380,12 @@ def test_atomic_registry_failure_and_http200_past_expiry_and_selected_switch(tmp
         _seed_session(store, cfg, "cc-w-move", role="worker", login_id=ID_A, login_dir="default", login_scope=SCOPE_A)
         switched: list[dict] = []
         moved: list[dict] = []
+
+        def commit_switch(**kwargs):
+            switched.append(kwargs)
+            _select(store, label="work", config_dir=folder_b, ident=ID_B, scope=SCOPE_B, version=4)
+            return {"outcome": "committed", "version": 4}
+
         oc_login_watch.run_once(
             store=store,
             now=NOW + 120,
@@ -346,7 +393,7 @@ def test_atomic_registry_failure_and_http200_past_expiry_and_selected_switch(tmp
             config_path=cfg,
             auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
             bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B, seven_day=0.15),
-            use_account_caller=lambda **kw: switched.append(kw) or {"outcome": "committed", "version": 4},
+            use_account_caller=commit_switch,
             resume_caller=lambda **kw: moved.append(kw) or {"generation": 2},
             mail_sender=lambda **kw: {"ok": True},
         )

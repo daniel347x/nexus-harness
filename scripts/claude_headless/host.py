@@ -1661,8 +1661,9 @@ class Host:
         base_session: Mapping[str, Any] | None = None,
         expect_login: str | None = None,
         is_fork_session: bool = False,
+        app_act: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-        """Compute F1 bound-login & quota preflight once strictly outside launch_lock and SQLite."""
+        """Compute bound preflight outside SQLite using the explicit act or the resume's recorded act."""
         return await asyncio.to_thread(
             accounts.prepare_claude_preflight,
             self.engine_store,
@@ -1675,13 +1676,14 @@ class Host:
             auth_reader=self.auth_reader,
             bound_usage_reader=self.bound_usage_reader,
             config_path=self.f1_config_path,
+            app_act=app_act,
         )
 
     # @beacon[
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Launch Claude generation 1 with canonical model/effort/cwd and host-owned F1 preflight outside launch_lock and SQLite; forward caller_check, require_seat and start_args (incl. row and context_target) into the atomic sessions.start transaction, preserving exclusive kernel-attested job starts, sealed writers, root birth snapshots, exact admitted account, FIFO spawn, failed-start distinction and host-owned initialization.,
+    #   comment=Launch Claude generation 1 with host-owned bound preflight and atomic session birth: accept an explicit app_act only from the established peer-attested App, pass it through F1 X1 for immutable recording, and preserve caller checks, job starts, sealed writers, snapshots, FIFO spawn and initialization.,
     # ]
     async def launch(
         self,
@@ -1718,14 +1720,20 @@ class Host:
         output_tokens: int | None = None,
         one_shot_user: str | None = None,
         start_key: str | None = None,
+        app_act: str | None = None,
     ) -> dict[str, Any]:
-        """Start Claude generation 1 with atomic caller/required-seat checks and B2/D-3/U1/O1/H6 rules."""
+        """Start generation 1 with atomic admission and an optional explicit, peer-attested App act."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
 
         if self.stopping:
             raise SendBusy("host_exiting", "host is exiting; launch refused")
+        if app_act is not None:
+            if not isinstance(app_act, str) or not app_act.strip() or app_act != app_act.strip():
+                raise SendBusy("invalid_argument", "app_act must be a trimmed non-empty string")
+            if attested_peer != "app:oc-manager-app":
+                raise SendBusy("not_attested", "app_act requires the peer-attested app:oc-manager-app")
         missing = [name for name, value in (("cwd", cwd), ("model", model), ("effort", effort),
                                             ("system_prompt", system_prompt)) if value is None]
         if missing:
@@ -1796,6 +1804,7 @@ class Host:
             mode="launch",
             role=role,
             canonical_model=canonical_model,
+            app_act=app_act,
         )
 
         async with self.launch_lock:
@@ -3369,7 +3378,7 @@ class Host:
     #   id=opc@Host.connection,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Authenticate same-UID Unix socket connections via SO_PEERCRED uid only, attest CH-R recovery=True resumes (job:oc-session-recover, session_recover) and O1 attested_job_start=True launches (launch or antigravity launch; kind=='job' listing scheduled_start or standing_recover) exclusively via engine.identity.attested_peer_unit (SO_PEERPIDFD option 77, refusing not_attested/act_not_listed before any store or spawn touch), preserve semantic codes on StateRefused/IdentityRefused/SeatError, frame IPC packets via wire.read_packet/write_packet, record metrics timings, and return structured failure envelopes.,
+    #   comment=Authenticate same-UID IPC and use the established SO_PEERPIDFD actor/act attestation for recovery resumes, listed-job starts and explicit App launch acts; reject spoofed identities before store/spawn, preserve semantic refusal codes, and frame replies with existing metrics.,
     # ]
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         from engine import identity as engine_identity
@@ -3449,6 +3458,14 @@ class Host:
                                 "act_not_listed",
                                 f"{kind}:{unit} does not list 'scheduled_start' or 'standing_recover'",
                             )
+                        attested_peer = f"{kind}:{unit}"
+                    elif method == "launch" and isinstance(params, dict) and params.get("app_act") is not None:
+                        act = params["app_act"]
+                        if not isinstance(act, str) or not act.strip() or act != act.strip():
+                            raise SendBusy("invalid_argument", "app_act must be a trimmed non-empty string")
+                        kind, unit = engine_identity.attested_peer_unit(peer, required_act=act)
+                        if (kind, unit) != ("app", "oc-manager-app"):
+                            raise SendBusy("not_attested", "app_act requires app:oc-manager-app")
                         attested_peer = f"{kind}:{unit}"
                     result = await self.dispatch(packet, peer_sock=peer, attested_peer=attested_peer)
                     response: dict[str, Any] = {"ok": True, "result": result}

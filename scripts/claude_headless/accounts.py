@@ -601,10 +601,40 @@ def parse_usage_metrics(usage: Mapping[str, Any] | None) -> dict[str, Any] | Non
 
 
 # @beacon[
+#   id=opc@subscription_eligibility,
+#   slice_labels=opc-claude-seats,opc-provider-billing,
+#   kind=ast,
+#   comment=One pure Claude subscription policy for admission, fork affinity and login watch: explicit Manager roles and the attested note_writer act use the strict 99% weekly line without extra usage; ordinary work retains its supplied line and extra-usage allowance; unknown metrics remain unknown.,
+# ]
+def subscription_eligibility(
+    metrics: Mapping[str, Any] | None,
+    *,
+    seven_day_limit: float,
+    role: str | None = None,
+    app_act: str | None = None,
+) -> dict[str, Any]:
+    """Decide room from normalized provider facts and explicit role/act, never from a caller's prompt or mode."""
+    subscription_only = role in ("manager", "Manager", "manager_sub", "manager_fork") or app_act == "note_writer"
+    limit = 0.99 if subscription_only else seven_day_limit
+    if metrics is None:
+        return {
+            "weekly_limit": limit, "subscription_only": subscription_only,
+            "subscription_room": None, "extra_usage_room": None, "exhausted": None,
+        }
+    sub_room = metrics["seven_day_utilization"] < limit and metrics["max_window_utilization"] < 1.0
+    extra_room = bool(metrics["extra_usage_room"]) and not subscription_only
+    return {
+        "weekly_limit": limit, "subscription_only": subscription_only,
+        "subscription_room": sub_room, "extra_usage_room": extra_room,
+        "exhausted": not sub_room and not extra_room,
+    }
+
+
+# @beacon[
 #   id=opc@evaluate_claude_admission,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Pure §3.7 D5 admission evaluator over preflight facts: enforces annual refusal, account/scope mismatch refusal on every act (follow-up included), bound-only quota evaluation (subscription_room vs extra_usage_room), held-row subscription-room-only precedence, and follow-up warning vs exhaustion refusal.,
+#   comment=Pure D5 admission over bound preflight facts: preserves annual and account/scope refusal, consumes subscription_eligibility for the explicit role/act, applies subscription-only precedence to authorized work and held rows, and preserves ordinary follow-up warning and extra-usage behavior.,
 # ]
 def evaluate_admission_result(
     preflight: Mapping[str, Any],
@@ -612,8 +642,10 @@ def evaluate_admission_result(
     seven_day_limit: float,
     follow_up: bool = False,
     held_row: bool = False,
+    role: str | None = None,
+    app_act: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate §3.7 *The rule* on bound preflight facts. Returns `{admitted, code, reason, warning, ...}`."""
+    """Evaluate bound admission using the one role/act subscription policy and ordinary D5 follow-up rules."""
     if not isinstance(preflight, Mapping):
         return {
             "admitted": False,
@@ -705,8 +737,11 @@ def evaluate_admission_result(
         }
 
     metrics = parse_usage_metrics(usage_payload) if (profile_ok and observed_scope == admitted_scope) else None
+    policy = subscription_eligibility(metrics, seven_day_limit=seven_day_limit, role=role, app_act=app_act)
+    seven_day_limit = policy["weekly_limit"]
+    subscription_only = held_row or policy["subscription_only"]
     if not profile_ok or observed_scope != admitted_scope or metrics is None:
-        if follow_up and not held_row:
+        if follow_up and not subscription_only:
             return {
                 "admitted": True,
                 "code": "ok_with_warning",
@@ -727,16 +762,16 @@ def evaluate_admission_result(
     # Failure Kind 3: bound complete usage evaluated under D5.
     sd_util = metrics["seven_day_utilization"]
     max_util = metrics["max_window_utilization"]
-    sub_room = (sd_util < seven_day_limit) and (max_util < 1.0)
-    extra_room = bool(metrics["extra_usage_room"])
+    sub_room = policy["subscription_room"]
+    extra_room = policy["extra_usage_room"]
 
-    # Held cast row (e.g. RESEARCH.explain) takes precedence over follow-up rule: subscription room ONLY.
-    if held_row:
+    # Authorized roles/acts and held cast rows take precedence over the ordinary follow-up rule.
+    if subscription_only:
         if sub_room:
             return {
                 "admitted": True,
                 "code": "ok",
-                "reason": "subscription room available for held row",
+                "reason": "subscription room available for subscription-only work",
                 "warning": None,
                 "subscription_room": True,
                 "extra_usage_room": extra_room,
@@ -746,7 +781,7 @@ def evaluate_admission_result(
             "admitted": False,
             "code": "quota_exhausted",
             "reason": (
-                f"login {label}: held row requires subscription room "
+                f"login {label}: subscription-only work requires subscription room "
                 f"(seven_day={sd_util:.1%}, limit={seven_day_limit:.0%}, max_window={max_util:.1%})"
             ),
             "warning": None,
@@ -825,6 +860,7 @@ def _read_login_preflight_candidate(
     read_auth: Callable[[str | None], dict[str, Any]],
     read_bound: Callable[[str | None], dict[str, Any]],
     config_path: str | os.PathLike[str] | None,
+    app_act: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
     """Read engine auth + single-token bound profile/usage once for one candidate login folder."""
     dir_arg = None if is_default_config_dir(config_dir) else str(config_dir)
@@ -881,6 +917,7 @@ def _read_login_preflight_candidate(
         "profile_ok": profile_ok,
         "usage": usage_payload,
         "auth_refused": auth_refused,
+        "app_act": app_act,
     }
     if config_path is not None:
         preflight["config_path"] = str(config_path)
@@ -909,7 +946,7 @@ def _read_login_preflight_candidate(
 #   id=opc@prepare_claude_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Single host-side F1 preflight builder for Claude launch/fork/resume strictly outside SQLite: reads Room.login_selection() once, runs claude auth status + one-read bound profile/usage (at most 2 reads on fork fallback, reusing when selected==parent), enforces §3.7 fork subscription-room affinity (one-path model normalization via native_model_arg with explicit parent_login_not_kept when refused or mismatched), sets Manager account/scope mismatch flags, and returns (preflight, account, parent_login_not_kept).,
+#   comment=Host-side bound-login preflight outside SQLite: reads Room selection once and same-token profile/usage per candidate, uses subscription_eligibility for fork affinity with explicit role and birth-recorded app_act on resume, preserves selected-login fallback and same-parent reuse, and returns the admitted account with a named parent-login refusal.,
 # ]
 def prepare_claude_preflight(
     engine_store: Any,
@@ -923,12 +960,15 @@ def prepare_claude_preflight(
     auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
     bound_usage_reader: Callable[[str | None], dict[str, Any]] | None = None,
     config_path: str | os.PathLike[str] | None = None,
+    app_act: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
-    """Compute F1 bound-login & quota preflight once for a Claude host start act strictly outside SQLite."""
+    """Build bound preflight outside SQLite, retaining recorded act on resume and sharing the affinity policy."""
     if mode not in ("launch", "fork", "resume"):
         raise ValueError(f"unsupported Claude preflight mode: {mode!r}")
 
     from engine.room import Room
+    if mode == "resume" and isinstance(base_session, Mapping):
+        app_act = base_session["app_act"]
 
     read_auth = auth_status if auth_reader is None else auth_reader
     read_bound = read_bound_usage_and_profile if bound_usage_reader is None else bound_usage_reader
@@ -958,6 +998,7 @@ def prepare_claude_preflight(
             read_auth=read_auth,
             read_bound=read_bound,
             config_path=config_path,
+            app_act=app_act,
         )
         return preflight, account, None
 
@@ -1026,6 +1067,7 @@ def prepare_claude_preflight(
             read_auth=read_auth,
             read_bound=read_bound,
             config_path=config_path,
+            app_act=app_act,
         )
         if parent_pre.get("engine_auth_error") is not None or not p_auth_ok:
             fail_detail = parent_pre.get("engine_auth_error") or p_auth_fail or "unknown"
@@ -1047,10 +1089,10 @@ def prepare_claude_preflight(
                     "claude_quota_seven_day",
                     config_path=config_path,
                 )
-                if (
-                    metrics["seven_day_utilization"] < seven_day_limit
-                    and metrics["max_window_utilization"] < 1.0
-                ):
+                policy = subscription_eligibility(
+                    metrics, seven_day_limit=seven_day_limit, role=role, app_act=app_act,
+                )
+                if policy["subscription_room"]:
                     return parent_pre, parent_account, None
                 not_kept_why = "parent login has no subscription room"
 
@@ -1091,6 +1133,7 @@ def prepare_claude_preflight(
         read_auth=read_auth,
         read_bound=read_bound,
         config_path=config_path,
+        app_act=app_act,
     )
     return sel_pre, sel_account, parent_login_not_kept
 

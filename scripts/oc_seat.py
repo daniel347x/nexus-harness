@@ -1591,7 +1591,7 @@ def _walk_choose_seat_and_start(
 #   id=oc-seat@_start_engine_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Create one session through its engine start owner; forwards explicit row and context_target in start_args (OpenCode sessions.start) and wire_start_args (Claude/Neon host launch/fork IPC); native RPCs carry the I-3 identity-only caller check and required seat, mutually exclusive with attested job starts.,
+#   comment=Create one session through its engine owner, forwarding explicit row/context_target and caller checks; Claude launches also carry the dispatch's successfully attested app_act for host peer verification and F1 birth recording, never an inferred sealed-writer identity.,
 # ]
 def _start_engine_session(
     *,
@@ -1642,8 +1642,9 @@ def _start_engine_session(
     until: float | None = None,
     check_in_s: int | None = None,
     now: float | None = None,
+    app_act: str | None = None,
 ) -> str | dict[str, Any]:
-    """Execute Tx1 birth with in-transaction caller authority, or return the sealed writer reply."""
+    """Execute admitted birth, carrying an explicit App act to Claude, or return the sealed writer reply."""
     if type(sealed_writer) is not bool:
         raise oc_backend.SeatError(
             "❌ invalid_argument: sealed_writer must be bool",
@@ -2039,6 +2040,8 @@ def _start_engine_session(
     elif fork_base is not None and prompt_source is not None:
         rpc_params["prompt_source"] = prompt_source
     if engine == "claude" and fork_base is None:
+        if app_act is not None:
+            rpc_params["app_act"] = app_act
         if sealed_writer:
             rpc_params["sealed_writer"] = True
             rpc_params["one_shot_user"] = one_shot_user
@@ -2161,7 +2164,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch across three engines with I-3 authority and X11 admission; standing binds read numbered history in Tx2, every Tx2 refusal closes then waits and stops its started engine, and sealed Claude writers retain their one-shot passthrough and final close.,
+#   comment=Admitted two-transaction dispatch with existing I-3 and X11 authority, forwarding an explicit app_act only after successful App attestation; preserves standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2222,7 +2225,7 @@ def dispatch_two_tx(
     reply_segments_json: str | None = None,
     author_kind: str | None = None,
 ) -> dict[str, Any]:
-    """Dispatch with historical bind numbering and all-caller I-8 cleanup, or run a sealed Claude writer."""
+    """Dispatch with I-8 cleanup and explicitly attested App acts, or run a sealed Claude writer."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
 
     if delivery not in ("steer", "queue"):
@@ -2366,7 +2369,7 @@ def dispatch_two_tx(
         job_sender = f"job:{bare_unit}"
     elif attested_app_start:
         try:
-            eff_app_act = app_act or ("note_writer" if sealed_writer else "mail")
+            eff_app_act = app_act or "mail"
             app_sender = _attest_app_dan_door(env, required_act=eff_app_act, door=door)
         except oc_backend.SeatError as err:
             _record_seat_refusal(
@@ -2577,6 +2580,7 @@ def dispatch_two_tx(
                 until=until,
                 check_in_s=check_in_s,
                 now=now,
+                app_act=eff_app_act if app_sender is not None else None,
             )
             if not isinstance(started, Mapping):
                 raise oc_backend.SeatError(
@@ -2697,6 +2701,7 @@ def dispatch_two_tx(
         caller_id=caller_id,
         env=env,
         attested_job_start=attested_job_start,
+        app_act=eff_app_act if app_sender is not None else None,
         catalog=catalog,
         host=host,
         fork_base=fork_base,

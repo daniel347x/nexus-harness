@@ -18,7 +18,8 @@ managed fact columns total. Step 8 (CQ-U9-1 / packet-so-r20) adds `idx_messages_
 `idx_sessions_daily_counted` on `sessions(started_by_job, id)` covering only potentially counted
 `job:oc-engine-daily` rows (open rows on any engine or close-requested Claude/Neon rows whose current
 generation has not been observed drained). Zero SQL defaults, zero foreign keys, zero triggers, and zero
-`records` table (Dan `[ap:ERM79I]`).
+`records` table (Dan `[ap:ERM79I]`). Step 10 ([ap:FK68LN], [ap:QAYD7K]) adds nullable,
+birth-immutable sessions.app_act without backfill, bringing managed fact columns to 111.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=9-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 36 = 31 core + 4 F4 door/provenance cols + D4-12 ref, cutover 2+1; 110 managed fact cols + structural cutover.id; 4 PKs + 16 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at/parent_id/daily_counted + 12 messages indexes incl. idx_messages_to_wake_id/ref/sender_id; zero defaults, no records table).,
+#   comment=10-step state DDL: programs 22, sessions 51 including nullable birth-immutable app_act, messages 36 and cutover 2+1; 111 managed facts, unchanged indexes, zero SQL defaults or backfill, and no records table.,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -239,6 +240,8 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "OR (engine IN ('claude', 'antigravity') "
         "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation)))",
     ),
+    # Step 10 ([ap:FK68LN], checked delta [ap:QAYD7K]): explicit App act, written once by F1 X1.
+    ("ALTER TABLE sessions ADD COLUMN app_act TEXT",),
 )
 
 
@@ -246,13 +249,13 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 9-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (9) atomically inside one state transaction.,
+#   comment=Applies state schema 10 through the existing Store.schema owner with compatibility floors 9 for the additive nullable app_act; recorded floors remain monotonic and old rows receive no guessed backfill.,
 # ]
 def ensure(store: Store) -> int:
-    """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""
+    """Install state schema 10 with additive-step compatibility floors 9; never lower a recorded floor."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
-        min_writer_version=len(STATE_SCHEMA),
-        min_reader_version=len(STATE_SCHEMA),
+        min_writer_version=9,
+        min_reader_version=9,
     )

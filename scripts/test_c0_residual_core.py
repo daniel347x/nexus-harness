@@ -199,7 +199,7 @@ def test_store_open_create_true_and_cutover_7a(tmp_path: Path) -> None:
     # cutover.apply_7a creates a fresh store via create=True; apply_7c refuses missing store.
     fresh_7a = tmp_path / "cutover_fresh" / "engine.sqlite3"
     res = cutover.apply_7a(fresh_7a)
-    assert res["versions"]["state"] == 9
+    assert res["versions"]["state"] == 10
     assert fresh_7a.exists()
 
     missing_7c = tmp_path / "missing_7c" / "engine.sqlite3"
@@ -310,8 +310,8 @@ def test_step6_indexes_and_room_messages_to_wake() -> None:
     store = Store.memory()
     try:
         ver = state_schema.ensure(store)
-        assert ver == 9
-        assert SCHEMA_CODE_VERSIONS["state"] == (9, "kept")
+        assert ver == 10
+        assert SCHEMA_CODE_VERSIONS["state"] == (10, "kept")
 
         msg_indexes = {row["name"] for row in store.read("PRAGMA index_list(messages)")}
         sess_indexes = {row["name"] for row in store.read("PRAGMA index_list(sessions)")}

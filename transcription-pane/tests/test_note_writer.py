@@ -57,6 +57,17 @@ CLAUDE_46 = 'claude-opus-4-6'
 WRITER_EMAIL = 'writer@example.invalid'
 WRITER_LOGIN = login_fillers.email_identity(WRITER_EMAIL)
 WRITER_SCOPE = 'acct-uuid-c3/org-uuid-c3'
+
+
+@pytest.fixture(autouse=True)
+def app_peer_attestation(monkeypatch):
+    """Only the kernel identity boundary is substituted; real Host.connection verifies the declared act."""
+    def attest(_peer, *, required_act=None, **_kwargs):
+        assert required_act == 'note_writer'
+        return 'app', 'oc-manager-app'
+    monkeypatch.setattr(identity, 'attested_peer_unit', attest)
+
+
 DEFAULT_ACCOUNT: dict[str, Any] = {
     'label': 'writer-acct',
     'config_dir': None,

@@ -169,7 +169,7 @@ def _evaluate_entry(
     auth_reader: Callable[[str | None], dict[str, Any]],
     bound_reader: Callable[[str | None], dict[str, Any]],
 ) -> dict[str, Any]:
-    """Evaluate one enrolled login into §3.8 4-state watch row + act-9 exhaustion/room facts."""
+    """Read one enrolled login and retain normalized metrics for the shared policy's per-session evaluation."""
     label = str(entry["label"])
     config_dir = str(entry["config_dir"])
     folder_arg = None if accounts.is_default_config_dir(config_dir) else config_dir
@@ -288,11 +288,8 @@ def _evaluate_entry(
         }
 
     sd_util = float(metrics["seven_day_utilization"])
-    max_util = float(metrics["max_window_utilization"])
-    extra_room = bool(metrics["extra_usage_room"])
     limit = seven_day_limit if seven_day_limit is not None else 1.0
-    sub_room = (sd_util < limit) and (max_util < 1.0)
-    exhausted = (not sub_room) and (not extra_room)
+    policy = accounts.subscription_eligibility(metrics, seven_day_limit=limit)
 
     # §3.8 step 4/5: healthy engine + bound HTTP 200 stays 'ready' with verbatim loginExpiresAt
     # even when loginExpiresAt <= now (never prematurely 'expired').
@@ -305,22 +302,38 @@ def _evaluate_entry(
         "login_expires_at": auth.get("loginExpiresAt"),
         "detail": None,
         "auth_refused": False,
-        "exhausted": exhausted,
-        "subscription_room": sub_room,
+        "exhausted": policy["exhausted"],
+        "subscription_room": policy["subscription_room"],
         "seven_day_utilization": sd_util,
+        "metrics": metrics,
     }
+
+
+def _session_policy(row: Mapping[str, Any], seven_day_limit: float, session: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply the sole policy to observed login metrics and a session's recorded role/act."""
+    return accounts.subscription_eligibility(
+        row.get("metrics"), seven_day_limit=seven_day_limit,
+        role=session["role"], app_act=session.get("app_act"),
+    )
 
 
 def _pick_recovery_peer(
     failed_label: str,
     evaluated: Sequence[Mapping[str, Any]],
+    *,
+    seven_day_limit: float,
+    role: str | None = None,
+    app_act: str | None = None,
 ) -> dict[str, Any] | None:
-    """Choose best enrolled peer with subscription room: lowest seven_day_utilization, enrollment order ties (§5.1 act 9)."""
+    """Choose the lowest-utilization peer with subscription room under the same explicit role/act policy."""
     candidates: list[tuple[float, int, Mapping[str, Any]]] = []
     for idx, row in enumerate(evaluated):
         if row["label"] == failed_label:
             continue
-        if row["status"] != "ready" or not row["subscription_room"]:
+        policy = accounts.subscription_eligibility(
+            row.get("metrics"), seven_day_limit=seven_day_limit, role=role, app_act=app_act,
+        )
+        if row["status"] != "ready" or policy["subscription_room"] is not True:
             continue
         sd = row.get("seven_day_utilization")
         if sd is None:
@@ -345,7 +358,7 @@ def run_once(
     mail_sender: Callable[..., Any] | None = None,
     actor: str = SENDER,
 ) -> dict[str, Any]:
-    """Run one complete login-watch check, write `login_watch_*`, send keyed `role:inbox` notices, and run act 9."""
+    """Write sign-in health and recover each session using the sole policy, preserving ordinary selection and Manager notices."""
     ts = time.time() if now is None else float(now)
     now_iso = _now_iso(ts)
     login_schema.ensure(store)
@@ -382,6 +395,8 @@ def run_once(
     seven_day_limit, _ = _read_optional_positive_number("claude_quota_seven_day", config_path=config_path)
     if seven_day_limit is not None and seven_day_limit > 1.0:
         seven_day_limit = None
+    # Preserve the watch's existing missing-configuration behavior, not admission's strict config read.
+    watch_limit = seven_day_limit if seven_day_limit is not None else 1.0
 
     read_auth = accounts.auth_status if auth_reader is None else auth_reader
     read_bound = accounts.read_bound_usage_and_profile if bound_reader is None else bound_reader
@@ -438,6 +453,33 @@ def run_once(
         res = _send_inbox_notice(store, key=key, body=body, now=ts, mail_sender=mail_sender, actor=actor)
         notices.append({"key": key, "to": "role:inbox", "result": res})
 
+    def read_selection() -> Mapping[str, Any] | None:
+        answer = room.login_selection()
+        if answer.get("ok") is not True:
+            err = answer.get("error") or answer
+            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.login_selection failed")
+        return answer.get("data")
+
+    def select_peer(failed: Mapping[str, Any], current: Mapping[str, Any] | None, *,
+                    role: str | None = None, app_act: str | None = None) -> Mapping[str, Any]:
+        if current is None:
+            raise StateRefused("no_claude_login_selected", "no Claude login is selected")
+        peer = _pick_recovery_peer(
+            failed["label"], evaluated, seven_day_limit=watch_limit, role=role, app_act=app_act,
+        )
+        if peer is None:
+            raise StateRefused("selection_is_failed_login", "selected login failed and no enrolled peer login shows subscription room")
+        switched = call_use_account(label=peer["label"], expected_version=int(current["version"]))
+        if isinstance(switched, Mapping) and switched.get("outcome") == "the selection moved":
+            raise StateRefused("selection_moved", "the selection moved concurrently; keeping newer selection")
+        # The command's receipt is not another state owner: read the committed selection through Room.
+        selected = read_selection()
+        if selected is None or any(
+            selected.get(key) != peer[key] for key in ("label", "identity", "config_dir", "scope")
+        ):
+            raise StateRefused("selection_moved", "the selected login no longer matches the recovery peer")
+        return selected
+
     # Step 3: Config-missing notices (§3.8).
     if warn_lead_s is None:
         send_notice(
@@ -491,20 +533,16 @@ def run_once(
                             "This reminder reports sign-in age only and does not claim an expiry time.",
                         )
 
-    # Step 5: §5.1 act-9 recovery for expired (HTTP 401/403) or exhausted logins (never 'unknown' or 'ready' with room).
+    # Step 5: sign-in failure is login-wide; quota exhaustion belongs to each session's policy.
     for row in evaluated:
-        needs_recovery = (row["status"] == "expired") or bool(row["exhausted"])
-        if not needs_recovery:
+        if row["status"] not in ("ready", "expired"):
             continue
+        ordinary_failure = row["status"] == "expired" or bool(row["exhausted"])
         failed_label = row["label"]
         failed_identity = row["identity"]
         reason_tag = "expired" if row["status"] == "expired" else "exhausted"
 
-        sel_ans = room.login_selection()
-        if sel_ans.get("ok") is not True:
-            err = sel_ans.get("error") or sel_ans
-            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.login_selection failed")
-        current_sel = sel_ans.get("data")
+        current_sel = read_selection()
         selection_is_failed = isinstance(current_sel, Mapping) and (
             current_sel.get("label") == failed_label or current_sel.get("identity") == failed_identity
         )
@@ -514,7 +552,12 @@ def run_once(
         if open_ans.get("ok") is not True:
             err = open_ans.get("error") or open_ans
             raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.open_sessions failed")
-        open_on_failed = list(open_ans["items"])
+        open_on_failed = [
+            session for session in open_ans["items"]
+            if row["status"] == "expired" or _session_policy(row, watch_limit, session)["exhausted"] is True
+        ]
+        if not ordinary_failure and not open_on_failed:
+            continue
         managers = [s for s in open_on_failed if s.get("role") == "manager"]
         non_managers = [s for s in open_on_failed if s.get("role") != "manager"]
 
@@ -526,31 +569,10 @@ def run_once(
                 "Managers are not moved automatically by job:oc-login-watch; Dan's switch in the App moves them.",
             )
 
-        if selection_is_failed:
-            peer = _pick_recovery_peer(failed_label, evaluated)
-            if peer is None:
-                refusal = {
-                    "login": failed_label,
-                    "reason": reason_tag,
-                    "outcome": "refused",
-                    "code": "selection_is_failed_login",
-                    "detail": "selected login failed and no enrolled peer login shows subscription room",
-                    "moved": [],
-                    "managers": [m["id"] for m in managers],
-                }
-                recoveries.append(refusal)
-                send_notice(
-                    f"login-recover:{failed_label}:selection-failed:{reason_tag}",
-                    f"selection_is_failed_login: Claude login {failed_label} ({reason_tag}) is the currently selected "
-                    "login and no other enrolled login shows subscription room; zero sessions moved.",
-                )
-                continue
-
+        ordinary_blocked = False
+        if selection_is_failed and ordinary_failure:
             try:
-                switch_res = call_use_account(
-                    label=peer["label"],
-                    expected_version=int(current_sel["version"]),
-                )
+                current_sel = select_peer(row, current_sel)
             except (StateRefused, RuntimeError, ValueError, OSError) as exc:
                 code = exc.code if isinstance(exc, StateRefused) else "use_account_refused"
                 refusal = {
@@ -563,37 +585,34 @@ def run_once(
                     "managers": [m["id"] for m in managers],
                 }
                 recoveries.append(refusal)
-                send_notice(
-                    f"login-recover:{failed_label}:switch-refused:{code}",
-                    f"Claude login {failed_label} ({reason_tag}) selection switch to {peer['label']} refused "
-                    f"({code}: {exc}); keeping current selection and moving zero sessions.",
-                )
-                continue
-            if isinstance(switch_res, Mapping) and switch_res.get("outcome") == "the selection moved":
-                refusal = {
-                    "login": failed_label,
-                    "reason": reason_tag,
-                    "outcome": "refused",
-                    "code": "selection_moved",
-                    "detail": "the selection moved concurrently; keeping newer selection",
-                    "moved": [],
-                    "managers": [m["id"] for m in managers],
-                }
-                recoveries.append(refusal)
-                send_notice(
-                    f"login-recover:{failed_label}:switch-refused:selection_moved",
-                    f"Claude login {failed_label} ({reason_tag}): the selection moved concurrently; keeping newer selection.",
-                )
-                continue
+                send_notice(f"login-recover:{failed_label}:switch-refused:{code}",
+                            f"{code}: Claude login {failed_label} ({reason_tag}) selection switch refused ({exc}).")
+                ordinary_blocked = True
 
         # Move non-Manager sessions via U2-P5 with expect_login=failed_identity & expect_generation.
         moved: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         for sess in non_managers:
+            policy = _session_policy(row, watch_limit, sess)
+            if ordinary_blocked and not policy["subscription_only"]:
+                continue
             sid = str(sess["id"])
             gen = int(sess["generation"])
             rec_key = f"login-recover:{failed_label}:{sid}:{gen}"
             try:
+                if policy["subscription_only"]:
+                    selected = read_selection()
+                    target = next((
+                        candidate for candidate in evaluated
+                        if selected is not None and all(
+                            selected.get(key) == candidate[key] for key in ("label", "identity", "config_dir", "scope")
+                        )
+                    ), None)
+                    if (
+                        target is None or target["status"] != "ready" or target["identity"] == failed_identity
+                        or _session_policy(target, watch_limit, sess)["subscription_room"] is not True
+                    ):
+                        select_peer(row, selected, role=sess["role"], app_act=sess.get("app_act"))
                 res = call_resume(
                     session=sid,
                     expect_login=failed_identity,
@@ -613,6 +632,8 @@ def run_once(
                     f"Failed to move Claude session {sid} (generation {gen} on {failed_label}, {reason_tag}): {exc}",
                 )
 
+        if ordinary_blocked and not moved and not errors:
+            continue
         recoveries.append(
             {
                 "login": failed_label,

@@ -274,7 +274,7 @@ def _check_claude_gate(
     pre: Mapping[str, Any],
     config_path: str | Path | None,
 ) -> None:
-    """Enforce §3.7 Claude seat cap (50), expect_login CAS, and D5 bound-profile/quota admission."""
+    """Enforce cap and login CAS, then the one subscription policy on explicit role and immutable app act."""
     from claude_headless import accounts
 
     existing: dict[str, Any] | None = None
@@ -299,13 +299,12 @@ def _check_claude_gate(
     if pre.get("annual") is True or args.get("annual") is True:
         raise StateRefused("annual_login_refused", "an annual credential admits no Claude start")
 
-    # Dan's own Manager and sub-session launches are outside the seat cap and D5 quota refusal (§3.7).
+    # Preserve Manager identity refusal names, but no longer bypass subscription admission.
     if role in ("manager", "Manager", "manager_sub"):
         if pre.get("account_mismatch"):
             raise StateRefused("account_mismatch", str(pre.get("account_mismatch")))
         if pre.get("scope_mismatch"):
             raise StateRefused("scope_mismatch", str(pre.get("scope_mismatch")))
-        return
 
     # 1. Claude seat cap (new starts of counted roles only; resumes already hold a seat).
     if mode == "start" and role in _counted_claude_roles():
@@ -342,6 +341,8 @@ def _check_claude_gate(
         seven_day_limit=seven_day_limit,
         follow_up=follow_up,
         held_row=held_row,
+        role=existing["role"] if existing is not None else role,
+        app_act=existing["app_act"] if existing is not None else pre.get("app_act"),
     )
     if not decision["admitted"]:
         raise StateRefused(
@@ -355,7 +356,7 @@ def _check_claude_gate(
 #   id=engine-login@_record_f1_session_columns,
 #   slice_labels=opc-data-map,opc-program-core,opc-claude-seats,
 #   kind=ast,
-#   comment=Writes F1's 5 additive sessions columns inside the enclosing state tx: gate-validates and records context_target and row once at mode=='start' across all 3 engines (birth-immutable on resume; NULL when omitted), and writes Claude-only login/login_dir/login_scope on start/resume.,
+#   comment=Writes F1 session facts in the enclosing state transaction: row/context_target at birth across engines, explicit host-attested app_act once at Claude birth, and Claude login/login_dir/login_scope on start/resume; absent acts remain NULL without backfill.,
 # ]
 def _record_f1_session_columns(
     tx: Any,
@@ -366,7 +367,7 @@ def _record_f1_session_columns(
     args: Mapping[str, Any],
     pre: Mapping[str, Any],
 ) -> None:
-    """Write F1's 5 locked sessions columns inside the enclosing `"state"` transaction."""
+    """Write login facts and birth-immutable row, target and explicit app act in the enclosing state transaction."""
     updates: list[str] = []
     params: list[Any] = []
 
@@ -380,6 +381,9 @@ def _record_f1_session_columns(
         params.append(_require_nonempty_str(args["row"], "row"))
 
     if engine == "claude":
+        if mode == "start" and pre.get("app_act") is not None:
+            updates.append("app_act = ?")
+            params.append(_require_nonempty_str(pre["app_act"], "app_act"))
         login_id = pre.get("login") if pre.get("login") is not None else pre.get("identity")
         login_dir = pre.get("login_dir") if pre.get("login_dir") is not None else pre.get("config_dir")
         login_scope = pre.get("login_scope") if pre.get("login_scope") is not None else pre.get("scope")
@@ -400,7 +404,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}: x1_hook(phase='gate') validates context_target and row at mode=='start' across all 3 engines, _record_f1_session_columns records both once at birth, _check_claude_gate reads immutable existing['row']/login on resume via Room.session(..., tx=reader_tx, live=False), X3/X4 _check_held_generation_one_input reads sessions and messages via Room.session/Room.messages on active Tx/_SnapshotTx, X15 x15_hook reads sessions.row via Room.session(..., tx=reader_tx, live=False), X4 initialize checks account.email + stored_login_organization_uuid, and X13 emits keyed spool-offset claude-refusal notice to role:inbox).,
+#   comment=Builds F1 bound fillers for seat/fork caps, the shared role/act subscription admission policy, birth-immutable row/context_target/app_act and login facts; resumes read stored identity through Room, X3/X4/X15 preserve held-generation inputs, X4 verifies initialize account/scope, and X13 emits keyed refusal notices.,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including X13 notices keyed by real spool offsets with rate-limit details."""
