@@ -166,7 +166,7 @@ def _seat_error_to_writer(error) -> WriterError:
 #   id=opc-pane@note_writer.admitted_start,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=The writer's one Claude seam: calls the ONE admitted U2-P5 start (oc_seat.dispatch_two_tx with role='worker', close_on_done=1, sealed_writer=True, output_tokens, operation_id, and Dan door) reaching H6's extended existing Host.launch, maps SeatError and store failures by name into WriterError, honors gone cancellation, and returns AdmittedReply with single-source account (sessions.login) and confirmed model (or None when not known); zero second start client, zero unrowed claude -p child, zero API fallback.,
+#   comment=The writer's one Claude seam: supplies the explicit note_writer act on the existing Dan-door App start through dispatch_two_tx and peer-verified Host.launch; doorless callers retain ordinary admission. Preserves sealed one-shot output, cancellation, named errors and row-backed account/model replies with no second client or API fallback.,
 # ]
 def admitted_start(
     *,
@@ -186,7 +186,7 @@ def admitted_start(
     preflight=None,
     catalog=None,
 ):
-    """Start one rowed one-shot sealed Claude session through U2-P5 -> H6 and return its AdmittedReply."""
+    """Start one sealed Claude writer, explicitly naming note_writer for attested App callers only."""
     if gone is not None and gone():
         raise WriterError(499, 'gone', 'the page went away; no call started', detail_code='writer_cancelled_gone')
     if operation_id is None:

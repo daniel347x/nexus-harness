@@ -60,13 +60,53 @@ def _insert_message(tx, key: str, **overrides) -> None:
     tx.execute(f"INSERT INTO messages({cols}) VALUES ({placeholders})", tuple(row.values()))
 
 
+def test_app_act_migration_keeps_old_rows_null():
+    """An additive migration records no invented act for sessions born before the fact existed."""
+    with Store.memory() as store:
+        store.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9)
+        with store.write("state") as tx:
+            _insert_session(tx, "old-writer", role="worker")
+        assert ensure(store) == 10
+        assert store.read("SELECT app_act FROM sessions WHERE id = 'old-writer'")[0]["app_act"] is None
+
+
+def test_additive_app_act_keeps_compatible_state_9_readers_and_writers(tmp_path, monkeypatch):
+    path = tmp_path / "compatible.sqlite3"
+    with Store.open(path, create=True) as store:
+        ensure(store)
+        with store.write("state") as tx:
+            _insert_session(tx, "explicit-writer", app_act="note_writer")
+            _insert_session(tx, "ordinary")
+    # The Store API and old columns are unchanged; use the actual old code-version declaration.
+    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (9, "kept"))
+    with Store.reader(path, raise_on_stale=True) as reader:
+        reader.check_reader_floors()
+        assert reader.read("SELECT role FROM sessions WHERE id = 'explicit-writer'")[0]["role"] == "worker"
+    with Store.open(path) as old_writer:
+        assert old_writer.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9) == 10
+        with old_writer.write("state") as tx:
+            tx.execute("UPDATE sessions SET label = 'An ordinary update' WHERE id = 'explicit-writer'")
+        rows = old_writer.read("SELECT id, app_act FROM sessions ORDER BY id")
+        assert [(row["id"], row["app_act"]) for row in rows] == [
+            ("explicit-writer", "note_writer"), ("ordinary", None),
+        ]
+
+
+def test_additive_ensure_never_lowers_a_recorded_compatibility_floor():
+    with Store.memory() as store:
+        store.schema("state", STATE_SCHEMA, min_writer_version=10, min_reader_version=10)
+        assert ensure(store) == 10
+        row = store.read("SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'")[0]
+        assert (row["min_writer_version"], row["min_reader_version"]) == (10, 10)
+
+
 def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 9
-        assert ensure(store) == 9
-        assert ensure(store) == 9  # idempotent
+        assert len(STATE_SCHEMA) == 10
+        assert ensure(store) == 10
+        assert ensure(store) == 10  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +118,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 9, 9, 9)
+        ) == ("state", 10, 9, 9)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -107,7 +147,7 @@ def test_three_tables_and_their_indexes():
                 "transcript_path", "run_dir", "run_scope", "drained_generation",
                 "close_on_done", "label", "excluded_families", "prompt_source",
                 "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
-                "cwd", "effort",
+                "cwd", "effort", "app_act",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -122,7 +162,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 50, 36, 3)
+                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 51, 36, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -476,7 +516,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=10, min_writer_version=10, min_reader_version=10 WHERE name='state'"
+            "UPDATE engine_schema SET version=11, min_writer_version=11, min_reader_version=11 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -484,7 +524,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 10 and open_exc.value.code_version == 9
+        assert open_exc.value.disk_floor == 11 and open_exc.value.code_version == 10
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -819,7 +859,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 110
+    assert len(fields) == 111
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -838,7 +878,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 22, "sessions": 50, "messages": 36, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 51, "messages": 36, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set

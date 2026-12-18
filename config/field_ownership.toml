@@ -1632,6 +1632,15 @@ moment = "once at C7 cutover alongside boot_id"
 
 [[fields]]
 block = "engine.state.sessions"
+field = "app_act"
+plane = "managed"
+table = "sessions"
+column = "app_act"
+owner_script = "F1 X1(phase='record')"
+moment = "once at Claude birth from the explicit App act verified by Host peer attestation; immutable on resume, nullable without backfill ([ap:FK68LN], [ap:QAYD7K])"
+
+[[fields]]
+block = "engine.state.sessions"
 field = "row"
 plane = "managed"
 table = "sessions"

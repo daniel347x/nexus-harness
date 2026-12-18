@@ -619,6 +619,7 @@ def test_unassisted_dispatch_two_tx_sealed_writer_note_writer(
 
     # Attest app:oc-manager-app unit for oc_seat._attest_app_dan_door via real cgroup file in tmp_path.
     monkeypatch.setattr(engine_identity, "attested_unit", lambda **kw: ("app", "oc-manager-app"))
+    monkeypatch.setattr(engine_identity, "attested_peer_unit", lambda *a, **kw: ("app", "oc-manager-app"))
 
     srv = _LoopbackOAuthServer(
         {
@@ -1344,7 +1345,7 @@ def test_unassisted_resume_selected_follow_up_expect_login_and_fork_resume(
 def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_and_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both oc_seat.launch_manager_session ('manager') and claude_manager_headless.run_launch ('Manager') bypass quota/cap yet enforce account & scope."""
+    """Both Manager launch routes use the 99% subscription line, bypass the seat cap, and enforce account/scope."""
     _stage_workflowy_config(tmp_path, monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     login_a_dir = tmp_path / "claude-alpha"
@@ -1361,11 +1362,11 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
     )
     monkeypatch.setattr(launch_mod, "CLI", str(fake_cli))
 
-    # Quota is EXHAUSTED (0.99, extra disabled) AND seat cap (1) is FULL (1 open worker seeded).
+    # Ordinary quota is exhausted at 98%, but Manager subscription room remains; the seat cap is full.
     routes: dict[str, dict[str, tuple[int, Any]]] = {
         TOKEN_A: {
             "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
-            "/api/oauth/usage": (200, _usage_payload(0.99, 1.0, extra_enabled=False)),
+            "/api/oauth/usage": (200, _usage_payload(0.98, 0.1, extra_enabled=False)),
         }
     }
     srv = _LoopbackOAuthServer(routes).start(monkeypatch)
@@ -1403,7 +1404,7 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
             )
 
     try:
-        # (a) oc_seat.launch_manager_session (role="manager") admits despite exhausted quota + full seat cap!
+        # (a) The lower-case Manager launch admits on subscription room despite a full ordinary seat cap.
         eng1 = _open_full_engine(tmp_path, name="mgr1.sqlite3")
         _seed_one_open_worker(eng1)
         _seed_selection(eng1, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
@@ -1439,7 +1440,7 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
         finally:
             eng1.close()
 
-        # (b) claude_manager_headless.run_launch (role="Manager") admits despite exhausted quota + full seat cap!
+        # (b) The launch-config Manager alias follows the same policy and cap exemption.
         # Private tmp_path seat_roles.toml copy adding [check_in_s].Manager = 7200 because production
         # config/seat_roles.toml currently declares only lowercase `manager` (tracked as a C7 finding).
         import seat_roles

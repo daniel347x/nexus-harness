@@ -415,10 +415,10 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 #   id=engine-room@_project_session_core,
 #   slice_labels=opc-room-api,opc-data-map,
 #   kind=ast,
-#   comment=Project all 49 non-secret sessions columns (42 core incl. role/label/cwd/effort + 7 locked F1/F3 cols incl. row and context_target; excluding binding_sha256) for Room.session, open_sessions, sessions, and sessions_by_parent.,
+#   comment=Project all 50 non-secret session columns, including the explicit birth-immutable app_act, through Room session and session-list reads; never expose binding_sha256 or reconstruct an absent act.,
 # ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 49 non-secret columns of `sessions` (42 core incl. D-3 cwd/effort + 7 locked F1/F3; never `binding_sha256`)."""
+    """Project all 50 non-secret session columns, including app_act; never expose binding_sha256."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -467,6 +467,7 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "login": row["login"],
         "login_dir": row["login_dir"],
         "login_scope": row["login_scope"],
+        "app_act": row["app_act"],
         "pool": row["pool"],
         "pool_read": row["pool_read"],
     }

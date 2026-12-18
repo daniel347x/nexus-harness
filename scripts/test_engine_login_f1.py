@@ -331,12 +331,12 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
     cfg = _write_cfg(tmp_path, claude_max_seats=2, max_live_manager_forks=1, fork_context_limit=0.65)
     store = _make_store(tmp_path)
     try:
-        # 1. Manager starts outside cap & quota.
+        # 1. Manager starts outside the ordinary cap on its authorized subscription line.
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager"),
-                preflight={"config_path": str(cfg), "login": ID_A, "login_dir": "default", "login_scope": SCOPE_A},
+                preflight=_ok_preflight(cfg, seven_day=0.98),
             )
             tx.execute("UPDATE sessions SET context_tokens = 200, context_window = 1000 WHERE id = 'cc-mgr'")
 
@@ -461,7 +461,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager", seat="role:primary"),
-                preflight={"config_path": str(cfg), "login": ID_A, "login_dir": "default", "login_scope": SCOPE_A},
+                preflight=_ok_preflight(cfg, seven_day=0.98),
             )
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-mgr'")
             state_sessions.start(
@@ -632,7 +632,7 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-primary", role="manager", seat="role:primary"),
-                preflight={"config_path": str(cfg), "login": ID_A, "login_dir": "default", "login_scope": SCOPE_A},
+                preflight=_ok_preflight(cfg, seven_day=0.98),
             )
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-primary'")
             state_sessions.start(
@@ -940,7 +940,7 @@ def test_f1_t1_room_seams_x1_resume_x3_claim_x4_snapshot_and_x15_resolve(
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager", seat="role:primary"),
-                preflight={"config_path": str(cfg), "login": ID_A, "login_dir": "default", "login_scope": SCOPE_A},
+                preflight=_ok_preflight(cfg, seven_day=0.98),
             )
             tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-mgr'")
             state_sessions.start(
