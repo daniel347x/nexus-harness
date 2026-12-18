@@ -45,6 +45,7 @@ EXPECTED_COMPANION_PLUGIN_IDS = frozenset({
     "opencode-companion.relay-leg-guard",
     "opencode-companion.runon-safeguard",
     "opencode-companion.tool-output-guard",
+    "opencode-companion.turn-failure-notice",
 })
 RETIRED_PLUGIN_IDS = frozenset({
     "opencode-companion.billing-identity",
@@ -215,6 +216,14 @@ export const Effect = {{
     rt.signal?.addEventListener("abort", onAbort, {{ once: true }})
     register(finish)
   }})),
+  addFinalizer: (fn) => make(async (rt) => {{
+    rt.finalizers.push(() => fn().run({{ ...rt, signal: new AbortController().signal, finalizers: [], uninterruptible: true }}))
+  }}),
+  forkDetach: (eff) => make(async () => {{
+    const controller = new AbortController()
+    const promise = eff.run({{ signal: controller.signal, finalizers: [] }}).catch(() => undefined)
+    return {{ async interrupt() {{ controller.abort(); try {{ await promise }} catch {{}} }} }}
+  }}),
   acquireRelease: (acquire, release) => make(async (rt) => {{
     const resource = await acquire.run({{ ...rt, signal: new AbortController().signal }})
     rt.finalizers.push(() => release(resource).run({{ ...rt, signal: new AbortController().signal, finalizers: [] }}))
@@ -244,6 +253,20 @@ export const Effect = {{
     return step.value
   }}),
   runPromise: (eff, opts = {{}}) => eff.run({{ signal: opts.signal ?? new AbortController().signal, finalizers: [] }}),
+}}
+export const Fiber = {{
+  interrupt: (fiber) => make(async () => {{ if (fiber && fiber.interrupt) await fiber.interrupt() }}),
+}}
+export const Stream = {{
+  runForEach: (fn) => (stream) => make(async (rt) => {{
+    const iter = stream[Symbol.asyncIterator]()
+    while (!rt.signal?.aborted) {{
+      const next = await iter.next()
+      if (next.done) break
+      const eff = fn(next.value)
+      if (eff && eff._eff) await eff.run(rt)
+    }}
+  }}),
 }}
 `
 const pluginEffectSource = `
@@ -309,7 +332,8 @@ assert.equal(Bundle.id, "opencode-companion.bundle")
 assert.equal(typeof Bundle.effect, "function")
 assert.equal(Bundle.setup, undefined)
 assert.equal(SOURCE_RPC.id, "opencode-companion.source")
-assert.equal(COMPANION_PLUGIN_IDS.length, 10)
+assert.equal(COMPANION_PLUGIN_IDS.length, 11)
+assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.turn-failure-notice"), true)
 assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.billing-identity"), false)
 assert.equal(COMPANION_PLUGIN_IDS.includes("opencode-companion.retired-conductor-guard"), false)
 
@@ -342,7 +366,7 @@ const fakeCtx = {{
 await assert.rejects(() => Effect.runPromise(Effect.scoped(Bundle.effect(fakeCtx))), /synthetic child failure/)
 assert.equal(rpcRegistered, false, "SOURCE_RPC must never register on partial bundle failure")
 
-// 1b. Happy path: all 10 plugins (Effect-native guards + Promise children via fromPromise) register cleanly.
+// 1b. Happy path: all 11 plugins (Effect-native guards + turn-failure-notice + Promise children via fromPromise) register cleanly.
 let happyRpcRegistered = false
 let happyToolHooks = 0
 const happyCtx = {{
@@ -359,7 +383,7 @@ const happyCtx = {{
   }},
 }}
 await Effect.runPromise(Effect.scoped(Bundle.effect(happyCtx)))
-assert.equal(happyRpcRegistered, true, "SOURCE_RPC must register when all 10 children succeed")
+assert.equal(happyRpcRegistered, true, "SOURCE_RPC must register when all 11 children succeed")
 assert.ok(happyToolHooks >= 5, "all tool-hooking plugins (Effect-native and Promise-adapted) must register")
 
 // 2. runScopedJSON: normal JSON success with stdin payload, explicit O21 env forwarding, and visible failures.

@@ -1059,8 +1059,12 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     for typ, end in (("reasoning.started", "Started"), ("reasoning.ended", "Ended"), ("text.ended", "Ended")):
         src.need_window(c, events, f'type: "session.{typ}"', f"export type {end} =", ("assistantMessageID: SessionMessage.ID,", "native: SessionMessage.Native.pipe(optional),"))
     src.need_block(c, events, "export const RetryScheduled = Event.durable({", ("assistantMessageID: SessionMessage.ID,", "attempt: PositiveInt,", "at: NonNegativeInt,"))
-    for name, shape in (("succeeded", "schema: Base"), ("failed", "...Base,"), ("interrupted", "...Base,")):
-        src.need_window(c, events, f'type: "session.execution.{name}"', f"export type {name.title()} =", (shape,))
+    for name, fields in (
+        ("succeeded", ("schema: Base",)),
+        ("failed", ("...Base,", "error: SessionError.Error")),
+        ("interrupted", ("...Base,",)),
+    ):
+        src.need_window(c, events, f'type: "session.execution.{name}"', f"export type {name.title()} =", fields)
     src.need_window(c, events, 'type: "session.execution.interrupted"', "export type Interrupted =", ('reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"])',))
     src.need_window(c, "schema/src/event.ts", "export function durable<", "export function ephemeral<", ("id: ID,", "created: Schema.Finite,", "seq: DurableEnvelope.fields.seq,"))
     src.need_window(c, "core/src/bus.ts", "const makePayload = (", "function publishAll<", (
@@ -1074,8 +1078,9 @@ def check_up16(rep: Report, src: SourceTree) -> None:
     for pattern in ("bus.publish(SessionEvent.Execution.Succeeded, { sessionID },", "SessionEvent.Execution.Interrupted,",
                     "{ sessionID, reason: outcome.reason }", "SessionEvent.Execution.Failed,"):
         c.need(settled is not None and pattern in settled, f"{execution}: execution endings: missing `{pattern}`")
-    need_match(c, settled, execution + ": execution endings", r"SessionEvent\.Execution\.Failed,\s*\{\s*sessionID,",
-               "Execution.Failed no longer carries its sessionID")
+    need_match(c, settled, execution + ": execution endings",
+               r"SessionEvent\.Execution\.Failed,\s*\{\s*sessionID,\s*error:\s*outcome\.error",
+               "Execution.Failed no longer carries sessionID and error: outcome.error")
 
     # 2.4.5 renamed the publisher (createLLMEventPublisher → createStreamEventPublisher, LLMEvent → StreamEvent) with
     # the same publications; the step must create it from the file read here.
@@ -1158,10 +1163,15 @@ def check_up16(rep: Report, src: SourceTree) -> None:
         "options,"))
     src.need_in(c, "plugin/src/promise/adapter.ts", ("const encodeOpenCodeEvent = Schema.encodeUnknownEffect(OpenCodeEvent)",))
     src.need_in(c, "schema/src/event-manifest.ts", ("const coreDefinitions = Event.inventory(...SessionEvent.Definitions)", "Server.has(event.type)"))
-    # An unfiltered subscription (the usage tap passes no types) is every server-manifest and rpc event. 2.5.1 builds
+    # Both unfiltered subscription (openai-usage-tap) and typed-filter subscription (turn-failure-notice
+    # subscribing strictly to session.execution.failed) live in PluginHost's event domain. 2.5.1 builds
     # `event` (and `storage`) per plugin, after the shared context, so its region ends at `storage`.
     src.need_window(c, "core/src/plugin/host.ts", "    event: {", ("    experimental: {", "    storage: storage(kv, pluginID),"), (
-        "if (!input?.types?.length) return bus.subscribe().pipe(Stream.filter(isPublicEvent))",))
+        "subscribe: ((input?: { readonly types?: ReadonlyArray<string> }) => {",
+        "if (!input?.types?.length) return bus.subscribe().pipe(Stream.filter(isPublicEvent))",
+        "const definition = EventManifest.Server.get(type)",
+        "const events = first ? bus.subscribe([first, ...rest]) : Stream.never",
+    ))
     src.need_in(c, "core/src/plugin/host.ts", (
         "const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent | RpcEvent =>\n"
         "  EventManifest.isServer(event) || isRpcEvent(event)",))

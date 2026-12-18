@@ -2529,7 +2529,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation (when committed close_requested_at IS NOT NULL and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero neon-reply-error: notices while keeping open-session errors and closed normal replies unchanged), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
+#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation (when committed close_requested_at IS NOT NULL and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open-session Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -2546,7 +2546,7 @@ def record_output(
     wire_refusal: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit spool progress, usage and Neon replies under R32-1 (fencing closed-session error replies on passed rows), forwarding the exact offset to X13."""
+    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13."""
     from . import messages
 
     set_clauses = ["read_offset = ?"]
@@ -2607,49 +2607,25 @@ def record_output(
         neon_replies_updated += rcur.rowcount
         if rcur.rowcount > 0 and reply_error is not None and not close_requested:
             matched_msgs = tx.execute(
-                """SELECT id, sender FROM messages
+                """SELECT id FROM messages
                    WHERE native_id = ? AND generation = ? AND passed_to = ?
                    ORDER BY id""",
                 (native_id, spool_generation, session),
             ).fetchall()
             for msg_row in matched_msgs:
-                ring_rows = tx.execute(
-                    """SELECT "to" FROM messages
-                       WHERE state = 'waiting' AND kind = 'ring' AND wake = ?
-                       ORDER BY id""",
-                    (f"covered:{msg_row['id']}",),
-                ).fetchall()
-                targets = list(dict.fromkeys(r["to"] for r in ring_rows))
-                if not targets:
-                    sender = msg_row["sender"]
-                    if (
-                        sender is not None
-                        and tx.execute("SELECT 1 FROM sessions WHERE id = ?", (sender,)).fetchone() is not None
-                    ):
-                        targets = [sender]
-                    else:
-                        targets = ["role:primary"]
-                for target in targets:
-                    messages._insert_message_impl(
-                        tx,
-                        key=f"neon-reply-error:{msg_row['id']}:{target}",
-                        kind="notice",
-                        sender="claude-host",
-                        to=target,
-                        body=(
-                            f"Neon error reply for M-{msg_row['id']} on {session} "
-                            f"generation {spool_generation}: {reply_error}"
-                        ),
-                        delivery="steer",
-                        record=None,
-                        reply_to=None,
-                        supersedes=None,
-                        carry_of=None,
-                        wake="now",
-                        door=None,
-                        now=ts,
-                        exts=exts,
-                    )
+                messages.emit_turn_failure_notice(
+                    tx,
+                    session_id=session,
+                    sender="claude-host",
+                    event_key_prefix=f"neon-reply-error:{msg_row['id']}",
+                    body=(
+                        f"Neon error reply for M-{msg_row['id']} on {session} "
+                        f"generation {spool_generation}: {reply_error}"
+                    ),
+                    message_id=int(msg_row["id"]),
+                    now=ts,
+                    exts=exts,
+                )
 
     owes = owes_work(tx, session)
     for _piece, hook in exts.hooks_for("X13"):
@@ -2673,6 +2649,66 @@ def record_output(
         "neon_replies_updated": neon_replies_updated,
         "owes_work": owes,
     }
+
+
+# @beacon[
+#   id=engine.state.sessions@report_native_turn_failure,
+#   slice_labels=opc-session-lifecycle,opc-opencode-sessions,opc-mail,
+#   kind=ast,
+#   comment=Thin I-3 attested OpenCode native turn-failure writer: validates session_id, evt_-prefixed event_id, and non-empty body, re-attests open engine='opencode' caller via check_caller inside Store.write('state'), and delegates in one call to messages.emit_turn_failure_notice with key prefix turn-error:<sid>:<event_id> and zero spool CAS or sessions error cache.,
+# ]
+def report_native_turn_failure(
+    tx: Any,
+    *,
+    session_id: str,
+    event_id: str,
+    body: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    exts: CoreExtensions | None = None,
+) -> list[dict[str, Any]]:
+    """Attest an open OpenCode session caller via I-3 and emit turn-failure notices through `messages.emit_turn_failure_notice`."""
+    from . import messages
+
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise StateRefused("invalid_argument", "session_id must be a non-empty string")
+    sid = session_id.strip()
+    if (
+        not isinstance(event_id, str)
+        or not event_id.startswith("evt_")
+        or len(event_id) <= 4
+        or any(ch.isspace() for ch in event_id)
+    ):
+        raise StateRefused(
+            "invalid_argument",
+            f"event_id must start with 'evt_' and contain no whitespace, got {event_id!r}",
+        )
+    if not isinstance(body, str) or not body.strip():
+        raise StateRefused("invalid_argument", "body must be a non-empty string")
+
+    caller_row = check_caller(tx, caller, env)
+    if caller_row["id"] != sid:
+        raise StateRefused(
+            "identity_mismatch",
+            f"attested caller {caller_row['id']!r} does not match session_id {sid!r}",
+        )
+    if caller_row["engine"] != "opencode":
+        raise StateRefused(
+            "invalid_argument",
+            f"report_native_turn_failure admits only engine='opencode', got {caller_row['engine']!r}",
+        )
+    ts = time.time() if now is None else float(now)
+    return messages.emit_turn_failure_notice(
+        tx,
+        session_id=sid,
+        sender=sid,
+        event_key_prefix=f"turn-error:{sid}:{event_id}",
+        body=body,
+        message_id=None,
+        now=ts,
+        exts=exts,
+    )
 
 
 _CANONICAL_CLAUDE_MODEL_RE = re.compile(r"anthropic/[A-Za-z0-9][A-Za-z0-9._-]*")

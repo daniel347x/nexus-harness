@@ -147,6 +147,7 @@ COMPANION_EXPECTED_PLUGIN_IDS = frozenset({
     'opencode-companion.relay-leg-guard',
     'opencode-companion.runon-safeguard',
     'opencode-companion.tool-output-guard',
+    'opencode-companion.turn-failure-notice',
 })
 _COMPANION_RUNTIME_PLUGIN_RE = re.compile(r'/opencode-companion/[0-9a-f]{40}/plugins/?$')
 

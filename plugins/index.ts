@@ -22,6 +22,7 @@ import ReadableProsePlugin from "./readable-prose.ts"
 import RelayLegGuardPlugin from "./relay-leg-guard.ts"
 import RunOnSafeguardPlugin from "./runon-safeguard.ts"
 import ToolOutputStubPlugin from "./tool-output-stub.ts"
+import TurnFailureNoticePlugin from "./turn-failure-notice.ts"
 import { pluginDir, sourceIdentity } from "./source-context.ts"
 
 const CHILD_PLUGINS = [
@@ -35,6 +36,7 @@ const CHILD_PLUGINS = [
   RelayLegGuardPlugin,
   RunOnSafeguardPlugin,
   ToolOutputStubPlugin,
+  TurnFailureNoticePlugin,
 ] as const
 
 export const COMPANION_PLUGIN_IDS = CHILD_PLUGINS.map((child) => child.id)
@@ -228,7 +230,7 @@ function registerChild(child: any, ctx: any): Effect.Effect<void, any, any> {
 //   id=opc-plugin@CompanionPluginBundle,
 //   slice_labels=opc-runtime-code,opc-proxy-plugins,opc-opencode-sessions,
 //   kind=ast,
-//   comment=Effect-native OpenCode v2.5.1 directory plugin bundle ({ id, effect(ctx) }) exporting shared runScopedJSON (-pgid SIGKILL + reap interruption finalizer), registering all ten active companion plugins under one plugin Scope, and exposing opencode-companion.source/status RPC.,
+//   comment=Effect-native OpenCode v2.5.1 directory plugin bundle ({ id, effect(ctx) }) exporting shared runScopedJSON (-pgid SIGKILL + reap interruption finalizer), registering all eleven active companion plugins (including turn-failure-notice) under one plugin Scope, and exposing opencode-companion.source/status RPC.,
 // ]
 const CompanionPluginBundle = {
   id: "opencode-companion.bundle",

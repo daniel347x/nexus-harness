@@ -2848,8 +2848,8 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
             assert ro_a == {"updated": True, "neon_replies_updated": 1, "owes_work": True}
             assert tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m1["id"],)).fetchone()["reply_error"] == "quota_exceeded"
             assert tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m2["id"],)).fetchone()["reply_error"] is None
-            err_notice = tx.execute("SELECT * FROM messages WHERE key = ?", (f"neon-reply-error:{m1['id']}:ses_sender",)).fetchone()
-            assert err_notice is not None and err_notice["sender"] == "claude-host"
+            err_notice = tx.execute("SELECT * FROM messages WHERE key = ?", (f"neon-reply-error:{m1['id']}:role:primary",)).fetchone()
+            assert err_notice is not None and err_notice["sender"] == "claude-host" and err_notice["to"] == "role:primary"
             assert len(x13_calls) == 1 and x13_calls[0]["generation"] == 1
 
             # 3. Live replacement next_generation(1 -> 2): preserves g-1 spool, read_offset=128, AND g-1 run_scope='scope-g1'!
@@ -3282,11 +3282,11 @@ def test_record_output_open_error_and_closed_normal_reply_unchanged(tmp_path, mo
             assert row_open["reply_error"] == err_payload
             open_notice = tx.execute(
                 "SELECT key, sender, \"to\", body FROM messages WHERE key = ?",
-                (f"neon-reply-error:{m_open['id']}:ses_sender",),
+                (f"neon-reply-error:{m_open['id']}:role:primary",),
             ).fetchone()
             assert open_notice is not None
             assert open_notice["sender"] == "claude-host"
-            assert open_notice["to"] == "ses_sender"
+            assert open_notice["to"] == "role:primary"
 
             # Closed session (close_requested_at IS NOT NULL) + normal non-error reply (reply_error=None): unchanged.
             m_ok, _ = messages.insert_message(
