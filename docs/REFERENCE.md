@@ -1546,13 +1546,8 @@ Exit 0 parses with an identity block, 1 missing or invalid records, 2 unreadable
 
 Notices route directly through `engine.sqlite3` `Mail.send` (`job:oc-archive-daily`), so Room holds delivery truth with no `daily/schedule/notices/` side queue or `--ack` command. Do not reintroduce a check-in run.
 
-**Workflowy text size.** The same 19:00 UTC slot starts `oc.sh wfsize --scheduled` as an independent child
-before starting the archive command, without waiting for its cache parse or delivery. No new unit or installation
-is needed. It imports the archive measurement reader, follows the coherence manifest's named base snapshot and
-records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is
-UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest
-`#prog-root`, so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
-`oc.sh wfsize [--all] [--json] [--output PATH]` is a read-only dry measurement printing a concise text summary (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks; `--all` expands, `--json` emits the full JSON schema, `--output PATH` writes that JSON file); it never changes the live baseline or sends a notice.
+**Workflowy text size.** Dedicated system timer `oc-wfsize.timer` (`19:15 UTC`, `oc-wfsize.service`, `pause`-class, literal `TimeoutStartSec=3600` / `TimeoutStopSec=3600`, `ExecStopPost= oc.sh engine stopped`, attested actor `job:oc-wfsize`) runs `oc.sh wfsize --scheduled` independently of `oc-archive-daily`. It imports `oc_archive.measure_cache`, resolves the daemon runtime via `nexus_adapter.runtime_path()` (`config/workflowy_pointers.toml` `[nexus] state_dir`), follows the coherence manifest's named base snapshot and records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest program root strictly from `Room.programs(include_sealed=True, live=False)` matched by `anchor_ids.leading_ap` (zero `#prog-root` scraping), so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
+`oc.sh wfsize [--all] [--json] [--output PATH] [--runtime PATH]` is a read-only dry measurement printing a concise text summary (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks; `--all` expands, `--json` emits the full JSON schema, `--output PATH` writes that JSON file); it never changes the live baseline, queries `dev_roots`, or sends a notice.
 
 The sentinel reports positive additions beside net change, so a large cut cannot cancel a new dump. Additions
 over 2 MB for the document or 1 MB for a program trigger a notice; MB means 1,000,000 bytes. New nodes and first
@@ -1565,26 +1560,13 @@ whole interval with the one-day thresholds, without averaging away a dump, and s
 
 Local state is outside the repositories and daemon folder, under
 `~/.local/state/opencode-companion/workflowy-size/`: `state.json.gz` is replaced with the latest id-to-size map and
-noise anchors; `nights/` and `reports/` keep 14 calendar nights and the step removes older ones. A report and its
-measurement wait longer only while its notice is undelivered; the next run can remove them after delivery.
-`status.json` is the small stored result behind the standing **Workflowy:** line in `oc.sh managers` (and
-`workflowy_size` in its JSON), showing text MB against Dan's 50 MB budget, the multiple and excess, changes and
-snapshot time; the listing never opens the large cache. A failed or overdue check is named beside its last reading.
+noise anchors; `nights/` and `reports/` keep 30 calendar nights (`KEEP_NIGHTS = 30`) strictly by `YYYY-MM-DD` filename prefix and the step removes older ones.
+`status.json` is the small stored result behind the standing **Workflowy:** line in `oc.sh managers` (`oc_managers.read_workflowy_status` -> `oc_wfsize.status()`, and `workflowy_size` in its JSON; also consumed by `oc_census.py`), showing text MB against Dan's 50 MB budget, the multiple and excess, changes and
+snapshot time; the listing never opens the large cache. A failed or overdue (> 36 h) check is named beside its last reading, and an unreadable or malformed `status.json` raises visibly.
 
-Size notices are stored separately as `daily/schedule/notices/YYYY-MM-DD-wfsize.json`, then use the existing
-Manager-on-duty route and archive message allowance (200,000 characters), with an explicit local report pointer
-if all rows cannot be inlined. This variant uses the already adopted primary tenure and current runtime/inbox
-directory, not Workflowy, and captures no steer in Workflowy. A confirmed native receipt clears it; an uncertain
-dispatch is not blindly resent. Nightly Workflowy size runs under its own system timer `oc-wfsize.timer` (`job:oc-wfsize`) and delivers notices directly through `Mail.send`. It is a size report, not a halt or a
-repair order. Its errors are logged and retained without changing the archive command or its exit result.
+Notices deliver directly through `engine.sqlite3` `Mail.send` (`sender: job:oc-wfsize`, act-2 `notice`, `to: role:inbox`, key `wfsize:<kind>:<day>`, 190,000-character inline budget with an explicit local report pointer if rows overflow; zero `daily/schedule/notices/` sidecar files or `--ack` command). It is a size report, not a halt or a repair order. On measurement failure it records the error in `status.json`, notifies `role:inbox`, and exits non-zero so `ExecStopPost= oc.sh engine stopped` reports it.
 
-After taking the text measurement, the scheduled child also calls `oc.sh relay artifacts --json` once per night.
-That existing read-only report reads
-program metadata through the relay's own client; roots with a reported problem join the same Workflowy size notice
-with their path, program, reason and available byte size. Healthy listed roots stay quiet, regardless of size.
-Exit 1 with findings is normal; an unavailable or malformed report adds one failure line and the size pass continues.
-Neither check deletes a relay root, arms a series or changes its lifetime, and no relay-file threshold is applied.
-The silent baseline still suppresses existing node-size alerts; independent relay findings can be reported that night.
+Sharing the same read-only `Room` reader (`Store.reader()`), `run_nightly` also calls `retained_dev_root_lines` directly over keyset-paginated `Room.programs(lifecycle="sealed", include_sealed=True, live=False)`, `Room.marks(kind="keep", subject_prefix="program:")`, and indexed `Room.dev_roots(program=P, state="active")` (zero `oc_relay` subprocesses and zero recursive filesystem scans). Active development roots (`worktree`, `scratch`, `clone`) on sealed, unkept programs are recorded deterministically under `"retained_dev_roots"` and join the same `role:inbox` Mail notice with their path, program, kind, and creation time when present; open programs, `keep`-marked programs, and `state='removed'` roots stay quiet. A refused, malformed, or incomplete `Room` read adds an explicit `"Retained dev-roots report failed: ..."` line (never silently returning empty) and notifies while preserving a valid `status.json` reading; when measurement fails while `Room` remains readable, retained-root lines still attach to the failure notice. Neither check deletes a root or changes its lifetime, and `oc.sh relay artifacts` remains preserved independently for direct operator inspection. The silent baseline still suppresses existing node-size alerts while independent retained dev-root findings can report that night.
 
 **Is archiving working?** `oc.sh archive_daily --status` (read-only; exit 1 on a problem) reports native systemd state for `oc-archive-daily.{timer,service}`, its next run, the last run's result, and what is held in the newest whole run (`daily-‹UTC›Z.json`), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
 verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. While it is switched off on purpose, a disabled timer is the expected reading and never permission to enable it. Pre-C7 config checks: `config/archive.toml` `[archive_sealed_after_days]` (`full = 1`, `quick = 2`, Desk D-922), `config/seat_roles.toml` `[check_in_s]."oc_usage_grok.refresh"` (`300`, Desk D-922), and `config/memory.json` (`claims_run_retention_days`, `note_record_retention_days` — null until Dan or the Manager sets chosen days). The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
