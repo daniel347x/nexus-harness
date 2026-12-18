@@ -15,20 +15,28 @@ import io
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 import pytest
 
+from engine.alloc import schema as alloc_schema
+from engine.operations import schema as operations_schema
 from engine.prog.cards import CardsStore
 from engine.prog.reports import ReportsStore
+from engine.purge import schema as purge_schema
+from engine.refusals import schema as refusals_schema
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import ProgConflict, Store
+from engine.supervision import schema as supervision_schema
 from memory import gitwriter
+import oc_client
 import oc_export
 import oc_export_layout as L
 import oc_html as H
 import oc_seal
+import oc_seat
 import phone_links_server
 from oc_export_git import Repo
 from program_cards import ProgramCards
@@ -206,7 +214,7 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
         f"folder   {world['repo'].path / quick}",
         f"address  {ADDRESS.format('RPT001')}",
         f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent {H.WRITER_AGENT} '
-        '--socket [ap:RPT001] --kind seat --program [ap:PROGAA] --no-map --row RESEARCH.explain --no-wait',
+        '--socket [ap:RPT001] --program [ap:PROGAA] --no-map --row RESEARCH.explain --no-wait',
         f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"',
     ]
     pages = world['pages']
@@ -248,6 +256,110 @@ def test_report_start_receipt_and_printed_command_match_open_and_reuse(world, up
     assert receipt['socket'] == '[ap:RPT001]'
 
 
+@pytest.mark.parametrize(
+    'program,under,reuse,expected_program_kind,expected_no_map',
+    [
+        pytest.param('[ap:PROGAA]', None, False, 'program', True, id='homed_fresh'),
+        pytest.param('[ap:PROGAA]', None, True, 'program', True, id='homed_reuse'),
+        pytest.param(None, '[ap:ELSEAA]', False, 'freestanding', False, id='home_free'),
+    ],
+)
+def test_emitted_start_command_parses_and_launches_through_real_oc_seat(
+    world, monkeypatch, program, under, reuse, expected_program_kind, expected_no_map
+):
+    store = world['store']
+    supervision_schema.ensure(store)
+    alloc_schema.ensure(store)
+    operations_schema.ensure(store)
+    purge_schema.ensure(store)
+    refusals_schema.ensure(store)
+    with store.write('state') as tx:
+        tx.execute("UPDATE programs SET excluded_families = '[]' WHERE id = '[ap:PROGAA]'")
+
+    if reuse:
+        opened(world, program=program, under=under)
+
+    receipt = {}
+    lines = opened(
+        world,
+        program=program,
+        under=under,
+        reuse='[ap:RPT001]' if reuse else None,
+        receipt_out=receipt,
+    )
+    start_line = next(line for line in lines if line.startswith('start    '))
+    receipt_argv = receipt['report']['start']
+    printed_argv = shlex.split(start_line.removeprefix('start    '))
+
+    # Receipt tokens and printed tokens must be identical and invoke oc_seat.sh quick.
+    assert printed_argv == receipt_argv
+    assert receipt_argv[:3] == ['bash', str(H.stable_entry('scripts/oc_seat.sh', origin=H.__file__)), 'quick']
+
+    # Real oc_seat parser check: fails red with SystemExit(2) on retired --kind tokens.
+    parser = oc_seat.build_parser()
+    parsed_receipt = parser.parse_args(receipt_argv[2:])
+    parsed_printed = parser.parse_args(printed_argv[2:])
+    assert vars(parsed_receipt) == vars(parsed_printed)
+    assert '--kind' not in receipt_argv and '--kind' not in start_line
+    assert parsed_printed.cmd == 'quick'
+    assert parsed_printed.agent == H.WRITER_AGENT
+    assert parsed_printed.socket == '[ap:RPT001]'
+    assert parsed_printed.row == 'RESEARCH.explain'
+    assert parsed_printed.no_wait is True
+    assert parsed_printed.program == program
+    assert parsed_printed.no_map is expected_no_map
+
+    # Real oc_seat.cmd_quick -> sessions.start contract against real Store/Room;
+    # stub only the external OpenCode HTTP session-creation call.
+    created_calls = []
+
+    def fake_create_session(**kw):
+        created_calls.append(kw)
+        return {'id': 'ses_report_worker'}
+
+    monkeypatch.setattr(oc_client, 'oc_create_session', fake_create_session)
+    room = Room.over(store)
+    seat_receipt = {}
+    rc = oc_seat.cmd_quick(
+        parsed_printed,
+        store=store,
+        room=room,
+        env={'OPENCODE_SESSION_ID': 'ses_taker'},
+        receipt=seat_receipt,
+    )
+    assert rc == 0
+    assert len(created_calls) == 1
+    assert created_calls[0]['agent'] == H.WRITER_AGENT
+    assert created_calls[0]['model'] == {'providerID': 'openai', 'id': 'gpt-6.1-sol', 'variant': 'xhigh'}
+    assert seat_receipt['session'] == 'ses_report_worker'
+    assert seat_receipt['socket'] == '[ap:RPT001]'
+    assert seat_receipt['agent'] == H.WRITER_AGENT
+    assert seat_receipt['root'] == program
+    assert seat_receipt['allocation'] == 'created'
+
+    sess_ans = room.session('ses_report_worker', live=False)
+    assert sess_ans['ok'] is True
+    sess = sess_ans['data']
+    assert sess['role'] == 'worker'
+    assert sess['engine'] == 'opencode'
+    assert sess['program'] == program
+    assert sess['program_kind'] == expected_program_kind
+    assert sess['socket'] == '[ap:RPT001]'
+    assert sess['parent'] == 'ses_taker'
+    assert sess['requested_model'] == 'openai/gpt-6.1-sol'
+    # Per config/field_ownership.toml (F1 X1), sessions.row is recorded for engine=='claude' only;
+    # OpenCode sessions keep row=None while --row RESEARCH.explain is parsed and passed into cmd_quick.
+    assert sess['row'] is None
+    assert sess['close_on_done'] is True
+    assert store.read('SELECT close_on_done FROM sessions WHERE id = ?', ('ses_report_worker',))[0][0] == 1
+
+    m1_key = f"quick:{program or 'freestanding'}:[ap:RPT001]"
+    m1_ans = room.message_by_key(m1_key)
+    assert m1_ans['ok'] is True
+    assert m1_ans['data']['to'] == 'ses_report_worker'
+    assert m1_ans['data']['record'] == '[ap:RPT001]'
+
+
 @pytest.mark.parametrize('change,message', [
     ({'name': 'x' * 61}, '1 to 60 characters'),
     ({'name': '   '}, '1 to 60 characters'),
@@ -287,7 +399,7 @@ def test_sealed_program_refuses_and_home_free_report_uses_under_or_about(world):
 
     lines = opened(world, about='[ap:LOOSE1]', program=None, under='[ap:ELSEAA]')
     assert world['pages'].parents['[ap:RPT001]'] == '[ap:ELSEAA]'
-    assert '--kind desk_report' in lines[3]
+    assert '--kind' not in lines[3]
     assert '--program' not in lines[3] and '--no-map' not in lines[3]
     head = note(world, '[ap:RPT001]').split('\n\n', 1)[0]
     assert 'Home → no home program' in head

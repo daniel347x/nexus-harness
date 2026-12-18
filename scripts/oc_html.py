@@ -294,8 +294,7 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
     programs = ([] if program is None else [_ap(program)]) + also_pages
     warnings += await _refresh_cards(wf, programs, caller, cards_sync=cards_sync, store=store)
     seat_sh, oc_sh = stable_entry("scripts/oc_seat.sh", origin=__file__), stable_entry("scripts/oc.sh", origin=__file__)
-    start = ["bash", str(seat_sh), "quick", "--agent", WRITER_AGENT, "--socket", report_ap,
-             "--kind", "seat" if program is not None else "desk_report"]
+    start = ["bash", str(seat_sh), "quick", "--agent", WRITER_AGENT, "--socket", report_ap]
     if program is not None:
         start += ["--program", _ap(program), "--no-map"]
     start += ["--row", "RESEARCH.explain", "--no-wait"]
