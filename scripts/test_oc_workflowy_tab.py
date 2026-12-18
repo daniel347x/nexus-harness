@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -332,3 +333,24 @@ def test_main_success_prints_one_line(monkeypatch, capsys):
     assert tab.main() == 0
     output = capsys.readouterr()
     assert len(output.out.splitlines()) == 1 and not output.err
+
+
+def test_open_tab_resolves_canonical_powershell_and_interop_under_systemd_path(monkeypatch):
+    canonical_ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    chrome = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
+    monkeypatch.setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin")
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+    monkeypatch.setattr(Path, "is_file", lambda p: str(p) in {chrome, canonical_ps})
+
+    calls = []
+    monkeypatch.setattr(tab.subprocess, "run", lambda argv, **kwargs: calls.append((list(argv), dict(kwargs))))
+    tab.open_tab(tab.Profile(Path("/mnt/c/Users/test user/AppData/Local/Google/Chrome/User Data"),
+                             "Profile 2", "Personal", "personal@example.net"))
+
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[:4] == [canonical_ps, "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert kwargs.get("stdin") is subprocess.DEVNULL
+    assert kwargs.get("check") is True and "timeout" not in kwargs
+    if Path("/run/WSL").is_dir() and any(Path("/run/WSL").glob("*_interop")):
+        assert kwargs.get("env", {}).get("WSL_INTEROP")

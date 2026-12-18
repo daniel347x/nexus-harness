@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 import tomllib
@@ -29,6 +30,10 @@ DEFAULT_WINDOWS_WATCH_CONFIG = Path(__file__).resolve().parents[2] / "config" / 
 WINDOWS_MANAGER = "windows"
 WINDOWS_POWERSHELL = "powershell.exe"
 TAILSCALE_EXE = "tailscale.exe"
+_CANONICAL_WINDOWS_BINARIES: dict[str, str] = {
+    WINDOWS_POWERSHELL: "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+    TAILSCALE_EXE: "/mnt/c/Program Files/Tailscale/tailscale.exe",
+}
 SCHED_S_TASK_RUNNING = 267009  # 0x41301 — Windows Task Scheduler currently running
 
 
@@ -134,6 +139,24 @@ def _resolve_wsl_interop(
         return None
 
 
+def _resolve_windows_executable(
+    exe: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve a Windows binary via PATH, else its canonical WSL `/mnt/c` path when present."""
+    if os.name == "nt" or "/" in exe or "\\" in exe:
+        return exe
+    eff = os.environ if env is None else env
+    found = shutil.which(exe, path=eff.get("PATH"))
+    if found:
+        return found
+    canonical = _CANONICAL_WINDOWS_BINARIES.get(exe)
+    if canonical and Path(canonical).is_file():
+        return canonical
+    return exe
+
+
 def _default_run_windows(
     argv: Sequence[str],
     *,
@@ -144,8 +167,11 @@ def _default_run_windows(
     interop = _resolve_wsl_interop(call_env)
     if interop is not None:
         call_env["WSL_INTEROP"] = interop
+    cmd = list(argv)
+    if cmd:
+        cmd[0] = _resolve_windows_executable(cmd[0], env=call_env)
     try:
-        done = subprocess.run(list(argv), capture_output=True, text=True, env=call_env)
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=call_env)
     except (OSError, subprocess.SubprocessError) as err:
         return {
             "ok": False,

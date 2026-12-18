@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 import pytest
@@ -481,3 +483,75 @@ def test_empty_and_whitespace_serve_stdout_fail_closed_for_access_heal_and_windo
         assert [r["target"] for r in res_obj["repairs"]] == ["tailscale-443", "tailscale-8501", "tailscale-8505"]
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------------------------- systemd PATH resolution
+
+def test_default_run_windows_resolves_canonical_wsl_binaries_under_systemd_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Systemd system services lack Windows PATH dirs; `_default_run_windows` must resolve canonical WSL paths."""
+    systemd_env = {
+        "HOME": "/home/test",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin",
+    }
+    canonical_ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    canonical_ts = "/mnt/c/Program Files/Tailscale/tailscale.exe"
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, 0, stdout="Running\n", stderr="")
+
+    monkeypatch.setattr(windows_duties.subprocess, "run", _fake_run)
+    monkeypatch.setattr(Path, "is_file", lambda p: str(p) in {canonical_ps, canonical_ts})
+
+    res_ps = windows_duties._default_run_windows(
+        [windows_duties.WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Write-Output ok"],
+        env=systemd_env,
+    )
+    res_ts = windows_duties._default_run_windows(
+        [windows_duties.TAILSCALE_EXE, "serve", "status", "--json"],
+        env=systemd_env,
+    )
+
+    assert res_ps["ok"] is True
+    assert res_ts["ok"] is True
+    assert len(calls) == 2
+    assert calls[0][0][0] == canonical_ps
+    assert calls[0][1].get("stdin") is subprocess.DEVNULL
+    assert calls[1][0][0] == canonical_ts
+    assert calls[1][1].get("stdin") is subprocess.DEVNULL
+
+    # When PATH already provides the binary, honour PATH over the canonical fallback.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    custom_ts = bin_dir / "tailscale.exe"
+    custom_ts.write_text("#!/bin/sh\n", encoding="utf-8")
+    custom_ts.chmod(0o755)
+    monkeypatch.setattr(Path, "is_file", lambda p: str(p) in {canonical_ps, canonical_ts, str(custom_ts)})
+
+    calls.clear()
+    res_path = windows_duties._default_run_windows(
+        [windows_duties.TAILSCALE_EXE, "serve", "status", "--json"],
+        env={"HOME": "/home/test", "PATH": f"{bin_dir}{os.pathsep}/usr/bin"},
+    )
+    assert res_path["ok"] is True
+    assert calls[0][0][0] in {windows_duties.TAILSCALE_EXE, str(custom_ts)}
+
+    # When neither PATH nor the canonical mount has the binary, fail closed honestly (FileNotFoundError).
+    monkeypatch.setattr(Path, "is_file", lambda _p: False)
+
+    def _raise_fnf(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+    monkeypatch.setattr(windows_duties.subprocess, "run", _raise_fnf)
+    res_missing = windows_duties._default_run_windows(
+        [windows_duties.WINDOWS_POWERSHELL, "-Command", "ok"],
+        env=systemd_env,
+    )
+    assert res_missing["ok"] is False
+    assert res_missing["returncode"] is None
+    assert "FileNotFoundError" in str(res_missing["error"])

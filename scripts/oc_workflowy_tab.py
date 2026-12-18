@@ -5,10 +5,11 @@ Read Chrome's profile records, never modify them. Open one plain Workflowy tab
 in the unique enabled NEXUS, non-work profile only while the broker has no tabs.
 --check does the same discovery without launching Chrome. No daemon restart.
 
-The engine check (oc_engine) makes the same one attempt (replace_tab) when Dan's
-workspace tab is gone. What counts as that tab, and what a replacement opens, is
-the workspace seam below: the broker's existing rule, so every registered page
-counts, stray pages included (Dan's accepted limitation).
+The scheduled `oc-workflowy-tab.service` duty (`engine.windows_duties.workflowy_tab`)
+makes the same one attempt (`replace_tab`) when Dan's workspace tab is gone. What counts
+as that tab, and what a replacement opens, is the workspace seam below: the broker's
+existing rule, so every registered page counts, stray pages included (Dan's accepted
+limitation).
 """
 from __future__ import annotations
 
@@ -18,12 +19,14 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 WORKFLOWY_URL = "https://workflowy.com/"
+_CANONICAL_POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 WorkflowyHTTP = None
 
 
@@ -120,6 +123,36 @@ def windows_path(path: Path) -> str:
     return match[1].upper() + ":\\" + match[2].replace("/", "\\")
 
 
+def _resolve_wsl_interop(env=None, *, run_wsl_dir: Path = Path("/run/WSL")) -> str | None:
+    if os.name == "nt":
+        return None
+    eff = os.environ if env is None else env
+    current = (eff.get("WSL_INTEROP") or "").strip()
+    if current and Path(current).exists():
+        return current
+    try:
+        if not run_wsl_dir.is_dir():
+            return None
+        preferred = run_wsl_dir / "1_interop"
+        if preferred.exists():
+            return str(preferred)
+        candidates = sorted(p for p in run_wsl_dir.glob("*_interop") if p.exists())
+        return str(candidates[0]) if candidates else None
+    except OSError:
+        return None
+
+
+def _resolve_powershell(env=None) -> str:
+    if os.name == "nt":
+        return "powershell.exe"
+    eff = os.environ if env is None else env
+    if shutil.which("powershell.exe", path=eff.get("PATH")):
+        return "powershell.exe"
+    if Path(_CANONICAL_POWERSHELL).is_file():
+        return _CANONICAL_POWERSHELL
+    return "powershell.exe"
+
+
 def open_tab(profile: Profile, url: str = WORKFLOWY_URL) -> None:
     """One explicit-profile Chrome launch of one new tab at ``url``; never retried, never a URL handed to Windows."""
     local_app = profile.root.parent.parent
@@ -140,9 +173,14 @@ def open_tab(profile: Profile, url: str = WORKFLOWY_URL) -> None:
     command = ("$ErrorActionPreference = 'Stop'; Start-Process -FilePath " + quote(windows_path(chrome))
                + " -ArgumentList " + quote(subprocess.list2cmdline(args)))
     encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+    call_env = dict(os.environ)
+    interop = _resolve_wsl_interop(call_env)
+    if interop is not None:
+        call_env["WSL_INTEROP"] = interop
+    powershell = _resolve_powershell(call_env)
     try:
-        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                       check=True, capture_output=True)
+        subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                       stdin=subprocess.DEVNULL, check=True, capture_output=True, env=call_env)
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"one Chrome launch attempted in {profile.directory}; dispatcher failed, outcome unknown; no retry") from error
 
@@ -175,7 +213,7 @@ def has_tabs(status: dict) -> bool:
 #   id=oc-workflowy-tab@workspace_endpoints,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=THE workspace seam: which broker endpoints count as Dan's Workflowy workspace tab, with replacement_url (what a replacement opens) beside it. The engine check asks only here. It keeps the broker's existing rule (every registered endpoint counts, as has_tabs; replacement at the plain home page). Dan's accepted limitation ([ap:BQXKNA]): stray pages alone count, hide a missing workspace tab and suppress the replacement; a real-tab rule from the extension's program would replace this seam alone.,
+#   comment=THE workspace seam: which broker endpoints count as Dan's Workflowy workspace tab, with replacement_url (what a replacement opens) beside it. oc-workflowy-tab.service (engine.windows_duties.workflowy_tab) asks only here. It keeps the broker's existing rule (every registered endpoint counts, as has_tabs; replacement at the plain home page). Dan's accepted limitation ([ap:BQXKNA]): stray pages alone count, hide a missing workspace tab and suppress the replacement; a real-tab rule from the extension's program would replace this seam alone.,
 # ]
 def workspace_endpoints(status: dict) -> list[dict]:
     """The broker endpoints that count as Dan's workspace tab, in roster order (the seam): every one, strays included."""
@@ -200,7 +238,7 @@ class LaunchFailed(RuntimeError):
 #   id=oc-workflowy-tab@replace_tab,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The one bounded tab attempt recover and the engine check share: read the broker; resolve the one enabled personal NEXUS profile; read it again so a returning tab wins; then exactly one open_tab at url. present decides what counts (recover any endpoint, the engine the workspace seam). Returns present, returned or opened with the profile and the open browser connections; never waits for registration. A broker or profile failure raises before any launch; a failed launch raises LaunchFailed. Never closes or changes a tab.,
+#   comment=The one bounded tab attempt recover and oc-workflowy-tab.service (engine.windows_duties.workflowy_tab) share: read the broker; resolve the one enabled personal NEXUS profile; read it again so a returning tab wins; then exactly one open_tab at url (resolving canonical WSL powershell.exe and WSL_INTEROP when run under systemd). present decides what counts (recover any endpoint, workflowy_tab the workspace seam). Returns present, returned or opened with the profile and the open browser connections; never waits for registration. A broker or profile failure raises before any launch; a failed launch raises LaunchFailed. Never closes or changes a tab.,
 # ]
 async def replace_tab(wf, *, present=has_tabs, url: str = WORKFLOWY_URL) -> dict:
     """One attempt → {outcome: present | returned | opened, profile, connections (open browser connections before the
