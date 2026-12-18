@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-v2`, `opc-v2-reader`, `opc-v2-toggle`, `opc-v2-programs`, `opc-v2-conversation`, `opc-v2-rounds`.
 **Related diagrams:** [App surface](opc-app-surface.md) (`opc-app-surface`), [Programs](opc-programs.md) (`opc-programs`), [Manager](opc-manager.md) (`opc-manager`), [view](opc-view.md) (`opc-view`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Current Room-to-App Manager and session projection Before seam (§2 `opc-v2-reader` file list, §4 diagram and notes) updated against committed `9b55473c1` (`docs/architecture/opc-manager.md` §3 holds the paired Send Before seam).
+**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Room-to-App Manager and session projection (§4 diagram and notes) replaced in place for Send revision 3 (`[ap:OL185V]`: `holds_seat` & `is_primary` projection in `session_meta`, honest `None` in `history_meta`, `seat`/`holds_seat` parity on `managers_payload`, and Room-backed desktop/phone consumers; `docs/architecture/opc-manager.md` §§2–3 hold the paired Send seam).
 
 The legacy standalone V2 daemon (`:9912`), private V2 SQLite store, updater threads, and caches are **retired**. What survives — carrying the live `opc-v2*` beacons — is an **in-process stateless dispatcher** (`manager-v2/server.py`) called directly from `transcription-pane/server.py` on `:9911` behind the same verified Dan door, answering every `/api/v2/*` request live from `Room`, the three pure engine record decoders, `history_archive.select_copy`, and `engine.mark.MarkStore`.
 
@@ -65,20 +65,20 @@ flowchart LR
     META --> PROG --> UI
 ```
 
-## 4. Current Room-to-App Manager & session projection seam (Before · `9b55473c1`)
+## 4. Room-to-App Manager & session projection seam (Send rev 3 implemented)
 
-This section records committed `9b55473c1` projection facts and current defects verbatim; it does not describe proposed `holds_seat`/`is_primary` changes as implemented.
+`manager-v2/reader.py::session_meta()` projects Room's stored `holds_seat` and derived `is_primary` (`seat == 'role:primary' and holds_seat is True`) uniformly across `/api/v2/sessions/<sid>`, `/api/v2/programs`, and `/api/v2/rounds`; `history_meta()` preserves honest `None` for archived unrowed records; `managers_payload()` forwards `seat` and `holds_seat` beside `is_primary` for exact parity; and both desktop and phone consumers read these Room facts directly with zero `meta.seat` inference and zero retired `data.target`/`witness` branches.
 
 ```mermaid
 flowchart LR
-    ROOM_CORE["Room._project_session_core (room.py)<br/>exports 49 non-secret cols incl.<br/>seat · seat_number · holds_seat (bool) · close_requested_at<br/>(no direct is_primary col; UNIQUE idx_sessions_seat_held)"]
+    ROOM_CORE["Room._project_session_core (room.py)<br/>exports 49 non-secret cols incl.<br/>seat · seat_number · holds_seat (bool) · close_requested_at<br/>(UNIQUE idx_sessions_seat_held)"]
     ROOM_SEAT["Room.seat('role:primary') & Room.open_sessions(role)<br/>held primary holder + seat_number<br/>(fallback Room.seat_latest_number when no_holder)"]
-    S_META["manager-v2/reader.py::session_meta()<br/>projects id, runtime, role, row, seat, seat_number,<br/>state, process, turn, turn_live, context, model, label, is_manager<br/>(Before defect: OMITS holds_seat and is_primary)"]
-    H_META["manager-v2/reader.py::history_meta()<br/>archived unrowed fallback: honest None for seat, seat_number<br/>(also omits holds_seat and is_primary)"]
-    S_PAY["session_payload() -> GET /api/v2/sessions/‹sid›<br/>returns {ok, session, context, source, copy, rev}<br/>(never emits retired data.target, data.title, or witness)"]
-    M_PAY["managers_payload() -> GET /api/v2/managers<br/>computes is_primary = (entry.id == primary)<br/>(Before gap: omits holds_seat and seat on manager items)"]
-    CONS_D["Desktop consumers (app.js · sessions.js · opencode-manager.js)<br/>roomTargetFromSession omits holds_seat/is_primary;<br/>currentManager returns {id, backend, names, sendable, targetNames} (omits isPrimary);<br/>acceptOpenCodeManager/replyManagerOrigin/revalidateRefineTarget read absent data.target/title/witness"]
-    CONS_P["Phone consumers (m.js)<br/>managerRow maps raw.is_primary === true;<br/>(Before defects: sessionTarget infers isPrimary: meta.seat === 'role:primary';<br/>refreshRoomState merges listed.isPrimary || fresh.isPrimary;<br/>phoneLoadManagers spreads {...row, ...state.roomSession})"]
+    S_META["manager-v2/reader.py::session_meta()<br/>projects id, runtime, role, row, seat, seat_number,<br/>holds_seat: bool | None, is_primary: (seat=='role:primary' and holds_seat is True),<br/>state, process, turn, turn_live, context, model, label, is_manager"]
+    H_META["manager-v2/reader.py::history_meta()<br/>archived unrowed fallback: honest None for<br/>seat, seat_number, holds_seat, is_primary (copy='historical', archived=True)"]
+    S_PAY["session_payload() -> GET /api/v2/sessions/‹sid›<br/>returns {ok, session, context, source, copy, rev}<br/>(single live Room contract; never emits retired target, top-level title, or witness)"]
+    M_PAY["managers_payload() -> GET /api/v2/managers<br/>forwards seat & holds_seat beside is_primary = (entry.id == primary)<br/>(exact parity with /api/v2/sessions/‹sid›)"]
+    CONS_D["Desktop consumers (app.js · sessions.js · opencode-manager.js)<br/>roomTargetFromSession & roomOpenCodeTargetFromSession read seat/holds_seat/is_primary<br/>(strict live data.session; honest null on archive); currentManager forwards isPrimary;<br/>ensureSendTargetOptions defaults primary -> role:primary, non-primary -> session:‹sid›"]
+    CONS_P["Phone consumers (m.js)<br/>managerRow maps seat, holds_seat, is_primary;<br/>sessionTarget reads Room holds_seat/is_primary (honest null; zero meta.seat inference);<br/>refreshRoomState & phoneLoadManagers let fresh Room facts win unconditionally"]
 
     ROOM_CORE --> S_META
     S_META --> S_PAY

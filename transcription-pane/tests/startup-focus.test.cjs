@@ -60,21 +60,25 @@ test('independent startup owners do not share focus permission or validation com
 });
 
 test('actual OpenCode acceptance publishes authority without focusing the draft; both acceptance owners remain focus-free', async () => {
-  const target = {schemaVersion: 1, backend: 'opencode', sessionId: 'ses_focus001', witness: 'a'.repeat(64)};
+  const sid = 'ses_focus001';
   const f = pane(), pending = hold();
   let focuses = 0;
   f.box.focus = () => focuses++;
   f.ctx.fetch = async url => {
-    if (String(url) !== '/api/v2/sessions/' + encodeURIComponent(target.sessionId)) throw new Error('unexpected request ' + url);
+    if (String(url) !== '/api/v2/sessions/' + encodeURIComponent(sid)) throw new Error('unexpected request ' + url);
     await pending.promise;
-    const session = {id: target.sessionId, runtime: 'opencode', title: 'Manager'};
-    return {ok: true, status: 200, json: async () => ({schemaVersion: 1, session, target})};
+    const session = {
+      id: sid, runtime: 'opencode', role: 'manager', is_manager: true,
+      seat: null, holds_seat: false, is_primary: false, state: 'open',
+      close_requested_at: null, title: 'Manager', display_name: 'Manager',
+    };
+    return {ok: true, status: 200, json: async () => ({ok: true, session, context: null, source: 'room', copy: 'live'})};
   };
   const chosen = {id: 'new editor'}; f.ctx.document.activeElement = chosen;
-  const accepted = f.api.acceptOpenCodeManager(target.sessionId);
+  const accepted = f.api.acceptOpenCodeManager(sid);
   assert.ok(f.api.state.targetValidationAbort, 'validation is actually awaiting transport');
   pending.release(); await accepted;
-  assert.equal(f.api.state.ocManagerTarget.sessionId, target.sessionId);
+  assert.equal(f.api.state.ocManagerTarget.sessionId, sid);
   assert.equal(focuses, 0); assert.equal(f.ctx.document.activeElement, chosen);
   // Claude's full validation and revision/generation cases remain in target.test.cjs. Neither acceptance owner
   // nor its completion render is allowed to introduce an automatic draft focus.

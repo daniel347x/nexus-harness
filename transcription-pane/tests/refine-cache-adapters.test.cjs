@@ -458,15 +458,21 @@ test('U31-P8 dead handle names the lost target, keeps the words and never retrie
   assert.equal(f.api.state.claudeTarget.targetRef,old.targetRef,'no automatic reselect: Dan reconnects or selects explicitly');
   assert.equal(calls.filter(u=>u.startsWith('/api/claude/context?')).length,1,'Refine never retries itself');
 });
-test('U31-P8 OpenCode target witness remains independent of text hash',async()=>{
+test('U31-P8 OpenCode target identity remains independent of text hash',async()=>{
   const f=pane(),target={backend:'opencode',sessionId:'ses_u31manager01',witness:'a'.repeat(64)};
   f.api.state.backend='claude';f.api.state.ocManagerTarget=target;
   let changed=false,n=0;const calls=[];
   f.ctx.fetch=async(url)=>{
     calls.push(String(url));const text='[USER]\nHistory '+(++n);
-    const actual={...target,...(changed?{witness:'b'.repeat(64)}:{})};
-    if (String(url).startsWith('/api/v2/sessions/')) return u31Response(
-      {schemaVersion:1,session:{id:target.sessionId,engine:'opencode'},target:actual});
+    if (String(url).startsWith('/api/v2/sessions/')) return u31Response({
+      ok:true,
+      session:{
+        id:changed?'ses_u31other9999':target.sessionId, runtime:'opencode', role:'manager', is_manager:true,
+        seat:null, holds_seat:false, is_primary:false, state:'open', close_requested_at:null,
+        title:'OpenCode Manager', display_name:'OpenCode Manager',
+      },
+      context:null, source:'room', copy:'live',
+    });
     return u31Response({schemaVersion:1,backend:'opencode',target,historyMode:'whole',text,
       bytes:Buffer.byteLength(text),users:1,historyBoundaries:[{id:'u',end:text.length}],contextHash:'hash '+n});
   };
@@ -474,7 +480,7 @@ test('U31-P8 OpenCode target witness remains independent of text hash',async()=>
   await f.api.revalidateRefineTarget(frozen,undefined,ctx);
   assert.ok(calls.some(u=>u.startsWith('/api/v2/sessions/')));
   changed=true;
-  await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/OpenCode Manager witness changed/);
+  await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/OpenCode Manager identity\/engine did not validate in Room/);
 });
 test('U31-P8 native and no-context authority paths are preserved',async()=>{
   const f=pane(),target=hostTarget({source:'windows-history',executionId:null,generation:null,leafUuid:uuid});

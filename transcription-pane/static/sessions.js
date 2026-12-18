@@ -355,7 +355,7 @@
     //   id=opc-pane@currentManager,
     //   slice_labels=opc-pane,opc-v2,
     //   kind=ast,
-    //   comment=Read-only lookup for the older-Manager banner and desktop Reply over the fresh Room manager list already read by v2MarksClient.getManagers() (picks first m.is_primary else the first listed row, matching target sessionId/executionId): returns {id, backend, names, sendable, targetNames} without isPrimary for the banner, or {here, current} sendable choices for Reply; no authority cache and no session-list walk.,
+    //   comment=Read-only lookup for the older-Manager banner and desktop Reply over the fresh Room manager list already read by v2MarksClient.getManagers() (picks first m.is_primary else the first listed row, matching target sessionId/executionId): returns {id, backend, names, sendable, targetNames, isPrimary} for the banner, or {here, current} sendable choices for Reply; no authority cache and no session-list walk.,
     // ]
     function currentManager(target, forReply = false) {
       const mgrs = v2MarksClient?.getManagers?.() || [];
@@ -379,6 +379,7 @@
         names: v2ManagerNamesOf(top),
         sendable: managerSendable(top),
         targetNames: match ? v2ManagerNamesOf(match) : null,
+        isPrimary: top.is_primary === true,
       };
     }
 
