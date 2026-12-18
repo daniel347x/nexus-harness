@@ -127,7 +127,8 @@ def _role_reading(room, name):
                'agent': None, 'reason': 'no holder recorded',
                'last_wake_at': None, 'next_wake_at': None, 'due_at': None,
                'host': None, 'open': None, 'unhandled': None, 'out': None,
-               'holder_exists': False, 'resumable_holder': None, 'backend': None, 'phase': None}
+               'holder_exists': False, 'resumable_holder': None, 'backend': None, 'phase': None,
+               'live_context': None, 'last_turn_outcome': None}
     holder = seat.get('holder') if seat.get('status') == 'held' else None
     if not isinstance(holder, str) or not holder:
         return reading
@@ -148,7 +149,9 @@ def _role_reading(room, name):
         status, reason = 'covering', None
     return {**reading, 'status': status, 'session': holder, 'page': session.get('socket'),
             'reason': reason, 'host': session.get('engine'), 'holder_exists': True,
-            'backend': session.get('engine')}
+            'backend': session.get('engine'),
+            'live_context': session.get('live_context'),
+            'last_turn_outcome': session.get('last_turn_outcome')}
 
 
 # @beacon[

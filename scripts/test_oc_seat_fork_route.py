@@ -490,7 +490,7 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6-sol"},
-                    "tokens": {"input": 15000, "cache": {"read": 5000}},
+                    "tokens": {"input": 15000, "output": 0, "reasoning": 0, "cache": {"read": 5000, "write": 0}},
                 },
             ],
         )
@@ -653,7 +653,7 @@ def test_self_fork_context_limit_refuses_at_or_above_and_not_known_unless_overri
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6-sol"},
-                    "tokens": {"input": 70000, "cache": {"read": 0}},
+                    "tokens": {"input": 70000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 }
             ],
         )

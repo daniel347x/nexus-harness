@@ -52,7 +52,11 @@ def _open_full_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[S
     setup_attested_app(tmp_path, monkeypatch, attest=True)
     proc = setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-adapter")
     monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", lambda _sid: [])
+    monkeypatch.setattr(
+        room_mod,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None},
+    )
     owner = Store.open(create=True)
     state_schema.ensure(owner)
     app_schema.ensure(owner)

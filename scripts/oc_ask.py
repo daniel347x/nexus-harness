@@ -99,7 +99,7 @@ def _valid_fraction(value: Any) -> float | None:
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context reading shared by oc_ask and oc_steer: evaluates first-class Room.session columns (context_tokens, context_window, context_at, context_target, model/requested_model, role) read-only through oc_claude.evaluate_context_guard and strict exact-ids config/context_profiles.json with D4-23 (e) role-aware launch-target precedence and zero match regexes, fallback rows, or code defaults; returns structured not_known reason whenever any fill or profile line is missing.,
+#   comment=Single G7 context reading shared by oc_ask and oc_steer: evaluates Room.session(S) context facts (live_context on OpenCode with native live_context.window denominator; stored columns on Claude/Neon with min(window, profile.window)) read-only through oc_claude.evaluate_context_guard and strict exact-ids config/context_profiles.json with D4-23 (e) role-aware launch-target precedence and zero match regexes, fallback rows, or code defaults; returns structured not_known reason whenever any fill or profile line is missing.,
 # ]
 def context_reading(
     *,
@@ -154,6 +154,41 @@ def context_reading(
         "model": ev["model"],
         "role": ev["role"],
     }
+
+
+def _direct_context_reading(
+    room: Room,
+    to: str,
+    target_sess: Mapping[str, Any],
+    *,
+    profiles_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Read G7 context for a direct target session, upgrading OpenCode rows missing live_context via Room.session(to, live=True)."""
+    sess_for_guard: Mapping[str, Any] = target_sess
+    if (
+        str(target_sess.get("engine") or "").strip().lower() == "opencode"
+        and target_sess.get("live_context") is None
+    ):
+        live_ans = room.session(to, live=True)
+        if isinstance(live_ans, Mapping) and live_ans.get("ok") and isinstance(live_ans.get("data"), Mapping):
+            sess_for_guard = live_ans["data"]
+        else:
+            code = live_ans.get("code") if isinstance(live_ans, Mapping) else "room_error"
+            msg = live_ans.get("message") if isinstance(live_ans, Mapping) else "Room.session(live=True) failed"
+            return {
+                "state": "not_known",
+                "reason": f"Room.session({to}, live=True) failed ({code}: {msg})",
+                "used": None,
+                "window": None,
+                "context_at": None,
+                "handoff": None,
+                "land_by": None,
+                "fraction": None,
+                "crossed_line": None,
+                "model": None,
+                "role": str(target_sess.get("role") or "").strip().lower(),
+            }
+    return context_reading(session=sess_for_guard, profiles_path=profiles_path)
 
 
 # @beacon[
@@ -609,7 +644,12 @@ def ask(
         to, target_sess = _resolve_target(a, room)
 
         if target_sess is not None:
-            context_guard(to, context_reading(session=target_sess), force=bool(a.force_context), out=out)
+            context_guard(
+                to,
+                _direct_context_reading(room, to, target_sess),
+                force=bool(a.force_context),
+                out=out,
+            )
 
         record_ap: str | None = None
         if not a.no_record:

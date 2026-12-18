@@ -39,7 +39,19 @@ EXIT_UNKNOWN = 5
 EXIT_NO_HOST = 6
 
 CONTEXT_PROFILES_PATH = Path(__file__).resolve().parent.parent / "config" / "context_profiles.json"
-_WORKER_ROLES = frozenset({"worker", "helper", "base", "manager_fork", "conductor_fork"})
+_WORKER_ROLES = frozenset({
+    "worker",
+    "helper",
+    "seat",
+    "base",
+    "relay-leg",
+    "relay-auditor",
+    "desk-run",
+    "desk-explain",
+    "desk-grill",
+    "manager_fork",
+    "conductor_fork",
+})
 
 
 class SeatError(RuntimeError):
@@ -148,20 +160,55 @@ def load_strict_context_profile(
 #   id=oc-claude@evaluate_context_guard,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Evaluate G7 from confirmed Room.session(S) model and context facts with strict exact-ids profiles and role-aware thresholds; a missing confirmed model reads not_known even when requested_model or context_target is present.,
+#   comment=Evaluate G7 from confirmed Room.session(S) context facts with strict exact-ids profiles and full seat_roles.toml role-aware thresholds: OpenCode reads live_context and divides unconditionally by live_context.window (zero static profile.window cap), while Claude/Neon preserve stored columns and min(window, profile.window); missing facts read not_known.,
 # ]
 def evaluate_context_guard(
     session_row: Mapping[str, Any],
     *,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute G7 from confirmed model and context facts; an unconfirmed request never supplies the model."""
-    tokens = session_row.get("context_tokens")
-    window = session_row.get("context_window")
-    context_at = session_row.get("context_at")
-    model = session_row.get("model")
+    """Compute G7 from confirmed context facts; OpenCode divides by native live_context.window without static profile.window capping."""
+    is_opencode = str(session_row.get("engine") or "").strip().lower() == "opencode"
     role = str(session_row.get("role") or "").strip().lower()
     context_target = _valid_fraction(session_row.get("context_target"))
+
+    if is_opencode:
+        lc = session_row.get("live_context")
+        if not isinstance(lc, Mapping) or lc.get("state") != "measured":
+            partial_tokens = lc.get("tokens") if isinstance(lc, Mapping) else None
+            partial_window = lc.get("window") if isinstance(lc, Mapping) else None
+            partial_at = lc.get("measured_at") if isinstance(lc, Mapping) else None
+            partial_model = lc.get("model") if isinstance(lc, Mapping) else None
+            raw_reason = lc.get("reason") if isinstance(lc, Mapping) else None
+            reason = (
+                raw_reason.strip()
+                if isinstance(raw_reason, str) and raw_reason.strip()
+                else "opencode live_context is not known"
+            )
+            return {
+                "context_tokens": partial_tokens,
+                "context_window": partial_window,
+                "effective_window": None,
+                "context_at": partial_at,
+                "model": partial_model,
+                "role": role,
+                "context_target": context_target,
+                "fraction": None,
+                "handoff": None,
+                "land_by": None,
+                "crossed_line": None,
+                "state": "not_known",
+                "reason": reason,
+            }
+        tokens = lc.get("tokens")
+        window = lc.get("window")
+        context_at = lc.get("measured_at")
+        model = lc.get("model")
+    else:
+        tokens = session_row.get("context_tokens")
+        window = session_row.get("context_window")
+        context_at = session_row.get("context_at")
+        model = session_row.get("model")
 
     base: dict[str, Any] = {
         "context_tokens": tokens,
@@ -192,7 +239,7 @@ def evaluate_context_guard(
 
     profile = load_strict_context_profile(model if isinstance(model, str) else None, profiles_path=profiles_path)
     effective_window = window
-    if profile is not None:
+    if not is_opencode and profile is not None:
         prof_win = profile.get("window")
         if isinstance(prof_win, int) and not isinstance(prof_win, bool) and prof_win > 0:
             effective_window = min(window, prof_win)

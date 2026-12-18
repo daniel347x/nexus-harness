@@ -1002,7 +1002,7 @@ def test_opencode_self_fork_carries_caller_pool_blocks_r17_before_fork_and_needs
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "kimi-code-plan-global", "id": "k3.1-pro"},
-                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                    "tokens": {"input": 10000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 },
             ],
         )
@@ -2146,7 +2146,7 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6.1-sol"},
-                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                    "tokens": {"input": 10000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 },
             ],
         )

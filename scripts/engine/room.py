@@ -220,15 +220,356 @@ def _read_opencode_active() -> set[str] | None:
     return None
 
 
-def _read_opencode_recent_messages(session_id: str) -> list[dict[str, Any]] | None:
-    """Live newest messages for one OpenCode session (display-only idle_since and tokens), or None."""
-    try:
-        import oc_client
-
-        rows = oc_client.oc_recent_messages(session_id, n=20)
-    except Exception:
+def _nonneg_finite_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return rows if isinstance(rows, list) else None
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0:
+        return None
+    return value
+
+
+def _positive_nonbool_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _epoch_seconds(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval):
+        return None
+    return fval / 1000.0 if fval > 1e11 else fval
+
+
+def _format_opencode_error(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_type = raw.get("type")
+    err_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else None
+    raw_msg = raw.get("message")
+    err_msg = raw_msg[:500] if isinstance(raw_msg, str) else None
+    if err_type is None and err_msg is None:
+        return None
+    raw_status = raw.get("status")
+    status = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
+    raw_retry = raw.get("retryAfterMs") if "retryAfterMs" in raw else raw.get("retry_after_ms")
+    retry_after_ms = (
+        raw_retry if isinstance(raw_retry, int) and not isinstance(raw_retry, bool) and raw_retry >= 0 else None
+    )
+    return {
+        "type": err_type,
+        "message": err_msg,
+        "status": status,
+        "retry_after_ms": retry_after_ms,
+    }
+
+
+def _opencode_live_not_known(
+    reason: str,
+    *,
+    message_id: str | None = None,
+    model: str | None = None,
+    provider_id: str | None = None,
+    model_id: str | None = None,
+    tokens: int | None = None,
+    measured_at: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "state": "not_known",
+        "source": "opencode_live",
+        "message_id": message_id,
+        "model": model,
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "tokens": tokens,
+        "window": None,
+        "window_basis": None,
+        "measured_at": measured_at,
+        "reason": reason,
+    }
+
+
+def _read_opencode_live_state(
+    session_id: str,
+    *,
+    exclude_message_id: str | None = None,
+    include_idle: bool = True,
+) -> dict[str, Any]:
+    """ONE bounded live (b) OpenCode context & turn-outcome extractor (Design §6.4; zero stored copy, zero fabricated zeros)."""
+    import oc_client
+
+    asst_msgs: list[Any] | None = None
+    asst_err: str | None = None
+    try:
+        raw_asst = oc_client.oc_recent_messages(session_id, n=10, type="assistant")
+        if isinstance(raw_asst, list):
+            asst_msgs = raw_asst
+        else:
+            asst_err = "oc_recent_messages returned non-list payload"
+    except Exception as exc:  # noqa: BLE001
+        asst_err = f"oc_recent_messages failed: {exc}"
+
+    idle_msgs: list[Any] | None = None
+    idle_err: str | None = None
+    if include_idle:
+        try:
+            raw_idle = oc_client.oc_recent_messages(session_id, n=1, type="idle")
+            if isinstance(raw_idle, list):
+                idle_msgs = raw_idle
+            else:
+                idle_err = "oc_recent_messages(type='idle') returned non-list payload"
+        except Exception as exc:  # noqa: BLE001
+            idle_err = f"oc_recent_messages(type='idle') failed: {exc}"
+
+    idle_since: float | None = None
+    newest_completed_asst: dict[str, Any] | None = None
+    newest_completed_mid: str | None = None
+    newest_completed_s: float | None = None
+
+    valid_msg: dict[str, Any] | None = None
+    valid_mid: str | None = None
+    valid_completed_s: float | None = None
+    valid_tokens: dict[str, Any] | None = None
+    valid_used_tokens: int | None = None
+
+    if asst_msgs:
+        for raw in asst_msgs:
+            if not isinstance(raw, dict):
+                continue
+            info = raw.get("info") if isinstance(raw.get("info"), dict) else raw
+            raw_type = info.get("type")
+            raw_role = info.get("role")
+            if raw_type is not None and raw_type != "assistant":
+                continue
+            if raw_type is None and raw_role is not None and raw_role != "assistant":
+                continue
+            raw_mid = info.get("id") or raw.get("id")
+            mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+            if exclude_message_id is not None and mid == exclude_message_id:
+                continue
+            time_obj = info.get("time")
+            completed_s = _epoch_seconds(time_obj.get("completed")) if isinstance(time_obj, dict) else None
+            if completed_s is None:
+                continue
+            if idle_since is None or completed_s > idle_since:
+                idle_since = completed_s
+                newest_completed_asst = info
+                newest_completed_mid = mid
+                newest_completed_s = completed_s
+
+            toks = info.get("tokens")
+            if not isinstance(toks, dict):
+                continue
+            cache = toks.get("cache")
+            if not isinstance(cache, dict):
+                continue
+            inp = _nonneg_finite_number(toks.get("input"))
+            out = _nonneg_finite_number(toks.get("output"))
+            reas = _nonneg_finite_number(toks.get("reasoning"))
+            cread = _nonneg_finite_number(cache.get("read"))
+            cwrite = _nonneg_finite_number(cache.get("write"))
+            if None in (inp, out, reas, cread, cwrite):
+                continue
+            if valid_completed_s is None or completed_s > valid_completed_s:
+                valid_completed_s = completed_s
+                valid_msg = info
+                valid_mid = mid
+                valid_tokens = {
+                    "input": inp,
+                    "output": out,
+                    "reasoning": reas,
+                    "cache": {"read": cread, "write": cwrite},
+                }
+                valid_used_tokens = int(round(float(inp) + float(cread) + float(cwrite)))
+
+    # Build live_context (exact §6.4 formula + exact live oc_models() lookup).
+    if asst_err is not None:
+        live_context = _opencode_live_not_known(asst_err)
+    elif valid_msg is None or valid_completed_s is None or valid_used_tokens is None:
+        reason = (
+            "no completed assistant message with valid tokens before calling step"
+            if exclude_message_id is not None
+            else "no completed assistant message with valid tokens in recent 10 assistant messages"
+        )
+        live_context = _opencode_live_not_known(reason)
+    else:
+        model_obj = valid_msg.get("model")
+        provider_id = model_obj.get("providerID") if isinstance(model_obj, dict) else None
+        model_id = model_obj.get("id") if isinstance(model_obj, dict) else None
+        if (
+            not isinstance(provider_id, str)
+            or not provider_id
+            or not isinstance(model_id, str)
+            or not model_id
+        ):
+            live_context = _opencode_live_not_known(
+                "completed assistant message lacks exact model (providerID, id)",
+                message_id=valid_mid,
+                tokens=valid_used_tokens,
+                measured_at=valid_completed_s,
+            )
+        else:
+            model_str = f"{provider_id}/{model_id}"
+            models: list[Any] | None = None
+            models_err: str | None = None
+            try:
+                raw_models = oc_client.oc_models()
+                if isinstance(raw_models, list):
+                    models = raw_models
+                else:
+                    models_err = "oc_models() returned non-list payload"
+            except Exception as exc:  # noqa: BLE001
+                models_err = f"oc_models() failed: {exc}"
+
+            if models_err is not None or models is None:
+                live_context = _opencode_live_not_known(
+                    models_err or "oc_models() failed",
+                    message_id=valid_mid,
+                    model=model_str,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    tokens=valid_used_tokens,
+                    measured_at=valid_completed_s,
+                )
+            else:
+                matched_model: dict[str, Any] | None = None
+                for entry in models:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("providerID") == provider_id
+                        and entry.get("id") == model_id
+                    ):
+                        matched_model = entry
+                        break
+                if matched_model is None:
+                    live_context = _opencode_live_not_known(
+                        f"live GET /api/model omits exact ({provider_id!r}, {model_id!r})",
+                        message_id=valid_mid,
+                        model=model_str,
+                        provider_id=provider_id,
+                        model_id=model_id,
+                        tokens=valid_used_tokens,
+                        measured_at=valid_completed_s,
+                    )
+                else:
+                    limit_obj = matched_model.get("limit")
+                    if not isinstance(limit_obj, dict):
+                        live_context = _opencode_live_not_known(
+                            f"live GET /api/model entry ({provider_id!r}, {model_id!r}) lacks limit",
+                            message_id=valid_mid,
+                            model=model_str,
+                            provider_id=provider_id,
+                            model_id=model_id,
+                            tokens=valid_used_tokens,
+                            measured_at=valid_completed_s,
+                        )
+                    else:
+                        ctx_lim = _positive_nonbool_int(limit_obj.get("context"))
+                        inp_lim = _positive_nonbool_int(limit_obj.get("input"))
+                        if inp_lim is not None and (ctx_lim is None or inp_lim < ctx_lim):
+                            window = inp_lim
+                            window_basis = "limit.input"
+                        elif ctx_lim is not None:
+                            window = ctx_lim
+                            window_basis = "limit.context"
+                        else:
+                            window = None
+                            window_basis = None
+
+                        if window is None or window_basis is None:
+                            live_context = _opencode_live_not_known(
+                                f"live GET /api/model entry ({provider_id!r}, {model_id!r}) has no positive limit.input/limit.context",
+                                message_id=valid_mid,
+                                model=model_str,
+                                provider_id=provider_id,
+                                model_id=model_id,
+                                tokens=valid_used_tokens,
+                                measured_at=valid_completed_s,
+                            )
+                        else:
+                            live_context = {
+                                "state": "measured",
+                                "source": "opencode_live",
+                                "message_id": valid_mid,
+                                "model": model_str,
+                                "provider_id": provider_id,
+                                "model_id": model_id,
+                                "tokens": valid_used_tokens,
+                                "window": window,
+                                "window_basis": window_basis,
+                                "measured_at": valid_completed_s,
+                                "reason": None,
+                            }
+
+    # Build last_turn_outcome (when include_idle=True).
+    last_turn_outcome: dict[str, Any] | None = None
+    if include_idle:
+        idle_hit: dict[str, Any] | None = None
+        if idle_msgs:
+            for raw in idle_msgs:
+                if not isinstance(raw, dict):
+                    continue
+                info = raw.get("info") if isinstance(raw.get("info"), dict) else raw
+                if info.get("type") is not None and info.get("type") != "idle":
+                    continue
+                outcome = info.get("outcome")
+                if outcome in ("succeeded", "failed", "interrupted"):
+                    raw_mid = info.get("id") or raw.get("id")
+                    time_obj = info.get("time")
+                    at_s = _epoch_seconds(time_obj.get("created")) if isinstance(time_obj, dict) else None
+                    idle_hit = {
+                        "state": "observed",
+                        "source": "opencode_idle",
+                        "outcome": outcome,
+                        "id": raw_mid if isinstance(raw_mid, str) and raw_mid else None,
+                        "at": at_s,
+                        "error": _format_opencode_error(info.get("error")),
+                        "reason": None,
+                    }
+                    break
+        if idle_hit is not None:
+            last_turn_outcome = idle_hit
+        elif idle_err is not None:
+            last_turn_outcome = {
+                "state": "not_known",
+                "source": "opencode_live",
+                "outcome": None,
+                "id": None,
+                "at": None,
+                "error": None,
+                "reason": idle_err,
+            }
+        elif asst_err is not None:
+            last_turn_outcome = {
+                "state": "not_known",
+                "source": "opencode_live",
+                "outcome": None,
+                "id": None,
+                "at": None,
+                "error": None,
+                "reason": asst_err,
+            }
+        elif newest_completed_asst is not None and (
+            newest_completed_asst.get("finish") == "error"
+            or isinstance(newest_completed_asst.get("error"), dict)
+        ):
+            last_turn_outcome = {
+                "state": "observed",
+                "source": "opencode_assistant_error",
+                "outcome": "failed",
+                "id": newest_completed_mid,
+                "at": newest_completed_s,
+                "error": _format_opencode_error(newest_completed_asst.get("error")),
+                "reason": None,
+            }
+
+    return {
+        "idle_since": idle_since,
+        "tokens": valid_tokens,
+        "live_context": live_context,
+        "last_turn_outcome": last_turn_outcome,
+    }
 
 
 class _RowsCursor:
@@ -557,36 +898,6 @@ def _read_claude_turn(row: sqlite3.Row, proc_state: str) -> str:
     if status == "idle":
         return "idle"
     return "not known"
-
-
-def _extract_opencode_display(messages: list[dict[str, Any]] | None) -> tuple[float | None, dict[str, Any] | None]:
-    """Extract display-only (idle_since, tokens) from the newest completed assistant message."""
-    if not messages:
-        return None, None
-    best_msg: dict[str, Any] | None = None
-    best_completed: float | None = None
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        if msg.get("type") != "assistant" and msg.get("role") != "assistant":
-            continue
-        time_obj = msg.get("time")
-        completed = time_obj.get("completed") if isinstance(time_obj, dict) else None
-        if isinstance(completed, bool) or not isinstance(completed, (int, float)):
-            continue
-        val = float(completed)
-        if not math.isfinite(val):
-            continue
-        if best_completed is None or val > best_completed:
-            best_completed = val
-            best_msg = msg
-    if best_msg is None or best_completed is None:
-        return None, None
-    import oc_client
-
-    idle_since = best_completed / 1000.0 if best_completed > 1e11 else best_completed
-    tokens = oc_client.msg_tokens(best_msg)
-    return idle_since, tokens
 
 
 def _session_shows(
@@ -1075,22 +1386,78 @@ class Room:
         oldest = min(candidates, key=lambda r: int(r["id"]))
         return _project_message(oldest)
 
-    def _neon_turn(self, row: sqlite3.Row, proc_state: str, *, reader: Any) -> str:
-        if proc_state != "alive" or row["generation"] is None:
-            return "not known"
+    def _neon_turn(
+        self,
+        row: sqlite3.Row,
+        proc_state: str,
+        *,
+        reader: Any,
+        include_outcome_when_not_alive: bool = False,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if row["generation"] is None:
+            return "not known", None
+        if proc_state != "alive" and not include_outcome_when_not_alive:
+            return "not known", None
         rows = self._sql_read(
-            "SELECT state, marked_at, replied_at FROM messages "
+            "SELECT id, state, marked_at, replied_at, reply_error FROM messages "
             "WHERE passed_to = ? AND state IN ('passing', 'passed', 'not known') AND generation = ?",
             (row["id"], row["generation"]),
             tx=reader,
         )
-        for item in rows:
-            if item["state"] == "not known" or (item["state"] == "passing" and item["marked_at"] is not None):
-                return "not known"
-        for item in rows:
-            if item["state"] == "passed" and item["replied_at"] is None:
-                return "prompt open"
-        return "no prompt open"
+        if proc_state != "alive":
+            turn = "not known"
+        else:
+            turn = "no prompt open"
+            for item in rows:
+                if item["state"] == "not known" or (item["state"] == "passing" and item["marked_at"] is not None):
+                    turn = "not known"
+                    break
+            else:
+                for item in rows:
+                    if item["state"] == "passed" and item["replied_at"] is None:
+                        turn = "prompt open"
+                        break
+
+        replied_rows = [
+            item
+            for item in rows
+            if item["replied_at"] is not None
+            and not isinstance(item["replied_at"], bool)
+            and isinstance(item["replied_at"], (int, float))
+            and math.isfinite(float(item["replied_at"]))
+        ]
+        if not replied_rows:
+            return turn, None
+        newest = max(replied_rows, key=lambda item: (float(item["replied_at"]), int(item["id"])))
+        reply_error = newest["reply_error"]
+        mid = f"M-{int(newest['id'])}"
+        at = float(newest["replied_at"])
+        if reply_error is not None:
+            outcome_obj: dict[str, Any] = {
+                "state": "observed",
+                "source": "neon_reply",
+                "outcome": "failed",
+                "id": mid,
+                "at": at,
+                "error": {
+                    "type": "neon_reply_error",
+                    "message": str(reply_error)[:500],
+                    "status": None,
+                    "retry_after_ms": None,
+                },
+                "reason": None,
+            }
+        else:
+            outcome_obj = {
+                "state": "observed",
+                "source": "neon_reply",
+                "outcome": "succeeded",
+                "id": mid,
+                "at": at,
+                "error": None,
+                "reason": None,
+            }
+        return turn, outcome_obj
 
     def _project_session_view(
         self,
@@ -1101,8 +1468,10 @@ class Room:
         include_opencode_messages: bool,
         opencode_active_loaded: bool = False,
         opencode_active: set[str] | None = None,
+        opencode_live_loaded: bool = False,
+        opencode_live_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Project 50 non-secret session columns (incl. app_act) plus process, message overlays, §3.2 live display, and §3.3 shows."""
+        """Project 50 non-secret session columns (incl. app_act) plus process, message overlays, §3.2 live display, live_context, last_turn_outcome, and §3.3 shows."""
         data = _project_session_core(row)
         sid = row["id"]
         engine = row["engine"]
@@ -1116,6 +1485,8 @@ class Room:
         turn: str | None = None
         idle_since: float | None = None
         tokens: dict[str, Any] | None = None
+        live_context: dict[str, Any] | None = None
+        last_turn_outcome: dict[str, Any] | None = None
         if live_enabled:
             if engine == "claude":
                 turn = _read_claude_turn(row, proc_state)
@@ -1128,9 +1499,23 @@ class Room:
                 else:
                     turn = "idle"
                 if include_opencode_messages:
-                    idle_since, tokens = _extract_opencode_display(_read_opencode_recent_messages(sid))
+                    oc_live = (
+                        opencode_live_state
+                        if opencode_live_loaded
+                        else _read_opencode_live_state(sid, exclude_message_id=None, include_idle=True)
+                    )
+                    if isinstance(oc_live, dict):
+                        idle_since = oc_live.get("idle_since")
+                        tokens = oc_live.get("tokens")
+                        live_context = oc_live.get("live_context")
+                        last_turn_outcome = oc_live.get("last_turn_outcome")
             elif engine == "antigravity":
-                turn = self._neon_turn(row, proc_state, reader=reader)
+                turn, last_turn_outcome = self._neon_turn(
+                    row,
+                    proc_state,
+                    reader=reader,
+                    include_outcome_when_not_alive=include_opencode_messages,
+                )
 
         shows = _session_shows(engine, proc_state, turn, waiting_rings)
         overlays = _session_overlays(row, passing, oldest_refused)
@@ -1142,6 +1527,8 @@ class Room:
             "turn": turn,
             "idle_since": idle_since,
             "tokens": tokens,
+            "live_context": live_context,
+            "last_turn_outcome": last_turn_outcome,
             "shows": shows,
             **overlays,
         })
@@ -1369,34 +1756,95 @@ class Room:
             return run(snap)
 
     # @beacon[
+    #   id=engine-room@Room.opencode_live_context,
+    #   slice_labels=opc-room-api,opc-opencode-sessions,opc-proxy-plugins,
+    #   kind=ast,
+    #   comment=ONE bounded live (b) OpenCode context reader (§6.4 input + cache.read + cache.write against live exact (providerID, id) oc_models() limit.input/limit.context over newest 10 assistant messages; optional before= message ID exclusion; zero stored copy and zero fabricated zeros).,
+    # ]
+    @_query
+    def opencode_live_context(
+        self,
+        session_id: str,
+        *,
+        before: str | None = None,
+    ) -> dict[str, Any]:
+        """One bounded live (b) OpenCode context measurement for `session_id`, optionally skipping `before`."""
+        sid = _non_empty_str(session_id, "session_id")
+        exclude_id: str | None = None
+        if before is not None:
+            exclude_id = _non_empty_str(before, "before")
+        state = _read_opencode_live_state(sid, exclude_message_id=exclude_id, include_idle=False)
+        return self._answer(data=state["live_context"])
+
+    # @beacon[
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 50 non-secret columns (42 core incl. D-3 cwd/effort + 8 locked F1/F3 cols incl. step-10 app_act, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session strictly by PK sessions(id): projects all 50 non-secret columns (42 core incl. D-3 cwd/effort + 8 locked F1/F3 cols incl. step-10 app_act, excluding binding_sha256; stored OpenCode model/context_* stay NULL), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/honest tokens/live_context/last_turn_outcome off-transaction (tx is None and live only; zero fabricated zeros), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One session strictly by PK sessions(id) with 50 non-secret columns (incl. app_act), owes_work, live display, and §3.3 shows."""
+        """One session strictly by PK sessions(id) with 50 non-secret columns (incl. app_act), owes_work, live_context, honest tokens, last_turn_outcome, and §3.3 shows."""
         sid = _non_empty_str(session_id, "session_id")
         live_enabled = bool(live and tx is None)
 
-        def run(reader: Any, owes_reader: Any) -> dict[str, Any]:
-            rows = self._sql_read("SELECT * FROM sessions WHERE id = ?", (sid,), tx=reader)
+        if tx is not None:
+            rows = self._sql_read("SELECT * FROM sessions WHERE id = ?", (sid,), tx=tx)
             if not rows:
                 return self._answer(error=("not_found", f"session not found: {sid}"))
             data = self._project_session_view(
                 rows[0],
-                reader=reader,
-                live_enabled=live_enabled,
-                include_opencode_messages=live_enabled,
+                reader=tx,
+                live_enabled=False,
+                include_opencode_messages=False,
             )
-            data["owes_work"] = self._owes_work(owes_reader, sid)
+            data["owes_work"] = self._owes_work(tx, sid)
             return self._answer(data=data)
 
-        if tx is not None:
-            return run(tx, tx)
         with self.store.read_snapshot() as snap:
-            return run(snap, _SnapshotTx(snap))
+            owes_reader = _SnapshotTx(snap)
+            rows = self._sql_read("SELECT * FROM sessions WHERE id = ?", (sid,), tx=snap)
+            if not rows:
+                return self._answer(error=("not_found", f"session not found: {sid}"))
+            row = rows[0]
+            engine = row["engine"]
+            if live_enabled and engine == "opencode":
+                # Collect SQLite-only fields inside the read snapshot, then run bounded OpenCode HTTP off-snapshot.
+                data = self._project_session_view(
+                    row,
+                    reader=snap,
+                    live_enabled=False,
+                    include_opencode_messages=False,
+                )
+            else:
+                data = self._project_session_view(
+                    row,
+                    reader=snap,
+                    live_enabled=live_enabled,
+                    include_opencode_messages=live_enabled,
+                )
+            data["owes_work"] = self._owes_work(owes_reader, sid)
+
+        if live_enabled and engine == "opencode":
+            active_ids = _read_opencode_active()
+            if active_ids is None:
+                turn = "not known"
+            elif sid in active_ids:
+                turn = "running"
+            else:
+                turn = "idle"
+            oc_live = _read_opencode_live_state(sid, exclude_message_id=None, include_idle=True)
+            shows = _session_shows(engine, data["process"], turn, data["waiting_rings"])
+            data.update({
+                "turn": turn,
+                "idle_since": oc_live.get("idle_since"),
+                "tokens": oc_live.get("tokens"),
+                "live_context": oc_live.get("live_context"),
+                "last_turn_outcome": oc_live.get("last_turn_outcome"),
+                "shows": shows,
+            })
+
+        return self._answer(data=data)
 
     # @beacon[
     #   id=engine-room@Room.seat,

@@ -1160,7 +1160,7 @@ def _run_impl(
             try:
                 oc_ask.context_guard(
                     to,
-                    oc_ask.context_reading(session=target_sess),
+                    oc_ask._direct_context_reading(room, to, target_sess),
                     force=bool(getattr(args, "force_context", False)),
                     out=out,
                 )

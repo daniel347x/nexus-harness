@@ -134,7 +134,11 @@ def test_real_oc_telemetry_inventory_closes_room_without_attribute_error(tmp_pat
     import oc_telemetry
 
     monkeypatch.setattr(engine.room, "_read_opencode_active", lambda: None)
-    monkeypatch.setattr(engine.room, "_read_opencode_recent_messages", lambda _sid: None)
+    monkeypatch.setattr(
+        engine.room,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None},
+    )
 
     transcript = tmp_path / "claude.jsonl"
     transcript.write_text(

@@ -2658,8 +2658,12 @@ def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff
 def test_steer_g7_not_known_fill_sends_and_says_so(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """WO 17 / F15 (11-s11:174): not-known fill or profile sends anyway and prints what was not known."""
+    import oc_client
+
+    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda _sid, *, n=20, type=None: [])
     store = _open_store(tmp_path)
     try:
         caller_env = _seed_session(store, "ses_g7_nk_steer")
@@ -2685,7 +2689,7 @@ def test_steer_g7_not_known_fill_sends_and_says_so(
         )
         out1 = capsys.readouterr().out
         assert rc1 == 0
-        assert "not known" in out1 and "context_tokens" in out1
+        assert "not known" in out1 and ("no completed assistant message" in out1 or "live_context" in out1)
         assert Room.over(store).message_by_key("steer:ses_g7_nk_steer:snk-1")["ok"] is True
 
         capsys.readouterr()

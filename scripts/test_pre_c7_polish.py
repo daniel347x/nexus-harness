@@ -316,7 +316,7 @@ def test_gap1_manager_fork_auto_wake_targets_role_primary_across_all_engines_and
                     "id": "msg_prev",
                     "time": {"completed": 1000},
                     "model": {"providerID": "openai", "id": "gpt-6-sol"},
-                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                    "tokens": {"input": 10000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 },
             ],
         )

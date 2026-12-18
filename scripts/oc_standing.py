@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -58,6 +59,7 @@ _REQUIRED_ROLE_KEYS: frozenset[str] = frozenset({
     "recoverable",
     "instructions",
 })
+_OPTIONAL_ROLE_KEYS: frozenset[str] = frozenset({"context_target"})
 _RETIRED_ROLE_KEYS: frozenset[str] = frozenset({
     "adopt",
     "elect",
@@ -113,6 +115,7 @@ class StandingRole:
     row: str
     recoverable: bool
     instructions: str
+    context_target: float | None = None
 
     @property
     def seat(self) -> str:
@@ -175,14 +178,29 @@ def load_standing_roles(path: Path | None = None) -> dict[str, StandingRole]:
                 f"{target}: [role.{role_name}] contains retired keys {retired_present!r}",
                 exit_code=EXIT_REFUSED,
             )
-        if set(entry.keys()) != _REQUIRED_ROLE_KEYS:
-            missing_k = sorted(_REQUIRED_ROLE_KEYS - set(entry.keys()))
-            extra_k = sorted(set(entry.keys()) - _REQUIRED_ROLE_KEYS)
+        missing_k = sorted(_REQUIRED_ROLE_KEYS - set(entry.keys()))
+        extra_k = sorted(set(entry.keys()) - (_REQUIRED_ROLE_KEYS | _OPTIONAL_ROLE_KEYS))
+        if missing_k or extra_k:
             raise StandingError(
                 "invalid_standing_roles",
                 f"{target}: [role.{role_name}] keys invalid (missing={missing_k!r}, extra={extra_k!r})",
                 exit_code=EXIT_REFUSED,
             )
+        raw_ctx_target = entry.get("context_target")
+        context_target: float | None = None
+        if "context_target" in entry:
+            if (
+                isinstance(raw_ctx_target, bool)
+                or not isinstance(raw_ctx_target, (int, float))
+                or not math.isfinite(float(raw_ctx_target))
+                or not (0.0 < float(raw_ctx_target) <= 1.0)
+            ):
+                raise StandingError(
+                    "invalid_standing_roles",
+                    f"{target}: [role.{role_name}].context_target must be a finite number in (0, 1], got {raw_ctx_target!r}",
+                    exit_code=EXIT_REFUSED,
+                )
+            context_target = float(raw_ctx_target)
         recoverable = entry["recoverable"]
         if type(recoverable) is not bool:
             raise StandingError(
@@ -229,6 +247,7 @@ def load_standing_roles(path: Path | None = None) -> dict[str, StandingRole]:
             row=entry["row"].strip(),
             recoverable=recoverable,
             instructions=entry["instructions"].strip(),
+            context_target=context_target,
         )
     return loaded
 
@@ -480,6 +499,8 @@ def holder(
                     "process": sdata.get("process") or "not known",
                     "close_requested_at": sdata.get("close_requested_at"),
                     "generation": sdata.get("generation"),
+                    "live_context": sdata.get("live_context"),
+                    "last_turn_outcome": sdata.get("last_turn_outcome"),
                     "deadline": dl,
                     "stood_down": sd is not None,
                     "stand_down": sd,
@@ -496,6 +517,8 @@ def holder(
                     "process": "not known",
                     "close_requested_at": None,
                     "generation": None,
+                    "live_context": None,
+                    "last_turn_outcome": None,
                     "deadline": "not recorded",
                     "stood_down": sd is not None,
                     "stand_down": sd,
@@ -773,7 +796,7 @@ def hand_over(
                 title=f"{cfg.title}-{next_number:03d}",
                 agent=start_fields["agent"],
                 row=cfg.row,
-                target=None,
+                target=cfg.context_target,
                 seat=seat,
                 excluded_families=None,
                 auto_resume_on_mail=0,
@@ -1044,7 +1067,7 @@ def recover(
                     title=f"{cfg.title}-{next_number:03d}",
                     agent=start_fields["agent"],
                     row=cfg.row,
-                    target=None,
+                    target=cfg.context_target,
                     seat=seat,
                     excluded_families=None,
                     auto_resume_on_mail=0,
