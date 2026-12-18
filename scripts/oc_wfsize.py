@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nightly Workflowy text sizes and the relay's read-only retained-root report.
+"""Nightly Workflowy text sizes and read-only retained dev_roots visibility over Room.dev_roots.
 
 Text sizes come from the daemon's manifest-named disk cache, without a daemon
 request or refresh. Program roots are identified strictly from Room.programs()
@@ -22,7 +22,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -37,8 +36,6 @@ PROGRAM_STEP = MB
 BUDGET = 50 * MB
 KEEP_NIGHTS = 30
 UTC = timezone.utc
-HERE = Path(__file__).resolve().parent
-LAUNCHER = HERE / "oc.sh"
 MANAGER_SESSIONS_DOCK = "adee3c89-5cf4-4c77-8887-a7c08b28f5cf"
 INBOX_LOG = re.compile(r"^📜\s*Inbox log\s*·\s*\d{4}-\d{2}-\d{2}(?:\s+#\S+)*$")
 NIGHT_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.(?:json\.gz|json|txt)$")
@@ -527,7 +524,7 @@ def report_text(report: dict[str, Any], report_path: Path) -> str:
             f"Known daily inbox logs: {report['repeat_nodes']} new page(s), "
             f"+{report['repeat_bytes']:,} bytes; summary only, not a fresh node alert."
         )
-    lines.extend(report.get("relay_artifacts", []))
+    lines.extend(report.get("retained_dev_roots", []))
     lines.append(f"Full local report: {report_path}")
     lines.append("This is a size report, not a halt or a repair order. No acknowledgement is needed.")
     return "\n".join(lines)
@@ -595,48 +592,128 @@ def prune(folder: Path, today: date) -> list[str]:
     return removed
 
 
+def _room_pages(label: str, fetch: Any) -> list[dict[str, Any]]:
+    """Keyset-paginate a Room list endpoint to exhaustion, failing closed on any bad envelope or stuck cursor."""
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    while True:
+        ans = fetch(cursor)
+        if not isinstance(ans, dict) or ans.get("ok") is not True or ans.get("error"):
+            err = ans.get("error") if isinstance(ans, dict) else ans
+            raise RuntimeError(f"{label} failed: {err}")
+        items = ans.get("items")
+        if not isinstance(items, list):
+            raise RuntimeError(f"{label} returned non-list items: {type(items).__name__}")
+        for item in items:
+            if not isinstance(item, dict):
+                raise RuntimeError(f"{label} returned non-dict item: {type(item).__name__}")
+            rows.append(item)
+        has_more = ans.get("has_more")
+        if not isinstance(has_more, bool):
+            raise RuntimeError(f"{label} returned malformed has_more: {has_more!r}")
+        if not has_more:
+            return rows
+        nxt = ans.get("next_cursor")
+        if not isinstance(nxt, str) or not nxt:
+            raise RuntimeError(f"{label} signaled has_more without next_cursor")
+        if nxt in seen_cursors:
+            raise RuntimeError(f"{label} returned non-advancing cursor: {nxt!r}")
+        seen_cursors.add(nxt)
+        cursor = nxt
+
+
 # @beacon[
-#   id=oc-wfsize@relay_artifact_lines,
-#   slice_labels=opc-workflowy-size,
+#   id=oc-wfsize@retained_dev_root_lines,
+#   slice_labels=opc-workflowy-size,opc-room-api,
 #   kind=ast,
-#   comment=CURRENT BROKEN SEAM: shells out to 'oc.sh relay artifacts --json' (no shell timeout; bounded by oc-wfsize.service TimeoutStartSec=3600) expecting removed oc_relay.retained_artifacts {'roots', 'errors'} (problem/root/bytes). Because current oc_relay.artifacts returns {'roots': [...]} without 'errors', every call catches KeyError: 'errors' and returns a failure line that triggers a role:inbox notice.,
+#   comment=Read active F2 dev_roots on sealed unkept programs directly through paginated Room.programs, Room.marks(keep), and Room.dev_roots; surface Room failures visibly without masking size measurement.,
 # ]
-def relay_artifact_lines() -> list[str]:
-    """Consume oc_relay.retained_artifacts' roots/errors JSON without duplicating its inventory."""
+def retained_dev_root_lines(*, room: Any = None) -> list[str]:
+    """Read active F2 dev_roots on sealed unkept programs directly from Room; never return [] on failure."""
+    owned_room: Any = None
     try:
-        done = subprocess.run(
-            ["/bin/bash", str(LAUNCHER), "relay", "artifacts", "--json"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if done.returncode not in (0, 1):
-            raise RuntimeError(f"relay artifacts exited with {done.returncode}")
-        report = json.loads(done.stdout)
-        roots, errors = report["roots"], report["errors"]
-        if not isinstance(roots, list) or not isinstance(errors, list):
-            raise ValueError("relay artifacts did not return roots and errors lists")
-        lines = []
-        for row in roots:
-            if not row["problem"]:
+        import anchor_ids
+
+        if room is None:
+            from engine.room import Room
+
+            owned_room = Room.open()
+            active = owned_room
+        else:
+            active = room
+
+        sealed_ids: set[str] = set()
+        for row in _room_pages(
+            "Room.programs",
+            lambda c: active.programs(lifecycle="sealed", include_sealed=True, live=False, limit=100, cursor=c),
+        ):
+            pid = row.get("id")
+            if not isinstance(pid, str):
+                raise RuntimeError(f"Room.programs returned malformed program id: {pid!r}")
+            parsed = anchor_ids.try_parse_handle(pid)
+            if parsed is None or parsed.kind != "ap":
+                raise RuntimeError(f"Room.programs returned non-AP program id: {pid!r}")
+            if row.get("lifecycle") != "sealed":
+                raise RuntimeError(f"Room.programs(lifecycle='sealed') returned lifecycle {row.get('lifecycle')!r}")
+            sealed_ids.add(parsed.canonical)
+
+        if not sealed_ids:
+            return []
+
+        kept_programs: set[str] = set()
+        for row in _room_pages(
+            "Room.marks",
+            lambda c: active.marks(kind="keep", subject_prefix="program:", limit=200, cursor=c),
+        ):
+            if row.get("kind") != "keep":
+                raise RuntimeError(f"Room.marks(kind='keep') returned kind {row.get('kind')!r}")
+            subject = row.get("subject")
+            if not isinstance(subject, str):
+                raise RuntimeError(f"Room.marks returned malformed subject: {subject!r}")
+            if row.get("cleared_at") is not None:
                 continue
-            problem = " ".join(row["problem"].split())
-            line = f"Relay artifact root: {row['root']} · program {row['program']} · {problem}"
-            if row.get("bytes") is not None:
-                line += f" · {row['bytes']:,} bytes"
-            lines.append(line)
-        if errors:
-            lines.append("Relay artifact report incomplete: " + "; ".join(" ".join(str(e).split()) for e in errors))
-        if done.returncode and not lines:
-            raise RuntimeError("relay artifacts exited with 1 without reported problems")
-        return lines
+            if subject.startswith("program:"):
+                raw_pid = subject[len("program:"):]
+                if raw_pid.lower().startswith("[ap:") and raw_pid.endswith("]"):
+                    parsed = anchor_ids.try_parse_handle(raw_pid)
+                    if parsed is not None and parsed.kind == "ap":
+                        kept_programs.add(parsed.canonical)
+
+        found: list[tuple[str, str, str]] = []
+        for pid in sorted(pid for pid in sealed_ids if pid not in kept_programs):
+            for row in _room_pages(
+                f"Room.dev_roots({pid})",
+                lambda c, prog=pid: active.dev_roots(program=prog, state="active", limit=200, cursor=c),
+            ):
+                for field in ("root_path", "program", "kind", "state"):
+                    val = row.get(field)
+                    if not isinstance(val, str) or not val.strip():
+                        raise RuntimeError(f"Room.dev_roots returned malformed {field!r}: {val!r}")
+                parsed_prog = anchor_ids.try_parse_handle(row["program"])
+                if parsed_prog is None or parsed_prog.kind != "ap" or parsed_prog.canonical != pid:
+                    raise RuntimeError(f"Room.dev_roots({pid}) returned program {row['program']!r}")
+                if row["state"] != "active":
+                    raise RuntimeError(f"Room.dev_roots(state='active') returned state {row['state']!r}")
+                line = (
+                    f"Retained dev root: {row['root_path']} · program {row['program']}"
+                    f" · kind {row['kind']} · active after seal"
+                )
+                created_at = row.get("created_at")
+                if isinstance(created_at, str) and created_at.strip():
+                    line += f" · created {created_at}"
+                found.append((row["program"], row["root_path"], line))
+
+        return [line for _, _, line in sorted(found, key=lambda item: (item[0], item[1]))]
     except Exception as error:
-        return [f"Relay artifact report failed: {type(error).__name__}: {' '.join(str(error).split())}"]
+        return [f"Retained dev-roots report failed: {type(error).__name__}: {' '.join(str(error).split())}"]
+    finally:
+        if owned_room is not None:
+            owned_room.store.close()
 
 
 def _record_failure(folder: Path, now: datetime, error: Exception, *, extra_lines=(), store=None, send_fn=None, env=None):
-    """Record failure in status.json and send act-2 Mail notice when the failure detail changed or relay findings exist."""
+    """Record failure in status.json and send act-2 Mail notice when the failure detail changed or retained dev-root lines exist."""
     path = folder / "status.json"
     old: dict[str, Any] = {}
     if path.exists():
@@ -673,12 +750,19 @@ def _record_failure(folder: Path, now: datetime, error: Exception, *, extra_line
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Nightly oc-wfsize.service runner: measures text cache using Room.programs(), compares against one named base, calls relay_artifact_lines() (currently failing with KeyError: 'errors' and storing report['relay_artifacts']), prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends Mail notice to role:inbox under job:oc-wfsize on alerts, non-empty relay_lines, or failure, and exits non-zero on failure so ExecStopPost= reports it.,
+#   comment=Nightly oc-wfsize.service runner: shares one read-only Room across measure() and retained_dev_root_lines() over Room.dev_roots (zero oc_relay subprocess), compares against one named base, stores report['retained_dev_roots'] when non-empty, prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends Mail notice to role:inbox under job:oc-wfsize on alerts, non-empty dev_root_lines, or failure, and exits non-zero on failure so ExecStopPost= reports it.,
 # ]
 def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=None, send_fn=None, env=None) -> int:
     """Publish an auditable nightly comparison, prune 30 nights, and deliver act-2 notices under job:oc-wfsize."""
-    relay_lines = None
+    owned_room: Any = None
+    active_room: Any = room
+    dev_root_lines: list[str] | None = None
     try:
+        if active_room is None:
+            from engine.room import Room
+
+            owned_room = Room.open()
+            active_room = owned_room
         saved = folder / "state.json.gz"
         reason = None
         try:
@@ -698,11 +782,14 @@ def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=N
                 reason = "saved comparison state was reset without a matching nightly report"
             elif measurement_identity(previous["base"]) != latest.get("base"):
                 reason = "saved comparison base was reset"
-        current = measure(runtime, room=room)
+        current = measure(runtime, room=active_room)
         report, state = compare(current, previous, now, rebaseline_reason=reason)
-        relay_lines = relay_artifact_lines()
-        if relay_lines:
-            report["relay_artifacts"] = relay_lines
+        dev_root_lines = retained_dev_root_lines(room=active_room)
+        if owned_room is not None:
+            owned_room.store.close()
+            owned_room = None
+        if dev_root_lines:
+            report["retained_dev_roots"] = dev_root_lines
         day = now.date().isoformat()
         report_path = folder / "reports" / f"{day}.json"
         write_json(report_path, report)
@@ -729,14 +816,20 @@ def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=N
         )
         print(line, flush=True)
         prune(folder, now.date())
-        if report["alerts"] or relay_lines:
+        if report["alerts"] or dev_root_lines:
             send_notice(day, report_text(report, report_path), report_path, store=store, send_fn=send_fn, env=env)
         return 0
     except Exception as error:
-        if relay_lines is None:
-            relay_lines = relay_artifact_lines()
-        _record_failure(folder, now, error, extra_lines=relay_lines, store=store, send_fn=send_fn, env=env)
+        if dev_root_lines is None and active_room is not None:
+            dev_root_lines = retained_dev_root_lines(room=active_room)
+        if owned_room is not None:
+            owned_room.store.close()
+            owned_room = None
+        _record_failure(folder, now, error, extra_lines=dev_root_lines or (), store=store, send_fn=send_fn, env=env)
         return 1
+    finally:
+        if owned_room is not None:
+            owned_room.store.close()
 
 
 # @beacon[
