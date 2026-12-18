@@ -1,27 +1,27 @@
-# Program Core: managed vs. unmanaged plane, `state` v6, `prog.*`, `Room` (135 methods), and `C0`/`C1`/`K1`/`K2`
+# Program Core: managed vs. unmanaged plane, `state` v9, `prog.*`, `Room` (135 methods), and `C0`/`C1`/`K1`/`K2`
 
 **Beacon tags:** `opc-program-core`, `opc-room-api`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Workflowy archiving](opc-archive.md) (`opc-archive`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/store.py`, `scripts/oc_engine_retention.py`, `scripts/engine/state/{schema,programs,sessions,messages,cutover,cohort,process}.py` v6, `scripts/engine/prog/{schema,store,cards,reports,boom}.py`, `scripts/engine/room.py`, `scripts/oc_room.py`, `scripts/oc_seat.py`, `scripts/oc_launch.py`, `scripts/oc_quick.py`, `scripts/oc_step.py`, `scripts/conductor_loads.py`, `scripts/oc_archive_sealed.py`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
+**Status:** Replaced whole against merged `2a578068a` source and updated on `d2/followup-optimizer-socket` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/sessions.py` `declare_socket`/`declare_label`, `scripts/oc_room.py` `session-meta set`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
 
-By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v6 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `135` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
+By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v9 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `135` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
 
-## 1. Core `state` v6 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
+## 1. Core `state` v9 writers, `C0`/`C1`/`K1`/`K2` callers, `prog.*` stores, `G1` archiving, and `Room` (`I-4`)
 
 ```mermaid
 flowchart TB
     subgraph CALLERS["Landed Program-Core Callers (C0 · C1 · C3 · G1 · K1 · K2 · O3)"]
-        ROOM_CLI["scripts/oc_room.py (C1 · one JSON envelope)<br/>program | programs | session | sessions | seat | policy | close | pause | unpause | seal | reopen<br/>program-meta set | mail send/withdraw | answer | allocator | marks/notes/views<br/>boom | prog record | rulings | cards | owed | fork | reports | relay roots/series | cutover"]
+        ROOM_CLI["scripts/oc_room.py (C1 · one JSON envelope)<br/>program | programs | session | sessions | seat | policy | close | pause | unpause | seal | reopen<br/>program-meta set | session-meta set | mail send/withdraw | answer | allocator | marks/notes/views<br/>boom | prog record | rulings | cards | owed | fork | reports | relay roots/series | cutover"]
         LIFE["Birth, Seat & Lifecycle CLIs (C1 · K2 L1/K2e)<br/>oc_launch.py (prompt_source) · oc_quick.py · oc_seat.py (14 verbs · _walk_choose_seat_and_start ·<br/>sealed_writer one-shot passthrough) · oc_card · oc_pause · oc_seal · oc_promote · oc_html"]
         C3["C3 Step & Loads + G1 Archival + C0 Retention<br/>oc_step.py (page-blind keyed dispatch) · conductor_loads.py (pure U3 v1)<br/>oc_archive_sealed.py (G1 -> operations.program_archives, archive_program act)<br/>oc_engine_retention.py (C0 -> drop_body + prune_older_than + prune_refusals)"]
         CUT["One-Time C7 Cutover · scripts/engine/state/cutover.py<br/>apply_7a · apply_7b · apply_7c (count_remaining_baton_rows)"]
     end
 
-    subgraph CORE["Core state Module (v6 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
+    subgraph CORE["Core state Module (v9 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
         W_PROG["programs.py (I-11)<br/>birth · declare_kind · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
-        W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · owes_work · pre_effect_start · start · seat ·<br/>stop · request_close · recovery_work · next_generation · clear_run_scope_after_drain"]
+        W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · owes_work · pre_effect_start · start · seat ·<br/>declare_socket · declare_label · stop · request_close · recovery_work · next_generation · clear_run_scope_after_drain"]
         W_MSG["messages.py (I-5)<br/>insert_message · send_message · root_of · carry · notice ·<br/>mark_restored · drop_body · withdraw_waiting · resolve_not_known"]
-        T_CORE[("engine.sqlite3 · state tables (schema v6)<br/>programs (22 cols) · sessions (50 cols incl. pool, pool_read) · messages (35 cols) · cutover (3 cols)<br/>v6 additive partial indexes: idx_messages_to_wake_id & idx_sessions_parent_id<br/>(ZERO records table [ap:ERM79I])")]
+        T_CORE[("engine.sqlite3 · state tables (schema v9)<br/>programs (22 cols) · sessions (50 cols incl. pool, pool_read) · messages (36 cols incl. ref) · cutover (3 cols)<br/>additive indexes incl. idx_messages_to_wake_id, idx_messages_ref, idx_messages_sender_id,<br/>idx_sessions_parent_id & idx_sessions_daily_counted (ZERO records table [ap:ERM79I])")]
     end
 
     subgraph PROG["Kept prog & operations Archive Modules"]

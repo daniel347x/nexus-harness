@@ -1950,7 +1950,11 @@ def _resolve_manager_dock(room: Any) -> tuple[str | None, str | None]:
         return None, f"role:primary holder {holder} has no readable session row"
     dock = holder_ans["data"].get("socket")
     if not isinstance(dock, str) or not dock.strip():
-        return None, f"role:primary holder {holder} has no recorded socket"
+        return (
+            None,
+            f"role:primary holder {holder} has no recorded socket "
+            f"(declare with: oc.sh room session-meta set {holder} --socket [ap:X])",
+        )
     return _handle(dock), None
 
 

@@ -147,6 +147,13 @@ def parser():
     pm_attr.add_argument("--exclusions")
     pm_attr.add_argument("--export-opt-out", dest="export_opt_out", choices=("true", "false"))
 
+    p_sm = verbs.add_parser("session-meta", parents=[common])
+    sm_sub = p_sm.add_subparsers(dest="sm_verb", required=True, parser_class=_Parser)
+    sm_set = sm_sub.add_parser("set", parents=[common])
+    sm_set.add_argument("target")
+    sm_attr = sm_set.add_mutually_exclusive_group(required=True)
+    sm_attr.add_argument("--socket")
+
     # Mail verbs
     p_mail = verbs.add_parser("mail", parents=[common])
     p_mail.add_argument("sub", nargs="?")
@@ -466,7 +473,9 @@ def _command_verb(args) -> bool:
     verb = getattr(args, "verb", None)
     if verb == "mail":
         return getattr(args, "sub", None) == "resolve"
-    if verb in ("program-meta", "close", "pause", "unpause", "seal", "reopen", "send", "withdraw", "answer"):
+    if verb in (
+        "program-meta", "session-meta", "close", "pause", "unpause", "seal", "reopen", "send", "withdraw", "answer",
+    ):
         return True
     if verb == "seat":
         return getattr(args, "action_or_seat", None) == "bind"
@@ -681,6 +690,36 @@ def _program_meta_set(room: Room, a: dict, *, env=None) -> dict:
             )
         else:
             raise ValueError("program-meta set requires one of --kind, --exclusions, or --export-opt-out")
+    return room._answer(data=res)
+
+
+def _session_meta_set(room: Room, a: dict, *, env=None) -> dict:
+    """Single-act session metadata setter: --socket (delegated to engine.state.sessions.declare_socket)."""
+    from engine.msg import vocab
+    from engine.state import StateRefused, sessions as state_sessions
+
+    sid = (a.get("target") or "").strip()
+    if not sid:
+        raise ValueError("session-meta set requires a non-empty session id")
+    raw_socket = a.get("socket")
+    if not isinstance(raw_socket, str) or not raw_socket.strip():
+        raise ValueError("session-meta set --socket must not be empty")
+    socket_ap = vocab.parse_record_ap(raw_socket.strip())
+    with room.store.write("state") as tx:
+        written = state_sessions.declare_socket(tx, session=sid, socket=socket_ap, env=env)
+        if written:
+            res = {"id": sid, "socket": socket_ap, "declared": True}
+        else:
+            row = tx.execute("SELECT socket FROM sessions WHERE id = ?", (sid,)).fetchone()
+            stored = row["socket"] if row is not None else None
+            if stored == socket_ap:
+                res = {"id": sid, "socket": socket_ap, "declared": False}
+            else:
+                raise StateRefused(
+                    "conflict",
+                    f"the socket of {sid} is already recorded as {stored}: the declaring act never changes a recorded socket",
+                    details={"id": sid, "socket": stored, "requested_socket": socket_ap},
+                )
     return room._answer(data=res)
 
 
@@ -1955,6 +1994,8 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
         return _seat_cli(room, a, env=env)
     if verb == "program-meta":
         return _program_meta_set(room, a, env=env)
+    if verb == "session-meta":
+        return _session_meta_set(room, a, env=env)
     if verb == "policy":
         return room.program_kind(a["target"])
     if verb == "close":
@@ -2328,6 +2369,11 @@ def present(answer: dict, verb: str) -> str:
             )
         )
         lines.append(f"{data.get('id') or '?'} · {detail} · as of {at}")
+    elif verb == "session-meta" and answer.get("ok") and data:
+        lines.append(
+            f"session:{data.get('id') or '?'} · socket={data.get('socket') or 'none'}"
+            f" · {'declared' if data.get('declared') else 'already recorded'} · as of {at}"
+        )
     elif verb in ("pause", "unpause") and data:
         lines.append(
             f"{data.get('id') or '?'} · {'paused until ' + str(data['paused_until']) if data.get('paused_until') else 'unpaused'}"
@@ -2511,7 +2557,10 @@ def exit_code(answer: dict, verb=None) -> int:
         "number_required", "number_refused", "ladder_role_taken",
         "all_blockers_already_sealed", "lines_fixed",
     ):
-        if verb in (*_T3_VERBS, "cards", "seal", "reopen", "prog", "boom", "boom-run", "pause", "unpause", "program-meta", "record"):
+        if verb in (
+            *_T3_VERBS, "cards", "seal", "reopen", "prog", "boom", "boom-run",
+            "pause", "unpause", "program-meta", "session-meta", "record",
+        ):
             return 5
         return 4
     return 0 if answer.get("ok") else 1
@@ -2539,7 +2588,7 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
+#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including session-meta set (delegated to engine.state.sessions.declare_socket), program-meta set, mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 conflict/unknown_coverage/not_known, 75 stale_build).,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
     """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""

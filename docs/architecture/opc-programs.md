@@ -15,7 +15,7 @@ flowchart LR
         STOP["oc_card.py (stop verb I-7 · card prose · Owed)<br/>sessions.stop() -> oc_seal.finish() or I-8 stops"]
         MUT["oc_pause.py (set_pause) · oc_promote.py (quick->full)<br/>oc_seal.py (single-door seal + X6/X7 + oc_seal.finish)<br/>oc_standing.py (holder · hand-over · recover · stop · wait-on · check-in)"]
         ARCH["oc_archive_daily.py (job:oc-archive-daily)<br/>oc_archive_sealed.py (verified NEXUS export + delete receipt)<br/>oc_archive.py (read-only measurement/census)"]
-        ROOMCLI["oc_room.py (Room CLI)<br/>program · programs · session(s) · seat · policy · close<br/>pause · unpause · seal · reopen · program-meta · mail · send<br/>withdraw · answer · allocator · marks/notes/views · boom<br/>record · rulings · cards · card · owed · fork · reports · relay · cutover"]
+        ROOMCLI["oc_room.py (Room CLI)<br/>program · programs · session(s) · seat · policy · close<br/>pause · unpause · seal · reopen · program-meta · session-meta · mail · send<br/>withdraw · answer · allocator · marks/notes/views · boom<br/>record · rulings · cards · card · owed · fork · reports · relay · cutover"]
     end
 
     subgraph STORE["engine.sqlite3 Single Store (2a578068a)"]
