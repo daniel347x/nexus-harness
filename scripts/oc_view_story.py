@@ -687,11 +687,15 @@ CARD_SNAPSHOT_HEAD = "### Card Result/Owed (dated snapshot)"
 #   id=oc-view-story@card_text,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The one renderer of the 📇 card's parts for every boom reader (the packet's frame and build_prompt's fallback alike): each present part as `Key · ‹UTC clock› · ‹by›:` then its text; Owed (the card's items list) one `- item` line each, or `none` when the card owes nothing.,
+#   comment=The one renderer of the 📇 card's parts for every boom reader (the packet's frame and build_prompt's fallback alike): each present part as `Key · ‹UTC clock› · ‹by›:` then its text; Owed renders open items via oc_view_now.open_owed and program_cards.owed_line, or `none` when no open items exist.,
 # ]
 def card_text(card, keys):
-    """The card's parts in `keys` order (Room card projection: Purpose and Result carry `text`, Owed a list
-    of `items`). A part the card lacks is left out; an Owed with no items says `none`, as the card's note does."""
+    """The card's parts in `keys` order (ProgramCards.load projection: Purpose and Result carry `text`, Owed
+    renders open items via program_cards.owed_line). A part the card lacks is left out; an Owed with no open
+    items says `none`, as the card's note does."""
+    from oc_view_now import open_owed
+    from program_cards import owed_line
+
     out = []
     for key in keys:
         part = (card or {}).get(key)
@@ -700,7 +704,7 @@ def card_text(card, keys):
         if not isinstance(part, dict):
             text = str(part)
         elif key == "owed" and "items" in part:
-            text = "\n".join(f"- {item}" for item in part.get("items") or []) or "none"
+            text = "\n".join(f"- {owed_line(item)}" for item in open_owed(card)) or "none"
         else:
             text = part.get("text")
         if text:

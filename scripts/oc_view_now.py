@@ -1,7 +1,7 @@
 """The boom's NOW view: what is running, and what was recently active, one program per line.
 
 `oc.sh view` (bare) lists every program and Manager job with activity inside the window (default 48 hours):
-the running first, then the programs that need Dan (their 📇 card says halted, stuck or kept), then the newest
+the running first, then the programs that need Dan (their 📇 card says halted), then the newest
 finished (a card's Owed follow-ups on the row). `-v` adds, per running or needs-you program, the card's Purpose | Result | Owed, the records pointers,
 the current Conductor's newest assistant messages and latest tool call, the previous Conductor's closing turn ending
 with its final message, the busy workers and the program's account (oc_view_summary; `--no-summary` skips it, so no
@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type
 from oc_running import brief, program_handle
+from program_cards import ProgramCards, owed_line, render_note
 
 
 def _meta(session: dict | None) -> dict:
@@ -82,21 +83,9 @@ def _core_of(handle: str | None) -> str:
     return text.upper()
 
 
-def _owed_line(item) -> str:
-    if isinstance(item, str):
-        return item
-    if isinstance(item, dict):
-        return str(item.get("text") or item.get("summary") or item.get("title") or item.get("handle") or "")
-    return str(item or "")
-
-
-def _report_line(item) -> str:
-    if isinstance(item, str):
-        return item
-    if isinstance(item, dict):
-        parts = [str(item.get(k)) for k in ("handle", "title", "summary", "text") if item.get(k)]
-        return " · ".join(parts)
-    return str(item or "")
+def open_owed(card: dict | None) -> list[dict]:
+    """Open Owed items strictly from a canonical ProgramCards.load() projection."""
+    return [i for i in ((card or {}).get("owed") or {}).get("items") or () if i["state"] == "open"]
 
 
 def _room_error(answer) -> str:
@@ -740,18 +729,6 @@ def _launched_by(lead_ids, *, room=None) -> set:
             opened.store.close()
 
 
-def _room_card(opened, handle: str) -> dict | None:
-    ans = opened.card(handle)
-    if not isinstance(ans, dict):
-        raise RuntimeError(f"Room.card({handle}): no answer")
-    if ans.get("ok") is False or ans.get("error"):
-        if _room_error_code(ans) == "not_found":
-            return None
-        raise RuntimeError(f"Room.card({handle}): {_room_error(ans)}")
-    data = ans.get("data")
-    return data if isinstance(data, dict) else None
-
-
 def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s: float) -> tuple[str, str]:
     lifecycle = str((info or {}).get("lifecycle") or "").strip().lower()
     paused_until = (info or {}).get("paused_until")
@@ -763,7 +740,7 @@ def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s
     if busy or shows in ("running", "busy", "starting", "recovering"):
         return "running", shows or "running"
     res_state = str(((card or {}).get("result") or {}).get("state") or "").strip().lower()
-    if res_state in ("halted", "stuck", "kept", "needs_you"):
+    if res_state == "halted":
         return "needs_you", res_state
     if shows == "attention":
         return "needs_you", "attention"
@@ -774,9 +751,9 @@ def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Classify NOW rows strictly from Room.programs, Room.seat_holders, Room.card, Room.marks, and Room session rows with visible error propagation.,
+#   comment=Classify NOW rows strictly from Room.programs, Room.seat_holders, ProgramCards.load (open Owed only), Room.marks, and Room session rows with visible error propagation.,
 # ]
-def program_rows(window: Window, *, cards=None, now_ms=None, room=None) -> list[Row]:
+def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
     """Classify logical entries strictly from Room facts; Room/MarkStore errors propagate visibly."""
     from engine.room import Room
     shared = room if room is not None else (getattr(window, "room", None) or {}).get("room")
@@ -809,7 +786,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None, room=None) -> list[
         for handle in prog_handles:
             members = prog_groups[handle]
             info = execution.get(handle)
-            card = cards.load(_core_of(handle)) if cards is not None and hasattr(cards, "load") else _room_card(shared, handle)
+            card = ProgramCards().load(handle, room=shared)
             holder = (info or {}).get("holder") or {}
             cid = holder.get("holder") or holder.get("session_id") or holder.get("session")
             conductors = [s for s in members if str(s.get("role") or _meta(s).get("role") or "").lower() == "conductor"]
@@ -836,7 +813,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None, room=None) -> list[
             entry = _Entry(("program", handle), title, members, conductors, [lead] if lead else [], numbers, row_updated)
             group_kind, reason = _classify_program(info, card, busy=busy, now_s=now_s)
             sealed = str((info or {}).get("lifecycle") or "").lower() == "sealed"
-            owed = list(((card or {}).get("owed") or {}).get("items") or [])
+            owed = open_owed(card)
             rows.append(Row(
                 entry.key, "program", handle, title, group_kind, reason, row_updated, busy, lead, number, entry,
                 card, owed, sealed,
@@ -865,7 +842,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None, room=None) -> list[
             shared.store.close()
 
 
-def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=False, cards=None, now_ms=None,
+def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=False, now_ms=None,
                   room=None) -> list[Row]:
     chained = [r.handle for r in rows if r.kind == "program" and (r.busy or (verbose and (r.group != "finished" or show_all)))]
     if not chained:
@@ -877,7 +854,7 @@ def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=Fa
     if not extra:
         return rows
     window.sessions.extend(extra.values())
-    better = {r.handle: r for r in program_rows(window, cards=cards, now_ms=now_ms, room=room)
+    better = {r.handle: r for r in program_rows(window, now_ms=now_ms, room=room)
               if r.kind == "program" and r.handle in chained}
     return [better.get(r.handle, r) if r.kind == "program" else r for r in rows]
 
@@ -933,14 +910,14 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
                 parts.append(f"+{len(others)} busy")
             parts += facts
             if row.owed:
-                parts.append(brief(_owed_line(row.owed[0]), 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
+                parts.append(brief(owed_line(row.owed[0]), 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
             age_s = age(row.updated, now_ms)
             parts += [state, age_s if age_s in ("now", "?") else f"{age_s} ago"] + ([TRIMMED] if row.trimmed else [])
             parts += facts
             if row.owed:
-                parts.append("owed: " + brief(_owed_line(row.owed[0]), 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
+                parts.append("owed: " + brief(owed_line(row.owed[0]), 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
     title = re.sub(r"^(?:Quick job · |Session · )+", "", row.title)
     if row.program_kind == "quick worker":
@@ -1033,8 +1010,8 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
     return lines
 
 
-def starred_beyond(rows: list[Row], cards=None, *, room=None) -> list[str]:
-    """Starred programs needing Dan outside the window strictly via Room.marks / Room.program / Room.card."""
+def starred_beyond(rows: list[Row], *, room=None) -> list[str]:
+    """Starred programs needing Dan outside the window strictly via Room.marks / Room.program / ProgramCards.load."""
     from engine.room import Room
     owned = room is None
     opened = Room.open() if owned else room
@@ -1058,7 +1035,7 @@ def starred_beyond(rows: list[Row], cards=None, *, room=None) -> list[str]:
                 info = None
             else:
                 raise RuntimeError(f"Room.program({handle}): {_room_error(ans)}")
-            card = cards.load(core) if cards is not None and hasattr(cards, "load") else _room_card(opened, handle)
+            card = ProgramCards().load(handle, room=opened)
             group_kind, _ = _classify_program(info, card, busy=[], now_s=now_s)
             if group_kind == "needs_you":
                 out.append(handle)
@@ -1158,45 +1135,24 @@ def first_line(text: str, width=140) -> str:
 def _card_lines(card: dict | None, *, compact: bool = False) -> list[str]:
     if not card:
         return ["📇 no card"] if compact else ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose-file F writes one)"]
-    resumed = card.get("resumed_at")
-    result = card.get("result")
-    stale_result = bool(result and resumed and (result.get("at") or 0) < resumed)
-    if compact:
-        out = []
-        purpose = card.get("purpose")
-        if purpose and str(purpose.get("text") or "").strip():
-            out.append(f"📇 Purpose: {brief(purpose.get('text'), 160)}")
-        progress = card.get("progress")
-        if progress and str(progress.get("text") or "").strip():
-            when = clock((progress.get("at") or 0) * 1000)
-            out.append(f"📇 Progress ({when}): {brief(progress.get('text'), 180)}")
-        if result and str(result.get("text") or "").strip() and (not progress or not stale_result):
-            state = f" · {result['state']}" if result.get("state") else ""
-            stale = " · pre-resume" if stale_result else ""
-            out.append(f"📇 Result{state}{stale}: {brief(result.get('text'), 160)}")
-        owed = card.get("owed")
-        lines = [_owed_line(i).strip() for i in (owed.get("items") or [])] if owed else []
-        items = [line for line in lines if line and line.lower() != "none"]
-        if items:
-            out.append("📇 Owed: " + " | ".join(brief(i, 120) for i in items[:3]) + (f" (+{len(items) - 3})" if len(items) > 3 else ""))
-        return out
+    if not compact:
+        return render_note(card).splitlines()
     out = []
-    for key in ("purpose", "progress", "result", "reports", "owed"):
-        part = card.get(key)
-        if not part:
-            continue
-        stamp = " · ".join(str(x) for x in (clock((part.get("at") or 0) * 1000), part.get("by"),
-                                             f"rev {part['rev']}" if part.get("rev", 1) > 1 else None,
-                                             part.get("state")) if x)
-        out.append(f"📇 {key.title()} · {stamp}")
-        if key == "owed":
-            out.extend(f"   - {_owed_line(item)}" for item in part.get("items") or ["none"])
-        elif key == "reports":
-            out.extend(f"   - {_report_line(item)}" for item in part.get("items") or [])
-        else:
-            out.extend("   " + line for line in str(part.get("text") or "").splitlines() if line.strip())
-    if stale_result:
-        out.append(f"   (resumed {clock(resumed * 1000)}: this Result is older than the resume)")
+    purpose = card.get("purpose")
+    if purpose and str(purpose.get("text") or "").strip():
+        out.append(f"📇 Purpose: {brief(purpose.get('text'), 160)}")
+    progress = card.get("progress")
+    if progress and str(progress.get("text") or "").strip():
+        when = clock(wire_time(progress.get("at"), seconds=True))
+        out.append(f"📇 Progress ({when}): {brief(progress.get('text'), 180)}")
+    result = card.get("result")
+    if result and str(result.get("text") or "").strip():
+        state = f" · {result['state']}" if result.get("state") else ""
+        out.append(f"📇 Result{state}: {brief(result.get('text'), 160)}")
+    items = [owed_line(i).strip() for i in open_owed(card)]
+    items = [line for line in items if line]
+    if items:
+        out.append("📇 Owed: " + " | ".join(brief(i, 120) for i in items[:3]) + (f" (+{len(items) - 3})" if len(items) > 3 else ""))
     return out
 
 
@@ -1310,7 +1266,7 @@ def program_detail(row: Row, window: Window, *, records=None, summary=None) -> P
 #   id=oc-view-now@program_block,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Text-only projection of program_detail's shared verbose material without 96-char bars: single-program -v keeps the full card, summary, current and previous Conductor messages; multi-program all-program -v (compact=True) prints one-line Purpose/Progress/Result/Owed, current Conductor's newest 2 compact messages, and capped busy lines.,
+#   comment=Text-only projection of program_detail's shared verbose material without 96-char bars: single-program -v delegates the full card to program_cards.render_note beside summary and current/previous Conductor messages; multi-program all-program -v (compact=True) prints one-line Purpose/Progress/Result and open Owed via program_cards.owed_line, current Conductor's newest 2 compact messages, and capped busy lines.,
 # ]
 def program_block(row: Row, window: Window, *, records=None, summary=None, now_ms=None, detail=None,
                   compact: bool = False, show_records: bool = True) -> list[str]:
@@ -1407,8 +1363,8 @@ def mark_relays(rows: list[Row]):
     return proxy
 
 
-def _named_row(handle: str, cards=None, *, room=None) -> Row:
-    """A named program with no open session in sight: read strictly from Room.program and Room.card."""
+def _named_row(handle: str, *, room=None) -> Row:
+    """A named program with no open session in sight: read strictly from Room.program and ProgramCards.load."""
     from engine.room import Room
     owned = room is None
     opened = Room.open() if owned else room
@@ -1420,14 +1376,14 @@ def _named_row(handle: str, cards=None, *, room=None) -> Row:
             info = None
         else:
             raise RuntimeError(f"Room.program({handle}): {_room_error(ans)}")
-        card = cards.load(_core_of(handle)) if cards is not None and hasattr(cards, "load") else _room_card(opened, handle)
+        card = ProgramCards().load(handle, room=opened)
         group_kind, reason = _classify_program(info, card, busy=[], now_s=time.time())
         title = (info or {}).get("title") or (card or {}).get("title") or "name unavailable"
         sealed = str((info or {}).get("lifecycle") or "").lower() == "sealed"
         return Row(
             ("program", handle), "program", handle, title, group_kind,
             reason + " · no session observed", 0, [], None, None, None, card,
-            list(((card or {}).get("owed") or {}).get("items") or []), sealed,
+            open_owed(card), sealed,
             program_kind=program_kind(card, held=(info or {}).get("kind")),
         )
     finally:
@@ -1465,9 +1421,9 @@ def history_sources(*, room=None) -> tuple[dict, dict, str | None]:
 #   id=oc-view-now@history_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Apply History's archived program titles and trimmed rows using Room.programs() and Room.card().,
+#   comment=Apply History's archived program titles and trimmed rows using Room.programs() and ProgramCards.load() (open Owed only).,
 # ]
-def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards=None, room=None) -> list[Row]:
+def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, room=None) -> list[Row]:
     """Apply History's names and trimmed programs in NOW order using Room facts only."""
     from engine.room import Room
     history, roots, problem = history_sources(room=room)
@@ -1499,14 +1455,14 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
             handle = f"[ap:{core}]"
             h = history[core]
             info = roots.get(core) or {}
-            card = cards.load(core) if cards is not None and hasattr(cards, "load") else _room_card(opened, handle)
+            card = ProgramCards().load(handle, room=opened)
             group_kind, reason = _classify_program(info, card, busy=[], now_s=time.time())
             title = info.get("title") or (card or {}).get("title") or h.get("title") or "(untitled)"
             sealed = str(info.get("lifecycle") or "").lower() == "sealed"
             extra_rows.append(Row(
                 ("program", handle), "program", handle, title, group_kind, reason,
                 h.get("last") or 0, [], None, None, None, card,
-                list(((card or {}).get("owed") or {}).get("items") or []), sealed,
+                open_owed(card), sealed,
                 trimmed=True, program_kind=program_kind(card, held=info.get("kind")),
             ))
     finally:
@@ -1558,7 +1514,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build one shared NOW snapshot strictly from one opened Room (Room.open_sessions, Room.sessions_born, Room.programs, Room.card, Room.marks) plus History (labelled historical) with visible error propagation.,
+#   comment=Build one shared NOW snapshot strictly from one opened Room (Room.open_sessions, Room.sessions_born, Room.programs, ProgramCards.load, Room.marks) plus History (labelled historical) with visible error propagation.,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation strictly from Room and History."""
@@ -1656,15 +1612,15 @@ def render_now(snapshot: NowSnapshot) -> list[str]:
 
 
 def card_wire(card: dict | None) -> dict | None:
-    """Project the existing card without inventing another status or result freshness store."""
+    """Project the canonical ProgramCards.load() card without inventing another status or result freshness store."""
     if not card:
         return None
-    out = {"purpose": None, "progress": None, "result": None, "owed": None, "resumedAt": wire_time(card.get("resumed_at"), seconds=True)}
+    out = {"purpose": None, "progress": None, "result": None, "owed": None, "resumedAt": None}
     for key in ("purpose", "progress", "result", "owed"):
         part = card.get(key)
         if part:
             item = {"by": part.get("by"), "at": wire_time(part.get("at"), seconds=True)}
-            item.update({"items": list(part.get("items") or [])} if key == "owed" else {"text": part.get("text") or ""})
+            item.update({"items": open_owed(card)} if key == "owed" else {"text": part.get("text") or ""})
             if key == "result":
                 item["state"] = part.get("state")
             out[key] = item

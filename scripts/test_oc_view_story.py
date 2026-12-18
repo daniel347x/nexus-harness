@@ -519,8 +519,12 @@ def test_purpose_fingerprint_ignores_card_stamps_and_appended_quick_result_not_a
 CARD = {"purpose": {"text": "Keep the proxy's handoff gapless.", "at": NOW - 9000, "by": "Manager-Session-290", "rev": 1},
         "result": {"text": "Unit 2 landed; the soak is still open.", "at": NOW - 3000, "by": "Conductor -003",
                    "state": "running"},
-        "owed": {"items": ["Dan: choose the soak length", "Manager: send the restart message"], "at": NOW - 3000,
-                 "by": "Conductor -003"}}
+        "owed": {"items": [
+            {"owed_id": "o1", "action_kind": "decision", "text": "choose the soak length",
+             "owners": ["dan"], "state": "open", "urgency": "batch", "version": 1},
+            {"owed_id": "o2", "action_kind": "action", "text": "send the restart message",
+             "owners": ["manager"], "state": "open", "urgency": "batch", "version": 1},
+        ], "at": NOW - 3000, "by": "Conductor -003"}}
 CARD_PARTS = ("Keep the proxy's handoff gapless.", "Unit 2 landed; the soak is still open.",
               "- Dan: choose the soak length", "- Manager: send the restart message")
 

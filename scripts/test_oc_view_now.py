@@ -24,10 +24,14 @@ HOUR = 3_600_000
 
 
 def card(result_state=None, owed=(), title="T"):
-    c = {"title": title, "kind": "full", "purpose": {"at": 1, "by": "M", "text": "Purpose text."}}
+    c = {
+        "title": title,
+        "kind": "full",
+        "purpose": {"at": 1_800_000_000, "by": "Manager-Session-442", "text": "Purpose text.", "rev": 1, "why": "initial"},
+    }
     if result_state:
-        c["result"] = {"at": 2, "by": "C", "state": result_state, "text": "Result text."}
-    c["owed"] = {"at": 2, "by": "C", "items": list(owed)}
+        c["result"] = {"at": 1_800_000_100, "by": "Conductor -001", "state": result_state, "text": "Result text."}
+    c["owed"] = {"at": 1_800_000_100, "by": None, "items": list(owed)}
     return c
 
 
@@ -39,32 +43,37 @@ def assistant(created, text="", tool=None):
 
 
 def test_verbose_card_progress_is_printed_after_purpose():
-    current = card("running")
-    current["progress"] = {"text": "~40% · Leg 3 of 5", "at": 3.125, "by": "Conductor -001"}
+    import program_cards
+
+    current = card("halted")
+    current["progress"] = {"text": "~40% · Leg 3 of 5", "at": 1_800_000_050, "by": "Conductor -001"}
     lines = N._card_lines(current)
     text = "\n".join(lines)
-    assert text.index("📇 Purpose") < text.index("📇 Progress") < text.index("📇 Result")
-    assert "📇 Progress · " in text and "Conductor -001" in text and "   ~40% · Leg 3 of 5" in text
+    assert text == program_cards.render_note(current)
+    assert text.index("**Purpose**") < text.index("**Progress**") < text.index("**Result**")
+    assert "**Progress** · " in text and "Conductor -001" in text and "~40% · Leg 3 of 5" in text
 
 
 def test_verbose_card_prints_reports_between_result_and_owed():
-    current = card("done", owed=["Dan: look"])
+    import program_cards
+
+    current = card("done", owed=[TYPED_OWED])
     current["reports"] = {
-        "at": 3,
-        "by": "oc.sh html",
+        "at": 1_800_000_120,
+        "by": "Conductor -001",
         "items": [
-            {"handle": "[ap:RPT002]", "title": "The design"},
-            {"text": "a line Dan edited"},
-            "plain report line",
+            {"id": "RPT002", "name": "The design", "address": "http://127.0.0.1:8505/r/RPT002/"},
+            {"id": "RPT003", "name": "In progress", "since": "06:15"},
+            {"earlier": 2},
         ],
     }
     text = "\n".join(N._card_lines(current))
-    assert text.index("📇 Result") < text.index("📇 Reports · ") < text.index("📇 Owed")
-    assert (
-        "   - [ap:RPT002] · The design\n"
-        "   - a line Dan edited\n"
-        "   - plain report line\n📇 Owed"
-    ) in text
+    assert text == program_cards.render_note(current)
+    assert text.index("**Result**") < text.index("**Reports**") < text.index("**Owed**")
+    assert "- The design · [ap:RPT002] · http://127.0.0.1:8505/r/RPT002/" in text
+    assert "- In progress · [ap:RPT003] · being written since 06:15" in text
+    assert "- +2 earlier, tagged #prog-html under this program" in text
+    assert "- Dan: Read the SkyView" in text
 
 
 def test_window_spans():
@@ -180,9 +189,19 @@ TYPED_OWED = {"owed_id": "o1", "action_kind": "review", "text": "Read the SkyVie
 
 
 def test_card_lines_print_typed_owed_items_without_internal_ids():
-    current = card("running", owed=[TYPED_OWED, dict(TYPED_OWED, owed_id="o2", text="Merge", owners=["manager", "conductor"])])
+    current = card(
+        "halted",
+        owed=[
+            TYPED_OWED,
+            dict(TYPED_OWED, owed_id="o2", text="Merge", owners=["manager", "conductor"]),
+            dict(TYPED_OWED, owed_id="o3", text="Withdrawn note", state="withdrawn"),
+            dict(TYPED_OWED, owed_id="o4", text="Completed note", state="done"),
+        ],
+    )
     verbose = "\n".join(N._card_lines(current))
     compact = "\n".join(N._card_lines(current, compact=True))
-    assert "   - Read the SkyView\n   - Merge" in verbose
-    assert "📇 Owed: Read the SkyView | Merge" in compact
+    assert "- Dan: Read the SkyView\n- Manager + Conductor: Merge" in verbose
+    assert "📇 Owed: Dan: Read the SkyView | Manager + Conductor: Merge" in compact
+    assert "Withdrawn note" not in verbose + compact
+    assert "Completed note" not in verbose + compact
     assert "owed_id" not in verbose + compact

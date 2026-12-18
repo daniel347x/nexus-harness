@@ -41,15 +41,18 @@ class _FakeRoom:
         del live
         row = self._programs.get(handle)
         if row is None:
-            return {"ok": False, "error": {"code": "not_found", "message": f"missing {handle}"}}
+            return {"ok": False, "code": "not_found", "message": f"missing {handle}",
+                    "error": {"code": "not_found", "message": f"missing {handle}"}}
         return {"ok": True, "data": dict(row)}
 
     def program_kind(self, handle: str) -> dict:
         row = self._programs.get(handle)
         if row is None:
-            return {"ok": False, "error": {"code": "no_program", "message": handle}}
+            return {"ok": False, "code": "no_program", "message": handle,
+                    "error": {"code": "no_program", "message": handle}}
         if row.get("kind") is None:
-            return {"ok": False, "error": {"code": "not_recorded", "message": handle}}
+            return {"ok": False, "code": "not_recorded", "message": handle,
+                    "error": {"code": "not_recorded", "message": handle}}
         return {"ok": True, "data": {"program": handle, "kind": row["kind"]}}
 
     def programs(self, *, include_sealed: bool = False, running: bool = False, limit: int = 200, cursor=None) -> dict:
@@ -85,7 +88,8 @@ class _FakeRoom:
         del live
         row = self._sessions.get(sid)
         if row is None:
-            return {"ok": False, "error": {"code": "not_found", "message": sid}}
+            return {"ok": False, "code": "not_found", "message": sid,
+                    "error": {"code": "not_found", "message": sid}}
         return {"ok": True, "data": dict(row)}
 
     def seat(self, name: str) -> dict:
@@ -102,15 +106,21 @@ class _FakeRoom:
         ]
         return {"ok": True, "items": items}
 
-    def reports(self, *, program=None, home_program=None, limit: int = 20) -> dict:
-        del limit
+    def reports(self, *, program=None, home_program=None, include_also: bool = False,
+                include_briefs: bool = False, limit: int = 20) -> dict:
+        del include_also, include_briefs, limit
         target = home_program or program
         return {"ok": True, "items": [dict(r) for r in self._reports.get(target or "", [])]}
+
+    def owed(self, *, program=None, state=None, actor=None, limit: int = 20) -> dict:
+        del program, state, actor, limit
+        return {"ok": True, "items": []}
 
     def card(self, handle: str) -> dict:
         row = self._cards.get(handle)
         if row is None:
-            return {"ok": False, "error": {"code": "not_found", "message": handle}}
+            return {"ok": False, "code": "not_found", "message": handle,
+                    "error": {"code": "not_found", "message": handle}}
         return {"ok": True, "data": dict(row)}
 
     def marks(self, *, kind=None, limit: int = 200, cursor=None) -> dict:
@@ -434,3 +444,438 @@ def test_prune_runs_by_finished_at_and_cancelled_find(tmp_path: Path, capsys) ->
     rc = oc_view_find.finish({"runId": "find-000003", "question": "q", "state": "cancelled", "error": "user_cancelled"})
     assert rc == 1
     assert "cancelled: user_cancelled" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ SN94ZF Stage 2: real Room card-owner contracts
+
+
+def _seed_card_owner_world():
+    """Seed a real in-memory engine Store + Room with CardsStore, ReportsStore, and MarkStore (zero _FakeRoom)."""
+    from engine.mark.schema import ensure as mark_schema_ensure
+    from engine.mark.store import MarkStore
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ReportsStore
+    from engine.purge.schema import ensure as purge_schema_ensure
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    now = 1_800_000_000.0
+    p1, p2, p3 = "[ap:HALT01]", "[ap:DONE02]", "[ap:STAR03]"
+    r1, r2, r3 = "[ap:RPT001]", "[ap:RPT002]", "[ap:RPT003]"
+    s1, s2, s3 = "ses_cond_halt01", "ses_cond_done02", "ses_cond_star03"
+
+    store = Store.memory()
+    state_schema.ensure(store)
+    purge_schema_ensure(store)
+    cards = CardsStore(store, clock=lambda: now)
+    reports = ReportsStore(store, clock=lambda: now)
+    mark_schema_ensure(store)
+    marks = MarkStore(store, clock=lambda: now)
+
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle) VALUES (?, 'full', ?, ?, 'open')",
+            (p1, "Card Owner Repair", now - 7200),
+        )
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle) VALUES (?, 'quick', ?, ?, 'open')",
+            (p2, "Completed Report Program", now - 9000),
+        )
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, started_at, lifecycle) VALUES (?, 'full', ?, ?, 'open')",
+            (p3, "Starred Beyond Program", now - 200_000),
+        )
+        tx.execute(
+            "INSERT INTO sessions(id, engine, program, role, seat, seat_number, holds_seat, covered_seq, "
+            "stop_kind, stopped_at, started_at, close_on_done, label) "
+            "VALUES (?, 'opencode', ?, 'conductor', ?, 1, 1, 0, 'halted', ?, ?, 0, 'Conductor -001')",
+            (s1, p1, f"program:{p1}", now - 100, now - 3600),
+        )
+        tx.execute(
+            "INSERT INTO sessions(id, engine, program, role, seat, seat_number, holds_seat, covered_seq, "
+            "stop_kind, stopped_at, started_at, close_on_done, label) "
+            "VALUES (?, 'opencode', ?, 'conductor', ?, 2, 1, 0, 'done', ?, ?, 0, 'Conductor -002')",
+            (s2, p2, f"program:{p2}", now - 500, now - 8000),
+        )
+        tx.execute(
+            "INSERT INTO sessions(id, engine, program, role, seat, seat_number, holds_seat, covered_seq, "
+            "stop_kind, stopped_at, started_at, close_on_done, label) "
+            "VALUES (?, 'opencode', ?, 'conductor', ?, 3, 1, 0, 'halted', ?, ?, 0, 'Conductor -003')",
+            (s3, p3, f"program:{p3}", now - 190_000, now - 199_000),
+        )
+
+    reports.open_report(r1, caller=s1, title="Card Owner Report", home_program=p1, state="writing", now=now - 1500)
+    reports.land_report(
+        r1,
+        caller=s1,
+        artifact_path="programs/2026/12/18--HALT01--card-owner-repair/artifacts/RPT001/index.html",
+        html_sha256="a" * 64,
+        now=now - 1200,
+    )
+    cards.commit_card(
+        p1,
+        caller=s1,
+        purpose_text="Use ProgramCards as the one card owner.",
+        purpose_at=now - 5000,
+        purpose_by="Manager-Session-442",
+        purpose_rev=2,
+        purpose_why="steered",
+        progress_text="Stage 2 ready for implementation.",
+        progress_at=now - 2000,
+        progress_by="Conductor -001",
+        result_state="halted",
+        result_text="Waiting on Dan's decision.",
+        result_at=now - 1000,
+        result_by="Conductor -001",
+        owed_puts=[
+            {
+                "owed_id": "o-open",
+                "action_kind": "decision",
+                "text": "Approve single owner",
+                "owners": ["dan"],
+                "state": "open",
+                "urgency": "immediate",
+            },
+            {
+                "owed_id": "o-done",
+                "action_kind": "review",
+                "text": "Already completed review",
+                "owners": ["manager"],
+                "state": "done",
+                "urgency": "batch",
+            },
+            {
+                "owed_id": "o-withdrawn",
+                "action_kind": "decision",
+                "text": "Retired withdrawn question",
+                "owners": ["dan", "manager"],
+                "state": "withdrawn",
+                "urgency": "batch",
+            },
+        ],
+        updated_at=now - 1000,
+    )
+
+    reports.open_report(r2, caller=s2, title="Shipped Quick Report", home_program=p2, state="writing", now=now - 900)
+    reports.land_report(
+        r2,
+        caller=s2,
+        artifact_path="programs/2026/12/quick/18--DONE02--completed/artifacts/RPT002/index.html",
+        html_sha256="b" * 64,
+        now=now - 700,
+    )
+    reports.open_report(
+        r3,
+        caller=s2,
+        title="Follow-up Draft Report",
+        home_program=p2,
+        state="writing",
+        brief_text="Drafting follow-up notes.",
+        now=now - 650,
+    )
+    cards.commit_card(
+        p2,
+        caller=s2,
+        purpose_text="Ship the verified quick change.",
+        purpose_at=now - 8500,
+        purpose_by="Manager-Session-442",
+        purpose_rev=1,
+        purpose_why="initial",
+        progress_text="100% · done — All checks green.",
+        progress_at=now - 600,
+        progress_by="Conductor -002",
+        result_state="done",
+        result_text="All checks green.",
+        result_report_ap=r2,
+        result_at=now - 600,
+        result_by="Conductor -002",
+        owed_puts=[
+            {
+                "owed_id": "o-mgr",
+                "action_kind": "action",
+                "text": "Restart Manager App",
+                "owners": ["manager"],
+                "state": "open",
+                "urgency": "immediate",
+            },
+            {
+                "owed_id": "o-closed",
+                "action_kind": "review",
+                "text": "Old withdrawn item",
+                "owners": ["dan"],
+                "state": "withdrawn",
+                "urgency": "batch",
+            },
+        ],
+        updated_at=now - 600,
+    )
+
+    cards.commit_card(
+        p3,
+        caller=s3,
+        purpose_text="Starred program outside the window.",
+        purpose_at=now - 198_000,
+        purpose_by="Manager-Session-440",
+        purpose_rev=1,
+        purpose_why="initial",
+        result_state="halted",
+        result_text="Needs Dan's reply.",
+        result_at=now - 190_000,
+        result_by="Conductor -003",
+        owed_puts=[
+            {
+                "owed_id": "o-star-open",
+                "action_kind": "decision",
+                "text": "Reply to starred halt",
+                "owners": ["dan"],
+                "state": "open",
+                "urgency": "immediate",
+            },
+            {
+                "owed_id": "o-star-done",
+                "action_kind": "review",
+                "text": "Closed starred review",
+                "owners": ["manager"],
+                "state": "done",
+                "urgency": "batch",
+            },
+        ],
+        updated_at=now - 190_000,
+    )
+    marks.set_mark(f"program:{p3}", "star", value="1")
+
+    room = Room.over(store, clock=lambda: now)
+    return store, room, now, {"p1": p1, "p2": p2, "p3": p3, "r1": r1, "r2": r2, "r3": r3, "s1": s1, "s2": s2, "s3": s3}
+
+
+def _window_for_real_room(room, now, handles):
+    import oc_view_now
+
+    sessions = [
+        {
+            "id": sid,
+            "engine": "opencode",
+            "role": "conductor",
+            "program": prog,
+            "time": {"created": (now - 3600) * 1000, "updated": (now - 100) * 1000},
+            "metadata": {"program": prog, "role": "conductor"},
+        }
+        for prog, sid in handles
+    ]
+    return oc_view_now.Window(
+        sessions=sessions,
+        status={sid: "idle" for _, sid in handles},
+        status_ok=True,
+        room={"room": room, "active": set()},
+    )
+
+
+def test_card_owner_program_block_renders_via_program_cards_without_list_crash() -> None:
+    import oc_view_now
+    import phone_links_server
+    import program_cards
+
+    store, room, now, ids = _seed_card_owner_world()
+    try:
+        win = _window_for_real_room(room, now, [(ids["p1"], ids["s1"]), (ids["p2"], ids["s2"])])
+        rows = oc_view_now.program_rows(win, now_ms=now * 1000, room=room)
+        by_handle = {r.handle: r for r in rows if r.kind == "program"}
+        empty_detail = oc_view_now.ProgramDetail(None, [], [], 0, None)
+
+        p1_block = "\n".join(oc_view_now.program_block(by_handle[ids["p1"]], win, now_ms=now * 1000, detail=empty_detail))
+        expected_p1_note = program_cards.render_note(program_cards.ProgramCards(clock=lambda: now).load(ids["p1"], room=room))
+        assert expected_p1_note in p1_block
+        assert phone_links_server.address("RPT001") in p1_block
+        assert "- Dan: Approve single owner" in p1_block
+        assert "Already completed review" not in p1_block
+        assert "Retired withdrawn question" not in p1_block
+        assert "owed_id" not in p1_block
+
+        p2_block = "\n".join(oc_view_now.program_block(by_handle[ids["p2"]], win, now_ms=now * 1000, detail=empty_detail))
+        expected_p2_note = program_cards.render_note(program_cards.ProgramCards(clock=lambda: now).load(ids["p2"], room=room))
+        assert expected_p2_note in p2_block
+        assert "HTML report → Shipped Quick Report · [ap:RPT002]" in p2_block
+        assert "Follow-up Draft Report · [ap:RPT003] · being written since" in p2_block
+        assert "- Manager: Restart Manager App" in p2_block
+        assert "Old withdrawn item" not in p2_block
+
+        p1_compact = "\n".join(
+            oc_view_now.program_block(by_handle[ids["p1"]], win, now_ms=now * 1000, detail=empty_detail, compact=True)
+        )
+        assert "📇 Purpose: Use ProgramCards as the one card owner." in p1_compact
+        assert "📇 Progress (" in p1_compact and "Stage 2 ready for implementation." in p1_compact
+        assert "📇 Result · halted: Waiting on Dan's decision." in p1_compact
+        assert "📇 Owed: Dan: Approve single owner" in p1_compact
+        assert "Already completed review" not in p1_compact
+        assert "Retired withdrawn question" not in p1_compact
+    finally:
+        store.close()
+
+
+def test_card_owner_card_wire_classification_and_row_line() -> None:
+    import oc_view_now
+
+    store, room, now, ids = _seed_card_owner_world()
+    try:
+        win = _window_for_real_room(room, now, [(ids["p1"], ids["s1"]), (ids["p2"], ids["s2"])])
+        rows = oc_view_now.program_rows(win, now_ms=now * 1000, room=room)
+        by_handle = {r.handle: r for r in rows if r.kind == "program"}
+
+        row1 = by_handle[ids["p1"]]
+        row2 = by_handle[ids["p2"]]
+        wire1 = oc_view_now.card_wire(row1.card)
+        assert wire1 is not None
+        assert wire1["purpose"]["text"] == "Use ProgramCards as the one card owner."
+        assert wire1["progress"]["text"] == "Stage 2 ready for implementation."
+        assert wire1["result"]["text"] == "Waiting on Dan's decision."
+        assert wire1["result"]["state"] == "halted"
+        assert wire1["resumedAt"] is None
+        assert [i["owed_id"] for i in wire1["owed"]["items"]] == ["o-open"]
+
+        assert row1.group == "needs_you"
+        assert row1.reason == "halted"
+        assert [i["owed_id"] for i in row1.owed] == ["o-open"]
+
+        assert row2.group == "finished"
+        assert [i["owed_id"] for i in row2.owed] == ["o-mgr"]
+
+        line1 = oc_view_now.row_line(row1, win.status, now * 1000)
+        assert "Dan: Approve single owner" in line1
+        assert "(+2)" not in line1
+
+        line2 = oc_view_now.row_line(row2, win.status, now * 1000)
+        assert " · done · " in line2
+        assert "owed: Manager: Restart Manager App" in line2
+        assert "Old withdrawn item" not in line2
+        assert "(+1)" not in line2
+    finally:
+        store.close()
+
+
+def test_card_owner_find_room_programs_index_and_line() -> None:
+    import oc_view_find
+
+    store, room, _now, _ids = _seed_card_owner_world()
+    try:
+        progs, cards, starred = oc_view_find.room_programs(room=room)
+        assert "HALT01" in progs and "HALT01" in cards
+        assert "STAR03" in starred
+        entries = oc_view_find.program_index({}, cards, {}, progs, starred=starred)
+        by_core = {e["core"]: e for e in entries}
+
+        e1 = by_core["HALT01"]
+        assert e1["card"] is True
+        assert e1["purpose"] == "Use ProgramCards as the one card owner."
+        assert e1["result"] == "Waiting on Dan's decision."
+        assert "halted" in e1["state"]
+        assert [i["owed_id"] for i in e1["owed"]] == ["o-open"]
+
+        line1 = oc_view_find.index_line(e1)
+        assert "‖ Purpose: Use ProgramCards as the one card owner." in line1
+        assert "‖ Result: Waiting on Dan's decision." in line1
+        assert "‖ Owed: Dan: Approve single owner" in line1
+        assert "Already completed review" not in line1
+        assert "Retired withdrawn question" not in line1
+        assert "(+2)" not in line1
+    finally:
+        store.close()
+
+
+def test_card_owner_story_card_frame_and_run_purpose_hash() -> None:
+    import hashlib
+    import oc_view_now
+    import oc_view_run
+    import oc_view_story
+
+    store, room, now, ids = _seed_card_owner_world()
+    try:
+        win = _window_for_real_room(room, now, [(ids["p1"], ids["s1"])])
+        rows = oc_view_now.program_rows(win, now_ms=now * 1000, room=room)
+        row1 = next(r for r in rows if r.handle == ids["p1"])
+
+        frame = oc_view_story.card_frame(row1.card)
+        assert "### Card Purpose" in frame
+        assert "Use ProgramCards as the one card owner." in frame
+        assert "### Card Result/Owed (dated snapshot)" in frame
+        assert "Waiting on Dan's decision." in frame
+        assert "- Dan: Approve single owner" in frame
+        assert "owed_id" not in frame
+        assert "Already completed review" not in frame
+        assert "Retired withdrawn question" not in frame
+
+        expected_hash = hashlib.sha256("Use ProgramCards as the one card owner.".encode("utf-8")).hexdigest()
+        assert oc_view_run._purpose(row1.card) == expected_hash
+
+        # When all Owed items are closed/withdrawn, card_frame renders `none` under Owed.
+        closed_only = {
+            **row1.card,
+            "owed": {
+                "at": now,
+                "by": None,
+                "items": [i for i in row1.card["owed"]["items"] if i["state"] != "open"],
+            },
+        }
+        closed_frame = oc_view_story.card_frame(closed_only, ("owed",))
+        assert "\nnone" in closed_frame
+        assert "Already completed review" not in closed_frame
+        assert "Retired withdrawn question" not in closed_frame
+    finally:
+        store.close()
+
+
+def test_card_owner_other_view_sites_and_deletion_contract(monkeypatch) -> None:
+    import inspect
+    import oc_view_find
+    import oc_view_now
+
+    store, room, now, ids = _seed_card_owner_world()
+    try:
+        win = _window_for_real_room(room, now, [(ids["p1"], ids["s1"])])
+        rows = oc_view_now.program_rows(win, now_ms=now * 1000, room=room)
+
+        # starred_beyond classifies P3 via ProgramCards().load() -> needs_you.
+        beyond = oc_view_now.starred_beyond(rows, room=room)
+        assert ids["p3"] in beyond
+
+        # _named_row loads canonical card and open-only Owed for a program outside the window.
+        named = oc_view_now._named_row(ids["p3"], room=room)
+        assert named.group == "needs_you"
+        assert named.card is not None and named.card["purpose"]["text"] == "Starred program outside the window."
+        assert [i["owed_id"] for i in named.owed] == ["o-star-open"]
+
+        # history_rows loads canonical card and open-only Owed for a trimmed History program.
+        fake_history = {
+            "STAR03": {
+                "title": "Starred Beyond Program",
+                "first": (now - 1000) * 1000,
+                "last": (now - 50) * 1000,
+                "conversations": 2,
+                "trimmed": 2,
+            }
+        }
+        monkeypatch.setattr(oc_view_find, "read_history", lambda: (fake_history, None))
+        with_hist = oc_view_now.history_rows(rows, (now - 500) * 1000, win, room=room)
+        hist_row = next(r for r in with_hist if r.handle == ids["p3"])
+        assert hist_row.group == "needs_you"
+        assert hist_row.card is not None and hist_row.card["purpose"]["text"] == "Starred program outside the window."
+        assert [i["owed_id"] for i in hist_row.owed] == ["o-star-open"]
+
+        # Deletion test: private raw card reader, duplicate renderers, unused cards= scaffolding, retired resumed_at.
+        assert not hasattr(oc_view_now, "_room_card")
+        assert not hasattr(oc_view_now, "_report_line")
+        assert not hasattr(oc_view_now, "_owed_line")
+        assert not hasattr(oc_view_find, "_owed_line")
+        for fn in (
+            oc_view_now.program_rows,
+            oc_view_now.complete_rows,
+            oc_view_now.starred_beyond,
+            oc_view_now._named_row,
+            oc_view_now.history_rows,
+        ):
+            assert "cards" not in inspect.signature(fn).parameters
+        now_src = (SCRIPTS / "oc_view_now.py").read_text(encoding="utf-8")
+        assert "resumed_at" not in now_src
+        assert "stale_result" not in now_src
+    finally:
+        store.close()

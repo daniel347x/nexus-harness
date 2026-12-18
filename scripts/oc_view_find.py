@@ -1,6 +1,6 @@
 """The boom's program search: `oc.sh view --find QUESTION` names zero, one or a few programs.
 
-Builds the search index strictly from Room (`Room.programs`, `Room.card`, `Room.marks`,
+Builds the search index strictly from Room (`Room.programs`, `ProgramCards.load`, `Room.marks`,
 `Room.open_sessions(role='manager_fork')`, `Room.sessions_born`) and History's archive (labelled
 historical), failing visibly on any Room, History, or Workflowy read error. Runs the finder seat
 via `oc_view_research.run_stage_seat` and prunes finished run receipts past the newest KEEP_RUNS
@@ -73,12 +73,6 @@ def manager_session(value) -> str | None:
 def _ms_number(entry) -> int:
     found = re.match(r"\d+", str(entry.get("ms") or ""))
     return int(found.group()) if found else 0
-
-
-def _owed_line(item) -> str:
-    if isinstance(item, dict):
-        return str(item.get("summary") or item.get("text") or item.get("title") or "").strip()
-    return str(item or "").strip()
 
 
 def _room_error_code(answer: Any) -> str | None:
@@ -229,14 +223,16 @@ def read_fork_dates(forks) -> dict:
 #   id=oc-view-find@room_programs,
 #   slice_labels=opc-boom,opc-room-api,
 #   kind=ast,
-#   comment=Read every program's recorded metadata, card, and star mark strictly from Room (Room.programs, Room.card, Room.marks), failing visibly on Room error.,
+#   comment=Read every program's recorded metadata, canonical ProgramCards.load card, and star mark strictly from Room (Room.programs, ProgramCards.load, Room.marks), failing visibly on Room error.,
 # ]
 def room_programs(*, room: Any = None) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
-    """Return (programs_by_core, cards_by_core, starred_cores) strictly from Room."""
+    """Return (programs_by_core, cards_by_core, starred_cores) strictly from Room and ProgramCards."""
     from engine.room import Room
+    from program_cards import ProgramCards
 
     owned = room is None
     active_room = Room.open() if owned else room
+    cards_owner = ProgramCards()
     try:
         programs: dict[str, dict[str, Any]] = {}
         cards: dict[str, dict[str, Any]] = {}
@@ -256,12 +252,9 @@ def room_programs(*, room: Any = None) -> tuple[dict[str, dict[str, Any]], dict[
                     continue
                 core = m.group(1).upper()
                 programs[core] = row
-                c_ans = active_room.card(handle)
-                if _room_error_code(c_ans) not in ("not_found", "invalid_argument"):
-                    _require_room_ok(c_ans, f"Room.card({handle})")
-                    cdata = c_ans.get("data")
-                    if isinstance(cdata, dict):
-                        cards[core] = cdata
+                card = cards_owner.load(handle, room=active_room)
+                if card is not None:
+                    cards[core] = card
             if not page.get("has_more"):
                 break
             nxt = page.get("next_cursor")
@@ -525,7 +518,7 @@ def _where(history, live, prog_row) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Build the find index strictly from Room.programs, Room.card, Room.marks, live Room classifications, and History (labelled historical), with zero title/tag heuristics.,
+#   comment=Build the find index strictly from Room.programs, ProgramCards.load cards (open Owed only), Room.marks, live Room classifications, and History (labelled historical), with zero title/tag heuristics.,
 # ]
 def program_index(
     history,
@@ -536,7 +529,9 @@ def program_index(
     starred: set[str] | None = None,
     since_ms=None,
 ) -> list[dict]:
-    """Merge Room programs, Room cards, live Room classifications, and History (historical)."""
+    """Merge Room programs, ProgramCards.load cards (open Owed only), live Room classifications, and History (historical)."""
+    from oc_view_now import open_owed
+
     room_progs = room_progs or {}
     starred = starred or set()
     entries = []
@@ -574,7 +569,7 @@ def program_index(
         else:
             display = "finished"
             reason = ""
-        owed = list(((c.get("owed") or {}).get("items")) or [])
+        owed = open_owed(c)
         kind = p.get("kind") or (l or {}).get("kind") or "not recorded"
         entries.append({
             "core": core,
@@ -628,7 +623,9 @@ def index_line(entry) -> str:
     if entry.get("result"):
         line += " ‖ Result: " + crop(entry["result"], CROP["result"])
     if entry.get("owed"):
-        line += " ‖ Owed: " + crop(_owed_line(entry["owed"][0]), CROP["owed"]) + (
+        from program_cards import owed_line
+
+        line += " ‖ Owed: " + crop(owed_line(entry["owed"][0]), CROP["owed"]) + (
             f" (+{len(entry['owed']) - 1})" if len(entry["owed"]) > 1 else ""
         )
     return line
