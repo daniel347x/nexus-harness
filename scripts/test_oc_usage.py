@@ -854,3 +854,245 @@ def test_neon_single_account_usage_resolves_enrolled_identity_and_refuses_signed
     assert "not enrolled" in unlisted["error"]
 
 
+def test_neon_single_account_usage_absent_registry_refuses_without_host_call(tmp_path):
+    import oc_usage_neon as neon
+
+    alice_id = neon.identity_hash("alice@example.com")
+    absent = tmp_path / "absent-subscriptions.json"
+    login_calls = []
+    res = oc_usage._neon_single_account_usage(
+        "personal",
+        now=NOW,
+        registry_path=absent,
+        run=lambda: pytest.fail("absent registry must not call host quota_read for a named Neon account"),
+        login_account=lambda: login_calls.append(True) or {"identity": alice_id, "status": "known", "reason": None},
+    )
+    assert login_calls == []
+    assert res["ok"] is False and res["status"] == "not_known"
+    assert res["windows"] == []
+    assert res["account"]["label"] == "personal"
+    assert res["account"]["identity"] is None
+    assert res["account"]["active"] is False
+    assert "not enrolled" in res["error"]
+    assert res["provider_data"]["signed_in"] is None
+    assert "attribution" not in res["provider_data"]
+
+    # Retired 'host' pseudo-account still refuses cleanly without calling host.
+    retired = oc_usage._neon_single_account_usage(
+        "host",
+        now=NOW,
+        registry_path=absent,
+        run=lambda: pytest.fail("retired host account must not call host quota_read"),
+        login_account=lambda: pytest.fail("retired host account must not probe login"),
+    )
+    assert retired["ok"] is False and retired["status"] == "not_known" and retired["windows"] == []
+
+    # Unlabelled default / --provider neon route still reads live when subscriptions.json is absent.
+    host_calls = []
+    live_payload = {
+        "command": {
+            "data": {
+                "plan_tier": "Ultra",
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "remaining_fraction": 0.90, "reset_time": "2026-12-16T05:00:00Z"},
+                        {"window": "weekly", "remaining_fraction": 0.70, "reset_time": "2026-12-22T00:00:00Z"},
+                    ],
+                }],
+            }
+        }
+    }
+    rows = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=absent,
+        run=lambda: host_calls.append(True) or live_payload,
+        login_account=lambda: {"identity": alice_id, "status": "known", "reason": None},
+    )
+    assert len(host_calls) == 1 and len(rows) == 1
+    assert rows[0]["label"] is None and rows[0]["selected"] is True and rows[0]["status"] == "ok"
+    primary = oc_usage._primary_neon_reading(rows, now=NOW)
+    assert primary is rows[0]["reading"] and primary["ok"] is True and primary["account"]["identity"] == alice_id
+
+
+def test_primary_neon_reading_refuses_positional_fallback_and_preserves_selected_or_sole_unlabelled(tmp_path):
+    import oc_usage_neon as neon
+
+    alice_id = neon.identity_hash("alice@example.com")
+    carol_id = neon.identity_hash("carol@example.com")
+    subs = tmp_path / "subscriptions.json"
+    subs.write_text(json.dumps({
+        "schemaVersion": 1,
+        "accounts": [
+            {"provider": "neon", "label": "personal", "credentials": [{"kind": "local", "id": "alice@example.com"}]},
+            {"provider": "neon", "label": "third", "credentials": [{"kind": "local", "id": "carol@example.com"}]},
+        ],
+    }), encoding="utf-8")
+
+    live_payload = {
+        "command": {
+            "data": {
+                "plan_tier": "Ultra",
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "remaining_fraction": 0.80, "reset_time": "2026-12-16T05:00:00Z"},
+                        {"window": "weekly", "remaining_fraction": 0.55, "reset_time": "2026-12-22T00:00:00Z"},
+                    ],
+                }],
+            }
+        }
+    }
+
+    # Case 1: Active login changes mid-read on `third`, leaving `personal` signed-out (selected=False)
+    # and `third` discarded (selected=None). Primary MUST NOT promote `rows[0]` (`personal`).
+    login_seq = iter([
+        {"identity": carol_id, "status": "known", "reason": None},  # personal check -> signed out
+        {"identity": carol_id, "status": "known", "reason": None},  # third before quota_read
+        {"identity": alice_id, "status": "known", "reason": None},  # third after quota_read -> changed!
+        {"identity": alice_id, "status": "known", "reason": None},  # post-loop check -> already enrolled
+    ])
+    mid_rows = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=subs,
+        run=lambda: live_payload,
+        login_account=lambda: next(login_seq),
+    )
+    assert [r["label"] for r in mid_rows] == ["personal", "third"]
+    assert [r["selected"] for r in mid_rows] == [False, None]
+    mid_primary = oc_usage._primary_neon_reading(mid_rows, now=NOW)
+    assert mid_primary["ok"] is False and mid_primary["status"] == "not_known"
+    assert mid_primary["id"] == "neon:not recorded"
+    assert mid_primary["account"]["label"] is None
+    assert mid_primary["account"]["identity"] is None
+    assert mid_primary["account"]["active"] is None
+    assert mid_primary["windows"] == []
+    assert mid_primary["provider_data"]["signed_in"] is None
+    assert "no active Neon reading established" in mid_primary["error"]
+    assert "changed during quota_read" in mid_primary["error"]
+
+    # Case 2: Active Neon login is unknown (all rows selected=None); primary MUST NOT promote `rows[0]`.
+    unknown_rows = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=subs,
+        run=lambda: pytest.fail("unknown active login must not call host quota_read"),
+        login_account=lambda: {"identity": None, "status": "not known", "reason": "login_file_missing"},
+    )
+    assert [r["selected"] for r in unknown_rows] == [None, None]
+    unknown_primary = oc_usage._primary_neon_reading(unknown_rows, now=NOW)
+    assert unknown_primary["ok"] is False and unknown_primary["status"] == "not_known"
+    assert unknown_primary["account"]["label"] is None
+    assert unknown_primary["account"]["identity"] is None
+    assert unknown_primary["account"]["active"] is None
+    assert unknown_primary["windows"] == []
+    assert "no active Neon reading established" in unknown_primary["error"]
+    assert "login_file_missing" in unknown_primary["error"]
+
+    # Case 3: Single enrolled signed-out row (label != None) and truthy non-bool selected MUST NOT be promoted.
+    single_enrolled = oc_usage._primary_neon_reading([mid_rows[0]], now=NOW)
+    assert single_enrolled["ok"] is False and single_enrolled["status"] == "not_known"
+    assert single_enrolled["account"]["label"] is None and single_enrolled["account"]["active"] is None
+    assert single_enrolled["windows"] == []
+
+    truthy_non_bool = oc_usage._primary_neon_reading(
+        [{**mid_rows[0], "selected": 1}],
+        now=NOW,
+    )
+    assert truthy_non_bool["ok"] is False and truthy_non_bool["account"]["label"] is None
+
+    empty_primary = oc_usage._primary_neon_reading([], now=NOW)
+    assert empty_primary["ok"] is False and empty_primary["status"] == "not_known"
+    assert empty_primary["account"]["label"] is None and empty_primary["windows"] == []
+    assert "no active Neon reading established" in empty_primary["error"]
+
+    # Positive case 1: Selected active row (including non-ok active row such as validation_required) is returned.
+    active_ok_rows = oc_usage.neon_accounts_usage(
+        now=NOW,
+        registry_path=subs,
+        run=lambda: live_payload,
+        login_account=lambda: {"identity": carol_id, "status": "known", "reason": None},
+    )
+    assert oc_usage._primary_neon_reading(active_ok_rows, now=NOW) is active_ok_rows[1]["reading"]
+
+    val_req_reading = {
+        "ok": False, "status": "validation_required", "provider": "neon", "id": "neon:third",
+        "account": {"label": "third", "identity": carol_id, "active": True},
+        "windows": [], "provider_data": {"validation_required": True, "signed_in": True},
+        "error": "VALIDATION_REQUIRED",
+    }
+    val_rows = [mid_rows[0], {"label": "third", "selected": True, "status": "validation_required", "reading": val_req_reading}]
+    assert oc_usage._primary_neon_reading(val_rows, now=NOW) is val_req_reading
+
+    # Positive case 2: Sole unlabelled live row (len(rows) == 1 and label is None), even when selected is None.
+    sole_unlabelled_reading = {
+        "ok": False, "status": "not_known", "provider": "neon", "id": "neon:not recorded",
+        "account": {"label": None, "identity": None, "active": None},
+        "windows": [], "provider_data": {"signed_in": None},
+        "error": "host offline",
+    }
+    sole_rows = [{"label": None, "selected": None, "status": "not_known", "reading": sole_unlabelled_reading}]
+    assert oc_usage._primary_neon_reading(sole_rows, now=NOW) is sole_unlabelled_reading
+
+
+def test_cli_neon_json_does_not_promote_first_row_when_no_row_selected(monkeypatch, capsys):
+    neon_personal = {
+        "ok": False, "status": "not_known", "provider": "neon", "id": "neon:personal", "observed_at": NOW,
+        "account": {"label": "personal", "identity": "a" * 16, "active": False},
+        "windows": [], "balances": [], "provider_data": {"signed_in": False},
+        "error": "not readable while signed out (active Neon login is third)", "notes": [],
+    }
+    neon_third = {
+        "ok": False, "status": "not_known", "provider": "neon", "id": "neon:third", "observed_at": NOW,
+        "account": {"label": "third", "identity": "c" * 16, "active": None},
+        "windows": [], "balances": [], "provider_data": {"signed_in": None},
+        "error": "active Neon login changed during quota_read; reading discarded", "notes": [],
+    }
+    neon_rows = [
+        {"label": "personal", "selected": False, "status": "not_known", "reading": neon_personal},
+        {"label": "third", "selected": None, "status": "not_known", "reading": neon_third},
+    ]
+
+    monkeypatch.setattr(oc_usage, "neon_accounts_usage", lambda **kw: neon_rows)
+
+    assert oc_usage.main(["--provider", "neon", "--json"]) == 1
+    neon_payload = json.loads(capsys.readouterr().out)
+    assert [r["label"] for r in neon_payload["neon_accounts"]] == ["personal", "third"]
+    assert neon_payload["neon"]["ok"] is False and neon_payload["neon"]["status"] == "not_known"
+    assert neon_payload["neon"]["account"]["label"] is None
+    assert neon_payload["neon"]["account"]["identity"] is None
+    assert neon_payload["neon"]["account"]["active"] is None
+    assert neon_payload["neon"]["windows"] == []
+    assert "changed during quota_read" in neon_payload["neon"]["error"]
+
+    monkeypatch.setattr(oc_usage, "claude_accounts_usage", lambda **kw: [{
+        "label": "work", "selected": True, "status": "ok",
+        "reading": {
+            "ok": True, "status": "ok", "plan": "max_20x", "observed_at": NOW, "age_seconds": 0,
+            "account": {"label": "work", "identity": "a" * 64, "scope": "a/b", "active": True},
+            "windows": [{"label": "weekly", "kind": "weekly_all", "percent": 25, "resets_at": NOW + 3600}],
+            "opus_separate": False, "extra_usage": {"is_enabled": False}, "notes": [],
+        },
+    }])
+    monkeypatch.setattr(oc_usage, "chatgpt_accounts_usage", lambda **kw: [{
+        "label": "work", "selected": True, "status": "ok",
+        "reading": {
+            "ok": True, "status": "ok", "plan": "promax", "observed_at": NOW, "age_seconds": 0,
+            "account": {"label": "work", "opencode_credential_id": "cred_w", "active": True},
+            "windows": [{"label": "weekly", "kind": "weekly", "scope": "account", "seconds": 604800, "percent": 10.0, "resets_at": NOW + 43200}],
+            "models": {}, "limit_reached": False, "source": oc_usage.CHATGPT_SOURCE, "stale": False, "error": None, "notes": [],
+        },
+    }])
+    monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda providers=None: {})
+
+    assert oc_usage.main(["--json"]) == 0
+    full_payload = json.loads(capsys.readouterr().out)
+    assert [r["label"] for r in full_payload["neon_accounts"]] == ["personal", "third"]
+    assert full_payload["providers"]["neon"]["ok"] is False
+    assert full_payload["providers"]["neon"]["status"] == "not_known"
+    assert full_payload["providers"]["neon"]["account"]["label"] is None
+    assert full_payload["providers"]["neon"]["account"]["identity"] is None
+    assert full_payload["providers"]["neon"]["account"]["active"] is None
+    assert full_payload["providers"]["neon"]["windows"] == []
+
+
+

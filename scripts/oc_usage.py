@@ -1122,7 +1122,7 @@ def _neon_single_account_usage(
     run: Callable[..., Any] | None = None,
     login_account: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Read one explicitly named Neon account, resolving its enrolled identity from subscriptions.json."""
+    """Read one explicitly named Neon account from subscriptions.json; unenrolled names return not_known with zero host calls."""
     current = time.time() if now is None else float(now)
     if label == "host":
         return oc_usage_neon.neon_usage(account="host", now=current, host=host, run=run, login_account=login_account)
@@ -1131,8 +1131,6 @@ def _neon_single_account_usage(
         a for a in registry.accounts
         if a.provider == "neon" and a.label not in ("host", "unattributed")
     ]
-    if registry.source == "no_registry":
-        return oc_usage_neon.neon_usage(account=label, now=current, host=host, run=run, login_account=login_account)
     target = next((a for a in enrolled if a.label == label), None)
     if target is None:
         stamp = oc_usage_api._account(
@@ -1184,16 +1182,36 @@ def _neon_single_account_usage(
 
 
 def _primary_neon_reading(rows: list[dict[str, Any]], *, now: float) -> dict[str, Any]:
-    """Select the active Neon reading from enrolled rows, else the first row or honest not_known."""
-    active_row = next((r["reading"] for r in rows if r.get("selected") is True and isinstance(r.get("reading"), dict)), None)
+    """Select the active Neon reading (selected is True) or sole unlabelled live row, else unlabelled not_known."""
+    active_row = next(
+        (r["reading"] for r in rows if r.get("selected") is True and isinstance(r.get("reading"), dict)),
+        None,
+    )
     if active_row is not None:
         return active_row
-    if rows and isinstance(rows[0].get("reading"), dict):
+    if len(rows) == 1 and rows[0].get("label") is None and isinstance(rows[0].get("reading"), dict):
         return rows[0]["reading"]
+    row_errors = list(dict.fromkeys(
+        err.strip()
+        for r in rows
+        if isinstance(r.get("reading"), Mapping)
+        and isinstance((err := r["reading"].get("error")), str)
+        and err.strip()
+    ))
+    error = (
+        f"no active Neon reading established: {'; '.join(row_errors)}"
+        if row_errors
+        else "no active Neon reading established"
+    )
     reading = oc_usage_api._base_reading(
         oc_usage_api.PROVIDERS["neon"],
-        oc_usage_api._account(label=None, identity=None, active=None, binding="No enrolled Neon accounts"),
-        "no Neon account reading available",
+        oc_usage_api._account(
+            label=None,
+            identity=None,
+            active=None,
+            binding="No active Neon account reading established",
+        ),
+        error,
         status="not_known",
         observed_at=now,
     )
