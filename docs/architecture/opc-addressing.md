@@ -2,11 +2,11 @@
 
 **Beacon tags:** `opc-addressing`, `opc-mail`, `opc-marks`, `opc-room-api`, `opc-engage`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [return loop](opc-return-loop.md) (`opc-mail`), [Desk](opc-desk.md) (`opc-desk-delivery`), [Boom](opc-boom.md) (`opc-boom`), [tripwire](opc-tripwire.md) (`opc-tripwire`).
-**Status:** §§1–3 replaced whole against merged `2a578068a` source (`scripts/engine/msg/vocab.py`, `scripts/engine/room.py`, `scripts/engine/identity.py`, `scripts/engine/state/{schema,sessions}.py` v6, `scripts/engine/mark/{addresses,store}.py`, `scripts/mark_files.py`, `scripts/manager_session_ids.py`, `scripts/claude_headless/{host,antigravity}.py`, `config/field_ownership.toml`; `C0`, `K1`, `O1`, `O4`, `H4 C2b`, and `H6` applied). §4 (`opc-engage` Before ground truth) added against `26f417e9f` (`scripts/oc_engage.py`, `scripts/engine/room.py`, `scripts/oc_view_cache.py`; `38d5b2e59` next-pause delivery and `eb3bf2071` move wording applied; depicts live `Room.active_answer_for` `not_found` crash as current Before behavior).
+**Status:** §§1–3 replaced whole against merged `2a578068a` source (`scripts/engine/msg/vocab.py`, `scripts/engine/room.py`, `scripts/engine/identity.py`, `scripts/engine/state/{schema,sessions}.py` v10 (`sessions` 51 cols incl. step-10 `app_act`, `Room.session` 50 non-secret cols), `scripts/engine/mark/{addresses,store}.py`, `scripts/mark_files.py`, `scripts/manager_session_ids.py`, `scripts/claude_headless/{host,antigravity}.py`, `config/field_ownership.toml`; `C0`, `K1`, `O1`, `O4`, `H4 C2b`, and `H6` applied). §4 (`opc-engage` Before ground truth) added against `26f417e9f` (`scripts/oc_engage.py`, `scripts/engine/room.py`, `scripts/oc_view_cache.py`; `38d5b2e59` next-pause delivery and `eb3bf2071` move wording applied; depicts live `Room.active_answer_for` `not_found` crash as current Before behavior).
 
 Every address, caller identity, seat lookup, and liveness check routes through one strict syntax layer and one read path (`Room` over `engine.sqlite3`, `135` public methods). No module derives an engine from a session-id prefix (`cc-`, `agy-`, `ses_`), redirects a landed socket or retired Conductor, walks a process tree to guess the caller, or probes a shadow table.
 
-## 1. Closed message recipient grammar and `Room` lookup doors (`state` v6 · `K1`)
+## 1. Closed message recipient grammar and `Room` lookup doors (`state` v10 · `K1`)
 
 ```mermaid
 flowchart LR
@@ -21,14 +21,14 @@ flowchart LR
     subgraph ROOM["One Read Path · scripts/engine/room.py (I-4 · 135 public methods)"]
         R_SEAT["Room.seat(seat) & Room.seat_latest_number(seat)<br/>UNIQUE sessions(seat) WHERE holds_seat = 1<br/>-> held | no_holder"]
         R_SNUM["Room.seat_by_number(seat, n)<br/>indexed by sessions(seat, seat_number)<br/>(for --manager NNN / NNN-x)"]
-        R_SID["Room.session(S)<br/>exact PK sessions(id) ONLY<br/>projects 49 non-secret columns (excludes binding_sha256),<br/>owes_work, live display & §3.3 shows"]
+        R_SID["Room.session(S)<br/>exact PK sessions(id) ONLY<br/>projects 50 non-secret columns (incl. app_act; excludes binding_sha256),<br/>owes_work, live display & §3.3 shows"]
         R_PREF["Room.session_by_prefix(prefix)<br/>PK range seek<br/>ambiguous_prefix on > 1"]
         R_OPEN["Room.open_sessions(...)<br/>filters by engine, role, parent (v6 idx_sessions_parent_id),<br/>socket, program, prompt_source"]
         R_CHAIN["Room.session_chain(ids) (I-15)<br/>OpenCode parentID chain -> first rowed<br/>{id, role, program, parent, socket} | no_row"]
     end
 
-    subgraph STORE["engine.sqlite3 · state module (schema v6)"]
-        SESS[("sessions table (50 cols)<br/>id · engine · seat · seat_number · holds_seat<br/>program · socket · parent · pool · pool_read<br/>pid · pid_start · boot_id · generation")]
+    subgraph STORE["engine.sqlite3 · state module (schema v10)"]
+        SESS[("sessions table (51 cols incl. app_act)<br/>id · engine · seat · seat_number · holds_seat<br/>program · socket · parent · pool · pool_read<br/>pid · pid_start · boot_id · generation")]
     end
 
     R_STAND --> PARSE
