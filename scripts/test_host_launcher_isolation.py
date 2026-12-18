@@ -95,7 +95,7 @@ def _stop(pid):
         _wait_gone(pid, 10.0)
 
 
-def test_a_detached_host_started_from_a_polluted_shell_binds_no_session_and_survives_its_census(tmp_path):
+def test_a_detached_host_started_from_a_polluted_shell_binds_no_session_and_survives_its_census(tmp_path, monkeypatch):
     """The built service environment drops every runtime name, and the kept binding census finds no such process.
 
     ``claude_host.py start`` spawns ``serve`` with ``service_env.service_environment('claude-host')``, which carries
@@ -104,6 +104,8 @@ def test_a_detached_host_started_from_a_polluted_shell_binds_no_session_and_surv
     production seam (``extra=``, what a start site writes) for a private, schema-complete engine store, then runs the
     same detached ``serve`` the driver would, from an equally polluted shell.
     """
+    monkeypatch.setattr(service_env, '_read_manager_env',
+                        lambda: {'HOME': '/home/someone', 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
     root = tmp_path / 'state'
     root.mkdir(mode=0o700)
     sock = tmp_path / 'host.sock'

@@ -198,8 +198,14 @@ def test_items_and_unread_are_sorted_and_deduplicated(monkeypatch):
 
 # ------------------------------------------------------------------------------------ the service that reads clean
 
-def test_a_service_started_on_the_built_environment_has_no_item(monkeypatch):
+def test_a_service_started_on_the_built_environment_has_no_item(tmp_path, monkeypatch):
     """The scratch process is a real one: its /proc entry is read exactly as a live service's would be."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'systemctl'
+    stub.write_text("#!/bin/sh\nprintf 'HOME=/home/someone\\nPATH=/usr/bin:/bin\\nLANG=C.UTF-8\\n'\n", encoding='utf-8')
+    stub.chmod(0o755)
+    monkeypatch.setenv('PATH', str(bin_dir) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'))
     service = 'payload-proxy'
     built = service_env.service_environment(service, starter=dict(os.environ))
     process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env=built.env)

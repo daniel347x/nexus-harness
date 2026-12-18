@@ -9,6 +9,10 @@ the files and tests in EXCLUSIVE carry the `exclusive` marker, so they run alone
 
 No test may open the live engine store either: every test's store is its own (OC_ENGINE_DIR, below), and a SQLite
 connection to the account's live engine.sqlite3, by any path, URI or OC_ENGINE_DIR, is refused and fails its test.
+
+No test or child script may reach real sudo or systemctl via PATH either: every test starts with a session-private
+directory of unconditional exit-126 refusing sudo and systemctl shims prepended to PATH (a test that needs controlled
+invocations prepends its own stub directory).
 """
 import contextlib
 from importlib.abc import MetaPathFinder
@@ -334,6 +338,40 @@ def _no_live_claude_host(_no_claude_host_socket, monkeypatch):
         lambda mod: monkeypatch.setattr(mod, "SOCKET_PATH", private_socket),
     ):
         yield
+
+
+@pytest.fixture(scope="session")
+def _no_live_sudo_or_systemctl_bin(tmp_path_factory) -> Path:
+    bin_dir = tmp_path_factory.mktemp("no-live-sudo-systemctl")
+    for tool in ("sudo", "systemctl"):
+        shim = bin_dir / tool
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'printf \'live_{tool}_refused_in_test: refusing real {tool} %s; '
+            f'stub {tool} on PATH or inject a runner\\n\' "$*" >&2\n'
+            "exit 126\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+    return bin_dir
+
+
+# @beacon[
+#   id=oc-conftest@_no_live_sudo_or_systemctl,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse sudo/systemctl PATH guard: prepends a session-private directory of unconditional exit-126 refusing sudo and systemctl shims to PATH so unstubbed Python or child-shell invocations fail closed instead of reaching live host sudo or systemd; tests that prepend their own stub directory on PATH override it locally.,
+# ]
+@pytest.fixture(autouse=True)
+def _no_live_sudo_or_systemctl(_no_live_sudo_or_systemctl_bin, monkeypatch):
+    """No test or child script may reach real sudo or systemctl via PATH without providing its own stub."""
+    current = os.environ.get("PATH", "")
+    guarded = (
+        f"{_no_live_sudo_or_systemctl_bin}{os.pathsep}{current}"
+        if current
+        else str(_no_live_sudo_or_systemctl_bin)
+    )
+    monkeypatch.setenv("PATH", guarded)
 
 
 def _clear_caller_session_env(monkeypatch):

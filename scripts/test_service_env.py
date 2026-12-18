@@ -61,7 +61,7 @@ def stage_host_launcher(scripts: Path):
 
 @pytest.fixture
 def manager(monkeypatch):
-    """A controlled user manager; a real one is proved separately."""
+    """A controlled user manager; the real _read_manager_env subprocess boundary is proved separately against a local fake systemctl."""
     monkeypatch.setattr(service_env, '_read_manager_env', lambda: dict(MANAGER))
     monkeypatch.setattr(service_env, '_is_wsl', lambda: False)
     return dict(MANAGER)
@@ -123,10 +123,20 @@ def test_an_unreadable_manager_is_the_named_fallback_and_never_a_refusal(monkeyp
         build('payload-proxy', starter={**PLANTED, **MANAGER})
 
 
-def test_the_real_manager_is_read_once_and_its_names_are_taken_less_runtime_ones():
+def test_manager_env_is_read_once_via_systemctl_subprocess_and_drops_runtime_names(tmp_path, monkeypatch):
+    """Real service_env._read_manager_env and service_environment execute once against a local fake systemctl stub."""
+    bin_dir = _fake_systemctl(tmp_path)
+    calls = tmp_path / 'systemctl.calls'
+    monkeypatch.setenv('PATH', str(bin_dir) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'))
+    monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+    monkeypatch.setenv('SYSTEMCTL_CALLS', str(calls))
     built = service_env.service_environment('claude-host', starter={})
+    assert calls.read_text(encoding='utf-8').splitlines() == [f'--user show-environment|/run/user/{os.getuid()}']
     assert built.record['fallback'] is False
     assert 'HOME' in built.env and 'PATH' in built.env
+    assert built.env['TERM'] == 'manager-term'
+    assert built.env['MANAGER_EQ'] == 'a=b'
+    assert 'CLAUDE_CODE_SESSION_ID' not in built.env
     assert not [name for name in built.env if native_surface.env_runtime(name) is not None]
 
 
@@ -219,10 +229,21 @@ def _probe():
 def _fake_systemctl(tmp_path: Path) -> Path:
     """A controlled user manager on a fixture PATH: the one way a subprocess build is given fixed names."""
     bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir(parents=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
     stub = bin_dir / 'systemctl'
-    stub.write_text('#!/bin/sh\nprintf \'HOME=/home/someone\\nPATH=/usr/bin:/bin\\nLANG=C.UTF-8\\n'
-                    'TERM=manager-term\\nCLAUDE_CODE_SESSION_ID=manager-session\\n\'\n', encoding='utf-8')
+    stub.write_text(
+        '#!/bin/sh\n'
+        'if [ "$#" -ne 2 ] || [ "$1" != "--user" ] || [ "$2" != "show-environment" ]; then\n'
+        '  printf \'unexpected systemctl invocation in test_service_env: %s\\n\' "$*" >&2\n'
+        '  exit 99\n'
+        'fi\n'
+        'if [ -n "${SYSTEMCTL_CALLS:-}" ]; then\n'
+        '  printf \'%s|%s\\n\' "$*" "${XDG_RUNTIME_DIR:-}" >> "$SYSTEMCTL_CALLS"\n'
+        'fi\n'
+        'printf \'HOME=/home/someone\\nPATH=/usr/bin:/bin\\nLANG=C.UTF-8\\n'
+        'TERM=manager-term\\nMANAGER_EQ=a=b\\nCLAUDE_CODE_SESSION_ID=manager-session\\n\'\n',
+        encoding='utf-8',
+    )
     stub.chmod(0o755)
     return bin_dir
 
@@ -270,8 +291,10 @@ def _snapshot(tmp_path: Path, inventory_text: str) -> Path:
 
 def test_check_exits_zero_and_prints_the_summary(tmp_path):
     scripts = _snapshot(tmp_path, (REPO / 'config' / 'native_surface.toml').read_text(encoding='utf-8'))
+    bin_dir = _fake_systemctl(tmp_path)
+    env = {**os.environ, 'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin')}
     out = subprocess.run([sys.executable, str(scripts / 'service_env.py'), '--check', '--service', 'claude-host'],
-                         capture_output=True, text=True, timeout=120)
+                         env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip().startswith('service=claude-host inventory=')
 
@@ -389,30 +412,34 @@ def _stage_private_host_manager(root: Path) -> dict[str, str]:
     return env
 
 
-def test_serve_reexecutes_once_into_the_built_environment():
-    built = build('claude-host')
-    python = shutil.which('python3', path=built.env['PATH'])
-    assert python, 'the built PATH must resolve python3'
+def test_serve_reexecutes_once_into_the_built_environment(monkeypatch):
     root = _scratch('serve')
     socket = root / 'host.sock'
     starter_env = _stage_private_host_manager(root)
-    process = subprocess.Popen([sys.executable, str(HERE / 'claude_host.py'), '--socket-path', str(socket),
-                                '--state-root', str(root / 'state'), 'serve'],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               env=starter_env, start_new_session=True)
+    monkeypatch.setenv('PATH', starter_env['PATH'])
+    process = None
     pid = None
     try:
+        built = build('claude-host')
+        python = shutil.which('python3', path=built.env['PATH'])
+        assert python, 'the built PATH must resolve python3'
+        process = subprocess.Popen([sys.executable, str(HERE / 'claude_host.py'), '--socket-path', str(socket),
+                                    '--state-root', str(root / 'state'), 'serve'],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=starter_env, start_new_session=True)
         pid = _host_health(socket)['host_pid']
         _assert_served_clean(pid, Path(python), root)
     finally:
-        _kill_group(process, pid)
+        if process is not None:
+            _kill_group(process, pid)
         shutil.rmtree(root, ignore_errors=True)
 
 
-def test_start_passes_the_built_environment_and_writes_the_names_only_summary():
+def test_start_passes_the_built_environment_and_writes_the_names_only_summary(monkeypatch):
     root = _scratch('start')
     socket = root / 'host.sock'
     starter_env = _stage_private_host_manager(root)
+    monkeypatch.setenv('PATH', starter_env['PATH'])
     launched = subprocess.run([sys.executable, str(HERE / 'claude_host.py'), '--socket-path', str(socket),
                                '--state-root', str(root / 'state'), 'start'],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,
