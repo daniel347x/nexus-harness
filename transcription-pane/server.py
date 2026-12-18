@@ -65,6 +65,7 @@ import dictation
 from engine.app import pairings
 from engine.identity import IdentityRefused
 from engine.mark import MarkMigrationPendingError
+from engine.msg.vocab import InvalidEnvelope, InvalidRecipient, STANDING_SEATS, parse_recipient
 from engine.room import Room
 from engine.state import StateRefused, close_write_modules, reopen_write_modules
 from engine.state import sessions, programs
@@ -2663,15 +2664,24 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._send_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-mail,
     #   kind=ast,
-    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): validates role:primary, role:inbox, role:desk, or session:<sid>, strips session: only for Room.session lookup and gone Claude/Neon oc_seat.resume_session, then currently passes unstripped target to Mail.send (where vocab.parse_recipient rejects session:<sid> colons with InvalidRecipient -> 503 via _route) and does not refuse close_requested_at != None with 409 target_closed.,
+    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): accepts role:primary, role:inbox, role:desk, or session:<sid>; validates stripped bare <sid> through engine.msg.vocab.parse_recipient before Room.session lookup (400 invalid_target), refuses already-closed exact sessions with 409 target_closed before resume or insert, preserves gone Claude/Neon oc_seat.resume_session before Mail insertion, translates session:<sid> to canonical bare <sid> for Mail.send, and normalizes explicit null delivery to steer.,
     # ]
     def _send_route(self, query):
         args = self._json_args(query)
         target, key = args.get("target"), args.get("messageUuid")
         if not isinstance(target, str) or not target:
             raise ReaderError(400, "missing_target", "explicit target required")
-        if target not in ("role:primary", "role:inbox", "role:desk") and not (
-                target.startswith("session:") and target.removeprefix("session:")):
+        if target in ("role:primary", "role:inbox", "role:desk"):
+            mail_to = target
+        elif target.startswith("session:"):
+            sid = target.removeprefix("session:")
+            if not sid or ":" in sid or sid in STANDING_SEATS:
+                raise ReaderError(400, "invalid_target", "target must name a standing role or exact session")
+            try:
+                mail_to = parse_recipient(sid)
+            except InvalidRecipient as error:
+                raise ReaderError(400, "invalid_target", str(error)) from error
+        else:
             raise ReaderError(400, "invalid_target", "target must name a standing role or exact session")
         if not isinstance(key, str) or not key:
             raise ReaderError(400, "missing_message_uuid", "messageUuid required")
@@ -2680,29 +2690,31 @@ class Handler(BaseHTTPRequestHandler):
             raise ReaderError(400, "schema", "submitted must be a string")
         door = self._request_door()
         if target.startswith("session:"):
-            sid = target.removeprefix("session:")
             with request_room(self) as room:
-                row = room_value(room.session(sid))
-            if row["close_requested_at"] is None and row["process"] == "gone" and row["engine"] in ("claude", "antigravity"):
+                row = room_value(room.session(mail_to))
+            if row["close_requested_at"] is not None:
+                raise ReaderError(409, "target_closed", f"session {mail_to} is closed")
+            if row["process"] == "gone" and row["engine"] in ("claude", "antigravity"):
                 import oc_backend
                 import oc_seat
                 resumer = getattr(self.server, "resume_session", None) or oc_seat.resume_session
                 with request_store(self) as resume_store:
                     resume_room = getattr(self.server, "room", None) or Room.over(resume_store)
                     try:
-                        resumer(sid, expect_generation=row["generation"], live_replacement=False,
+                        resumer(mail_to, expect_generation=row["generation"], live_replacement=False,
                                 attested_actor=True, door=door, store=resume_store, room=resume_room,
                                 host=getattr(self.server, "host", None),
                                 env=getattr(self.server, "attestation_env", None))
                     except oc_backend.SeatError as error:
                         raise _seat_error_to_reader(error) from error
         from engine.msg.store import Mail
+        delivery = "steer" if args.get("delivery") is None else args.get("delivery")
         with request_store(self) as store:
             original = args.get("original") if pairings.is_dan_door(door) else None
             segments = args.get("reply_segments") if pairings.is_dan_door(door) else None
             owner = getattr(self.server, "mail", None) or Mail(store)
-            row, created = owner.send(kind="steer", to=target, key=key, body=submitted,
-                delivery=args.get("delivery", "steer"), door=door, attested_actor=True, act="mail",
+            row, created = owner.send(kind="steer", to=mail_to, key=key, body=submitted,
+                delivery=delivery, door=door, attested_actor=True, act="mail",
                 original_text=original,
                 reply_segments_json=json.dumps(segments, ensure_ascii=False) if segments is not None else None,
                 author_kind="dan_app" if pairings.is_dan_door(door) else "author_not_recorded")
@@ -3718,7 +3730,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and maps ReaderError, ToolError, StateRefused, StaleBuildError, and record errors by name; uncaught exceptions including Mail InvalidRecipient and InvalidEnvelope currently fall through to HTTP 503 request_failed.,
+    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and maps ReaderError, ToolError, InvalidRecipient (400 invalid_target), InvalidEnvelope (400 invalid_argument), StateRefused, StaleBuildError, and record errors by name before falling through to HTTP 503 request_failed.,
     # ]
     def _route(self):
         started = time.monotonic()
@@ -3743,6 +3755,12 @@ class Handler(BaseHTTPRequestHandler):
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False,
                 "status": getattr(error, "status", "request"), "error": str(error)})
+        except InvalidRecipient as error:
+            return self._json(400, {"schemaVersion": 1, "ok": False,
+                "status": "invalid_target", "error": str(error)})
+        except InvalidEnvelope as error:
+            return self._json(400, {"schemaVersion": 1, "ok": False,
+                "status": "invalid_argument", "error": str(error)})
         except StateRefused as error:
             return self._json(_state_refused_status(error.code),
                               {"schemaVersion": 1, "ok": False, "status": error.code, "error": str(error)})
