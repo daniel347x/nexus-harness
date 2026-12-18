@@ -599,7 +599,7 @@ def prune(folder: Path, today: date) -> list[str]:
 #   id=oc-wfsize@relay_artifact_lines,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Call the relay's read-only artifact report once with no shell timeout (bounded only by oc-wfsize.service TimeoutStartSec=3600) and name each reported root problem with its program and available size.,
+#   comment=CURRENT BROKEN SEAM: shells out to 'oc.sh relay artifacts --json' (no shell timeout; bounded by oc-wfsize.service TimeoutStartSec=3600) expecting removed oc_relay.retained_artifacts {'roots', 'errors'} (problem/root/bytes). Because current oc_relay.artifacts returns {'roots': [...]} without 'errors', every call catches KeyError: 'errors' and returns a failure line that triggers a role:inbox notice.,
 # ]
 def relay_artifact_lines() -> list[str]:
     """Consume oc_relay.retained_artifacts' roots/errors JSON without duplicating its inventory."""
@@ -673,7 +673,7 @@ def _record_failure(folder: Path, now: datetime, error: Exception, *, extra_line
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Nightly oc-wfsize.service runner: measures text cache using Room.programs(), compares against one named base, prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends act-2 Mail notice under job:oc-wfsize, and exits non-zero on failure so ExecStopPost= reports it.,
+#   comment=Nightly oc-wfsize.service runner: measures text cache using Room.programs(), compares against one named base, calls relay_artifact_lines() (currently failing with KeyError: 'errors' and storing report['relay_artifacts']), prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends Mail notice to role:inbox under job:oc-wfsize on alerts, non-empty relay_lines, or failure, and exits non-zero on failure so ExecStopPost= reports it.,
 # ]
 def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=None, send_fn=None, env=None) -> int:
     """Publish an auditable nightly comparison, prune 30 nights, and deliver act-2 notices under job:oc-wfsize."""
@@ -743,7 +743,7 @@ def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=N
 #   id=oc-wfsize@status,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Read the stored nightly status.json for oc.sh managers (R8), never the daemon cache: absent file returns 'not measured yet', while an unreadable or malformed status.json raises visibly by name.,
+#   comment=Read the stored nightly status.json for oc.sh managers (oc_managers.read_workflowy_status), never the daemon cache: absent file returns 'not measured yet', entries older than 36 h append an overdue note, and an unreadable or malformed status.json raises visibly by name.,
 # ]
 def status(folder=None, now=None) -> dict[str, Any]:
     folder, now = Path(folder) if folder is not None else state_dir(), now or datetime.now(UTC)
