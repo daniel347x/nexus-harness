@@ -15,7 +15,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
-from typing import Any, NoReturn, Sequence
+from typing import Any, NoReturn
 
 
 COHERENCE_MANIFEST_SCHEMA_VERSION = 1
@@ -97,22 +97,10 @@ def windows_to_wsl(value: str | Path) -> Path:
 #   kind=ast,
 #   comment=Resolves the NEXUS daemon runtime folder strictly from workflowy_endpoint.state_dir (config/workflowy_pointers.toml [nexus] state_dir), failing closed when undeclared; zero oc_view or token-file reads.,
 # ]
-def runtime_path(
-    *,
-    pointers_path: Path | str | None = None,
-    candidates: Sequence[Path | str] | None = None,
-) -> Path | None:
+def runtime_path(*, pointers_path: Path | str | None = None) -> Path:
     """The daemon runtime folder from workflowy_endpoint.state_dir (declared [nexus] state_dir); never reads tokens."""
-    if candidates is None:
-        import workflowy_endpoint
-        return workflowy_endpoint.state_dir(pointers_path)
-    for candidate in candidates:
-        try:
-            if Path(candidate).exists():
-                return Path(candidate).parent
-        except OSError:
-            continue
-    return None
+    import workflowy_endpoint
+    return workflowy_endpoint.state_dir(pointers_path)
 
 
 def snapshot_identity(path: Path | str) -> tuple[Path, int, int, int, int, int]:

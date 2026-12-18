@@ -272,20 +272,42 @@ def test_archive_export_accepts_bom_and_preserves_archive(tmp_path):
 
 def test_path_translation_and_runtime_discovery_never_read_token(tmp_path, monkeypatch):
     adapter = production("nexus_adapter")
+    workflowy_endpoint = production("workflowy_endpoint")
     assert adapter.windows_to_wsl(r"C:\tmp\w7\snapshot.json") == Path("/mnt/c/tmp/w7/snapshot.json")
     assert adapter.windows_to_wsl(tmp_path / "snapshot.json") == tmp_path / "snapshot.json"
     token = tmp_path / "daemon" / "bearer_token"
     token.parent.mkdir()
-    token.write_text("This token must never be read.")
-    original = Path.read_text
+    token.write_text("This token must never be read.", encoding="utf-8")
+    pointers = tmp_path / "workflowy_pointers.toml"
+    pointers.write_text(f"[nexus]\nstate_dir = {json.dumps(str(token.parent))}\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+    orig_read_bytes = Path.read_bytes
 
-    def no_token_read(path, *args, **kwargs):
-        assert path != token, "runtime discovery reads existence, never credentials"
-        return original(path, *args, **kwargs)
+    def no_token_read_text(path, *args, **kwargs):
+        assert path != token, "runtime discovery reads declared pointers, never credentials"
+        return orig_read_text(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", no_token_read)
-    assert adapter.runtime_path(candidates=[tmp_path / "absent", token]) == token.parent
-    assert adapter.runtime_path(candidates=[tmp_path / "absent"]) is None
+    def no_token_read_bytes(path, *args, **kwargs):
+        assert path != token, "runtime discovery reads declared pointers, never credentials"
+        return orig_read_bytes(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", no_token_read_text)
+    monkeypatch.setattr(Path, "read_bytes", no_token_read_bytes)
+
+    assert "candidates" not in inspect.signature(adapter.runtime_path).parameters
+    with pytest.raises(TypeError):
+        adapter.runtime_path(candidates=[tmp_path / "absent", token])
+    assert adapter.runtime_path(pointers_path=pointers) == token.parent
+
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError) as missing_exc:
+        adapter.runtime_path(pointers_path=tmp_path / "absent.toml")
+    assert missing_exc.value.code == "workflowy_pointers_unreadable"
+
+    undeclared = tmp_path / "undeclared.toml"
+    undeclared.write_text("[standing_agents]\n", encoding="utf-8")
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError) as undeclared_exc:
+        adapter.runtime_path(pointers_path=undeclared)
+    assert undeclared_exc.value.code == "workflowy_state_dir_not_declared"
 
 
 def test_pid_liveness_reexports_and_real_witness_zombie_rule(tmp_path, monkeypatch):
