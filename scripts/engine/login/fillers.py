@@ -368,9 +368,9 @@ def _record_f1_session_columns(
 
 # @beacon[
 #   id=engine-login@build_fillers,
-#   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,
+#   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; x1_hook currently gate-validates context_target only, lets args['row'] shadow existing['row'] on Claude resume in _check_claude_gate, and delegates phase='record' to _record_f1_session_columns where row is Claude-only without a mode=='start' guard; X3 one-input claim gate for held subscription-room rows; X4 unconditional initialize account.email + stored_login_organization_uuid check and send hold; X13 exact-spool-offset claude-refusal notice with native rate_limit_info to role:inbox; X15 resolve_not_known hold for held subscription-room rows).,
+#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; Before defects: x1_hook gate-validates context_target only, _check_claude_gate reads sessions directly via tx.execute instead of Room and lets args['row'] shadow existing['row'] on Claude resume, _record_f1_session_columns nests row inside Claude-only without a mode=='start' guard, and X3/X4 _check_held_generation_one_input plus X15 x15_hook read sessions and messages directly via tx.execute instead of Room; X4 initialize checks account.email + stored_login_organization_uuid; X13 emits keyed spool-offset claude-refusal notice to role:inbox).,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including X13 notices keyed by real spool offsets with rate-limit details."""
