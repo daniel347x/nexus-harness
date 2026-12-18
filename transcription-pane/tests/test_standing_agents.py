@@ -116,6 +116,19 @@ def test_a_holder_whose_process_cannot_be_read_is_unknown_never_covering():
     assert reading['status'] == 'unknown' and reading['reason'] == 'its holder process could not be read'
 
 
+def test_opencode_holder_passes_through_live_context_and_last_turn_outcome_without_fabricating_process():
+    lc = {'state': 'measured', 'tokens': 200000, 'window': 500000, 'model': 'xai/grok-4.7'}
+    lto = {'state': 'observed', 'source': 'opencode_idle', 'outcome': 'failed', 'error': {'type': 'provider.invalid-request', 'message': 'wall'}}
+    row = {'ok': True, 'data': {'id': 'ses_1', 'socket': None, 'engine': 'opencode',
+                                'process': 'not known', 'close_requested_at': None,
+                                'live_context': lc, 'last_turn_outcome': lto}}
+    room = FakeRoom(seats={'role:inbox': seat('ses_1')}, sessions={'ses_1': row})
+    reading = owner(room, roles=('inbox',)).status()[1]['agents']['inbox']['status']
+    assert reading['status'] == 'unknown' and reading['reason'] == 'its holder process could not be read'
+    assert reading['live_context'] == lc
+    assert reading['last_turn_outcome'] == lto
+
+
 def test_a_held_seat_whose_holder_row_is_missing_is_named_not_guessed():
     room = FakeRoom(seats={'role:inbox': seat('sess-missing')})
     with pytest.raises(standing_agents.StandingError, match='Room.session'):

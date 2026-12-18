@@ -208,7 +208,7 @@ test("Effect-native plugin reads Room door fields with no output reserve and no 
     [
       "ok", "sessionID", "clock", "engine", "role", "model", "contextTokens", "contextWindow", "contextAt",
       "window", "windowSource", "profile", "threshold", "thresholdSource", "thresholdTokens", "percentUsed",
-      "overThreshold", "remainingTokens", "headroomToThresholdTokens", "missing",
+      "overThreshold", "remainingTokens", "headroomToThresholdTokens", "lastTurnOutcome", "missing",
     ].sort(),
   )
   assert.equal("price_line" in res.metadata.profile, false)

@@ -2415,6 +2415,38 @@ def present(answer: dict, verb: str) -> str:
             and not isinstance(window, bool)
         ):
             lines.append(f"context {used}/{window}")
+        lc = data.get("live_context")
+        if isinstance(lc, dict):
+            if (
+                lc.get("state") == "measured"
+                and isinstance(lc.get("tokens"), int)
+                and not isinstance(lc.get("tokens"), bool)
+                and isinstance(lc.get("window"), int)
+                and not isinstance(lc.get("window"), bool)
+                and lc["window"] > 0
+            ):
+                pct = (lc["tokens"] / lc["window"]) * 100.0
+                basis = f" ({lc['window_basis']})" if lc.get("window_basis") else ""
+                model_part = f" · model {lc['model']}" if lc.get("model") else ""
+                lines.append(f"live_context {lc['tokens']}/{lc['window']} ({pct:.1f}%){basis}{model_part}")
+            else:
+                why = f" ({lc['reason']})" if lc.get("reason") else ""
+                lines.append(f"live_context not known{why}")
+        lto = data.get("last_turn_outcome")
+        if isinstance(lto, dict):
+            if lto.get("state") == "observed":
+                outcome = lto.get("outcome") or "unknown"
+                source = lto.get("source") or "unknown"
+                err_obj = lto.get("error") if isinstance(lto.get("error"), dict) else None
+                err_part = ""
+                if err_obj:
+                    etype = err_obj.get("type") or "error"
+                    emsg = err_obj.get("message") or ""
+                    err_part = f" · {etype}: {emsg}" if emsg else f" · {etype}"
+                lines.append(f"last_turn_outcome {outcome} ({source}){err_part}")
+            else:
+                why = f" ({lto['reason']})" if lto.get("reason") else ""
+                lines.append(f"last_turn_outcome not known{why}")
     elif verb == "sessions" and answer.get("items") is not None:
         for row in answer["items"]:
             proc = "closed" if row.get("close_requested_at") is not None else (row.get("process") or "not known")

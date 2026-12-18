@@ -450,6 +450,32 @@
        ]
       },
       "required": false
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "enum": [
+          "agent-switched",
+          "model-switched",
+          "location-switched",
+          "user",
+          "synthetic",
+          "system",
+          "skill",
+          "shell",
+          "assistant",
+          "compaction",
+          "idle"
+         ]
+        }
+       ]
+      },
+      "required": false,
+      "description": "Filter by message type before pagination. When omitted, all message types are returned. Pass the same type when following cursors."
      }
     ],
     "responses": {
@@ -493,6 +519,38 @@
      },
      "404": {
       "description": "not found"
+     }
+    }
+   }
+  },
+  "/api/model": {
+   "get": {
+    "responses": {
+     "200": {
+      "description": "ok",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "location": {
+           "$ref": "#/components/schemas/Location.PublicRef"
+          },
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Model.Info"
+           }
+          }
+         },
+         "required": [
+          "location",
+          "data"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
      }
     }
    }
@@ -861,11 +919,25 @@
       "type": "array",
       "items": {}
      },
+     "finish": {
+      "type": "string",
+      "enum": [
+       "stop",
+       "length",
+       "tool-calls",
+       "content-filter",
+       "error",
+       "unknown"
+      ]
+     },
      "cost": {
       "$ref": "#/components/schemas/Money.USD"
      },
      "tokens": {
       "$ref": "#/components/schemas/TokenUsage.Info"
+     },
+     "error": {
+      "$ref": "#/components/schemas/Session.StructuredError"
      }
     },
     "required": [
@@ -913,6 +985,9 @@
        "failed",
        "interrupted"
       ]
+     },
+     "error": {
+      "$ref": "#/components/schemas/Session.StructuredError"
      }
     },
     "required": [
@@ -994,6 +1069,89 @@
     },
     "required": [
      "type"
+    ],
+    "additionalProperties": false
+   },
+   "Provider.ID": {
+    "type": "string"
+   },
+   "Model.Info": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "providerID": {
+      "$ref": "#/components/schemas/Provider.ID"
+     },
+     "limit": {
+      "type": "object",
+      "properties": {
+       "context": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+       },
+       "input": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+       },
+       "output": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+       }
+      },
+      "required": [
+       "context",
+       "output"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "required": [
+     "id",
+     "providerID",
+     "limit"
+    ],
+    "additionalProperties": false
+   },
+   "Session.StructuredError": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     },
+     "status": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599
+     },
+     "response": {
+      "type": "object",
+      "properties": {
+       "body": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "body"
+      ],
+      "additionalProperties": false
+     },
+     "retryAfterMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+     }
+    },
+    "required": [
+     "type",
+     "message"
     ],
     "additionalProperties": false
    }

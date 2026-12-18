@@ -190,7 +190,11 @@ def test_http_opencode_programs_wires_room_places_and_universe_views(tmp_path, m
 
     _ensure_store()
     monkeypatch.setattr(engine.room, "_read_opencode_active", lambda: {WORKER_SID})
-    monkeypatch.setattr(engine.room, "_read_opencode_recent_messages", lambda _sid: None)
+    monkeypatch.setattr(
+        engine.room,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None},
+    )
 
     now_s = time.time()
     now_ms = int(now_s * 1000)

@@ -358,7 +358,11 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
     setup_attested_app(tmp_path, monkeypatch, attest=True)
     proc = setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-app")
     monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", lambda _sid: [])
+    monkeypatch.setattr(
+        room_mod,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None},
+    )
 
     store = Store.open(create=True)
     state_schema.ensure(store)
@@ -463,7 +467,11 @@ def test_launch_manager_primary_opening_inserts_single_m1_row_verbatim(app, tmp_
     setup_attested_app(tmp_path, monkeypatch, attest=True)
     proc = setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-app")
     monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", lambda _sid: [])
+    monkeypatch.setattr(
+        room_mod,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None},
+    )
 
     store = Store.open(create=True)
     state_schema.ensure(store)

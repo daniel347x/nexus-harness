@@ -1,22 +1,25 @@
 /**
  * context-status.ts — Effect-native OpenCode plugin: the `context_status` tool.
  *
- * Reads this session's stored context facts solely through Unit 2's one Room door
+ * Reads this session's context facts solely through Unit 2's one Room door
  * (`oc.sh room session <id> --json`), executed via `plugins/index.ts`'s Effect-native
  * `runScopedJSON` (zero local deadlines; fiber interruption SIGKILLs `-pgid` and reaps
  * uninterruptibly) and `stableEntry("scripts/oc.sh")`.
  *
- * Architecture rules (Unit 9 U9-P2 / Design §6.4 / SkyView [ap:GWFTUU]):
- *   - One door, flat stored fields only: `engine`, `role`, `model`, `context_tokens`,
- *     `context_window`, `context_at`, and optional launch-recorded `context_target`.
- *   - Honest `not known`: every `null`/absent stored fact renders `not known`, never `0 / OK`
+ * Architecture rules (Unit 9 U9-P2 / Design §6.4 / [ap:OTCZEW] Split A):
+ *   - One door: on OpenCode reads Room's bounded `live_context` overlay (`model`, `tokens`,
+ *     `window`, `window_basis`, `measured_at`) plus optional stored `context_target` and
+ *     optional `last_turn_outcome`; on non-OpenCode engines reads flat stored `model`,
+ *     `context_tokens`, `context_window`, `context_at`, and `context_target`.
+ *   - Honest `not known`: every `null`/absent fact renders `not known`, never `0 / OK`
  *     or a `1M` default; when tokens, window, or target is not known, verdict is `NOT KNOWN`.
+ *     Missing `live_context` on OpenCode (mixed-version Room) degrades honestly to `NOT KNOWN`.
  *   - Named refusals: door transport/subprocess failure, malformed JSON/fields, Room
  *     `{ok: false}` errors, missing `sessionID`, and invalid call arguments fail loudly via
  *     `Tool.Error` while preserving current UTC and New York clocks in metadata.
  *   - `config/context_profiles.json` is target policy only: exact case-insensitive membership
  *     in non-fallback `row.ids` (stripping `#variant`, matching full `provider/model` then bare
- *     model id), never regex matching, never fallback rows, never profile window ceilings, and
+ *     model id), never regex matching, never fallback rows, never static window ceilings, and
  *     never code default fractions. No output reserve is subtracted from the true window.
  */
 
@@ -63,13 +66,19 @@ const WORKER_ROLES: ReadonlySet<string> = new Set([
   "seat",
   "base",
   "relay-leg",
+  "relay-auditor",
+  "desk-run",
+  "desk-explain",
+  "desk-grill",
   "manager_fork",
   "conductor_fork",
 ])
 
 const PRIMARY_ROLES: ReadonlySet<string> = new Set([
   "manager",
+  "manager_sub",
   "primary",
+  "standing",
   "inbox",
   "desk",
   "allocator",
@@ -214,13 +223,14 @@ function parseOptionalString(
   key: string,
   sessionID: string,
   clock: ClockReading,
+  label: string = `data.${key}`,
 ): { ok: true; value: string | null } | { ok: false; error: Tool.Error } {
   const raw = data[key]
   if (raw === null || raw === undefined) return { ok: true, value: null }
   if (typeof raw !== "string") {
     return {
       ok: false,
-      error: toolRefusal("room_door_malformed", `data.${key} must be a string or null`, sessionID, clock),
+      error: toolRefusal("room_door_malformed", `${label} must be a string or null`, sessionID, clock),
     }
   }
   const trimmed = raw.trim()
@@ -233,6 +243,7 @@ function parseOptionalInt(
   minValue: number,
   sessionID: string,
   clock: ClockReading,
+  label: string = `data.${key}`,
 ): { ok: true; value: number | null } | { ok: false; error: Tool.Error } {
   const raw = data[key]
   if (raw === null || raw === undefined) return { ok: true, value: null }
@@ -241,7 +252,7 @@ function parseOptionalInt(
       ok: false,
       error: toolRefusal(
         "room_door_malformed",
-        `data.${key} must be an integer >= ${minValue} or null`,
+        `${label} must be an integer >= ${minValue} or null`,
         sessionID,
         clock,
       ),
@@ -250,25 +261,27 @@ function parseOptionalInt(
   return { ok: true, value: raw }
 }
 
-function parseOptionalContextAt(
+function parseOptionalTimestamp(
   data: Record<string, any>,
+  key: string,
   sessionID: string,
   clock: ClockReading,
+  label: string = `data.${key}`,
 ): { ok: true; value: number | string | null; display: string } | { ok: false; error: Tool.Error } {
-  const raw = data.context_at
+  const raw = data[key]
   if (raw === null || raw === undefined) return { ok: true, value: null, display: "not known" }
   if (typeof raw === "number") {
     if (!Number.isFinite(raw)) {
       return {
         ok: false,
-        error: toolRefusal("room_door_malformed", "data.context_at must be a finite number, string, or null", sessionID, clock),
+        error: toolRefusal("room_door_malformed", `${label} must be a finite number, string, or null`, sessionID, clock),
       }
     }
     const instant = new Date(raw * 1000)
     if (Number.isNaN(instant.getTime())) {
       return {
         ok: false,
-        error: toolRefusal("room_door_malformed", "data.context_at epoch is out of range", sessionID, clock),
+        error: toolRefusal("room_door_malformed", `${label} epoch is out of range`, sessionID, clock),
       }
     }
     const formatted = formatInstant(instant)
@@ -279,15 +292,65 @@ function parseOptionalContextAt(
     if (!trimmed) {
       return {
         ok: false,
-        error: toolRefusal("room_door_malformed", "data.context_at string must be non-empty", sessionID, clock),
+        error: toolRefusal("room_door_malformed", `${label} string must be non-empty`, sessionID, clock),
       }
     }
     return { ok: true, value: trimmed, display: trimmed }
   }
   return {
     ok: false,
-    error: toolRefusal("room_door_malformed", "data.context_at must be a finite number, string, or null", sessionID, clock),
+    error: toolRefusal("room_door_malformed", `${label} must be a finite number, string, or null`, sessionID, clock),
   }
+}
+
+function parseOptionalLastTurnOutcome(
+  data: Record<string, any>,
+  sessionID: string,
+  clock: ClockReading,
+): { ok: true; value: Record<string, any> | null; failedLine: string | null } | { ok: false; error: Tool.Error } {
+  const raw = data.last_turn_outcome
+  if (raw === null || raw === undefined) return { ok: true, value: null, failedLine: null }
+  if (!isRecord(raw)) {
+    return {
+      ok: false,
+      error: toolRefusal("room_door_malformed", "data.last_turn_outcome must be an object or null", sessionID, clock),
+    }
+  }
+  const outcome = typeof raw.outcome === "string" ? raw.outcome : null
+  const state = typeof raw.state === "string" ? raw.state : null
+  const source = typeof raw.source === "string" ? raw.source : null
+  const id = typeof raw.id === "string" ? raw.id : null
+  const parsedAt = parseOptionalTimestamp(raw, "at", sessionID, clock, "data.last_turn_outcome.at")
+  if (!parsedAt.ok) return parsedAt
+  const rawErr = isRecord(raw.error) ? raw.error : null
+  const errorObj = rawErr
+    ? {
+        type: typeof rawErr.type === "string" ? rawErr.type : null,
+        message: typeof rawErr.message === "string" ? rawErr.message : null,
+        status: typeof rawErr.status === "number" && Number.isInteger(rawErr.status) ? rawErr.status : null,
+        retry_after_ms:
+          typeof rawErr.retry_after_ms === "number" && Number.isInteger(rawErr.retry_after_ms)
+            ? rawErr.retry_after_ms
+            : null,
+      }
+    : null
+  const reason = typeof raw.reason === "string" ? raw.reason : null
+  const copy = {
+    state,
+    source,
+    outcome,
+    id,
+    at: parsedAt.value,
+    error: errorObj,
+    reason,
+  }
+  let failedLine: string | null = null
+  if (outcome === "failed") {
+    const errType = errorObj?.type?.trim() || "unknown"
+    const errMessage = errorObj?.message?.trim() || "no detail"
+    failedLine = `last turn outcome: failed (${errType}: ${errMessage}) at ${parsedAt.display}`
+  }
+  return { ok: true, value: copy, failedLine }
 }
 
 function parseOptionalTarget(
@@ -319,7 +382,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
         name: "context_status",
         options: { codemode: false },
         description:
-          "Call with NO arguments: reads this session's stored Room context facts (engine, role, model, context_tokens, context_window, context_at, optional context_target) via oc.sh room session --json, reports measured occupancy against the true window with no output reserve, the current UTC and New York clocks, and a verdict against the exact-ids target policy (or explicit argument override). Reports 'not known' honestly when a stored fact is absent and refuses door or argument errors by name. Targets are advice, not walls: finish the thing in hand before landing or handing off; a human-directed full load under the target is pre-authorized.",
+          "Call with NO arguments: reads this session's Room context facts (OpenCode live_context or stored Claude/Neon context columns, plus role, optional context_target, and failed last_turn_outcome) via oc.sh room session --json, reports measured occupancy against the true window with no output reserve, the current UTC and New York clocks, and a verdict against the exact-ids target policy (or explicit argument override). Reports 'not known' honestly when a fact is absent and refuses door or argument errors by name. Targets are advice, not walls: finish the thing in hand before landing or handing off; a human-directed full load under the target is pre-authorized.",
         input: {
           type: "object",
           properties: {
@@ -433,25 +496,101 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
             if (!parsedEngine.ok) return yield* Effect.fail(parsedEngine.error)
             const parsedRole = parseOptionalString(data, "role", sessionID, clock)
             if (!parsedRole.ok) return yield* Effect.fail(parsedRole.error)
-            const parsedModel = parseOptionalString(data, "model", sessionID, clock)
-            if (!parsedModel.ok) return yield* Effect.fail(parsedModel.error)
-            const parsedTokens = parseOptionalInt(data, "context_tokens", 0, sessionID, clock)
-            if (!parsedTokens.ok) return yield* Effect.fail(parsedTokens.error)
-            const parsedWindow = parseOptionalInt(data, "context_window", 1, sessionID, clock)
-            if (!parsedWindow.ok) return yield* Effect.fail(parsedWindow.error)
-            const parsedContextAt = parseOptionalContextAt(data, sessionID, clock)
-            if (!parsedContextAt.ok) return yield* Effect.fail(parsedContextAt.error)
             const parsedTarget = parseOptionalTarget(data, sessionID, clock)
             if (!parsedTarget.ok) return yield* Effect.fail(parsedTarget.error)
+            const parsedLastTurnOutcome = parseOptionalLastTurnOutcome(data, sessionID, clock)
+            if (!parsedLastTurnOutcome.ok) return yield* Effect.fail(parsedLastTurnOutcome.error)
 
             const engine = parsedEngine.value
             const rawRole = parsedRole.value
-            const model = parsedModel.value
-            const contextTokens = parsedTokens.value
-            const contextWindow = parsedWindow.value
-            const contextAt = parsedContextAt.value
-            const contextAtDisplay = parsedContextAt.display
             const storedTarget = parsedTarget.value
+            const lastTurnOutcome = parsedLastTurnOutcome.value
+            const lastTurnOutcomeLine = parsedLastTurnOutcome.failedLine
+
+            let model: string | null = null
+            let contextTokens: number | null = null
+            let contextWindow: number | null = null
+            let contextAt: number | string | null = null
+            let contextAtDisplay = "not known"
+            let roomWindowSource = "room.session(context_window)"
+            let liveMissingReason: string | null = null
+
+            if (engine === "opencode") {
+              const rawLive = data.live_context
+              if (rawLive === null || rawLive === undefined) {
+                liveMissingReason = "live_context not known (Room returned no live_context)"
+              } else if (!isRecord(rawLive)) {
+                return yield* Effect.fail(
+                  toolRefusal("room_door_malformed", "data.live_context must be an object or null", sessionID, clock),
+                )
+              } else {
+                const liveState = rawLive.state
+                if (liveState !== "measured" && liveState !== "not_known") {
+                  return yield* Effect.fail(
+                    toolRefusal(
+                      "room_door_malformed",
+                      "data.live_context.state must be 'measured' or 'not_known'",
+                      sessionID,
+                      clock,
+                    ),
+                  )
+                }
+                const parsedLiveModel = parseOptionalString(rawLive, "model", sessionID, clock, "data.live_context.model")
+                if (!parsedLiveModel.ok) return yield* Effect.fail(parsedLiveModel.error)
+                const parsedLiveTokens = parseOptionalInt(rawLive, "tokens", 0, sessionID, clock, "data.live_context.tokens")
+                if (!parsedLiveTokens.ok) return yield* Effect.fail(parsedLiveTokens.error)
+                const parsedLiveWindow = parseOptionalInt(rawLive, "window", 1, sessionID, clock, "data.live_context.window")
+                if (!parsedLiveWindow.ok) return yield* Effect.fail(parsedLiveWindow.error)
+                const parsedLiveAt = parseOptionalTimestamp(rawLive, "measured_at", sessionID, clock, "data.live_context.measured_at")
+                if (!parsedLiveAt.ok) return yield* Effect.fail(parsedLiveAt.error)
+                const parsedBasis = parseOptionalString(rawLive, "window_basis", sessionID, clock, "data.live_context.window_basis")
+                if (!parsedBasis.ok) return yield* Effect.fail(parsedBasis.error)
+                const parsedReason = parseOptionalString(rawLive, "reason", sessionID, clock, "data.live_context.reason")
+                if (!parsedReason.ok) return yield* Effect.fail(parsedReason.error)
+
+                if (
+                  liveState === "measured" &&
+                  (parsedLiveModel.value === null ||
+                    parsedLiveTokens.value === null ||
+                    parsedLiveWindow.value === null ||
+                    parsedLiveAt.value === null)
+                ) {
+                  return yield* Effect.fail(
+                    toolRefusal(
+                      "room_door_malformed",
+                      "data.live_context with state='measured' must include model, tokens, window, and measured_at",
+                      sessionID,
+                      clock,
+                    ),
+                  )
+                }
+
+                model = parsedLiveModel.value
+                contextTokens = parsedLiveTokens.value
+                contextWindow = parsedLiveWindow.value
+                contextAt = parsedLiveAt.value
+                contextAtDisplay = parsedLiveAt.display
+                roomWindowSource = `room.session(live_context:${parsedBasis.value ?? "unknown"})`
+                if (liveState === "not_known") {
+                  liveMissingReason = parsedReason.value ?? "live_context not known"
+                }
+              }
+            } else {
+              const parsedModel = parseOptionalString(data, "model", sessionID, clock)
+              if (!parsedModel.ok) return yield* Effect.fail(parsedModel.error)
+              const parsedTokens = parseOptionalInt(data, "context_tokens", 0, sessionID, clock)
+              if (!parsedTokens.ok) return yield* Effect.fail(parsedTokens.error)
+              const parsedWindow = parseOptionalInt(data, "context_window", 1, sessionID, clock)
+              if (!parsedWindow.ok) return yield* Effect.fail(parsedWindow.error)
+              const parsedContextAt = parseOptionalTimestamp(data, "context_at", sessionID, clock)
+              if (!parsedContextAt.ok) return yield* Effect.fail(parsedContextAt.error)
+
+              model = parsedModel.value
+              contextTokens = parsedTokens.value
+              contextWindow = parsedWindow.value
+              contextAt = parsedContextAt.value
+              contextAtDisplay = parsedContextAt.display
+            }
 
             const { targetKey, verdictKind } = classifyRole(rawRole)
             const profile = resolveProfile(model)
@@ -463,7 +602,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
               windowSource = "window_override(arg)"
             } else if (contextWindow !== null) {
               window = contextWindow
-              windowSource = "room.session(context_window)"
+              windowSource = roomWindowSource
             }
 
             let threshold: number | null = null
@@ -514,7 +653,11 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
                 if (verdictKind === "LAND") {
                   verdict = `LAND: at ${overBy}. Take on no new work (no new file, finding, section or search). Finish the thing you are on (going over to do that is fine), then write your output, or a PARTIAL (what is done · what remains · where you stopped) where your dispatch says.`
                 } else if (verdictKind === "HANDOFF") {
-                  verdict = `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then write state/baton (ConductorState + Anchor Points) and continue in a fresh session.`
+                  if (rawRole?.toLowerCase() === "standing") {
+                    verdict = `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then hand over your standing seat (oc.sh standing hand-over <role> --carry FILE) and end your turn.`
+                  } else {
+                    verdict = `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then write state/baton (ConductorState + Anchor Points) and continue in a fresh session.`
+                  }
                 } else {
                   verdict = `TARGET REACHED: at ${overBy}. Role is not known (no LAND vs HANDOFF classification assumed).`
                 }
@@ -522,6 +665,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
                 verdict = `OK: ${(pct * 100).toFixed(1)}% of the true window, ${n(headroomToThresholdTokens)} tokens of headroom to your ${(threshold * 100).toFixed(0)}% target (${n(thresholdTokens)} tokens); ${n(remainingTokens)} to window end (${n(window)}).`
               }
             } else {
+              if (liveMissingReason !== null) missing.push(liveMissingReason)
               if (contextTokens === null) missing.push("context_tokens not known")
               if (window === null) missing.push("context_window not known")
               if (threshold === null) {
@@ -549,6 +693,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
               `model profile: ${profile ? profile.name : "not known"} · your target: ${threshold !== null ? `${(threshold * 100).toFixed(0)}%${thresholdTokens !== null ? ` (${n(thresholdTokens)} tokens)` : ""}` : "not known"} · source: ${thresholdSource}`,
               `occupancy: ${pct !== null ? `${(pct * 100).toFixed(1)}%` : "not known"}`,
               `verdict: ${verdict}`,
+              lastTurnOutcomeLine ?? "",
               profile?.note ? `note: ${profile.note}` : "",
             ].filter(Boolean)
 
@@ -583,6 +728,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
                 overThreshold,
                 remainingTokens,
                 headroomToThresholdTokens,
+                lastTurnOutcome,
                 missing,
               },
             }
@@ -597,7 +743,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
 //   id=auto-beacon@ContextStatusPlugin-sv9x,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Effect-native OpenCode context_status tool reading stored Room session facts solely through oc.sh room session <id> --json via runScopedJSON and stableEntry with zero local deadlines, reporting null fields honestly as not known, refusing door/argument errors via Tool.Error, and applying exact-ids config/context_profiles.json target policy beside UTC and New York clocks.,
+//   comment=Effect-native OpenCode context_status tool reading Room session facts solely through oc.sh room session <id> --json via runScopedJSON and stableEntry (live_context on OpenCode, stored columns on non-OpenCode, full seat_roles.toml roles, standing handover wording, and failed last_turn_outcome display), reporting absent facts honestly as not known, refusing door/argument errors via Tool.Error, and applying exact-ids config/context_profiles.json target policy beside UTC and New York clocks.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",

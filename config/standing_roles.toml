@@ -9,7 +9,8 @@ template = "[ap:MUYUJ9]"
 ladder = "inbox_agent"
 row = "MGR_TOOL.inbox"
 recoverable = true
-instructions = "Start every pass with `oc.sh checkin` before any work. Read your job page [ap:Z08PJ3] and template [ap:MUYUJ9], confirm your seat with `oc.sh standing holder inbox`, settle bookkeeping via `oc.sh inbox`, and relay via `oc.sh inbox relay`. Never arm a timer: items and the 50-minute check-in arrive on schedule."
+context_target = 0.30
+instructions = "Start every pass with `oc.sh checkin` before any work. Read your job page [ap:Z08PJ3] and template [ap:MUYUJ9], confirm your seat with `oc.sh standing holder inbox`, settle bookkeeping via `oc.sh inbox_agent queue`, and relay via `oc.sh inbox_agent relay`. Never arm a timer: items and the 50-minute check-in arrive on schedule."
 
 [role.desk]
 title = "Desk"

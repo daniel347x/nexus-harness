@@ -11,7 +11,7 @@ import pytest
 
 from engine import room as room_mod
 from engine.mark.schema import SCHEMA as MARK_SCHEMA, SCHEMA_NAME as MARK_SCHEMA_NAME
-from engine.room import ROOM_ERROR_CODES, Room, _extract_opencode_display
+from engine.room import ROOM_ERROR_CODES, Room, _read_opencode_live_state
 from engine.state import process as state_process
 from engine.state.schema import ensure as ensure_state
 from engine.store import StaleBuildError, Store, StoreError, WriteRefused
@@ -188,12 +188,12 @@ def test_program_shows_first_match(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         active_calls.append(1)
         return {"oc-run"}
 
-    def fake_recent(sid: str):
+    def fake_recent(sid: str, **_kw):
         recent_calls.append(sid)
-        return []
+        return {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None}
 
     monkeypatch.setattr(room_mod, "_read_opencode_active", fake_active)
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", fake_recent)
+    monkeypatch.setattr(room_mod, "_read_opencode_live_state", fake_recent)
 
     now = 1_700_000_000.0
     store = _make_state_store()
@@ -433,14 +433,13 @@ def test_session_shows_first_match_projects_40_core_fields_incl_requested_and_st
     monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
     monkeypatch.setattr(
         room_mod,
-        "_read_opencode_recent_messages",
-        lambda sid: [
-            {
-                "type": "assistant",
-                "time": {"completed": 1_700_000_500_000},
-                "tokens": {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 30, "write": 10}},
-            }
-        ],
+        "_read_opencode_live_state",
+        lambda sid, **_kw: {
+            "idle_since": 1_700_000_500.0,
+            "tokens": {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 30, "write": 10}},
+            "live_context": None,
+            "last_turn_outcome": None,
+        },
     )
 
     store = _make_state_store()
@@ -574,12 +573,12 @@ def test_session_projection_and_shows_without_owes_work(tmp_path: Path, monkeypa
         active_calls.append(1)
         return active_result[0]
 
-    def fake_recent(sid: str):
+    def fake_recent(sid: str, **_kw):
         recent_calls.append(sid)
-        return []
+        return {"idle_since": None, "tokens": None, "live_context": None, "last_turn_outcome": None}
 
     monkeypatch.setattr(room_mod, "_read_opencode_active", fake_active)
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", fake_recent)
+    monkeypatch.setattr(room_mod, "_read_opencode_live_state", fake_recent)
 
     store = _make_state_store()
     try:
@@ -701,22 +700,33 @@ def test_session_projection_and_shows_without_owes_work(tmp_path: Path, monkeypa
         assert oc_down["oc-active"]["turn"] == "not known"
         assert oc_down["oc-idle"]["shows"] == "not known"
 
-        # Direct verification of OpenCode display helper (ms -> seconds + msg_tokens).
-        idle_s, toks = _extract_opencode_display([
-            {"type": "user", "time": {"completed": 9_999_999_999_999}},
-            {
-                "type": "assistant",
-                "time": {"completed": 1_700_000_100_000},
-                "tokens": {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 1, "write": 0}},
-            },
-            {
-                "role": "assistant",
-                "time": {"completed": 1_700_000_200_000},
-                "tokens": {"input": 50, "output": 12, "reasoning": 3, "cache": {"read": 4, "write": 5}},
-            },
-        ])
-        assert idle_s == 1_700_000_200.0
-        assert toks == {"input": 50, "output": 12, "reasoning": 3, "cache": {"read": 4, "write": 5}}
+        # Direct verification of OpenCode live state helper (ms -> seconds + strict TokenUsage.Info).
+        import oc_client
+
+        monkeypatch.setattr(
+            oc_client,
+            "oc_recent_messages",
+            lambda _sid, *, n=10, type=None: (
+                [
+                    {"type": "user", "time": {"completed": 9_999_999_999_999}},
+                    {
+                        "type": "assistant",
+                        "time": {"completed": 1_700_000_100_000},
+                        "tokens": {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+                    },
+                    {
+                        "role": "assistant",
+                        "time": {"completed": 1_700_000_200_000},
+                        "tokens": {"input": 50, "output": 12, "reasoning": 3, "cache": {"read": 4, "write": 5}},
+                    },
+                ]
+                if type == "assistant"
+                else []
+            ),
+        )
+        oc_state = _read_opencode_live_state("ses_direct_check")
+        assert oc_state["idle_since"] == 1_700_000_200.0
+        assert oc_state["tokens"] == {"input": 50, "output": 12, "reasoning": 3, "cache": {"read": 4, "write": 5}}
     finally:
         store.close()
 
@@ -829,7 +839,7 @@ def test_tx_read_makes_no_native_or_http_call(tmp_path: Path, monkeypatch: pytes
         raise AssertionError("tx= or live=False read must never make native/HTTP/Claude-file calls")
 
     monkeypatch.setattr(room_mod, "_read_opencode_active", fail_native)
-    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", fail_native)
+    monkeypatch.setattr(room_mod, "_read_opencode_live_state", fail_native)
     monkeypatch.setattr(room_mod, "_read_claude_turn", fail_native)
 
     store = _make_state_store()
