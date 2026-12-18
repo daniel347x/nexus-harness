@@ -27,7 +27,7 @@ BANNED_RE = re.compile(r"when-idle|check-answer|check-model|answer checker", re.
 ASK_CMD_RE = re.compile(r"oc\.sh ask(?:\s+[^\n`'\"]+?(?=\s*(?:<<|\s·|\)|`|$)))?")
 
 
-def _load_help_strings() -> list[str]:
+def _load_help_strings(*, entry_id: str | None = None) -> list[str]:
     script = f"""
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -35,12 +35,18 @@ const sandbox = {{ globalThis: null, window: null }};
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
 vm.runInNewContext(fs.readFileSync({json.dumps(str(HELP_CONTENT))}, 'utf8'), sandbox);
+const entryId = {json.dumps(entry_id)};
+const scope = entryId === null ? sandbox.opcHelpContent : sandbox.opcHelpContent.tabs
+  .flatMap(tab => tab.sections || [])
+  .flatMap(section => section.items || [])
+  .find(item => item.id === entryId);
+if (!scope) throw new Error('Help entry not found: ' + entryId);
 const out = [];
 (function walk(v) {{
   if (typeof v === 'string') out.push(v);
   else if (Array.isArray(v)) v.forEach(walk);
   else if (v && typeof v === 'object') Object.values(v).forEach(walk);
-}})(sandbox.opcHelpContent);
+}})(scope);
 console.log(JSON.stringify(out));
 """
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=15)
@@ -107,6 +113,8 @@ def test_help_teaches_next_pause_delivery_and_correlated_answers() -> None:
         "Queued through Mail, never into a running turn",
         "ask` always writes one keyed queued Mail row",
         "Every `oc.sh ask` queues",
+        "every ask queues through Mail",
+        "queued through Mail",
         "always queues the question through Mail",
         "every message of the turn the question opened",
     ):
@@ -114,6 +122,21 @@ def test_help_teaches_next_pause_delivery_and_correlated_answers() -> None:
     assert "next native pause" in text
     assert "correlated answer" in text
     assert "oc.sh room answer M-" in text
+
+
+def test_quick_program_help_teaches_steering_and_explicit_answer_observation() -> None:
+    strings = _load_help_strings(entry_id="quick-program")
+    worker_asks = [text for text in strings if text.startswith("- A worker asks its Conductor with ")]
+    assert len(worker_asks) == 1
+    text = worker_asks[0]
+    assert "every ask queues" not in text
+    assert "between turns" not in text
+    assert 'oc.sh ask "[ap:PROG]" --wait --max 540' in text
+    assert "steering delivery" in text
+    assert "next supported native pause" in text
+    assert "`--wait` observes the correlated answer" in text
+    assert "Explicit `--queue`" in text
+    assert "oc.sh steer --manager --asks" in text
 
 
 def test_every_help_content_ask_command_parses_against_oc_ask_parser() -> None:
