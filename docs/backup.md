@@ -57,11 +57,11 @@ oc.sh backup prune --apply --json
 oc.sh backup ack DOMAIN
 ```
 
-Verification reads packed checksums, delta dependencies, tar/JSON/SQLite integrity, Git connectivity and delete receipts. An alarm is scoped to its domain; acknowledging it is an explicit act, not a repair guessed from a newer timestamp.
+Verification reads packed checksums, delta dependencies, tar/JSON/SQLite integrity, Git connectivity and delete receipts. An alarm is scoped to its domain; acknowledging an active alarm is an explicit act, not a repair guessed from a newer timestamp. Retiring a group via explicit empty `tiers: []` (for any kind) or ending a `tree`/`sqlite` `required` obligation reconciles and archives superseded alarms to `receipts/alarm-<STAMP>-<domain>-superseded.json` under `run.lock` and drops retired carried notices and pins while keeping old snapshots restorable and verifiable while retained; active Git (`K`) `missing_required` alarms (missing roots or vanished repositories) stay fail-closed latched until explicit `oc.sh backup ack git` or genuine group retirement.
 
 ## Health, deadlines and the App
 
-`receipts/health.json` carries the backup owner's published verdict, `ok`, `degraded` or `red`, and its recorded facts. `backup status --json` reads those facts and live unit answers. A failed read is named; it is not an empty result. `last_good_at` is displayed, not compared with the clock to invent a new health verdict.
+`receipts/health.json` carries the backup owner's published verdict, `ok`, `degraded` or `red`, and its recorded facts. `backup status --json` reads those facts and live unit answers. `tool_commit` (and snapshot/Library `receipt.json["commit"]`) attests the running published snapshot commit from `.published-source.json` via `published_source.identity_from_file`, failing closed red on a corrupt manifest and falling back to `git rev-parse` only outside a published snapshot. A failed read is named; it is not an empty result. `last_good_at` is displayed, not compared with the clock to invent a new health verdict.
 
 Red means a recorded failed/alarm run, strict latched alarm, consecutive Git misses, failed unit, failed verification/Library result, corrupt decision or failed read. Degraded notices keep their existing meaning and Last-Good Pins. A busy run is systemd's `activating` or `active` answer. Its per-run deadline, not a second age rule, handles a hung job.
 

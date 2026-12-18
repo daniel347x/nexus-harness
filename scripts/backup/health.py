@@ -17,12 +17,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import posixpath
 import re
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
+
+import published_source
 
 from . import catalog as _catalog
 from . import decisions as _decisions
@@ -356,9 +359,16 @@ class HealthVerdict:
 # ---------------------------------------------------------------- helpers
 
 
-# Current behavior: queries only git -C HERE rev-parse --short HEAD (does not read published_source.identity_from_file);
-# inside materialized published runtime snapshots lacking .git this returns "not known (...)" and forces evaluate_health red.
 def _tool_commit() -> str:
+    try:
+        identity = published_source.identity_from_file(HERE)
+    except published_source.SourceError as err:
+        return f"not known ({err})"
+    if identity is not None:
+        commit = identity.get("commit")
+        if isinstance(commit, str) and commit.strip():
+            return commit.strip()
+        return "not known (published-source identity missing commit)"
     try:
         done = subprocess.run(
             ["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"],
@@ -489,6 +499,40 @@ def _git_last_good(snaps: list[dict[str, Any]], sources: Any) -> dict[str, dict[
     return found
 
 
+# Asset kinds for which catalog.py makes Asset.required the Catalog owner of kind == "missing_required" alarms.
+# Excludes kind == "git" (where Asset.required is always () while pack_git_group emits missing_required for missing
+# roots and vanished repositories), as well as "nodes" and "rebuild".
+MISSING_REQUIRED_CATALOG_KINDS: frozenset[str] = frozenset({"tree", "sqlite"})
+
+
+def is_retired_group(cat: Catalog, group: Any) -> bool:
+    """True iff `group` is a known Catalog asset explicitly retired via empty `tiers`."""
+    if not isinstance(group, str):
+        return False
+    asset = cat.groups.get(group)
+    return asset is not None and not asset.tiers
+
+
+def _alarm_superseded_by_catalog(entry: Mapping[str, Any], cat: Catalog) -> str | None:
+    """Return a supersession reason iff the current Catalog ended this alarm's obligation; else None."""
+    grp = entry.get("group")
+    asset = cat.groups.get(grp) if isinstance(grp, str) else None
+    if asset is None:
+        return None  # Fail closed: unknown group stays latched until explicit ack.
+    if not asset.tiers:
+        return f"group {grp} has no configured tiers (retired from capture)"
+    if entry.get("kind") == "missing_required" and asset.kind in MISSING_REQUIRED_CATALOG_KINDS:
+        if not asset.required:
+            return f"group {grp} ({asset.kind}) has no required sources in current catalog"
+        raw_src = entry.get("source")
+        if isinstance(raw_src, str) and raw_src.strip():
+            norm_src = posixpath.normpath(raw_src.strip()).strip("/")
+            if norm_src not in asset.required:
+                return f"source {norm_src} is no longer required in group {grp}"
+        return None  # Fail closed: still required, or legacy alarm without structured source.
+    return None  # Active shrink/emptied, or non-tree/sqlite missing_required (incl. active git K): stays latched until explicit ack.
+
+
 def _domain_for_group(cat: Catalog, group: str | None) -> str:
     if group and group in cat.groups:
         return cat.groups[group].retention_domain
@@ -505,7 +549,7 @@ def _legacy_alarm_to_domains(legacy: dict[str, Any], cat: Catalog) -> dict[str, 
         domain = _domain_for_group(cat, grp)
         kind_raw = str(item.get("kind") or "shrink")
         kind = "missing_required" if kind_raw == "missing" else kind_raw
-        domains[domain] = {
+        entry: dict[str, Any] = {
             "domain": domain,
             "group": grp or "A",
             "raised_at": item.get("raised_at") or since,
@@ -519,6 +563,10 @@ def _legacy_alarm_to_domains(legacy: dict[str, Any], cat: Catalog) -> dict[str, 
             "credits_applied": list(item.get("credits_applied") or []),
             "migrated_from_v1": True,
         }
+        raw_src = item.get("source")
+        if isinstance(raw_src, str) and raw_src.strip():
+            entry["source"] = raw_src.strip()
+        domains[domain] = entry
     if not domains and legacy:
         domains["ladder"] = {
             "domain": "ladder",
@@ -537,11 +585,11 @@ def _legacy_alarm_to_domains(legacy: dict[str, Any], cat: Catalog) -> dict[str, 
     return domains
 
 
-# ---------------------------------------------------------------- alarms.json v2 + one-time ALARM.json migration
+# ---------------------------------------------------------------- alarms.json v2 + locked reconciliation
 
 
 def load_alarms(vault_root: Path, cat: Catalog) -> dict[str, dict[str, Any]]:
-    """Read-only load of receipts/alarms.json merged with any unmigrated legacy ALARM.json; corrupt files raise."""
+    """Read-only load of receipts/alarms.json merged with any unmigrated legacy ALARM.json, filtered by Catalog."""
     receipts = Path(vault_root) / "receipts"
     domains: dict[str, dict[str, Any]] = {}
     legacy_path = receipts / "ALARM.json"
@@ -559,15 +607,27 @@ def load_alarms(vault_root: Path, cat: Catalog) -> dict[str, dict[str, Any]]:
             for dom, entry in v2["domains"].items():
                 if isinstance(entry, dict):
                     domains[str(dom)] = dict(entry)
-    return domains
+    return {
+        dom: entry
+        for dom, entry in domains.items()
+        if _alarm_superseded_by_catalog(entry, cat) is None
+    }
 
 
-def migrate_legacy_alarm(
+# @beacon[
+#   id=backup@reconcile_alarms,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Under run.lock, migrates any legacy ALARM.json and archives persisted alarms.json entries superseded by current Catalog obligations (retired tiers=[] for any kind, or ended missing_required for tree/sqlite only; active git K missing_required stays latched until ack) to alarm-<STAMP>-<dom>-superseded.json before atomically updating alarms.json; unknown/corrupt entries fail closed.,
+# ]
+def reconcile_alarms(
     vault_root: Path,
     cat: Catalog,
     now: datetime | None = None,
+    *,
+    superseded_out: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """One-time migration of legacy ALARM.json -> alarms.json (call ONLY under run.lock; never creates ALARM.json)."""
+    """Reconcile legacy ALARM.json and Catalog-superseded alarms under run.lock (never creates ALARM.json)."""
     receipts = Path(vault_root) / "receipts"
     receipts.mkdir(parents=True, exist_ok=True)
     legacy_path = receipts / "ALARM.json"
@@ -575,23 +635,57 @@ def migrate_legacy_alarm(
     domains: dict[str, dict[str, Any]] = {}
     if v2_path.exists():
         existing_v2 = read_json(v2_path)
-        if isinstance(existing_v2, dict) and isinstance(existing_v2.get("domains"), dict):
+        if not isinstance(existing_v2, dict):
+            raise GuardError(f"{v2_path}: expected JSON object")
+        if isinstance(existing_v2.get("domains"), dict):
             domains.update({str(k): dict(v) for k, v in existing_v2["domains"].items() if isinstance(v, dict)})
-    if not legacy_path.exists():
-        return domains
-    legacy = read_json(legacy_path)
-    if isinstance(legacy, dict):
+    had_legacy = legacy_path.exists()
+    if had_legacy:
+        legacy = read_json(legacy_path)
+        if not isinstance(legacy, dict):
+            raise GuardError(f"{legacy_path}: expected JSON object")
         migrated = _legacy_alarm_to_domains(legacy, cat)
         for dom, entry in migrated.items():
             domains.setdefault(dom, entry)
-    write_json_atomic(v2_path, {"schema": "backup-alarms/2", "schema_version": 2, "domains": domains})
-    stamp = (now or utc_now()).astimezone(timezone.utc).strftime(STAMP)
-    archived = receipts / f"alarm-{stamp}-migrated.json"
-    idx = 0
-    while archived.exists():
-        idx += 1
-        archived = receipts / f"alarm-{stamp}-migrated-{idx}.json"
-    os.replace(legacy_path, archived)
+
+    now_dt = now or utc_now()
+    stamp = now_dt.astimezone(timezone.utc).strftime(STAMP)
+    superseded: list[str] = []
+    for dom, entry in sorted(list(domains.items())):
+        reason = _alarm_superseded_by_catalog(entry, cat)
+        if reason is None:
+            continue
+        domains.pop(dom)
+        archive_path = receipts / f"alarm-{stamp}-{dom}-superseded.json"
+        idx = 0
+        while archive_path.exists():
+            idx += 1
+            archive_path = receipts / f"alarm-{stamp}-{dom}-superseded-{idx}.json"
+        write_json_atomic(
+            archive_path,
+            {
+                "schema_version": 2,
+                "superseded_at": iso(now_dt),
+                "domain": dom,
+                "reason": reason,
+                "alarm": entry,
+            },
+        )
+        superseded.append(dom)
+        if superseded_out is not None:
+            superseded_out.append(dom)
+
+    if had_legacy or superseded:
+        write_json_atomic(v2_path, {"schema": "backup-alarms/2", "schema_version": 2, "domains": domains})
+
+    if had_legacy:
+        archived = receipts / f"alarm-{stamp}-migrated.json"
+        idx = 0
+        while archived.exists():
+            idx += 1
+            archived = receipts / f"alarm-{stamp}-migrated-{idx}.json"
+        os.replace(legacy_path, archived)
+
     return domains
 
 
@@ -605,14 +699,14 @@ def latch_domain_alarms(
     """Latch scoped domain alarms into receipts/alarms.json under run.lock (never writes ALARM.json)."""
     receipts = Path(vault_root) / "receipts"
     receipts.mkdir(parents=True, exist_ok=True)
-    domains = migrate_legacy_alarm(vault_root, cat, now)
+    domains = reconcile_alarms(vault_root, cat, now)
     raised_iso = iso(now or utc_now())
     for item in alarms:
         grp = str(item.get("group") or "A")
         domain = str(item.get("domain") or _domain_for_group(cat, grp))
         kind_raw = str(item.get("kind") or "shrink")
         kind = "missing_required" if kind_raw == "missing" else kind_raw
-        domains[domain] = {
+        entry: dict[str, Any] = {
             "domain": domain,
             "group": grp,
             "raised_at": item.get("raised_at") or raised_iso,
@@ -625,6 +719,10 @@ def latch_domain_alarms(
             "bytes_after": item.get("bytes_after"),
             "credits_applied": list(item.get("credits_applied") or []),
         }
+        raw_src = item.get("source")
+        if isinstance(raw_src, str) and raw_src.strip():
+            entry["source"] = raw_src.strip()
+        domains[domain] = entry
     write_json_atomic(receipts / "alarms.json", {"schema": "backup-alarms/2", "schema_version": 2, "domains": domains})
     return domains
 
@@ -827,6 +925,8 @@ def _domain_for_snapshot(snap: dict[str, Any], cat: Catalog) -> str:
 def _strict_critical_alarm_exists(alarms: dict[str, dict[str, Any]], cat: Catalog) -> bool:
     for _dom, entry in alarms.items():
         if not isinstance(entry, dict):
+            continue
+        if _alarm_superseded_by_catalog(entry, cat) is not None:
             continue
         if entry.get("kind") == "missing_required":
             return True
@@ -1140,7 +1240,7 @@ def evaluate_status_with_due(cat: Catalog, ports: Any) -> HealthVerdict:
 #   id=backup@evaluate_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: serializes systemd ExecMainExitTimestamp as units[u].exited_at ('not known'+red on unknown/empty unit Result without reconciling runs.jsonl), reads Room.backup_deadline(key) into due with ISO-8601 timestamps, computes display-only last_good_at fresh from vault records, and fails closed red on unreadable figures, corrupt decisions, runs.jsonl errors, systemd_port errors, or _tool_commit errors. Current gaps: _tool_commit() queries git -C HERE only (returning 'not known' -> red in published snapshots lacking .git); load_alarms() and _strict_critical_alarm_exists() do not reconcile retired tiers: [] groups (short-circuiting red on any missing_required); carried notices/unaccounted and standard-group no-copy warnings do not filter retired groups.,
+#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: resolves _tool_commit via published_source.identity_from_file(HERE) first (fail-closed on SourceError; git rev-parse only outside a published snapshot), filters Catalog-superseded alarms (retired tiers=[] for any kind or ended tree/sqlite missing_required; active git K missing_required preserved latched), drops retired-group carried notices/unaccounted entries and gates standard-group no-copy warnings on asset.tiers, serializes systemd ExecMainExitTimestamp as units[u].exited_at ('not known'+red on unknown/empty unit Result), reads Room.backup_deadline(key) into due, computes display-only last_good_at fresh from vault records, and fails closed red on unreadable figures, corrupt decisions, runs.jsonl errors, or systemd_port errors.,
 # ]
 def evaluate_health(
     cat: Catalog,
@@ -1239,11 +1339,18 @@ def evaluate_health(
 
     snaps = _list_snapshots_checked(root, problems)
 
-    # Active notices (explicit from run_tier, else carried from previous health.json), with active ignore applied.
-    raw_notices = list(extra_notices) if extra_notices is not None else list(prev_health.get("notices") or [])
+    # Active notices (explicit from run_tier, else carried from previous health.json minus retired groups), with active ignore applied.
+    if extra_notices is not None:
+        raw_notices = list(extra_notices)
+    else:
+        raw_notices = [
+            n
+            for n in (prev_health.get("notices") or [])
+            if not (isinstance(n, dict) and is_retired_group(cat, n.get("group")))
+        ]
     notices = _apply_ignore_to_notices(raw_notices, active)
 
-    # Unaccounted entries (explicit from run_tier, else carried from previous health.json), omitting newly ignored paths.
+    # Unaccounted entries (explicit from run_tier, else carried from previous health.json), omitting newly ignored paths and retired degraded captures.
     if unaccounted is not None:
         unaccounted_list = [dict(u) for u in unaccounted]
     else:
@@ -1251,6 +1358,13 @@ def evaluate_health(
         ign_paths = [Path(p) for p in active.ignore_paths]
         for raw_u in prev_health.get("unaccounted") or []:
             if not isinstance(raw_u, dict):
+                continue
+            hints = raw_u.get("hints")
+            if (
+                raw_u.get("source_kind") == "degraded_capture"
+                and isinstance(hints, dict)
+                and is_retired_group(cat, hints.get("group"))
+            ):
                 continue
             cp = str(raw_u.get("canonical_path") or "")
             if cp.startswith("/") and any(Path(cp) == ip or Path(cp).is_relative_to(ip) for ip in ign_paths):
@@ -1503,9 +1617,9 @@ def evaluate_health(
             "unit": unit_by_tier.get(tier_name),
         }
 
-    # Standard group with no copy yet stays a displayed warning (never red by age).
+    # Active standard group with no copy yet stays a displayed warning (never red by age; retired groups exempt).
     for gname, asset in cat.groups.items():
-        if gname not in groups_summary and asset.criticality != "critical":
+        if asset.tiers and gname not in groups_summary and asset.criticality != "critical":
             warnings.append(f"standard group {gname} has no copy yet")
 
     # K second disk display fact if configured (never red by age; errors still red).
@@ -1716,7 +1830,7 @@ def read_health_observer(vault_root: Path | str) -> dict[str, Any]:
 #   id=backup@ack_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Acknowledges one domain alarm or all latched alarms in receipts/alarms.json under run.lock (currently the only path that removes latched entries, as no Catalog retirement reconciliation runs automatically), archives each acknowledged entry to alarm-<STAMP>-<domain>-acknowledged.json, migrates any legacy ALARM.json, and republishes receipts/health.json atomically.,
+#   comment=Acknowledges one domain alarm or all latched alarms in receipts/alarms.json under run.lock, reconciles legacy ALARM.json and Catalog-superseded alarms via reconcile_alarms (republishing health.json if reconciliation cleared alarms), archives each acknowledged entry to alarm-<STAMP>-<domain>-acknowledged.json, and republishes receipts/health.json atomically.,
 # ]
 def ack_alarms(
     cat: Catalog,
@@ -1736,11 +1850,20 @@ def ack_alarms(
     with run_lock(cat, True, "ack") as lock:
         if lock["busy"]:
             raise GuardError("a backup run is in progress; retry oc.sh backup ack in a moment")
-        domains = migrate_legacy_alarm(root, cat, now_dt)
+        superseded: list[str] = []
+        domains = reconcile_alarms(root, cat, now_dt, superseded_out=superseded)
         if not domains:
+            if superseded:
+                port = systemd_port if systemd_port is not None else DefaultSystemdPort()
+                verdict = evaluate_health(cat, root, port, now_dt, decisions_dir=cat.decisions_dir)
+                publish_health(verdict, root)
             return []
         if domain is not None and not all_domains:
             if domain not in domains:
+                if superseded:
+                    port = systemd_port if systemd_port is not None else DefaultSystemdPort()
+                    verdict = evaluate_health(cat, root, port, now_dt, decisions_dir=cat.decisions_dir)
+                    publish_health(verdict, root)
                 return []
             targets = [domain]
         else:
