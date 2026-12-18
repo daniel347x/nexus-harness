@@ -254,6 +254,41 @@ def test_start_slot_refusal_and_released_pass_does_not_block(store: Store, start
     assert "oc.sh card --done --covers M-‹n› --close" in start_seams["content"]
 
 
+@pytest.mark.parametrize("branch", ["refusal", "dry_run", "clock", "tower", "veto", "resume"])
+def test_completion_hints_do_not_teach_retired_seat_wait(store: Store, start_seams, capsys, branch):
+    """Every completion hint names the ring template and the missing first-input fact."""
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    if branch == "resume":
+        rc = O.cmd_resume(
+            P, "ses_tower111111111", mode="tower", note="rev 3",
+            store=store, env=lead_env, now=NOW,
+        )
+    else:
+        if branch == "clock":
+            assert O.cmd_release(
+                P, "ses_clock111111111", "free slot",
+                store=store, env=lead_env, now=NOW,
+            ) == 0
+            capsys.readouterr()
+        mode = "clock" if branch in ("refusal", "clock") else "veto" if branch == "dry_run" else branch
+        rc = O.cmd_start(
+            P, mode=mode, note="draft [ap:SPEC01] rev 1",
+            dry_run=branch == "dry_run", store=store, env=lead_env, now=NOW,
+        )
+
+    out = capsys.readouterr().out
+    assert rc == (2 if branch == "refusal" else 0)
+    assert "oc_seat.sh wait" not in out
+    assert "exit 2 = still running" not in out
+    assert "start the same wait again" not in out
+    assert "Template only (not runnable): oc.sh ring --on M-‹first-input›" in out
+    assert "actual first-input M-number is required" in out
+    assert "this producer does not supply it" in out
+    if branch in ("refusal", "dry_run"):
+        assert "no input was created" in out
+        assert "content" not in start_seams
+
+
 def test_start_records_skip_clear_over_active_skip(store: Store, start_seams, capsys):
     """Starting a clock pass over an active skip records skip_clear before launching."""
     lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}

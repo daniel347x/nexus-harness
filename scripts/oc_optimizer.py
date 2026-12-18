@@ -1075,8 +1075,13 @@ def resume_seat(
         _close_if_owned(active_store, owned)
 
 
-def wait_line(sid: str) -> str:
-    return f"bash {SEAT_SCRIPT} wait {sid} --max 3000"
+def completion_hint(sid: str) -> str:
+    """Describe the ring contract without inventing the unavailable first-input message id."""
+    return (
+        f"🛎️ Completion wake for {sid}. Template only (not runnable): "
+        "oc.sh ring --on M-‹first-input›. The seat's actual first-input M-number is required; "
+        "this producer does not supply it."
+    )
 
 
 # --------------------------------------------------------------------------------------------- CLI verbs
@@ -1086,7 +1091,7 @@ def wait_line(sid: str) -> str:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): selects seat strictly through oc_seat_posture.choose_seat, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row.,
+#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): selects seat strictly through oc_seat_posture.choose_seat, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row; completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
 # ]
 def cmd_start(
     program: str,
@@ -1165,8 +1170,8 @@ def cmd_start(
             blocking = [sid for sid in clock_open if sid not in released]
             if blocking:
                 print(
-                    f"⛔ a wall-clock optimizer pass already runs in {program}: {', '.join(blocking)} "
-                    f"(collect it: {wait_line(blocking[0])}). Nothing started."
+                    f"⛔ a wall-clock optimizer pass already runs in {program}: {', '.join(blocking)}. "
+                    f"Nothing started; no input was created by this attempt.\n{completion_hint(blocking[0])}"
                 )
                 return 2
 
@@ -1284,7 +1289,8 @@ def cmd_start(
             print(f"   socket (not written): {title} #prog-recon beneath {parent}")
             print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
             print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row_name)))
-            print(f"🧪 dry run: nothing written, nothing started. A real start prints its background wait: {wait_line('‹session›')}")
+            print("🧪 dry run: nothing written, nothing started; no input was created.")
+            print(completion_hint("a future seat"))
             return 0
 
         if mode == "clock":
@@ -1325,14 +1331,14 @@ def cmd_start(
 
         if veto:
             print(f"🚀 Veto seat started: {sid} · {seat['agent']} · socket {socket}")
-            print(f"🛎️ Collect it beside your wait; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+            print(completion_hint(sid))
             return 0
         if tower:
             print(f"🚀 Tower started: {sid} · {seat['agent']} · socket {socket}")
-            print(f"🛎️ Collect it beside your wait; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+            print(completion_hint(sid))
             return 0
         print(f"🚀 pass started: {sid} · {seat['agent']} · socket {socket}")
-        print(f"🛎️ Collect it beside your wait; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+        print(completion_hint(sid))
         return 0
     finally:
         _close_if_owned(active_store, owned)
@@ -1342,7 +1348,7 @@ def cmd_start(
 #   id=oc-optimizer@cmd_resume,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: enforces I-3 caller hold, verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; historical pre-fix NULL rows stay honestly refused) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and delivers via Core Mail.send (zero timeout).,
+#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: enforces I-3 caller hold, verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; historical pre-fix NULL rows stay honestly refused) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and delivers via Core Mail.send (zero timeout); completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
 # ]
 def cmd_resume(
     program: str,
@@ -1455,7 +1461,7 @@ def cmd_resume(
             print(f"❌ the resume did not send (exit {code}); the socket {socket} is written: {out}")
             return code
         print(f"🚀 {who[0].upper() + who[1:]} resumed warm: {session} · socket {socket} · {out}")
-        print(f"🛎️ Collect it beside your wait; exit 2 = still running, start the same wait again:\n   {wait_line(session)}")
+        print(completion_hint(session))
         return 0
     finally:
         _close_if_owned(active_store, owned)
