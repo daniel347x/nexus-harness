@@ -234,6 +234,10 @@ def request_room(handler=None):
         room.store.close()
 
 
+SENDER_MESSAGE_STATES = ("passed", "not known", "returned")
+"""The message states whose rows name a delivered message's native id (its sender label in a conversation)."""
+
+
 def room_items(room, method, **kwargs):
     """Drain exactly the facade's bounded keyset, with no count-based truncation."""
     if method == "open_sessions":
@@ -3124,7 +3128,11 @@ class Handler(BaseHTTPRequestHandler):
                     if entry is None:
                         raise ReaderError(404, "copy_unavailable", "the reported subagent transcript is not available")
                     row = {**row, "id": sid, "transcript_path": entry["path"]}
-                sender_rows = room_items(room, "messages", passed_to=sid, limit=200) if engine == "claude" else []
+                # Room.messages(passed_to=) reads one state at a time; delivered messages carry their native_id
+                # in "passed" and "not known" (an unconfirmed delivery), returned ones in "returned".
+                sender_rows = [message for state in SENDER_MESSAGE_STATES
+                               for message in room_items(room, "messages", passed_to=sid, state=state, limit=200)
+                               ] if engine == "claude" else []
                 by_native = {message["native_id"]: message["sender"] for message in sender_rows
                              if message.get("native_id") is not None}
                 row = {**row, "copy": decision["copy"], "sender": by_native.get}
