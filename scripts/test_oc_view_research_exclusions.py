@@ -124,7 +124,26 @@ def test_unrecorded_exclusions_refuses_naming_set_exclusions() -> None:
     with pytest.raises(research.ScopeError) as exc:
         research.resolve_boom_scope("[ap:PROG03]", room=room)
     assert exc.value.code == "exclusions_not_recorded"
-    assert "oc.sh room exclusions set [ap:PROG03]" in str(exc.value)
+    assert "oc.sh room program-meta set [ap:PROG03] --exclusions <families>" in str(exc.value)
+    assert "room exclusions set" not in str(exc.value)
+
+
+def test_choice_refusal_names_current_exclusion_declaration(monkeypatch) -> None:
+    import oc_view_research as research
+
+    room = _ScopeRoom(
+        programs={"[ap:PROG03]": {"id": "[ap:PROG03]", "excluded_families": []}},
+    )
+
+    def refuse(*args, **kwargs):
+        raise research.posture.SeatChoiceError("exclusions are not recorded", code="not_recorded")
+
+    monkeypatch.setattr(research.posture, "choose_seat", refuse)
+    with pytest.raises(research.ScopeError) as exc:
+        research.choose_boom_seat("gatherer", program="[ap:PROG03]", room=room)
+    assert exc.value.code == "exclusions_not_recorded"
+    assert "oc.sh room program-meta set [ap:PROG03] --exclusions <families>" in str(exc.value)
+    assert "room exclusions set" not in str(exc.value)
 
 
 def test_neon_answerer_deliverable_succeeds_when_conversation_unavailable(monkeypatch, tmp_path: Path) -> None:

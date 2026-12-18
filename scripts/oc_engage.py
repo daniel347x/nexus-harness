@@ -370,7 +370,7 @@ def state_of(look: Mapping[str, Any], conductor: Mapping[str, Any]) -> dict[str,
 #   id=oc-engage@moves_of,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=Evaluate engagement moves from Room lifecycle, Conductor liveness, recorded context and worker askability; busy asks use native next-pause steering. Emit canonical OC_SH launcher paths through published_source.stable_entry without legacy Chinese-exclusion flags.,
+#   comment=Evaluate engagement moves from Room lifecycle, Conductor liveness, recorded context and worker askability; busy asks use native next-pause steering. Emit canonical OC_SH paths with current launch model/variant, program-meta exclusions, Room reopen and quick exclusions templates; optional row stays optional.,
 # ]
 def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     P = f'"{card["handle"]}"'
@@ -399,7 +399,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     )
     halted = "; it waits behind its question unless answered" if card["state"]["word"] == "waiting" else ""
     model = c.get("model") or "‹provider/model›"
-    resume = f"{OC_SH} launch {P} --resume --authority-file A --model {model}"
+    resume = f"{OC_SH} launch {P} --resume --model {model} --variant ‹level›"
     out: list[dict[str, Any]] = []
 
     def opened(move: str, command: str, note: str = "", first: str = "") -> None:
@@ -443,7 +443,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     excl_note = (
         f"; excluded families: {', '.join(excl)}"
         if isinstance(excl, list) and excl
-        else "; exclusions: not recorded (set with oc.sh room exclusions set)"
+        else f"; exclusions: not recorded (declare with oc.sh room program-meta set {P} --exclusions ‹families›)"
         if excl is None
         else ""
     )
@@ -472,7 +472,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
         if live:
             opened("follow-up", f"{OC_SH} steer {P} --rules --file -", f"on stdin: follow-up [ap:‹F›]: ‹words›{halted}")
         else:
-            opened("follow-up", resume, f"{not_live}: the resume carries it, words in file A{halted}")
+            opened("follow-up", resume, f"{not_live}: record the follow-up by handle before resuming{halted}")
     elif live:
         opened("follow-up", f"{OC_SH} steer {P} --rules --record --file -", f"request in his words on stdin{halted}")
     else:
@@ -498,13 +498,13 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     elif status == "not known":
         closed("resume", f"{not_live}: `oc.sh launch` refuses until that is known")
     else:
-        opened("resume", resume, "work Dan asked for, his words in file A; never just to get an answer")
+        opened("resume", resume, "work Dan asked for; choose the successor's thinking level explicitly, never resume just to get an answer")
 
     if sealed:
         opened(
             "reopen",
-            f"{OC_SH} seal {P} --reopen --via manager --authority-file A",
-            "A holds Dan's words and where he said them; then the follow-up and a resume",
+            f"{OC_SH} room reopen {P}",
+            "the primary Manager reopens it on Dan's words; then the follow-up and a resume",
         )
     else:
         closed("reopen", "not sealed")
@@ -512,8 +512,8 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     opened(
         "new",
         f'{OC_SH} quick --parent "‹your session Dock›" --title-file T --job ‹job file› '
-        "--route ‹fresh|fork|scouted› --row ‹CODE› --authority-file A --purpose-file P",
-        f"after your launch reads; cite {card['handle']} under Materials",
+        "--route ‹fresh|fork|scouted› [--row ‹CODE›] --authority-file A --exclusions ‹families›",
+        f"after your launch reads; declare the actual exclusions, write the card's Purpose separately, and cite {card['handle']} under Materials",
     )
     return out
 

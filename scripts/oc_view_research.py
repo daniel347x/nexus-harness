@@ -127,7 +127,7 @@ def _require_room_ok(answer: Any, verb: str) -> dict[str, Any]:
 #   id=oc-view-research@read_program_exclusions,
 #   slice_labels=opc-boom,opc-program-core,
 #   kind=ast,
-#   comment=Read live Room.program(P).excluded_families before any stage start; refuses exclusions_not_recorded naming oc.sh room exclusions set when null.,
+#   comment=Read live Room.program(P).excluded_families before any stage start; refuses exclusions_not_recorded with the current room program-meta set --exclusions declaration when null, without guessing a family list.,
 # ]
 def read_program_exclusions(program: str, *, room: Any = None) -> tuple[str, ...]:
     """Read live excluded_families for one program from Room.program(P); fail closed when unrecorded."""
@@ -149,7 +149,7 @@ def read_program_exclusions(program: str, *, room: Any = None) -> tuple[str, ...
         if raw is None:
             raise ScopeError(
                 f"exclusions_not_recorded: excluded_families is not recorded for {program}; "
-                f"declare it with `oc.sh room exclusions set {program} <families>`",
+                f"declare it with `oc.sh room program-meta set {program} --exclusions <families>`",
                 code="exclusions_not_recorded",
             )
         return _normalize_exclusions(raw)
@@ -276,7 +276,7 @@ def read_stage_exclusions(run: dict[str, Any], *, room: Any = None) -> tuple[str
 #   id=oc-view-research@choose_boom_seat,
 #   slice_labels=opc-boom,opc-allocator,
 #   kind=ast,
-#   comment=Choose one Boom stage seat strictly through oc_seat_posture.choose_seat(..., program=P) after live exclusion verification; allows GPT and Neon on protected programs alike and never reads env overrides.,
+#   comment=Choose one Boom stage seat strictly through oc_seat_posture.choose_seat(..., program=P) after live exclusion verification; names the current room program-meta set --exclusions declaration on an unrecorded-policy refusal and never reads env overrides.,
 # ]
 def choose_boom_seat(
     role: str,
@@ -310,7 +310,7 @@ def choose_boom_seat(
     except posture.SeatChoiceError as error:
         if getattr(error, "code", None) == "not_recorded" and program:
             raise ScopeError(
-                f"exclusions_not_recorded: {error}; declare it with `oc.sh room exclusions set {program} <families>`",
+                f"exclusions_not_recorded: {error}; declare it with `oc.sh room program-meta set {program} --exclusions <families>`",
                 code="exclusions_not_recorded",
             ) from error
         raise ResearchError(str(error), code=getattr(error, "code", None)) from error

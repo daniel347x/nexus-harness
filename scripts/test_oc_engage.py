@@ -187,3 +187,34 @@ def test_busy_workers_are_askable_at_the_next_native_pause(shows):
 def test_engagement_guidance_does_not_teach_queued_asks():
     source = Path(engage.__file__).read_text(encoding="utf-8")
     assert "queues for delivery after its turn closes" not in source
+
+
+@pytest.mark.parametrize(
+    "lifecycle,move,expected,retired",
+    [
+        ("open", "resume", "--variant ‹level›", "--authority-file"),
+        ("open", "follow-up", "--variant ‹level›", "--authority-file"),
+        ("open", "boom", 'room program-meta set "[ap:T9Z3NQ]" --exclusions', "room exclusions set"),
+        ("sealed", "reopen", 'room reopen "[ap:T9Z3NQ]"', "--reopen"),
+        ("open", "new", "--exclusions ‹families›", "--purpose-file"),
+    ],
+)
+def test_engagement_hints_use_current_cli(lifecycle, move, expected, retired):
+    card = {
+        "handle": "[ap:T9Z3NQ]",
+        "lifecycle": lifecycle,
+        "kind": "quick",
+        "conductor": {"status": "gone", "live": False, "why": "closed", "room": {}},
+        "state": {"word": "resting"},
+        "workers": [],
+        "excluded_families": None,
+    }
+    hint = next(item for item in engage.moves_of(card) if item["move"] == move)
+    assert hint["open"] is True
+    text = hint["command"] + " " + hint.get("note", "")
+    assert expected in text
+    assert retired not in hint["command"]
+    if move == "new":
+        assert "[--row ‹CODE›]" in hint["command"]
+    if move == "follow-up":
+        assert "words in file A" not in text
