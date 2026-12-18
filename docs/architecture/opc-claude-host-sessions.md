@@ -2,11 +2,11 @@
 
 **Beacon tag:** `opc-claude-host-sessions`.
 **Related diagrams:** [host core](opc-host-core.md) (`opc-host-core`), [host store](opc-host-store.md) (`opc-host-store`), [agents and prompts](opc-agents-prompts.md) (`opc-agents-prompts`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [session lifecycle](opc-session-lifecycle.md) (`opc-session-lifecycle`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/claude_headless/{host,launch,manager,seat_prompt,adoption,census,channels,close_task,controls}.py`, `scripts/claude_manager_headless.py`, `scripts/oc_session_recover.py`, `scripts/oc_unbog.py`, `docs/c7-recovery-doors.md`; includes Wave 30 H6 `af075771f` and Dan's `[ap:U2PV19]` retirement of Manager native subagents). Seams `pending final changed-dependency check`: `retained seams [ap:OG7C7M]` and `B1 C3`.
+**Status:** Replaced whole against merged `a5ee68ab0` source (`scripts/claude_headless/{host,launch,manager,seat_prompt,adoption,census,channels,close_task,controls}.py`, `scripts/claude_manager_headless.py`, `scripts/oc_session_recover.py`, `scripts/oc_unbog.py`, `docs/c7-recovery-doors.md`; includes Wave 30 H6 `af075771f`, H7 delete-guard denial notice, and Dan's `[ap:U2PV19]` retirement of Manager native subagents). Documents exact current ground truth before `[ap:AOSNVP]` Stage 2 changes.
 
-Each live Claude Code generation inside the host is a kernel-held child process bound to one `engine.sqlite3` `sessions` row (`id`, `generation`, `pid`, `pid_start`, `boot_id`, `run_dir`, `transcript_path`, `prompt_source`). There is no Manager native-subagent definition and no host-side state cache: adoption, close, and recovery read `engine.sqlite3`, `host.sqlite3`, and Linux `/proc` + cgroup v2 directly.
+Each live Claude Code generation inside the host is a kernel-held child process bound to one `engine.sqlite3` `sessions` row (`id`, `generation`, `pid`, `pid_start`, `boot_id`, `run_dir`, `transcript_path`, `prompt_source`). There is no Manager native-subagent definition and no host-side state cache: adoption, close, and recovery read `engine.sqlite3`, `host.sqlite3`, and Linux `/proc` + cgroup v2 directly. At `a5ee68ab0`, `host.INITIALIZE_HOOKS` (`host.py:69-78`) registers only `PreToolUse` (`Bash|Grep|Glob`) — omitting `UserPromptSubmit` even though `NativeSession._handle_hook_callback` (`host.py:1069-1105`) listens for `("UserPromptSubmit", "PreToolUse")` to call `sessions.record_transcript_path` — and `hook_response` (`host.py:174-193`) hardcodes `"hookEventName": "PreToolUse"` / `"permissionDecision": "deny"` for every denial.
 
-## 1. Launch, prompt-carrier pinning, FIFO stdio channels, and correlated controls
+## 1. Launch, prompt-carrier pinning, FIFO stdio channels, hooks, and correlated controls (`a5ee68ab0`)
 
 ```mermaid
 flowchart TB
@@ -18,6 +18,7 @@ flowchart TB
 
     subgraph PROC["Kernel-Held Generation (channels.py · host.py · controls.py)"]
         CHAN["channels.py (Protocol channels: 1)<br/>stdin.fifo (zero-buffered) + stdout/stderr files + I-9 OS reads<br/>spawn() · attach() · stdout_drained()"]
+        HOOK["host.INITIALIZE_HOOKS (PreToolUse Bash|Grep|Glob ONLY today)<br/>_handle_hook_callback -> sessions.record_transcript_path (E1) +<br/>root-search & delete-guard (hook_response hardcodes PreToolUse deny)"]
         CTRL["controls.py (correlated native controls)<br/>interrupt (interrupt_settlement) · effort (effort_matches)<br/>(in-place model switch removed -> new generation via seat resume)"]
         CLOSE["close_task.py::stop_generation()<br/>single pidfd-verified stop actuator (open_verified_pidfd)<br/>serves close and restart drain; SIGTERM -> bounded kill"]
     end
@@ -30,17 +31,18 @@ flowchart TB
 
     COMP --> BLD --> CHAN
     BOOT -. "operator cold bootstrap" .-> BLD
-    CHAN --> CTRL & CLOSE
+    CHAN --> HOOK & CTRL & CLOSE
     CHAN -. "across warm restart" .-> ADOPT
     CENS --> ADOPT & CLOSE
     SRECOV --> CHAN
 ```
 
-## 2. Session-carrier and lifecycle boundaries (`2a578068a`)
+## 2. Session-carrier and lifecycle boundaries (`a5ee68ab0`)
 
 | Boundary | Owning module(s) | Verified behavior |
 |---|---|---|
 | Fresh launch vs resume/fork | `launch.py::build_launch`, `host.py` | Fresh launch composes from published snapshot and writes `run_dir/prompt.md`; resume and fork validate snapshot bytes (`prompt.md`, and inherited `agents.json` only if present on source) before spawning. |
+| Hook registration & `transcript_path` | `host.py::INITIALIZE_HOOKS`, `hook_response`, `NativeSession._handle_hook_callback` | At `a5ee68ab0`, only `PreToolUse` (`Bash\|Grep\|Glob`) is registered in `INITIALIZE_HOOKS` (tool-less Claude sessions never fire a hook and keep `transcript_path = NULL`), and `hook_response` hardcodes `PreToolUse` `permissionDecision: "deny"`. |
 | One-shot sealed writer | `launch.py`, `host.py` (H6 `af075771f`) | Uses `output_tokens` and `one_shot_future` with single-source `writer_result` and direct `F1 X4` initialize read. |
 | Warm restart adoption | `adoption.py`, `channels.py`, `census.py` | Outgoing host leaves native children running on kernel FIFOs; successor host re-adopts strictly from `engine.sqlite3`, `host.sqlite3`, and `/proc` witnesses. |
 | Generation stop | `close_task.py::stop_generation` | Opens pidfd verified against `(pid, pid_start, boot_id)` before signalling; never signals an unverified PID. |
