@@ -38,3 +38,33 @@ def test_manager_fork_reference_names_conditional_boundary_and_title():
     assert "`oc_self_fork`" in text
     assert "--before MESSAGE_ID" in text
     assert "--fork-self --title 'Short title'" in text
+
+
+def test_pane_readme_describes_current_session_readers_and_known_ui_gap():
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    for obsolete in ("oc.sh unbog show --json", "oc_meta.places", "Meta's answers"):
+        assert obsolete not in text
+    assert "Room.open_sessions" in text
+    assert "browser census consumer" in text
+    assert "safeToSignIn" in text
+
+
+def test_pane_readme_usage_and_boom_have_no_retired_build_flags():
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    assert "oc.sh usage --account LABEL --refresh" not in text
+    assert "Automatic force reads use `--refresh-only`" not in text
+    assert "carry `--no-chinese`" not in text
+    assert "Boom.enqueue_run" in text
+    assert "Program exclusions" in text
+
+
+def test_manager_account_guide_has_current_login_and_usage_owners():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    for obsolete in ("claude_accounts setup-token", "use `setup-token LABEL`",
+                     "`--refresh` remains", "`--refresh-only` forces",
+                     "monthly fallback", "detached native zero-turn"):
+        assert obsolete not in text
+    assert "oc.sh claude_accounts login LABEL" in text
+    assert "Room.login_watch_health" in text
+    assert "annual credential admits no Claude start" in text
+    assert "same token bytes" in text

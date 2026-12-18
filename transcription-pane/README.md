@@ -55,16 +55,15 @@ reset, pace run-out, the 5h window, or why no warning is shown (browser-only; ac
 **#** button immediately to its left reads open Neon and Claude sessions together, with independent results and
 reading times together above collapsed session details in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
 shows **Checking…** while waiting and **unavailable** on failure, never an invented zero. The button keeps its
-original title-bar slot, without moving the panes. Neon reuses `oc.sh neon_switch quiet --json`:
-the session figure counts distinct execution ids among exact live `agy` processes; each process with an
-unreadable id counts separately. The raw process count remains secondary detail, with each session's PIDs,
-program phrase or standing role and any **not on the host's list** warning. Host records (`health.lifecycle.neon.live`,
-the snapshot or keyed `select`) enrich names but never decide either Neon count. **Safe to sign in** means
-`verdict: "yes"` (a complete scan with zero live `agy` processes, zero open login-file holders and no login-file
-change during the scan), not zero host records or readable ids; non-process quiet failures or incomplete scans
-report **unavailable**, and live processes say **not safe to sign in**. Claude reuses `oc.sh unbog show --json`, paging the existing live
-host list and counting sessions not proved closed, including idle sessions; unknown ownership stays labelled.
-No new host API or automatic closer is involved. Copy remains separate and ungated.
+original title-bar slot, without moving the panes. The server reads both inventories directly through
+`Room.open_sessions`: `/api/claude/open-sessions` returns the open Claude rows and their count;
+`/api/neon/sessions` returns the open Neon rows, the native process census and `safeToSignIn`.
+That Neon boolean is true only when no recorded row has process state `alive` or `not known`
+and the native census is empty. It is not a login-file-holder or credential-change attestation.
+The current browser census consumer still expects a different envelope (`ok`, count fields and
+display rows); it does not consume these server answers successfully. Its **unavailable** result
+is a reader-contract gap, not a zero count or a verified sign-in verdict. The intended count and
+sign-in display still needs that integration; no automatic closer is supplied. Copy remains separate and ungated.
 Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.
 **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
@@ -1052,17 +1051,12 @@ not a reservation registry for concurrent forced launches or completely deleted 
 (its newest Conductor's stored label; `[ap:CORE] · from
 Manager-Session-NNN · N sessions`; a green dot while any member runs) → its Conductor sessions by
 registry number (`-001`, `-002 · resumed` …) → the seats each one started (workers, lead seats, quick
-workers) → their helpers. The tree nests by three facts each row carries, Meta's answers (engine unit 2 §5 M13:
-`oc_meta.places`, one batch read of Meta's index per inventory read): its **program**, its **Conductor number** (a
-Conductor's own registry tenure, else the number its start stamped, else its stamped Conductor's tenure) and its
-**parent** (who started it: a helper's lead, an OpenCode child's parent, else the Conductor its start named). A session
-Meta's index does not hold yet (the keeper's next pass, about five seconds), and every 📦 History row, reads the same three
-from its immutable launch labels by Meta's rules (`ClaudeFacade._lineage`, `opencode_row`; the `[ap:CORE]-NNN` title prefix
-only when no number was stamped); so does each of the three that Meta's answer leaves empty, field by field, so a session
-Meta indexes but cannot place stays where its labels put it. A row sits under its parent when that is listed, else under its Conductor's slot by
-number; with neither it sits at the program's level, noted *Conductor number not recorded*, never placed by a guess (the
-old 120-second rule that put an unnumbered oc_quick worker under row 001 is gone). **A session whose parent is not
-listed sits one level higher with a dim "started by …, not listed" note: never hidden, never under the wrong parent.**
+workers) → their helpers. Managed placement comes from Room's actual session facts, not a second
+index or parsed launch labels. In `opencode_programs.py`, `room_places` indexes the open Room rows;
+`program_rows` and `opencode_row` use their program, parent, role, socket and recorded seat number.
+Native OpenCode session objects supply display facts only. An absent parent or Conductor number
+stays absent; a title prefix, agent name, native parent id or age is not a substitute attribution.
+Historical conversation reads use their recorded History facts, not a reconstructed live tenure.
 
 **Full program names:** program headers use the newest Conductor's stored session label directly, without
 a Workflowy lookup, name cache or delayed enrichment. The launcher stores the full program name; the pane
@@ -2833,27 +2827,17 @@ relabelled current or assumed refilled. `renew=1` never reaches Neon; a Neon fai
 is nested in `neon.error` and never fails Claude or GPT. Registry paths, transcripts, credentials and
 provider tokens are not browser fields.
 
-When the shared usage reader supplies an annual fallback for that label and enrolled revision, desktop
-**Quota & switching** and phone **Context → Claude Max** identify the Claude Code rate-limit frame and its
-actual observation time. A valid frame shows weekly use and reset, and a short window only if supplied.
-After 120 seconds or the window's reset, that figure is unknown. Fable, spend, caps and banked resets
-are monthly details: retained figures keep their own observation times, or show unknown if absent.
-Banked resets show their count and next expiry on the banked list's own clock, independently of
-the monthly quota status; a retained, hour-old or rate-limited banked list is labelled stale.
-Expired grants no longer count, and a missing list is unknown, not zero.
-Native overage is provider state, not a dollar balance. The monthly sign-in warning
-and its private action still apply. This changes neither the default for new work nor the measured
+The usage endpoint delegates to `oc.sh usage --json`, optionally focused with `--account LABEL`.
+For Claude, `oc_usage.claude_usage` verifies the enrolled account's native authentication and reads
+profile and usage on the same token bytes, checking identity and billing scope. The bound reader's
+shared 60 s memo per exact token is the only cache on this path. Returned windows and extra usage
+are provider facts; an unavailable reading stays unknown, not zero or another account's allowance.
+This route supplies no annual-token fallback, banked-reset reader or detached login renewal.
+Those intended displays need an actual current owner before they can be claimed as working.
+Renew an enrolled Claude login explicitly with `oc.sh claude_accounts login LABEL`; ordinary usage
+reads do not renew it. Only `oc.sh usage --provider grok --renew` is a usage-command renewal act.
+Neither reading quota nor renewing a login changes the selected account for new work or the measured
 session context gauge.
-
-`scripts/oc_usage.py` also shares that endpoint snapshot/backoff with CLI readers under an identity-keyed
-interprocess lock (`$XDG_STATE_HOME/opencode-companion/claude-usage/`, default `~/.local/state/…`). Ordinary
-quota TTL is 120 s, banked resets 1 h (their own age is shown); deliberate Refresh / `oc.sh usage --account LABEL --refresh`
-can renew the due login and refresh both. Automatic force reads use `--refresh-only`, keeping the existing 30 s
-request minimum without a native spawn. A local expiry check never stamps a request attempt, and a renewed login
-is read immediately rather than replaying that error through the 120/30 s gates. A 429 honours `Retry-After` (seconds or HTTP date), else
-waits 2 min, growing to 30 min on repeats; no reader bypasses the failing endpoint's gate. Quota is read
-first, so banked-reset throttling cannot starve it. `requests.jsonl` there records actual
-endpoint attempts, account label, parent caller and status only (bounded 1 MiB, no credentials or bodies).
 Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
 is needed for view/cancel controls alone. Observer retirement/recovery notices require a separately authorized
 guarded Claude-host restart to load the new host Python; these repository changes do not activate it themselves.
@@ -4697,8 +4681,11 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   agents and each role's resolved default, computed fresh per request, with no child and no reuse.
   The CLI's `summary.update.state` and `update.runId` drive subsequent `operation` observations through `--wait-on`,
   without re-asking or re-running the question selector. A failed update is not mistaken for success because a stand-in
-  account was ready. Company-facing builds use the CLI's own identity predicate and carry `--no-chinese`; history reads
-  carry no build flags. Shared editor host: `static/boom-question.js`; additive program context: `context-service.js`.
+  account was ready. Program exclusions belong to the run owner's admission, not a browser-supplied build flag.
+  The current bridge's cast response displays static catalog status and declared defaults; it does not certify a
+  program-filtered permitted cast. Ask and rebuild delegate to `Boom.enqueue_run`; an absent producer returns
+  `boom_enqueue_unavailable`, not a substitute CLI launch. History reads carry no build flags.
+  Shared editor host: `static/boom-question.js`; additive program context: `context-service.js`.
 - **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart
   Boom says it needs the pane server restarted once. Its data comes from `oc.sh view --json`; a CLI without it answers
   with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
