@@ -122,7 +122,6 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   (the stdlib `WorkflowyHTTP` client has no such limit). Socket timeouts are unchanged. `map_refresh` prints its invocation key before launch and its job id afterwards,
   then follows that same job through reconnects; never re-fire it after an unknown launch. `steer --record` recovers
   only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
-  `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
   A confirmed-active detached refresh at its observer budget reports “refresh still running” and exits 0 only for a
   proven Manager; poll that job, never re-fire. Internal and Conductor callers retain exit 5. Unknown launch,
   readiness and transport observations stay non-zero.
@@ -133,20 +132,16 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   coverage beside the legacy `sessions` retry projection. Provider return resolves relay authority, not native
   step closure. Separate content-free `step_unresolved` display evidence survives ordinary row pruning and warm
   proxy restarts until that exact step ends or its native generation retires. The lean surfaces condense these
-  facts (`scripts/oc_relay_marker.py`): the boom's
-  running/recent rows, every `seat wait` return but done, and `seat info` by default show at most one marker per
-  session, `⚠ final reply reached proxy 3m ago, turn still open`, only when the newest reply reached the proxy,
-  nothing streams since and the turn stayed open past its kind's threshold (final text 2 min, unparsed 5 min,
-  tool call 15 min, a bad relay end 1 min). A completed reply with an exactly bound open step and settled tools
-  uses 2 min from the later of reply completion, native provider return and tool settlement, including a
-  tool-call reply; ordinary turns closing within seconds show nothing new.
-  `seat info SID --relay` prints the exact unresolved-authority list (every unresolved
-  ending and coverage line) before slow native/history reads. Exit codes and
-  polling remain unchanged: 0 needs native run-ended proof, 2 still running at `--max`, 5 UNKNOWN, 1 gone,
-  9 superseded (and existing Manager-fork outcomes). Relay/provider/tool/step phases are independent facts,
-  never a hang verdict or an early wake. Missing shared provider IDs say `native step binding unavailable`;
-  unavailable proxy/native evidence is explicit, never an empty/healthy inventory. Nothing acts on these facts.
-  `OC_PROXY_URL` also redirects these readers to an isolated proxy.
+  facts (`scripts/oc_relay_marker.py`): current running and Boom view callers use a display-only marker such as
+  `⚠ proxy final reply ended 3m ago (unresolved)`. The formatter has no duration threshold: it selects the newest
+  ended stream only when its reported `unresolved` or `step_unresolved` flag is set, and says nothing while a
+  non-retried stream is in flight. Age uses the supplied proxy clock; without one it is omitted. A bad relay phase
+  is named from the payload, not classified as a hang. Exact facts remain at `/_proxy/status?session=SID` on the
+  configured proxy. The library's `info_lines(..., full=True)` can render `oc_stream_status.status_lines`, but
+  the current `seat info` command is a separate `Room.session` projection and does not call that helper.
+  A marker is not a completion or hang verdict, a Mail input receipt, an exit-code policy or an early wake.
+  Missing proxy/native coverage remains explicit; nothing acts on these display facts. The readers retain
+  `OC_PROXY_URL` for an explicitly configured proxy.
   Numerical accounting stays in `~/.local/state/opencode-companion/openai-usage.jsonl`, now written by the proxy
   independently of `log_summary`. Schema 2 cites exact call/exchange/upstream-attempt identities, typed terminals
   and missing/unknown usage; it has no legacy cancel annotation or body head. Fingerprints are stamped
@@ -1273,9 +1268,10 @@ oc.sh checkin [--until TIME] [--json]
 
 Fresh Neon workers use the same seat commands: `oc.sh seat quick --agent quick-neon-xhigh --socket "[ap:JOB]"
 --program "[ap:PROG]" --no-wait`, `seat info agy-UUID`, and `seat socket "[ap:JOB]"`. `seat info agy-UUID` prints
-concise status by default (`--tail N` reads the committed `turn_reply`); `seat info agy-UUID --diagnostics` is the
-detailed inspection route (raw host, delivery and context records; redirect to a file on long histories). Delivery
-proof and residency qualifications remain visible; a retained pointer is not delivery. Its bound `context_status` tool
+the declared `Room.session` fields by default, including live context and last-turn outcome when recorded.
+`--tail N` optionally reads the latest assistant reply from the engine conversation as display-only text; it is
+not a committed turn-reply or raw-host diagnostic route and is not native delivery proof. A retained pointer is
+not delivery. Its bound `context_status` tool
 reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
 concern at 95% (about 473,388), separately from the reported 1,048,576 native window (advice, not refusals). Native
 `H4` host carrier details and `M2` Manager-outcome exit conventions reconcile in `10d`

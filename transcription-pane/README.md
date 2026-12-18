@@ -2256,8 +2256,9 @@ current behavior only.
   first message (M1), and never sends the opening a second time. The OpenCode route never
   touches the Claude host, so it is the crisis route while that host is down. The pane never runs
   `oc.sh session sub` itself: the new sub-session runs it per [ap:M8T0EO], creating its sub-Dock and
-  page, recording its `NNN-x` label and page on its own `manager_sub` row, and stamping
-  `--session 219-b` from then on.
+  page. Its attested `manager_sub` identity can declare the `NNN-x` label and page on its own Room row;
+  the command reports the actual declaration outcome. Later tooling uses the attested caller identity,
+  not a caller-supplied session stamp. Creating the pages alone does not prove the Room declaration succeeded.
 * **＋ and ↳ in the conversation's top row** (desktop): the same two buttons as glyphs, the words in
   their tooltips, at the very right of `#history-topbar`, siblings of the ribbon and never inside it
   (`activity()` rewrites the ribbon every second). `renderNewManager` hides and disables them on

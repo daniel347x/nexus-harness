@@ -105,8 +105,10 @@ def observer_note(payload) -> str | None:
 
 
 def info_lines(payload, session: str, *, full: bool = False) -> list[str]:
-    """Proxy lines for `seat info`: raw retry lines (no time-window filter), marker, and observer note;
-    full=True (`--relay`) returns `oc_stream_status.status_lines`."""
+    """Library proxy formatter: retry lines, marker and observer note; full=True returns status_lines.
+
+    This helper is not wired into the Room-backed seat info command.
+    """
     from oc_stream_status import retry_lines, status_lines
     if full:
         return status_lines(payload, session)
@@ -123,7 +125,7 @@ def relay_footer(lines, payload) -> list[str]:
         footer.append("note: " + note)
     if any("⚠ proxy " in line for line in lines):
         footer.append("⚠ = proxy reported an ended reply with unresolved status (raw proxy fact); "
-                      "exact relay facts: oc.sh seat info SID --relay")
+                      "exact proxy facts: /_proxy/status?session=SID on the configured proxy")
     return footer
 
 
