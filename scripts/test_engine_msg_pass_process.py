@@ -990,6 +990,41 @@ def test_claude_host_i12_write_forwards_delivery_queue_and_steer(tmp_path: Path)
         store.close()
 
 
+def test_neon_steer_bypasses_waiting_queue_without_releasing_it_on_an_older_reply(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "agy-steered", engine="antigravity", model="google/gemini-4-neon")
+            first = _insert_msg(tx, key="native-first", to="agy-steered")
+            queued = _insert_msg(tx, key="native-queue", to="agy-steered", delivery="queue")
+            question = _insert_msg(tx, key="native-question", to="agy-steered", kind="ask", delivery="steer")
+        sent = []
+
+        def deliver(mid):
+            return pass_one(
+                store, mid, halt_lock_path=tmp_path / "no-halt.lock",
+                host_send=lambda engine, payload: sent.append(dict(payload)) or {"status": "written"},
+                read_proc=lambda *_: "alive", capture_self_witness=lambda _: dict(_WITNESS),
+                exts=_empty_exts(),
+            )
+
+        assert deliver(first)["outcome"] == "passed"
+        assert deliver(queued)["reason"] == "neon_prompt_open"
+        assert deliver(question)["outcome"] == "passed"
+        assert sent[-1]["delivery"] == "steer"
+        assert f"M-{question}" in sent[-1]["text"] and "room answer" in sent[-1]["text"]
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET replied_at = 1010.0 WHERE id = ?", (first,))
+        assert deliver(queued)["reason"] == "neon_prompt_open"
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET replied_at = 1020.0 WHERE id = ?", (question,))
+        assert deliver(queued)["outcome"] == "passed"
+        assert sent[-1]["delivery"] == "queue"
+    finally:
+        store.close()
+
+
 def test_neon_queue_accepted_and_held_until_recorded_reply(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:

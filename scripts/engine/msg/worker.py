@@ -232,15 +232,16 @@ def check_claim_predicates(
     else:
         return False, "unknown_engine", None, None, None
 
-    # Neon one-prompt predicate (§5.2): hold while any row on this generation is passing,
-    # not known, or passed with replied_at IS NULL.
+    # Native Neon steers may overlap prompt RPCs. Uncertainty still holds every kind;
+    # only explicit queues wait for all successful prior prompt replies.
     if engine == "antigravity":
         blocking = tx.execute(
             """SELECT 1 FROM messages
                WHERE passed_to = ? AND generation = ?
-                 AND (state IN ('passing', 'not known') OR (state = 'passed' AND replied_at IS NULL))
-               LIMIT 1""",
-            (sess["id"], sess["generation"]),
+                  AND (state IN ('passing', 'not known') OR (state = 'passed' AND replied_at IS NULL))
+                  AND (? = 'queue' OR state != 'passed')
+                LIMIT 1""",
+            (sess["id"], sess["generation"], row["delivery"]),
         ).fetchone()
         if blocking is not None:
             return False, "neon_prompt_open", None, None, None
@@ -271,14 +272,16 @@ def check_claim_predicates(
     if not is_due:
         return False, "wake_not_due", None, None, None
 
-    # FIFO per address: an older non-superseded due waiting row on the same `to` passes first
-    # (unless this row is the target holder's own seat_input, which leads all other messages).
+    # FIFO per address and delivery class on Neon: a held queue must not strand a steer.
+    # The holder's own seat_input still leads all other messages.
     if sess["seat_input"] is None or int(row["id"]) != int(sess["seat_input"]):
         earlier_rows = tx.execute(
-            'SELECT id, kind, wake, carry_of FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
+            'SELECT id, kind, wake, carry_of, delivery FROM messages WHERE "to" = ? AND state = \'waiting\' AND id < ? ORDER BY id ASC',
             (row["to"], int(row["id"])),
         ).fetchall()
         for erow in earlier_rows:
+            if engine == "antigravity" and row["delivery"] == "steer" and erow["delivery"] == "queue":
+                continue
             eroot = int(erow["carry_of"]) if erow["carry_of"] is not None else int(erow["id"])
             if state_messages.is_superseded(tx, eroot):
                 continue
@@ -561,7 +564,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings plus single-store seats_fork_reports receipt_ap/human_page_ap via state_messages.covered_target_message_id for manager_fork covered rings, composes delivered text with every held rang_on condition and claim-time evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
+#   comment=Per-claim Mail delivery: attest liveness/generation, exclusions, first input, wakes and claim witness; serialize passing writes and preserve uncertain Neon holds while allowing native steers past open prompts and older explicit queues. Compose canonical message and claim-time evidence, mark before the single native adapter write, then commit its witness-checked passed/refused/not-known outcome and any required carry or notice.,
 # ]
 def pass_one(
     store: Store,

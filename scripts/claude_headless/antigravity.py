@@ -9,8 +9,8 @@ Single OS-process owner per Neon generation:
   (``CollectMode=inactive-or-failed``), with zero ``--timeout`` flag, zero polling, and zero
   unscoped fallback, pre-subscribing to unprivileged system D-Bus ``JobRemoved`` before the call
   and attesting ``/proc/<pid>/cgroup`` before releasing the exec gate.
-- Enforces one-prompt-at-a-time ``I-12`` delivery (accepting ``delivery='steer'|'queue'``) and
-  commits coupled ``messages.replied_at`` / ``reply_error`` / ``neon-reply-error:`` notice in
+- Uses native overlapping ``session/prompt`` for ``I-12`` steers and holds explicit queue rows
+  on recorded outstanding replies, committing ``messages.replied_at`` / ``reply_error`` / ``neon-reply-error:`` in
   the exact ``sessions.record_output`` transaction under R32-1's two-case generation fence.
 - Stops generations strictly via ``close_task.stop_generation`` (``reason='close'`` for I-8 or
   internal ``reason='replace'`` during admitted live-generation replacement), clearing ``run_scope``
@@ -1479,7 +1479,7 @@ def _drain_spool_file_to_eof(
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Own one Neon ACP generation over zero-buffered FIFO channels backed strictly by engine.sqlite3: setup confirms immutable sessions.model once, I-12 send enforces one-prompt-at-a-time and reply coupling, and stdout/exited commit read_offset, coupled replies, and scope-verified drained_generation under R32-1.,
+#   comment=Own one Neon ACP generation over zero-buffered FIFO channels backed strictly by engine.sqlite3: setup confirms immutable sessions.model once, I-12 steers use native overlapping prompts while explicit queues wait for recorded replies, and stdout/exited commit read_offset, exact request-id replies, and scope-verified drained_generation under R32-1 without a resident prompt shadow.,
 # ]
 class Native:
     """In-memory OS-process owner for one live Neon generation backed strictly by engine.sqlite3."""
@@ -1546,7 +1546,6 @@ class Native:
         self.tasks: list[asyncio.Task[Any]] = []
         self.pending: dict[str, asyncio.Future[Any]] = {}
         self.control_rpcs: set[str] = set()
-        self.active_prompt_rpc: str | None = None
         self._replaying_load = False
         self._recorded_transcript_path: str | None = None
 
@@ -1747,7 +1746,7 @@ class Native:
         native_id_val: str,
         witness: Mapping[str, Any],
     ) -> tuple[str, str] | None:
-        """Synchronous store check for Neon I-12 send including one-prompt-at-a-time replied_at hold."""
+        """Validate the claimed I-12 row; only its explicit queue delivery waits for prior prompt replies."""
         engine_store = self.host.engine_store
         if engine_store is None:
             return ("engine_store_unavailable", "engine.sqlite3 store is not configured")
@@ -1769,23 +1768,9 @@ class Native:
             if srow["pid"] is None:
                 return ("process_not_recorded", f"session {self.execution_id!r} generation {self.generation} has null pid")
 
-            # U3-P4: Neon one-prompt-at-a-time — hold next message until any prior passed prompt in this
-            # generation has replied_at committed on its messages row.
-            unreplied = snap.read(
-                """SELECT id, native_id FROM messages
-                   WHERE passed_to = ? AND generation = ? AND state = 'passed' AND replied_at IS NULL
-                   LIMIT 1""",
-                (self.execution_id, self.generation),
-            )
-            if unreplied:
-                return (
-                    "prompt_open",
-                    f"prior message M-{unreplied[0]['id']} on generation {self.generation} has no replied_at yet",
-                )
-
             mrows = snap.read(
                 """SELECT state, passed_to, native_id, generation, marked_at,
-                          claim_pid, claim_start, claim_boot
+                          claim_pid, claim_start, claim_boot, delivery
                    FROM messages WHERE id = ?""",
                 (message_id,),
             )
@@ -1808,13 +1793,25 @@ class Native:
                 or mrow["claim_boot"] != witness.get("boot_id")
             ):
                 return ("witness_mismatch", f"message M-{message_id} claim witness does not match caller")
+            if mrow["delivery"] == "queue":
+                unreplied = snap.read(
+                    """SELECT id, native_id FROM messages
+                       WHERE passed_to = ? AND generation = ? AND state = 'passed' AND replied_at IS NULL
+                       LIMIT 1""",
+                    (self.execution_id, self.generation),
+                )
+                if unreplied:
+                    return (
+                        "prompt_open",
+                        f"prior message M-{unreplied[0]['id']} on generation {self.generation} has no replied_at yet",
+                    )
         return None
 
     # @beacon[
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=I-12 Neon one-prompt-at-a-time write-and-answer: accepts required delivery ('steer'|'queue'), verifies engine.sqlite3 passing/marked/witness row and absence of any unreplied prompt, writes one JSON-RPC session/prompt over zero-buffered FIFO, and answers written only once drain() empties Python's buffer (zero host receipts or subscriptions reads).,
+    #   comment=I-12 Neon write-and-answer: validates required delivery and the exact engine.sqlite3 passing/marked/witness row, uses native overlapping session/prompt for steer and the stored row's outstanding-reply hold for explicit queue, and answers written only once drain() empties Python's buffer; no prompt shadow, host receipts or subscriptions reads.,
     # ]
     async def send(
         self,
@@ -1826,7 +1823,7 @@ class Native:
         text: str,
         delivery: Any = None,
     ) -> dict[str, Any]:
-        """Deliver one I-12 prompt to Neon ACP stdin (one prompt at a time; zero host receipts)."""
+        """Write one I-12 ACP prompt; native steering may overlap a prior prompt RPC."""
         if delivery not in ("steer", "queue"):
             return {
                 "status": "refused",
@@ -1860,13 +1857,6 @@ class Native:
             return {"status": "refused", "code": "session_closing", "detail": "session is closing or gone"}
         if not self.setup_complete or not self.ready.is_set():
             return {"status": "refused", "code": NATIVE_NOT_READY, "detail": "Neon session setup is not ready"}
-        if self.active_prompt_rpc is not None:
-            return {
-                "status": "refused",
-                "code": "prompt_open",
-                "detail": f"prompt RPC {self.active_prompt_rpc!r} is still open on generation {self.generation}",
-            }
-
         store_err = self._check_store_send_row(
             message_id=message_id,
             native_id_val=native_id,
@@ -1875,7 +1865,7 @@ class Native:
         if store_err is not None:
             return {"status": "refused", "code": store_err[0], "detail": store_err[1]}
 
-        # ACP has no native priority:'later' field; one prompt at a time handles both steer and queue cleanly.
+        # A second session/prompt natively steers the running turn; explicit queue is held by the Store check.
         frame = {
             "jsonrpc": "2.0",
             "id": native_id,
@@ -1896,16 +1886,11 @@ class Native:
                 return ("session_closing", "session closed or exited before write")
             if not self.setup_complete or not self.ready.is_set():
                 return (NATIVE_NOT_READY, "Neon session not ready at write guard")
-            if self.active_prompt_rpc is not None:
-                return ("prompt_open", f"prompt RPC {self.active_prompt_rpc!r} is already open")
             return self._check_store_send_row(
                 message_id=message_id,
                 native_id_val=native_id,
                 witness=witness,
             )
-
-        def on_write_start() -> None:
-            self.active_prompt_rpc = native_id
 
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.writes.put_nowait(
@@ -1913,7 +1898,6 @@ class Native:
                 "kind": "prompt",
                 "data": frame_bytes,
                 "guard": pre_write_guard,
-                "on_start": on_write_start,
                 "future": fut,
                 "message_id": message_id,
                 "native_id": native_id,
@@ -1966,10 +1950,6 @@ class Native:
                             fut.set_result({"status": "refused", "code": code, "detail": detail})
                         self.writes.task_done()
                         continue
-
-                on_start = item.get("on_start")
-                if on_start is not None:
-                    on_start()
 
                 self.writer_busy = True
                 self.writer_idle.clear()
@@ -2061,7 +2041,6 @@ class Native:
         context_at: float | None = None
         neon_replies: list[tuple[str, float | None, str | None]] = []
         control_rpc_reply: tuple[str, bool, Any] | None = None
-        cleared_prompt_rpc: str | None = None
         permission_write: bytes | None = None
 
         identity = frame.get("id")
@@ -2079,8 +2058,7 @@ class Native:
                 # Correlated ACP session/prompt reply (works live and after warm adoption without shadow tables).
                 result_obj = frame.get("result")
                 has_prompt_reply = (
-                    id_str == self.active_prompt_rpc
-                    or "error" in frame
+                    "error" in frame
                     or (isinstance(result_obj, Mapping) and "stopReason" in result_obj)
                 )
                 if has_prompt_reply:
@@ -2089,8 +2067,6 @@ class Native:
                         err_val = frame["error"]
                         reply_error = err_val if isinstance(err_val, str) else _canonical(err_val)
                     neon_replies.append((id_str, time.time(), reply_error))
-                    if self.active_prompt_rpc == id_str:
-                        cleared_prompt_rpc = id_str
         elif frame.get("method") == "session/request_permission":
             params = frame.get("params") if isinstance(frame.get("params"), Mapping) else {}
             options = params.get("options") if isinstance(params.get("options"), list) else []
@@ -2138,8 +2114,6 @@ class Native:
                     fut.set_exception(payload)
                 else:
                     fut.set_result(payload)
-        if cleared_prompt_rpc is not None and self.active_prompt_rpc == cleared_prompt_rpc:
-            self.active_prompt_rpc = None
         if permission_write is not None:
             self.writes.put_nowait({"kind": "permission", "data": permission_write})
 

@@ -139,10 +139,10 @@ def test_steer_reports_neon_prompt_open_on_direct_seat_and_keyed_retry_and_warns
     try:
         ap = oc_steer.build_parser()
 
-        # 1. Direct Neon worker with close_on_done=1 and prompt open -> commits (no close_on_done refusal), receipt line 1, neon_prompt_open line 2!
+        # An explicitly queued message reports its recorded hold without refusing close_on_done.
         out1: list[str] = []
         err1: list[str] = []
-        args1 = ap.parse_args(["--sid", "agy_open_prompt", "--writes", "--key", "k-open-1", "--file", str(steer_file)])
+        args1 = ap.parse_args(["--sid", "agy_open_prompt", "--writes", "--queue", "--key", "k-open-1", "--file", str(steer_file)])
         rc1 = oc_steer._run_impl(args1, store=store, env=caller_env, out=out1.append, err_out=err1.append)
         assert rc1 == 0
         assert err1 == []
@@ -164,7 +164,7 @@ def test_steer_reports_neon_prompt_open_on_direct_seat_and_keyed_retry_and_warns
 
         # 3. Seat target program:[ap:STVIS1] whose current holder is Neon with prompt open -> reports neon_prompt_open naming holder!
         out3: list[str] = []
-        args3 = ap.parse_args(["[ap:STVIS1]", "--writes", "--file", str(steer_file)])
+        args3 = ap.parse_args(["[ap:STVIS1]", "--writes", "--queue", "--file", str(steer_file)])
         rc3 = oc_steer._run_impl(args3, store=store, env=caller_env, out=out3.append)
         assert rc3 == 0
         assert len(out3) == 2
@@ -189,5 +189,12 @@ def test_steer_reports_neon_prompt_open_on_direct_seat_and_keyed_retry_and_warns
         assert "to=agy_already_closed" in out5[0]
         assert "target_closed" in out5[1]
         assert "session_closed" in out5[1]
+
+        # Default steers and asks must not claim a native turn-boundary hold.
+        for kind in ("--writes", "--asks"):
+            ordinary: list[str] = []
+            args = ap.parse_args(["--sid", "agy_open_prompt", kind, "--file", str(steer_file)])
+            assert oc_steer._run_impl(args, store=store, env=caller_env, out=ordinary.append) == 0
+            assert len(ordinary) == 1 and "delivery=steer" in ordinary[0]
     finally:
         store.close()

@@ -767,7 +767,7 @@ def _neon_delivery_visibility_note(room: Room, row: Mapping[str, Any]) -> str | 
     msg_state = row.get("state")
     is_seat = to_addr in vocab.STANDING_SEATS or to_addr.startswith("program:")
     if is_seat:
-        if msg_state != "waiting":
+        if msg_state != "waiting" or row.get("delivery") != "queue":
             return None
         seat_ans = room.seat(to_addr)
         if not isinstance(seat_ans, Mapping) or not seat_ans.get("ok"):
@@ -805,7 +805,7 @@ def _neon_delivery_visibility_note(room: Room, row: Mapping[str, Any]) -> str | 
             )
         return None
 
-    if base_sess.get("engine") != "antigravity" or msg_state != "waiting":
+    if base_sess.get("engine") != "antigravity" or msg_state != "waiting" or row.get("delivery") != "queue":
         return None
     live_ans = room.session(to_addr, live=True)
     if not isinstance(live_ans, Mapping) or not live_ans.get("ok"):

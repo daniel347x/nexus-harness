@@ -1006,7 +1006,7 @@ def _answer_delivery_visibility(room: Room, msg: dict) -> dict | None:
     msg_state = msg.get("state")
     is_seat = to_addr in vocab.STANDING_SEATS or to_addr.startswith("program:")
     if is_seat:
-        if msg_state != "waiting":
+        if msg_state != "waiting" or msg.get("delivery") != "queue":
             return None
         seat_ans = room.seat(to_addr)
         if not isinstance(seat_ans, dict) or not seat_ans.get("ok"):
@@ -1059,7 +1059,7 @@ def _answer_delivery_visibility(room: Room, msg: dict) -> dict | None:
             }
         return None
 
-    if base_sess.get("engine") != "antigravity" or msg_state != "waiting":
+    if base_sess.get("engine") != "antigravity" or msg_state != "waiting" or msg.get("delivery") != "queue":
         return None
     live_ans = room.session(to_addr, live=True)
     if not isinstance(live_ans, dict) or not live_ans.get("ok"):
@@ -1082,7 +1082,7 @@ def _answer_delivery_visibility(room: Room, msg: dict) -> dict | None:
 #   id=oc-room@_mail_answer,
 #   slice_labels=opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Answer one ask M-<n> with --file F only via I-3 attested Mail.send(kind='answer', reply_to=n, body=body); post-commit appends to the root ask's record AP as a loud non-rolling-back display when set and reports read-only Room neon_prompt_open or direct target_closed visibility without refusing close_on_done=1 or adding a deliverer.,
+#   comment=Answer one ask M-<n> with --file F via I-3 attested Mail.send(kind='answer', reply_to=n, body=body) using steering delivery; append the answer to its record AP after commit when set, and report direct target_closed or an explicit queued Neon hold from Room without a second deliverer or close_on_done refusal.,
 # ]
 def _mail_answer(room: Room, a: dict, *, env=None, wf_factory=None) -> dict:
     """Answer one ask (exact 2 CLI args: M-<n> and --file F); post-commit record append never rolls back."""
