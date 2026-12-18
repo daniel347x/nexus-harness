@@ -185,9 +185,10 @@ length plus UTF-8 JSON `{"method": ..., "params": {...}, "caller": "..."}` (`IPC
 `{"ok": false, "error": ..., "message": ..., "code": ..., "extra"?: ...}` (`errors.py`,
 `wire.py`).
 
-- **No silent replay:** `Client.request` distinguishes `HostNotSent` (connect failed before any
-  request byte was written; `connect_wait=True` waits only here) from `HostReplyLost` (bytes may
-  have been written; callers reconcile against `engine.sqlite3` via `Room` and never resend).
+- **No silent replay:** `Client.request` makes one connect attempt and one request. It distinguishes
+  `HostNotSent` (connect failed before any request byte was written) from `HostReplyLost` (a write
+  may have happened). The legacy `connect_wait` and `on_reconnect` keywords are unused. Reconcile
+  actual managed facts through `Room`; a lost reply is not proof that nothing happened.
 - **Caller metrics:** `caller` defaults to `OC_HOST_CALLER` or the entry script's stem and feeds
   `metrics.py` (`verbs`, `verbs_by_operation`, `verbs_by_caller`, `slow_steps` in `health`).
 - **Kernel peer attestation (`Host.connection`):** every connection checks `SO_PEERCRED` UID

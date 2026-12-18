@@ -205,3 +205,34 @@ def test_carry_reference_uses_room_inventory_and_explicit_retry_identity():
                     "sealed and unkept", "does not read Residue or Board",
                     "keeps the verified file"):
         assert current in text
+
+
+def test_manager_gap_guide_uses_one_connect_and_room_facts():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    for obsolete in ("Required launch/Send/steer calls wait through",
+                     "no elapsed cutoff on that", "account-admission ticket",
+                     "120-second", "twelve-second", "one follower follows `changes`",
+                     "query the original receipt", "required callers wait through a connection gap"):
+        assert obsolete not in text
+    for current in ("HostNotSent", "HostReplyLost", "connect_wait", "Room.session",
+                    "claude_context_mcp.bound_call", "no host wait or context cache",
+                    "not an automatic re-admission", "Missing producer receipts remain unresolved"):
+        assert current in " ".join(text.split())
+    assert "#host-gaps-one-attempt-transport-and-recorded-state" in text
+
+
+def test_manager_restart_guide_separates_operation_outcomes_from_fleet_notices():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    for obsolete in ("New notices have a hard", "next queued restart/switch",
+                     "Notice episodes retain", "use the guarded restart, not `--warm`"):
+        assert obsolete not in text
+    for current in ("terminal Windows pop-up", "selection_answer", "not a fleet migration",
+                    "automatic continuation and coverage remain unresolved"):
+        assert current in " ".join(text.split())
+
+
+def test_host_client_guide_does_not_promote_legacy_wait_into_retry():
+    text = (ROOT / "docs" / "claude-headless-host.md").read_text(encoding="utf-8")
+    assert "`connect_wait=True` waits only here" not in text
+    assert "legacy `connect_wait` and `on_reconnect` keywords are unused" in text
+    assert "one connect attempt" in text

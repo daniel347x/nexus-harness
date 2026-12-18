@@ -19,7 +19,9 @@ managed fact columns total. Step 8 (CQ-U9-1 / packet-so-r20) adds `idx_messages_
 `job:oc-engine-daily` rows (open rows on any engine or close-requested Claude/Neon rows whose current
 generation has not been observed drained). Zero SQL defaults, zero foreign keys, zero triggers, and zero
 `records` table (Dan `[ap:ERM79I]`). Step 10 ([ap:FK68LN], [ap:QAYD7K]) adds nullable,
-birth-immutable sessions.app_act without backfill, bringing managed fact columns to 111.
+birth-immutable sessions.app_act without backfill, bringing managed fact columns to 111. Step 11
+([ap:X7XMQ5] rev 3 Gate G4a) adds nullable sessions.stop_note TEXT (zero SQL default, zero index, no
+backfill), bringing managed fact columns to 112 while preserving compatibility floors 9.
 """
 from __future__ import annotations
 
@@ -31,7 +33,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=10-step state DDL: programs 22, sessions 51 including nullable birth-immutable app_act, messages 36 and cutover 2+1; 111 managed facts, unchanged indexes, zero SQL defaults or backfill, and no records table.,
+#   comment=11-step state DDL: programs 22, sessions 52 including step-10 nullable birth-immutable app_act and step-11 nullable stop_note, messages 36 and cutover 2+1; 112 managed facts, unchanged indexes, zero SQL defaults or backfill, and no records table.,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -242,6 +244,8 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     ),
     # Step 10 ([ap:FK68LN], checked delta [ap:QAYD7K]): explicit App act, written once by F1 X1.
     ("ALTER TABLE sessions ADD COLUMN app_act TEXT",),
+    # Step 11 ([ap:X7XMQ5] rev 3 Gate G4a): additive nullable current last-stop scalar (zero default, zero index).
+    ("ALTER TABLE sessions ADD COLUMN stop_note TEXT",),
 )
 
 
@@ -249,10 +253,10 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies state schema 10 through the existing Store.schema owner with compatibility floors 9 for the additive nullable app_act; recorded floors remain monotonic and old rows receive no guessed backfill.,
+#   comment=Applies state schema 11 through the existing Store.schema owner with compatibility floors 9 for additive nullable app_act and stop_note; recorded floors remain monotonic and old rows receive no guessed backfill.,
 # ]
 def ensure(store: Store) -> int:
-    """Install state schema 10 with additive-step compatibility floors 9; never lower a recorded floor."""
+    """Install state schema 11 with additive-step compatibility floors 9; never lower a recorded floor."""
     return store.schema(
         SCHEMA_NAME,
         STATE_SCHEMA,
