@@ -43,7 +43,8 @@ never lifted by `allowed` or `approved`), step 5 `default`, and parser failure `
 RefusalCode = Literal['managed', 'unresolved', 'danger', 'default', 'guard_error']
 HISTORY_PURGE_HINT = 'oc.sh history purge --key K [--apply]'
 DECIDE_HINT = ('A recorded delete decision lets the guard admit this path: '
-               '`oc.sh backup decide --action delete --apply <canonical_path>` records and executes it, and '
+               '`oc.sh backup decide --action delete --by-role ROLE --by-ref REF --reason-file F '
+               '--apply <canonical_path>` records and executes it (supply the actual role, reference and reason), and '
                '`oc.sh backup unaccounted` lists the leftovers worth approving.')
 DESK_HINT = 'oc.sh ask "role:desk"'
 DESK_REVIEW_HINT = (
@@ -586,7 +587,8 @@ def _refusal_message(refusal):
         return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
                 f'Deletes are allowed inside: {ALLOW_LIST}. {DECIDE_HINT} If this delete is genuinely needed, '
                 f'{DESK_REVIEW_HINT} so Desk can record an approved decision with `oc.sh backup decide` and answer '
-                f'with `oc.sh room answer`. Never rephrase a refused delete to get past the guard.')
+                f'with `oc.sh room answer M-<n> --file F` using the actual ask number and answer file. '
+                f'Never rephrase a refused delete to get past the guard.')
     return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
             f'Deletes are allowed inside: {ALLOW_LIST}. Do not delete it; work inside your own scratch or worktree, '
             f'or {DESK_REVIEW_HINT}. Never rephrase a refused delete to get past the guard.')
@@ -866,5 +868,6 @@ def decision_mismatch_message(refusal, result):
     return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. An approved delete decision covers '
             f'this path, but its witness no longer admits it: {reason}{detail}. Nothing in this command ran. Run '
             f'`oc.sh backup unaccounted` to surface the path, then a fresh `oc.sh backup decide --action delete '
-            f'--apply <canonical_path>` decides it from the current bytes (or ask Desk via `{DESK_HINT}`). '
+            f'--by-role ROLE --by-ref REF --reason-file F --apply <canonical_path>` decides it from the current '
+            f'bytes using the actual role, reference and reason (or ask Desk via `{DESK_HINT}`). '
             f'Never rephrase a refused delete to get past the guard.')

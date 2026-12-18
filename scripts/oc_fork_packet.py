@@ -1,6 +1,5 @@
 """Gather a Manager fork's reads by group: the `always` group goes whole into its first message; the `routing` and
-`launch` groups are gathered synchronously on request and saved as files the fork reads when it needs them
-(`oc.sh seat fork-reads`).
+`launch` groups are gathered synchronously on request and saved as files the fork reads when it needs them.
 
 Destination 2 (U9-P1, U9-P12, U9-P13): one synchronous collector per request over declared files, CLI commands,
 and Workflowy. Zero disk read cache, zero daemon executor threads, zero wall-clock deadlines, zero polling loops,
@@ -43,7 +42,7 @@ QUICK_RULES_REL = Path("agents") / "prompts" / "quick_worker_doctrine.md"
 GROUPS = ("always", "routing", "launch")
 """always: whole in the first message. routing: read when the fork routes. launch: read before it launches."""
 LATER = ("routing", "launch")
-"""The groups a fork reads from its saved files (`oc.sh seat fork-reads`), never from its first message."""
+"""The groups a fork reads from its saved files, never from its first message."""
 LAUNCH_DOCTRINE = "Launch doctrine"
 FRAME = (
     "Doctrine pages below were read live and bind you as if you had read them yourself; "

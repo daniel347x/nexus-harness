@@ -4281,7 +4281,7 @@ def _lookup_purge_row_for_restore(room, target_id):
 #   id=history-trim@restore_purged,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, refuses purge_not_purged on non-purged rows for every engine, commits purges(state='restored', restored_at, restored_by) for post-C7 Claude/OpenCode rows, dispatches purged Neon rows with an existing pre-cutover Neon original archive to files-only _restore_antigravity_flow while leaving purges.state='purged', and refuses antigravity_not_archived otherwise.,
+#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, refuses purge_not_purged on non-purged rows for every engine, commits purges(state='restored', restored_at, restored_by) for post-C7 Claude/OpenCode rows, dispatches purged Neon rows with an existing pre-cutover Neon original archive to files-only _restore_antigravity_flow while leaving purges.state='purged', and otherwise refuses antigravity_not_archived with oc.sh search guidance for reduced History.,
 # ]
 def restore_purged(
     key,
@@ -4299,7 +4299,7 @@ def restore_purged(
     require_caller=False,
     now=None,
 ):
-    """Restore an archived Claude/OpenCode conversation (F2 purges->restored or pre-cutover)."""
+    """Restore archived originals; direct purge-only Neon callers to search reduced History."""
     settings = settings or oc_history_settings.load()
     sources = sources or history.Sources()
     result = {'key': key, 'conversations': [], 'history_cleared': [],
@@ -4379,7 +4379,7 @@ def restore_purged(
                     'code': 'antigravity_not_archived',
                     'detail': ('antigravity_not_archived: Antigravity is purge-only and post-cutover '
                                'sessions are not archived as raw bytes; read the reduced History with '
-                               'oc.sh history show or oc.sh search'),
+                               'oc.sh search'),
                     'differences': [],
                     'not_imported': [],
                 })
@@ -4662,8 +4662,7 @@ def _restore_antigravity_flow(con, settings, sources, host, result, row, room, a
         item.update(outcome='refused', code='antigravity_not_archived',
                     detail=('antigravity_not_archived: no original exists at ' + str(path)
                             + '; Antigravity is purge-only and post-cutover sessions are not '
-                            'archived as raw bytes; read the reduced History with oc.sh history show '
-                            'or oc.sh search'))
+                            'archived as raw bytes; read the reduced History with oc.sh search'))
         return _log_restore(result, settings)
     try:
         original = history.read_original(path)

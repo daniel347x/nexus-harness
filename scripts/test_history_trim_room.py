@@ -738,7 +738,7 @@ def test_restore_precutover_antigravity_original_files_only_and_refuses_postcuto
         refused_item = refused['conversations'][0]
         assert refused_item['outcome'] == 'refused'
         assert refused_item['code'] == 'antigravity_not_archived'
-        assert 'oc.sh history show' in refused_item['detail']
+        assert 'oc.sh history show' not in refused_item['detail']
         assert 'oc.sh search' in refused_item['detail']
         assert untouched_host.calls == [] and untouched_room.calls == []
         assert not history.original_path(settings, {'key': key4, 'created_at': CREATED}).exists()

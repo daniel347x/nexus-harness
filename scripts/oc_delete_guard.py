@@ -271,7 +271,7 @@ def cmd_status(
 #   id=opc@oc_delete_guard.send_denial_notice,
 #   slice_labels=opc-claude-seats,opc-delete-guard,opc-mail,
 #   kind=ast,
-#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send with its steering default strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and emits refusal-code-truthful action guidance (danger and managed do not invite oc.sh backup decide).,
+#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send with its steering default strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and emits refusal-code-truthful action guidance with complete decision and correlated-answer templates (danger and managed do not invite backup decisions; ask numbers are caller-supplied).,
 # ]
 def send_denial_notice(
     store: Store,
@@ -284,7 +284,7 @@ def send_denial_notice(
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit one `notice` to `role:desk` keyed `delete-guard:<session>:<call_id>` under I-3 session attestation."""
+    """Commit one attested, call-keyed Desk notice with complete caller-supplied action templates."""
     if not isinstance(session, str) or not session.strip():
         raise StateRefused("invalid_argument", f"session must be a non-empty string, got {session!r}")
     if not isinstance(call_id, str) or not call_id.strip():
@@ -305,10 +305,15 @@ def send_denial_notice(
     elif refusal_code == "danger":
         action_line = (
             "Protected root — cannot be approved via `oc.sh backup decide`; "
-            "inspect the blocked delete and answer any follow-up via `oc.sh room answer`."
+            "inspect the blocked delete and answer any follow-up via `oc.sh room answer M-<n> --file F` "
+            "using the actual ask number and answer file."
         )
     else:
-        action_line = "Review with `oc.sh backup decide` if justified and answer via `oc.sh room answer`."
+        action_line = (
+            "Review with `oc.sh backup decide --action delete --by-role ROLE --by-ref REF "
+            "--reason-file F --apply PATH` if justified, using the actual role, reference, reason and path; "
+            "answer via `oc.sh room answer M-<n> --file F` using the actual ask number and answer file."
+        )
     body = (
         f"Delete guard denied a shell delete in session {norm_session} (call {norm_call_id}).\n"
         f"cwd: {folder}\n"

@@ -79,7 +79,8 @@ OWNER_REMINDER = (
 RELAY_MARKER = "Routed here by"
 RELAY_CLOSE = (
     "If a launch is yours, launch it with the ready line even after the fork has ended, "
-    "or tell the Manager on duty (`oc.sh steer --manager --asks`) naming this steer and the ready line; "
+    "or tell the Manager on duty (`oc.sh steer --manager --asks --file F`) naming this steer and the ready line "
+    "in F; "
     "never name the fork as that launcher, and do not launch when this ask leaves the launch to someone else."
 )
 

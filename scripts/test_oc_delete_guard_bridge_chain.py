@@ -756,7 +756,7 @@ def test_bridge_managed_refusal_suppresses_desk_notice_and_send_denial_notice_bo
         assert row_dng["ok"] is True
         assert "Review with `oc.sh backup decide`" not in row_dng["data"]["body"]
         assert "Protected root — cannot be approved via `oc.sh backup decide`" in row_dng["data"]["body"]
-        assert "`oc.sh room answer`" in row_dng["data"]["body"]
+        assert "`oc.sh room answer M-<n> --file F`" in row_dng["data"]["body"]
 
         # 3. Direct send_denial_notice body wording per refusal code.
         oc_delete_guard.send_denial_notice(
@@ -799,6 +799,7 @@ def test_bridge_managed_refusal_suppresses_desk_notice_and_send_denial_notice_bo
             now=403.0,
         )
         body_default = Room.over(store).message_by_key("delete-guard:ses_worker:call_direct_default")["data"]["body"]
-        assert "Review with `oc.sh backup decide` if justified and answer via `oc.sh room answer`." in body_default
+        assert "`oc.sh backup decide --action delete --by-role ROLE --by-ref REF --reason-file F --apply PATH`" in body_default
+        assert "`oc.sh room answer M-<n> --file F`" in body_default
     finally:
         store.close()

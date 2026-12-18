@@ -1204,7 +1204,7 @@ def check_program_room(r: Report, program: str, *, room: Room | None = None) -> 
         if lifecycle == "open":
             r.ok("program lifecycle", "open")
         elif lifecycle is None:
-            r.bad("program lifecycle", "not recorded — run oc.sh room reopen")
+            r.bad("program lifecycle", f'not recorded — ask the Manager to run oc.sh room reopen "{program}"')
         else:
             r.bad("program lifecycle", str(lifecycle))
         exclusions = prog_data.get("excluded_families")
