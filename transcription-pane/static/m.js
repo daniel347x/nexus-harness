@@ -1962,7 +1962,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (previousName !== next.name || !box.value.trim()) {
       try {
         const opening=order.opening((await loadFirstMessages()).subSession,next.name);
-        form.dataset.defaultOpening=opening;
         if (box.value === before) box.value=opening;
       }
       catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
@@ -2008,8 +2007,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     let parts={text:'',original:null,replySegments:null};
     if (isSub) {
       const tpl=typeof given.opening === 'string' ? given.opening : ($('sub-text')?.value || '');
-      const defTpl=typeof given.defaultOpening === 'string' ? given.defaultOpening : ($('sub-form')?.dataset?.defaultOpening || null);
-      parts=firstOpeningParts(tpl, added, true, defTpl);
+      parts=firstOpeningParts(tpl, added, true);
       if (!parts.text.trim()) { sayStatus('The first message is empty; nothing was started.',true); throw new Error('empty opening'); }
     } else if (given.defaultOpening === false) {
       parts=firstOpeningParts('', added);
@@ -2057,7 +2055,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     if (isSub && $('sub-form')) {
       if ($('sub-text')) $('sub-text').value='';
-      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf=''; $('sub-form').dataset.defaultOpening='';
+      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf='';
     }
     state.launch={...state.launch,sid,phase:'waiting'}; renderNewManager();
     // Select the returned session and read live Room state fresh; no timer or retry.
@@ -2079,9 +2077,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (order?.firstMessage) return order.firstMessage(text,added,sub);
     return added.trim() ? (text.trim() ? text.replace(/\s+$/,'')+'\n\n' : '')+added.trim() : text;
   }
-  function firstOpeningParts(text, added, sub=false, defaultOpening=null) {
+  function firstOpeningParts(text, added, sub=false) {
     const order=globalThis.opcManagerOrder;
-    if (order?.firstMessageParts) return order.firstMessageParts(text,added,sub,defaultOpening);
+    if (order?.firstMessageParts) return order.firstMessageParts(text,added,sub);
     const combined=firstOpening(text,added,sub), words=String(added ?? '').trim(), quote=String(text ?? '').trim();
     if (!words) return {text:combined,original:null,replySegments:null};
     return {text:combined,original:combined,replySegments:quote ? [{kind:'quote',text:quote},{kind:'dan',text:words}] : null};
@@ -2090,7 +2088,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sub=which === 'sub', form=$(sub ? 'sub-form' : 'new-form'), name=String((sub ? form?.dataset?.name : $('new-name').value) || '').trim(), runtime=newRuntime();
     const managerSession=String(form?.dataset?.managerSession || '').trim() || undefined;
     const template=sub ? ($('sub-text')?.value || '') : null, defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
-    return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:sub ? (form?.dataset?.defaultOpening || null) : $('new-opening')?.checked !== false,
+    return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
       ...(managerSession ? {managerSession} : {}), ...(sub ? {subSessionOf:Number(form?.dataset?.subSessionOf)} : {}),
       manager:capturedManager(),
       ...(runtime === 'opencode' ? {} : {model:$('new-model').value.trim() || defaults?.model || '',effort:$('new-effort').value || defaults?.effort || ''})};

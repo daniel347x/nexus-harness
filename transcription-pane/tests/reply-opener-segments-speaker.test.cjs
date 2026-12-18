@@ -310,3 +310,293 @@ test('C: V2 markdown renders H1 heading cleanly after [M-<id>] + blank line', ()
   const fixed = mdCtx.v2RenderMarkdown('[M-11677]\n\n# Important Heading\n\nBody');
   assert.equal(fixed, '<p>[M-11677]</p><h1>Important Heading</h1><p>Body</p>');
 });
+
+// --------------------------------------------------------------------------- Remediation 1 & 2 (ECRB13)
+
+test('ECRB13 F1: firstMessageParts deletes defaultOpening prefix reconstruction; desktop sub-session keeps empty reason as app_notice', async () => {
+  const orderCtx = {};
+  orderCtx.globalThis = orderCtx;
+  vm.createContext(orderCtx);
+  vm.runInContext(readStatic('manager-order.js'), orderCtx);
+  const { firstMessageParts } = orderCtx.opcManagerOrder;
+
+  // Even if a caller passes a 4th arg, prefix-matching and mixed-textarea promotion are gone.
+  const directAppend = firstMessageParts('Sub 443-a.\n\nReason: typed directly', '', true, 'Sub 443-a.\n\nReason: ');
+  assert.equal(directAppend.text, 'Sub 443-a.\n\nReason: typed directly');
+  assert.equal(directAppend.original, null);
+  assert.equal(directAppend.replySegments, null);
+
+  const replacedTpl = firstMessageParts('Completely rewritten template', '', true, 'Sub 443-a.\n\nReason: ');
+  assert.equal(replacedTpl.text, 'Completely rewritten template');
+  assert.equal(replacedTpl.original, null);
+  assert.equal(replacedTpl.replySegments, null);
+
+  // Desktop openNewSub/launchNewSub: no form.dataset.defaultOpening side copy; empty reason stays app_notice.
+  const f = pane();
+  vm.runInContext(readStatic('manager-order.js'), f.ctx);
+  vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub})', f.ctx);
+  f.api.state.backend = 'claude';
+  const launches = [];
+  const resp = data => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+  f.el('claude-sessions-frame').contentWindow = {
+    postMessage() {},
+    opcManagerOrder: f.ctx.opcManagerOrder,
+    opcSidebar: { managerNames: () => [['Manager-Session-443', 'Manager-Session-443']] },
+  };
+  f.ctx.fetch = async (url, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    if (url === '/api/claude/first-messages') {
+      return resp({
+        schemaVersion: 1, backend: 'claude',
+        manager: 'Greetings · Manager-Session-{N}.',
+        subSession: 'Sub {N}-{letter}.\n\nReason: ',
+      });
+    }
+    if (url === '/api/launch-manager') {
+      launches.push(body);
+      return resp({ schemaVersion: 1, ok: true, sid: 'cc-sub-443a' });
+    }
+    if (url.startsWith('/api/v2/sessions/')) return resp({ schemaVersion: 1, session: { id: 'cc-sub-443a' } });
+    if (url === '/api/v2/managers') {
+      return resp({ schemaVersion: 1, primary_seat_number: 443, managers: [{ manager_session: '443', title: 'Manager-Session-443' }] });
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  await f.api.openNewSub();
+  assert.equal(f.el('claude-new-sub-form').dataset.defaultOpening, undefined, 'no defaultOpening side copy on sub form');
+  // Direct hand edit in template box with empty dedicated reason box -> omits original/reply_segments (stays app_notice).
+  f.el('claude-new-sub-text').value = 'Sub 443-a.\n\nReason: edited directly in template box';
+  f.el('claude-new-sub-added').value = '';
+  await f.api.launchNewSub();
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].opening, 'Sub 443-a.\n\nReason: edited directly in template box');
+  assert.equal('original' in launches[0], false);
+  assert.equal('reply_segments' in launches[0], false);
+
+  // Ordinary path with dedicated reason box still sends quote/dan split.
+  await f.api.openNewSub();
+  f.el('claude-new-sub-added').value = 'Investigate timer';
+  await f.api.launchNewSub();
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].original, launches[1].opening);
+  assert.deepEqual(plain(launches[1].reply_segments), [
+    { kind: 'quote', text: 'Sub 443-a.\n\nReason:' },
+    { kind: 'dan', text: 'Investigate timer' },
+  ]);
+});
+
+test('ECRB13 F2a: absent/empty sender on user-role turns (including previously-starred items) fails closed to not recorded', async () => {
+  for (const [label, senderArg] of [
+    ['omitted sender', {}],
+    ['undefined sender', { sender: undefined }],
+    ['null sender', { sender: null }],
+    ['empty sender', { sender: '' }],
+    ['whitespace sender', { sender: '   ' }],
+  ]) {
+    const sent = [];
+    const f = page({
+      item: 'A message from the user:\n[desk:DR-20261217-001] Desk ruling.',
+      writerText: `${source.M}\n### Topic\nSummary.\n${source.D}\n["Acknowledged."]`,
+      beforeSend: context => { sent.push(context); return { acknowledged: true }; },
+    });
+    const turnKey = 'item:claude:sess1@absent-' + label.replace(/\W+/g, '-');
+    assert.equal(
+      f.ctx.opcReply.open({ star: { key: turnKey }, who: 'user', speaker: 'You', text: 'Desk body', ...senderArg }),
+      true,
+      label
+    );
+    assert.equal(f.ctx.opcReply.reply(turnKey).turn.sender, 'not recorded', label);
+    assert.match(f.q('.opc-note-title').textContent, /an earlier message/, label);
+    assert.doesNotMatch(f.q('.opc-note-title').textContent, /your message/, label);
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Acknowledged.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    f.q('.opc-note-save').click();
+    await c.settled();
+    assert.equal(sent.length, 1, label);
+    assert.match(sent[0].text, /This answers an earlier message \(sender not recorded\)/, label);
+    assert.doesNotMatch(sent[0].text, /my message|your message|following up on/, label);
+  }
+
+  // Task notification (sender: 'not recorded', senderLabel: 'task notification') renders task notification label.
+  {
+    const sent = [];
+    const f = page({
+      item: 'A message from the user:\n<task-notification>done</task-notification>',
+      writerText: `${source.M}\n### Task\nTask completed.\n${source.D}\n["Noted."]`,
+      beforeSend: context => { sent.push(context); return { acknowledged: true }; },
+    });
+    const turnKey = 'item:claude:sess1@task-notif';
+    assert.equal(
+      f.ctx.opcReply.open({
+        star: { key: turnKey }, who: 'user', sender: 'not recorded', senderLabel: 'task notification',
+        speaker: 'You', text: '<task-notification>done</task-notification>',
+      }),
+      true
+    );
+    assert.match(f.q('.opc-note-title').textContent, /task notification’s message/);
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Noted.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    f.q('.opc-note-save').click();
+    await c.settled();
+    assert.match(sent[0].text, /This answers the message from task notification/);
+    assert.doesNotMatch(sent[0].text, /my message|your message|following up on/);
+  }
+
+  // Previously-starred user-role entry without sender opened through real item-stars.js itemMenu -> replyTo.
+  {
+    const f = page({
+      item: 'A message from the user:\nOld starred Desk message.',
+      writerText: `${source.M}\n### Old star\nSummary.\n${source.D}\n["Checked."]`,
+    });
+    const starKey = 'item:claude:sess1@old-star-no-sender';
+    f.document.defaultView = f.ctx.window;
+    f.document.documentElement = { clientWidth: 1200 };
+    const rawCreate = f.document.createElement;
+    f.document.createElement = tag => {
+      const n = rawCreate(tag);
+      n.isConnected = false;
+      n.matches = sel => sel === ':popover-open' ? !!n._popoverOpen : sel.split(',').some(s => n.tagName === s.trim().toUpperCase());
+      n.showPopover = () => { n._popoverOpen = true; };
+      n.hidePopover = () => { n._popoverOpen = false; };
+      Object.defineProperty(n, 'parentElement', { get() { return n.parentNode; } });
+      const rawAppend = n.append;
+      n.append = (...kids) => { rawAppend.call(n, ...kids); for (const k of kids) if (k && typeof k === 'object') k.isConnected = true; };
+      return n;
+    };
+    let loaded = false;
+    const subs = [];
+    f.ctx.opcMarks = {
+      kind(name) {
+        assert.equal(name, 'item-favorites');
+        return {
+          writesUsable: () => loaded,
+          listKnown: () => loaded,
+          gone: () => false,
+          status: () => loaded ? 'ready' : 'loading',
+          subscribe: fn => { subs.push(fn); return () => {}; },
+          entries: () => loaded ? ({
+            [starKey]: {
+              kind: 'message', role: 'user', backend: 'claude',
+              label: { title: 'Manager-Session-440' },
+              excerpt: 'Old starred Desk message.',
+              time: 1797500000,
+            },
+          }) : {},
+          meta: () => ({}),
+        };
+      },
+    };
+    vm.runInContext(readStatic('item-stars.js'), f.ctx);
+    loaded = true;
+    for (const fn of subs) fn();
+    const article = f.document.createElement('article');
+    f.document.body.append(article);
+    const btn = f.ctx.opcItemStars.itemMenu(() => ({ key: starKey }), () => ({ text: 'Old starred Desk message.' }));
+    article.append(btn);
+    btn.click();
+    const panel = article.querySelector('.opc-item-menu');
+    assert.ok(panel, 'itemMenu creates popover panel');
+    const replyBtn = panel.querySelector('.opc-stars-menu-reply');
+    assert.ok(replyBtn, 'itemMenu exposes Reply button');
+    replyBtn.click();
+    assert.equal(f.ctx.opcReply.isOpen(), true);
+    assert.equal(f.ctx.opcReply.reply(starKey).turn.sender, 'not recorded');
+    assert.match(f.q('.opc-note-title').textContent, /an earlier message/);
+    assert.doesNotMatch(f.q('.opc-note-title').textContent, /your message/);
+  }
+});
+
+test('ECRB13 F2b: readTurn isolates Reply block writer from subjectKind USER_HEAD regex on non-Dan and unrecorded turns', async () => {
+  const DAN_ADDITION = "THIS TIME THE TURN IS DAN'S OWN MESSAGE";
+  const CALL_ADDITION = 'THIS TIME THE TURN IS A TOOL CALL';
+
+  // Non-Dan and unrecorded user-role turns with realistic note_context.py:107 'A message from the user:' header
+  // MUST NOT receive REPLY_WRITER_USER_ADDITION.
+  const nonDanCases = [
+    ['Desk turn', { who: 'user', sender: 'cc-desk-1', senderLabel: 'Desk-12', speaker: 'You' }],
+    ['watch/job turn', { who: 'user', sender: 'job:oc-check-in', speaker: 'You' }],
+    ['task notification', { who: 'user', sender: 'not recorded', senderLabel: 'task notification', speaker: 'You' }],
+    ['explicit unrecorded', { who: 'user', sender: 'not recorded', speaker: 'You' }],
+    ['absent sender', { who: 'user', speaker: 'You' }],
+  ];
+  for (const [name, openArgs] of nonDanCases) {
+    const f = page({
+      item: 'A message from the user:\n[desk:DR-20261217-001] Desk ruling body.',
+      writerText: `${source.M}\n### Topic\nSummary of the item.\n${source.D}\n["Follow up."]`,
+    });
+    const turnKey = 'item:claude:sess1@writer-' + name.replace(/\W+/g, '-');
+    assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, text: 'Desk body', ...openArgs }), true, name);
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Follow up.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    assert.equal(f.state.writers.length, 1, name);
+    assert.equal(
+      f.state.writers[0].system.includes(DAN_ADDITION),
+      false,
+      `${name} must NOT receive REPLY_WRITER_USER_ADDITION`
+    );
+    assert.equal(f.state.writers[0].system.includes(CALL_ADDITION), false, name);
+  }
+
+  // Positive control 1: explicit Dan App sender MUST receive REPLY_WRITER_USER_ADDITION.
+  {
+    const f = page({
+      item: 'A message from the user:\nShould we ship Friday?',
+      writerText: `${source.M}\n### Shipping\nDan asked whether to ship Friday.\n${source.D}\n["Yes, Friday."]`,
+    });
+    const turnKey = 'item:claude:sess1@writer-dan';
+    assert.equal(
+      f.ctx.opcReply.open({ star: { key: turnKey }, who: 'user', sender: 'app:oc-manager-app', speaker: 'You', text: 'Should we ship Friday?' }),
+      true
+    );
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Yes, Friday.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    assert.equal(f.state.writers.length, 1);
+    assert.equal(f.state.writers[0].system.includes(DAN_ADDITION), true, 'explicit Dan sender receives REPLY_WRITER_USER_ADDITION');
+  }
+
+  // Positive control 2: tool call (both who === 'call' and data.kind === 'call') receives REPLY_WRITER_CALL_ADDITION.
+  for (const [label, opts, openArgs] of [
+    ['who call', { kind: 'call', item: 'A tool call: Bash · ok\n\nInput:\n{"cmd":"ls"}\n\nOutput:\nok' }, { who: 'call', tool: 'Bash' }],
+    ['data kind call', { kind: 'call', item: 'A tool call: Bash · ok\n\nInput:\n{"cmd":"ls"}\n\nOutput:\nok' }, { who: 'assistant' }],
+  ]) {
+    const f = page({
+      ...opts,
+      writerText: `${source.M}\n### Bash call\nRan ls.\n${source.D}\n["Check exit code."]`,
+    });
+    const turnKey = 'item:claude:sess1@writer-' + label.replace(/\W+/g, '-');
+    assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, text: 'Tool call', ...openArgs }), true, label);
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Check exit code.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    assert.equal(f.state.writers.length, 1, label);
+    assert.equal(f.state.writers[0].system.includes(CALL_ADDITION), true, label);
+    assert.equal(f.state.writers[0].system.includes(DAN_ADDITION), false, label);
+  }
+
+  // Positive control 3: assistant turn receives neither addition.
+  {
+    const f = page({
+      item: 'A message from the assistant:\nShipped the build.',
+      writerText: `${source.M}\n### Build\nAssistant reported shipping.\n${source.D}\n["Thanks."]`,
+    });
+    const turnKey = 'item:claude:sess1@writer-assistant';
+    assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, who: 'assistant', text: 'Shipped the build.' }), true);
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Thanks.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    assert.equal(f.state.writers.length, 1);
+    assert.equal(f.state.writers[0].system.includes(DAN_ADDITION), false);
+    assert.equal(f.state.writers[0].system.includes(CALL_ADDITION), false);
+  }
+});

@@ -581,33 +581,44 @@ def test_closed_session_without_transcript_reads_the_labelled_historical_copy(tm
                  "close_requested_at) VALUES (?, 'claude', 'worker', 0, 0, 0, ?)",
                  (CLAUDE_SID, 1_800_000_100.0))
 
-    class TestArchive:
-        def record_for_id(self, sid):
-            return {"backend": "claude", "id": sid, "native_uuid": "native-1", "key": f"claude:{sid}",
-                    "title": "Archived one", "role": "worker", "state": "closed",
-                    "createdAt": 1_800_000_000.0}
+    pane_tests = str(REPO / "transcription-pane" / "tests")
+    if pane_tests not in sys.path:
+        sys.path.insert(0, pane_tests)
+    import history_archive
+    import history_fixture as hf
 
-        def events(self, key, *, fromSeq=None, cursor=None):
-            return {"events": [{
-                "seq": 0, "kind": "assistant", "text": "archived answer", "time": 1_800_000_050.0,
-                "thinking": [], "calls": [], "model": "claude-test",
-                "record": {"rowId": "h_x_0", "aliases": ["msg_arch"]},
-            }], "hasMore": False, "nextCursor": None}
+    archive_path = tmp_path / "archive.sqlite3"
+    arch = hf.Archive(archive_path)
+    arch.add(
+        f"claude:{CLAUDE_SID}",
+        turns=[{**hf.assistant(0, 1_800_000_050_000, "archived answer", model="claude-test"), "id": "msg_arch"}],
+        title="Archived one",
+        role="worker",
+        source=hf.host_record(CLAUDE_SID[3:], role="worker"),
+    )
+    arch.close()
 
-    monkeypatch.setattr(reader, "_history", lambda: TestArchive())
-    handler = FakeHandler()
-    assert v2server.dispatch(handler, f"/api/v2/sessions/{CLAUDE_SID}/turns", "") is True
-    _kind, code, payload = handler.answer
-    assert code == 200 and payload["source"] == "history" and payload["copy"] == "historical"
-    assert payload["turns"][0]["subject"] == f"turn:{CLAUDE_SID}@msg_arch"
-    assert payload["turns"][0]["text"] == "archived answer"
+    real_archive = history_archive.HistoryArchive(
+        settings=lambda: SimpleNamespace(archive_path=str(archive_path))
+    )
+    monkeypatch.setattr(reader, "_history", lambda: real_archive)
+    try:
+        handler = FakeHandler()
+        assert v2server.dispatch(handler, f"/api/v2/sessions/{CLAUDE_SID}/turns", "") is True
+        _kind, code, payload = handler.answer
+        assert code == 200 and payload["source"] == "history" and payload["copy"] == "historical"
+        assert payload["turns"][0]["subject"] == f"turn:{CLAUDE_SID}@msg_arch"
+        assert payload["turns"][0]["item_key"] == f"item:claude:{CLAUDE_SID}@msg_arch"
+        assert payload["turns"][0]["text"] == "archived answer"
 
-    session = FakeHandler()
-    assert v2server.dispatch(session, f"/api/v2/sessions/{CLAUDE_SID}", "") is True
-    _kind, code, payload = session.answer
-    assert code == 200 and payload["copy"] == "historical"
-    assert payload["session"]["copy"] == "historical"
-    assert payload["session"]["state"] == "closed"
+        session = FakeHandler()
+        assert v2server.dispatch(session, f"/api/v2/sessions/{CLAUDE_SID}", "") is True
+        _kind, code, payload = session.answer
+        assert code == 200 and payload["copy"] == "historical"
+        assert payload["session"]["copy"] == "historical"
+        assert payload["session"]["state"] == "closed"
+    finally:
+        real_archive._close()
 
 
 def test_unrowed_archived_meta_invents_no_runtime_native_id_or_state(tmp_path, monkeypatch):

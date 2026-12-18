@@ -429,3 +429,50 @@ test('WO-2: phone primary ＋ New Manager refusal reopens the form, preserves wo
   assert.equal(env.launches[0].opening, 'Greetings · Manager-Session-322.\n\nKeep my paragraphs on refusal.');
   assert.equal(env.sends.length, 0);
 });
+
+test('ECRB13 F1: phone sub-session stores no dataset.defaultOpening side copy; empty reason stays app_notice; primary checkbox stays boolean', async () => {
+  const env = createPhoneEnv();
+  await env.api.start();
+
+  // 1. Sub-session openNewSub never writes form.dataset.defaultOpening; direct edit in sub-text with empty sub-added omits original/reply_segments.
+  await env.api.openNewSub();
+  assert.equal(env.byId.get('m-sub-form').dataset.defaultOpening, undefined, 'phone sub form must not stash defaultOpening');
+  env.byId.get('m-sub-text').value = 'Greetings · sub-session 318-b of Manager-Session-318.\n\nReason for this sub-session: edited directly';
+  env.byId.get('m-sub-added').value = '';
+  env.byId.get('m-sub-added').dispatchEvent({ type: 'input' });
+  const rDirect = await env.api.launchNewSub();
+  assert.equal(rDirect.acknowledged, true);
+  assert.equal(env.launches.length, 1);
+  assert.equal(env.launches[0].opening, 'Greetings · sub-session 318-b of Manager-Session-318.\n\nReason for this sub-session: edited directly');
+  assert.equal('original' in env.launches[0], false);
+  assert.equal('reply_segments' in env.launches[0], false);
+
+  // 2. Sub-session with dedicated reason box still sends quote/dan reply_segments.
+  await env.api.openNewSub();
+  env.byId.get('m-sub-added').value = 'Check backup timer';
+  env.byId.get('m-sub-added').dispatchEvent({ type: 'input' });
+  const rReason = await env.api.launchNewSub();
+  assert.equal(rReason.acknowledged, true);
+  assert.equal(env.launches.length, 2);
+  assert.equal(env.launches[1].original, env.launches[1].opening);
+  assert.deepEqual(env.launches[1].reply_segments, [
+    { kind: 'quote', text: 'Greetings · sub-session 318-b of Manager-Session-318.\n\nReason for this sub-session:' },
+    { kind: 'dan', text: 'Check backup timer' },
+  ]);
+
+  // 3. Primary + New Manager with #m-new-opening unchecked still sends Dan words alone (boolean defaultOpening === false).
+  await env.api.openNewManager();
+  env.byId.get('m-new-runtime').value = 'claude';
+  env.byId.get('m-new-name').value = 'Manager-Session-323';
+  env.byId.get('m-new-model').value = 'claude-opus-5-5';
+  env.byId.get('m-new-effort').value = 'high';
+  env.byId.get('m-new-opening').checked = false;
+  env.byId.get('m-new-added').value = 'Only my own words without template.';
+  env.byId.get('m-new-added').dispatchEvent({ type: 'input' });
+  const rDanOnly = await env.api.launchManager();
+  assert.equal(rDanOnly.acknowledged, true);
+  assert.equal(env.launches.length, 3);
+  assert.equal(env.launches[2].opening, 'Only my own words without template.');
+  assert.equal(env.launches[2].original, 'Only my own words without template.');
+  assert.equal('reply_segments' in env.launches[2], false);
+});

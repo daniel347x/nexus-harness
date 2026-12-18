@@ -289,7 +289,7 @@ def _message_senders(room: Room, sid: str) -> dict[str, dict[str, Any]]:
         if not isinstance(sender, str) or not sender.strip():
             return None
         clean = sender.strip()
-        if clean == "app:oc-manager-app":
+        if clean in ("app:oc-manager-app", "not recorded"):
             return None
         if clean.startswith(("cc-", "agy-", "ses_")):
             if clean not in session_cache:
@@ -320,6 +320,27 @@ def _message_senders(room: Room, sid: str) -> dict[str, dict[str, Any]]:
                 "sender_label": label_for(raw_sender),
             }
     return by_native
+
+
+def _apply_turn_sender(
+    entry: dict[str, Any],
+    native: str | None,
+    senders: dict[str, dict[str, Any]] | None,
+    *,
+    is_task: bool = False,
+) -> None:
+    """Attach recorded Room.messages sender metadata onto one user-role turn, or honest 'not recorded'."""
+    info = senders.get(native) if (isinstance(senders, dict) and isinstance(native, str) and native) else None
+    if info is not None:
+        entry["sender"] = info["sender"]
+        if info.get("author_kind") is not None:
+            entry["author_kind"] = info["author_kind"]
+        if info.get("sender_label"):
+            entry["sender_label"] = info["sender_label"]
+    else:
+        entry["sender"] = "not recorded"
+        if is_task:
+            entry["sender_label"] = "task notification"
 
 
 def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int,
@@ -364,17 +385,7 @@ def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int,
             "cache_read_tokens": None,
             "partial": False,
         }
-        info = senders.get(native) if (isinstance(senders, dict) and isinstance(native, str)) else None
-        if info is not None:
-            entry["sender"] = info["sender"]
-            if info.get("author_kind") is not None:
-                entry["author_kind"] = info["author_kind"]
-            if info.get("sender_label"):
-                entry["sender_label"] = info["sender_label"]
-        else:
-            entry["sender"] = "not recorded"
-            if item.get("origin") == "task-notification":
-                entry["sender_label"] = "task notification"
+        _apply_turn_sender(entry, native, senders, is_task=(item.get("origin") == "task-notification"))
         if queued:
             entry.update({"queued": True, "delivery_id": item.get("delivery_id"),
                           "origin": item.get("origin")})
@@ -538,15 +549,7 @@ def _opencode_turn(message: dict[str, Any], seq: int,
             "partial": False,
         }
         if entry["role"] == "user":
-            info = senders.get(message_id) if (isinstance(senders, dict) and message_id) else None
-            if info is not None:
-                entry["sender"] = info["sender"]
-                if info.get("author_kind") is not None:
-                    entry["author_kind"] = info["author_kind"]
-                if info.get("sender_label"):
-                    entry["sender_label"] = info["sender_label"]
-            else:
-                entry["sender"] = "not recorded"
+            _apply_turn_sender(entry, message_id, senders)
         return entry
     if kind != "assistant":
         return None
@@ -818,7 +821,7 @@ def history_session(sid: str) -> dict[str, Any] | None:
     return history_meta(sid, record) if record is not None else None
 
 
-def history_turns(sid: str, position: Any, *, key: str, backend: str | None) -> tuple[list[dict[str, Any]], Any, int]:
+def history_turns(room: Room, sid: str, position: Any, *, key: str, backend: str | None) -> tuple[list[dict[str, Any]], Any, int]:
     """The archived conversation's turns, labelled historical, paged through its own event cursor."""
     if position is not None:
         try:
@@ -845,14 +848,15 @@ def history_turns(sid: str, position: Any, *, key: str, backend: str | None) -> 
         raise
     except Exception as error:
         raise _history_reader_error(error) from error
+    senders = _message_senders(room, sid) if sid else None
+    wire_engine = backend if (isinstance(backend, str) and backend in marks_bridge.addresses.ENGINES) else None
     turns: list[dict[str, Any]] = []
     total = 0
     for row in events:
         if not isinstance(row, dict):
             continue
-        record = row.get("record") if isinstance(row.get("record"), dict) else {}
-        aliases = record.get("aliases") if isinstance(record.get("aliases"), list) else []
-        native = aliases[0] if aliases and isinstance(aliases[0], str) else None
+        aliases = row.get("aliases") if isinstance(row.get("aliases"), list) else []
+        native = aliases[0] if aliases and isinstance(aliases[0], str) and aliases[0] else None
         subject = marks_bridge.turn_subject(sid, backend, None, native) if (
             native and isinstance(backend, str)) else None
         kind = str(row.get("kind") or "")
@@ -863,7 +867,7 @@ def history_turns(sid: str, position: Any, *, key: str, backend: str | None) -> 
             if isinstance(block, dict) and isinstance(block.get("text"), str)
         ).strip("\n") or None
         calls = row.get("calls") if isinstance(row.get("calls"), list) else []
-        turns.append(_public_turn({
+        turn: dict[str, Any] = {
             "seq": int(row.get("seq") or 0),
             "native_turn_id": native,
             "subject": subject,
@@ -882,7 +886,10 @@ def history_turns(sid: str, position: Any, *, key: str, backend: str | None) -> 
             "cache_read_tokens": None,
             "partial": (row.get("partial") is True) if isinstance(row.get("partial"), bool) else None,
             "copy": "historical",
-        }, engine=None))
+        }
+        if role == "user":
+            _apply_turn_sender(turn, native, senders, is_task=(kind == "task"))
+        turns.append(_public_turn(turn, engine=wire_engine))
         total = max(total, int(row.get("seq") or 0) + 1)
     return turns, total, total
 
@@ -908,7 +915,7 @@ def session_turns(
             raise MarkBridgeError(404, "no_session_row", f"no recorded session or archived copy for {sid}")
         marks = _read_session_marks(room, sid)
         backend = _record_text(record, "backend")
-        turns, position_out, total = history_turns(sid, position, key=_record_key(record, sid), backend=backend)
+        turns, position_out, total = history_turns(room, sid, position, key=_record_key(record, sid), backend=backend)
         meta = history_meta(sid, record, marks.get("session"))
         _attach_reply_source(turns, sid=sid, meta=meta, copy="historical")
         return turns, position_out, total, meta, "history", "historical", marks
@@ -921,7 +928,7 @@ def session_turns(
                 404, "copy_unavailable",
                 f"{sid} is recorded {decision.get('reason')} and History holds no archived copy")
         backend = _record_text(record, "backend")
-        turns, position_out, total = history_turns(sid, position, key=_record_key(record, sid), backend=backend)
+        turns, position_out, total = history_turns(room, sid, position, key=_record_key(record, sid), backend=backend)
         meta = {**session_meta(row, marks.get("session")), "copy": "historical", "archived": True}
         _attach_reply_source(turns, sid=sid, meta=meta, copy="historical")
         return turns, position_out, total, meta, "history", "historical", marks
@@ -1370,7 +1377,7 @@ def session_payload(room: Room, sid: str) -> dict[str, Any]:
 #   id=opc-v2@turns_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
 #   kind=ast,
-#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) joined by native_id against Room.messages for sender/author_kind/sender_label or the archive's labelled historical copy, with reply_source attached to every turn; unchanged incremental positioned reads and unchanged rev-matched whole reads (rev fingerprinted over the complete projected turns list) answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
+#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) or the archive's labelled historical copy (reading top-level aliases from HistoryArchive.events() and recorded backend for canonical item_key), joining user turns by exact native_turn_id against Room.messages for sender/author_kind/sender_label (defaulting unmatched user turns to 'not recorded', or 'task notification' for typed task turns) and attaching reply_source to every turn; unchanged incremental positioned reads and unchanged rev-matched whole reads (rev fingerprinted over the complete projected turns list) answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
 # ]
 def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int | None = None,
                   after_seq: int | None = None) -> dict[str, Any]:

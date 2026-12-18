@@ -976,7 +976,7 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
         expected.includes('Its input began: “command: pytest -q”') && expected.includes('Turn id: `' + callKey + '`') &&
         expected.includes('> ### Two tests failed') && expected.endsWith('**User says:**\n\nIs this flaky?'));
       const userKey = TURN + '-user', userContext = {...context, key: userKey, item: 'A message from the user:\nShould we ship Friday?'};
-      e.context(userContext); e.close(); e.open(userKey, {who: 'user', speaker: 'You', text: 'Should we ship Friday?'});
+      e.context(userContext); e.close(); e.open(userKey, {who: 'user', sender: 'app:oc-manager-app', speaker: 'You', text: 'Should we ship Friday?'});
       e.click('.opc-note-save'); const userWriter = await e.writers.at(2);
       check(label + ' · Reply core context and source · his own message keeps its title placeholder and exact own-kind writer request',
         e.q('.opc-note-title').textContent.startsWith('↩ Replying to your message') &&

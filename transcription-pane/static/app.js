@@ -2278,9 +2278,9 @@ function firstOpening(text, added, sub = false) {
   if (order?.firstMessage) return order.firstMessage(text, added, sub);
   return added.trim() ? (text.trim() ? text.replace(/\s+$/, '') + '\n\n' : '') + added.trim() : text;
 }
-function firstOpeningParts(text, added, sub = false, defaultOpening = null) {
+function firstOpeningParts(text, added, sub = false) {
   const order = managerOrder();
-  if (order?.firstMessageParts) return order.firstMessageParts(text, added, sub, defaultOpening);
+  if (order?.firstMessageParts) return order.firstMessageParts(text, added, sub);
   const combined = firstOpening(text, added, sub), words = String(added ?? '').trim(), quote = String(text ?? '').trim();
   if (!words) return { text: combined, original: null, replySegments: null };
   return { text: combined, original: combined, replySegments: quote ? [{ kind: 'quote', text: quote }, { kind: 'dan', text: words }] : null };
@@ -2319,7 +2319,6 @@ async function openNewSub(here = false) {
   if (fillOpening) {
     try {
       const opening = managerOrder().opening((await loadFirstMessages()).subSession, next.name);
-      if (form.dataset) form.dataset.defaultOpening = opening;
       if (box.value === before) box.value = opening; else keptNewerOpening = true;
     }
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
@@ -2338,17 +2337,17 @@ async function openNewSub(here = false) {
 //   id=opc-pane@launchNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Launches the named sub-session with the form's captured Room primary seat number through New Manager's selected runtime; the editable opening and reason travel together with their recorded quote/dan split for L1. Acceptance clears both boxes and captured metadata; refusal reopens them without replacing Dan's other draft.,
+//   comment=Launches the named sub-session with the form's captured Room primary seat number through New Manager's selected runtime; the template box and dedicated reason box travel together with their composition-time quote/dan split for L1 (empty reason stays app_notice). Acceptance clears both boxes and captured metadata; refusal reopens them without replacing Dan's other draft.,
 // ]
 async function launchNewSub() {
   const form = nm('claude-new-sub-form'), name = form?.dataset?.name, managerSession = form?.dataset?.managerSession || undefined, reason = nm('claude-new-sub-added');
-  const parts = firstOpeningParts(nm('claude-new-sub-text')?.value || '', reason?.value || '', true, form?.dataset?.defaultOpening || null);
+  const parts = firstOpeningParts(nm('claude-new-sub-text')?.value || '', reason?.value || '', true);
   const text = parts.text;
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
   const subSessionOf = Number(form.dataset.subSessionOf);
   if (await launchNewManager({name, opening:text, original:parts.original, replySegments:parts.replySegments, form, managerSession, subSessionOf}) && form.hidden) {
-    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = ''; form.dataset.subSessionOf = ''; form.dataset.defaultOpening = '';
+    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = ''; form.dataset.subSessionOf = '';
     if (reason) { reason.value = ''; addedAlt.delete('sub'); paintAdded('sub'); }
   }
 }

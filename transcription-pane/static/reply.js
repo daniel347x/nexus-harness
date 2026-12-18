@@ -46,11 +46,12 @@
       get active() { return state().shown[box]; } };
   }
   function resolveTurnSpeaker(who, speaker, sender, senderLabel) {
-    if (who !== 'user' || typeof sender !== 'string') return { who, speaker };
-    if (sender === 'app:oc-manager-app') return { who: 'user', speaker: speaker || 'You' };
+    if (who !== 'user') return { who, speaker };
+    const raw = typeof sender === 'string' ? sender.trim() : '';
+    if (raw === 'app:oc-manager-app') return { who: 'user', speaker: speaker || 'You', sender: raw };
     const label = typeof senderLabel === 'string' && senderLabel.trim() ? senderLabel.trim()
-      : (sender.trim() && sender.trim() !== 'not recorded' ? sender.trim() : '');
-    return { who: 'sender', speaker: label };
+      : (raw && raw !== 'not recorded' ? raw : '');
+    return { who: 'sender', speaker: label, sender: raw || 'not recorded' };
   }
   function turnName(r) {
     const t = r.turn, when = clock(t.time);
@@ -97,7 +98,7 @@
       : data?.completeness?.status === 'partial' ? ' · only part of this turn could be read: ' + (data.completeness.reason || 'the reader could not prove both ends')
         : data?.completeness === 'preview' ? ' · only a preview of this turn could be read' : '';
     return { history: data?.history || '', historyBoundaries: data?.historyBoundaries, after: data?.after || '', item: data?.item || texts.get(r.key) || '', why,
-      kind: engine().subjectKind(data, r.turn.who === 'call' || r.turn.who === 'user' ? r.turn.who : 'assistant'),
+      kind: r.turn.who === 'call' || data?.kind === 'call' ? 'call' : r.turn.who === 'user' ? 'user' : 'assistant',
       said: engine().contextSaid(context, data) + (why ? ' · ' + why : '') + part };
   }
   function splitDraft(block) {
@@ -240,7 +241,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-    //   comment=Register Reply Refine structure writer and delivery on the page core. Claude cleanup needs no browser key and uses the same subscription writer as block writing; routers retain keys. Saved model thinking prompts context source accounting emoji feedback cancellation and actual completion reporting keep their owners, even with Reply closed. Writer completion never acknowledges Send; no second words store or queue lives here.,
+  //   comment=Register Reply Refine structure writer and delivery on the page core. Claude cleanup needs no browser key and uses the same subscription writer as block writing; routers retain keys. readTurn derives Reply writer kind strictly from resolved r.turn.who and data.kind === 'call' (never subjectKind's role-header regex) so non-Dan or unrecorded turns never receive REPLY_WRITER_USER_ADDITION. Saved model thinking prompts context source accounting emoji feedback cancellation and actual completion reporting keep their owners, even with Reply closed. Writer completion never acknowledges Send; no second words store or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine();
@@ -647,7 +648,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons, viewport-clamped RA&B/RA&S popup menus, and phone strip .opc-reply-tick-words hiding. Resolves speaker identity from recorded message sender/senderLabel when supplied (so non-Dan user-role turns from Desk, watches, jobs or agents never open as 'my message'). Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
+  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons, viewport-clamped RA&B/RA&S popup menus, and phone strip .opc-reply-tick-words hiding. Resolves user-role speaker identity strictly from recorded message sender/senderLabel (only explicit sender === 'app:oc-manager-app' opens as 'my message'; absent or unrecorded sender fails closed to 'not recorded', never inferred as Dan). Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', sender, senderLabel = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -655,7 +656,7 @@
     const resolved = resolveTurnSpeaker(who, speaker, sender, senderLabel);
     const c = composer(), key = star.key, box = boxOf(key), old = state().boxes[box]?.meta;
     c.openBox(box, 'reply', null, 'Reply', old || { key, ref: star.ref || null,
-      turn: { who: resolved.who, speaker: resolved.speaker, ...(typeof sender === 'string' ? { sender } : {}), time, title, session: key.slice(5, key.lastIndexOf('@')), excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT), ...(tool ? { tool } : {}), ...(archived ? { archived: true } : {}) } });
+      turn: { who: resolved.who, speaker: resolved.speaker, ...(resolved.sender ? { sender: resolved.sender } : {}), time, title, session: key.slice(5, key.lastIndexOf('@')), excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT), ...(tool ? { tool } : {}), ...(archived ? { archived: true } : {}) } });
     if (old && (archived !== undefined || text) && !!old.turn.archived !== !!archived)
       c.boxMeta(box, {turn: {...old.turn, archived: !!archived}});
     if (text) texts.set(key, text);

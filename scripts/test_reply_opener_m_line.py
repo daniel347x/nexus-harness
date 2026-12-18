@@ -529,3 +529,135 @@ def test_a_v2_reader_exposes_real_message_sender_and_reply_source(
         assert cap["fields"]["sender_label"] == "Desk-12"
     finally:
         store.close()
+
+
+def test_a_archived_history_turns_join_real_history_archive_aliases_against_room_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real HistoryArchive.events() top-level aliases join Room.messages on rowed and unrowed archived sessions."""
+    import types
+
+    pane_tests = str(PANE / "tests")
+    if pane_tests not in sys.path:
+        sys.path.insert(0, pane_tests)
+    import history_archive
+    import history_fixture as hf
+
+    reader = _load_v2_reader()
+    store = _open_full_store(tmp_path)
+    monkeypatch.setattr(reader.marks_bridge, "USE_DEFAULT_ENGINE_DB", tmp_path / "engine.sqlite3")
+
+    rowed_uuid = "33333333-2222-4333-8444-555555555555"
+    unrowed_uuid = "44444444-2222-4333-8444-555555555555"
+    rowed_sid = f"cc-{rowed_uuid}"
+    unrowed_sid = f"cc-{unrowed_uuid}"
+    desk_sid = "cc-55555555-2222-4333-8444-555555555555"
+
+    archive_path = tmp_path / "archive.sqlite3"
+    arch = hf.Archive(archive_path)
+    t0 = 1_792_000_000_000
+    for sid, raw_uuid, title in (
+        (rowed_sid, rowed_uuid, "Manager-Session-440"),
+        (unrowed_sid, unrowed_uuid, "Manager-Session-439"),
+    ):
+        arch.add(
+            f"claude:{sid}",
+            turns=[
+                {**hf.user(0, t0, "[M-10]\n\nMy archived words."), "id": f"nat-dan-{sid}"},
+                {**hf.user(1, t0 + 1000, "[M-11]\n\n[desk:DR-20261217-002] Desk ruling."), "id": f"nat-desk-{sid}"},
+                {**hf.user(2, t0 + 2000, "Pre-C7 archived prompt"), "id": f"nat-pre-c7-{sid}"},
+                {
+                    **hf.user(3, t0 + 3000, "<task-notification>done</task-notification>", origin="task-notification"),
+                    "id": f"nat-task-{sid}",
+                },
+                {**hf.assistant(4, t0 + 4000, "Archived answer."), "id": f"msg-asst-{sid}"},
+            ],
+            title=title,
+            role="manager",
+            source=hf.host_record(raw_uuid, role="manager"),
+        )
+    arch.close()
+
+    real_archive = history_archive.HistoryArchive(
+        settings=lambda: types.SimpleNamespace(archive_path=str(archive_path))
+    )
+    # Prove the real HistoryArchive.events() contract: top-level aliases, never a nested record dict.
+    raw_page = real_archive.events(f"claude:{rowed_sid}")
+    assert raw_page["events"], "real archive must return archived events"
+    assert raw_page["events"][0]["aliases"] == [f"nat-dan-{rowed_sid}"]
+    assert "record" not in raw_page["events"][0]
+
+    monkeypatch.setattr(reader, "_history", lambda: real_archive)
+
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, engine_session_id, role, holds_seat, program_kind, "
+                "close_on_done, covered_seq, started_at, close_requested_at, label) VALUES "
+                "(?, 'claude', ?, 'manager', 0, 'freestanding', 0, 0, 100.0, 200.0, 'Manager-Session-440')",
+                (rowed_sid, rowed_uuid),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, program_kind, close_on_done, covered_seq, "
+                "started_at, label) VALUES (?, 'claude', 'desk', 0, 'freestanding', 0, 0, 101.0, 'Desk-12')",
+                (desk_sid,),
+            )
+            msg_id = 10
+            for sid in (rowed_sid, unrowed_sid):
+                tx.execute(
+                    "INSERT INTO messages (id, key, kind, sender, \"to\", body, wake, delivery, created_at, state, "
+                    "passed_to, native_id, claims, door, original_text, author_kind) VALUES "
+                    "(?, ?, 'steer', 'app:oc-manager-app', ?, 'My archived words.', 'now', 'steer', 102.0, 'passed', ?, ?, 1, 'cloudflare_access:dan@example.test', 'My archived words.', 'dan_app'),"
+                    "(?, ?, 'steer', ?, ?, '[desk:DR-20261217-002]', 'now', 'steer', 103.0, 'passed', ?, ?, 1, NULL, NULL, 'agent')",
+                    (
+                        msg_id, f"k-dan-{sid}", sid, sid, f"nat-dan-{sid}",
+                        msg_id + 1, f"k-desk-{sid}", desk_sid, sid, sid, f"nat-desk-{sid}",
+                    ),
+                )
+                msg_id += 2
+
+        room = Room.over(store)
+        for sid, expected_title in ((rowed_sid, "Manager-Session-440"), (unrowed_sid, "Manager-Session-439")):
+            payload = reader.turns_payload(room, sid)
+            assert payload["source"] == "history"
+            assert payload["copy"] == "historical"
+            turns = payload["turns"]
+            assert len(turns) == 5
+
+            dan_t, desk_t, pre_t, task_t, asst_t = turns
+
+            for t in turns:
+                assert t.get("reply_source") == {
+                    "session_id": sid,
+                    "title": expected_title,
+                    "archived": True,
+                }
+
+            assert dan_t["native_turn_id"] == f"nat-dan-{sid}"
+            assert dan_t["subject"] == f"turn:{sid}@nat-dan-{sid}"
+            assert dan_t["item_key"] == f"item:claude:{sid}@nat-dan-{sid}"
+            assert dan_t["sender"] == "app:oc-manager-app"
+            assert dan_t["author_kind"] == "dan_app"
+            assert "sender_label" not in dan_t
+
+            assert desk_t["native_turn_id"] == f"nat-desk-{sid}"
+            assert desk_t["subject"] == f"turn:{sid}@nat-desk-{sid}"
+            assert desk_t["item_key"] == f"item:claude:{sid}@nat-desk-{sid}"
+            assert desk_t["sender"] == desk_sid
+            assert desk_t["author_kind"] == "agent"
+            assert desk_t["sender_label"] == "Desk-12"
+
+            assert pre_t["native_turn_id"] == f"nat-pre-c7-{sid}"
+            assert pre_t["sender"] == "not recorded"
+            assert "sender_label" not in pre_t
+
+            assert task_t["native_turn_id"] == f"nat-task-{sid}"
+            assert task_t["sender"] == "not recorded"
+            assert task_t["sender_label"] == "task notification"
+
+            assert asst_t["native_turn_id"] == f"msg-asst-{sid}"
+            assert "sender" not in asst_t
+            assert "sender_label" not in asst_t
+    finally:
+        real_archive._close()
+        store.close()
