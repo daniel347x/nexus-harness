@@ -6,6 +6,8 @@ After=network.target
 # System continuous_service: source_entry.sh binds the published snapshot before either exec boundary.
 # Tolerated: a silent HTTP wedge without process exit is accepted under F4 §3.14.8 and Dan [ap:HAOAN5].
 # No watchdog or synthetic HTTP probe is added.
+Type=notify
+NotifyAccess=main
 User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@

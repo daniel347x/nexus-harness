@@ -32,7 +32,7 @@ flowchart TB
 
     subgraph RES["4. Resident Processes & Commit-Addressed Installs"]
         CH["Claude host (scripts/claude_host.sh -> claude_host.py)<br/>health & restart receipt attest C"]
-        APP["Manager App (oc-manager-app.service -> start.sh serve)<br/>memory_cap_host.py -> service_env.py -> server.py<br/>/api/pane-quiet attests C; asset_document() stamps JS/CSS URLs"]
+        APP["Manager App (oc-manager-app.service · Type=notify · NotifyAccess=main -> start.sh serve)<br/>memory_cap_host.py -> service_env.py (forwards NOTIFY_SOCKET) -> server.py<br/>sends READY=1 after :9911 bind+init; /api/pane-quiet attests C; asset_document() stamps JS/CSS URLs"]
         PRX["Payload proxy (oc-payload-proxy.service)<br/>GET /_proxy/status attests C"]
         ENG["Engine & 35 system timer units (scripts/systemd/*)<br/>exec stable /bin/bash .../scripts/oc.sh; oc.sh source -> published_source.py"]
         OCS["OpenCode installer (restart_oc_server.sh -> opencode_server.py)<br/>renders agents in memory; loads directory plugin package C/plugins"]
@@ -70,7 +70,7 @@ sequenceDiagram
 |---|---|---|
 | Published snapshot CLI | `oc.sh source status --json` (`published_source.py`) | Reports bound commit `C`, snapshot root, manifest validity; `oc.sh source prune` cleans gone-witness staging (run by `oc-census.service`). |
 | Claude host | `host.health()` + `scripts/claude_headless/restart_record.py` | Binds `C` in restart recipe; attests live commit and process witness. |
-| Manager App | `transcription-pane/start.sh` (`oc-manager-app.service`) + `GET /api/pane-quiet` | System unit only (no detached child or PID file); `start.sh restart` refreshes both `opencode-companion` and `workflowy-nexus-mcp-tools`; `published_source.asset_document` stamps static asset URLs with commit `C`. |
+| Manager App | `transcription-pane/start.sh` (`oc-manager-app.service`) + `GET /api/pane-quiet` | System unit only (`Type=notify`, `NotifyAccess=main`; no detached child or PID file); `service_env.py` forwards `NOTIFY_SOCKET` and `server.py` sends `READY=1` after `:9911` bind+init so `systemctl start`/`restart` is synchronously ready before `pane_quiet.py --ready`; `start.sh restart` refreshes both `opencode-companion` and `workflowy-nexus-mcp-tools`; `published_source.asset_document` stamps static asset URLs with commit `C`. |
 | Payload proxy | `GET /_proxy/status` | Reports running commit `C`; draining old workers keep their startup commit. |
 | OpenCode plugins | `C/plugins/index.ts` + `plugins/source-context.ts` | Loaded directly as native directory plugin package from `C/plugins` (zero copied `.ts` files). |
 | Root watchers | `/usr/local/lib/oc-tripwire/commits/C` · `/usr/local/lib/oc-memory-cap/commits/C` | Self-contained closures verified under `python3 -I` (`oc_memory_cap.validate_closure_imports` / `verify_closure_python_i`). |
