@@ -77,9 +77,9 @@ flowchart TB
 - **494 `[[fields]]`**, **7 `[[extension_fillers]]`**, and **2 `[[message_key_families]]`** (`F5`: `deadline:`, `base-gone:`; `F1`: `login-expiring:`, `signin-age:`, `login-config-missing:`, `login-recover:`, `claude-refusal:`).
 - **23 retired schema names** (`seats.{tenures,duties,coverage,recoveries,mirror,waits,queue}`, `meta.{index,closes,records}`, `sb.{cursor,switch,actions,commitments,mirror,watches}`, `msg`, `strand`, `dk`, `prog.{bookkeeping,rows}`, `desk.w4e_fixture`, `mark.w4e_fixture`) remain listed in `SCHEMA_CODE_VERSIONS` strictly as `"retired"` until C7 step 7c drops them; zero live writers exist for them.
 
-## 4. Current `sessions.row` ownership and F1 X1 write seam (Before, `b4b8514e2`)
+## 4. Current `sessions.row` ownership, F1 X1 write seam, and actual readers (Before, `b4b8514e2`)
 
-`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside the enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. Current code and `config/field_ownership.toml:1633-1640` disagree with Design §3.1's engine-agnostic immutable-birth rule:
+`sessions.row` is an additive nullable `TEXT` column added in `STATE_SCHEMA` step 2 (`scripts/engine/state/schema.py:188`, zero SQL default), excluded from `sessions._CORE_SESSION_COLUMNS`, and assigned by Design §12.3 to `F1` (`store_modules = []`, executing inside the enclosing `"state"` transaction). Zero core predicates in `scripts/engine/state/` read `sessions.row`. Current code and `config/field_ownership.toml:1633-1640` disagree with Design §3.1's engine-agnostic immutable-birth rule, and `scripts/engine/login/fillers.py` neither imports nor calls `Room` today: F1's `sessions.row` and held-input readers execute direct in-transaction `tx.execute` SQL against `sessions` and `messages` (contradicting Design §12.3 Rules 4 and 6), unlike `F4`, `F3`, and the CLI/display Room clients that read `sessions.row` through `Room._project_session_core`:
 
 ```mermaid
 flowchart LR
@@ -89,12 +89,17 @@ flowchart LR
     end
 
     subgraph WRITER["Sole Writer Today: scripts/engine/login/fillers.py (F1 X1)"]
-        CT["context_target (lines 337-340)<br/>mode == 'start' · ALL 3 engines<br/>gate-validated in x1_hook(phase='gate')"]
-        ROW["row (lines 342-345) — CURRENT BUG<br/>nested inside if engine == 'claude':<br/>omits mode == 'start' (resume overwrite seam)<br/>not validated in x1_hook(phase='gate')"]
+        CT["context_target (_record_f1_session_columns)<br/>mode == 'start' · ALL 3 engines<br/>gate-validated in x1_hook(phase='gate')"]
+        ROW["row (_record_f1_session_columns) — CURRENT WRITE BUG<br/>nested inside if engine == 'claude':<br/>omits mode == 'start' (resume overwrite seam)<br/>not validated in x1_hook(phase='gate')"]
     end
 
-    subgraph READERS["Authoritative Readers via Room._project_session_core"]
-        F1_R["F1 X1/X3/X4/X15 (Claude RESEARCH.explain hold;<br/>_check_claude_gate:306 lets args['row'] shadow existing['row'] on resume)"]
+    subgraph DIRECT_READERS["F1 Direct In-Tx SQL Readers — BEFORE DEFECT (NOT Room)"]
+        F1_GATE["F1 _check_claude_gate (X1 resume, :255-258 & :306)<br/>direct tx.execute SELECT row,login,login_dir,login_scope FROM sessions<br/>+ args['row'] shadows existing['row'] on resume"]
+        F1_HOLD["F1 _check_held_generation_one_input (X3/X4, :114 & :124-138)<br/>direct tx.execute SELECT engine,row,generation FROM sessions<br/>+ direct SELECT id,state FROM messages (passed / not known)"]
+        F1_X15["F1 x15_hook (X15 resolve, :583)<br/>direct tx.execute SELECT row FROM sessions"]
+    end
+
+    subgraph ROOM_READERS["Actual Room Readers via Room._project_session_core"]
         F4_R["F4 oc_optimizer & engine/optimizer/store.py<br/>ANALYST.{wallclock,tower,veto} guards"]
         F3_R["F3 background_seat_policy<br/>one-hop parent_row check (oc_seat, oc_desk, desk/store)"]
         DISP["Room clients: oc_room · oc_telemetry · oc_view_sources<br/>OMITTED by manager-v2/reader.py::session_meta & oc_seat.cmd_info"]
@@ -102,5 +107,6 @@ flowchart LR
 
     SCHEMA --> CT & ROW
     TOML -. "documents Before discrepancy" .-> ROW
-    ROW --> F1_R & F4_R & F3_R & DISP
+    ROW -. "direct tx.execute (bypasses Room)" .-> F1_GATE & F1_HOLD & F1_X15
+    ROW --> F4_R & F3_R & DISP
 ```
