@@ -473,10 +473,12 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     repo = tmp_path / "repo"
     cfg_home = tmp_path / "cfg"
     user_home = tmp_path / "user"
+    quick_dir = tmp_path / "quick-worker"
     for d in ("config", "agents", "plugins"):
         (repo / d).mkdir(parents=True)
     (cfg_home / "plugins").mkdir(parents=True)
     user_home.mkdir()
+    quick_dir.mkdir()
 
     (repo / "config/opencode.json").write_text(
         json.dumps({"model": "p/m", "plugins": ["/var/lib/opencode-companion/runtime/opencode-companion/" + ("a" * 40) + "/plugins", "/foreign/pkg"]}),
@@ -489,6 +491,7 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     (cfg_home / "plugins" / "foreign-custom.ts").write_text("keep-me", encoding="utf-8")
 
     with patch.object(s, "REPO", repo), patch.object(s, "CONFIG_HOME", cfg_home), patch.object(s, "HOME", user_home), \
+         patch.object(agent_catalog, "QUICK_WORKER_DIR", quick_dir), \
          patch.object(s, "rendered_agent_bytes",
                       return_value={"sample.md": agent_catalog.MANAGED_AGENT_HEADER.encode("utf-8")
                                     + b"description: 'fixture'\nmode: subagent\n---\nbody\n"}):
@@ -497,6 +500,7 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     worker_doctrine = prompt_composer.compose("opencode_worker_doctrine", strict=True)["text"]
     quick_doctrine = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
     assert (user_home / "AGENTS.md").read_text(encoding="utf-8") == worker_doctrine
+    assert (quick_dir / "AGENTS.md").read_text(encoding="utf-8") == quick_doctrine
     assert (user_home / ".local/share/opencode-companion/quick-worker/AGENTS.md").read_text(
         encoding="utf-8") == quick_doctrine
     for doctrine in (worker_doctrine, quick_doctrine):

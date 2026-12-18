@@ -125,12 +125,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One literal schema code-version table, including state 10 for explicit sessions.app_act; keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
+#   comment=One literal schema code-version table, including state 11 for step-10 sessions.app_act and step-11 nullable sessions.stop_note; keeps existing kept/retired membership and rejects unlisted schemas or exceeded writer/reader floors at Store.open, transactions and Room reads, without lazy imports or guessed versions.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
-    "state": (10, "kept"),
+    "state": (11, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (4, "kept"),
     "alloc": (4, "kept"),
