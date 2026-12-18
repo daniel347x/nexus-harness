@@ -388,3 +388,28 @@ def test_pane_sub_session_guide_does_not_teach_a_caller_stamp():
     assert "`--session 219-b`" not in text
     assert "actual declaration outcome" in text
     assert "attested caller identity" in text
+
+
+def _login_folder_guide() -> str:
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    return " ".join(text.split("#### Login folder is not cwd", 1)[1].split("\n#### ", 1)[0].split())
+
+
+def test_login_folder_guide_does_not_claim_a_read_only_then_stopped_preference_plan():
+    text = _login_folder_guide()
+    for obsolete in ("plan read-only", "then applies it after the old host exits",
+                     "full stopped maintenance may mirror", "label/identity/epoch"):
+        assert obsolete not in text
+    for current in ("_verify_account_target", "before stopping the old host",
+                    "not read-only", "mirror_preferences=False",
+                    "does not mirror `.claude.json` preferences"):
+        assert current in text
+
+
+def test_login_folder_guide_separates_enrollment_host_and_app_preparation():
+    text = _login_folder_guide()
+    for current in ("Enrollment", "Host.use_account", "App's direct selector act",
+                    "does not call the shared-directory preparer",
+                    "cross-account parity remains operator acceptance",
+                    "login_dir", "login_scope"):
+        assert current in text
