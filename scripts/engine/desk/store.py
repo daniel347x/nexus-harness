@@ -868,9 +868,9 @@ class Desk:
 
     # @beacon[
     #   id=engine-desk@Desk.start_run,
-    #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
+    #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, enforces declarative background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.run', one-hop parent seat/row from Room.session), and delegates Tx1+Tx2 (row='MGR_TOOL.desk', M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx.,
+    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, enforces declarative background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.run', one-hop parent seat/row from Room.session), and delegates Tx1+Tx2 (row='MGR_TOOL.desk', M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx; currently bypasses _validate_engine_launch_choice and _compose_system_prompt, passing system_prompt=None, prompt_source=None, and cwd=None (writing 0-byte system-prompt.txt with NULL prompt_source on Neon and triggering Claude Host.launch invalid_argument).,
     # ]
     def start_run(
         self,

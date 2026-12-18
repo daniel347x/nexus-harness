@@ -538,7 +538,7 @@ def compose(profile_id: str, *, agent: str | None = None, strict: bool = False,
 #   id=prompt-composer@check_all_profiles,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Strictly composes every declared profile, raising typed slot faults and reporting leaked slot or legacy markers through the one LEAK_RE and residual OpenCode mechanics in adapted doctrine; manager-quick deliberately keeps its default slots.,
+#   comment=Strictly composes every declared profile in config/prompt_slots.toml (12 profiles across OpenCode, Claude Code, and Antigravity), raising typed slot faults and reporting leaked slot or legacy markers through the one LEAK_RE and residual OpenCode mechanics in adapted doctrine.,
 # ]
 def check_all_profiles(*, manifest_path: Path | None = None) -> list[str]:
     """Validate every profile strictly; return non-slot diagnostics, or an empty list.
