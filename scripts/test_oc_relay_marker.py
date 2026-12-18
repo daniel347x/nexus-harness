@@ -136,6 +136,7 @@ def test_info_default_is_lean_and_relay_is_the_exact_list():
 def test_footer_names_the_marker_once_and_the_observer_when_down():
     assert marker.relay_footer(["  ses_a · busy · x"], status()) == []
     footer = marker.relay_footer(["  a · ⚠ proxy final reply ended 3m ago (unresolved)"] * 3, status())
-    assert len(footer) == 1 and "seat info SID --relay" in footer[0]
+    assert len(footer) == 1 and "/_proxy/status?session=SID" in footer[0]
+    assert "seat info" not in footer[0]
     down = marker.relay_footer([], status(worker_state="failed"))
     assert down == ["note: proxy observation unavailable (observer_failed): relay markers cannot show"]
