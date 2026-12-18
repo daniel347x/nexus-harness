@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
-**Status:** Replaced whole against merged `a5ee68ab0` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/oc_history_settings.py`, `scripts/history_trim.py`, `config/session-history.json`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied). Documents exact current ground truth before `[ap:AOSNVP]` Stage 2 changes.
+**Status:** Replaced whole against merged `b304a43c3` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/oc_history_settings.py`, `scripts/history_trim.py`, `config/session-history.json`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied; Level 1 Tower B1 touch-up removing non-existent Step-3 `purge-held:<hash>` branch). Documents exact current ground truth before `[ap:AOSNVP]` Stage 2 changes.
 
 ## 1. F2 purge state machine and 5-level Neon lock order (`§3.9`)
 
@@ -11,7 +11,7 @@ flowchart TD
     C0["close_requested_at (close, seal, handoff, own stop)<br/>in one (state, purge) tx via core X6"] --> P0["purges: pending"]
     X12["load / fork pre-effect tx via core X12<br/>refuses deleting; writes purge_uses: active"] -. "fact 8 holds until ended or reboot" .-> PL
     P0 --> PL{"step 3 planning predicate (rowed only)<br/>facts 1-5, fact 7 store half, fact 8<br/>selects pending & withdrawn;<br/>skips plan_returned, deleting & same-run withdrawals"}
-    PL -- "P empty, H non-empty" --> PH["Mail.send content-keyed purge-held:<hash><br/>to role:inbox (dedupes unchanged H)"]
+    PL -- "P empty" --> NO["no Mail notice sent<br/>(held pairs returned in result['held'] only)"]
     PL -- "P non-empty" --> PN["ONE (purge, state) tx: planned (plan_count + 1)<br/>+ Mail.send purge-plan:<hash> (P and H) to role:inbox"]
     PN --> N2{"step 2 (later run, rowed):<br/>plan_notice_key state?"}
     N2 -- "waiting / passing / not known" --> PN
@@ -61,14 +61,14 @@ flowchart TD
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
 
-## 3. Store tables, current `a5ee68ab0` gaps, and retired paths
+## 3. Store tables, current `b304a43c3` gaps, and retired paths
 
 - **F2 tables in `engine.sqlite3`:** `purge` module (`purges`, `purge_uses`, `history_captures`), plus companion modules `dev_roots` (`dev_roots`), `snapshots` (`snapshots`), and `neon_gate` (`neon_gate`).
-- **Current defects documented at `a5ee68ab0` (`[ap:AOSNVP]` target seams):**
-  1. `oc_history.py:1626-1630` silently `continue`s (zero skip count) on post-C7 Neon rows whose `sessions.transcript_path` is null.
-  2. `history_trim._resolve_claude_rowed_paths` (`:1293-1296`) invokes `_claude_carried_archive_path` without gating strictly on `facts.get('boot_id') is None`, letting post-C7 null-path Claude rows fall through to a `~/.claude/projects/` directory scan.
-  3. `history_trim._format_plan_notice_body` (`:3323-3334`) lists every held row inline without bounding (unbounded `purge-plan:` notice).
-  4. `config/session-history.json:10` and `oc_history_settings.py:25,48` retain unused `trim_enabled: false` (read only by dry-run `history_trim.plan()` at `:842`, `oc_history.status()`, and stale `transcription-pane/static/help-content.js:6732`; ignored by `oc_history.sweep()`).
+- **Current defects documented at `b304a43c3` (`[ap:AOSNVP]` target seams):**
+  1. `oc_history.py:1626-1630` silently `continue`s (zero skip count) on post-C7 Neon rows whose `sessions.transcript_path` is null, and `oc_history.capture_summary` (`:1823-1835`) projects a fixed allowlist without a null-path Neon diagnostic field.
+  2. `history_trim._resolve_claude_rowed_paths` (`:1299-1300`) invokes `_claude_carried_archive_path` without gating strictly on `facts.get('boot_id') is None`, letting post-C7 null-path Claude rows fall through to a `~/.claude/projects/` directory scan.
+  3. `history_trim._format_plan_notice_body` (`:3335-3346`) lists every held row inline without bounding (unbounded `purge-plan:` notice; Step 3 sends `purge-plan:<hash>` only when `committed` planned targets `P` are non-empty, sending no Mail notice when `P` is empty).
+  4. `config/session-history.json:10` and `oc_history_settings.py:25,48` retain unused `trim_enabled: false` (read only by dry-run `history_trim.plan()` at `:842`, `oc_history.status()` at `:2819`, and stale `transcription-pane/static/help-content.js:6732`; ignored by `oc_history.sweep()`).
 - **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
 - **Deleted mechanisms (`[ap:HAOAN5]`, `[ap:TNKX15]`, Unit 7 LOCK):** foreign-file quarantine folder and undo moves, host-assisted Neon native restore and `host.sqlite3` tombstones, 30-day file-time unnamed Neon sweeps, `history_host_prune.py`, `history_restore_proof.py`, `session_times` mtime/epoch-0 fallbacks, regex turn classifiers, and `history_trim.py` adapter class hierarchy (`ClaudeTrim`/`OpenCodeTrim`/`NeonTrim`).
 
