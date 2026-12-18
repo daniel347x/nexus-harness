@@ -414,3 +414,31 @@ def test_archive_command_index_uses_current_forms_and_retention_owners() -> None
     for current in ("archive_daily --status", "history install-capture", "--pages PAGE --target DOCK",
                     "--basis CODE", "config/archive.toml", "archive_sealed_after_days"):
         assert current in text
+
+
+def test_worker_start_help_uses_first_input_rings_not_retired_waits() -> None:
+    for entry in ("quick-worker", "program-worker", "subagent"):
+        text = "\n".join(_load_help_strings(entry_id=entry))
+        for retired in ("seat wait", "cmd_wait", "stamp --rows", "--tail N", "up to 540 s"):
+            assert retired not in text
+        assert "actual" in text
+    for entry in ("quick-worker", "program-worker"):
+        text = "\n".join(_load_help_strings(entry_id=entry))
+        assert "oc.sh ring --on M-<n>" in text
+        assert "first-input" in text
+        assert "not proof" in text
+
+
+def test_quick_program_start_help_names_exclusions_and_separate_purpose() -> None:
+    strings = _load_help_strings(entry_id="quick-program")
+    commands = [line for line in strings if line.startswith("oc.sh quick ")]
+    assert commands
+    for command in commands:
+        assert "--exclusions EXCLUSIONS" in command
+        assert "--authority-file A" in command
+        assert "--purpose-file" not in command
+        assert "fresh|scouted|fork" not in command
+    text = "\n".join(strings)
+    assert 'oc.sh card "[ap:ROOT]" --purpose-file P' in text
+    assert "--row CODE` is optional" in text
+    assert "oc.sh steer --manager --asks --file F" in text
