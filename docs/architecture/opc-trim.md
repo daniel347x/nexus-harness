@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
-**Status:** Replaced whole against merged `b304a43c3` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/oc_history_settings.py`, `scripts/history_trim.py`, `config/session-history.json`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied; Level 1 Tower B1 touch-up removing non-existent Step-3 `purge-held:<hash>` branch). Documents exact current ground truth before `[ap:AOSNVP]` Stage 2 changes.
+**Status:** Replaced whole against merged `b304a43c3` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/oc_history_settings.py`, `scripts/history_trim.py`, `config/session-history.json`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied, Level 1 Tower B1 touch-up removing non-existent Step-3 `purge-held:<hash>` branch, and `[ap:AOSNVP]` Item 1B post-C7 Claude carried-path `boot_id IS NULL` fence; Items 1A, 1C, and 1D remain open).
 
 ## 1. F2 purge state machine and 5-level Neon lock order (`§3.9`)
 
@@ -20,7 +20,7 @@ flowchart TD
     FO["explicit oc.sh history purge --key --apply on foreign:*<br/>OpenCode: live HTTP API<br/>Claude & Neon: plain delete (Dan [ap:HAOAN5])"] --> EN
     EX["explicit oc.sh history purge --key --apply (rowed)"] --> EN
 
-    EN -- "Claude & OpenCode<br/>(rowed & foreign:opencode:*)" --> AR["history_lock -> engine key-closure history_session_locks<br/>publish .tar.gz + fsync + SHA-256 readback<br/>check live in-use across target & siblings"]
+    EN -- "Claude & OpenCode<br/>(rowed & foreign:opencode:*)" --> AR["history_lock -> engine key-closure history_session_locks<br/>Claude rowed paths: recorded / --path / pre-C7 boot_id IS NULL carried only<br/>publish .tar.gz + fsync + SHA-256 readback<br/>check live in-use across target & siblings"]
     EN -- "Antigravity / Neon<br/>(purge-only; no .tar.gz, no restore)" --> NG["5-level total lock order:<br/>history_lock -> cohort+closure history_session_locks<br/>(incl. antigravity-native:C) -> F_OFD_SETLK(C.db)<br/>[final purge capture ONLY; ordinary live capture uses<br/>history_capture_lock + session/native locks, ZERO F_OFD_SETLK]<br/>cohort history_captures via oc_history + agy_records -> archive.sqlite3<br/>(sibling run_dir-only checks S purged + C capture + readback;<br/>compact-month holds bodies until ALL owners purged)"]
     EN -- "foreign:claude:* / foreign:antigravity:*" --> FD["unowned/unmarked check + live in-use check<br/>-> deleting (members_json) -> plain unlink -> purged"]
 
@@ -61,14 +61,15 @@ flowchart TD
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
 
-## 3. Store tables, current `b304a43c3` gaps, and retired paths
+## 3. Store tables, as-built `[ap:AOSNVP]` 1B state, open 1A/1C/1D gaps, and retired paths
 
 - **F2 tables in `engine.sqlite3`:** `purge` module (`purges`, `purge_uses`, `history_captures`), plus companion modules `dev_roots` (`dev_roots`), `snapshots` (`snapshots`), and `neon_gate` (`neon_gate`).
-- **Current defects documented at `b304a43c3` (`[ap:AOSNVP]` target seams):**
+- **Landed `[ap:AOSNVP]` Item 1B behavior:**
+  1. `history_trim._resolve_claude_rowed_paths` invokes `_claude_carried_archive_path` strictly when no transcript path is resolved and `facts.get('boot_id') is None` (pre-C7 carried Claude rows); post-C7 null-path Claude rows hold `PurgeHold('transcript_path_not_recorded')` with zero `projects/` scan while recorded and explicit `--path` routes keep their existing semantics.
+- **Remaining open `[ap:AOSNVP]` gaps (Items 1A, 1C, and 1D):**
   1. `oc_history.py:1626-1630` silently `continue`s (zero skip count) on post-C7 Neon rows whose `sessions.transcript_path` is null, and `oc_history.capture_summary` (`:1823-1835`) projects a fixed allowlist without a null-path Neon diagnostic field.
-  2. `history_trim._resolve_claude_rowed_paths` (`:1299-1300`) invokes `_claude_carried_archive_path` without gating strictly on `facts.get('boot_id') is None`, letting post-C7 null-path Claude rows fall through to a `~/.claude/projects/` directory scan.
-  3. `history_trim._format_plan_notice_body` (`:3335-3346`) lists every held row inline without bounding (unbounded `purge-plan:` notice; Step 3 sends `purge-plan:<hash>` only when `committed` planned targets `P` are non-empty, sending no Mail notice when `P` is empty).
-  4. `config/session-history.json:10` and `oc_history_settings.py:25,48` retain unused `trim_enabled: false` (read only by dry-run `history_trim.plan()` at `:842`, `oc_history.status()` at `:2819`, and stale `transcription-pane/static/help-content.js:6732`; ignored by `oc_history.sweep()`).
+  2. `history_trim._format_plan_notice_body` (`:3335-3346`) lists every held row inline without bounding (unbounded `purge-plan:` notice; Step 3 sends `purge-plan:<hash>` only when `committed` planned targets `P` are non-empty, sending no Mail notice when `P` is empty).
+  3. `config/session-history.json:10` and `oc_history_settings.py:25,48` retain unused `trim_enabled: false` (read only by dry-run `history_trim.plan()` at `:842`, `oc_history.status()` at `:2819`, and stale `transcription-pane/static/help-content.js:6732`; ignored by `oc_history.sweep()`).
 - **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
 - **Deleted mechanisms (`[ap:HAOAN5]`, `[ap:TNKX15]`, Unit 7 LOCK):** foreign-file quarantine folder and undo moves, host-assisted Neon native restore and `host.sqlite3` tombstones, 30-day file-time unnamed Neon sweeps, `history_host_prune.py`, `history_restore_proof.py`, `session_times` mtime/epoch-0 fallbacks, regex turn classifiers, and `history_trim.py` adapter class hierarchy (`ClaudeTrim`/`OpenCodeTrim`/`NeonTrim`).
 

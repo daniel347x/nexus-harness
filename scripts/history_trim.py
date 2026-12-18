@@ -1253,7 +1253,7 @@ def _claude_carried_archive_path(con, key, sources):
 #   id=history-trim@_resolve_claude_rowed_paths,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Validate caller-supplied --path entries and resolve (transcript_path, run_dir) for a rowed Claude purge; currently invokes _claude_carried_archive_path without gating on facts.get('boot_id') is None.,
+#   comment=Validate caller-supplied --path entries and resolve (transcript_path, run_dir) for a rowed Claude purge; falls back to _claude_carried_archive_path strictly when transcript_path is absent and facts.get('boot_id') is None (pre-C7 carried rows), raising PurgeHold('transcript_path_not_recorded') for post-C7 null-path rows.,
 # ]
 def _resolve_claude_rowed_paths(target, facts, explicit_paths, *, con, sources):
     """Validate every caller-supplied --path for a rowed Claude purge (F19 / WO-13).
@@ -1296,7 +1296,7 @@ def _resolve_claude_rowed_paths(target, facts, explicit_paths, *, con, sources):
         if not tpath and explicit_tpath is not None:
             tpath = explicit_tpath
 
-    if not tpath:
+    if not tpath and facts.get('boot_id') is None:
         tpath = _claude_carried_archive_path(con, 'claude:' + target, sources)
     if not tpath:
         raise PurgeHold('transcript_path_not_recorded')

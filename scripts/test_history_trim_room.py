@@ -1078,3 +1078,115 @@ def test_opencode_restore_settled_prefix_and_changed_missing_rules(tmp_path):
     assert item['outcome'] == 'already-restored'
     assert any(entry['path'] == '$.info.extra' and entry['kind'] == 'live-only'
                for entry in item['differences'])
+
+
+def test_resolve_claude_rowed_paths_fences_carried_lookup_to_null_boot_id(tmp_path):
+    """Post-C7 null-path Claude rows never scan projects/ via carried lookup; pre-C7 carried, recorded, and explicit paths still work."""
+    settings = _settings(tmp_path)
+    projects = tmp_path / 'projects'
+    slug_dir = projects / 'proj-slug'
+    slug_dir.mkdir(parents=True)
+    native = _uuid(777)
+    target = 'cc-' + native
+    key = 'claude:' + target
+    tpath = slug_dir / f'{native}.jsonl'
+    tpath.write_text('{"type":"user","message":"hi"}\n', encoding='utf-8')
+    st = tpath.stat()
+    run_dir = tmp_path / 'run' / native
+    run_dir.mkdir(parents=True)
+
+    class _SpySources(history.Sources):
+        def __init__(self, projects_dir):
+            super().__init__(projects=projects_dir)
+            self.transcript_calls = 0
+
+        def transcripts(self):
+            self.transcript_calls += 1
+            return super().transcripts()
+
+    con = history.open_archive(settings.archive_path)
+    try:
+        _insert_session(con, key, 'claude', target, created_at=CREATED)
+        con.execute(
+            'UPDATE sessions SET witness = ? WHERE key = ?',
+            (
+                json.dumps({
+                    'kind': 'claude-transcript',
+                    'ino': st.st_ino,
+                    'size': st.st_size,
+                    'mtime_ns': st.st_mtime_ns,
+                }),
+                key,
+            ),
+        )
+        con.commit()
+
+        # 1. Post-C7 row (boot_id is not None) with null transcript_path and no explicit --path:
+        #    MUST hold transcript_path_not_recorded with ZERO directory scan via sources.transcripts().
+        spy_post = _SpySources(projects)
+        with pytest.raises(H.PurgeHold) as exc_info:
+            H._resolve_claude_rowed_paths(
+                target,
+                {'transcript_path': None, 'run_dir': None, 'boot_id': 'boot-post-c7'},
+                None,
+                con=con,
+                sources=spy_post,
+            )
+        assert exc_info.value.reason == 'transcript_path_not_recorded'
+        assert spy_post.transcript_calls == 0
+
+        # 2. Pre-C7 carried row (boot_id is None) with null transcript_path and matching History witness:
+        #    retains carried archive lookup.
+        spy_carried = _SpySources(projects)
+        resolved_tpath, resolved_run_dir = H._resolve_claude_rowed_paths(
+            target,
+            {'transcript_path': None, 'run_dir': None, 'boot_id': None},
+            None,
+            con=con,
+            sources=spy_carried,
+        )
+        assert resolved_tpath == str(tpath)
+        assert resolved_run_dir is None
+        assert spy_carried.transcript_calls == 1
+
+        # 3. Post-C7 row with recorded transcript_path resolves directly without carried lookup.
+        spy_rec = _SpySources(projects)
+        rec_tpath, rec_run_dir = H._resolve_claude_rowed_paths(
+            target,
+            {'transcript_path': str(tpath), 'run_dir': str(run_dir), 'boot_id': 'boot-post-c7'},
+            None,
+            con=con,
+            sources=spy_rec,
+        )
+        assert rec_tpath == str(tpath)
+        assert rec_run_dir == str(run_dir)
+        assert spy_rec.transcript_calls == 0
+
+        # 4. Post-C7 row with null transcript_path and explicit operator --path resolves via explicit path without carried lookup.
+        spy_exp = _SpySources(projects)
+        exp_tpath, exp_run_dir = H._resolve_claude_rowed_paths(
+            target,
+            {'transcript_path': None, 'run_dir': None, 'boot_id': 'boot-post-c7'},
+            [str(tpath)],
+            con=con,
+            sources=spy_exp,
+        )
+        assert exp_tpath == str(tpath)
+        assert exp_run_dir is None
+        assert spy_exp.transcript_calls == 0
+
+        # 5. Pre-C7 carried row with no History witness still holds transcript_path_not_recorded.
+        missing_native = _uuid(778)
+        missing_target = 'cc-' + missing_native
+        spy_missing = _SpySources(projects)
+        with pytest.raises(H.PurgeHold) as exc_missing:
+            H._resolve_claude_rowed_paths(
+                missing_target,
+                {'transcript_path': None, 'run_dir': None, 'boot_id': None},
+                None,
+                con=con,
+                sources=spy_missing,
+            )
+        assert exc_missing.value.reason == 'transcript_path_not_recorded'
+    finally:
+        con.close()

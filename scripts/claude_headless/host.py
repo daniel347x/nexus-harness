@@ -67,6 +67,7 @@ STATE_ROOT = Path.home() / ".local/state/opencode-companion/claude-headless"
 SOCKET_PATH = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")
 
 ROOT_SEARCH_HOOK = "root-search-guard"
+USER_PROMPT_SUBMIT_HOOK = "transcript-path-guard"
 INITIALIZE_HOOKS: dict[str, list[dict[str, Any]]] = {
     "PreToolUse": [
         {
@@ -74,7 +75,13 @@ INITIALIZE_HOOKS: dict[str, list[dict[str, Any]]] = {
             "hookCallbackIds": [ROOT_SEARCH_HOOK],
             "timeout": 3600,
         }
-    ]
+    ],
+    "UserPromptSubmit": [
+        {
+            "hookCallbackIds": [USER_PROMPT_SUBMIT_HOOK],
+            "timeout": 3600,
+        }
+    ],
 }
 CONTROL_VERBS: frozenset[str] = frozenset(
     {"interrupt", "apply_effort", "apply_flag_settings", "get_settings", "get_context_usage"}
@@ -171,19 +178,23 @@ def owner_lock(path: str | os.PathLike[str], inherited_fd: int | None = None) ->
     return fd
 
 
-def hook_response(rid: str, denial: str | None) -> str:
-    """Format one PreToolUse hook callback answer (deny with reason, or empty no-opinion answer)."""
-    answer = (
-        {
+def hook_response(rid: str, denial: str | None, hook_event: str | None = "PreToolUse") -> str:
+    """Format one hook callback answer (event-aware block/deny with reason, or empty no-opinion answer)."""
+    if not denial:
+        answer: dict[str, Any] = {}
+    elif hook_event == "UserPromptSubmit":
+        answer = {
+            "decision": "block",
+            "reason": denial,
+        }
+    else:
+        answer = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": denial,
             }
         }
-        if denial
-        else {}
-    )
     return (
         '{"type":"control_response","response":{"subtype":"success","request_id":'
         + json.dumps(rid)
@@ -1070,7 +1081,7 @@ class NativeSession:
     #   id=opc-claude-host-sessions@NativeSession._handle_hook_callback,
     #   slice_labels=opc-claude-host-sessions,opc-delete-guard,
     #   kind=ast,
-    #   comment=Handle Claude hook_callback control_requests: records sessions.transcript_path via record_transcript_path on UserPromptSubmit/PreToolUse (terminating on session_id or path conflict, though INITIALIZE_HOOKS currently registers PreToolUse only and hook_response hardcodes PreToolUse deny) and runs root-search plus delete-guard checks on PreToolUse.,
+    #   comment=Handle Claude hook_callback control_requests for registered UserPromptSubmit and PreToolUse hooks: records sessions.transcript_path via record_transcript_path (blocking with event-aware hook_response and terminating on session_id or path conflict) and runs root-search plus delete-guard checks on PreToolUse.,
     # ]
     def _handle_hook_callback(self, event: Mapping[str, Any]) -> None:
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}
@@ -1085,7 +1096,11 @@ class NativeSession:
             hook_sid = hook_input.get("session_id")
             if isinstance(hook_sid, str) and hook_sid and hook_sid != self.sid:
                 self._enqueue_raw(
-                    hook_response(rid, f"hook session_id {hook_sid!r} != generation session {self.sid!r}").encode("utf-8") + b"\n",
+                    hook_response(
+                        rid,
+                        f"hook session_id {hook_sid!r} != generation session {self.sid!r}",
+                        hook_event=hook_event,
+                    ).encode("utf-8") + b"\n",
                     "permission",
                     {"request_id": rid},
                 )
@@ -1102,7 +1117,11 @@ class NativeSession:
                     )
                 if not ok:
                     self._enqueue_raw(
-                        hook_response(rid, f"conflicting transcript_path {tpath!r} for generation {self.generation}").encode("utf-8") + b"\n",
+                        hook_response(
+                            rid,
+                            f"conflicting transcript_path {tpath!r} for generation {self.generation}",
+                            hook_event=hook_event,
+                        ).encode("utf-8") + b"\n",
                         "permission",
                         {"request_id": rid},
                     )
@@ -1140,7 +1159,11 @@ class NativeSession:
                 if len(self._root_search_hooked) > 1024:
                     self._root_search_hooked.pop(next(iter(self._root_search_hooked)))
 
-        self._enqueue_raw(hook_response(rid, denial).encode("utf-8") + b"\n", "permission", {"request_id": rid})
+        self._enqueue_raw(
+            hook_response(rid, denial, hook_event=hook_event).encode("utf-8") + b"\n",
+            "permission",
+            {"request_id": rid},
+        )
 
     def _handle_control_request(self, event: Mapping[str, Any], text: str) -> None:
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}

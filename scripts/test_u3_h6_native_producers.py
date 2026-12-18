@@ -1808,3 +1808,372 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
         h_strict.close_stores()
         h_old.close_stores()
         eng.close()
+
+
+# ---------------------------------------------------------------------------
+# Item 1B · Claude UserPromptSubmit hook response, callback matrix, and tool-less recording
+# ---------------------------------------------------------------------------
+
+
+class _RecordingProcess:
+    """Minimal process stub tracking terminate() calls for callback conflict tests."""
+
+    def __init__(self) -> None:
+        self.terminated: list[bool] = []
+
+    def terminate(self) -> None:
+        self.terminated.append(True)
+
+
+def test_claude_hook_response_and_callback_user_prompt_submit_matrix(tmp_path: Path) -> None:
+    """Event-aware hook_response and _handle_hook_callback handle UserPromptSubmit recording, conflicts, and PreToolUse."""
+    # (a) Direct hook_response wire contract across UserPromptSubmit and PreToolUse.
+    ups_deny = json.loads(host_mod.hook_response("req-ups-deny", "bad transcript", hook_event="UserPromptSubmit"))
+    assert ups_deny == {
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "req-ups-deny",
+            "response": {"decision": "block", "reason": "bad transcript"},
+        },
+    }
+    ups_ok = json.loads(host_mod.hook_response("req-ups-ok", None, hook_event="UserPromptSubmit"))
+    assert ups_ok == {
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "req-ups-ok",
+            "response": {},
+        },
+    }
+    ptu_deny = json.loads(host_mod.hook_response("req-ptu-deny", "blocked tool", hook_event="PreToolUse"))
+    assert ptu_deny == {
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "req-ptu-deny",
+            "response": {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "blocked tool",
+                }
+            },
+        },
+    }
+    ptu_default_deny = json.loads(host_mod.hook_response("req-ptu-def", "blocked default"))
+    assert ptu_default_deny["response"]["response"] == {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "blocked default",
+        }
+    }
+    ptu_ok = json.loads(host_mod.hook_response("req-ptu-ok", None, hook_event="PreToolUse"))
+    assert ptu_ok == {
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "req-ptu-ok",
+            "response": {},
+        },
+    }
+
+    # (b) Zero-PreToolUse UserPromptSubmit records transcript_path, answers {}, and handles conflicts with block shape.
+    eng = _open_full_engine(tmp_path, name="engine-ups.sqlite3")
+    h, sess, enqueued = _make_session_for_delete_guard(tmp_path, eng=eng)
+    proc = _RecordingProcess()
+    sess.process = proc  # type: ignore[assignment]
+    try:
+        exec_id = sess.execution_id
+        tpath_1 = str(tmp_path / "projects" / "slug" / f"{sess.sid}.jsonl")
+        tpath_2 = str(tmp_path / "projects" / "slug" / "other.jsonl")
+        ups_cb_id = getattr(host_mod, "USER_PROMPT_SUBMIT_HOOK", "transcript-path-guard")
+
+        def _ups_event(rid: str, *, session_id: str, transcript_path: str) -> dict[str, Any]:
+            return {
+                "type": "control_request",
+                "request_id": rid,
+                "request": {
+                    "subtype": "hook_callback",
+                    "callback_id": ups_cb_id,
+                    "input": {
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": session_id,
+                        "transcript_path": transcript_path,
+                        "cwd": str(tmp_path),
+                    },
+                },
+            }
+
+        # First UserPromptSubmit records path with zero PreToolUse and returns clean {}.
+        sess._handle_hook_callback(_ups_event("req-u1", session_id=sess.sid, transcript_path=tpath_1))
+        assert Room.over(eng).session(exec_id)["data"]["transcript_path"] == tpath_1
+        assert enqueued[-1]["frame"] == {
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": "req-u1", "response": {}},
+        }
+        assert proc.terminated == []
+
+        # Repeat UserPromptSubmit with identical path stays clean and idempotent.
+        sess._handle_hook_callback(_ups_event("req-u1b", session_id=sess.sid, transcript_path=tpath_1))
+        assert Room.over(eng).session(exec_id)["data"]["transcript_path"] == tpath_1
+        assert enqueued[-1]["frame"]["response"] == {
+            "subtype": "success",
+            "request_id": "req-u1b",
+            "response": {},
+        }
+        assert proc.terminated == []
+
+        # Conflicting transcript_path on UserPromptSubmit returns {"decision": "block", "reason": ...} and terminates.
+        sess._handle_hook_callback(_ups_event("req-u-conflict", session_id=sess.sid, transcript_path=tpath_2))
+        assert Room.over(eng).session(exec_id)["data"]["transcript_path"] == tpath_1
+        conflict_frame = enqueued[-1]["frame"]
+        assert conflict_frame["type"] == "control_response"
+        assert conflict_frame["response"]["subtype"] == "success"
+        assert conflict_frame["response"]["request_id"] == "req-u-conflict"
+        conflict_inner = conflict_frame["response"]["response"]
+        assert conflict_inner["decision"] == "block"
+        assert "conflicting transcript_path" in conflict_inner["reason"]
+        assert "hookSpecificOutput" not in conflict_inner
+        assert proc.terminated == [True]
+
+        # Session ID mismatch on UserPromptSubmit returns {"decision": "block", "reason": ...} and terminates.
+        proc.terminated.clear()
+        sess._handle_hook_callback(_ups_event("req-u-sid", session_id="wrong-sid", transcript_path=tpath_1))
+        sid_frame = enqueued[-1]["frame"]
+        assert sid_frame["response"]["subtype"] == "success"
+        assert sid_frame["response"]["request_id"] == "req-u-sid"
+        sid_inner = sid_frame["response"]["response"]
+        assert sid_inner["decision"] == "block"
+        assert "hook session_id" in sid_inner["reason"]
+        assert "hookSpecificOutput" not in sid_inner
+        assert proc.terminated == [True]
+
+        # Unchanged PreToolUse conflict and mismatch retain hookSpecificOutput PreToolUse deny.
+        proc.terminated.clear()
+        ptu_conflict = {
+            "type": "control_request",
+            "request_id": "req-p-conflict",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": host_mod.ROOT_SEARCH_HOOK,
+                "tool_use_id": "toolu_conflict",
+                "input": {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess.sid,
+                    "transcript_path": tpath_2,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo hi"},
+                    "cwd": str(tmp_path),
+                },
+            },
+        }
+        sess._handle_hook_callback(ptu_conflict)
+        ptu_conflict_inner = enqueued[-1]["frame"]["response"]["response"]
+        assert ptu_conflict_inner["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+        assert ptu_conflict_inner["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "conflicting transcript_path" in ptu_conflict_inner["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "decision" not in ptu_conflict_inner
+        assert proc.terminated == [True]
+
+        proc.terminated.clear()
+        ptu_sid = {
+            "type": "control_request",
+            "request_id": "req-p-sid",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": host_mod.ROOT_SEARCH_HOOK,
+                "tool_use_id": "toolu_sid",
+                "input": {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "wrong-sid",
+                    "transcript_path": tpath_1,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo hi"},
+                    "cwd": str(tmp_path),
+                },
+            },
+        }
+        sess._handle_hook_callback(ptu_sid)
+        ptu_sid_inner = enqueued[-1]["frame"]["response"]["response"]
+        assert ptu_sid_inner["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+        assert ptu_sid_inner["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "hook session_id" in ptu_sid_inner["hookSpecificOutput"]["permissionDecisionReason"]
+        assert proc.terminated == [True]
+
+        # Clean PreToolUse (safe Bash command, matching path) returns empty {} and does not terminate.
+        proc.terminated.clear()
+        ptu_clean = {
+            "type": "control_request",
+            "request_id": "req-p-clean",
+            "request": {
+                "subtype": "hook_callback",
+                "callback_id": host_mod.ROOT_SEARCH_HOOK,
+                "tool_use_id": "toolu_clean",
+                "input": {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sess.sid,
+                    "transcript_path": tpath_1,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo safe"},
+                    "cwd": str(tmp_path),
+                },
+            },
+        }
+        sess._handle_hook_callback(ptu_clean)
+        assert enqueued[-1]["frame"] == {
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": "req-p-clean", "response": {}},
+        }
+        assert proc.terminated == []
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_host_launch_toolless_claude_records_transcript_path_via_user_prompt_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Representative production-path FIFO launch sends UserPromptSubmit in initialize and records transcript_path with zero PreToolUse."""
+    from test_claude_host_protected_write import real_get_settings_record
+
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    eng = _open_full_engine(tmp_path, name="engine-ups-live.sqlite3")
+
+    record_file = tmp_path / "ups-wire-record.json"
+    expected_tpath = tmp_path / "projects" / "toolless-slug" / "live-ups.jsonl"
+    settings_body = real_get_settings_record()["response"]["response"]
+    settings_body["applied"]["model"] = "claude-opus-4-6"
+
+    fake_cli = tmp_path / "fake_toolless_ups_cli.py"
+    fake_cli.write_text(
+        "import json, os, sys\n"
+        f"RECORD_FILE = {str(record_file)!r}\n"
+        f"TRANSCRIPT_PATH = {str(expected_tpath)!r}\n"
+        f"EMAIL = {WRITER_EMAIL!r}\n"
+        "ORG_UUID = 'org-uuid-h6'\n"
+        "MODEL = 'claude-opus-4-6'\n"
+        f"SETTINGS_BODY = {settings_body!r}\n"
+        "init_hooks = {}\n"
+        "hook_reply = None\n"
+        "def _flush():\n"
+        "    with open(RECORD_FILE, 'w', encoding='utf-8') as fh:\n"
+        "        json.dump({'init_hooks': init_hooks, 'hook_reply': hook_reply}, fh)\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': MODEL}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('type') == 'control_request':\n"
+        "        rid = msg['request_id']\n"
+        "        sub = msg['request']['subtype']\n"
+        "        if sub == 'initialize':\n"
+        "            init_hooks = msg['request'].get('hooks') or {}\n"
+        "            _flush()\n"
+        "            body = {'account': {'email': EMAIL}, 'stored_login_organization_uuid': ORG_UUID}\n"
+        "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n"
+        "        elif sub == 'get_settings':\n"
+        "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': SETTINGS_BODY}}), flush=True)\n"
+        "    elif msg.get('type') == 'user':\n"
+        "        ups_entries = init_hooks.get('UserPromptSubmit') or []\n"
+        "        if ups_entries:\n"
+        "            cb_id = ups_entries[0]['hookCallbackIds'][0]\n"
+        "            sid = os.environ['CC_CONTEXT_EXECUTION_ID'].removeprefix('cc-')\n"
+        "            print(json.dumps({\n"
+        "                'type': 'control_request',\n"
+        "                'request_id': 'req-ups-prod-1',\n"
+        "                'request': {\n"
+        "                    'subtype': 'hook_callback',\n"
+        "                    'callback_id': cb_id,\n"
+        "                    'input': {\n"
+        "                        'hook_event_name': 'UserPromptSubmit',\n"
+        "                        'session_id': sid,\n"
+        "                        'transcript_path': TRANSCRIPT_PATH,\n"
+        "                        'cwd': os.getcwd(),\n"
+        "                    },\n"
+        "                },\n"
+        "            }), flush=True)\n"
+        "            for reply_line in sys.stdin:\n"
+        "                reply_line = reply_line.strip()\n"
+        "                if not reply_line:\n"
+        "                    continue\n"
+        "                reply_msg = json.loads(reply_line)\n"
+        "                if reply_msg.get('type') == 'control_response' and reply_msg.get('response', {}).get('request_id') == 'req-ups-prod-1':\n"
+        "                    hook_reply = reply_msg\n"
+        "                    _flush()\n"
+        "                    break\n"
+        "        print(json.dumps({'type': 'assistant', 'message': {'model': MODEL, 'content': [{'type': 'text', 'text': 'Tool-less reply.'}], 'usage': {'input_tokens': 10, 'output_tokens': 5}}}), flush=True)\n"
+        "        print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'duration_ms': 40, 'usage': {'input_tokens': 10, 'output_tokens': 5}, 'modelUsage': {MODEL: {'contextWindow': 1000000}}, 'result': 'Tool-less reply.'}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    h = host_mod.Host(
+        root=tmp_path / "host-ups-live",
+        socket_path=tmp_path / "host-ups-live.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(fake_cli),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=cfg,
+    )
+
+    async def scenario() -> None:
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            resp = await _rpc_over_socketpair(
+                h,
+                {
+                    "method": "launch",
+                    "params": {
+                        "cwd": str(tmp_path),
+                        "model": "anthropic/claude-opus-4-6",
+                        "effort": "high",
+                        "system_prompt": "sys",
+                        "role": "worker",
+                        "close_on_done": 1,
+                        "sealed_writer": True,
+                        "output_tokens": 512,
+                        "one_shot_user": "reply without tools",
+                    },
+                },
+            )
+            assert resp["ok"] is True
+            eid = resp["result"]["execution_id"]
+            rec = json.loads(record_file.read_text(encoding="utf-8"))
+            assert rec["init_hooks"]["PreToolUse"] == [
+                {
+                    "matcher": "Bash|Grep|Glob",
+                    "hookCallbackIds": [host_mod.ROOT_SEARCH_HOOK],
+                    "timeout": 3600,
+                }
+            ]
+            assert rec["init_hooks"]["UserPromptSubmit"] == [
+                {
+                    "hookCallbackIds": ["transcript-path-guard"],
+                    "timeout": 3600,
+                }
+            ]
+            assert "matcher" not in rec["init_hooks"]["UserPromptSubmit"][0]
+            assert rec["hook_reply"] == {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "req-ups-prod-1",
+                    "response": {},
+                },
+            }
+            row = Room.over(eng).session(eid)["data"]
+            assert row["transcript_path"] == str(expected_tpath)
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()

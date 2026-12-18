@@ -95,6 +95,65 @@ def test_module_views_come_from_the_inventory_and_keep_the_real_guard_matchers()
     assert host.INITIALIZE_HOOKS['PreToolUse'][0]['matcher'] == 'Bash|Grep|Glob'
 
 
+def test_claude_initialize_hooks_register_user_prompt_submit_and_preserve_pre_tool_use(tmp_path: Path):
+    """INITIALIZE_HOOKS and Host._initialize_session register UserPromptSubmit (no matcher) beside unchanged PreToolUse."""
+    import asyncio
+    from claude_headless import host
+
+    assert getattr(host, 'USER_PROMPT_SUBMIT_HOOK', None) == 'transcript-path-guard'
+    assert set(host.INITIALIZE_HOOKS) == {'PreToolUse', 'UserPromptSubmit'}
+    assert host.INITIALIZE_HOOKS['PreToolUse'] == [
+        {
+            'matcher': 'Bash|Grep|Glob',
+            'hookCallbackIds': [host.ROOT_SEARCH_HOOK],
+            'timeout': 3600,
+        }
+    ]
+    ups_entries = host.INITIALIZE_HOOKS['UserPromptSubmit']
+    assert ups_entries == [
+        {
+            'hookCallbackIds': ['transcript-path-guard'],
+            'timeout': 3600,
+        }
+    ]
+    assert 'matcher' not in ups_entries[0]
+
+    from types import SimpleNamespace
+
+    sent: list[tuple[str, dict]] = []
+
+    class _FakeInitSession:
+        initialize_reply = None
+
+        async def run_control(self, subtype: str, payload: dict):
+            sent.append((subtype, payload))
+            return {'status': 'success', 'response': {'response': {}}}
+
+        async def verify_initial_settings(self):
+            return None
+
+    asyncio.run(host.Host._initialize_session(SimpleNamespace(engine_store=None), _FakeInitSession()))  # type: ignore[arg-type]
+
+    assert len(sent) == 1
+    subtype, payload = sent[0]
+    assert subtype == 'initialize'
+    hooks = payload['hooks']
+    assert hooks['PreToolUse'] == [
+        {
+            'matcher': 'Bash|Grep|Glob',
+            'hookCallbackIds': ['root-search-guard'],
+            'timeout': 3600,
+        }
+    ]
+    assert hooks['UserPromptSubmit'] == [
+        {
+            'hookCallbackIds': ['transcript-path-guard'],
+            'timeout': 3600,
+        }
+    ]
+    assert 'matcher' not in hooks['UserPromptSubmit'][0]
+
+
 def test_every_required_consumed_and_set_name_is_declared():
     """A lost consumed/set name fails here; adding reviewed entries (ignored, session, set or consumed) never does."""
     profile = json.loads((REPO / 'config' / 'claude-headless-settings.json').read_text(encoding='utf-8'))
