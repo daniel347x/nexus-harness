@@ -3801,13 +3801,24 @@ def antigravity_processes(proc=pathlib.Path("/proc"), uid=None):
     return rows
 
 
+def sd_notify(payload: str, *, notify_socket: str | None = None) -> bool:
+    """Send one systemd sd_notify datagram (READY=1) to NOTIFY_SOCKET; False when unset."""
+    addr = os.environ.get("NOTIFY_SOCKET") if notify_socket is None else notify_socket
+    if not addr:
+        return False
+    target = "\0" + addr[1:] if addr.startswith("@") else addr
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.sendto(payload.encode("utf-8"), target)
+    return True
+
+
 # @beacon[
 #   id=opc-pane@pane_main,
-#   slice_labels=opc-pane,opc-app-surface,
+#   slice_labels=opc-pane,opc-app-surface,opc-runtime-code,
 #   kind=ast,
-#   comment=Starts the published-snapshot Manager App as one attested system service with in-process V2 and no agent children, followers or private state projections.,
+#   comment=Starts the published-snapshot Manager App as one attested Type=notify system service with in-process V2, binding 127.0.0.1:9911 and attaching source/policy state before sending READY=1 over NOTIFY_SOCKET (popping NOTIFY_SOCKET from os.environ afterward) and entering serve_forever; no agent children, followers or private state projections.,
 # ]
-def main(argv=None):
+def main(argv=None, *, notify=sd_notify):
     parser = argparse.ArgumentParser(description="Manager App system service")
     parser.add_argument("--nexus-commit")
     parser.add_argument("--log-file")
@@ -3818,17 +3829,24 @@ def main(argv=None):
     store = published_source.SourceStore()
     nexus = (store.materialize("workflowy-nexus-mcp-tools", args.nexus_commit)
              if args.nexus_commit else store.select_published("workflowy-nexus-mcp-tools", refresh=False))
+    access_verifier = load_remote_policy()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
-    httpd.source_store = store
-    httpd.companion_source = source
-    httpd.nexus_source = nexus.to_dict()
-    httpd.access_verifier = load_remote_policy()
-    previous = signal.signal(signal.SIGTERM,
-        lambda *_: threading.Thread(target=httpd.shutdown, name="App shutdown", daemon=True).start())
+    previous = None
     try:
+        httpd.source_store = store
+        httpd.companion_source = source
+        httpd.nexus_source = nexus.to_dict()
+        httpd.access_verifier = access_verifier
+        previous = signal.signal(
+            signal.SIGTERM,
+            lambda *_: threading.Thread(target=httpd.shutdown, name="App shutdown", daemon=True).start(),
+        )
+        if notify("READY=1"):
+            os.environ.pop("NOTIFY_SOCKET", None)
         httpd.serve_forever()
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         httpd.server_close()
     return 0
 
