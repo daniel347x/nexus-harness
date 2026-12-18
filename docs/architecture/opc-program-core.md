@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-program-core`, `opc-room-api`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Workflowy archiving](opc-archive.md) (`opc-archive`).
-**Status:** Ground truth verified at `173201ba2` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/programs.py`, `scripts/engine/state/sessions.py`, `scripts/engine/room.py` 130 public methods, `scripts/oc_room.py`, `scripts/oc_seal_status.py`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
+**Status:** Ground truth verified at `173201ba2` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/programs.py`, `scripts/engine/state/sessions.py`, `scripts/engine/room.py` 130 public methods, `scripts/oc_room.py`, `scripts/oc_seal_status.py`, `scripts/workflowy_invocation.py`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
 
 By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v9 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `130` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
 
@@ -97,9 +97,9 @@ flowchart TB
     ROOM --> OPT & CLI_INFO
 ```
 
-## 4. `programs.title` writers, `program-meta set`, `Room` readers, and structured `node.scry` source read (Before, `173201ba2`)
+## 4. `programs.title` writers, `program-meta set`, `Room` readers, and existing Workflowy source reads (Before, `173201ba2`)
 
-Today `programs.title` (nullable `TEXT`, zero SQL default) is written only by `programs.birth` (at program birth) and `programs.promote` (optional `--title` on `quick -> full`); **no `declare_title` act exists**, and `oc.sh room program-meta set` (`oc_room._program_meta_set`) accepts only `--kind`, `--exclusions`, or `--export-opt-out`. Carried pre-C7 programs therefore remain `title = NULL` even though `Room.program` / `Room.programs` already project `title` to all CLI and App readers and `oc_seal_status.read_root` already performs cache/archive-only `node.scry(depth=0, size_limit=1, allow_anchor_dock=True)` structured root-name reads.
+Today `programs.title` (nullable `TEXT`, zero SQL default) is written only by `programs.birth` (at program birth) and `programs.promote` (optional `--title` on `quick -> full`); **no `declare_title` act exists**, and `oc.sh room program-meta set` (`oc_room._program_meta_set`) accepts only `--kind`, `--exclusions`, or `--export-opt-out`. Carried pre-C7 programs therefore remain `title = NULL` even though `Room.program` / `Room.programs` already project `title` to all CLI and App readers. On the Workflowy client side (`oc_common.WorkflowyHTTP` + `workflowy_invocation`), two read-safe surfaces already exist without wiring to `programs.title`: `oc_seal_status.read_root` calls `node.scry(depth=0, size_limit=1, allow_anchor_dock=True)` — which walks the cached subtree, returns full `root.note` alongside `name`/`parent_id`/`id`, and collapses non-`not_found` errors (including live NEXUS `operation_failed` misses/duplicates) into `"transient"` with stripped `detail[:300]` — while `workflowy_invocation.READ_SAFE["anchor"]` already admits `"point.resolve"` beside full-envelope `tool_error` / `tool_error_code` decoding (used today only by `oc_preflight.resolve_handle` with a 90-char crop, calling NEXUS's non-raising 0/1/N `anchor.point.resolve(ap_id)` identity verb with read-only archive provenance and no `root.note` body).
 
 ```mermaid
 flowchart TB
@@ -119,8 +119,9 @@ flowchart TB
         CONS_P["Display consumers:<br/>oc_room · oc_running · oc_starred · oc_human · oc_freeze · oc_view_now<br/>oc_archive_sealed · oc_seal_status · pane_program_cards · pane_tokens"]
     end
 
-    subgraph WF_SRC["Existing Structured Workflowy Source Read (Unconnected to programs.title)"]
-        SCRY["oc_seal_status.read_root(wf, handle) over oc_common.WorkflowyHTTP<br/>node.scry(root_handle, depth=0, size_limit=1, allow_anchor_dock=True)<br/>returns {name: root.name, id, archived, error: unreadable|transient, detail}<br/>separate from archive_warning and archived[].archive_name"]
+    subgraph WF_SRC["Existing Workflowy Read Surfaces (Before · Unconnected to programs.title)"]
+        SCRY["oc_seal_status.read_root(wf, handle) over oc_common.WorkflowyHTTP<br/>node.scry(depth=0, size_limit=1, allow_anchor_dock=True): walks cached subtree + full root.note<br/>returns {name, note, parent_id, id, archived, error: unreadable(not_found only)|transient, detail[:300]}"]
+        RESOLVE["oc_common.WorkflowyHTTP + workflowy_invocation (READ_SAFE['anchor'] incl. 'point.resolve')<br/>full-envelope tool_error/tool_error_code · NEXUS anchor.point.resolve(ap_id) 0/1/N identity record<br/>(no root.note body; read-only archive provenance; used today only by oc_preflight.resolve_handle [:90])"]
     end
 
     BIRTH --> T_PROG
@@ -128,5 +129,5 @@ flowchart TB
     PM_CLI --> TWINS
     TWINS -. "writes kind / notes_ap only" .-> T_PROG
     T_PROG --> ROOM_P --> CONS_P
-    SCRY -. "display/archive reads only; not wired to declare_title" .-> CONS_P
+    SCRY -. "display/archive reads only; not wired to programs.title" .-> CONS_P
 ```
