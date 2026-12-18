@@ -951,3 +951,42 @@ def test_carry_forward_help_names_room_selection_and_explicit_retry_handles():
                     "--handles-none", "role:primary", "sealed and unkept",
                     "not a pure status read", "missing"):
         assert current in text
+
+
+def test_archive_notice_help_uses_one_daily_mail_receipt_and_status_facts():
+    text = "\n".join(_load_help_strings(entry_id="ab-m-archive"))
+    for obsolete in ("archive_schedule", "clean run sends nothing", "only once the program is large",
+                     "in its next batch", "status` still lists the holds"):
+        assert obsolete not in text
+    for current in ("role:inbox", "Mail", "every applied run", "archive_daily --status",
+                    "not proof", "current cast"):
+        assert current in text
+    assert '"I want the Manager empowered every time it learns a program failed to archive.' in text
+
+
+def test_archive_freeze_help_does_not_invent_an_automated_sweep_or_backfill():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-who"))
+    for obsolete in ("freeze sweep", "oc_freeze_sweep", "backfill freezes", "daily archive's own run tells it"):
+        assert obsolete not in text
+    for current in ("accepting owner", "actual evidence", "does not freeze", "no automatic"):
+        assert current in text
+    workflowy = "\n".join(_load_help_strings(entry_id="ab-workflowy"))
+    assert "archive_schedule" not in workflowy.split("Your windows", 1)[0].split("The frozen state", 1)[0]
+
+
+def test_archive_release_help_does_not_treat_a_record_as_grace_enforcement():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-release"))
+    assert "release_state" not in text
+    for current in ("record is not", "grace selection remains unresolved", "policy intent"):
+        assert current in text
+
+
+def test_archive_glossary_names_current_owners_without_retired_commands():
+    text = "\n".join(_load_help_strings(entry_id="glossary"))
+    # Other glossary groups are separately assigned; this assertion is bounded to archive tooling.
+    for obsolete in ("oc.sh archive_schedule", "oc.sh freeze_sweep",
+                     "seals the quick programs that are done and quiet"):
+        assert obsolete not in text
+    for current in ("archive_daily --status", "work-day selection remains unresolved",
+                    "explicit carry handles", "accepting owner"):
+        assert current in text
