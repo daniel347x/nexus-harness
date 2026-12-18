@@ -130,3 +130,86 @@ def test_refresh_is_the_same_live_read():
 
 def test_the_explain_press_is_not_this_reader():
     assert not hasattr(desk_history.DeskHistory, 'explain')
+
+
+def test_real_room_desk_history_hydrates_linked_message_states_and_recorded_disposition(tmp_path):
+    """Real Store + Room + DeskHistory parity: never uses a Room double that copies missing sent hydration."""
+    import json
+    from engine.desk import schema as desk_schema
+    from engine.desk.store import _advance_ruling_tx, _iso
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    db_path = tmp_path / 'engine.sqlite3'
+    now_ms = int(CLOCK * 1000)
+    passed_s = CLOCK - 60.0
+    passed_iso = _iso(int(round(passed_s * 1000)))
+    with Store.open(db_path, create=True) as store:
+        state_schema.ensure(store)
+        desk_schema.ensure(store)
+        with store.write(('desk', 'state')) as tx:
+            tx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, "
+                "started_at, finished_at, legacy_imported) VALUES ('DK-1', 'Desk-1', 'ses_run', 'ses_desk', "
+                "'finished', 1, ?, ?, 0)",
+                (CLOCK - 120.0, CLOCK - 10.0),
+            )
+            for mid, key, kind, to, state, p_at, r_why in (
+                (401, 'answer:301', 'answer', 'ses_ask', 'passed', passed_s, None),
+                (402, 'answer:302', 'answer', 'ses_ask', 'waiting', None, None),
+                (403, 'answer:303', 'answer', 'ses_ask', 'returned', None, 'session_closed'),
+            ):
+                tx.execute(
+                    'INSERT INTO messages (id, key, kind, sender, "to", body, wake, delivery, created_at, '
+                    'state, passed_to, claims, passed_at, returned_why) '
+                    "VALUES (?, ?, ?, 'ses_run', ?, 'body', 'now', 'steer', ?, ?, ?, ?, ?, ?)",
+                    (mid, key, kind, to, CLOCK - 90.0, state, to if state == 'passed' else None,
+                     1 if state == 'passed' else 0, p_at, r_why),
+                )
+            rows = (
+                ('DR-20270115-101', 'I1', 'settled', 'answer', 301, 401, None, None, 0, {}),
+                ('DR-20270115-102', 'I2', 'settled', 'answer', 302, 402, None, None, 0, {}),
+                ('DR-20270115-103', 'I3', 'settled', 'answer', 303, 403, None, None, 0, {}),
+                ('DR-20270115-104', 'I4', 'settled', 'answer', 304, 99404, None, None, 0, {}),
+                ('DR-20270115-105', 'I5', 'settled', 'recorded', 305, None, 401, None, 0, {}),
+                ('DR-20270115-106', 'I6', 'decided', 'recorded', 306, None, None, None, 0, {}),
+            )
+            for idx, (rid, iref, outcome, deliver, root_id, ans_id, found_id, rul_id, legacy, extra) in enumerate(rows):
+                at_ms = now_ms - (len(rows) - idx) * 1000
+                tx.execute(
+                    "INSERT INTO desk_rulings (ruling_id, run_id, item_ref, program_ap, outcome, state, "
+                    "authority_actor, written_at_ms, written_day, root_message_id, deliver, answer_message_id, "
+                    "found_answer_id, ruling_message_id, legacy_imported, updated_seq, updated_at_ms) "
+                    "VALUES (?, 'DK-1', ?, '[ap:APP001]', ?, 'active', 'desk', ?, '2027-01-15', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (rid, iref, outcome, at_ms, root_id, deliver, ans_id, found_id, rul_id, legacy, -at_ms, at_ms),
+                )
+                tx.execute(
+                    "INSERT INTO desk_ruling_bodies (ruling_id, title, question, ruling_text, extra_json) "
+                    "VALUES (?, ?, 'Q?', 'R.', ?)",
+                    (rid, f'Title {rid}', json.dumps(extra)),
+                )
+                _advance_ruling_tx(tx, rid, at_ms)
+
+    reader = desk_history.DeskHistory(room=lambda: Room.open(db_path), clock=lambda: CLOCK)
+    code, payload = reader.history('all')
+    assert code == 200 and payload['ok'] is True and payload['count'] == 6
+    by_id = {row['id']: row for row in payload['rulings']}
+    assert by_id['DR-20270115-101']['sent'] == {
+        'message_id': 401, 'key': 'answer:301', 'kind': 'answer', 'to': 'ses_ask', 'state': 'passed', 'at': passed_iso,
+    }
+    assert by_id['DR-20270115-102']['sent'] == {
+        'message_id': 402, 'key': 'answer:302', 'kind': 'answer', 'to': 'ses_ask', 'state': 'waiting',
+    }
+    assert 'at' not in by_id['DR-20270115-102']['sent']
+    assert by_id['DR-20270115-103']['sent'] == {
+        'message_id': 403, 'key': 'answer:303', 'kind': 'answer', 'to': 'ses_ask',
+        'state': 'returned', 'returned_why': 'session_closed',
+    }
+    assert by_id['DR-20270115-104']['sent'] == {
+        'message_id': 99404, 'key': None, 'kind': None, 'to': None, 'state': 'not known',
+    }
+    assert 'sent' not in by_id['DR-20270115-105'] and by_id['DR-20270115-105']['found_answer_id'] == 401
+    assert 'sent' not in by_id['DR-20270115-106'] and by_id['DR-20270115-106']['deliver'] == 'recorded'
+    one_code, one_payload = reader.history(id='DR-20270115-101')
+    assert one_code == 200 and one_payload['rulings'] == [by_id['DR-20270115-101']]

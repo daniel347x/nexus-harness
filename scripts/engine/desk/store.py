@@ -503,7 +503,7 @@ def _ruling_canonical_fingerprint(
 #   id=engine-desk@ruling_to_dict,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Projects normalized Desk v4 ruling rows and child tables into the ruling dictionary (root_message_id, deliver, answer/found/ruling message ids, revises, report_ap, grill, read-only pre_c7_report; zero delivery_state or level default). No database reads or secondary authority.,
+#   comment=Projects normalized Desk v4 ruling rows, child tables, and optional linked core message row into the ruling dictionary (root_message_id, deliver, answer/found/ruling message ids, revises, report_ap, grill, read-only pre_c7_report, plus real sent state, passed_at-derived at, and returned_why; zero delivery_state, manufactured delivered flag, or level default). No database reads or secondary authority.,
 # ]
 def ruling_to_dict(
     row: Mapping[str, Any],
@@ -513,7 +513,7 @@ def ruling_to_dict(
     fates: Sequence[Mapping[str, Any]],
     message: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Desk v4 ruling dictionary projected strictly from stored rows (no delivery_state, no default level)."""
+    """Desk v4 ruling dictionary projected strictly from stored rows and optional linked message row."""
     r, b = dict(row), dict(bodies or {})
     out = _load(b.get("extra_json"), {})
     out.update(id=r["ruling_id"], state=r["state"], outcome=r["outcome"])
@@ -605,13 +605,105 @@ def ruling_to_dict(
     out["fate"] = fate
     if message is not None:
         m = dict(message)
-        out["sent"] = {
+        sent: dict[str, Any] = {
             "message_id": m.get("id"),
             "key": m.get("key"),
             "kind": m.get("kind"),
             "to": m.get("to"),
             "state": m.get("state"),
         }
+        if m.get("passed_at") is not None:
+            sent["at"] = _iso(int(round(float(m["passed_at"]) * 1000)))
+        if m.get("returned_why") is not None:
+            sent["returned_why"] = m["returned_why"]
+        out["sent"] = sent
+    return out
+
+
+# @beacon[
+#   id=engine-desk@hydrate_rulings,
+#   slice_labels=opc-desk-rulings,opc-room-api,opc-memory,
+#   kind=ast,
+#   comment=Single owner-backed Desk ruling hydrator shared by Desk._hydrate and Room._hydrate_desk_rulings: chunks child-table reads and executes one bounded PK batch query on messages for non-null answer_message_id/ruling_message_id (zero messages queries when all NULL, honest state='not known' on missing rows, real SQL errors propagate).,
+# ]
+def hydrate_rulings(reader: Any, rows: Sequence[Any]) -> list[dict[str, Any]]:
+    """Hydrate Desk v4 ruling rows with child tables and batched linked messages (shared by Desk and Room)."""
+    out: list[dict[str, Any]] = []
+    for start in range(0, len(rows), 200):
+        page = rows[start : start + 200]
+        rids = [r["ruling_id"] for r in page]
+        marks = ",".join("?" for _ in rids)
+        children: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for table, order in (
+            ("desk_ruling_bodies", "ruling_id"),
+            ("desk_ruling_notes", "ruling_id, note_n"),
+            ("desk_ruling_evidence", "ruling_id, seq"),
+            ("desk_ruling_fates", "ruling_id, fate_seq"),
+        ):
+            grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for crow in _query_rows(
+                reader,
+                f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}",
+                rids,
+            ):
+                grouped[crow["ruling_id"]].append(dict(crow))
+            children[table] = grouped
+
+        needed_msg_ids = sorted(
+            {
+                int(mid)
+                for r in page
+                for mid in (
+                    r["answer_message_id"]
+                    if r["answer_message_id"] is not None
+                    else r["ruling_message_id"],
+                )
+                if mid is not None
+            }
+        )
+        msg_by_id: dict[int, dict[str, Any]] = {}
+        if needed_msg_ids:
+            msg_marks = ",".join("?" for _ in needed_msg_ids)
+            for mrow in _query_rows(
+                reader,
+                f'SELECT id, key, kind, "to", state, passed_at, returned_why FROM messages WHERE id IN ({msg_marks})',
+                needed_msg_ids,
+            ):
+                msg_by_id[int(mrow["id"])] = dict(mrow)
+
+        for row in page:
+            rid = row["ruling_id"]
+            body_list = children["desk_ruling_bodies"][rid]
+            body_row = body_list[0] if body_list else None
+            msg_id = (
+                row["answer_message_id"]
+                if row["answer_message_id"] is not None
+                else row["ruling_message_id"]
+            )
+            if msg_id is None:
+                linked_msg = None
+            elif int(msg_id) in msg_by_id:
+                linked_msg = msg_by_id[int(msg_id)]
+            else:
+                linked_msg = {
+                    "id": int(msg_id),
+                    "key": None,
+                    "kind": None,
+                    "to": None,
+                    "state": "not known",
+                    "passed_at": None,
+                    "returned_why": None,
+                }
+            out.append(
+                ruling_to_dict(
+                    row,
+                    body_row,
+                    children["desk_ruling_notes"][rid],
+                    children["desk_ruling_evidence"][rid],
+                    children["desk_ruling_fates"][rid],
+                    linked_msg,
+                )
+            )
     return out
 
 
@@ -670,49 +762,8 @@ class Desk:
         self.close()
 
     def _hydrate(self, reader: Any, rows: Sequence[Any]) -> list[dict[str, Any]]:
-        """Hydrate ruling rows with child tables and linked core message rows strictly via Room.message."""
-        room = _room_over(self.store)
-        out: list[dict[str, Any]] = []
-        for start in range(0, len(rows), 200):
-            page = rows[start : start + 200]
-            rids = [r["ruling_id"] for r in page]
-            marks = ",".join("?" for _ in rids)
-            children: dict[str, dict[str, list[dict[str, Any]]]] = {}
-            for table, order in (
-                ("desk_ruling_bodies", "ruling_id"),
-                ("desk_ruling_notes", "ruling_id, note_n"),
-                ("desk_ruling_evidence", "ruling_id, seq"),
-                ("desk_ruling_fates", "ruling_id, fate_seq"),
-            ):
-                grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-                for crow in _query_rows(
-                    reader,
-                    f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}",
-                    rids,
-                ):
-                    grouped[crow["ruling_id"]].append(dict(crow))
-                children[table] = grouped
-            for row in page:
-                rid = row["ruling_id"]
-                body_list = children["desk_ruling_bodies"][rid]
-                body_row = body_list[0] if body_list else None
-                linked_msg = None
-                msg_id = row["answer_message_id"] if row["answer_message_id"] is not None else row["ruling_message_id"]
-                if msg_id is not None:
-                    m_res = room.message(int(msg_id), tx=reader)
-                    if m_res.get("ok"):
-                        linked_msg = m_res["data"]
-                out.append(
-                    ruling_to_dict(
-                        row,
-                        body_row,
-                        children["desk_ruling_notes"][rid],
-                        children["desk_ruling_evidence"][rid],
-                        children["desk_ruling_fates"][rid],
-                        linked_msg,
-                    )
-                )
-        return out
+        """Hydrate ruling rows via the single owner-backed hydrate_rulings helper."""
+        return hydrate_rulings(reader, rows)
 
     def _read(self, sql: str, args: Sequence[Any] = ()) -> list[dict[str, Any]]:
         with self.store.read_snapshot() as snap:
