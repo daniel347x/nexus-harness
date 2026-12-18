@@ -403,7 +403,22 @@ function phoneHarness({ sessions = new Map(), managers = [], launchResponse = nu
 // =========================================================================
 
 test('control: desktop unselected #send-target-select defaults to role:primary', () => {
-  assert.ok(WT_PANE.includes('d2-followup-send'), 'test runs from d2-followup-send worktree');
+  const realRoot = fs.realpathSync(WT_ROOT);
+  const realPane = fs.realpathSync(WT_PANE);
+  const realTests = fs.realpathSync(__dirname);
+  const realStatic = fs.realpathSync(STATIC_DIR);
+  assert.equal(path.dirname(realPane), realRoot, 'pane resolves inside this checkout root');
+  assert.equal(path.dirname(realTests), realPane, 'tests dir resolves inside this checkout pane');
+  assert.equal(path.dirname(realStatic), realPane, 'static dir resolves inside this checkout pane');
+  assert.equal(
+    path.dirname(fs.realpathSync(require.resolve('./pane-fixture.cjs'))),
+    realTests,
+    'pane-fixture resolves from this checkout',
+  );
+  for (const name of ['app.js', 'opencode-manager.js', 'sessions.js', 'm.js', 'index.html', 'm.html']) {
+    const fileReal = fs.realpathSync(path.join(STATIC_DIR, name));
+    assert.equal(path.dirname(fileReal), realStatic, `${name} resolves inside this checkout static dir`);
+  }
   const f = desktopHarness();
   f.api.renderTarget();
   assert.equal(f.api.sendTargetValue(), 'role:primary');
