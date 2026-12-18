@@ -1655,7 +1655,7 @@ plane = "managed"
 table = "sessions"
 column = "row"
 owner_script = "F1 X1(phase='record')"
-moment = "once at session birth inside sessions.start state transaction from launch --row across all engines (nullable, immutable, zero SQL default)"
+moment = "once at session birth inside sessions.start state transaction from launch --row or fixed-purpose programmatic verb row validated against config/allocator-providers.json background_work.rows via allocator_providers.validate_row across all engines (nullable for historical rows, immutable on resume, zero SQL default)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -3117,8 +3117,8 @@ field = "effort"
 plane = "managed"
 table = "sessions"
 column = "effort"
-owner_script = "claude_headless.host; claude_headless.antigravity; engine.state.sessions.next_generation; C7 transfer"
-moment = "at Claude/Neon session birth inside sessions.start from validated canonical effort (inherited on fork unless overridden; updated only by explicit operator resume in next_generation; null on OpenCode; copied 1:1 from host record at C7)"
+owner_script = "claude_headless.host; claude_headless.antigravity; engine.state.sessions.start; engine.state.sessions.next_generation; engine.state.sessions.begin_opencode_model_switch; engine.state.sessions.complete_opencode_model_switch; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from required canonical effort (inherited on fork unless overridden; updated by explicit operator resume in next_generation; copied 1:1 from host record at C7); on OpenCode, optional validated canonical requested effort recorded at create, inherited on native fork, cleared in begin_opencode_model_switch and updated strictly on 2xx POST /api/session/<sid>/model via complete_opencode_model_switch (shared by oc_seat fork overrides and App POST /api/opencode/model; NULL when model/agent has no variant or switch fails)"
 
 # --- programs F4 additive column (1 row, STATE_SCHEMA step 4, F4 LOCK [ap:Q3ACVR] §3.14.6) ---
 

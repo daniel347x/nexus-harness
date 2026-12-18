@@ -198,11 +198,31 @@ def session_context(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _finite_epoch(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if f > 0 else None
+
+
+def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> tuple[float | None, str | None]:
+    best_val: float | None = None
+    best_basis: str | None = None
+    for basis, raw in candidates:
+        val = _finite_epoch(raw)
+        if val is None:
+            continue
+        if best_val is None or (pick == "max" and val > best_val) or (pick == "min" and val < best_val):
+            best_val = val
+            best_basis = basis
+    return best_val, best_basis
+
+
 # @beacon[
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state, process, turn, turn_live, context, model, label/title, generation, close_requested_at, marks, is_manager, and display_name.,
+#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
@@ -216,6 +236,17 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
     holds_seat = bool(raw_holds) if isinstance(raw_holds, (bool, int)) else None
     seat = row.get("seat")
     is_primary = (seat == "role:primary" and holds_seat is True) if holds_seat is not None else None
+    started_at = row.get("started_at")
+    started_ms = _ms(started_at)
+    stopped_at = row.get("stopped_at")
+    context_at = row.get("context_at")
+    close_requested_at = row.get("close_requested_at")
+    last_at, last_basis = _pick_recorded([
+        ("context_at", context_at),
+        ("stopped_at", stopped_at),
+        ("close_requested_at", close_requested_at),
+        ("started_at", started_at),
+    ], pick="max")
     return {
         "id": sid,
         "runtime": row.get("engine"),
@@ -230,20 +261,28 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
         "seat_number": row.get("seat_number"),
         "holds_seat": holds_seat,
         "is_primary": is_primary,
-        "state": "open" if row.get("close_requested_at") is None else "closed",
+        "state": "open" if close_requested_at is None else "closed",
         "shows": row.get("shows"),
         "process": row.get("process"),
         "turn": row.get("turn"),
         "turn_live": (row.get("turn") == "running") if isinstance(row.get("turn"), str) else None,
         "context": ctx,
-        "model": ctx.get("model"),
+        "model": row.get("model"),
         "requested_model": row.get("requested_model"),
+        "effort": row.get("effort"),
         "title": label,
         "label": label,
         "generation": row.get("generation"),
-        "started_at": row.get("started_at"),
-        "created_at": _ms(row.get("started_at")),
-        "close_requested_at": row.get("close_requested_at"),
+        "started_at": started_at,
+        "started_ms": started_ms,
+        "created_at": started_ms,
+        "stopped_at": stopped_at,
+        "stop_kind": row.get("stop_kind"),
+        "context_at": context_at,
+        "close_requested_at": close_requested_at,
+        "last_recorded_at": last_at,
+        "last_recorded_ms": _ms(last_at),
+        "last_recorded_basis": last_basis,
         "transcript_path": row.get("transcript_path"),
         "run_dir": row.get("run_dir"),
         "manager_session": entry.get("manager_session"),
@@ -801,6 +840,7 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "parent": None,
         "parent_id": _record_text(record, "parentID") or _record_text(record, "parentId"),
         "role": role,
+        "row": None,
         "seat": None,
         "seat_number": None,
         "holds_seat": None,
@@ -813,12 +853,20 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "context": {"state": "not recorded"},
         "model": _record_text(record, "model"),
         "requested_model": None,
+        "effort": None,
         "title": title,
         "label": title,
         "generation": None,
         "started_at": None,
+        "started_ms": _ms(record.get("createdAt")),
         "created_at": _ms(record.get("createdAt")),
+        "stopped_at": None,
+        "stop_kind": None,
+        "context_at": None,
         "close_requested_at": None,
+        "last_recorded_at": None,
+        "last_recorded_ms": None,
+        "last_recorded_basis": None,
         "transcript_path": None,
         "run_dir": None,
         "manager_session": _record_text(record, "managerSession"),
@@ -975,7 +1023,7 @@ def _time_spark(rows: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=opc-v2@programs_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
 #   kind=ast,
-#   comment=Builds /api/v2/programs from one request's Room reads: every program page, the unclosed sessions it attributes (projected through session_meta including verbatim sessions.row or None), the global marks, and each program's own seat cards and start-time spark; the payload's own fingerprint is the poll marker and nothing is stored.,
+#   comment=Builds /api/v2/programs from one request's Room reads (zero closed-session scan): every program page, the unclosed sessions it attributes (projected through session_meta with raw model/requested_model/effort/row/recorded times), truthful first_recorded_* and last_recorded_* program times with explicit basis, global marks, seat cards, start-time spark, and capabilities.program_sessions=True; the payload's fingerprint is the poll marker and nothing is stored.,
 # ]
 def programs_payload(room: Room) -> dict[str, Any]:
     """`GET /api/v2/programs`: Room programs, their open sessions, and the global marks beside them."""
@@ -997,7 +1045,21 @@ def programs_payload(room: Room) -> dict[str, Any]:
         members = sorted(by_program.get(handle, []), key=lambda item: str(item.get("id") or ""))
         projected = [session_meta(row, session_marks.get(row.get("id"))) for row in members]
         entry_marks = program_marks.get(handle) or {}
-        started = [value for value in (_ms(row.get("started_at")) for row in members) if value]
+        first_candidates: list[tuple[str, Any]] = [("program_birth", program.get("started_at"))]
+        last_candidates: list[tuple[str, Any]] = [
+            ("program_birth", program.get("started_at")),
+            ("stance", program.get("stance_at")),
+            ("sealed", program.get("sealed_at")),
+        ]
+        for row in members:
+            first_candidates.append(("open_session_start", row.get("started_at")))
+            last_candidates.append(("open_session_start", row.get("started_at")))
+            last_candidates.append(("open_session_stop", row.get("stopped_at")))
+            last_candidates.append(("open_session_context", row.get("context_at")))
+        first_at, first_basis = _pick_recorded(first_candidates, pick="min")
+        last_at, last_basis = _pick_recorded(last_candidates, pick="max")
+        first_ms = _ms(first_at)
+        last_ms = _ms(last_at)
         entries.append({
             "handle": handle,
             "name": program.get("title"),
@@ -1007,11 +1069,19 @@ def programs_payload(room: Room) -> dict[str, Any]:
             "lifecycle": program.get("lifecycle"),
             "kind": program.get("kind"),
             "started_at": program.get("started_at"),
+            "stance_at": program.get("stance_at"),
+            "sealed_at": program.get("sealed_at"),
+            "first_recorded_at": first_at,
+            "first_recorded_ms": first_ms,
+            "first_recorded_basis": first_basis,
+            "last_recorded_at": last_at,
+            "last_recorded_ms": last_ms,
+            "last_recorded_basis": last_basis,
             "paused_until": program.get("paused_until"),
             "stance": program.get("stance"),
             "conductor_id": program.get("lead"),
             "lead": program.get("lead"),
-            "updated_at": max(started) if started else _ms(program.get("started_at")),
+            "updated_at": last_ms,
             "open_count": len(projected),
             "session_count": len(projected),
             "active_sessions": [row.get("id") for row in members],
@@ -1038,7 +1108,7 @@ def programs_payload(room: Room) -> dict[str, Any]:
         "tag_defs": marks.get("tag_defs") or [],
         "round_reads_since": marks.get("round_reads_since"),
         "capabilities": {"card": True, "program_cards": True, "reports": True, "owed": True,
-                         "card_summary": False},
+                         "card_summary": False, "program_sessions": True},
         "reports_available": True,
         "card_summary_available": False,
         "seat_cards": {entry["handle"]: entry["seat_cards"] for entry in entries},
@@ -1051,6 +1121,71 @@ def programs_payload(room: Room) -> dict[str, Any]:
     }
     payload["rev"] = _fingerprint({key: value for key, value in payload.items() if key != "rev"})
     return payload
+
+
+# @beacon[
+#   id=opc-v2@program_sessions_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,opc-programs,
+#   kind=ast,
+#   comment=On-demand paginated program sessions reader (GET /api/v2/programs/<handle>/sessions): verifies Room.program(handle) (404 not_found if absent), queries indexed Room.sessions(program=handle, close_requested=..., limit<=500, cursor=...) fail-closed, reads session marks, and projects every row through session_meta.,
+# ]
+def program_sessions_payload(
+    room: Room,
+    handle: str,
+    *,
+    scope: str = "closed",
+    limit: int = 500,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """`GET /api/v2/programs/<P>/sessions`: on-demand keyset-paged program sessions via Room."""
+    if scope not in ("closed", "open"):
+        raise MarkBridgeError(400, "schema", f"scope must be 'closed' or 'open', got {scope!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+        raise MarkBridgeError(400, "schema", f"limit must be an integer between 1 and 500, got {limit!r}")
+    program = room.program(handle, live=False)
+    if not (isinstance(program, dict) and program.get("ok") is True):
+        err_obj = program.get("error") if isinstance(program, dict) else None
+        code = str((err_obj or {}).get("code") or (program.get("code") if isinstance(program, dict) else "") or "")
+        if code == "not_found":
+            raise MarkBridgeError(404, "not_found", f"program not found: {handle}")
+        raise _room_failure(program, "Room.program")
+    if program.get("data") is None:
+        raise MarkBridgeError(404, "not_found", f"program not found: {handle}")
+    try:
+        answer = room.sessions(
+            program=handle,
+            close_requested=(scope == "closed"),
+            limit=limit,
+            cursor=cursor,
+            live=True,
+        )
+    except ValueError as err:
+        raise MarkBridgeError(400, "schema", str(err)) from None
+    if not (isinstance(answer, dict) and answer.get("ok") is True):
+        err_obj = answer.get("error") if isinstance(answer, dict) else None
+        code = str((err_obj or {}).get("code") or (answer.get("code") if isinstance(answer, dict) else "") or "")
+        msg = str((err_obj or {}).get("message") or (answer.get("message") if isinstance(answer, dict) else "") or "Room.sessions failed")
+        if code == "invalid_argument":
+            raise MarkBridgeError(400, "schema", msg)
+        raise MarkBridgeError(503, code or "room_unavailable", msg)
+    items = answer.get("items")
+    if not isinstance(items, list):
+        raise MarkBridgeError(503, "room_unavailable", "Room.sessions returned non-list items")
+    has_more = bool(answer.get("has_more"))
+    next_cursor = answer.get("next_cursor") if has_more else None
+    marks = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room)
+    session_marks = marks.get("sessions") or {}
+    projected = [session_meta(row, session_marks.get(row.get("id"))) for row in items]
+    return {
+        "ok": True,
+        "program": handle,
+        "scope": scope,
+        "sessions": projected,
+        "count": len(projected),
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "as_of": time.time(),
+    }
 
 
 def program_card(room: Room, handle: str) -> dict[str, Any]:

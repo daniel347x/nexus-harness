@@ -541,31 +541,51 @@ def oc_switch_agent(sid: str, agent: str) -> tuple[int, Any]:
     return oc_request("POST", f"/api/session/{sid}/agent", {"agent": agent})
 
 
+# @beacon[
+#   id=oc-client@oc_switch_model,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Shared native OpenCode model/thinking switch client: URL-quotes session ID, sends native Model.Ref object {providerID, id, variant?} to POST /api/session/<sid>/model via oc_request/oc_raw, and cleanly accepts genuine empty 204 No Content as (204, None).,
+# ]
 def oc_switch_model(sid: str, model: dict) -> tuple[int, Any]:
-    return oc_request("POST", f"/api/session/{sid}/model", {"model": model})
+    quoted = urllib.parse.quote(sid, safe="")
+    return oc_request("POST", f"/api/session/{quoted}/model", {"model": model})
 
 
 def oc_mcp() -> list[dict]:
     return oc_get("/api/mcp") or []
 
 
+# @beacon[
+#   id=oc-client@oc_models,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Shared native OpenCode GET /api/model reader with zero default client timeout: validates the unwrapped response is strictly list[dict] (raising OpenCodeError 502 read-failure on empty/corrupt non-list payloads instead of silently returning []).,
+# ]
 def oc_models(directory: str | None = None, *, timeout: float | None = None) -> list[dict]:
     """Available models at the default or explicit Location; an optional timeout shares the caller's budget."""
-    return oc_get("/api/model" + _query({"location[directory]": directory}), timeout=timeout) or []
+    raw = oc_get("/api/model" + _query({"location[directory]": directory}), timeout=timeout)
+    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+        raise OpenCodeError(502, "read-failure", "OpenCode /api/model returned unexpected shape")
+    return raw
 
 
 # ----------------------------------------------------------------------------- models
 
 
 def parse_model_ref(spec: str) -> dict:
-    """'provider/model[#variant]' → {"providerID", "id"[, "variant"]}. The first '/' splits the provider."""
+    """'provider/model[#variant]' → {"providerID", "id"[, "variant"]}. Matches OpenCode v2.5.1 Model.Ref.parse."""
+    if not isinstance(spec, str):
+        raise ValueError(f"model must be provider/model[#variant], got {spec!r}")
     spec = spec.strip()
-    base, _, variant = spec.partition("#")
-    provider, sep, model = base.partition("/")
-    if not sep or not provider or not model:
+    provider, sep, rest = spec.partition("/")
+    if not sep or not provider or "#" in provider:
+        raise ValueError(f"model must be provider/model[#variant], got {spec!r}")
+    model, hash_sep, variant = rest.partition("#")
+    if not model or (hash_sep and (not variant or "#" in variant)):
         raise ValueError(f"model must be provider/model[#variant], got {spec!r}")
     ref = {"providerID": provider, "id": model}
-    if variant:
+    if hash_sep:
         ref["variant"] = variant
     return ref
 

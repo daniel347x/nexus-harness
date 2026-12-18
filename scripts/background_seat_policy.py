@@ -58,12 +58,10 @@ def _validate_session_seat(value: object, standing_roles: dict[str, bool], *, wh
 
 
 def _validate_row(value: object, rows: dict[str, bool], *, where: str = "row") -> bool:
-    if not isinstance(value, str) or value not in rows:
-        raise BackgroundSeatError(
-            f"undeclared_background_row: {where}={value!r} is not declared in background_work.rows",
-            code="undeclared_background_row",
-        )
-    return rows[value]
+    try:
+        return allocator_providers.validate_row(value, rows=rows, where=where)
+    except ValueError as exc:
+        raise BackgroundSeatError(str(exc), code="undeclared_background_row") from None
 
 
 def _validate_launcher(value: object, launchers: dict[str, bool]) -> bool:
@@ -124,7 +122,7 @@ def classify(c: Classification, *, path: str | Path | None = None) -> str:
 #   id=background-seat-policy@neon_allowed,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Single predicate for Dan's 2026-12-07 Neon background ban (R7, Desk D-728): validates own Classification (requiring own.launcher) plus optional one-hop parent/source seat and row strictly against config/allocator-providers.json background_work without short-circuiting; carried/unrecorded None parents admit Neon.,
+#   comment=Single predicate for Dan's 2026-12-07 Neon background ban (R7, Desk D-728): validates own Classification (requiring own.launcher) plus optional one-hop parent/source seat and row strictly against config/allocator-providers.json background_work (delegating row membership to allocator_providers.validate_row) without short-circuiting; carried/unrecorded None parents admit Neon.,
 # ]
 def neon_allowed(
     *,

@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-v2`, `opc-v2-reader`, `opc-v2-toggle`, `opc-v2-programs`, `opc-v2-conversation`, `opc-v2-rounds`.
 **Related diagrams:** [App surface](opc-app-surface.md) (`opc-app-surface`), [Programs](opc-programs.md) (`opc-programs`), [Manager](opc-manager.md) (`opc-manager`), [view](opc-view.md) (`opc-view`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Room-to-App Manager and session projection (§4 diagram and notes) replaced in place for Send revision 3 (`[ap:OL185V]`: `holds_seat` & `is_primary` projection in `session_meta`, honest `None` in `history_meta`, `seat`/`holds_seat` parity on `managers_payload`, and Room-backed desktop/phone consumers; `docs/architecture/opc-manager.md` §§2–3 hold the paired Send seam).
+**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Programs-pane provenance, recorded times, on-demand closed sessions, and closed-unpurged OpenCode `select_copy` (§3 diagram and notes) replaced in place for `[ap:8N52GQ]` rev 4 Phase A. Room-to-App Manager and session projection (§4 diagram and notes) replaced in place for Send revision 3 (`[ap:OL185V]`: `holds_seat` & `is_primary` projection in `session_meta`, honest `None` in `history_meta`, `seat`/`holds_seat` parity on `managers_payload`, and Room-backed desktop/phone consumers; `docs/architecture/opc-manager.md` §§2–3 hold the paired Send seam).
 
 The legacy standalone V2 daemon (`:9912`), private V2 SQLite store, updater threads, and caches are **retired**. What survives — carrying the live `opc-v2*` beacons — is an **in-process stateless dispatcher** (`manager-v2/server.py`) called directly from `transcription-pane/server.py` on `:9911` behind the same verified Dan door, answering every `/api/v2/*` request live from `Room`, the three pure engine record decoders, `history_archive.select_copy`, and `engine.mark.MarkStore`.
 
@@ -48,21 +48,25 @@ flowchart TB
 | `opc-v2-conversation` | `transcription-pane/static/{m,sessions,tool-inspector}.js` → `manager-v2/static/v2-conversation-core.js` | Live conversation turns and `showV2Tool` inspector over `/api/v2/sessions/<sid>` and pure decoders. |
 | `opc-v2-rounds` | `transcription-pane/static/{m,sessions,tag-filter}.js` → `manager-v2/static/v2-rounds-pane.js` | Unified rounds and starred items read live from `/api/v2/rounds` and `marks_bridge.py`. |
 
-## 3. Programs-pane session role/row projection
+## 3. Programs-pane provenance, times, and on-demand closed sessions
 
-`Room.open_sessions()` and `Room.session()` project `sessions.row` verbatim (or `null`), `manager-v2/reader.py::session_meta()` forwards `row` into `/api/v2/programs` and `/api/v2/sessions/<sid>`, and `manager-v2/static/v2-programs-pane.js` displays non-null `row` verbatim beside `role` while preserving `displayName`, `label`, marks, and all controls.
+`Room.programs()` and `Room.open_sessions()` feed `GET /api/v2/programs` with zero eager closed-session scan; `session_meta()` projects raw engine-confirmed `model` (never sourced from `session_context`), `requested_model`, `effort`, `row`, `holds_seat`, `is_primary`, and recorded timestamps with explicit `last_recorded_basis`; `GET /api/v2/programs/<handle>/sessions?scope=closed&limit=…&cursor=…` (`program_sessions_payload()`) serves keyset-paged closed sessions strictly on explicit user tap via `Room.sessions(close_requested=True)`; `v2-programs-pane.js` renders unambiguous `N open` / `M open · N closed` counts, confirmed vs `(req)` model, `effort`, `display_name` on seat cards, recorded times, and ephemeral per-view closed paging; and `history_archive.select_copy()` keeps unpurged OpenCode sessions live even after close.
 
 ```mermaid
 flowchart LR
-    ROOM["Room.open_sessions() / Room.session()<br/>projects 49 non-secret cols<br/>incl. role, row, label, seat"]
-    MARKS["marks_bridge.read_global_marks()<br/>mark_marks kind='name', starred, pinned, tags"]
-    META["manager-v2/reader.py::session_meta()<br/>projects role, row (exact or null), seat, label/title, marks.name, display_name"]
-    PROG["manager-v2/reader.py::programs_payload()<br/>builds programs[].sessions[], seat_cards[] ([:3]), recent[]<br/>all projected via session_meta()"]
-    UI["manager-v2/static/v2-programs-pane.js (After)<br/>buildSessionRow: [sess.role, sess.row, sess.state, ...]<br/>inline seat_cards: [seat.role || seat.kind, seat.row, ...]<br/>hover seat_cards: [seat.role, seat.row, seat.state, ...]<br/>(verbatim row when non-null, omitted when null; preserves displayName & renameBtn)"]
+    ROOM_P["Room.programs() + Room.open_sessions()<br/>(default poll: open sessions + program timestamps ONLY;<br/>ZERO eager closed-session scan)"]
+    ROOM_C["Room.sessions(program=P, close_requested=True, limit<=500, cursor)<br/>idx_sessions_program_close_requested (ONLY on explicit user tap)"]
+    MARKS["marks_bridge.read_global_marks() / session marks<br/>name · starred · pinned · tags"]
+    META["manager-v2/reader.py::session_meta() (After)<br/>raw model (confirmed or null) · requested_model · effort · holds_seat · is_primary<br/>role · row · started_at · stopped_at · stop_kind · context_at · close_requested_at<br/>last_recorded_at + last_recorded_basis · display_name"]
+    PROG["GET /api/v2/programs -> programs_payload()<br/>open_count · first_recorded_* · last_recorded_* (program + open sessions)<br/>capabilities.program_sessions = true · sessions[] (open only)"]
+    LAZY["GET /api/v2/programs/‹P›/sessions?scope=closed&limit=..&cursor=..<br/>program_sessions_payload(): verifies Room.program(P) (404 if absent),<br/>pages Room.sessions(close_requested=True) through session_meta"]
+    UI["manager-v2/static/v2-programs-pane.js (After)<br/>Cards: 'N open' (never '0s') · seat_cards display_name + role/row/model/effort/age<br/>Program times: Started + Last recorded (basis) · Per-program Closed tap button<br/>Detail: Open (M) + explicit 'Load closed sessions' looping cursor to has_more=false<br/>(ephemeral per-view state · zero eager poll · visible errors & pre-C7 History note)"]
+    COPY["history_archive.select_copy (After)<br/>purged -> historical (archive.sqlite3)<br/>unpurged OpenCode -> live (opencode_records)<br/>Claude/Neon recorded path -> live; closed without path -> historical"]
 
-    ROOM --> META
+    ROOM_P --> META --> PROG --> UI
     MARKS --> META
-    META --> PROG --> UI
+    ROOM_C --> META --> LAZY --> UI
+    UI -. "click any open/closed/purged row" .-> COPY
 ```
 
 ## 4. Room-to-App Manager & session projection seam (Send rev 3 implemented)
