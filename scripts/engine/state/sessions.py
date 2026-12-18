@@ -2616,6 +2616,12 @@ def clear_model(tx: Any, *, session: str, generation: int) -> bool:
     return cur.rowcount == 1
 
 
+# @beacon[
+#   id=engine.state.sessions@record_transcript_path,
+#   slice_labels=opc-data-map,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Sole core CAS writer of sessions.transcript_path per generation when NULL or equal (Design §3.1:25); returns True on match/write and False on conflicting path or moved generation.,
+# ]
 def record_transcript_path(
     tx: Any,
     *,

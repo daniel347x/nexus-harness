@@ -1249,6 +1249,12 @@ def _claude_carried_archive_path(con, key, sources):
     return None
 
 
+# @beacon[
+#   id=history-trim@_resolve_claude_rowed_paths,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Validate caller-supplied --path entries and resolve (transcript_path, run_dir) for a rowed Claude purge; currently invokes _claude_carried_archive_path without gating on facts.get('boot_id') is None.,
+# ]
 def _resolve_claude_rowed_paths(target, facts, explicit_paths, *, con, sources):
     """Validate every caller-supplied --path for a rowed Claude purge (F19 / WO-13).
 
@@ -3320,6 +3326,12 @@ def _page_active_rowed_purges(room, *, tx=None):
     return items
 
 
+# @beacon[
+#   id=history-trim@_format_plan_notice_body,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Format the purge-plan: Mail notice body for sweep_purges Step 3; currently lists every planned row and every held row inline without bounding.,
+# ]
 def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-history-sweep'):
     lines = [f'History sweep purge plan ({actor}):', '']
     lines.append(f'Planned for purge on next sweep ({len(planned_entries)}):')

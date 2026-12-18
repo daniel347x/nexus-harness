@@ -1066,6 +1066,12 @@ class NativeSession:
                 "message": str(err),
             }
 
+    # @beacon[
+    #   id=opc-claude-host-sessions@NativeSession._handle_hook_callback,
+    #   slice_labels=opc-claude-host-sessions,opc-delete-guard,
+    #   kind=ast,
+    #   comment=Handle Claude hook_callback control_requests: records sessions.transcript_path via record_transcript_path on UserPromptSubmit/PreToolUse (terminating on session_id or path conflict, though INITIALIZE_HOOKS currently registers PreToolUse only and hook_response hardcodes PreToolUse deny) and runs root-search plus delete-guard checks on PreToolUse.,
+    # ]
     def _handle_hook_callback(self, event: Mapping[str, Any]) -> None:
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}
         rid = event.get("request_id")

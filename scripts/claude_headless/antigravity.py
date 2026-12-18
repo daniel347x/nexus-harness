@@ -135,6 +135,12 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# @beacon[
+#   id=opc-neon-host@_materialize_workspace_hooks,
+#   slice_labels=opc-neon-host,opc-delete-guard,
+#   kind=ast,
+#   comment=Write .agents/hooks.json registering PreToolUse(run_command) strictly inside session_dir/workspace when eff_cwd resolves equal to session_dir/workspace; currently returns None on external cwd and Runtime.fork children and does not register PreInvocation.,
+# ]
 def _materialize_workspace_hooks(session_dir: Path, eff_cwd: str) -> Path | None:
     """Write ``.agents/hooks.json`` strictly inside ``session_dir/workspace`` (CQ-3).
 
