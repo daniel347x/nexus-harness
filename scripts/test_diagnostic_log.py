@@ -18,6 +18,20 @@ from test_service_env import stage_host_launcher
 
 STUB = '#!/bin/sh\n# Controlled systemctl fixture: serves --user show-environment for service_env.py and records unit actions.\nif [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then\n  for name in HOME PATH XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME LANG TMPDIR \\\n              OC_PROXY_PORT OC_PROXY_UPSTREAM OC_STREAM_NATIVE_ROOT OC_CLAUDE_HOST_SOCKET OC_DOORBELL_DIR \\\n              TEST_START_FAILURE TEST_LEGACY_LISTENER TEST_NO_FD_BROKER \\\n              LEGACY_FIXTURE_DIR LEGACY_HOLD_AT LEGACY_FAIL_AT LEGACY_NO_FD_BROKER \\\n              COLLECTOR_PIDS QUIET_CALLS REFUSE SERVER_LOG SERVER_PIDFILE SYSTEMCTL_CALLS; do\n    eval "value=\\${$name-}"\n    [ -n "$value" ] && printf \'%s=%s\\n\' "$name" "$value"\n  done\n  exit 0\nfi\nif [ -n "${SYSTEMCTL_CALLS:-}" ]; then\n  printf \'%s\\n\' "$*" >> "$SYSTEMCTL_CALLS"\nfi\nif [ "$1" = "status" ]; then\n  echo "active (running)"\nfi\nexit 0\n'
 
+SUDO_STUB = (
+    "#!/bin/sh\n"
+    "# Controlled sudo fixture: accepts only `sudo -n systemctl ...`, records the call, and execs the sibling systemctl stub.\n"
+    'if [ "$1" != "-n" ] || [ "$2" != "systemctl" ]; then\n'
+    '  printf \'unexpected sudo invocation in test_diagnostic_log: %s\\n\' "$*" >&2\n'
+    "  exit 98\n"
+    "fi\n"
+    'if [ -n "${SUDO_CALLS:-}" ]; then\n'
+    '  printf \'%s\\n\' "$*" >> "$SUDO_CALLS"\n'
+    "fi\n"
+    "shift 2\n"
+    'exec "$(dirname -- "$0")/systemctl" "$@"\n'
+)
+
 
 def test_startup_trim_keeps_recent_lines_and_same_inode(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "MAX_BYTES", 80)
@@ -136,6 +150,8 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     bin_dir.mkdir()
     (bin_dir / "systemctl").write_text(STUB, encoding="utf-8")
     (bin_dir / "systemctl").chmod(0o755)
+    (bin_dir / "sudo").write_text(SUDO_STUB, encoding="utf-8")
+    (bin_dir / "sudo").chmod(0o755)
     shutil.copy2(repo / "transcription-pane" / "start.sh", pane / "start.sh")
     logger = Path(D.__file__).read_text().replace("    log = DiagnosticLog(args[-1])", """    if not trim_only:
         with open(os.environ['COLLECTOR_PIDS'], 'a') as pids:
@@ -171,9 +187,11 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
     log.write_bytes(b"old\n" * (D.MAX_BYTES // 2) + b"previous diagnostic\n")
     pidfile = state / "transcription-pane.pid"
     sysctl_calls = tmp_path / "systemctl.calls"
+    sudo_calls = tmp_path / "sudo.calls"
     env = dict(os.environ, HOME=str(home), QUIET_CALLS=str(tmp_path / "quiet"),
                REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"),
                SERVER_LOG=str(log), SERVER_PIDFILE=str(pidfile), SYSTEMCTL_CALLS=str(sysctl_calls),
+               SUDO_CALLS=str(sudo_calls),
                OC_PY=sys.executable,
                CC_CONTEXT_BINDING="fake-cc-binding", AGY_CONTEXT_BINDING="fake-agy-binding",
                PATH=f"{tmp_path}/bin:" + os.environ.get("PATH", "/usr/bin:/bin"))
@@ -206,6 +224,14 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
             "restart oc-manager-app.service",
             "stop oc-manager-app.service",
         ]
+        if os.geteuid() != 0:
+            assert sudo_calls.read_text(encoding="utf-8").splitlines() == [
+                "-n systemctl start oc-manager-app.service",
+                "-n systemctl restart oc-manager-app.service",
+                "-n systemctl stop oc-manager-app.service",
+            ]
+        else:
+            assert not sudo_calls.exists()
         assert Path(env["QUIET_CALLS"]).read_text().splitlines() == [
             f"--ready --expect-companion {manifest['commit']}",
             "",

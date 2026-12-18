@@ -8,6 +8,7 @@ import asyncio
 import importlib
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -467,3 +468,210 @@ def test_clear_caller_session_env_strips_inherited_runtime_vars(tmp_path):
         text=True,
     )
     assert result.returncode == 0, f"caller-env subprocess failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_sudo_and_systemctl_resolve_to_conftest_guard_not_host_bins(request):
+    sudo = shutil.which("sudo")
+    systemctl = shutil.which("systemctl")
+    assert sudo is not None and systemctl is not None
+    assert Path(sudo).resolve() != Path("/usr/bin/sudo").resolve(), sudo
+    assert Path(systemctl).resolve() != Path("/usr/bin/systemctl").resolve(), systemctl
+    guard_dir = request.getfixturevalue("_no_live_sudo_or_systemctl_bin")
+    assert Path(sudo) == guard_dir / "sudo"
+    assert Path(systemctl) == guard_dir / "systemctl"
+
+
+def test_conftest_refuses_unstubbed_sudo_and_systemctl_in_python_and_child_shells_without_reaching_host(tmp_path):
+    fake_host_bin = tmp_path / "fake-host-bin"
+    fake_host_bin.mkdir()
+    escape_log = tmp_path / "escape.log"
+    for tool in ("sudo", "systemctl"):
+        standin = fake_host_bin / tool
+        standin.write_text(
+            "#!/bin/sh\n"
+            f'printf \'{tool} %s\\n\' "$*" >> "$FAKE_HOST_ESCAPE_LOG"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        standin.chmod(0o755)
+
+    probe_file = tmp_path / "test_sudo_systemctl_guard_probe.py"
+    probe_file.write_text(
+        textwrap.dedent(
+            r"""
+            import os
+            from pathlib import Path
+            import subprocess
+
+
+            def test_guard_refuses_unstubbed_and_allows_test_owned_stubs(tmp_path):
+                r_bash_sudo = subprocess.run(
+                    ["bash", "-c", "sudo -n systemctl stop oc-manager-app.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                r_bash_systemctl = subprocess.run(
+                    ["bash", "-c", "systemctl stop oc-manager-app.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                r_py_sudo = subprocess.run(
+                    ["sudo", "-n", "true"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                r_py_systemctl = subprocess.run(
+                    ["systemctl", "status", "oc-manager-app.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert r_bash_sudo.returncode == 126, (r_bash_sudo.returncode, r_bash_sudo.stdout, r_bash_sudo.stderr)
+                assert "live_sudo_refused_in_test" in r_bash_sudo.stderr
+                assert r_bash_systemctl.returncode == 126, (
+                    r_bash_systemctl.returncode,
+                    r_bash_systemctl.stdout,
+                    r_bash_systemctl.stderr,
+                )
+                assert "live_systemctl_refused_in_test" in r_bash_systemctl.stderr
+                assert r_py_sudo.returncode == 126, (r_py_sudo.returncode, r_py_sudo.stdout, r_py_sudo.stderr)
+                assert "live_sudo_refused_in_test" in r_py_sudo.stderr
+                assert r_py_systemctl.returncode == 126, (
+                    r_py_systemctl.returncode,
+                    r_py_systemctl.stdout,
+                    r_py_systemctl.stderr,
+                )
+                assert "live_systemctl_refused_in_test" in r_py_systemctl.stderr
+
+                # Test-owned systemctl stub ONLY (missing sudo, matching the test_diagnostic_log.py bug):
+                # systemctl hits the test stub while sudo STILL fails closed with 126.
+                only_ctl_bin = tmp_path / "only-systemctl-bin"
+                only_ctl_bin.mkdir()
+                only_ctl_log = tmp_path / "only-systemctl.calls"
+                ctl_stub = only_ctl_bin / "systemctl"
+                ctl_stub.write_text(
+                    "#!/bin/sh\n"
+                    'printf \'%s\\n\' "$*" >> "$ONLY_CTL_LOG"\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                ctl_stub.chmod(0o755)
+                only_ctl_env = dict(
+                    os.environ,
+                    ONLY_CTL_LOG=str(only_ctl_log),
+                    PATH=f"{only_ctl_bin}{os.pathsep}" + os.environ["PATH"],
+                )
+                hit_ctl = subprocess.run(
+                    ["bash", "-c", "systemctl status oc-manager-app.service"],
+                    env=only_ctl_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert hit_ctl.returncode == 0, (hit_ctl.stdout, hit_ctl.stderr)
+                assert only_ctl_log.read_text(encoding="utf-8").splitlines() == ["status oc-manager-app.service"]
+                refused_sudo = subprocess.run(
+                    ["bash", "-c", "sudo -n systemctl stop oc-manager-app.service"],
+                    env=only_ctl_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert refused_sudo.returncode == 126, (
+                    refused_sudo.returncode,
+                    refused_sudo.stdout,
+                    refused_sudo.stderr,
+                )
+                assert "live_sudo_refused_in_test" in refused_sudo.stderr
+                assert only_ctl_log.read_text(encoding="utf-8").splitlines() == ["status oc-manager-app.service"]
+
+                # Test-owned sudo + systemctl pair overrides the guard cleanly.
+                both_bin = tmp_path / "both-bin"
+                both_bin.mkdir()
+                both_sudo_log = tmp_path / "both-sudo.calls"
+                both_ctl_log = tmp_path / "both-ctl.calls"
+                both_sudo = both_bin / "sudo"
+                both_sudo.write_text(
+                    "#!/bin/sh\n"
+                    'printf \'%s\\n\' "$*" >> "$BOTH_SUDO_LOG"\n'
+                    'if [ "$1" = "-n" ] && [ "$2" = "systemctl" ]; then\n'
+                    "  shift 2\n"
+                    '  exec "$(dirname -- "$0")/systemctl" "$@"\n'
+                    "fi\n"
+                    "exit 98\n",
+                    encoding="utf-8",
+                )
+                both_sudo.chmod(0o755)
+                both_ctl = both_bin / "systemctl"
+                both_ctl.write_text(
+                    "#!/bin/sh\n"
+                    'printf \'%s\\n\' "$*" >> "$BOTH_CTL_LOG"\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                both_ctl.chmod(0o755)
+                both_env = dict(
+                    os.environ,
+                    BOTH_SUDO_LOG=str(both_sudo_log),
+                    BOTH_CTL_LOG=str(both_ctl_log),
+                    PATH=f"{both_bin}{os.pathsep}" + os.environ["PATH"],
+                )
+                ok_sudo = subprocess.run(
+                    ["bash", "-c", "sudo -n systemctl stop oc-manager-app.service"],
+                    env=both_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                ok_ctl = subprocess.run(
+                    ["bash", "-c", "systemctl status oc-manager-app.service"],
+                    env=both_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert ok_sudo.returncode == 0, (ok_sudo.stdout, ok_sudo.stderr)
+                assert ok_ctl.returncode == 0, (ok_ctl.stdout, ok_ctl.stderr)
+                assert both_sudo_log.read_text(encoding="utf-8").splitlines() == [
+                    "-n systemctl stop oc-manager-app.service",
+                ]
+                assert both_ctl_log.read_text(encoding="utf-8").splitlines() == [
+                    "stop oc-manager-app.service",
+                    "status oc-manager-app.service",
+                ]
+                assert not Path(os.environ["FAKE_HOST_ESCAPE_LOG"]).exists()
+            """
+        ).lstrip("\n"),
+        encoding="utf-8",
+    )
+
+    env = _clean_pytest_subprocess_env()
+    env["FAKE_HOST_ESCAPE_LOG"] = str(escape_log)
+    env["PATH"] = f"{fake_host_bin}{os.pathsep}" + env.get("PATH", "/usr/bin:/bin")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "conftest",
+            f"--basetemp={tmp_path / 'sudo-systemctl-guard-basetemp'}",
+            str(probe_file),
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    escaped = escape_log.read_text(encoding="utf-8") if escape_log.exists() else ""
+    assert result.returncode == 0 and not escaped, (
+        f"guard subprocess failed (rc={result.returncode}, escaped={escaped!r}):\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )

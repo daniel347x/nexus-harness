@@ -759,6 +759,9 @@ def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_pa
     from test_service_env import stage_host_launcher
 
     home = fake_home(tmp_path, current='2.0.24', target='2.0.25')
+    systemctl = home / 'bin/systemctl'
+    systemctl.write_text("#!/bin/sh\nprintf 'HOME=/home/someone\\nPATH=/usr/bin:/bin\\nLANG=C.UTF-8\\n'\n", encoding='utf-8')
+    systemctl.chmod(0o755)
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
     write_bound_snapshot_manifest(repo)
