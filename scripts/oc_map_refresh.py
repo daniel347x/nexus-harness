@@ -18,6 +18,7 @@ import asyncio
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -240,62 +241,77 @@ def _parse_json_object(raw: str, *, context: str) -> dict[str, Any]:
 
 
 def _err_text(payload: Mapping[str, Any]) -> str:
+    """Format canonical NEXUS make_error (`error.extra`) or terminal job.status string errors."""
     err = payload.get("error")
-    if isinstance(err, dict):
-        ra = err.get("retry_after")
-        if ra is None and isinstance(err.get("detail"), dict):
-            ra = err["detail"].get("retry_after")
-        code = str(err.get("code") or "")
-        msg = str(err.get("message") or "")
-        base = f"{code}: {msg}".strip(": ") if (code or msg) else json.dumps(err)[:300]
-        return base + (f" (retry_after={ra}s)" if ra is not None else "")
+    if isinstance(err, Mapping):
+        code = str(err.get("code") or "").strip()
+        msg = str(err.get("message") or "").strip()
+        extra = err.get("extra")
+        kind = ""
+        ra_suffix = ""
+        if isinstance(extra, Mapping):
+            raw_kind = extra.get("error_kind")
+            if isinstance(raw_kind, str) and raw_kind.strip():
+                kind = raw_kind.strip()
+            ra = extra.get("retry_after")
+            if isinstance(ra, (int, float)) and not isinstance(ra, bool) and math.isfinite(ra):
+                ra_suffix = f" (retry_after={ra:g}s)"
+        if kind and kind != code:
+            label = f"{code} [{kind}]" if code else kind
+        else:
+            label = code
+        if label and msg:
+            base = f"{label}: {msg}"
+        elif label or msg:
+            base = label or msg
+        else:
+            base = json.dumps(dict(err))[:300]
+        return base + ra_suffix
+
+    raw_top_kind = payload.get("error_kind")
+    top_kind = raw_top_kind.strip() if isinstance(raw_top_kind, str) and raw_top_kind.strip() else ""
+    if isinstance(err, str) and err.strip():
+        text = err.strip()
+        return f"{top_kind}: {text}" if top_kind else text
+    if err is None or (isinstance(err, str) and not err.strip()):
+        return top_kind or "unknown refusal"
     if err:
-        return json.dumps(err)[:300]
-    return "unknown refusal"
+        text = json.dumps(err)[:300]
+        return f"{top_kind}: {text}" if top_kind else text
+    return top_kind or "unknown refusal"
 
 
-def _extract_explicit_job_id(payload: Mapping[str, Any]) -> str | None:
-    """Read an explicit top-level or detail.job_id string; zero regex or recursive scans."""
-    top = payload.get("job_id")
-    if isinstance(top, str) and top.strip():
-        return top.strip()
-    detail = payload.get("detail")
-    if isinstance(detail, dict):
-        nested = detail.get("job_id")
-        if isinstance(nested, str) and nested.strip():
-            return nested.strip()
-    return None
+def _extract_canonical_job(payload: Mapping[str, Any]) -> tuple[str, str | None] | None:
+    """Read canonical NEXUS make_job_record launch acknowledgement (`job.id`, optional `job.state`)."""
+    if payload.get("success") is not True:
+        return None
+    if payload.get("operation") != "beacon.map.refresh":
+        return None
+    job = payload.get("job")
+    if not isinstance(job, Mapping):
+        return None
+    raw_id = job.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return None
+    raw_state = job.get("state")
+    state = raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip() else None
+    return raw_id.strip(), state
 
 
 def _extract_resolved_uuid(payload: Mapping[str, Any]) -> str | None:
-    """Read an explicit resolved UUID from a node.resolve JSON object."""
+    """Read an explicit top-level resolved UUID from a node.resolve JSON object."""
     for key in ("resolved_uuid", "uuid"):
         val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    detail = payload.get("detail")
-    if isinstance(detail, dict):
-        for key in ("resolved_uuid", "uuid"):
-            val = detail.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    candidates = payload.get("candidates")
-    if isinstance(candidates, list) and len(candidates) == 1 and isinstance(candidates[0], dict):
-        val = candidates[0].get("uuid")
         if isinstance(val, str) and val.strip():
             return val.strip()
     return None
 
 
 def _extract_match_count(payload: Mapping[str, Any]) -> int:
+    """Read an explicit top-level integer match_count from a beacon.resolve JSON object."""
     val = payload.get("match_count")
     if isinstance(val, int) and not isinstance(val, bool):
         return val
-    detail = payload.get("detail")
-    if isinstance(detail, dict):
-        nested = detail.get("match_count")
-        if isinstance(nested, int) and not isinstance(nested, bool):
-            return nested
     return 0
 
 
@@ -460,7 +476,7 @@ def _send_completion_notice(
 #   id=auto-beacon@main-psgb,
 #   slice_labels=opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Refresh a Cartographer map root or subfolder from its mark through main: resolves node via daemon, plans git range, launches one keyed map.refresh with strict JSON parsing (EXIT_UNKNOWN=6 on unknown/unparseable launch, EXIT_REFUSED=3 immediately on cooldown_active/refusal), observes exact job_id and sentinel, advances mark ONLY on status=='completed' with resolved sentinel (EXIT_WARNINGS=7 on completed_with_warnings, EXIT_TIMEOUT=5 on budget expiry without claiming still running), and sends one keyed I-3 Mail.send completion notice.,
+#   comment=Refresh a Cartographer map root or subfolder from its mark through main: resolves node via daemon, plans git range, launches one keyed map.refresh parsing only canonical NEXUS make_job_record (job.id/job.state) and make_error (error.extra error_kind/retry_after) with zero dual-shape fallback (EXIT_UNKNOWN=6 on unknown/non-canonical launch, EXIT_REFUSED=3 immediately on refusal), observes exact job_id and sentinel, advances mark ONLY on status=='completed' with resolved sentinel (EXIT_WARNINGS=7 on completed_with_warnings, EXIT_TIMEOUT=5 on budget expiry without claiming still running), and sends one keyed I-3 Mail.send completion notice.,
 # ]
 async def main(
     a: argparse.Namespace,
@@ -646,20 +662,20 @@ async def main(
                 print(f"REFUSED — {_err_text(launch)}", file=sys.stderr)
                 return EXIT_REFUSED
 
-            job_id = _extract_explicit_job_id(launch)
-            if not job_id:
+            parsed_job = _extract_canonical_job(launch)
+            if parsed_job is None:
                 probe_restore = None
                 print(
-                    f"not known: launch invocation {invocation_id} returned no explicit job_id — "
+                    f"not known: launch invocation {invocation_id} returned no canonical job record — "
                     "a refresh job may be running; check system.job.status; do not re-fire.",
                     file=sys.stderr,
                 )
                 return EXIT_UNKNOWN
 
+            job_id, job_state = parsed_job
             probe_restore = None
-            raw_launch_status = launch.get("status")
-            if isinstance(raw_launch_status, str) and raw_launch_status.strip():
-                last_observed_status = raw_launch_status.strip().lower()
+            if job_state:
+                last_observed_status = job_state
             print(f"launched {job_id} · invocation {invocation_id} · status {last_observed_status or 'not known'}", flush=True)
 
             # -- 3 · observe exact job_id via system.job.status until terminal or budget expiry

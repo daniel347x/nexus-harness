@@ -31,6 +31,133 @@ ROOT_UUID = "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976"
 JOB_ID = "carto-refresh-folder-a1b2c3d4"
 
 
+def _nexus_make_job_record(
+    *,
+    job_id: str = JOB_ID,
+    state: Any = "queued",
+    operation: str = "beacon.map.refresh",
+    note: str = "Governed CARTO_REFRESH daemon task queued.",
+    include_state: bool = True,
+) -> dict[str, Any]:
+    """Build canonical NEXUS workflowy_mcp.mcp_api_registry.make_job_record reply."""
+    job: dict[str, Any] = {
+        "id": job_id,
+        "pid": 4242,
+        "detached": False,
+        "mode": "folder",
+        "root_uuid": ROOT_UUID,
+        "job_file": f"/tmp/carto-jobs/{job_id}.json",
+        "log_file": f"/tmp/carto-jobs/{job_id}.log",
+        "note": note,
+    }
+    if include_state:
+        job["state"] = state
+    return {"success": True, "operation": operation, "job": job}
+
+
+def _nexus_make_error(
+    *,
+    code: str = "job_launch_failed",
+    message: str = "An identical CARTO intent is inside the post-terminal cooldown.",
+    operation: str = "beacon.map.refresh",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build canonical NEXUS workflowy_mcp.mcp_api_registry.make_error reply."""
+    family, _, verb = operation.partition(".")
+    error: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "describe_hint": {"tool": family, "verb": "describe", "of": verb},
+    }
+    if extra is not None:
+        error["extra"] = extra
+    return {
+        "success": False,
+        "operation": operation,
+        "error": error,
+        "help": f"{family}(verb='describe', params={{'of': {verb!r}, 'detail': 'full'}})",
+    }
+
+
+def _nexus_resolve_record(
+    *,
+    uuid: str | None = ROOT_UUID,
+    match_count: int = 1,
+    resolved_via: str = "uuid",
+    input_kind: str = "exact_uuid",
+    name: str = "opencode-companion",
+) -> dict[str, Any]:
+    """Build canonical NEXUS resolve_node_identity_record reply (top-level fields only)."""
+    if match_count == 1 and uuid is not None:
+        candidate = {
+            "uuid": uuid,
+            "name": name,
+            "short": uuid[:8],
+            "ap_id": "no anchor point available",
+        }
+        return {
+            "success": True,
+            "match_count": 1,
+            "resolved_uuid": uuid,
+            "resolved_via": resolved_via,
+            "input_kind": input_kind,
+            "name": name,
+            "candidates": [candidate],
+            "truncated": 0,
+            "short": uuid[:8],
+            "uuid": uuid,
+            "ap_id": "no anchor point available",
+        }
+    return {
+        "success": True,
+        "match_count": match_count,
+        "candidates": [],
+        "truncated": 0,
+        "input_kind": None,
+    }
+
+
+def _nexus_job_status_record(
+    *,
+    status: str = "completed",
+    job_id: str = JOB_ID,
+    progress: dict[str, Any] | None = None,
+    result_summary: dict[str, Any] | None = None,
+    warnings: list[str] | None = None,
+    error: str | None = None,
+    error_kind: str | None = None,
+) -> dict[str, Any]:
+    """Build canonical NEXUS _public_job_record summary reply for system.job.status."""
+    warn_list = list(warnings or [])
+    outcome = (
+        status
+        if status in {"completed", "completed_with_warnings", "failed", "cancelled"}
+        else "running"
+    )
+    rec: dict[str, Any] = {
+        "success": True,
+        "job_id": job_id,
+        "kind": "CARTO_REFRESH",
+        "detached": False,
+        "mode": "folder",
+        "root_uuid": ROOT_UUID,
+        "status": status,
+        "outcome": outcome,
+        "progress": progress or {},
+        "result_summary": result_summary or {},
+        "warnings": warn_list,
+        "warning_count": len(warn_list),
+        "error": error,
+        "has_errors": status == "failed",
+        "has_warnings": bool(warn_list) or status == "completed_with_warnings",
+        "has_findings": False,
+        "cache_refresh_required": True,
+    }
+    if error_kind is not None:
+        rec["error_kind"] = error_kind
+    return rec
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -130,7 +257,7 @@ class FakeWorkflowy:
         payload = dict(params or {})
         self.calls.append((family, verb, payload, invocation_id))
         if (family, verb) == ("node", "resolve"):
-            return json.dumps({"uuid": ROOT_UUID, "short": ROOT_UUID[:8], "ap_id": "no anchor point available"})
+            return json.dumps(_nexus_resolve_record())
         if (family, verb) == ("beacon", "map.refresh"):
             if isinstance(self.launch_reply, BaseException):
                 raise self.launch_reply
@@ -182,12 +309,299 @@ def _seed_session(store: Store, sid: str) -> dict[str, str]:
 
 
 @pytest.mark.parametrize(
+    "launch_note",
+    [
+        "Governed CARTO job admitted.",
+        "Existing active governed job reused; no second preparation ran.",
+    ],
+)
+def test_canonical_make_job_record_launch_polls_sentinel_advances_mark_and_notifies(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    launch_note: str,
+) -> None:
+    repo, c1, c2 = _make_repo(tmp_path)
+    mark_dir = tmp_path / "marks"
+    mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
+
+    store = Store.open(tmp_path / "canonical_launch_notice.sqlite3", create=True)
+    state_schema.ensure(store)
+    try:
+        caller_env = _seed_session(store, "cc-conductor-99")
+        wf = FakeWorkflowy(
+            repo=repo,
+            launch_reply=_nexus_make_job_record(job_id=JOB_ID, state="queued", note=launch_note),
+            status_replies=[
+                _nexus_job_status_record(
+                    status="running",
+                    progress={"completed_files": 1, "total_files": 2, "current_phase": "mapping"},
+                ),
+                _nexus_job_status_record(
+                    status="completed",
+                    progress={"completed_files": 2, "total_files": 2, "current_phase": "done"},
+                    result_summary={"files_refreshed": 2},
+                ),
+            ],
+            resolve_replies=[
+                _nexus_resolve_record(
+                    uuid="99999999-1111-4222-8333-444444444444",
+                    match_count=1,
+                    resolved_via="symbol",
+                    input_kind="symbol",
+                    name="oc_map_refresh_probe",
+                )
+            ],
+        )
+        clock, sleep, _sleeps = _make_fake_clock()
+
+        rc = asyncio.run(
+            mod.main(
+                _make_args(no_probe=False, no_notify=False),
+                wf_factory=lambda: wf,
+                mark_dir=mark_dir,
+                store=store,
+                env=caller_env,
+                clock=clock,
+                sleep=sleep,
+            )
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert f"launched {JOB_ID}" in out
+        assert "status queued" in out
+        assert [
+            (verb, payload)
+            for family, verb, payload, _ in wf.calls
+            if (family, verb) == ("system", "job.status")
+        ] == [
+            ("job.status", {"job_id": JOB_ID, "view": "summary"}),
+            ("job.status", {"job_id": JOB_ID, "view": "summary"}),
+        ]
+        beacon_resolves = [
+            payload
+            for family, verb, payload, _ in wf.calls
+            if (family, verb) == ("beacon", "resolve")
+        ]
+        assert len(beacon_resolves) == 1
+        assert beacon_resolves[0]["source_handle"].startswith("oc_map_refresh_probe_")
+
+        mark = json.loads(mark_path.read_text(encoding="utf-8"))
+        assert mark["refreshed_through"] == c2
+        assert mark["status"] == "completed"
+
+        expected_key = f"map-refresh:{ROOT_UUID}:{JOB_ID}"
+        hit = Room.over(store).message_by_key(expected_key)
+        assert hit["ok"] is True
+        row = hit["data"]
+        assert row["key"] == expected_key
+        assert row["kind"] == "notice"
+        assert row["sender"] == "cc-conductor-99"
+        assert row["to"] == "cc-conductor-99"
+        assert row["delivery"] == "steer"
+        assert row["wake"] == "now"
+        assert JOB_ID in (row["body"] or "")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("launch_reply", "expected_substrings", "forbidden_substrings"),
+    [
+        (
+            _nexus_make_error(
+                code="job_launch_failed",
+                message="An identical CARTO intent is inside the post-terminal cooldown.",
+                extra={
+                    "success": False,
+                    "error_kind": "cooldown_active",
+                    "error": "An identical CARTO intent is inside the post-terminal cooldown.",
+                    "retry_after": 42.5,
+                    "conflict": {},
+                    "mode": "carto_refresh",
+                    "root_uuid": ROOT_UUID,
+                },
+            ),
+            ["job_launch_failed [cooldown_active]", "(retry_after=42.5s)"],
+            [],
+        ),
+        (
+            _nexus_make_error(
+                code="job_launch_failed",
+                message="An overlapping CARTO refresh is already active.",
+                extra={
+                    "success": False,
+                    "error_kind": "overlap_conflict",
+                    "error": "An overlapping CARTO refresh is already active.",
+                    "retry_after": 15,
+                    "conflict": {"job_id": "carto-refresh-folder-existing"},
+                    "mode": "carto_refresh",
+                    "root_uuid": ROOT_UUID,
+                },
+            ),
+            ["job_launch_failed [overlap_conflict]", "(retry_after=15s)"],
+            [],
+        ),
+        (
+            _nexus_make_error(
+                code="job_launch_failed",
+                message="Coherence barrier active.",
+                extra={
+                    "success": False,
+                    "error_kind": "coherence_barrier_active",
+                    "error": "Coherence barrier active.",
+                },
+            ),
+            ["job_launch_failed [coherence_barrier_active]", "Coherence barrier active."],
+            ["retry_after="],
+        ),
+        (
+            _nexus_make_error(
+                code="map_target_invalid",
+                message="node_handle did not resolve uniquely to a mapped target.",
+                extra={"mode": "folder", "candidates": []},
+            ),
+            ["map_target_invalid: node_handle did not resolve uniquely to a mapped target."],
+            ["[map_target_invalid]", "retry_after="],
+        ),
+    ],
+)
+def test_canonical_make_error_refusals_surface_error_kind_and_retry_after(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    launch_reply: dict[str, Any],
+    expected_substrings: list[str],
+    forbidden_substrings: list[str],
+) -> None:
+    repo, c1, _c2 = _make_repo(tmp_path)
+    mark_dir = tmp_path / "marks"
+    mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
+    before = mark_path.read_text(encoding="utf-8")
+    probe_file = repo / mod.PROBE_NAME
+    probe_file.write_text("# original probe\n", encoding="utf-8")
+
+    wf = FakeWorkflowy(repo=repo, launch_reply=launch_reply)
+    clock, sleep, sleeps = _make_fake_clock()
+
+    rc = asyncio.run(
+        mod.main(
+            _make_args(),
+            wf_factory=lambda: wf,
+            mark_dir=mark_dir,
+            clock=clock,
+            sleep=sleep,
+        )
+    )
+    err = capsys.readouterr().err
+    assert rc == mod.EXIT_REFUSED == 3
+    for expected in expected_substrings:
+        assert expected in err
+    for forbidden in forbidden_substrings:
+        assert forbidden not in err
+    assert sleeps == []
+    assert mark_path.read_text(encoding="utf-8") == before
+    assert probe_file.read_text(encoding="utf-8") == "# original probe\n"
+    assert [verb for _, verb, _, _ in wf.calls if verb == "map.refresh"] == ["map.refresh"]
+    assert [verb for _, verb, _, _ in wf.calls if verb == "job.status"] == []
+
+
+def test_canonical_launch_state_seeded_before_first_poll_timeout(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, c1, _c2 = _make_repo(tmp_path)
+    mark_dir = tmp_path / "marks"
+    mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
+    before = mark_path.read_text(encoding="utf-8")
+
+    wf = FakeWorkflowy(
+        repo=repo,
+        launch_reply=_nexus_make_job_record(job_id=JOB_ID, state="queued"),
+    )
+    clock, sleep, _sleeps = _make_fake_clock()
+
+    rc = asyncio.run(
+        mod.main(
+            _make_args(no_probe=True, expect_symbol="alpha", timeout=3, poll=5),
+            wf_factory=lambda: wf,
+            mark_dir=mark_dir,
+            clock=clock,
+            sleep=sleep,
+        )
+    )
+    err = capsys.readouterr().err
+    assert rc == mod.EXIT_TIMEOUT == 5
+    assert JOB_ID in err
+    assert "last observed status: queued" in err.lower()
+    assert "still running" not in err.lower()
+    assert mark_path.read_text(encoding="utf-8") == before
+    assert [verb for _, verb, _, _ in wf.calls if verb == "job.status"] == []
+
+
+@pytest.mark.parametrize(
+    "launch_reply",
+    [
+        _nexus_make_job_record(job_id=JOB_ID, include_state=False),
+        _nexus_make_job_record(job_id=JOB_ID, state="   "),
+        _nexus_make_job_record(job_id=JOB_ID, state=123),
+    ],
+)
+def test_canonical_job_id_without_state_still_polls_and_completes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    launch_reply: dict[str, Any],
+) -> None:
+    repo, c1, c2 = _make_repo(tmp_path)
+    mark_dir = tmp_path / "marks"
+    mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
+
+    wf = FakeWorkflowy(
+        repo=repo,
+        launch_reply=launch_reply,
+        status_replies=[_nexus_job_status_record(status="completed", result_summary={"files_refreshed": 1})],
+        resolve_replies=[_nexus_resolve_record(resolved_via="symbol", input_kind="symbol")],
+    )
+    clock, sleep, _sleeps = _make_fake_clock()
+
+    rc = asyncio.run(
+        mod.main(
+            _make_args(no_probe=True, expect_symbol="alpha"),
+            wf_factory=lambda: wf,
+            mark_dir=mark_dir,
+            clock=clock,
+            sleep=sleep,
+        )
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"launched {JOB_ID}" in out
+    assert "status not known" in out
+    assert json.loads(mark_path.read_text(encoding="utf-8"))["refreshed_through"] == c2
+
+
+@pytest.mark.parametrize(
     "launch_reply",
     [
         OutcomeUnknown("nxi1-00000000-0000-4000-8000-000000000001", "transport dropped after POST"),
         "not json at all",
-        {"success": True, "status": "running"},  # missing explicit job_id
-        {"success": False, "error": {"code": "transport_lost", "outcome": "unknown"}},
+        {
+            "success": False,
+            "error": {
+                "code": "upstream_outcome_unknown",
+                "message": "No conclusive receipt is available for this invocation.",
+                "retryable": False,
+                "outcome": "unknown",
+            },
+        },
+        # Legacy consumer-invented shapes MUST be rejected (zero dual-shape fallback)
+        {"success": True, "job_id": JOB_ID, "status": "running"},
+        {"success": True, "detail": {"job_id": JOB_ID}},
+        # Malformed or wrong-operation canonical envelopes
+        {"success": True, "operation": "beacon.map.refresh", "job": {"state": "queued"}},
+        {"success": True, "operation": "beacon.map.refresh", "job": {"id": "   ", "state": "queued"}},
+        {"success": True, "operation": "beacon.map.refresh", "job": {"id": 12345, "state": "queued"}},
+        {"success": True, "operation": "beacon.map.refresh", "job": "not-a-dict"},
+        {"success": True, "operation": "node.etch", "job": {"id": JOB_ID, "state": "queued"}},
+        {"success": 1, "operation": "beacon.map.refresh", "job": {"id": JOB_ID, "state": "queued"}},
     ],
 )
 def test_unknown_launch_exits_unknown_mark_unchanged(
@@ -199,12 +613,19 @@ def test_unknown_launch_exits_unknown_mark_unchanged(
     mark_dir = tmp_path / "marks"
     mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
     before = mark_path.read_text(encoding="utf-8")
-    wf = FakeWorkflowy(repo=repo, launch_reply=launch_reply)
+    probe_file = repo / mod.PROBE_NAME
+    probe_file.write_text("# original probe\n", encoding="utf-8")
+    wf = FakeWorkflowy(
+        repo=repo,
+        launch_reply=launch_reply,
+        status_replies=[_nexus_job_status_record(status="completed", result_summary={"files_refreshed": 1})],
+        resolve_replies=[_nexus_resolve_record(resolved_via="symbol", input_kind="symbol")],
+    )
     clock, sleep, sleeps = _make_fake_clock()
 
     rc = asyncio.run(
         mod.main(
-            _make_args(no_probe=True, expect_symbol="alpha"),
+            _make_args(no_probe=False),
             wf_factory=lambda: wf,
             mark_dir=mark_dir,
             clock=clock,
@@ -216,10 +637,122 @@ def test_unknown_launch_exits_unknown_mark_unchanged(
     assert "not known" in err.lower()
     assert "do not re-fire" in err.lower()
     assert mark_path.read_text(encoding="utf-8") == before
+    # Probe is NOT restored on EXIT_UNKNOWN because a job may already be running.
+    assert probe_file.read_text(encoding="utf-8") != "# original probe\n"
     assert sleeps == []
     # Launched once only; never adopts another job or re-fires.
     assert [verb for _, verb, _, _ in wf.calls if verb == "map.refresh"] == ["map.refresh"]
     assert [verb for _, verb, _, _ in wf.calls if verb == "job.status"] == []
+
+
+@pytest.mark.parametrize(
+    ("status_reply", "expected_err", "forbidden_err"),
+    [
+        (
+            _nexus_job_status_record(
+                status="failed",
+                error="Workflowy API returned 403",
+                error_kind="account_write_blocked",
+            ),
+            "ended failed: account_write_blocked: Workflowy API returned 403",
+            '"Workflowy API returned 403"',
+        ),
+        (
+            _nexus_job_status_record(
+                status="failed",
+                error="disk read failed",
+                error_kind=None,
+            ),
+            "ended failed: disk read failed",
+            '"disk read failed"',
+        ),
+        (
+            _nexus_job_status_record(
+                status="cancelled",
+                error=None,
+                error_kind="cancelled",
+            ),
+            "ended cancelled: cancelled",
+            "None",
+        ),
+        (
+            _nexus_job_status_record(
+                status="cancelled",
+                error=None,
+                error_kind=None,
+            ),
+            "ended cancelled: unknown refusal",
+            "None",
+        ),
+    ],
+)
+def test_terminal_failed_and_cancelled_job_status_formats_error_and_leaves_mark(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    status_reply: dict[str, Any],
+    expected_err: str,
+    forbidden_err: str,
+) -> None:
+    repo, c1, _c2 = _make_repo(tmp_path)
+    mark_dir = tmp_path / "marks"
+    mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
+    before = mark_path.read_text(encoding="utf-8")
+
+    wf = FakeWorkflowy(
+        repo=repo,
+        launch_reply=_nexus_make_job_record(job_id=JOB_ID, state="queued"),
+        status_replies=[status_reply],
+    )
+    clock, sleep, _sleeps = _make_fake_clock()
+
+    rc = asyncio.run(
+        mod.main(
+            _make_args(no_probe=True, expect_symbol="alpha"),
+            wf_factory=lambda: wf,
+            mark_dir=mark_dir,
+            clock=clock,
+            sleep=sleep,
+        )
+    )
+    err = capsys.readouterr().err
+    assert rc == mod.EXIT_FAILED == 4
+    assert expected_err in err
+    assert forbidden_err not in err
+    assert mark_path.read_text(encoding="utf-8") == before
+    assert [verb for family, verb, _, _ in wf.calls if (family, verb) == ("beacon", "resolve")] == []
+
+
+def test_deleted_detail_and_legacy_error_fallbacks_are_rejected() -> None:
+    # _err_text reads retry_after strictly from error.extra, never top-level error or error.detail
+    legacy_err = {
+        "success": False,
+        "error": {
+            "code": "job_launch_failed",
+            "message": "denied",
+            "retry_after": 99,
+            "detail": {"retry_after": 88},
+        },
+    }
+    assert mod._err_text(legacy_err) == "job_launch_failed: denied"
+
+    # Non-finite or boolean retry_after in error.extra is omitted without raising
+    for bad_ra in (True, False, "42", float("nan"), float("inf")):
+        out = mod._err_text(
+            _nexus_make_error(
+                code="job_launch_failed",
+                message="denied",
+                extra={"error_kind": "cooldown_active", "retry_after": bad_ra},
+            )
+        )
+        assert out == "job_launch_failed [cooldown_active]: denied"
+
+    # Resolve helpers read top-level fields only; phantom detail and single-candidate fallbacks are gone
+    assert mod._extract_resolved_uuid({"detail": {"resolved_uuid": ROOT_UUID}}) is None
+    assert mod._extract_resolved_uuid({"candidates": [{"uuid": ROOT_UUID}]}) is None
+    assert mod._extract_resolved_uuid(_nexus_resolve_record(uuid=ROOT_UUID)) == ROOT_UUID
+    assert mod._extract_match_count({"detail": {"match_count": 1}}) == 0
+    assert mod._extract_match_count({"match_count": True}) == 0
+    assert mod._extract_match_count({"match_count": 2}) == 2
 
 
 def test_cooldown_active_fails_immediately_no_sleep(
@@ -235,10 +768,19 @@ def test_cooldown_active_fails_immediately_no_sleep(
 
     wf = FakeWorkflowy(
         repo=repo,
-        launch_reply={
-            "success": False,
-            "error": {"code": "cooldown_active", "message": "cooldown active", "retry_after": 120},
-        },
+        launch_reply=_nexus_make_error(
+            code="job_launch_failed",
+            message="cooldown active",
+            extra={
+                "success": False,
+                "error_kind": "cooldown_active",
+                "error": "cooldown active",
+                "retry_after": 120,
+                "conflict": {},
+                "mode": "carto_refresh",
+                "root_uuid": ROOT_UUID,
+            },
+        ),
     )
     clock, sleep, sleeps = _make_fake_clock()
 
@@ -253,7 +795,8 @@ def test_cooldown_active_fails_immediately_no_sleep(
     )
     err = capsys.readouterr().err
     assert rc == mod.EXIT_REFUSED == 3
-    assert "cooldown_active" in err
+    assert "job_launch_failed [cooldown_active]" in err
+    assert "(retry_after=120s)" in err
     assert sleeps == []
     assert mark_path.read_text(encoding="utf-8") == before
     assert probe_file.read_text(encoding="utf-8") == "# original probe\n"
@@ -333,15 +876,15 @@ def test_completed_with_warnings_leaves_mark_unchanged_exits_7(
 
     wf = FakeWorkflowy(
         repo=repo,
-        launch_reply={"success": True, "job_id": JOB_ID, "status": "running"},
+        launch_reply=_nexus_make_job_record(job_id=JOB_ID, state="queued"),
         status_replies=[
-            {
-                "status": "completed_with_warnings",
-                "warnings": ["beacon block_not_mapped in scripts/foo.py"],
-                "result_summary": {"files_refreshed": 2},
-            }
+            _nexus_job_status_record(
+                status="completed_with_warnings",
+                warnings=["beacon block_not_mapped in scripts/foo.py"],
+                result_summary={"files_refreshed": 2},
+            )
         ],
-        resolve_replies=[{"success": True, "match_count": 1}],
+        resolve_replies=[_nexus_resolve_record(resolved_via="symbol", input_kind="symbol")],
     )
     clock, sleep, _sleeps = _make_fake_clock()
 
@@ -372,9 +915,11 @@ def test_completion_notice_uses_exact_root_job_key(tmp_path: Path) -> None:
         caller_env = _seed_session(store, "cc-conductor-99")
         wf = FakeWorkflowy(
             repo=repo,
-            launch_reply={"success": True, "job_id": JOB_ID, "status": "running"},
-            status_replies=[{"status": "completed", "result_summary": {"files_refreshed": 1}, "warnings": []}],
-            resolve_replies=[{"success": True, "match_count": 1}],
+            launch_reply=_nexus_make_job_record(job_id=JOB_ID, state="queued"),
+            status_replies=[
+                _nexus_job_status_record(status="completed", result_summary={"files_refreshed": 1})
+            ],
+            resolve_replies=[_nexus_resolve_record(resolved_via="symbol", input_kind="symbol")],
         )
         clock, sleep, _sleeps = _make_fake_clock()
 
@@ -418,8 +963,10 @@ def test_observation_budget_expired_exits_timeout_mark_unchanged_no_running_clai
 
     wf = FakeWorkflowy(
         repo=repo,
-        launch_reply={"success": True, "job_id": JOB_ID, "status": "queued"},
-        status_replies=[{"status": "running", "progress": {"completed_files": 1, "total_files": 5}}],
+        launch_reply=_nexus_make_job_record(job_id=JOB_ID, state="queued"),
+        status_replies=[
+            _nexus_job_status_record(status="running", progress={"completed_files": 1, "total_files": 5})
+        ],
     )
     clock, sleep, _sleeps = _make_fake_clock()
 
@@ -470,5 +1017,12 @@ def test_no_forbidden_patterns_in_source() -> None:
     source = (SCRIPTS_DIR / "oc_map_refresh.py").read_text(encoding="utf-8")
     forbidden = re.compile(
         r"_adopt_running_job|_find_job_id|BLIND_GRACE_S|oc_doorbell|XDG_STATE_HOME|def _j\("
+        r"|_extract_explicit_job_id"
+        r"|launch\.get\(\s*['\"]status['\"]"
+        r"|payload\.get\(\s*['\"]job_id['\"]"
+        r"|detail\.get\(\s*['\"]job_id['\"]"
+        r"|err\.get\(\s*['\"]retry_after['\"]"
+        r"|err\.get\(\s*['\"]detail['\"]"
+        r"|payload\.get\(\s*['\"]detail['\"]"
     )
     assert forbidden.search(source) is None
