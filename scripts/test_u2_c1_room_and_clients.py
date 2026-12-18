@@ -595,3 +595,94 @@ def test_oc_room_ast_zero_broken_imports_and_no_open_commands():
             except Exception as exc:
                 broken.append((node.lineno, mod, repr(exc)))
     assert broken == []
+
+
+def test_oc_room_seat_bind_program_from_active_desk_run(tmp_path: Path, capsys):
+    """Test #9 ([ap:5PS34L] Piece 2): oc.sh room seat bind program:[ap:P] admits active desk-run, refuses finished & role:inbox."""
+    db_path = _seed_store(tmp_path, name="seat_bind_dr.sqlite3")
+    with Store.open(db_path, create=False) as store:
+        with store.write("state") as tx:
+            for sid, role, prog in (
+                ("ses_dr_open", "desk-run", None),
+                ("ses_dr_fin", "desk-run", None),
+                ("ses_cond_next", "conductor", "[ap:PRG200]"),
+                ("ses_inbox_cand", "inbox", None),
+            ):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, program_kind, close_on_done, started_at) "
+                    "VALUES (?, 'opencode', ?, ?, 0, 0, ?, 0, 105.0)",
+                    (sid, prog, role, "program" if prog else "freestanding"),
+                )
+        with store.write("desk") as dtx:
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('DK-RB-1', 'Desk-1', 'ses_dr_open', 'ses_mgr', 'open', 1, 105.0, 0)"
+            )
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('DK-RB-2', 'Desk-2', 'ses_dr_fin', 'ses_mgr', 'finished', 2, 105.0, 0)"
+            )
+
+    # 1. Finished desk-run refused exit 3 (no_authority).
+    rc_fin = oc_room.main(
+        ["seat", "bind", "program:[ap:PRG200]", "--session", "ses_cond_next", "--expect-holder", "ses_cond", "--db", str(db_path), "--json"],
+        env={"OPENCODE_SESSION_ID": "ses_dr_fin"},
+    )
+    out_fin = json.loads(capsys.readouterr().out)
+    assert rc_fin == 3 and out_fin["error"]["code"] == "no_authority"
+
+    # 2. Active desk-run refused exit 3 on standing role:inbox.
+    rc_stand = oc_room.main(
+        ["seat", "bind", "role:inbox", "--session", "ses_inbox_cand", "--number", "1", "--db", str(db_path), "--json"],
+        env={"OPENCODE_SESSION_ID": "ses_dr_open"},
+    )
+    out_stand = json.loads(capsys.readouterr().out)
+    assert rc_stand == 3 and out_stand["error"]["code"] == "no_authority"
+
+    # 3. Active desk-run succeeds on program:[ap:PRG200].
+    rc_ok = oc_room.main(
+        ["seat", "bind", "program:[ap:PRG200]", "--session", "ses_cond_next", "--expect-holder", "ses_cond", "--db", str(db_path), "--json"],
+        env={"OPENCODE_SESSION_ID": "ses_dr_open"},
+    )
+    out_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0 and out_ok["data"]["seat_number"] == 2 and out_ok["data"]["session"] == "ses_cond_next"
+
+
+def test_oc_room_card_set_and_owed_put_close_refuse_unseated_worker(tmp_path: Path, capsys):
+    """Test #10 ([ap:5PS34L] Piece 3): oc.sh room card set / owed put|close refuse unseated worker (exit 3, zero writes)."""
+    db_path = _seed_store(tmp_path, name="card_bypass.sqlite3")
+    mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr"}
+    worker_env = {"OPENCODE_SESSION_ID": "ses_lead"}  # open unseated worker (holds_seat=0)
+
+    # Seed valid card and Owed item as role:primary first.
+    assert oc_room.main(
+        ["card", "set", "[ap:PRG200]", "--purpose-text", "Original purpose", "--db", str(db_path), "--json"],
+        env=mgr_env,
+    ) == 0
+    capsys.readouterr()
+    assert oc_room.main(
+        [
+            "owed", "put", "[ap:PRG200]", "ow-1",
+            "--action-kind", "action", "--owners", "manager", "--urgency", "batch",
+            "--text", "Verify activation", "--db", str(db_path), "--json",
+        ],
+        env=mgr_env,
+    ) == 0
+    capsys.readouterr()
+
+    # Unseated worker MUST be refused exit 3 (no_authority) on all three writes with zero DB mutation.
+    for argv in (
+        ["card", "set", "[ap:PRG200]", "--purpose-text", "hijack"],
+        ["owed", "put", "[ap:PRG200]", "ow-2", "--action-kind", "action", "--owners", "manager", "--urgency", "batch", "--text", "hijack"],
+        ["owed", "close", "[ap:PRG200]", "ow-1"],
+    ):
+        rc = oc_room.main([*argv, "--db", str(db_path), "--json"], env=worker_env)
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 3 and out["ok"] is False and out["error"]["code"] == "no_authority", (argv, rc, out)
+
+    with Store.reader(db_path) as reader:
+        room = Room.over(reader)
+        cards_items = room.program_cards(programs=["[ap:PRG200]"])["items"]
+        assert len(cards_items) == 1 and cards_items[0]["purpose_text"] == "Original purpose"
+        owed_items = room.owed(program="[ap:PRG200]")["items"]
+        assert len(owed_items) == 1 and owed_items[0]["owed_id"] == "ow-1" and owed_items[0]["state"] == "open"

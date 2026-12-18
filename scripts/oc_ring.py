@@ -3,11 +3,13 @@
 
 Builds Unit 4 checkpoint 4d (U4-P5 / I-10):
 - ``ring --on M-<n> [--note-file F] [--key K] [--json]``: arms one ``kind='ring'``
-  message addressed to the I-3 caller's held seat (or session if unseated) with
-  ``wake='covered:<n>'`` and key ``ring:<waiter>:<n>`` (or waiter-namespaced
-  ``ring:<waiter>:<K>`` with ``--key K``, refusing ``key_envelope_mismatch`` if an
-  existing row disagrees on ``(kind, to, wake, delivery)``), refusing seat-addressed
-  target messages through core ``Mail.send``.
+  message addressed to ``sessions.waiter_address_for(caller_row)`` (the I-3 caller's
+  held seat, or raw session id when unseated — matching ``oc_seat.dispatch_two_tx`` and
+  ``oc_optimizer.resume_seat`` byte-for-byte) with ``wake='covered:<n>'`` and key
+  ``ring:<waiter>:<n>`` (or waiter-namespaced ``ring:<waiter>:<K>`` with ``--key K``,
+  refusing ``key_envelope_mismatch`` if an existing row disagrees on
+  ``(kind, to, wake, delivery)``), refusing seat-addressed target messages through core
+  ``Mail.send``.
 - ``ring --at <time> [--note-file F] [--key K] [--json]``: arms one timer ring with
   ``wake='at:<canonical>'`` and key ``timer:<waiter>:<canonical>`` (or waiter-namespaced
   ``timer:<waiter>:<K>`` with ``--key K``, verifying ``(kind, to, wake, delivery)``
@@ -157,9 +159,7 @@ def _attest_caller(
 
 
 def _waiter_for(caller_row: Mapping[str, Any]) -> str:
-    if caller_row["holds_seat"] == 1 and caller_row["seat"]:
-        return str(caller_row["seat"])
-    return str(caller_row["id"])
+    return state_sessions.waiter_address_for(caller_row)
 
 
 def _validate_optional_key(key: str | None) -> str | None:

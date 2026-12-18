@@ -1,8 +1,9 @@
 """Retained card prose, typed Owed and record-once card page handles (Unit 5 U5-P7).
 
 Step 2 uses copy-drop-copy and preserves every retained column and Owed owner.
-Readers are SQL-only. The combined prose write checks its caller and seat inside
-its own prog transaction; first-render page recording needs no seat.
+Readers are SQL-only. Every card and Owed mutator enforces one in-transaction
+authority gate inside its own prog transaction; first-render page recording
+(require_hold=False) checks I-3 caller identity without requiring a seat.
 """
 from __future__ import annotations
 
@@ -170,7 +171,7 @@ def _open_owners(tx: Any, program: str, owed_id: str) -> list[str]:
 #   id=engine-prog@CardsStore,
 #   slice_labels=opc-cards-reports,opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=Own retained card prose and Owed with atomic caller-checked writes and record-once page handles; step 2 preserves Owed owners and raises both floors without migration gates or event writes.,
+#   comment=Own retained card prose and Owed with ONE in-transaction _authorize_write gate across all five mutators (commit_card, upsert_card, put_owed, close_owed, record_card_page(require_hold=True)) admitting program:<P>, role:primary, and settled Option 2.1a active open non-legacy desk-run closure of verified manager/desk-owned Owed items via core sessions.active_desk_run; step 2 preserves Owed owners and raises both floors without migration gates or event writes.,
 # ]
 class CardsStore:
     """The retained card and Owed writer; Workflowy never supplies its values."""
@@ -204,6 +205,63 @@ class CardsStore:
         return values
 
     @staticmethod
+    def _authorize_write(
+        tx: Any,
+        handle: str,
+        *,
+        caller: str | None,
+        env: Mapping[str, Any] | None = None,
+        desk_run_owed_close_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Single in-transaction write-authority gate for all five CardsStore mutators."""
+        caller_row = sessions.check_caller(tx, caller, env)
+        cid = str(caller_row["id"])
+        if sessions.holds_program_authority(tx, caller_row, handle, allow_desk_run=False):
+            return caller_row
+        if desk_run_owed_close_ids and sessions.active_desk_run(tx, caller_row) is not None:
+            for owed_id in desk_run_owed_close_ids:
+                old = tx.execute(
+                    "SELECT 1 FROM prog_owed WHERE program = ? AND owed_id = ?",
+                    (handle, owed_id),
+                ).fetchone()
+                if old is None:
+                    raise ProgNotFound(f"no Owed item {handle}/{owed_id}")
+                owners = _open_owners(tx, handle, owed_id)
+                if not owners or not (set(owners) <= {"manager", "desk"}):
+                    raise StateRefused(
+                        "no_authority",
+                        f"active desk-run {cid} may close only manager/desk-owned Owed items; "
+                        f"{handle}/{owed_id} has owners {owners!r}",
+                    )
+            return caller_row
+        suffix = " (nor an eligible active desk-run Owed closure)" if desk_run_owed_close_ids else ""
+        raise StateRefused(
+            "no_authority",
+            f"{cid} holds neither program:{handle} nor role:primary{suffix}",
+        )
+
+    @staticmethod
+    def check_write_authority(
+        store: Store,
+        program: str,
+        *,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+        desk_run_owed_close_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Read-snapshot preflight executing the exact same _authorize_write gate as Store.write('prog')."""
+        handle = program_handle(program)
+        with store.read_snapshot() as snap:
+            snap_tx = sessions._SnapshotTx(snap)
+            return CardsStore._authorize_write(
+                snap_tx,
+                handle,
+                caller=caller,
+                env=env,
+                desk_run_owed_close_ids=desk_run_owed_close_ids,
+            )
+
+    @staticmethod
     def _upsert_card_tx(tx, handle, values, stamp, expected_version):
         old = tx.execute("SELECT version FROM prog_cards WHERE program = ?", (handle,)).fetchone()
         if expected_version is not None and (old is None or old[0] != expected_version):
@@ -219,12 +277,14 @@ class CardsStore:
         return CardsStore.project_card(tx.execute(
             "SELECT * FROM prog_cards WHERE program = ?", (handle,)).fetchone())
 
-    def upsert_card(self, program, *, updated_at=None, expected_version=None, **fields):
+    def upsert_card(self, program, *, caller=None, env=None, updated_at=None, expected_version=None, **fields):
         """Write supplied columns only; omitted columns retain their stored values."""
+        handle = program_handle(program)
         values = self._card_values(**fields)
         stamp = _optional_epoch(self.clock() if updated_at is None else updated_at, "updated_at")
         with self.store.write("prog") as tx:
-            return self._upsert_card_tx(tx, program_handle(program), values, stamp, expected_version)
+            self._authorize_write(tx, handle, caller=caller, env=env)
+            return self._upsert_card_tx(tx, handle, values, stamp, expected_version)
 
     def _owed_values(self, owed_id, *, action_kind, text, owners, state="open", urgency="batch",
                      source_ref=None, created_at=None, now=None):
@@ -259,10 +319,12 @@ class CardsStore:
         result = dict(tx.execute("SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, ident)).fetchone())
         return dict(result, owners=list(values["owners"]))
 
-    def put_owed(self, program, owed_id, *, expected_version=None, **fields):
+    def put_owed(self, program, owed_id, *, caller=None, env=None, expected_version=None, **fields):
+        handle = program_handle(program)
         values = self._owed_values(owed_id, **fields)
         with self.store.write("prog") as tx:
-            return self._put_owed_tx(tx, program_handle(program), values, expected_version)
+            self._authorize_write(tx, handle, caller=caller, env=env)
+            return self._put_owed_tx(tx, handle, values, expected_version)
 
     @staticmethod
     def _close_owed_tx(tx, handle, ident, state, stamp, expected_version):
@@ -276,29 +338,31 @@ class CardsStore:
         result = dict(tx.execute("SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, ident)).fetchone())
         return dict(result, owners=_open_owners(tx, handle, ident))
 
-    def close_owed(self, program, owed_id, *, state="done", now=None, expected_version=None):
+    def close_owed(self, program, owed_id, *, caller=None, env=None, state="done", now=None, expected_version=None):
+        handle = program_handle(program)
         state = _choice(state, "state", ("done", "withdrawn"))
         stamp = _optional_epoch(self.clock() if now is None else now, "now")
         with self.store.write("prog") as tx:
-            return self._close_owed_tx(tx, program_handle(program), owed_id, state, stamp, expected_version)
+            self._authorize_write(tx, handle, caller=caller, env=env, desk_run_owed_close_ids=(owed_id,))
+            return self._close_owed_tx(tx, handle, owed_id, state, stamp, expected_version)
 
     # @beacon[
     #   id=engine-prog@CardsStore.commit_card,
     #   slice_labels=opc-cards-reports,opc-engine,
     #   kind=ast,
-    #   comment=Commit supplied card fields and the Owed plan in one prog transaction after I-3 and the program or primary hold pass inside that transaction; refusals roll everything back and no Workflowy call runs inside it.,
+    #   comment=Commit supplied card fields and the Owed plan in one prog transaction through CardsStore._authorize_write (admitting program:<P>, role:primary, and Option 2.1a active desk-run closure of verified manager/desk-owned Owed items when owed_closes is the sole mutation); refusals roll everything back and no Workflowy call runs inside it.,
     # ]
-    def commit_card(self, program, *, caller, clear_open_owed=(), owed_puts=(), owed_closes=(),
+    def commit_card(self, program, *, caller, env=None, clear_open_owed=(), owed_puts=(), owed_closes=(),
                     updated_at=None, expected_version=None, **fields):
         handle = program_handle(program)
         values = self._card_values(**fields)
         stamp = _optional_epoch(self.clock() if updated_at is None else updated_at, "updated_at")
         puts = [(self._owed_values(now=stamp, **{k: v for k, v in p.items() if k != "expected_version"}),
                  p.get("expected_version")) for p in owed_puts]
+        is_owed_close_only = (not values and not clear_open_owed and not puts and bool(owed_closes))
+        close_ids = [item["owed_id"] for item in owed_closes] if is_owed_close_only else None
         with self.store.write("prog") as tx:
-            sessions.check_caller(tx, caller)
-            if not (sessions.holds(tx, caller, f"program:{handle}") or sessions.holds(tx, caller, "role:primary")):
-                raise StateRefused("no_authority", f"{caller} holds neither program:{handle} nor role:primary")
+            self._authorize_write(tx, handle, caller=caller, env=env, desk_run_owed_close_ids=close_ids)
             card = self._upsert_card_tx(tx, handle, values, stamp, expected_version)
             for item in clear_open_owed:
                 self._close_owed_tx(tx, handle, item["owed_id"], "withdrawn", stamp, item["expected_version"])
@@ -308,15 +372,14 @@ class CardsStore:
                 self._close_owed_tx(tx, handle, item["owed_id"], "done", stamp, item.get("expected_version"))
         return card
 
-    def record_card_page(self, program, page, *, caller, require_hold=False):
+    def record_card_page(self, program, page, *, caller, env=None, require_hold=False):
         """Return (recorded handle, wrote it), using the nullable page compare-and-set."""
         handle, page = program_handle(program), anchor_point(page, "card_ap")
         with self.store.write("prog") as tx:
-            if not (caller.startswith("app:") and not require_hold):
-                sessions.check_caller(tx, caller)
-            if require_hold and not (
-                    sessions.holds(tx, caller, f"program:{handle}") or sessions.holds(tx, caller, "role:primary")):
-                raise StateRefused("no_authority", f"{caller} holds neither program:{handle} nor role:primary")
+            if require_hold:
+                self._authorize_write(tx, handle, caller=caller, env=env)
+            elif not (isinstance(caller, str) and caller.startswith("app:")):
+                sessions.check_caller(tx, caller, env)
             cursor = tx.execute(
                 "INSERT INTO prog_cards(program, card_ap, updated_at, version) VALUES (?, ?, ?, 1) "
                 "ON CONFLICT(program) DO UPDATE SET card_ap = excluded.card_ap, updated_at = excluded.updated_at, "

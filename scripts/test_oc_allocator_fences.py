@@ -598,3 +598,133 @@ def test_hold_records_owner_seat_and_session_not_legacy_owner_kind():
             alloc.lift_hold(hold_id=hid, reason="clear", expected_version=1, caller=caller, env=empty_env)
     finally:
         store.close()
+
+
+def test_allocator_non_directive_mutators_remain_refused_for_active_desk_run():
+    """Test #22 ([ap:5PS34L] Piece 6): ZERO blanket grant — all 13 _authorize_alloc_act mutators refuse active open desk-run with no_authority."""
+    from engine.desk import schema as desk_schema
+
+    store = _setup_store()
+    try:
+        desk_schema.ensure(store)
+        alloc = Allocator(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_desk_disp', 'opencode', 'desk', 'role:desk', 1, 1, 0, 0)"
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_dr_open', 'opencode', 'desk-run', 0, 0, 0)"
+            )
+        with store.write("desk") as dtx:
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('DK-FENCE-1', 'Desk-1', 'ses_dr_open', 'ses_desk_disp', 'open', 1, 100.0, 0)"
+            )
+
+        prim_env = {"OPENCODE_SESSION_ID": "ses_primary"}
+        dr_env = {"OPENCODE_SESSION_ID": "ses_dr_open"}
+
+        # Seed existing queue entry, hold, spike, global ladder, and program ladder as role:primary so set/lift/remove paths are also exercised.
+        alloc.create_queue_entry(
+            row={"queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "class": "important", "care": "strict", "lines_fixed": 1},
+            env=prim_env,
+        )
+        alloc.create_hold(
+            row={"hold_id": "h-existing", "queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "release_kind": "manual", "reason_text": "seeded"},
+            env=prim_env,
+        )
+        alloc.create_spike(
+            row={
+                "spike_id": "sp-existing",
+                "label": "seeded",
+                "starts_at": 100.0,
+                "release_by": 200.0,
+                "pace": 0.5,
+                "state": "pending",
+            },
+            programs=["[ap:PROG01]"],
+            env=prim_env,
+        )
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global:*:impl",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "impl",
+                "roles_json": ["impl"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-sol61-high"}],
+            env=prim_env,
+        )
+        alloc.create_ladder(
+            row={
+                "ladder_id": "program:[ap:PROG01]:impl",
+                "scope_kind": "program",
+                "scope_key": "[ap:PROG01]",
+                "ladder_name": "impl",
+                "roles_json": ["impl"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-sol61-high"}],
+            env=prim_env,
+        )
+
+        # ALL 13 _authorize_alloc_act-gated mutators MUST refuse active open desk-run with no_authority.
+        calls = [
+            ("create_queue_entry", lambda: alloc.create_queue_entry(
+                row={"queue_key": "[ap:OTHER1]", "program": "[ap:OTHER1]", "class": "important", "care": "strict"}, env=dr_env)),
+            ("set_queue_entry", lambda: alloc.set_queue_entry(
+                queue_key="[ap:PROG01]", row={"class": "critical", "lines_fixed": 3}, env=dr_env)),
+            ("remove_queue_entry", lambda: alloc.remove_queue_entry(queue_key="[ap:PROG01]", env=dr_env)),
+            ("apply_queue_edit", lambda: alloc.apply_queue_edit(
+                queue_update={"queue_key": "[ap:PROG01]", "row": {"care": "open"}}, env=dr_env)),
+            ("create_hold", lambda: alloc.create_hold(
+                row={"hold_id": "h-dr", "queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "release_kind": "manual", "reason_text": "nope"}, env=dr_env)),
+            ("set_hold", lambda: alloc.set_hold(
+                hold_id="h-existing", row={"reason_text": "hijack"}, expected_version=1, env=dr_env)),
+            ("lift_hold", lambda: alloc.lift_hold(
+                hold_id="h-existing", reason="hijack", expected_version=1, env=dr_env)),
+            ("create_spike", lambda: alloc.create_spike(
+                row={
+                    "spike_id": "sp-dr",
+                    "label": "nope",
+                    "starts_at": 100.0,
+                    "release_by": 200.0,
+                    "pace": 0.5,
+                    "state": "pending",
+                },
+                programs=["[ap:PROG01]"],
+                env=dr_env)),
+            ("set_spike", lambda: alloc.set_spike(
+                spike_id="sp-existing", row={"label": "hijack"}, expected_version=1, env=dr_env)),
+            ("create_ladder(global)", lambda: alloc.create_ladder(
+                row={"ladder_id": "global:*:veto", "scope_kind": "global", "scope_key": "*", "ladder_name": "veto", "roles_json": ["veto"], "enabled": 1, "pinned": 0},
+                rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-neon-xhigh"}], env=dr_env)),
+            ("create_ladder(program)", lambda: alloc.create_ladder(
+                row={"ladder_id": "program:[ap:OTHER1]:impl", "scope_kind": "program", "scope_key": "[ap:OTHER1]", "ladder_name": "impl", "roles_json": ["impl"], "enabled": 1, "pinned": 0},
+                rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-sol61-high"}], env=dr_env)),
+            ("set_ladder", lambda: alloc.set_ladder(
+                ladder_id="global:*:impl", row={"enabled": 0}, expected_version=1, env=dr_env)),
+            ("set_ladder_rungs", lambda: alloc.set_ladder_rungs(
+                ladder_id="program:[ap:PROG01]:impl",
+                rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-neon-xhigh"}],
+                expected_version=1, env=dr_env)),
+            ("remove_ladder", lambda: alloc.remove_ladder(ladder_id="global:*:impl", env=dr_env)),
+        ]
+        for label, fn in calls:
+            with pytest.raises(StateRefused) as err:
+                fn()
+            assert err.value.code == "no_authority", (label, err.value.code)
+
+        # Verify zero mutations occurred.
+        qrow = store.read("SELECT class, care, lines_fixed FROM alloc_queue WHERE queue_key='[ap:PROG01]'")[0]
+        assert (qrow["class"], qrow["care"], qrow["lines_fixed"]) == ("important", "strict", 1)
+        assert store.read("SELECT state FROM alloc_holds WHERE hold_id='h-existing'")[0]["state"] == "active"
+        assert store.read("SELECT enabled FROM alloc_ladders WHERE ladder_id='global:*:impl'")[0]["enabled"] == 1
+    finally:
+        store.close()

@@ -469,7 +469,18 @@ def test_pause_explicit_db_syncs_only_selected_store(tmp_path: Path, monkeypatch
             reports_schema.ensure(st)
             _seed_program(st, PROG)
             env = _seed_session(st, "ses_pause_db")
-            cards_schema.CardsStore(st).upsert_card(PROG, card_ap=card_ap, purpose_text=purpose)
+            with st.write("state") as tx:
+                tx.execute(
+                    "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                    "VALUES ('ses_pause_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+                )
+            cards_schema.CardsStore(st).upsert_card(
+                PROG,
+                caller="ses_pause_prim",
+                env={"OPENCODE_SESSION_ID": "ses_pause_prim"},
+                card_ap=card_ap,
+                purpose_text=purpose,
+            )
         finally:
             st.close()
 

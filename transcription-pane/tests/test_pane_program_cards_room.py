@@ -52,9 +52,16 @@ def real_card_world(tmp_path: Path):
             "VALUES (?, 'full', 'Live Program', 'open', 'forever', 'Dan asked', '[ap:WORD01]', ?)",
             (LIVE, NOW - 5000),
         )
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_pane_cards_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+        )
 
+    prim_env = {"OPENCODE_SESSION_ID": "ses_pane_cards_prim"}
     cards.upsert_card(
         LIVE,
+        caller="ses_pane_cards_prim",
+        env=prim_env,
         purpose_text="Current live program purpose.",
         purpose_at=NOW - 4000,
         purpose_by="Manager-Session-442",
@@ -67,6 +74,8 @@ def real_card_world(tmp_path: Path):
     )
     cards.upsert_card(
         ORPH,
+        caller="ses_pane_cards_prim",
+        env=prim_env,
         purpose_text="Historical orphan purpose.",
         purpose_at=NOW - 9000,
         purpose_by="Manager-Session-400",

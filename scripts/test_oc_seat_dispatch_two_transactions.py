@@ -565,3 +565,172 @@ def test_standing_role_relaunch_uses_next_historical_number(monkeypatch):
         assert room.seat("role:inbox")["data"]["holder"] == second["session"]
     finally:
         store.close()
+
+
+def test_dispatch_two_tx_and_self_fork_auto_ring_use_waiter_address_for_and_dedup_with_oc_ring(monkeypatch, tmp_path):
+    """Test #17 ([ap:5PS34L] Piece 5 · ONE canonical ring-parity proof shared with Launch [ap:X7XMQ5] §6.4): Cases A–F."""
+    import inspect
+    import oc_ring
+    from engine.state import seat_write_modules, sessions as state_sessions
+
+    cfg = tmp_path / "oc_config.json"
+    cfg.write_text(json.dumps({"fork_context_limit": 0.8, "max_live_manager_forks": 5}), encoding="utf-8")
+    store, room = _setup_store()
+    try:
+        prog = "[ap:PRG301]"
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses_cond_a1', 'opencode', ?, 'conductor', ?, 1, 1, 0, 0, 100.0)",
+                (prog, f"program:{prog}"),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses_cond_a2', 'opencode', ?, 'conductor', 0, 0, 0, 101.0)",
+                (prog,),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses_prim_b1', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0, 100.0)"
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses_prim_sup', 'opencode', 'manager', 'role:primary', 0, 0, 0, 0, 99.0)"
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses_prim_b2', 'opencode', 'manager', 0, 0, 0, 101.0)"
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at) "
+                "VALUES ('ses_dr_d1', 'opencode', 'desk-run', 0, 0, 0, 102.0)"
+            )
+
+        counter = {"n": 0}
+
+        def fake_create(**kw):
+            counter["n"] += 1
+            return {"id": f"ses_p17_w_{counter['n']}"}
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
+        monkeypatch.setattr(
+            oc_client,
+            "oc_recent_messages",
+            lambda _sid, n=20, type=None: [
+                {"id": "msg_now", "time": {}},
+                {
+                    "id": "msg_prev",
+                    "time": {"completed": 1000},
+                    "model": {"providerID": "openai", "id": "gpt-6-sol"},
+                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                },
+            ],
+        )
+        monkeypatch.setattr(
+            oc_client,
+            "oc_models",
+            lambda: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
+        )
+        monkeypatch.setattr(oc_client, "oc_fork", lambda _sid, before=None: {"id": f"ses_p17_fork_{counter['n'] + 1}"})
+
+        # --- Case A: Seated Conductor holding program:[ap:P] -> auto-ring targets program:[ap:P], dedups with oc_ring, survives handover ---
+        c1_env = {"OPENCODE_SESSION_ID": "ses_cond_a1"}
+        res_a = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program=prog,
+            socket="[ap:P17A1]", body="Work A", m1_key="p17:caseA:1",
+            requested_model="openai/gpt-6-sol", no_wait=True, env=c1_env, catalog=_CATALOG,
+        )
+        assert res_a["ring_to"] == f"program:{prog}"
+        ring_a = room.message(res_a["ring_id"])["data"]
+        assert ring_a["to"] == f"program:{prog}"
+        assert ring_a["key"] == f"ring:program:{prog}:{res_a['message_id']}"
+        assert ring_a["wake"] == f"covered:{res_a['message_id']}"
+        # Manual oc_ring.ring_on deduplicates cleanly (created=False, exact same id).
+        dedup_a = oc_ring.ring_on(store, res_a["message_id"], env=c1_env)
+        assert dedup_a["created"] is False and dedup_a["id"] == res_a["ring_id"] and dedup_a["to"] == f"program:{prog}"
+
+        # Conductor self-fork (_run_opencode_self_fork) also targets program:[ap:P] and returns ring_to.
+        counter["n"] += 1
+        res_cf = oc_seat.start_conductor_self_fork(
+            note="fork A", before="msg_now", no_wait=True, environ=c1_env, store=store, room=room, config_path=cfg, catalog=_CATALOG,
+        )
+        assert res_cf["ring_to"] == f"program:{prog}"
+        ring_cf = room.message(res_cf["ring_id"])["data"]
+        assert ring_cf["to"] == f"program:{prog}"
+        assert ring_cf["key"] == f"ring:program:{prog}:{res_cf['message_id']}"
+        assert oc_ring.ring_on(store, res_cf["message_id"], env=c1_env)["created"] is False
+
+        # Handover from ses_cond_a1 -> ses_cond_a2: waiting ring stays addressed to program:[ap:P] (reaches successor)!
+        with store.write(seat_write_modules()) as tx:
+            state_sessions.seat(
+                tx, seat=f"program:{prog}", session="ses_cond_a2", expect_holder="ses_cond_a1",
+                first_input={"key": "p17:ho:cond", "kind": "steer", "sender": "ses_cond_a1", "body": "ho", "delivery": "steer"},
+                caller="ses_cond_a1", env=c1_env, now=200.0,
+            )
+        assert room.message(res_a["ring_id"])["data"]["to"] == f"program:{prog}"
+        assert oc_ring.ring_on(store, res_a["message_id"], env={"OPENCODE_SESSION_ID": "ses_cond_a2"})["created"] is False
+
+        # --- Case B: Seated Manager holding role:primary -> auto-rings role:primary & deduplicates ---
+        p1_env = {"OPENCODE_SESSION_ID": "ses_prim_b1"}
+        res_b = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program=prog,
+            socket="[ap:P17B1]", body="Work B", m1_key="p17:caseB:1",
+            requested_model="openai/gpt-6-sol", no_wait=True, env=p1_env, catalog=_CATALOG,
+        )
+        assert res_b["ring_to"] == "role:primary"
+        assert room.message(res_b["ring_id"])["data"]["to"] == "role:primary"
+        assert oc_ring.ring_on(store, res_b["message_id"], env=p1_env)["created"] is False
+
+        # --- Case C: Superseded primary (seat='role:primary', holds_seat=0) routes self-fork ring to raw caller_id ---
+        counter["n"] += 1
+        sup_env = {"OPENCODE_SESSION_ID": "ses_prim_sup"}
+        res_c = oc_seat.start_manager_fork(
+            title="superseded fork", before="msg_now", no_wait=True, environ=sup_env, store=store, room=room, config_path=cfg, catalog=_CATALOG,
+        )
+        assert res_c["ring_to"] == "ses_prim_sup"
+        assert room.message(res_c["ring_id"])["data"]["to"] == "ses_prim_sup"
+
+        # --- Case D: Unseated desk-run (holds_seat=0) + dedupe + seat_addr!=None return clean ring_to (no UnboundLocalError) ---
+        dr_env = {"OPENCODE_SESSION_ID": "ses_dr_d1"}
+        res_d = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program=prog,
+            socket="[ap:P17D1]", body="Work D", m1_key="p17:caseD:1",
+            requested_model="openai/gpt-6-sol", no_wait=True, env=dr_env, catalog=_CATALOG,
+        )
+        assert res_d["ring_to"] == "ses_dr_d1"
+        assert room.message(res_d["ring_id"])["data"]["to"] == "ses_dr_d1"
+
+        res_d_dup = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program=prog,
+            socket="[ap:P17D1]", body="Work D", m1_key="p17:caseD:1",
+            requested_model="openai/gpt-6-sol", no_wait=True, env=dr_env, catalog=_CATALOG,
+        )
+        assert res_d_dup["deduped"] is True and res_d_dup["ring_id"] is None and res_d_dup["ring_to"] is None
+
+        res_stand = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="inbox", program=None,
+            socket=None, body="Inbox boot", m1_key="p17:caseD:stand",
+            standing_role="inbox", requested_model="openai/gpt-6-sol",
+            no_wait=True, env=p1_env, catalog=_CATALOG,
+        )
+        assert res_stand["ring_id"] is None and res_stand["ring_to"] is None
+
+        # --- Case E: Explicit ring_to="role:desk" preserved verbatim ---
+        res_e = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker", program=prog,
+            socket="[ap:P17E1]", body="Work E", m1_key="p17:caseE:1",
+            requested_model="openai/gpt-6-sol", ring_to="role:desk",
+            no_wait=True, env=p1_env, catalog=_CATALOG,
+        )
+        assert res_e["ring_to"] == "role:desk"
+        assert room.message(res_e["ring_id"])["data"]["to"] == "role:desk"
+
+        # --- Case F: Mechanical single-owner check ---
+        seat_src = inspect.getsource(oc_seat)
+        assert "_waiter_for_ring" not in seat_src
+        sf_src = inspect.getsource(oc_seat._start_self_fork)
+        assert '== "role:primary"' not in sf_src
+        ring_waiter_src = inspect.getsource(oc_ring._waiter_for)
+        assert "waiter_address_for" in ring_waiter_src
+    finally:
+        store.close()

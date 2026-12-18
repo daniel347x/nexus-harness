@@ -319,9 +319,30 @@ def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, m
                 "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
                 (S,),
             )
-        CardsStore(store_b).upsert_card(P, card_ap="[ap:CARDB1]", purpose_text="Default store B purpose")
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_html_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+            )
+        CardsStore(store_b).upsert_card(
+            P,
+            caller="ses_html_prim",
+            env={"OPENCODE_SESSION_ID": "ses_html_prim"},
+            card_ap="[ap:CARDB1]",
+            purpose_text="Default store B purpose",
+        )
 
-    CardsStore(store_a).upsert_card(P, card_ap="[ap:CARDA1]", purpose_text="Explicit store A purpose")
+    with store_a.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_html_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+        )
+    CardsStore(store_a).upsert_card(
+        P,
+        caller="ses_html_prim",
+        env={"OPENCODE_SESSION_ID": "ses_html_prim"},
+        card_ap="[ap:CARDA1]",
+        purpose_text="Explicit store A purpose",
+    )
 
     # 1. open_report with home program=P and default cards_sync=None refreshes only store A's card page.
     out_open = asyncio.run(

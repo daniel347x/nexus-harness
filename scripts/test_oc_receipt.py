@@ -13,10 +13,10 @@ import pytest
 import oc_receipt
 
 
-def test_default_receipt_has_exact_15_fields_and_compact_single_line():
+def test_default_receipt_has_exact_18_fields_and_compact_single_line():
     rec = oc_receipt.build_receipt("ok")
     assert tuple(rec.keys()) == oc_receipt.FIELDS
-    assert len(rec) == 15
+    assert len(rec) == 18
     assert rec == {
         "receipt": 1,
         "outcome": "ok",
@@ -33,13 +33,17 @@ def test_default_receipt_has_exact_15_fields_and_compact_single_line():
         "tools": None,
         "checks_failed": None,
         "error": None,
+        "message_id": None,
+        "ring_id": None,
+        "ring_to": None,
     }
     line = oc_receipt.format_receipt(rec)
     assert "\n" not in line
     assert line == (
         '{"receipt":1,"outcome":"ok","session":null,"socket":null,"agent":null,'
         '"root":null,"row":null,"allocation":null,"ignited":null,"bound":null,'
-        '"predecessor":null,"report":null,"tools":null,"checks_failed":null,"error":null}'
+        '"predecessor":null,"report":null,"tools":null,"checks_failed":null,"error":null,'
+        '"message_id":null,"ring_id":null,"ring_to":null}'
     )
 
 
@@ -92,35 +96,35 @@ def test_valid_receipt_table(label, kwargs):
     '{"receipt": 2, "outcome": "ok"}\n',
     '{"receipt": true, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": null, "error": null}\n',
+    '"checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": "001", '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": null, "error": null}\n',
+    '"checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": true, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": null, "error": null}\n',
+    '"checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": "yes", "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": null, "error": null}\n',
+    '"checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": {"row": "1", "session": "s"}, "report": null, '
-    '"tools": null, "checks_failed": null, "error": null}\n',
+    '"tools": null, "checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": {"id": "[ap:A]"}, '
-    '"tools": null, "checks_failed": null, "error": null}\n',
+    '"tools": null, "checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, '
-    '"tools": [{"name": "shell"}], "checks_failed": null, "error": null}\n',
+    '"tools": [{"name": "shell"}], "checks_failed": null, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": true, "error": null}\n',
+    '"checks_failed": true, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": -1, "error": null}\n',
+    '"checks_failed": -1, "error": null, "message_id": null, "ring_id": null, "ring_to": null}\n',
     '{"receipt": 1, "outcome": "ok", "session": null, "socket": null, "agent": null, "root": null, "row": null, '
     '"allocation": null, "ignited": null, "bound": null, "predecessor": null, "report": null, "tools": null, '
-    '"checks_failed": null, "error": {"code": "", "message": "x"}}\n',
+    '"checks_failed": null, "error": {"code": "", "message": "x"}, "message_id": null, "ring_id": null, "ring_to": null}\n',
     # Valid receipt buried before a trailing non-receipt line is NOT read as the last nonempty line.
     oc_receipt.format_receipt(oc_receipt.build_receipt("ok")) + "\ntrailing non-json line\n",
 ])
@@ -196,3 +200,77 @@ def test_cli_emit_and_peek_tools():
         input="▶ title\n", capture_output=True, text=True, check=True,
     )
     assert json.loads(unobserved.stdout) == {"observed": False, "active": False, "display": ""}
+
+
+def test_oc_receipt_typed_message_id_ring_id_ring_to_roundtrip_and_strict_validation(tmp_path):
+    """Test #16 ([ap:5PS34L] Piece 5): 18-field Contract C receipt roundtrip + strict validation."""
+    rec = oc_receipt.build_receipt(
+        "ok",
+        session="ses_veto1",
+        socket="[ap:SOCK01]",
+        agent="quick-neon-xhigh",
+        root="[ap:X36V6H]",
+        allocation="created",
+        ignited=True,
+        message_id=15606,
+        ring_id=15607,
+        ring_to="program:[ap:X36V6H]",
+    )
+    assert len(rec) == 18
+    assert rec["message_id"] == 15606
+    assert rec["ring_id"] == 15607
+    assert rec["ring_to"] == "program:[ap:X36V6H]"
+
+    # v1 stdout roundtrip
+    wire = oc_receipt.format_receipt(rec)
+    assert oc_receipt.read_receipt(wire) == rec
+
+    # v2 file roundtrip
+    dest = tmp_path / "rec.json"
+    oc_receipt.write_receipt_file(dest, rec)
+    loaded = oc_receipt.read_receipt_file(dest)
+    assert loaded == {**rec, "schema_version": oc_receipt.SCHEMA_VERSION_V2}
+
+    # CLI emit roundtrip with --message-id, --ring-id, --ring-to
+    script = Path(oc_receipt.__file__)
+    emitted = subprocess.run(
+        [
+            sys.executable, str(script), "emit",
+            "--outcome", "ok",
+            "--session", "ses_veto1",
+            "--message-id", "15606",
+            "--ring-id", "15607",
+            "--ring-to", "program:[ap:X36V6H]",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    cli_rec = oc_receipt.read_receipt(emitted.stdout)
+    assert cli_rec is not None
+    assert (cli_rec["message_id"], cli_rec["ring_id"], cli_rec["ring_to"]) == (15606, 15607, "program:[ap:X36V6H]")
+
+    # Defaults stay None
+    default_rec = oc_receipt.build_receipt("ok")
+    assert default_rec["message_id"] is None and default_rec["ring_id"] is None and default_rec["ring_to"] is None
+
+    # Strict producer & decoder rejection of invalid types/values
+    for bad_mid in (True, False, 0, -1, "15606"):
+        with pytest.raises(ValueError):
+            oc_receipt.build_receipt("ok", message_id=bad_mid)  # type: ignore[arg-type]
+        raw = json.dumps({**default_rec, "message_id": bad_mid}, separators=(",", ":"))
+        assert oc_receipt.read_receipt(raw) is None
+        bad_file = tmp_path / f"bad_mid_{type(bad_mid).__name__}_{bad_mid}.json"
+        bad_file.write_text(json.dumps({**default_rec, "message_id": bad_mid, "schema_version": 2}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            oc_receipt.read_receipt_file(bad_file)
+
+    for bad_rid in (True, False, 0, -1, "15607"):
+        with pytest.raises(ValueError):
+            oc_receipt.build_receipt("ok", ring_id=bad_rid)  # type: ignore[arg-type]
+        raw = json.dumps({**default_rec, "ring_id": bad_rid}, separators=(",", ":"))
+        assert oc_receipt.read_receipt(raw) is None
+
+    for bad_rto in ("", "   ", 123, True):
+        with pytest.raises(ValueError):
+            oc_receipt.build_receipt("ok", ring_to=bad_rto)  # type: ignore[arg-type]
+        raw = json.dumps({**default_rec, "ring_to": bad_rto}, separators=(",", ":"))
+        assert oc_receipt.read_receipt(raw) is None

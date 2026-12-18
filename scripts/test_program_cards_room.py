@@ -104,8 +104,19 @@ def test_no_inferred_state_or_made_up_owed(world):
     assert len(CardsStore.needs_you_owed(world, P)) == 101
 
 
+def _seed_card(store: Store, program: str, **fields):
+    prim = "ses_cards_seed_prim"
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT OR IGNORE INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+            "VALUES (?, 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)",
+            (prim,),
+        )
+    return CardsStore(store).upsert_card(program, caller=prim, env={"OPENCODE_SESSION_ID": prim}, **fields)
+
+
 def test_report_items_from_room_reports_with_also(world):
-    CardsStore(world).upsert_card(P, purpose_text="Purpose", purpose_at=NOW, purpose_by=S, purpose_rev=1)
+    _seed_card(world, P, purpose_text="Purpose", purpose_at=NOW, purpose_by=S, purpose_rev=1)
     with world.write("prog") as tx:
         tx.execute("INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, created_at, version) "
                    "VALUES ('[ap:REPT01]', 'Secondary report', '[ap:OTHER1]', 'stop', 'writing', ?, 1)", (NOW,))
@@ -126,7 +137,7 @@ def test_report_items_from_room_reports_with_also(world):
 
 
 def test_sync_needs_no_seat_and_writes_only_the_page(world):
-    CardsStore(world).upsert_card(P, card_ap=C, purpose_text="Kept purpose")
+    _seed_card(world, P, card_ap=C, purpose_text="Kept purpose")
     before = dict(world.read("SELECT * FROM prog_cards WHERE program = ?", (P,))[0])
     wf = PageWriter()
     cards = pc.ProgramCards(store=world, clock=lambda: NOW)
@@ -148,7 +159,7 @@ def test_sync_needs_no_seat_and_writes_only_the_page(world):
 
 
 def test_mirror_written_to_recorded_page_one_way(world):
-    CardsStore(world).upsert_card(P, card_ap=C, progress_text="Room progress", progress_at=NOW, progress_by=S)
+    _seed_card(world, P, card_ap=C, progress_text="Room progress", progress_at=NOW, progress_by=S)
     wf = PageWriter()
     asyncio.run(pc.ProgramCards(store=world).sync(wf, P, caller=S))
     assert wf.calls[0][2]["node_handle"] == C
@@ -201,7 +212,8 @@ def test_card_page_flag_records_a_named_page_before_sync(world):
 def test_orphan_card_load_all_and_hydration_over_real_room(world):
     """Historical card with no programs row loads via shared loader with full Owed, 10+earlier reports and briefs."""
     orphan = "[ap:ORPH01]"
-    CardsStore(world).upsert_card(
+    _seed_card(
+        world,
         P,
         purpose_text="Current program purpose.",
         purpose_at=NOW - 100,
@@ -209,7 +221,8 @@ def test_orphan_card_load_all_and_hydration_over_real_room(world):
         purpose_rev=1,
         purpose_why="initial",
     )
-    CardsStore(world).upsert_card(
+    _seed_card(
+        world,
         orphan,
         purpose_text="Historical card purpose.",
         purpose_at=NOW - 500,
@@ -294,7 +307,7 @@ def test_orphan_card_load_all_and_hydration_over_real_room(world):
 def test_three_way_distinction_real_floor_errors_malformed_envelopes_and_mirror_refusal(world):
     """Absence, real reader-floor errors, malformed envelopes, and _mirror missing-both refusal stay strictly distinct."""
     orphan = "[ap:ORPH02]"
-    CardsStore(world).upsert_card(orphan, purpose_text="Retained prose.")
+    _seed_card(world, orphan, purpose_text="Retained prose.")
     cards = pc.ProgramCards(store=world, clock=lambda: NOW)
 
     # 1. Preserved _mirror refusal when neither card nor programs row exists.
