@@ -14,6 +14,7 @@ from .store import (
     Desk,
     DeskError,
     canonical_l5_payload_sha256,
+    hydrate_rulings,
     ruling_to_dict,
     seq_chain_hash,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "build_f6_fillers",
     "canonical_l5_payload_sha256",
     "ensure",
+    "hydrate_rulings",
     "ruling_to_dict",
     "seq_chain_hash",
     "x8_start_run",

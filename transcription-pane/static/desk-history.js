@@ -77,6 +77,24 @@ const opcDeskHistory = (() => {
       ? {mark: 'ℹ️', kind: 'info', title: 'Reached the Manager: information, no decision needed'}
       : {mark: '☑️', kind: 'decided', title: 'Decided by the Desk; not sent to the Manager'};
   }
+  function sentText(r, now) {
+    const sent = r?.sent && typeof r.sent === 'object' ? r.sent : {};
+    if (sent.state === 'none' || !sent.state) {
+      if (r?.outcome === 'to-dan') return 'not sent: a card for Dan';
+      if (r?.deliver === 'recorded') {
+        return r.found_answer_id != null
+          ? 'recorded (existing answer M-' + r.found_answer_id + ')'
+          : 'recorded (no message sent)';
+      }
+      return 'not sent';
+    }
+    const out = millis(sent.at);
+    const stateLabel = sent.state === 'returned' && sent.returned_why
+      ? sent.state + ' (' + sent.returned_why + ')'
+      : String(sent.state);
+    const midPart = sent.message_id != null ? ' M-' + sent.message_id : '';
+    return 'sent ' + (out ? clockText(out, now) + ' ' : '') + '(' + stateLabel + ')' + midPart + (sent.to ? ' → ' + sent.to : '');
+  }
 
   // ---- the evidence, from the record alone: rests_on (what the script computed) and the grill notes (what the Desk
   // wrote, each quoted one with its level). Nothing is guessed: no level where the record names none.
@@ -397,12 +415,11 @@ const opcDeskHistory = (() => {
       return line;
     }
     function times(r) {
-      const sent = r.sent && typeof r.sent === 'object' ? r.sent : {}, bits = [];
-      const asked = millis(r.item?.asked_at), ruled = written(r), out = millis(sent.at);
-      if (asked) bits.push('asked ' + clockText(asked, model.now()));
-      if (ruled) bits.push('ruled ' + clockText(ruled, model.now()));
-      if (sent.state === 'none' || !sent.state) bits.push(r.outcome === 'to-dan' ? 'not sent: a card for Dan' : 'not sent');
-      else bits.push('sent ' + (out ? clockText(out, model.now()) + ' ' : '') + '(' + sent.state + ')' + (sent.to ? ' → ' + sent.to : ''));
+      const bits = [], now = model.now();
+      const asked = millis(r.item?.asked_at), ruled = written(r);
+      if (asked) bits.push('asked ' + clockText(asked, now));
+      if (ruled) bits.push('ruled ' + clockText(ruled, now));
+      bits.push(sentText(r, now));
       return el('div', 'desk-times', bits.join(' · '));
     }
     function fate(r) {
@@ -683,6 +700,6 @@ const opcDeskHistory = (() => {
     return Object.freeze({show, hide, reveal, refresh: () => model.load({refresh: true}), model, element: root, isShown: () => ui.shown});
   }
 
-  return Object.freeze({mount, createModel, levelSummary, evidence, reachedManager, cardNature, matches, ago, clockText, rulingId, fetchTransport, explainTransport, explainReason, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
+  return Object.freeze({mount, createModel, levelSummary, evidence, reachedManager, cardNature, sentText, matches, ago, clockText, rulingId, fetchTransport, explainTransport, explainReason, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
 })();
 globalThis.opcDeskHistory = opcDeskHistory;

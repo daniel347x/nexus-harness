@@ -495,7 +495,7 @@ def _note_lines(row, number) -> list[str]:
 #   id=opc-memory@render_ruling_record,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=ONE stamped text renderer for pass-ups and run notices: stable identity headers with the optional information Attention line immediately after State then the whole ruling and evidence record; with room cut only at a named line and never silently.,
+#   comment=ONE stamped text renderer for pass-ups, run notices, and desk explain: stable identity headers with optional Attention line, honest Sent line (real state, M-id, returned_why, not known, recorded disposition, preserving to-dan and legacy pre-C7 format), and the whole ruling and evidence record; cuts only at a named line when room is bounded.,
 # ]
 def render_ruling_record(ruling, *, room=None):
     """The shared ruling text for a pass-up and for every ruling in the run's notice: the whole record in its own
@@ -527,11 +527,31 @@ def render_ruling_record(ruling, *, room=None):
         asked.append("item " + str(item["ref"]))
     lines.append(" · ".join(asked))
     if sent.get("state") in (None, "none"):
-        lines.append("Sent: " + ("not sent, a card for Dan" if outcome == "to-dan" else "not sent"))
+        if outcome == "to-dan":
+            lines.append("Sent: not sent, a card for Dan")
+        elif ruling.get("deliver") == "recorded":
+            if ruling.get("found_answer_id") is not None:
+                lines.append(
+                    f"Sent: recorded (existing answer M-{ruling['found_answer_id']}; no Desk message sent)"
+                )
+            else:
+                lines.append("Sent: recorded (no message sent)")
+        else:
+            lines.append("Sent: not sent")
     else:
         at = _when(sent.get("at"))
-        lines.append("Sent: " + (at + " " if at else "") + f"({sent['state']})"
-                     + (" → " + str(sent["to"]) if sent.get("to") else ""))
+        state_label = (
+            f"{sent['state']} ({sent['returned_why']})"
+            if sent.get("state") == "returned" and sent.get("returned_why")
+            else str(sent["state"])
+        )
+        mid_part = f" M-{sent['message_id']}" if sent.get("message_id") is not None else ""
+        lines.append(
+            "Sent: "
+            + (at + " " if at else "")
+            + f"({state_label}){mid_part}"
+            + (" → " + str(sent["to"]) if sent.get("to") else "")
+        )
     lines.append("Question: " + (str(ruling["question"]).strip() if ruling.get("question") else "not stated"))
     lines.append("Ruling:\n" + (str(ruling["ruling"]).strip() if ruling.get("ruling") else "(no ruling text)"))
     lines.append("Recommended: " + (str(ruling["recommend"]).strip() if ruling.get("recommend") else "none given"))

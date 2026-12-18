@@ -258,3 +258,106 @@ def test_manager_collection_guide_does_not_teach_removed_host_flags_or_predicate
                     "channels.tail_tick", "F2 purge is not an idle-process collector",
                     "does not replace native processes", "no three-hour collection certificate"):
         assert current in " ".join(text.split())
+
+
+def _boom_readme() -> str:
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    return " ".join(text.split("### 💥 Boom in View:", 1)[1].split("\n### ", 1)[0].split())
+
+
+def test_boom_readme_separates_room_reads_from_the_only_list_child():
+    text = _boom_readme()
+    for obsolete in ("on a worker thread", "Identical requests in flight share one child",
+                     "kept 10 minutes", "through `--answer RUN --json`",
+                     "through `--wait-on`"):
+        assert obsolete not in text
+    for current in ("Room.boom", "Room.boom_run", "Room.boom_answer",
+                    "oc_view_cache.Cache.questions", "only CLI child",
+                    "cacheHit: false", "Boom.touch", "no bridge worker thread"):
+        assert current in text
+
+
+def test_boom_readme_does_not_certify_static_cast_as_program_admission():
+    text = _boom_readme()
+    for obsolete in ("restricted/company-facing program (rule:no_chinese) is offered no",
+                     "defaults and environment overrides decide",
+                     "one program's permitted agents"):
+        assert obsolete not in text
+    for current in ("companyFacing", "nonChinese", "null",
+                    "not a program-filtered permitted cast", "choose_boom_seat",
+                    "no environment override", "Program exclusions"):
+        assert current in text
+
+
+def test_boom_readme_preserves_the_actual_enqueue_integration_gap():
+    text = _boom_readme()
+    for current in ("account_key", "is_standing", "config_model", "config_effort",
+                    "config_policy", "TypeError", "nested `run`",
+                    "not evidence that a question or rebuild was queued"):
+        assert current in text
+    assert "boom_enqueue_unavailable" in text
+    assert "no substitute CLI launch" in text
+
+
+def test_boom_readme_preserves_browser_progress_gap_and_question_answer_shape():
+    text = _boom_readme()
+    for current in ("`running` or `done`", "`queued`", "`launching`",
+                    "record.answer", "verified non-standing question read supplies",
+                    "top-level", "integration gaps",
+                    "start.sh restart FIRST", "actual resident ancestry"):
+        assert current in text
+
+
+def _account_readme() -> str:
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    return " ".join(text.split("### Claude accounts:", 1)[1].split("\n## Teams ", 1)[0].split())
+
+
+def test_account_readme_uses_recorded_warning_thresholds_not_fixed_token_dates():
+    text = _account_readme()
+    for obsolete in ("three days before", "unchanged earliest cutoff", "early cutoff and final date"):
+        assert obsolete not in text
+    for current in ("claude_login_warn_lead_s", "claude_signin_reminder_days",
+                    "not an annual-token expiry estimate", "fresh account-status read"):
+        assert current in text
+
+
+def test_account_readme_distinguishes_app_selector_act_and_room_counts_from_cli():
+    text = _account_readme()
+    for obsolete in ("actual process-account counts", "runs `oc.sh claude_accounts use LABEL --json` once",
+                     "restarts the host once genuine Claude work is quiet",
+                     "are listed durably and ended"):
+        assert obsolete not in text
+    for current in ("commit_selection", "expected_version", "Room.open_sessions",
+                    "not a host-process census", "no automatic fleet migration",
+                    "restart_operations"):
+        assert current in text
+
+
+def test_account_readme_usage_route_does_not_teach_removed_cache_or_renewal():
+    text = _account_readme()
+    for obsolete in ("within five minutes of expiry", "one bounded background cache",
+                     "A banked-only 429", "no poll — `refresh=1` included",
+                     "Claude Code `-p /context`"):
+        assert obsolete not in text
+    for current in ("refresh=1", "renew=1", "not forwarded",
+                    "claude_accounts", "chatgpt_accounts", "neon_accounts",
+                    "providers", "banked-reset", "browser integration remains unresolved"):
+        assert current in text
+
+
+def test_account_readme_neon_does_not_invent_manual_or_hourly_reading_routes():
+    text = _account_readme()
+    for obsolete in ("--mode record", "next hourly native read", "One shared batch serves every view"):
+        assert obsolete not in text
+    for current in ("live signed-in login", "not_known", "no pooled estimate",
+                    "no manual attribution writer", "providers.neon"):
+        assert current in text
+
+
+def test_manager_guide_distinguishes_cli_status_from_app_running_account_projection():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    assert "Status retains `active` as an alias" not in text
+    for current in ("`selection` and `default_for_new_work`", "`signin` and `watch`",
+                    "App-only", "not a process census"):
+        assert current in " ".join(text.split())

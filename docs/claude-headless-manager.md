@@ -264,9 +264,10 @@ bash scripts/oc.sh claude_accounts use work --json
 This calls host `use_account`: no restart, fleet wait, end-turn, TaskStop, or wake notice (note:
 `account-switch [ap:UC8EUD]` running-line seam pending final changed-dependency check). Desktop and
 phone Context offer **Use LABEL for new work**, mark **default for new work**, and show **still
-running on …** separately; each session shows its actual login. Status retains `active` as an alias
-and adds `default_for_new_work`, `running_accounts` and `running_accounts_available`; unavailable
-inventory is not an empty fleet. Selection requires no quota check or confirmation; quota informs
+running on …** separately. CLI status returns `selection` and `default_for_new_work`, enrollment/watch
+metadata and each enrolled account's `signin` and `watch` rows. The App-only `running_accounts`,
+`running_accounts_available` and unrecorded count group Room's open sessions by recorded login;
+they are not a process census and do not certify fleet migration. Selection requires no quota check or confirmation; quota informs
 judgment, not permission to select. (The App's account-switch cancel endpoint was cut by Dan
 `[ap:CDRNX9]`; only the switch itself stays.)
 

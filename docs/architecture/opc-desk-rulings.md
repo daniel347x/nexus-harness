@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-desk-rulings`.
 **Related diagrams:** [Desk intake and run flow](opc-desk.md) (`opc-desk-delivery`, `opc-memory`), [memory stores](opc-memory.md) (`opc-memory`), [nexus-data export](opc-export.md) (`opc-export`), [addressing and identity](opc-addressing.md) (`opc-addressing`).
-**Status:** Updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Pieces 2–6): adds indexed `Room.desk_open_run_for_session` over existing `UNIQUE desk_runs_open_session`, feeding ONE core `sessions.active_desk_run` predicate for delegated open non-legacy `desk-run` authority across program resume (`sessions.seat` / `oc_launch`), optimizer (`_require_holder` / `record_pass_event` / `resume_seat`), narrow `CardsStore` `manager`/`desk`-owned Owed closure (Option 2.1a), and routine Allocator directives (`Allocator.commit_directive_and_notify`, Option 5A), while `desk` v4 tables, standing `role:*` seats, and non-directive Allocator acts remain unchanged.
+**Status:** Updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Pieces 2–6) and Mail Range 4A (`[ap:TDTYRZ]` rev 4 Range 4A): adds indexed `Room.desk_open_run_for_session` over existing `UNIQUE desk_runs_open_session` feeding ONE core `sessions.active_desk_run` predicate for delegated open non-legacy `desk-run` authority across program resume (`sessions.seat` / `oc_launch`), optimizer (`_require_holder` / `record_pass_event` / `resume_seat`), narrow `CardsStore` `manager`/`desk`-owned Owed closure (Option 2.1a), and routine Allocator directives (`Allocator.commit_directive_and_notify`, Option 5A), AND converges Desk/Room ruling projection on ONE owner-backed `engine.desk.store.hydrate_rulings` + `ruling_to_dict` (`scripts/engine/desk/{schema,store,fillers,__init__}.py` v4 floors 4/4, `scripts/engine/room.py`, `scripts/memory/desk_records.py`, `transcription-pane/static/desk-history.js`) with honest CLI/memory/App presentation, while `desk` v4 tables, standing `role:*` seats, non-directive Allocator acts, `9h` Manager App Desk UI, and `[ap:95BZJ7]` removals remain unchanged.
 
 Every Desk ruling and its delivering message commit together in **one** `Store.write(("desk", "state"))` transaction under the calling session's `I-3` identity. `desk` schema step 4 drops legacy delivery, proxy, and import-error tables and introduces `desk_relays` with exactly six closed `transfer_kind` values. There is no post-commit sweep, no Docket table, no legacy proxy table, no stateful explanation-claim lifecycle, and no multi-hop answer-revision chain.
 
@@ -31,9 +31,10 @@ flowchart TB
         T_MSG[("state.messages<br/>answer · desk:ruling · desk-escalate · desk-cards · desk:fate (supersedes)")]
     end
 
-    subgraph READ["One Read Path · Room (I-4) & Kept Desk Readers"]
+    subgraph READ["One Read & Hydration Path · Room (I-4), Kept Desk Readers & Single hydrate_rulings Owner"]
+        R_HYD["ONE engine.desk.store.hydrate_rulings(reader, rows) + ruling_to_dict<br/>shared 1-line delegate for Room._hydrate_desk_rulings AND Desk._hydrate<br/>batched PK messages read for non-null answer_message_id/ruling_message_id<br/>zero messages query on NULL IDs · honest state='not known' on missing rows · SQL errors fail closed"]
         R_ROOM["Room.rulings · Room.desk_ruling · Room.desk_run · Room.desk_open_runs · Room.desk_open_run_for_session<br/>Room.desk_run_items · Room.desk_open_item_for_root · Room.desk_items_for_source<br/>Room.desk_explanations_active (report_ap IS NULL) · Room.desk_relay_for_root<br/>Room.desk_relays_for_message · Room.desk_seq_witness · Room.desk_settled_since<br/>Room.desk_history · Room.desk_changes_since · Room.desk_modes<br/>Room.active_answer_for · Room.answers_for"]
-        R_CONS["Consumers:<br/>oc.sh desk status | history | cards | settled | conversation | explain<br/>Core sessions.active_desk_run (program resume · optimizer · CardsStore Option 2.1a Owed close · Allocator directives Option 5A)<br/>Unit 9 memory Level-5 ingest · Manager App Desk views (9h landed)"]
+        R_CONS["Consumers:<br/>oc.sh desk status | history | cards | settled | conversation | explain (desk_records.render_ruling_record)<br/>Core sessions.active_desk_run (program resume · optimizer · CardsStore Option 2.1a Owed close · Allocator directives Option 5A)<br/>Unit 9 memory Level-5 ingest · Manager App Desk History (desk_history.py + desk-history.js)"]
     end
 
     A_RUN --> T_RUN
@@ -45,7 +46,9 @@ flowchart TB
     INS --> T_RUL
     INS --> T_CUST
     INS --> T_MSG
-    T_RUL --> R_ROOM
+    T_RUL --> R_HYD
+    T_MSG --> R_HYD
+    R_HYD --> R_ROOM
     T_RUN --> R_ROOM
     T_CUST --> R_ROOM
     T_MSG --> R_ROOM
@@ -56,4 +59,5 @@ flowchart TB
 
 - **Simple report-page rule (`[ap:95BZJ7]`):** `desk_rulings` carries one `report_ap` column (`NULL` until written) plus read-only `pre_c7_report` JSON for `legacy_imported = 1` rows. `Room.desk_explanations_active` pages `desk_rulings WHERE report_ap IS NULL` over `desk_rulings_explain_owed`.
 - **Single writer (`Desk.record_report_ap`):** validates a canonical `[ap:CORE]` handle, sets `report_ap` once (idempotent on exact repeat; refuses `report_ap_already_set` on conflict), advances `ruling_seq`, and never touches `pre_c7_report`.
-- **Zero removed machinery:** legacy Docket, Desk sweep, Desk delivery and proxy tables, `mirror_mail`, prose asker/recipient parsers, detached Level-5 ingest, stateful explanation claim/takeover columns, retry rings, and multi-hop answer-revision chains are all deleted.
+- **Single owner-backed ruling hydration (`engine.desk.store.hydrate_rulings` + `ruling_to_dict`, `[ap:TDTYRZ]` rev 4 Range 4A):** Both `Desk._hydrate` and `Room._hydrate_desk_rulings` are one-line delegates to `hydrate_rulings(reader, rows)` (exported from `engine.desk`), giving byte-identical ruling dicts across all five Room ruling verbs (`rulings`, `desk_ruling`, `desk_settled_since`, `desk_history`, `desk_changes_since`) and kept Desk readers. Each 200-row chunk fetches child tables and executes at most one bounded PK query on `messages` when any row carries a non-null `answer_message_id` or `ruling_message_id` (`found_answer_id` is never coerced into `sent`, `NULL` IDs run zero `messages` queries, missing linked rows project honest `state='not known'`, real SQL errors propagate and fail closed as `unknown_coverage` in `Room`, `sent.at` is derived strictly from non-null `passed_at`, and `sent.returned_why` appears only when set). `scripts/memory/desk_records.py::render_ruling_record` and `transcription-pane/static/desk-history.js::sentText`/`times` render real `state`, `M-<message_id>`, `returned_why`, `(not known)`, and `deliver='recorded'` disposition while preserving `to-dan` and legacy pre-C7 wording.
+- **Zero removed machinery:** legacy Docket, Desk sweep, Desk delivery and proxy tables, `mirror_mail`, prose asker/recipient parsers, detached Level-5 ingest, stateful explanation claim/takeover columns, retry rings, multi-hop answer-revision chains, and duplicated Desk/Room ruling hydrators are all deleted.

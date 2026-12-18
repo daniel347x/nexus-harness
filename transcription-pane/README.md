@@ -2663,16 +2663,16 @@ menus in the visible document while their source frame has no size.
 
 ### Claude accounts: new-work default and separate full restart
 
-**Renew a Claude sign-in.** An amber warning flashes in the desktop title bar and phone header from
-three days before the named login's unchanged earliest cutoff, even with Usage closed or Chat showing.
-The warning shows the early cutoff and final date in UTC and links the
-[renewal steps](https://workflowy.com/#/a1b2c3d4e5f6).
+**Renew a Claude sign-in.** The desktop title bar and phone header show the current account-status warning,
+even with Usage closed or Chat showing. The recorded login health and configured warning thresholds determine
+it, not an annual-token expiry estimate or a fixed three-day rule. The box links the
+[renewal steps](https://workflowy.com/#/a1b2c3d4e5f6) and states the recorded check, expiry or sign-in age it uses.
 Tap **Renew ‹label›**. The form and **Open authorization for** link show that label's email when
 available, so you can open the link in the intended Claude account before pasting the code into
 the private field. The same flow signs an already signed-out account back in; no account switch
 is needed first. Closing the form, an unknown reading or a successful reply on its own
-does not clear the warning: a fresh, verified date for that login must move outside the warning
-window. With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
+does not clear the warning: a fresh account-status read recomputes it from the owner's facts.
+With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
 default and running sessions are unaffected.
 
 Annual Claude token enrollment is retired (`[ap:Q4HQ4X]`); only monthly Claude Max sign-in renewal is
@@ -2725,28 +2725,32 @@ its own, and nothing is refused for it. Code: `static/native-warning.js`; checks
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
 (`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
 the server in memory. The browser does not store or redisplay the paste or receive the annual token.
-No host restart is required for this pane feature; after approval, activate with the usual quiet
-pane restart and page reload.
+No Claude host restart is required to load this pane feature. An App change requires
+`start.sh restart FIRST`, then desktop and `/m` reloads and actual resident ancestry verification.
 
 **Use ‹label› for new work** changes only the default for new native generations, immediately,
 without waiting or restarting. Running processes keep their actual login. The account ring is labelled
-**default for new work**, and **Still running on …** reports the host's actual process-account counts.
+**default for new work**, and **Still running on …** groups `Room.open_sessions` by the login recorded at start.
+This is not a host-process census: null login rows are counted as unrecorded and make the projection incomplete.
 Session rows and phone Manager-chip hover show their recorded generation login, never the selector.
 Quota viewing is independent. A pending or historical full-restart receipt does not disable Use.
 `POST /api/claude/account-default` takes exactly `{schemaVersion:1,backend:"claude",account:"‹label›"}`;
-it runs `oc.sh claude_accounts use LABEL --json` once. Lost replies read status only, never resend.
-An older host requires activation; this action never falls back to restart.
+`AccountSwitch.use` calls the core `commit_selection` act with the selector's `expected_version`.
+It does not run a CLI child or restart the host. Read current status after an uncertain reply rather than
+inferring that the selection committed. The separate CLI selection uses the host's `use_account` seam.
 
 Dan's Claude Max accounts live in native login folders — the default `~/.claude` plus one
 `~/.claude-‹label›` per enrolled extra label; `scripts/oc.sh claude_accounts` owns the
-label → folder mapping and the selector (its `status --json` supplies the active label, the epoch and the
-public identity). The app offers every label that status reports and one durable operation:
+label → folder mapping. CLI `status --json` reports `selection`, `default_for_new_work`, enrollment/watch
+metadata and per-account `signin` and `watch` rows. The App has its own public projection of the selector,
+enrolled labels, login health and open-session counts; it is not a passthrough of that CLI payload.
 
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
   view that account's own weekly and Fable-weekly percentages
   used (a missing weekly window shows as unknown) and the countdown/time to each
-  reset, plus its banked reset count, next expiry and banked list's as-of time. Desktop and phone
-  show these for the viewed label, including either inactive account; viewing adds no provider poll.
+  reset when the response supplies them. Banked-reset counts, expiry lists and their as-of times remain
+  intended displays without a current reader on this route. The named request reads the selected label's
+  provider directly; viewing an inactive label does not change the new-work selector.
   The button, viewed heading and switch actions show that label's own email when available.
   The **green ring** stays on the default for new work. Viewing another account gives its
   button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
@@ -2757,21 +2761,18 @@ public identity). The app offers every label that status reports and one durable
 - **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
   (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
   separate action buttons. The same Usage group carries a read-only **Neon** block, painted from the same
-  already-fetched named-Claude quota response with no request of its own: each Neon account's room left with
-  its source and age — a native last reading, a dated hand reading, the pooled estimate (marked as not cash
-  and not one account's balance), historical, or unknown — plus its reset and the next hourly native read.
-  An operator-declared attribution is shown with its label and declaration time, marked as not native
-  identity verification, and the block shows the explicit operator steps (`agy acp --login` to sign in,
-  then `oc.sh subscriptions use neon:‹label› --mode record` to record that label). A historical or
-  passed-reset window keeps its last observed percentage and time, marked as such, never as current room.
-  Missing or old-server data stays visibly unknown.
+  response it has received. The current default CLI response supplies `neon_accounts` and `providers.neon`,
+  not an additive `neon.accounts` batch on every named-Claude response. The live signed-in login alone gets
+  a live quota read; other enrolled Neon logins report `not_known`, without an hourly cache, manual reading
+  or pooled estimate. Use the native sign-in flow when that login needs authentication; this route has
+  no manual attribution writer. The browser integration remains unresolved where it expects the old
+  shared batch, manual attribution, pooled or historical fields. Missing data is not another login's quota.
 - **Move everything now (restart) · ‹label›** is the separate full-restart action, including when that
   label is already the default but older processes still use another login. No
-  confirmation dialog. It restarts the host once genuine Claude work is quiet. Proven observation-only
-  timers, quota sleeps and session/socket doorbells are listed durably and ended rather than waiting
-  out their deadlines.
-  Unknown/mixed tasks, real commands/tests/exports/edits/Agent work and input/ownership ambiguity
-  remain holds; the waiting detail names the actual owner/task/reason.
+  confirmation dialog. The label is the button's wording, not proof that the fleet moved: the App calls
+  the synchronous account-restart owner and returns its recorded operation. There is no App-side quiet-work
+  classifier, task-ending watcher or durable hold queue. The warm host replacement adopts channel generations;
+  there is no automatic fleet migration or guaranteed notice/continuation of their work.
 - Running Claude sessions retain their recorded generation login until an explicit full restart. Historical
   restart receipts describe that operation only, never the current default or proof of fleet migration.
 
@@ -2792,42 +2793,21 @@ no login-folder path or secret ever reaches a browser. All Claude account write 
 `account-switch`, `account-renewal`) require a verified Dan door, and switch updates dispatch an
 `oc-account-switch` document event for pages that refresh their Claude rows.
 
-`GET /api/usage?account=‹label›[&refresh=1]` reads any enrolled label's own quota without selecting it
-or reading/renewing GPT credentials. Only the account panel's deliberate **Refresh** adds `&renew=1`:
-when the token is expired or within five minutes of expiry, `oc_usage.py` runs that account's native
-Claude Code `-p /context` with sanitized account-local auth, safe mode, no MCP/tools and no saved session.
-It uses Claude Code's own renewal lock/CAS, not our own credential writer or OAuth POST. This local command
-uses **zero model turns/quota** (verified on 2.1.300); missing/failed renewal says **LABEL needs login**, never
-opens a login or changes the default/running sessions. Opening, account taps, polling and `refresh=1` alone
-never start it. There is **one bounded background cache per Claude login**: the
-default `/api/usage` of the active label and that label's named view share it, so the active account's
-endpoint is read once, while GPT has its own independent cache (a Claude backoff never holds GPT back,
-and a GPT read never reads Claude). A primary quota 429 keeps the last good windows visible with their
-provider age, a quiet note and `retry_at`; no poll — `refresh=1` included — starts a read before that time.
-A banked-only 429 has its own shared retry time: the last banked list stays labelled historical while
-healthy quota can still refresh. The
-browser preloads every enrolled label without forcing, labels the age and rejects another account's
-response. Missing windows/reset times stay unknown; a passed reset does not show an old percentage as
-current. Phone banked Claude resets are explicitly labelled **active account**, independent of the
-quota view toggle.
+`GET /api/usage?account=‹label›` delegates to `oc.sh usage --json --account LABEL`, a direct named-Claude
+read with `chatgpt: null`. The production route forwards only `account`; browser `refresh=1` and `renew=1`
+are not forwarded and start no renewal. Without an account, the current CLI reads every enrolled Claude
+and ChatGPT account and active registered provider directly, returning `observed_at`, `claude_accounts`,
+`chatgpt`, `chatgpt_accounts`, `neon_accounts` and `providers`. It does not wrap that result in the old
+per-provider background-cache envelope. Read failures follow the CLI exit/route error path, not a
+guaranteed successful last-good response.
 
-Every `/api/usage` answer — a named label's view and the default view alike — also carries an additive
-`neon` block: `{accounts, generated_at, refreshing, error, next_read_at}`. Each account reading has its
-operator label/identity, an `active` that may reflect the operator's own declaration but never a native
-identity check (unknown stays `null`), binding, plan,
-`ok/status/stale/source/observed_at/age_seconds/error`, its normalized
-windows, and typed `provider_data` (`measurement` native | manual | pooled_estimate | unknown,
-`observation_state` current | historical | pooled | missing, `expired_windows`, `observed_windows` with
-the original normalized windows before passed resets are cleared, `manual_reading` with the
-original source clocks, `reset_sources`, `next_read_at`, and `attribution`
-`{kind: operator_declared | native_verified | unknown, label, declared_at, identity}`). One shared batch
-serves every view; `generated_at`
-dates that local batch and never a quota observation, and a readback re-projects each account's own clock
-so a cache refresh cannot make an old reading look current. A historical or passed-reset window keeps
-its last observed percentage with its own time, marked historical and current room unknown; it is never
-relabelled current or assumed refilled. `renew=1` never reaches Neon; a Neon failure
-is nested in `neon.error` and never fails Claude or GPT. Registry paths, transcripts, credentials and
-provider tokens are not browser fields.
+There is no App-side per-login quota cache, retry schedule, banked-reset reader, detached zero-turn renewal
+or shared hourly Neon batch on this route. Claude's bound profile/usage reader retains its separate 60 s
+memo per exact token; that does not supply those removed App mechanisms. The browser integration remains
+unresolved where it expects their old shapes or semantics. Banked-reset, historical/manual/pool displays,
+independent failure presentation and intended renewal controls remain requirements, not working features
+established by a response from this CLI. There is no pooled estimate or automatic refill inferred from missing data.
+Registry paths, transcripts, credentials and provider tokens are not browser fields.
 
 The usage endpoint delegates to `oc.sh usage --json`, optionally focused with `--account LABEL`.
 For Claude, `oc_usage.claude_usage` verifies the enrolled account's native authentication and reads
@@ -2840,9 +2820,9 @@ Renew an enrolled Claude login explicitly with `oc.sh claude_accounts login LABE
 reads do not renew it. Only `oc.sh usage --provider grok --renew` is a usage-command renewal act.
 Neither reading quota nor renewing a login changes the selected account for new work or the measured
 session context gauge.
-Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
-is needed for view/cancel controls alone. Observer retirement/recovery notices require a separately authorized
-guarded Claude-host restart to load the new host Python; these repository changes do not activate it themselves.
+Activation: App changes require `start.sh restart FIRST`, then desktop and `/m` reloads with actual resident
+ancestry verification. Host code has its own separately authorized activation. Guide publication alone changes
+neither resident component and does not establish any missing account, quota or migration feature.
 
 ## Teams message breaks (Ctrl+M)
 
@@ -4618,26 +4598,26 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   waiting on you from before the window (a tap selects one). A source that was not observed says so on a *⚠ Partial view*
   line, its counts carry *?* and a Conductor whose state was not observed says *state unknown*, never idle. A Manager job's
   card opens in place (its lead session, last active).
-- **One program:** a tap on a program's card shows a header (‹ back on a phone; from 760 px of the sheet's own width the
-  list and the program sit side by side), **📄 [ap:…]** (open it in View), **↻** (the two choices below), then the blocks,
-  each folding on its own line: **Standing account**
-  (*written ‹time› · N h ago*, from the summary cache or newly written, with model, effort and seconds; or *off*, *skipped*,
-  *unavailable: why*), **Card** (Owed, the Result with its state and *this Result is older than the resume* when it is, the
-  Purpose, each with its time and author), each **Conductor** (the previous folded, the current open: its newest messages
-  with their times, *cropped* where the CLI cut a message's middle, the latest tool call, later wake-ups counted), **Busy
-  sessions** (*… N more busy*) and **Records**. The snapshot's age and the summary's age are two separate lines.
-- **Refresh:** **↻ → Fetch the latest** picks up a newer account and question list without deliberately rebuilding the
-  account. **Run a new standing account** starts the CLI's `-v --refresh`; it runs in the background and is observed
-  while Boom stays open. The account on screen keeps its own written time and ticking age, never the snapshot's age.
-  A failed build is named even when an earlier account is still readable.
+- **One program:** a tap reads the program's current standing account through `Room.boom`, with the verified body,
+  publication time, recorded model, effort and seconds when present, the latest run and retry eligibility. The
+  bridge's program response supplies a title and `detail.summary`, not the CLI's full Card, Conductor, Busy sessions
+  and Records projection. The browser has renderers for those richer blocks; their presence in the interface does
+  not establish that this route supplies them. That full program projection remains an integration requirement.
+  The snapshot's age and the account's publication age are separate.
+- **Refresh:** **↻ → Fetch the latest** reads the account and question list without requesting a build.
+  **Run a new standing account** sends a `rebuild` request with its operation id; it does not launch the CLI's
+  `-v --refresh`. Build admission and browser observation have the integration gaps below, so a press is not evidence
+  that a new account was queued or published. A readable older account keeps its own publication time.
 - **Question booms:** the dropdown below the program's header offers **Standing account**, then every stored question
-  about this program, newest answered first, whoever asked it, with its date and first words. A choice reads the whole
-  stored answer through `--answer RUN --json`, not a new summary. **⋯ → Ask a new question** opens a separate instance of
+  about this program, newest answered first, whoever asked it, with its date and first words. A choice sends the
+  `answer` mode with the stored run id; the bridge reads `Room.boom_answer`, not a new summary or CLI child.
+  A non-standing question returns `record.answer`; a standing answer instead has top-level `text` and `body`.
+  The question browser accepts the former, not the latter. **⋯ → Ask a new question** opens a separate instance of
   the App's shared composer: Wispr Flow remains available, and **🎙**, pause and chunk/finish
   controls use the one page recorder on both devices, with an explicit final structure pass and no idle pass. Refine reads this program's standing account or card
   through the context service, best effort, never the selected Manager's history. Selection, After --- and Undo work
   as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
-  closes the window and queues a tool question on this program through the same page Send slot, bypassing the Manager;
+  closes the window and submits the intended tool question through the same page Send slot, bypassing the Manager;
   the Manager's draft and target stay untouched. Its program and cast are captured at the tap. Failed or uncertain
   answers retain words and id for explicit retry; a changed cast starts a new operation. Reopened later words are not
   cleared by an earlier acknowledgement, and retained operations remain selectable when more than one exists. No old
@@ -4645,20 +4625,19 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
   The window also offers, before Send, a **model and thinking level** for the boom's **answering agent** and its
    **question gatherer**: one select per role, options grouped by model with the agent name as each value. A new question
-   preselects **Default**, labelled with the default the CLI would resolve right now; reopening or reloading a retained
-   operation restores its captured agents without a picker gesture. The offered entries and the defaults come
-  from the server's read-only `cast` mode, built from the CLI's own registry and standing rulings: GPT-6.2 aliases
-  (Dan's ruling [ap:TP7NN2]) and retired agent files are neither offered nor accepted on any program, and a
-  restricted/company-facing program (rule:no_chinese) is offered no Chinese-provider model. Choosing nothing sends no cast flags, so
-  the CLI's own defaults and environment overrides decide, exactly as before; a forbidden or retired environment
-  default is refused with its explanation before any child starts, and an explicit permitted choice still works. A
-  choice is never silently dropped or swapped. It applies to a new question only: the same words answered within the
-  hour, a question already building, or a `--wait-on` re-attach keeps its original cast, as the window says beside the
-  pickers; the same words with a different cast are a new operation, never a silent recast of the old one. Stored
-  answers carry no agent fields, so reopening one shows none.
-- **Back and forth:** Boom keeps every program it has shown, so switching back paints at once; the pane keeps each
-  program's payload for 10 minutes, so a selection within them answers the same snapshot (the same `asOf` and summary time)
-  without running anything, marked *reused*. **↻** always takes a new snapshot. A failed read keeps the last good snapshot
+   preselects **Default**, labelled from the bridge's declared stage default; reopening or reloading a retained
+   operation restores its captured agents without a picker gesture. The read-only `cast` response lists the static
+  quick-agent catalog and declared defaults, with catalog/model-ruling diagnostics. Its `companyFacing` and
+  `nonChinese` fields are `null`: this is not a program-filtered permitted cast, and the displayed Default is not a
+  certificate of the seat that would start. Program exclusions are the recorded
+  `Room.program(P).excluded_families`; `read_stage_exclusions` re-reads them before a stage and `choose_boom_seat`
+  delegates actual selection to the seat chooser. There is no environment override. Omitting a choice leaves that
+  role to the owner; it does not revive an environment default or infer company policy. Program-filtered picker
+  admission remains unresolved. A changed cast uses a new operation id; the current bridge passes explicit names
+  to the producer unchanged, rather than validating them as a second admission path.
+- **Back and forth:** the browser keeps last-good slots for each program, so switching back can paint the previous
+  result while it requests another read. Every selection sends a request. The bridge has no ten-minute payload
+  cache or shared in-flight child and always adds `cacheHit: false`. A failed read keeps the last good snapshot
   with its own times and says *⚠ No new snapshot: why. Still showing the one from ‹time›*. A late answer never replaces a
   newer one, and an answer for one program never shows over another. A question choice never replaces the standing account.
 - **Links:** 📄 and any handle in a program's text (handle links, as everywhere) close the sheet and open that node in View
@@ -4668,30 +4647,36 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 - **How it works:** `static/boom.js` (`opcBoom.mount`, `createModel`) with `static/boom.css` is one host-neutral component:
   View's sheet (`glimpse.js` `openBoom`, `closeBoom`, `fromBoom`) hands it a transport, an opener, a close callback and the
   desktop's density, and it owns only its list, selection and payloads, never View's history. `POST /api/boom`
-  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) keeps `{schemaVersion 1, mode list, since?, all?,
-  refresh?}` and `{schemaVersion 1, mode program, handle, refresh?}`, running fixed `bash scripts/oc.sh view --json
-  [--since SPAN] [--all]` or `view --json -v [ap:CORE]` from this checkout as a child in its own process group on a worker
-  thread (no CLI or Workflowy work in a request thread), and answers its U56-Boom-v1 envelope unchanged plus `servedAt`
-  and `cacheHit`: 200 for ok or partial (exit 0 or 2), 502 with a plain error for anything unusable, never an empty list.
-  Identical requests in flight share one child, different programs never wait on each other, a program's usable payload
-  is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No server-side poller,
-  durable store or child deadline; the browser never names a flag, path or model. Additive `questions` and `answer` modes wrap the CLI's
-  `--asked --limit 0 --json` array and program-scoped `--answer RUN --json` record. `ask` and `rebuild` take a stable
-  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`,
-  and may carry `answerAgent` / `researchAgent`, each validated (as is each role's resolved Default) against the CLI's
-  registry and standing rulings before any child starts. The read-only `cast` mode answers one program's permitted
-  agents and each role's resolved default, computed fresh per request, with no child and no reuse.
-  The CLI's `summary.update.state` and `update.runId` drive subsequent `operation` observations through `--wait-on`,
-  without re-asking or re-running the question selector. A failed update is not mistaken for success because a stand-in
-  account was ready. Program exclusions belong to the run owner's admission, not a browser-supplied build flag.
-  The current bridge's cast response displays static catalog status and declared defaults; it does not certify a
-  program-filtered permitted cast. Ask and rebuild delegate to `Boom.enqueue_run`; an absent producer returns
-  `boom_enqueue_unavailable`, not a substitute CLI launch. History reads carry no build flags.
+  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) handles each request directly. The only CLI child is
+  `list`: one synchronous `bash scripts/oc.sh view --json [--since SPAN] [--all]`, with drained pipes and its own process
+  group. Its usable envelope is returned with `servedAt` and `cacheHit: false`; unusable output is an error, not an
+  empty successful list. There is no bridge worker thread, detached owner, request cache, shared-child coalescer or
+  child deadline. The request does not register a restart hold for that child.
+  `program` reads `Room.boom`; `questions` reads its permanent history through `oc_view_cache.Cache.questions`;
+  `answer` reads `Room.boom_answer` and records a non-standing answer open through `Boom.touch`;
+  `operation` reads `Room.boom_run` by the supplied operation id. These modes and `cast` start no CLI child.
+  Room and blob errors retain their typed failures.
+
+  **Build and browser integration gaps:** `ask` and `rebuild` call `Boom.enqueue_run` in the request. An absent
+  producer returns `boom_enqueue_unavailable`, with no substitute CLI launch. The current producer exists, but
+  requires `account_key`, `is_standing`, `kind`, `config_model`, `config_effort` and `config_policy` in addition to
+  the bridge's arguments. The bridge omits them, so this call raises `TypeError` before enqueueing; its typed-error
+  handler does not cover that exception. The producer also returns an action plus a nested `run`, whereas the bridge
+  expects a top-level run id. Its current call is not evidence that a question or rebuild was queued. Building
+  requests and their configuration/receipt projection remain unresolved; no fields are guessed here.
+
+  The browser's operation observer accepts only `running` or `done`. The bridge returns the actual nonterminal
+  state, including `queued` or `launching`, and maps terminal `ready`, `failed` and `cancelled` to `done`.
+  Those nonterminal states therefore do not establish working browser progress. The answer browser requires
+  `record.answer`, which the verified non-standing question read supplies. A standing answer's top-level `text` and
+  `body` are a different shape, not a question record. Full program blocks, operation progress and the intended
+  cache/admission behavior remain integration gaps, not features repaired by this wording.
+  History reads carry no build flags.
   Shared editor host: `static/boom-question.js`; additive program context: `context-service.js`.
-- **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart
-  Boom says it needs the pane server restarted once. Its data comes from `oc.sh view --json`; a CLI without it answers
-  with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
-  on fake envelopes; real data and the iPhone are Dan's first try.
+- **Activation:** any App implementation change requires `start.sh restart FIRST`, then desktop and `/m` reloads
+  and actual resident ancestry verification. Publishing this guide performs none of those acts and repairs none
+  of the integration gaps. Offline browser fixtures and tests on fake envelopes do not prove real-owner
+  interoperability or physical iPhone acceptance.
   Targeted checks: `node --test transcription-pane/tests/boom.test.cjs transcription-pane/tests/context-service.test.cjs`,
   the isolated Python runner on `tests/test_boom_bridge.py`, and browser suites `boom-view` / `boom-questions`.
   The latter uses actual View and shared editor/recorder components in desktop and phone-sized hosts with inert IO;
