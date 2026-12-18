@@ -429,7 +429,7 @@ def also_open(holder: dict[str, Any] | None, sid: str, tag: str = WATCH_TAG) -> 
 
 
 async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, environ: dict | None = None) -> str:
-    """Report Room role:watch status and caller identity via I-3."""
+    """Report Room watch facts and attested identity without inventing a supported watch lifecycle command."""
     from engine.identity import IdentityRefused, session_identity
 
     holder = await current_watch_holder(room=room)
@@ -438,20 +438,20 @@ async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, en
             return "role:watch has no holder in Room; nothing to stand down"
         return (
             f"role:watch is held by {holder.get('holder')} in Room; "
-            "run `oc.sh standing stop watch` to release the watch seat"
+            "the managed watch lifecycle remains unresolved; the standing client has no watch stop act"
         )
     try:
         conversation = session_identity(environ)
     except IdentityRefused as err:
         return (
-            f"⚠️ caller identity unavailable ({err.code}); from the watch session run "
-            f"`oc.sh standing hand-over watch --to SESSION --title Manager-Session-{sid} --page {page}`"
+            f"⚠️ caller identity unavailable ({err.code}); "
+            "the managed watch lifecycle remains unresolved; no supported watch hand-over act is available"
         )
     if holder is not None and holder.get("holder") == conversation:
         return f"{conversation} already holds role:watch in Room"
     return (
-        f"caller {conversation}: hand over role:watch via "
-        f"`oc.sh standing hand-over watch --to {conversation} --title Manager-Session-{sid} --page {page}`"
+        f"caller {conversation}: the managed watch lifecycle remains unresolved; "
+        "the standing client cannot bind this session to role:watch"
     )
 
 
@@ -459,7 +459,7 @@ async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, en
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create the sub-Dock and Residue/Board page; an attested manager_sub declares its label and socket in one state transaction. Claim recorded only when both CAS calls return True; otherwise read Room's stored values, report each outcome and exit non-zero without extra locks or Workflowy rollback. Unattested and non-manager_sub calls still leave their pages and report not recorded.,
+#   comment=Create the sub-Dock and Residue/Board page with attested-identity guidance; an attested manager_sub declares its label and socket in one state transaction. Claim recorded only when both CAS calls return True; otherwise read Room's stored values, report each outcome and exit non-zero without extra locks or Workflowy rollback. Unattested and non-manager_sub calls still leave their pages and report not recorded; generated guidance never teaches a caller-supplied session stamp.,
 # ]
 async def cmd_sub(
     ctx: Ctx,
@@ -546,7 +546,7 @@ async def cmd_sub(
             f"*Started {now()} inside Manager-Session-{nnn}{topic}. Written only by this sub-session. The "
             f"primary session never edits it; it folds it once the page shows {CLOSED}.*\n\n"
             f"- **Sub-Dock:** `{sub_dock}` (Manager-Session-{sid}; every capture goes there)\n"
-            f"- **Stamp:** `--session {sid}` on every `oc_steer` / `oc_seal` / `oc_seat` call\n"
+            "- **Identity:** tooling uses the attested caller; Room label/socket recording depends on the actual declaration result.\n"
             f"- **Tail:** `oc.sh session tail {sid}` · **checkpoint** · **close** (final)\n"
             + (f"- **Job:** {kind['job']}, {kind['page']}\n" if kind else "")
             + "".join(TAG_ROLES[t]["line"] for t in tags if t in TAG_ROLES)
@@ -574,7 +574,7 @@ async def cmd_sub(
         print(f"✅ sub-session {sid} started")
         print(f"   sub-Dock : {sub_dock}  (Manager-Session-{sid}, inside Manager-Session-{nnn})")
         print(f"   page     : {page_ap}  {page_uuid}  ({CONTAINER_MARK})")
-        print(f"   stamp    : --session {sid}")
+        print("   identity : tooling uses the attested caller; Room label/socket recording is reported below")
     from engine.identity import IdentityRefused, session_identity
     from engine.room import Room
     from engine.state import StateRefused, sessions as state_sessions

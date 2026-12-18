@@ -80,7 +80,8 @@ class _FakeWorkflowy:
             ap = self._capture_aps.pop(0)
             uid = f"aaaaaaaa-bbbb-cccc-dddd-{self._counter:012d}"
             self.pages.append(
-                {"uuid": uid, "name": params["name"], "ap_id": ap, "completed": False, "modified_at": 0}
+                {"uuid": uid, "name": params["name"], "note": params["content"],
+                 "ap_id": ap, "completed": False, "modified_at": 0}
             )
             return json.dumps({"success": True, "detail": {"ap_id": ap, "uuid": uid}})
         raise AssertionError(f"unexpected fake Workflowy call {family}.{verb}")
@@ -192,5 +193,22 @@ def test_cmd_sub_partial_label_refused_socket_recorded(
         assert "existing stored: label 219-z · socket [ap:NEW]" in out
         row = _row(store, "ses_sub_3")
         assert row["label"] == "219-z" and row["socket"] == "[ap:NEW]"
+    finally:
+        store.close()
+
+
+def test_cmd_sub_note_and_output_teach_attested_identity_without_retired_stamp(monkeypatch, capsys):
+    store = _open_store()
+    try:
+        _seed_manager_sub(store, "ses_sub_words")
+        wf = _FakeWorkflowy(["[ap:WORDS]"])
+        assert _run_sub(store, wf, monkeypatch, letter="a", sid="ses_sub_words") == 0
+        out = capsys.readouterr().out
+        note = wf.pages[0]["note"]
+        for text in (out, note):
+            assert "--session" not in text
+            assert "attested" in text
+            assert "Room" in text
+        assert "recorded : label 219-a · socket [ap:WORDS] on ses_sub_words" in out
     finally:
         store.close()
