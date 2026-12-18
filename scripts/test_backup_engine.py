@@ -1548,3 +1548,482 @@ def test_inspect_dir_hints_discloses_unreadable_subdirs_and_witness_errors(tmp_p
     rendered = health.render_unaccounted(rows)
     assert "unreadable:" in rendered
     assert "locked-sub" in rendered
+
+
+# ---------------------------------------------------------------- Backup alarm lifecycle & active Git preservation ([ap:F7GXN8] rev 2)
+
+
+def _load_backup_status_for_engine():
+    pane_dir = str(SCRIPTS_DIR.parent / "transcription-pane")
+    if pane_dir not in sys.path:
+        sys.path.insert(0, pane_dir)
+    import backup_status
+
+    return backup_status
+
+
+def _make_git_k_fixture(tmp_path: Path, *, repo_names: tuple[str, ...] = ("repo_a",)):
+    home = tmp_path / "home"
+    local_root = tmp_path / "vault"
+    state_dir = tmp_path / "state"
+    dec_dir = tmp_path / "decisions"
+    repos_root = tmp_path / "repos"
+    (home / ".config" / "opencode").mkdir(parents=True)
+    (home / ".config" / "opencode" / "cfg.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+    created_repos: dict[str, Path] = {}
+    for rname in repo_names:
+        repo = repos_root / rname
+        repo.mkdir(parents=True)
+        (repo / "README.md").write_text(f"hello-{rname}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+        created_repos[rname] = repo
+
+    cfg = {
+        "schema_version": 2,
+        "user": "tester",
+        "home": str(home),
+        "local_root": str(local_root),
+        "library_root": None,
+        "state_dir": str(state_dir),
+        "decisions_dir": str(dec_dir),
+        "universal_excludes": ["*.lock", "*.pid", "*.tmp", "*.part"],
+        "watched_roots": [".config"],
+        "known_unbacked": {},
+        "known_ephemeral": {},
+        "retention_domains": {
+            "ladder": {"keep": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
+            "git": {"keep": {"newest": 1, "daily": 1, "weekly": 0}, "max_removals_per_run": 4},
+        },
+        "ladder": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 0, "monthly": 0},
+        "max_removals_per_run": 4,
+        "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
+        "backup_due_s": {"15m": 2700, "daily": 93600, "verify": 691200},
+        "stage_reserve_bytes": 1024 * 1024,
+        "gzip_workers": 2,
+        "groups": {
+            "A": {
+                "title": "allowlist A",
+                "kind": "tree",
+                "criticality": "critical",
+                "retention_domain": "ladder",
+                "shrink_policy": "strict",
+                "sources": [".config/opencode"],
+                "required": [".config/opencode"],
+                "exclude": [],
+                "tiers": ["15m", "daily"],
+            },
+            "K": {
+                "title": "local Git stores",
+                "kind": "git",
+                "criticality": "critical",
+                "retention_domain": "git",
+                "shrink_policy": "strict",
+                "folder": "git",
+                "tiers": ["daily"],
+                "retention": {"newest": 1, "daily": 1, "weekly": 0},
+                "roots": [str(repos_root)],
+                "exclude": [".git"],
+                "exclude_worktree_roots": [],
+                "second_root": None,
+            },
+        },
+    }
+    cfg_path = tmp_path / "backup.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    assert cat.groups["K"].kind == "git"
+    assert cat.groups["K"].required == ()
+    init_vaults(cat, now=datetime(2026, 12, 10, 5, 0, tzinfo=timezone.utc))
+    return cat, cfg_path, cfg, home, local_root, repos_root, created_repos, dec_dir
+
+
+def test_run_tier_reconciles_retired_v_resumes_thinning_drops_notice_and_preserves_restore(tmp_path):
+    """[ap:F7GXN8] Cause 2b (new behavior): locked run_tier reconciles V alarm, resumes ladder thinning, drops notice/pin/$HOME scan, and keeps old V restorable."""
+    cat, cfg_path, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    v_rel = ".local/state/opencode-companion/manager-v2/v2.sqlite3"
+    v_db = home / v_rel
+    _create_sqlite(v_db, [(1, "keep-me")])
+    cfg["retention_domains"]["ladder"]["keep"]["15m"] = 4
+    cfg["ladder"]["15m"] = 4
+    cfg["groups"]["V"] = {
+        "title": "Manager App v2 DB",
+        "kind": "sqlite",
+        "source": v_rel,
+        "criticality": "standard",
+        "retention_domain": "ladder",
+        "shrink_policy": "strict",
+        "required": True,
+        "tiers": ["15m", "daily"],
+    }
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat_active = catalog.load_catalog(cfg_path, dec_dir)
+
+    t0 = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    ladder_snaps: list[str] = []
+    for i in range(4):
+        rc, ent = run_tier(cat_active, "15m", _ports(t0 + timedelta(minutes=15 * i)))
+        assert rc == 0, ent
+        ladder_snaps.append(next(s for s in ent["snapshots"] if not s.endswith("-engine")))
+
+    # ladder_snaps[0] is the C delta base & first-of-hour/day bucket; ladder_snaps[1] is the excess 15m snap.
+    excess_snap = ladder_snaps[1]
+    newest_clean_v = ladder_snaps[-1]
+
+    # Retire V (tiers=[], required=False), drop live v2.sqlite3, and lower ladder 15m keep to 2 so excess_snap is removable.
+    v_db.unlink()
+    cfg["retention_domains"]["ladder"]["keep"]["15m"] = 2
+    cfg["ladder"]["15m"] = 2
+    cfg["groups"]["V"]["tiers"] = []
+    cfg["groups"]["V"]["required"] = False
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat_retired = catalog.load_catalog(cfg_path, dec_dir)
+
+    raw_alarm = {
+        "domain": "ladder",
+        "group": "V",
+        "raised_at": "2026-12-17T15:46:19Z",
+        "snapshot": "20261217T1545Z-15m",
+        "kind": "missing_required",
+        "detail": f"required source {v_rel} is missing",
+        "files_before": None,
+        "files_after": None,
+        "bytes_before": None,
+        "bytes_after": None,
+        "credits_applied": [],
+    }
+    (local_root / "receipts" / "alarms.json").write_text(
+        json.dumps({"schema": "backup-alarms/2", "schema_version": 2, "domains": {"ladder": raw_alarm}}),
+        encoding="utf-8",
+    )
+    v_notice = health.ItemNotice(
+        code="degraded_capture",
+        group="V",
+        path=str(home),
+        detail="missing source",
+        first_seen="2026-12-17T13:38:35Z",
+        consecutive=5,
+        pinned_snapshot=excess_snap,
+    ).to_dict()
+    h_path = local_root / "receipts" / "health.json"
+    h_doc = json.loads(h_path.read_text(encoding="utf-8"))
+    h_doc["notices"] = [v_notice]
+    h_path.write_text(json.dumps(h_doc), encoding="utf-8")
+
+    # Direct read-only consumers: scan_unaccounted skips retired V notice; prune_now(--dry-run) unpauses ladder and drops V pin.
+    ua_direct = scan_unaccounted(cat_retired, dec_dir, degraded_items=[v_notice], persist_seen=False)
+    assert not any(u["source_kind"] == "degraded_capture" and u["canonical_path"] == str(home) for u in ua_direct)
+    _prc, dry_plan = prune_now(cat_retired, _ports(t0 + timedelta(hours=2)), apply=False)
+    assert "ladder" not in dry_plan["paused_domains"]
+    assert excess_snap in {r["name"] for r in dry_plan["remove"]}
+
+    # Locked run_tier reconciles & archives V alarm, thins excess_snap, drops V notice/unaccounted, publishes ok health.json.
+    rc2, ent2 = run_tier(cat_retired, "15m", _ports(t0 + timedelta(hours=2)))
+    assert rc2 == 0, ent2
+    assert ent2["outcome"] == "ok"
+    sup_files = list((local_root / "receipts").glob("alarm-*-ladder-superseded*.json"))
+    assert len(sup_files) == 1
+    sup_data = json.loads(sup_files[0].read_text(encoding="utf-8"))
+    assert sup_data["domain"] == "ladder" and sup_data["alarm"] == raw_alarm and sup_data["reason"]
+    persisted_alarms = json.loads((local_root / "receipts" / "alarms.json").read_text(encoding="utf-8"))
+    assert persisted_alarms["domains"] == {}
+    assert "ladder" not in ent2["thinning"]["paused_domains"]
+    assert excess_snap in ent2["thinning"]["removed"]
+    h_after = json.loads(h_path.read_text(encoding="utf-8"))
+    assert h_after["state"] == "ok"
+    assert not any(n.get("group") == "V" for n in h_after["notices"])
+    assert not any(u.get("source_kind") == "degraded_capture" and u.get("canonical_path") == str(home) for u in h_after["unaccounted"])
+
+    # Old clean V snapshot remains restorable via vault.restore_group.
+    restored = vault.restore_group(cat_retired, "V", newest_clean_v, tmp_path / "restore-v")
+    assert restored["quick_check"] == "ok"
+    con = sqlite3.connect(restored["path"])
+    try:
+        assert con.execute("SELECT id, v FROM t").fetchall() == [(1, "keep-me")]
+    finally:
+        con.close()
+
+
+def test_retired_git_group_k_supersedes_alarm_and_preserves_restore(tmp_path):
+    """[ap:F7GXN8] Cause 2c / 5c (new behavior): retired Git K (tiers=[]) supersedes its missing_required alarm and keeps old K snapshot restorable."""
+    cat, cfg_path, cfg, _home, local_root, _repos_root, repos, dec_dir = _make_git_k_fixture(tmp_path, repo_names=("repo_a",))
+    t0 = datetime(2026, 12, 10, 5, 15, tzinfo=timezone.utc)
+    rc0, e0 = run_tier(cat, "daily", _ports(t0))
+    assert rc0 == 0, e0
+    clean_k_snap = next(s for s in e0["snapshots"] if s.endswith("-git"))
+
+    shutil.rmtree(repos["repo_a"])
+    rc1, e1 = run_tier(cat, "daily", _ports(t0 + timedelta(days=1)))
+    assert rc1 == EXIT_ALARM, e1
+    stored = json.loads((local_root / "receipts" / "alarms.json").read_text(encoding="utf-8"))
+    assert stored["domains"]["git"]["group"] == "K"
+    assert stored["domains"]["git"]["kind"] == "missing_required"
+    assert health._alarm_superseded_by_catalog(stored["domains"]["git"], cat) is None
+    assert "git" in health.reconcile_alarms(local_root, cat, t0 + timedelta(days=1, minutes=1))
+    assert not list((local_root / "receipts").glob("alarm-*-git-superseded*.json"))
+
+    # Retire K via empty tiers and reload through real catalog.load_catalog.
+    cfg["groups"]["K"]["tiers"] = []
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat_retired = catalog.load_catalog(cfg_path, dec_dir)
+    assert cat_retired.groups["K"].kind == "git" and cat_retired.groups["K"].tiers == ()
+
+    assert health.load_alarms(local_root, cat_retired) == {}
+    assert stored["domains"]["git"].get("source") == str(repos["repo_a"])
+    assert health._strict_critical_alarm_exists(stored["domains"], cat_retired) is False
+    v_ro = health.evaluate_health(cat_retired, local_root, _FakeSystemd(), t0 + timedelta(days=1, minutes=5), decisions_dir=dec_dir)
+    assert v_ro.state == "ok", v_ro.problems
+    assert v_ro.alarms == {} and v_ro.alarm is False
+
+    # Locked reconciliation archives alarm-*-git-superseded.json and clears alarms.json.
+    prune_now(cat_retired, _ports(t0 + timedelta(days=1, minutes=6)), apply=True)
+    assert list((local_root / "receipts").glob("alarm-*-git-superseded*.json"))
+    assert json.loads((local_root / "receipts" / "alarms.json").read_text(encoding="utf-8"))["domains"] == {}
+
+    # Old clean K snapshot still restores repo_a cleanly.
+    restored = vault.restore_group(cat_retired, "K", clean_k_snap, tmp_path / "restore-k")
+    repo_key = str(repos["repo_a"])
+    assert repo_key in restored["repositories"]
+    git_dir = Path(restored["repositories"][repo_key]["to"]) / "git"
+    assert subprocess.check_output(["git", "--git-dir", str(git_dir), "show", "HEAD:README.md"], text=True) == "hello-repo_a\n"
+
+
+def test_pack_unit_sqlite_degraded_notice_uses_source_path_not_home(tmp_path, monkeypatch):
+    """[ap:F7GXN8] Cause 2d (new behavior): standard SQLite degradation records home/source path, never $HOME."""
+    cat, cfg_path, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    v_rel = ".local/state/opencode-companion/manager-v2/v2.sqlite3"
+    cfg["groups"]["V"] = {
+        "title": "standard SQLite",
+        "kind": "sqlite",
+        "source": v_rel,
+        "criticality": "standard",
+        "retention_domain": "ladder",
+        "shrink_policy": "strict",
+        "required": False,
+        "tiers": ["15m"],
+    }
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat_v = catalog.load_catalog(cfg_path, dec_dir)
+    expected_path = str(home / v_rel)
+    t0 = datetime(2026, 12, 18, 6, 0, tzinfo=timezone.utc)
+
+    # Branch 1: pack_sqlite_group returns status != 'ok' (absent non-required SQLite file).
+    rc1, e1 = run_tier(cat_v, "15m", _ports(t0))
+    assert rc1 == 0 and e1["outcome"] == "degraded"
+    v_notices = [n for n in e1["notices"] if n.get("group") == "V" and n.get("code") == "degraded_capture"]
+    assert len(v_notices) == 1
+    assert v_notices[0]["path"] == expected_path and v_notices[0]["path"] != str(home)
+
+    # Branch 2: pack_sqlite_group raises SnapshotError for V.
+    real_pack_sqlite = engine.pack_sqlite_group
+
+    def boom_on_v(c, asset, *args, **kwargs):
+        if asset.group == "V":
+            raise SnapshotError("forced sqlite failure")
+        return real_pack_sqlite(c, asset, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "pack_sqlite_group", boom_on_v)
+    rc2, e2 = run_tier(cat_v, "15m", _ports(t0 + timedelta(minutes=15)))
+    assert rc2 == 0 and e2["outcome"] == "degraded"
+    v_notices2 = [n for n in e2["notices"] if n.get("group") == "V" and n.get("code") == "degraded_capture"]
+    assert len(v_notices2) == 1
+    assert v_notices2[0]["path"] == expected_path and v_notices2[0]["path"] != str(home)
+
+
+def test_verify_plan_local_skips_absent_retired_critical_group_only(tmp_path):
+    """[ap:F7GXN8] Cause 2d (new behavior): _verify_plan_local excludes retired critical groups from absent while keeping active ones."""
+    cat, cfg_path, _home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["groups"]["R"] = {
+        "title": "retired critical sqlite",
+        "kind": "sqlite",
+        "source": ".local/state/opencode-companion/old/retired.sqlite3",
+        "criticality": "critical",
+        "retention_domain": "ladder",
+        "shrink_policy": "strict",
+        "required": False,
+        "tiers": [],
+    }
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat_r = catalog.load_catalog(cfg_path, dec_dir)
+
+    _picks, absent_empty = engine._verify_plan_local(cat_r, [], None)
+    assert "R" not in absent_empty
+    assert "A" in absent_empty
+
+    t0 = datetime(2026, 12, 18, 6, 0, tzinfo=timezone.utc)
+    assert run_tier(cat_r, "daily", _ports(t0))[0] == 0
+    _picks2, absent_after = engine._verify_plan_local(cat_r, list_snapshots(local_root), None)
+    assert absent_after == []
+
+
+def test_active_git_k_missing_root_stays_latched_red_visible_and_thinning_paused(tmp_path):
+    """[ap:F7GXN8] Preservation 5a (green on both baseline and fix): active Git K missing root stays latched, red, App-visible, and thinning-paused."""
+    backup_status = _load_backup_status_for_engine()
+    cat, _cfg_path, _cfg, _home, local_root, repos_root, _repos, dec_dir = _make_git_k_fixture(tmp_path, repo_names=("repo_a",))
+    t0 = datetime(2026, 12, 10, 5, 15, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+
+    # Create 3 excess clean git snapshots (by copying snapshot folders with earlier stamps) so thinning would delete older ones if unpaused.
+    rc0, e0 = run_tier(cat, "daily", _ports(t0))
+    assert rc0 == 0, e0
+    base_git_snap = next(s for s in e0["snapshots"] if s.endswith("-git"))
+    for day_num in (8, 9):
+        older_name = f"2026120{day_num}T0515Z-daily-git"
+        dst = local_root / "snapshots" / older_name
+        shutil.copytree(local_root / "snapshots" / base_git_snap, dst)
+        r = json.loads((dst / "receipt.json").read_text(encoding="utf-8"))
+        r["snapshot"] = older_name
+        r["started_at"] = f"2026-12-0{day_num}T05:15:00Z"
+        r["finished_at"] = f"2026-12-0{day_num}T05:15:05Z"
+        (dst / "receipt.json").write_text(json.dumps(r), encoding="utf-8")
+    git_snaps_before = {s["name"] for s in list_snapshots(local_root) if s["name"].endswith("-git")}
+    assert len(git_snaps_before) == 3
+
+    # Remove repos_root and run daily -> pack_git_group emits missing_required -> latches domains['git'].
+    shutil.rmtree(repos_root)
+    rc1, e1 = run_tier(cat, "daily", _ports(t0 + timedelta(days=1)))
+    assert rc1 == EXIT_ALARM, e1
+    alarmed_git = next(s for s in e1["snapshots"] if s.endswith("-git"))
+    k_rcpt = json.loads((local_root / "snapshots" / alarmed_git / "receipt.json").read_text(encoding="utf-8"))["groups"]["K"]
+    assert str(repos_root) in k_rcpt["missing_required"]
+
+    raw_alarms = json.loads((local_root / "receipts" / "alarms.json").read_text(encoding="utf-8"))["domains"]
+    assert raw_alarms["git"]["group"] == "K" and raw_alarms["git"]["kind"] == "missing_required"
+    assert health._strict_critical_alarm_exists(raw_alarms, cat) is True
+    assert "git" in health.load_alarms(local_root, cat)
+
+    verdict = health.evaluate_health(cat, local_root, sd, t0 + timedelta(days=1, minutes=5), decisions_dir=dec_dir)
+    assert verdict.state == "red" and verdict.alarm is True
+    assert "git" in verdict.alarms and verdict.domains["git"]["alarm"] is not None
+    rows, _texts = backup_status._problems(verdict.to_dict())
+    assert any("alarm latched on domain git" in r["text"] for r in rows), rows
+
+    # Both dry-run and locked prune keep 'git' paused, keep all older git snapshots, and archive NO superseded file.
+    _rc_dry, dry = prune_now(cat, _ports(t0 + timedelta(days=1, minutes=6)), apply=False)
+    assert "git" in dry["paused_domains"]
+    _rc_app, applied = prune_now(cat, _ports(t0 + timedelta(days=1, minutes=7)), apply=True)
+    assert "git" in applied["paused_domains"]
+    assert not any(n.endswith("-git") for n in applied["removed"])
+    assert not list((local_root / "receipts").glob("alarm-*-git-superseded*.json"))
+    assert git_snaps_before.issubset({s["name"] for s in list_snapshots(local_root)})
+
+    # plan_library_thinning pauses library-repository while git domain is latched.
+    repo_sets = [
+        {
+            "name": f"2026120{d}T0535Z-nexus-data",
+            "at": datetime(2026, 12, d, 5, 35, tzinfo=timezone.utc),
+            "receipt": {"items": {"K": {"status": "ok"}}},
+        }
+        for d in range(1, 7)
+    ]
+    lib_plan = engine.plan_library_thinning(
+        [], [], cat, repository=repo_sets, latched_domains=set(health.load_alarms(local_root, cat))
+    )
+    assert lib_plan["remove"] == []
+    assert all(any("upstream git alarm latched" in why for why in lib_plan["keep"][s["name"]]) for s in repo_sets)
+
+    # Explicit ack clears git alarm and writes acknowledged archive.
+    acked = health.ack_alarms(cat, local_root, domain="git", systemd_port=sd, now=t0 + timedelta(days=1, minutes=10))
+    assert acked == ["git"]
+    assert health.load_alarms(local_root, cat) == {}
+    assert list((local_root / "receipts").glob("alarm-*-git-acknowledged*.json"))
+
+
+def test_active_git_k_vanished_repo_and_legacy_alarm_stay_latched_until_ack(tmp_path):
+    """[ap:F7GXN8] Preservation 5b (green on both baseline and fix): vanished repo & legacy source-less K alarms stay latched until ack."""
+    backup_status = _load_backup_status_for_engine()
+    cat, _cfg_path, _cfg, _home, local_root, _repos_root, repos, dec_dir = _make_git_k_fixture(
+        tmp_path, repo_names=("repo_a", "repo_b")
+    )
+    t0 = datetime(2026, 12, 10, 5, 15, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+
+    rc0, e0 = run_tier(cat, "daily", _ports(t0))
+    assert rc0 == 0, e0
+    shutil.rmtree(repos["repo_a"])
+
+    rc1, e1 = run_tier(cat, "daily", _ports(t0 + timedelta(days=1)))
+    assert rc1 == EXIT_ALARM, e1
+    alarmed_git = next(s for s in e1["snapshots"] if s.endswith("-git"))
+    k_rcpt = json.loads((local_root / "snapshots" / alarmed_git / "receipt.json").read_text(encoding="utf-8"))["groups"]["K"]
+    assert k_rcpt["missing_required"] == [str(repos["repo_a"])]
+
+    assert "git" in health.load_alarms(local_root, cat)
+    v1 = health.evaluate_health(cat, local_root, sd, t0 + timedelta(days=1, minutes=2), decisions_dir=dec_dir)
+    assert v1.state == "red" and "git" in v1.alarms
+    rows1, _ = backup_status._problems(v1.to_dict())
+    assert any("alarm latched on domain git" in r["text"] for r in rows1)
+
+    # Also verify a legacy source-less domains['git'] missing_required alarm stays strictly latched while K is active.
+    alarms_path = local_root / "receipts" / "alarms.json"
+    doc = json.loads(alarms_path.read_text(encoding="utf-8"))
+    doc["domains"]["git"].pop("source", None)
+    alarms_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    assert health._strict_critical_alarm_exists(doc["domains"], cat) is True
+    assert "git" in health.load_alarms(local_root, cat)
+    _rc, applied = prune_now(cat, _ports(t0 + timedelta(days=1, minutes=3)), apply=True)
+    assert "git" in applied["paused_domains"]
+    assert "git" in health.load_alarms(local_root, cat)
+    assert not list((local_root / "receipts").glob("alarm-*-git-superseded*.json"))
+    v2 = health.evaluate_health(cat, local_root, sd, t0 + timedelta(days=1, minutes=4), decisions_dir=dec_dir)
+    assert v2.state == "red" and "git" in v2.alarms
+
+
+def test_active_cross_tier_degraded_notices_survive_unrelated_15m_run(tmp_path):
+    """[ap:F7GXN8] Preservation (green on both baseline and fix): active 1h G, daily I, and K git_repo_missed_once notices survive a 15m run."""
+    cat, cfg_path, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path, with_git=True)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    daemon = tmp_path / "daemon"
+    daemon.mkdir(parents=True)
+    cfg["retention_domains"]["nodes"] = {"keep": {"1h": 2, "daily": 2}, "max_removals_per_run": 4}
+    cfg["groups"]["G"] = {
+        "title": "nodes",
+        "kind": "nodes",
+        "root": str(daemon),
+        "criticality": "critical",
+        "retention_domain": "nodes",
+        "shrink_policy": "floor_only",
+        "shrink_floor": {"min_nodes": 1},
+        "folder": "nodes",
+        "tiers": ["1h"],
+    }
+    cfg["groups"]["I"] = {
+        "title": "rebuild",
+        "kind": "rebuild",
+        "criticality": "standard",
+        "retention_domain": "ladder",
+        "shrink_policy": "off",
+        "tiers": ["daily"],
+    }
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat2 = catalog.load_catalog(cfg_path, dec_dir)
+
+    t0 = datetime(2026, 12, 18, 6, 0, tzinfo=timezone.utc)
+    assert run_tier(cat2, "15m", _ports(t0))[0] == 0
+
+    carried = [
+        health.ItemNotice("degraded_capture", "G", str(daemon), "g notice", "2026-12-18T05:00:00Z", 2, "20261218T0405Z-1h-nodes").to_dict(),
+        health.ItemNotice("degraded_capture", "I", str(home / ".bashrc"), "i notice", "2026-12-18T05:15:00Z", 1, "20261217T0515Z-daily").to_dict(),
+        health.ItemNotice("git_repo_missed_once", "K", "/repos/demo", "demo missed once", "2026-12-18T05:15:00Z", 1, "20261217T0515Z-daily-git").to_dict(),
+    ]
+    h_path = local_root / "receipts" / "health.json"
+    h_doc = json.loads(h_path.read_text(encoding="utf-8"))
+    h_doc["notices"] = carried
+    h_path.write_text(json.dumps(h_doc), encoding="utf-8")
+
+    rc, ent = run_tier(cat2, "15m", _ports(t0 + timedelta(minutes=15)))
+    assert rc == 0 and ent["outcome"] == "degraded"
+    h_after = json.loads(h_path.read_text(encoding="utf-8"))
+    by_group = {n["group"]: n for n in h_after["notices"] if n["group"] in {"G", "I", "K"}}
+    assert set(by_group) == {"G", "I", "K"}
+    assert by_group["K"]["code"] == "git_repo_missed_once"
+    assert by_group["K"]["pinned_snapshot"] == "20261217T0515Z-daily-git"
+
