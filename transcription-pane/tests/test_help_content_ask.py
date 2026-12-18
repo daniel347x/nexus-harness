@@ -521,3 +521,101 @@ def test_doorbell_reference_uses_input_rings_not_private_keeper_waits() -> None:
     assert "not proof of handling" in text
     raw = HELP_CONTENT.read_text(encoding="utf-8")
     assert "seat dispatch --lead --pre-pass" not in raw
+
+
+def test_inbox_narrative_uses_core_mail_instead_of_private_batch_commands() -> None:
+    text = "\n".join(_load_help_strings(entry_id="inbox"))
+    for retired in (
+        "inbox_agent hold", "inbox_agent done", "inbox_agent reply", "inbox_agent rule",
+        "inbox_agent finding", "inbox_agent tick", "inbox_agent watch", "standing health",
+        "standing delivery", "standing done watch", "config/delivery.toml",
+        "engine.seats.batch", "oc_steer.run_inbox", "oc_inbox_agent.admit",
+        "B0007", "📥7", "Grok 4.7", "tried again every 30 seconds",
+    ):
+        assert retired not in text
+    for current in ("Room", "role:inbox", "Desk.record_inbox_relay", "actual input",
+                    "not proof", "next supported native pause"):
+        assert current in text
+
+
+def test_inbox_routes_are_explicit_and_do_not_promise_a_holder_based_fallback() -> None:
+    reaches = "\n".join(_load_help_strings(entry_id="ib-reaches"))
+    fallback = "\n".join(_load_help_strings(entry_id="ib-fallback"))
+    for current in (
+        "bare `--manager`", "role:inbox", "`--manager primary`", "role:primary",
+        "`--manager inbox`", "caller-chosen kind", "--file F",
+    ):
+        assert current in reaches
+    for retired in ("goes straight to the primary", "go straight to the current primary",
+                    "within 20 minutes", "starting or is overdue"):
+        assert retired not in reaches + fallback
+    assert "not an automatic redirect" in fallback
+    assert "no_holder" in fallback
+
+
+def test_inbox_custody_and_answers_use_current_parsers_and_actual_message_ids() -> None:
+    import oc_inbox_agent
+    import oc_steer
+    import oc_room
+
+    strings = sum((_load_help_strings(entry_id=entry) for entry in
+                   ("ib-how", "ib-reaches", "ib-sorts", "ib-batch", "ib-answer", "ib-relay")), [])
+    text = "\n".join(strings)
+    for current in (
+        "passed_to", "ring-rooted", "already_answered", "already_relayed",
+        "relay_key_mismatch", "oc.sh room answer M-<n> --file A",
+        "original ask", "not a transcript parser",
+    ):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh ")]
+    assert commands
+    for command in commands:
+        if command.startswith("oc.sh inbox_agent "):
+            oc_inbox_agent.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh inbox_agent ")))
+        elif command.startswith("oc.sh steer "):
+            args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
+            assert args.file == "F"
+            assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks")) == 1
+        elif command.startswith("oc.sh room answer "):
+            args = oc_room.parser().parse_args(shlex.split(command.removeprefix("oc.sh room ")))
+            assert args.target == "M-<n>"
+            assert args.file == "A"
+
+
+def test_inbox_automation_gaps_remain_explicit_without_a_compatibility_route() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ib-batch") +
+                     _load_help_strings(entry_id="ib-sorts") +
+                     _load_help_strings(entry_id="ib-today"))
+    for current in (
+        "not established", "automatic batch window", "watch coverage",
+        "halt disposition", "automatic finish classification", "no compatibility route",
+    ):
+        assert current in text
+    assert "reads that reply from the primary" not in text
+
+
+def test_inbox_manager_directory_help_matches_current_seat_projection() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ib-c-managers"))
+    for retired in ("programs_ask", "`watch` with kind", "Programs ask:", "Watch:"):
+        assert retired not in text
+    for current in ("seats", "dan_waits", "you_may_steer", "held", "no_holder",
+                    "not_known", "stand-down", "not proof of handling"):
+        assert current in text
+
+
+def test_inbox_desk_history_help_names_the_live_room_reader() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ib-c-desk"))
+    for retired in ("reads the ruling files", "reuses a window", "read_rulings",
+                    "one record each", "runs `oc.sh desk history --json` off"):
+        assert retired not in text
+    for current in ("Room.desk_history", "core", "cursor", "every request",
+                    "no cache", "not the live query authority"):
+        assert current in text
+
+
+def test_readme_inbox_maintainer_note_names_mail_custody_and_unresolved_automation() -> None:
+    raw = (PANE_DIR / "README.md").read_text(encoding="utf-8")
+    text = raw.split("The inbox tab describes", 1)[1].split("The program shapes tab", 1)[0]
+    for current in ("Room", "Desk.record_inbox_relay", "correlated answers", "unresolved"):
+        assert current in text
+    assert "its routing in" not in text

@@ -135,9 +135,11 @@ A short or narrow window scrolls the whole Help as one; the phone gets one colum
 When a work, question or message mode changes, update the content and its `checked` line with the other documentation.
 The allocator tab describes the allocator agent and `oc.sh posture` as built (rewritten by [ap:E74ZGR] when the agent
 went live; the old solver's build, [ap:MDQ6N8], is closed). A change to the allocator's code or its pages keeps that tab,
-its Glossary terms and `checked` current too. The inbox tab describes the inbox agent (`oc_inbox_agent.py`, its routing in
-`oc_steer.py` and `oc_managers.py`, its doorbell registration in `oc_launch.py` and `oc_seat.py`, its job page [ap:Z08PJ3],
-its Standing agents history) the same way. The program shapes tab describes the shapes as installed: a change to the
+its Glossary terms and `checked` current too. The inbox tab describes the actual standing holder and Room readers,
+explicit Mail routing, Desk.record_inbox_relay custody and correlated answers. Its protected job page [ap:Z08PJ3]
+remains an instruction source; automatic batch, watch, halt and finish-classification behavior without a verified
+current owner stays explicitly unresolved. Keep its glossary and Standing agents history guidance aligned with those
+owners. The program shapes tab describes the shapes as installed: a change to the
 Universal Brief Template [ap:CDRDBM], its DeepSeek variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW] and its guidance,
 PRE-PASS AND FORKS, READINESS READING, CAST, the seat ladders or the relay's code (`oc_relay.py`) updates that tab, its
 Glossary terms and `checked` too. The Conductors tab describes how a Conductor is started, continued, reached and
