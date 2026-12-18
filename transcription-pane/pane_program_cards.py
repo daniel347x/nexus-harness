@@ -7,6 +7,7 @@ the retired seal queue) answers ``None``; it is never reconstructed from history
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 import sys
 import time
@@ -17,6 +18,7 @@ if _SCRIPTS not in sys.path:
 
 import program_cards
 from engine.room import Room
+from engine.state import StateRefused
 from pane_room import drain_marks, drain_programs
 
 SCHEMA_VERSION = 1
@@ -37,11 +39,18 @@ class CardReadError(RuntimeError):
 
 
 def _optional_data(answer: object, what: str):
-    """An honest absent row answers None; every other failure is named."""
-    if isinstance(answer, dict) and answer.get('ok'):
-        return answer.get('data')
-    if isinstance(answer, dict) and (answer.get('error') or {}).get('code') == 'not_found':
-        return None
+    """An honest absent row answers None; every other failure or malformed envelope is named."""
+    if (
+        isinstance(answer, Mapping)
+        and answer.get('ok') is True
+        and answer.get('error') is None
+        and isinstance(answer.get('data'), Mapping)
+    ):
+        return answer['data']
+    if isinstance(answer, Mapping) and answer.get('ok') is False:
+        err = answer.get('error')
+        if isinstance(err, Mapping) and err.get('code') == 'not_found':
+            return None
     raise CardReadError(what, answer)
 
 
@@ -59,10 +68,20 @@ def _starred(room: Room) -> list[dict]:
     return sorted(rows, key=lambda row: (row.get('set_at') or 0, row.get('subject') or ''))
 
 
-def _card(room: Room, core: str):
-    """One program's card in the card module's own display shape, or None when no card is recorded."""
-    data = _optional_data(room.card(f'[ap:{core}]'), f'card({core})')
-    return program_cards.typed_card(data) if data is not None else None
+def _card(room: Room, core: str, *, program=program_cards._UNSET):
+    """One program's card via the shared Room loader on the caller's borrowed request Room, or None when absent."""
+    try:
+        return program_cards.ProgramCards().load(f'[ap:{core}]', room=room, program=program)
+    except StateRefused as err:
+        raise CardReadError(
+            f'card({core})',
+            {'ok': False, 'error': {'code': err.code, 'message': err.message}},
+        ) from err
+    except ValueError as err:
+        raise CardReadError(
+            f'card({core})',
+            {'ok': False, 'error': {'code': 'malformed_room_answer', 'message': str(err)}},
+        ) from err
 
 
 def _entry(core: str, row: dict | None, card: dict | None, *, starred: bool) -> dict:
@@ -79,7 +98,7 @@ def _entry(core: str, row: dict | None, card: dict | None, *, starred: bool) -> 
             'kind': row.get('kind'), 'shows': row.get('shows'), 'lifecycle': row.get('lifecycle'),
             'sealed': row.get('lifecycle') == 'sealed', 'sealed_at': row.get('sealed_at'),
             'sealed_by': row.get('sealed_by'), 'pause': pause, 'starred': starred,
-            'card': program_cards.display_card(card, row) if card is not None else None}
+            'card': card}
 
 
 def _hub_seals(programs: dict[str, dict]) -> dict:
@@ -105,7 +124,7 @@ def seal_block(room: Room) -> dict:
 #   id=opc-pane@pane_program_cards.snapshot,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=The V1 card page built live for one request: starred programs in star order from Room.marks, each joined to Room.programs(include_sealed=True) and a direct Room.card read via _card/typed_card (bypassing ProgramCards.load, so Room.card's 100-owed and 10-report caps without briefs apply), with display_card called only when the program row is present and skipped when row is None, plus the seal block. Zero publication, revision, positions, migration gate or private grouping rule; a stale star with no recorded program or card is skipped, and a failed read raises CardReadError.,
+#   comment=The V1 card page built live for one request: starred programs in star order from Room.marks joined to Room.programs(include_sealed=True) and delegated through ProgramCards.load(..., room=room, program=row) on the caller's borrowed request Room (full Owed and 10 visible Reports plus earlier count with briefs; identical display_card projection when row is None after complete drain_programs; StateRefused and ValueError mapped to CardReadError), plus the seal block. Zero publication, revision, positions, migration gate or private grouping rule; a stale star with no recorded program or card is skipped.,
 # ]
 def snapshot(room: Room) -> dict:
     """Every starred program the card page can show, built from Room for this request."""
@@ -117,7 +136,7 @@ def snapshot(room: Room) -> dict:
         if core in programs:
             continue
         row = by_core.get(core)
-        card = _card(room, core)
+        card = _card(room, core, program=row)
         if row is None and card is None:
             continue
         programs[core] = _entry(core, row, card, starred=True)
@@ -132,7 +151,7 @@ def program_card(room: Room, core) -> dict:
     """One program's entry for ``?core=``: Room's row and card, or an honest unjudged entry."""
     identity = _core(core)
     row = _optional_data(room.program(f'[ap:{identity}]'), f'program({identity})')
-    card = _card(room, identity)
+    card = _card(room, identity, program=row)
     starred = any(_star_core(star['subject']) == identity for star in _starred(room))
     return _entry(identity, row, card, starred=starred)
 
@@ -141,7 +160,7 @@ def program_card(room: Room, core) -> dict:
 #   id=opc-pane@pane_program_cards.progress,
 #   slice_labels=opc-cards-reports,opc-programs,opc-pane,
 #   kind=ast,
-#   comment=The listed programs' progress and report items read directly from Room.card via _card and program_cards.typed_card (bypassing ProgramCards.load, inheriting Room.card's 10-report cap without briefs so writing-report by is None, with no Room.program read and no display_card call): no per-core Store read, no JSON fallback, no cache; an absent card adds no line and a failed read raises CardReadError with the core's error code.,
+#   comment=The listed programs' progress and report items delegated through _card(room, identity) to ProgramCards.load(..., room=room) with omitted program (_UNSET, never synthetic program=None) so ProgramCards.load reads Room.program(handle, live=False) by PK on the caller's borrowed request Room before display_card projection (program_row_present truthful for both live programs and true orphans; full Reports with 10 visible plus earlier count and briefs; StateRefused and ValueError mapped to CardReadError; absent card adds no line, zero second Store or cache).,
 # ]
 def progress(room: Room, cores) -> dict:
     """The listed programs' progress lines and report items, each read from Room for this request."""

@@ -387,3 +387,72 @@ def test_run_stop_surfaces_waiting_mail_pending_ids_details_and_remedy_without_s
     finally:
         store.close()
 
+
+def test_show_historical_card_without_program_row_and_honest_headers(env, capsys):
+    """oc.sh card --show [--json] reads historical cards cleanly with honest headers and preserves absent-card exit 1."""
+    _, _, store, _ = env
+    orphan = "[ap:ORPH01]"
+    untitled = "[ap:NOTITL]"
+
+    CardsStore(store).upsert_card(
+        orphan,
+        purpose_text="Historical card prose.",
+        purpose_at=1800000000.0,
+        purpose_by="Manager-Session-400",
+        purpose_rev=1,
+        purpose_why="initial",
+        result_state="done",
+        result_text="Historical work landed.",
+        result_at=1800000100.0,
+        result_by="Conductor -001",
+    )
+    with store.write("prog") as tx:
+        tx.execute(
+            "INSERT INTO prog_owed VALUES (?, 'migrated-1', 'action', 'Check historical note', 'open', 'batch', NULL, 1, 1800000100.0, 1800000100.0)",
+            (orphan,),
+        )
+        tx.execute("INSERT INTO prog_owed_owners VALUES (?, 'migrated-1', 'dan')", (orphan,))
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, lifecycle) VALUES (?, 'quick', NULL, 'open')",
+            (untitled,),
+        )
+    CardsStore(store).upsert_card(untitled, purpose_text="Present row without title.")
+    assert run_cli(env, [ROOT, "--purpose", "Live purpose"]) == 0
+    capsys.readouterr()
+
+    # 1. Orphan card text --show: honest header, prose + Owed, zero pause line.
+    assert run_cli(env, [orphan, "--show"]) == 0
+    out_orph = capsys.readouterr().out
+    assert out_orph.splitlines()[0] == f"📇 Card · {orphan} (no current program row)"
+    assert "Historical card prose." in out_orph
+    assert "- Dan: Check historical note" in out_orph
+    assert "Paused ·" not in out_orph
+
+    # 2. Orphan card JSON --show: canonical absence projection fields.
+    assert run_cli(env, [orphan, "--show", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["program_row_present"] is False
+    assert payload["shows"] is None
+    assert payload["title"] is None
+    assert payload["pause_line"] is None
+    assert payload["kind"] is None
+
+    # 3. Live titled program keeps exact title header and program_row_present=True.
+    assert run_cli(env, [ROOT, "--show"]) == 0
+    out_live = capsys.readouterr().out
+    assert out_live.splitlines()[0] == f"📇 Card · Card CLI fixture · {ROOT}"
+    assert run_cli(env, [ROOT, "--show", "--json"]) == 0
+    live_payload = json.loads(capsys.readouterr().out)
+    assert live_payload["program_row_present"] is True
+
+    # 4. Present program row with title=None avoids duplicated handle and avoids '(no current program row)'.
+    assert run_cli(env, [untitled, "--show"]) == 0
+    out_untitled = capsys.readouterr().out
+    assert out_untitled.splitlines()[0] == f"📇 Card · {untitled}"
+
+    # 5. Missing card + missing program still exits 1 with not_found.
+    assert run_cli(env, ["[ap:NOPE99]", "--show"]) == 1
+    assert "not_found" in capsys.readouterr().err
+
+

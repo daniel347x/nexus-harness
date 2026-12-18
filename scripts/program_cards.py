@@ -1,6 +1,7 @@
 """One card writer and Room-only card projections; Workflowy is a one-way mirror."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -110,18 +111,58 @@ def dan_owed(owed):
     return [i for i in items or () if i["state"] == "open" and "dan" in i["owners"]]
 
 
+def _room_envelope(answer):
+    if not isinstance(answer, Mapping):
+        raise ValueError(f"malformed Room answer envelope: expected mapping, got {type(answer).__name__}")
+    ok = answer.get("ok")
+    if not isinstance(ok, bool):
+        raise ValueError(f"malformed Room answer envelope: ok must be bool, got {ok!r}")
+    if ok:
+        if answer.get("error") is not None:
+            raise ValueError(f"malformed Room success envelope carries error: {answer.get('error')!r}")
+        return True, None, None
+    err = answer.get("error")
+    if "code" in answer:
+        code = answer["code"]
+    elif isinstance(err, Mapping):
+        code = err.get("code")
+    else:
+        code = None
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError(f"malformed Room error envelope: missing string code in {answer!r}")
+    if "message" in answer:
+        message = answer["message"]
+    elif isinstance(err, Mapping):
+        message = err.get("message")
+    else:
+        message = None
+    if message is None:
+        message = ""
+    elif not isinstance(message, str):
+        raise ValueError(f"malformed Room error envelope: message must be string, got {type(message).__name__}")
+    return False, code, message
+
+
 def room_data(answer, *, missing=False):
-    if answer["ok"]:
-        return answer["data"]
-    if missing and answer["code"] == "not_found":
+    ok, code, message = _room_envelope(answer)
+    if ok:
+        data = answer.get("data")
+        if not isinstance(data, Mapping):
+            raise ValueError(f"malformed Room data envelope: expected mapping data, got {type(data).__name__}")
+        return data
+    if missing and code == "not_found":
         return None
-    raise StateRefused(answer["code"], answer["message"])
+    raise StateRefused(code, message)
 
 
 def room_items(answer):
-    if not answer["ok"]:
-        raise StateRefused(answer["code"], answer["message"])
-    return answer["items"]
+    ok, code, message = _room_envelope(answer)
+    if not ok:
+        raise StateRefused(code, message)
+    items = answer.get("items")
+    if not isinstance(items, list):
+        raise ValueError(f"malformed Room items envelope: expected list items, got {type(items).__name__}")
+    return items
 
 
 def index_reports(items):
@@ -273,17 +314,25 @@ def _paused_reason(program, *, now):
 #   id=program-cards@display_card,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Project only Room's explicit pause until why and ref plus its shown state and title onto a retained card; expired or absent pauses add no active pause line and no resume or inferred state is read.,
+#   comment=Project explicit program_row_present (True with Room pause_line, shows and title from program; False with None fields only when program is None after verified absence), raising ValueError on non-mapping program and inferring zero lifecycle or completion.,
 # ]
 def display_card(card, program=None, *, now=None):
-    """Attach only Room's explicit pause fields and display status."""
+    """Attach only Room's explicit pause fields, program presence, and display status."""
     if card is None:
         return None
+    if program is not None and not isinstance(program, Mapping):
+        raise ValueError(f"display_card program must be a mapping or None, got {type(program).__name__}")
     shown = deepcopy(card)
     if program is not None:
+        shown["program_row_present"] = True
         shown["pause_line"] = _paused_reason(program, now=time.time() if now is None else now)
         shown["shows"] = program["shows"]
         shown["title"] = program["title"]
+    else:
+        shown["program_row_present"] = False
+        shown["pause_line"] = None
+        shown["shows"] = None
+        shown["title"] = None
     return shown
 
 
@@ -328,7 +377,7 @@ def render_note(parts):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,opc-cards-reports,
 #   kind=ast,
-#   comment=Room-only card loader and retained prose writer: load and all read Room.card plus full Room.owed and Room.reports with briefs then require Room.program(live=False) without missing=True (raising StateRefused not_found when no programs row exists) before display_card; whole one-way pages use recorded handles or an act-created handle recorded once with no scan local cache flock or page readback.,
+#   comment=Room-only card loader and retained prose writer: load and all accept optional already-verified program row or None (program=_UNSET reads Room.program(handle, live=False) by PK with missing=True so unread presence never becomes None), raise StateRefused on read failures and ValueError on malformed envelopes; _mirror still requires a programs row when no card exists, and whole one-way pages use recorded handles or an act-created handle recorded once with no scan local cache flock or page readback.,
 # ]
 class ProgramCards:
     def __init__(self, *, store=None, clock=time.time, warn=_warn):
@@ -344,7 +393,13 @@ class ProgramCards:
             if owned:
                 store.close()
 
-    def load(self, root, *, strict=False, store=None, room=None):
+    # @beacon[
+    #   id=program-cards@ProgramCards.load,
+    #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
+    #   kind=ast,
+    #   comment=Single shared card-without-program Room loader: reads Room.card plus full Room.owed and Room.reports with briefs on the supplied or opened Room, accepts optional already-verified program row or None (program=_UNSET reads Room.program(handle, live=False) by PK with missing=True so unread presence never becomes None), projects through display_card, returns None on missing card, raises StateRefused on Room failures and ValueError on malformed envelopes, and closes only a Room it opened itself.,
+    # ]
+    def load(self, root, *, store=None, room=None, program=_UNSET):
         opened = Room.open() if room is None and store is None and self.store is None else None
         room = room or (Room.over(store or self.store, clock=self.clock) if opened is None else opened)
         try:
@@ -355,7 +410,8 @@ class ProgramCards:
             card = typed_card(raw, owed=room_items(room.owed(program=handle, limit=_ALL_ROWS)),
                               reports=room_items(room.reports(program=handle, include_also=True,
                                                                include_briefs=True, limit=_ALL_ROWS)))
-            program = room_data(room.program(handle, live=False))
+            if program is _UNSET:
+                program = room_data(room.program(handle, live=False), missing=True)
             return display_card(card, program, now=self.clock())
         finally:
             if opened is not None:
