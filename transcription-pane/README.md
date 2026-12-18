@@ -1097,26 +1097,33 @@ first (a tree by its root); rows carry their backend flag and, having no program
 Manager-Session-NNN". A busy or waiting tree moves to Running now whole, with a stub at home, like a program; the
 role filter flattens it with a `Quick workers ▸ …` breadcrumb; selecting a session opens its lead.
 
-**Standing agents.** At the top of the list, above every section, **Standing agents** holds Dan's two standing
-operational sessions, 🎛️ the allocator agent and 📥 the inbox agent, on the desktop and phone Programs alike
-(`static/standing-agents.js` and `.css`, in its own `<section>` of the scroller). Folded, its heading shows both statuses
-(`🎛️ covering · 📥 stopped`, red while one is overdue); a tap opens it, remembered on this device. Each row is its agent's
-own `oc.sh allocator_agent status --json` / `oc.sh inbox_agent status --json`, read through `GET /api/standing-agents`
-every 20 s while Programs shows (↻ reads again): the status word, its Allocator-NNN or Inbox-NNN title, what it is doing in
-Eastern time (the allocator's last and next wake; the inbox's batch out with the primary, held items and when the batch is
-due, items still waiting for a disposition), its session page, and, when it is not covering, the CLI's own reason.
-**▤** (phone **Chat ›**) opens its conversation as its Programs row does: the desktop through `opcSidebar.openRunning`,
-the phone as Read › (an OpenCode inbox by its `ses_` id, a Claude allocator through the live host listing's handles).
-**📜 History** (phone **History ›**): the inbox's opens a sheet over Programs (a pop-over on the desktop, the whole frame
-on the phone) from `GET /api/standing-agents/inbox-log` (24 h · 7 days · All): **Items** (one card per item, newest
-first: what came in, then held, settled or answered by the inbox, batched, answered by the primary, relayed), **Batches**
-(each batch as the primary read it, its reply, its relays) and **Log** (every event). The allocator keeps no message log:
-its 📜 opens its Dock [ap:5HJ140] in 📄 View, read as a Dock (each Allocator-NNN page with its ⏱️ wake records). The
-server side is `standing_agents.StandingAgents`: one `bash scripts/oc.sh … --json` child per reading in its own process
-group off the request thread, its object unchanged, a status reused 15 s and a log window 10 s, stopped after 60 s;
-nothing is stored, and the two sessions stay in Quick workers and helpers as before. Activation: the guarded pane-server
-restart (the two routes), then a desktop and `/m` reload; until then the group says it needs that restart, and the
-allocator's Dock still opens.
+**Standing agents.** At the top of Programs, the desktop and phone show the held roles declared in
+`config/standing_roles.toml`, joined to their App display pointers by `app_metadata._standing`; there is no fixed
+two-role inventory. The group has its own section (`static/standing-agents.js` and `.css`), and its fold is remembered
+on this device. `GET /api/standing-agents` is read every 20 s while Programs is visible; ↻ requests another reading.
+
+The server owner is `standing_agents.StandingAgents`. On every request it reads `Room.seat("role:‹name›")` and, for
+an actual holder, `Room.session(holder)`. The display says **covering** for an open holder whose process is not gone,
+**stopped** for no holder, a closing holder or a gone process, and **unknown** when the process is `not known`.
+Unreadable Room or role declarations answer by name. The response carries the recorded engine and socket; it does
+not manufacture last-wake, next-wake, batch or held-item counts. The engine-loop line reads the operating system's
+`systemctl show` facts for `oc-engine`, not an agent heartbeat.
+
+**▤** (phone **Chat ›**) uses the holder's recorded engine, never its id's shape. Desktop opens through
+`opcSidebar.openRunning`; phone sends the existing open-session message, using the host listing's own handles where
+needed. Missing engine or conversation evidence is reported instead of guessed.
+
+**📜 History** (phone **History ›**) opens the inbox sheet over Programs, with **Items**, **Batches** and **Log**
+views and 24 h · 7 days · All windows. Its current server source is `Room.messages(to="role:inbox")`, paged across
+the core's own message states. Each entry carries that message's id, key, sender, kind, state and timestamps; it is
+not a private inbox-disposition or batch-event ledger. The existing Items and Batches presenters require their own
+event shapes, so their presence is not proof that the current Mail response supplies batch history. The allocator's
+History action opens its Dock [ap:5HJ140] in View, read as a Dock, with its session pages and wake records.
+
+Standing reads have no cache, reuse window, status subprocess, background watcher or caller timeout: every request
+reads Room and the operating system again. The shared child reader retained in this module serves `backup_status`,
+not standing status. A changed App snapshot requires the Manager-owned pane-server restart first, then desktop and
+`/m` reload; source publication or browser reload alone does not establish resident activation.
 
 Every full/quick program root, in Running now or its home section, also has three fixed-width,
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session

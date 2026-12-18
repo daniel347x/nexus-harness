@@ -278,3 +278,19 @@ def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags()
         "--queue-care", "--keep-hold", "--self-resume", "--aim", "--buffer", "--next-wake", "--no-view",
     ):
         assert retired not in text
+
+
+def test_readme_standing_agents_describes_the_room_reader_without_child_cache() -> None:
+    raw = (PANE_DIR / "README.md").read_text(encoding="utf-8")
+    text = raw.split("**Standing agents.**", 1)[1].split("\n\nEvery full/quick program root", 1)[0]
+    for retired in (
+        "allocator_agent status", "inbox_agent status", "status reused 15 s",
+        "log window 10 s", "stopped after 60 s", "Dan's two standing",
+    ):
+        assert retired not in text
+    for current in (
+        "config/standing_roles.toml", "Room.seat", "Room.session", "Room.messages",
+        "systemctl show", "not known", "every request", "no cache",
+        "recorded engine", "Items", "Batches", "Log",
+    ):
+        assert current in text
