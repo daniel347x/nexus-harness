@@ -4,7 +4,7 @@
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_map_refresh.sh "<REPO_FOLDER_UUID>" \
 #        --mode folder [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run] [--no-notify]
 #
-# Runs from WSL (where the conductor lives). Same plumbing as oc_seat.sh / oc_self_resume.sh:
+# Runs from WSL (where the conductor lives). Same interpreter plumbing as oc_seat.sh:
 #   • selects Python via _oc_wsl_env.sh ($OC_PY, else the companion ext4 venv, else python3)
 #   • Python resolves the Workflowy MCP endpoint strictly via workflowy_endpoint.endpoint() in oc_common.WorkflowyHTTP
 # then hands everything to oc_map_refresh.py. A repository-root --mode folder call resolves the node via the daemon,

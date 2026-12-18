@@ -8,6 +8,12 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent
 
 
+@pytest.mark.parametrize("path", ["oc_map_refresh.sh", "_oc_wsl_env.sh"])
+def test_launcher_comments_name_current_wrappers(path):
+    source = (SCRIPTS / path).read_text(encoding="utf-8")
+    assert "oc_self_resume.sh" not in source
+
+
 def test_history_restore_hints_keep_search_without_removed_show():
     source = (SCRIPTS / "history_trim.py").read_text(encoding="utf-8")
     assert "oc.sh history show" not in source
