@@ -1920,17 +1920,26 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (const which of Object.keys(ADDED)) paintAdded(which);
   }
   async function phoneOpenNewManager() {
+    const form=$('new-form'), nameEl=$('new-name'), wasHidden=!!form?.hidden;
     setMoreMenu(false); setChatMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
     void loadFirstMessages(true).catch(e=>newStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.',true));
     if (state.launch) return; // its own status line is already saying how the launch goes
+    if (wasHidden) {
+      if (nameEl) nameEl.value='';
+      if (form?.dataset) form.dataset.managerSession='';
+    }
+    const nameBefore=nameEl ? nameEl.value : '';
     newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
       const d=await apiJson('/api/claude/launch-defaults');
-      if (!$('new-name').value && typeof d.name === 'string') $('new-name').value=d.name;
+      if (nameEl && nameEl.value === nameBefore && !nameBefore && typeof d.name === 'string') {
+        nameEl.value=d.name;
+        if (form?.dataset) form.dataset.managerSession=typeof d.managerSession === 'string' ? d.managerSession : '';
+      }
       const defaults=phoneLaunchDefaults(newRuntime());
       if (typeof defaults.model === 'string' && !$('new-model').dataset.chosen) $('new-model').value=defaults.model;
       if (typeof defaults.effort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=defaults.effort;
-    } catch (e) { if (!$('new-name').value) newStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.',true); }
+    } catch (e) { if (!nameEl?.value) newStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.',true); }
     newChoice();
   }
   // @beacon[
@@ -1985,7 +1994,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId, explicit engine/model/effort (omitting model/effort for OpenCode), non-empty name, and non-empty rendered opening delivered once as M1 with zero follow-up POST /api/send, forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession. Live Room reads follow; refusals reopen the form with words kept and no launch journal, watch timer or automatic retry.,
+  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId, explicit engine/model/effort (omitting model/effort for OpenCode), non-empty name, and non-empty rendered opening delivered once as M1 with zero follow-up POST /api/send, forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession. Accepted primary launches clear m-new-name and dataset.managerSession so the next open takes the fresh Room suggestion; live Room reads follow; refusals reopen the form with name and words kept and no launch journal, watch timer or automatic retry.,
   // ]
   async function phoneLaunchManager(given={}) {
     const isSub=!!given.sub;
@@ -2056,6 +2065,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (isSub && $('sub-form')) {
       if ($('sub-text')) $('sub-text').value='';
       $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf='';
+    } else if (!isSub) {
+      if ($('new-name')) $('new-name').value='';
+      if ($('new-form')?.dataset) $('new-form').dataset.managerSession='';
     }
     state.launch={...state.launch,sid,phase:'waiting'}; renderNewManager();
     // Select the returned session and read live Room state fresh; no timer or retry.

@@ -2061,10 +2061,17 @@ function placeNewBox(choicesSlot, here = false) {
 //   id=opc-pane@openNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Opens the existing New Manager form and reads its suggested name, typed managerSession and runtime defaults; late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page. The parallel default-first-message fill does not replace a destination edited during that read.,
+//   comment=Opens the existing New Manager form and reads its suggested name, typed managerSession and runtime defaults; reopening a closed box clears any stale name before the read and an already-open box refreshes an untouched previous suggestion, while preserving a name typed in that open box (including while the read is in flight). Late reads focus its name only while parent and form-document focus are unchanged and no Reply or note editor covers the page. The parallel default-first-message fill does not replace a destination edited during that read.,
 // ]
 async function openNewManager(here = false) {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
+  const nameEl = nm('claude-new-name');
+  if (form.hidden) {
+    if (nameEl) nameEl.value = '';
+    if (form.dataset) form.dataset.managerSession = '';
+  }
+  const prevSuggested = typeof state.launchDefaults?.name === 'string' ? state.launchDefaults.name : '';
+  const nameBefore = nameEl ? nameEl.value : '';
   if (nm('claude-new-sub-form')) nm('claude-new-sub-form').hidden = true;
   placeNewBox('claude-new-choices-slot', here);
   form.hidden = false;
@@ -2076,8 +2083,8 @@ async function openNewManager(here = false) {
   try {
     const d = await claudeRequest('/api/claude/launch-defaults');
     state.launchDefaults = d;
-    if (!nm('claude-new-name').value) {
-      nm('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
+    if (nameEl && nameEl.value === nameBefore && (!nameBefore || (prevSuggested && nameBefore === prevSuggested))) {
+      nameEl.value = typeof d.name === 'string' ? d.name : '';
       if (form.dataset) form.dataset.managerSession = typeof d.managerSession === 'string' ? d.managerSession : '';
     } else if (form.dataset && !form.dataset.managerSession && typeof d.managerSession === 'string') {
       form.dataset.managerSession = d.managerSession;
@@ -2085,9 +2092,9 @@ async function openNewManager(here = false) {
     const defaults = nativeLaunchDefaults(nm('manager-new-runtime')?.value === 'antigravity' ? 'antigravity' : 'claude');
     if (typeof defaults.model === 'string' && !nm('claude-new-model').dataset?.chosen) nm('claude-new-model').value = defaults.model;
     if (typeof defaults.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = defaults.effort;
-  } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
+  } catch (e) { if (!nameEl?.value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
   if ((nm('manager-new-runtime')?.value || 'claude') !== 'claude') await newManagerRuntime();
-  if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) nm('claude-new-name').focus?.();
+  if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) nameEl?.focus?.();
 }
 // @beacon[
 //   id=opc-pane@nativeLaunchDefaults,
@@ -2155,7 +2162,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort, non-empty name, and non-empty rendered opening (for both primary and ↳ launches, delivered once as M1 with zero follow-up POST /api/send), forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
+//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort, non-empty name, and non-empty rendered opening (for both primary and ↳ launches, delivered once as M1 with zero follow-up POST /api/send), forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Accepted primary launches clear claude-new-name and dataset.managerSession so the next open takes the fresh Room suggestion; refusals keep the form's name and opening Sendable and refresh live Room state; no timer, journal or client retry.,
 // ]
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
@@ -2209,6 +2216,10 @@ async function launchNewManager(given={}) {
     };
     const data = await apiJson('/api/launch-manager', body);
     const sid = data.sid || data.session_id || data.session?.id || data.result?.sid || data.result?.session_id || data.id || null;
+    if (subSessionOf === null) {
+      if (nm('claude-new-name')) nm('claude-new-name').value = '';
+      if (form?.dataset) form.dataset.managerSession = '';
+    }
     launch.phase = 'waiting';
     newManagerStatus(name + ' launched' + (sid ? ' · session ' + sid + (opening ? ' · first message sent' : '') : ' · the reply named no session id; check Manager Sessions') + '. Your draft is kept.');
     notifySessions({ type: 'host-launch' });

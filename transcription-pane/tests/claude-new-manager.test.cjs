@@ -21,7 +21,7 @@ function oldTarget() {
 function setup({launchError = null, launchReply = {}, managerNames = [], primarySeatNumber = 219, order = true, storage, defaults = null, holdLaunch = null} = {}) {
   const f = pane({storage});
   if (order) vm.runInContext(ORDER, f.ctx);
-  vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,launchNewManagerBox,saveFirstMessages,wireNewManager})', f.ctx);
+  vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,launchNewManagerBox,closeNewBox,saveFirstMessages,wireNewManager})', f.ctx);
   f.api.state.backend = 'claude';
   f.api.state.claudeTarget = oldTarget();
   const server = {calls: [], launches: [], sends: [], posted: [], launchError, launchReply, launchSid: SID,
@@ -387,4 +387,78 @@ test('renderNewManager follows the backend and the launch/in-flight state', () =
   assert.deepEqual(['claude-new-sub-send','claude-new-launch'].map(id => f.el(id).disabled), [true,true]);
   f.api.state.sending = false; f.api.renderNewManager();
   assert.deepEqual(['claude-new-sub-send','claude-new-launch'].map(id => f.el(id).disabled), [false,false]);
+});
+
+test('New Manager refreshes the owner suggested name after launch and close/reopen while keeping a name typed in that open box', async () => {
+  const {f, server} = setup();
+  vm.runInContext('wireNewManager()', f.ctx);
+  f.el('claude-new-manager-form').hidden = true;
+  let nextNum = 441, holdDefaults = null, failDefaults = false;
+  const baseFetch = f.ctx.fetch;
+  f.ctx.fetch = async (url, options) => {
+    if (url === '/api/claude/launch-defaults') {
+      if (holdDefaults) await holdDefaults;
+      if (failDefaults) return response({error: 'Room unavailable'}, 503);
+      return response({schemaVersion:1, backend:'claude', name:'Manager-Session-'+nextNum, managerSession:String(nextNum),
+        model:'claude-opus-5-5', effort:'xhigh', models:['claude-opus-5-5'], efforts:['high','xhigh']});
+    }
+    return baseFetch(url, options);
+  };
+
+  // 1. First open fills 441; accepted launch clears the name field so the next open shows 442.
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, 'Manager-Session-441');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '441');
+  assert.equal(await f.api.launchNewManagerBox(), true);
+  assert.equal(f.el('claude-new-name').value, '');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '');
+
+  nextNum = 442;
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, 'Manager-Session-442');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '442');
+
+  // 2. Closing without launching and reopening after another seat launches shows the fresh owner number (443).
+  f.api.closeNewBox('claude-new-manager-form');
+  assert.equal(f.el('claude-new-manager-form').hidden, true);
+  nextNum = 443;
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, 'Manager-Session-443');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '443');
+
+  // 3. Reopening while the box is already open with an untouched server suggestion refreshes to 444.
+  nextNum = 444;
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, 'Manager-Session-444');
+  assert.equal(f.el('claude-new-manager-form').dataset.managerSession, '444');
+
+  // 4. A name Dan typed in that same open box is preserved across a pane-move reopen and across a refused launch.
+  f.el('claude-new-name').value = 'My-Custom-444';
+  nextNum = 445;
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, 'My-Custom-444');
+  server.launchError = 'primary_busy';
+  assert.equal(await f.api.launchNewManagerBox(), false);
+  assert.equal(f.el('claude-new-manager-form').hidden, false);
+  assert.equal(f.el('claude-new-name').value, 'My-Custom-444');
+  server.launchError = null;
+
+  // 5. Reopening a closed box clears any stale value immediately; typing while launch-defaults is in flight wins.
+  f.api.closeNewBox('claude-new-manager-form');
+  let releaseDefaults;
+  holdDefaults = new Promise(resolve => { releaseDefaults = resolve; });
+  const pendingOpen = f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, '');
+  f.el('claude-new-name').value = 'Typed-While-Reading';
+  releaseDefaults();
+  holdDefaults = null;
+  await pendingOpen;
+  assert.equal(f.el('claude-new-name').value, 'Typed-While-Reading');
+
+  // 6. Reopening a closed box when launch-defaults fails clears the stale value and reports unavailability.
+  f.api.closeNewBox('claude-new-manager-form');
+  failDefaults = true;
+  await f.api.openNewManager();
+  assert.equal(f.el('claude-new-name').value, '');
+  assert.match(f.el('claude-new-status').textContent, /Suggested name unavailable/);
 });

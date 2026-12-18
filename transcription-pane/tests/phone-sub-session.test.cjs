@@ -151,13 +151,14 @@ function jsonResp(status, data) {
   return { ok: status >= 200 && status < 300, status, headers: {}, text: async () => raw, json: async () => JSON.parse(raw) };
 }
 
-function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false, launchError = null} = {}) {
+function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false, launchError = null, launchDefaults = null} = {}) {
   const { doc, byId } = makeDoc();
   const storage = new Storage();
   const requests = [];
   const launches = [];
   const sends = [];
   let programsOptions = null;
+  let currentLaunchError = launchError;
 
   const nowSec = Math.floor(Date.now() / 1000);
   const managersPayload = {
@@ -190,7 +191,9 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
       if (u === '/api/v2/managers') return jsonResp(200, managersPayload);
       if (u === '/api/usage') return jsonResp(200, { schemaVersion: 1, backend: 'usage', now: nowSec });
       if (u === '/api/claude/launch-defaults') {
-        return jsonResp(200, { schemaVersion: 1, backend: 'claude', name: 'Manager-Session-319', model: 'claude-opus-5-5', effort: 'high' });
+        const reply = typeof launchDefaults === 'function' ? await launchDefaults() : launchDefaults;
+        if (reply && typeof reply === 'object' && 'status' in reply && 'body' in reply) return jsonResp(reply.status, reply.body);
+        return jsonResp(200, { schemaVersion: 1, backend: 'claude', name: 'Manager-Session-319', managerSession: '319', model: 'claude-opus-5-5', effort: 'high', ...(reply || {}) });
       }
       if (u === '/api/claude/first-messages') {
         return jsonResp(200, {
@@ -201,7 +204,7 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
       }
       if (u === '/api/launch-manager') {
         launches.push(body);
-        if (launchError) return jsonResp(409, { ok: false, error: launchError, message: launchError });
+        if (currentLaunchError) return jsonResp(409, { ok: false, error: currentLaunchError, message: currentLaunchError });
         return jsonResp(200, { schemaVersion: 1, session: LAUNCHED_SID, sid: LAUNCHED_SID, session_id: LAUNCHED_SID, parent: body.subSessionOf ? CC_1 : null, role: body.subSessionOf ? 'manager_sub' : 'manager', engine: body.engine, message_id: 42, deduped: false });
       }
       if (u === '/api/send') {
@@ -243,7 +246,7 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
   };
   const stripped = M_JS.replace(/\nphoneManager\.start\(\);\s*$/, '\n');
   vm.runInContext(stripped + '\nglobalThis.__phone = phoneManager;', ctx);
-  return { api: ctx.__phone, byId, requests, launches, sends, managersPayload, getProgramsOptions: () => programsOptions };
+  return { api: ctx.__phone, byId, requests, launches, sends, managersPayload, getProgramsOptions: () => programsOptions, setLaunchError: err => { currentLaunchError = err; } };
 }
 
 test('phone m.html and m.js restore ↳ New sub-session and post subSessionOf + opening without duplicate /api/send', async () => {
@@ -475,4 +478,67 @@ test('ECRB13 F1: phone sub-session stores no dataset.defaultOpening side copy; e
   assert.equal(env.launches[2].opening, 'Only my own words without template.');
   assert.equal(env.launches[2].original, 'Only my own words without template.');
   assert.equal('reply_segments' in env.launches[2], false);
+});
+
+test('phone New Manager refreshes the owner suggested name after launch and close/reopen while keeping a name typed in that open box', async () => {
+  let nextNum = 441, holdDefaults = null, failDefaults = false;
+  const env = createPhoneEnv({
+    launchDefaults: async () => {
+      if (holdDefaults) await holdDefaults;
+      if (failDefaults) return { status: 503, body: { ok: false, error: 'Room unavailable' } };
+      return { name: 'Manager-Session-' + nextNum, managerSession: String(nextNum) };
+    },
+  });
+  await env.api.start();
+
+  // 1. First open fills 441; accepted primary launch clears m-new-name so the next open shows 442.
+  await env.api.openNewManager();
+  assert.equal(env.byId.get('m-new-name').value, 'Manager-Session-441');
+  const firstLaunch = await env.api.launchManager();
+  assert.equal(firstLaunch.acknowledged, true);
+  assert.equal(env.launches[0].name, 'Manager-Session-441');
+  assert.equal(env.byId.get('m-new-name').value, '');
+  assert.equal(env.byId.get('m-new-form').dataset.managerSession || '', '');
+
+  nextNum = 442;
+  await env.api.openNewManager();
+  assert.equal(env.byId.get('m-new-name').value, 'Manager-Session-442');
+
+  // 2. Closing without launching and reopening after another seat launches shows 443.
+  env.byId.get('m-new-close').dispatchEvent({ type: 'click' });
+  assert.equal(env.byId.get('m-new-form').hidden, true);
+  nextNum = 443;
+  await env.api.openNewManager();
+  assert.equal(env.byId.get('m-new-name').value, 'Manager-Session-443');
+
+  // 3. A name Dan typed in that same open box is preserved across an open-box reopen and across a refused launch.
+  env.byId.get('m-new-name').value = 'My-Phone-443';
+  nextNum = 444;
+  await env.api.openNewManager();
+  assert.equal(env.byId.get('m-new-name').value, 'My-Phone-443');
+  env.setLaunchError('primary_busy');
+  const refused = await env.api.launchManager();
+  assert.match(refused.reason, /primary_busy/);
+  assert.equal(env.byId.get('m-new-form').hidden, false);
+  assert.equal(env.byId.get('m-new-name').value, 'My-Phone-443');
+  env.setLaunchError(null);
+
+  // 4. Reopening a closed box clears any stale value immediately; typing while launch-defaults is in flight wins.
+  env.byId.get('m-new-close').dispatchEvent({ type: 'click' });
+  let releaseDefaults;
+  holdDefaults = new Promise(resolve => { releaseDefaults = resolve; });
+  const pendingOpen = env.api.openNewManager();
+  assert.equal(env.byId.get('m-new-name').value, '');
+  env.byId.get('m-new-name').value = 'Phone-Typed-While-Reading';
+  releaseDefaults();
+  holdDefaults = null;
+  await pendingOpen;
+  assert.equal(env.byId.get('m-new-name').value, 'Phone-Typed-While-Reading');
+
+  // 5. Reopening a closed box when launch-defaults fails clears the stale value and reports unavailability.
+  env.byId.get('m-new-close').dispatchEvent({ type: 'click' });
+  failDefaults = true;
+  await env.api.openNewManager();
+  assert.equal(env.byId.get('m-new-name').value, '');
+  assert.match(env.byId.get('m-new-status').textContent, /Suggested name unavailable/);
 });
