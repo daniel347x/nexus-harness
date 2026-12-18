@@ -42,6 +42,8 @@ def test_shared_vectors(vector):
     assert ('refuse' if refusal else 'allow') == vector['expect'], vector['why']
     if 'paths' in vector:
         assert refusal.paths == expand(vector['paths'])
+    if 'code' in vector:
+        assert refusal is not None and refusal.code == vector['code'], vector['why']
 
 
 def test_the_first_vector_is_the_11_23_command_verbatim():
@@ -467,3 +469,215 @@ def test_full_admission_path_admits_approved_and_refuses_unapproved(cfg, decisio
     assert refused is not None and refused.deny is True
     assert refused.record['outcome'] == 'refused'
     assert 'oc.sh ask "role:desk"' in refused.message
+
+
+def test_managed_home_rel_refused_as_managed_exact_descendant_ancestor_and_globs(tmp_path):
+    """managed_home_rel refuses exact roots, descendants, non-protected ancestors, and overlapping globs as code='managed'."""
+    managed_commands = [
+        # Exact roots
+        ('rm -rf ~/.gemini/antigravity-cli', '/tmp'),
+        ('rm -rf ~/.local/state/opencode-companion/claude-headless', '/tmp'),
+        # Descendants (absolute and relative after cd)
+        ('rm -rf ~/.gemini/antigravity-cli/brain/58fcfebb/scratch', '/tmp'),
+        ('cd ~/.gemini/antigravity-cli/brain/58fcfebb && rm -rf scratch', '/tmp'),
+        ('rm -rf ~/.local/state/opencode-companion/claude-headless/run-1', '/tmp'),
+        # Non-protected ancestors containing a managed root
+        ('rm -rf ~/.gemini', '/tmp'),
+        ('rm -rf ~/.local/state', '/tmp'),
+        ('rm -rf ~/.local/state/opencode-companion', '/tmp'),
+        # Overlapping globs (descendant, direct wildcard, prefix, ancestor prefix, pass-through)
+        ('rm -rf ~/.gemini/antigravity-cli/brain/*/scratch', '/tmp'),
+        ('rm -rf ~/.gemini/*', '/tmp'),
+        ('rm -rf ~/.gemini/anti*', '/tmp'),
+        ('rm -rf ~/.local/st*', '/tmp'),
+        ('rm -rf ~/.gemini/*/brain/foo', '/tmp'),
+    ]
+    for command, cwd in managed_commands:
+        refusal = guard.judge(command, cwd, FIXTURE_ENV)
+        assert refusal is not None and refusal.code == 'managed', (command, refusal)
+        assert 'overlaps History-managed store' in refusal.reason, (command, refusal.reason)
+
+    # Non-matching siblings stay default (zero false prefix match).
+    for command in (
+        'rm -rf ~/.gemini/antigravity-cli-other',
+        'rm -rf ~/.gemini/other*',
+        'rm -rf ~/.local/state/opencode-companion/backup',
+    ):
+        refusal = guard.judge(command, '/tmp', FIXTURE_ENV)
+        assert refusal is not None and refusal.code == 'default', (command, refusal)
+
+    # Protected roots and ancestors stay code='danger' (danger_hit precedes managed_hit).
+    for command in (
+        'rm -rf /',
+        'rm -rf "$HOME"',
+        'rm -rf ~/.local',
+        'rm -rf ~/*',
+        'rm -rf /*',
+    ):
+        refusal = guard.judge(command, '/tmp', FIXTURE_ENV)
+        assert refusal is not None and refusal.code == 'danger', (command, refusal)
+
+    # approved, same-command mktemp, and git worktree remove never lift managed.
+    managed_child = ENV['home'] + '/.gemini/antigravity-cli/brain/58fcfebb/scratch'
+    ref_approved = guard.judge(f'rm -rf {managed_child}', '/tmp', FIXTURE_ENV, approved={managed_child})
+    assert ref_approved is not None and ref_approved.code == 'managed'
+
+    ref_mktemp = guard.judge('D=$(mktemp -d "$HOME/.gemini/antigravity-cli/tmp.XXXXXX"); rm -rf "$D"', '/tmp', FIXTURE_ENV)
+    assert ref_mktemp is not None and ref_mktemp.code == 'managed'
+
+    ref_mktemp_p = guard.judge('D=$(mktemp -d -p "$HOME/.gemini/antigravity-cli"); rm -rf "$D"', '/tmp', FIXTURE_ENV)
+    assert ref_mktemp_p is not None and ref_mktemp_p.code == 'managed'
+
+    ref_wt = guard.judge('git worktree remove ~/.gemini/antigravity-cli/wt-1', '/tmp', FIXTURE_ENV)
+    assert ref_wt is not None and ref_wt.code == 'managed'
+
+    # Custom config_path drives managed_hit with zero hardcoded fallback list.
+    base_cfg = json.loads((SCRIPTS.parent / 'config/delete-guard.json').read_text(encoding='utf-8'))
+    custom_cfg = tmp_path / 'custom-delete-guard.json'
+    custom_cfg.write_text(json.dumps({**base_cfg, 'managed_home_rel': ['.custom-managed']}), encoding='utf-8')
+    ref_custom = guard.judge('rm -rf ~/.custom-managed/sub', '/tmp', FIXTURE_ENV, config_path=custom_cfg)
+    assert ref_custom is not None and ref_custom.code == 'managed'
+    ref_old = guard.judge('rm -rf ~/.gemini/antigravity-cli/brain/58fcfebb/scratch', '/tmp', FIXTURE_ENV,
+                          config_path=custom_cfg)
+    assert ref_old is not None and ref_old.code == 'default'
+
+
+def test_managed_refusal_message_skips_decisions_and_desk_notice(cfg, decisions_store, monkeypatch, caplog):
+    """Managed refusal emits purge hint without backup decide/Desk, skips load_active on initial hit, and sends zero Desk notices."""
+    load_calls = []
+    orig_load_active = backup_decisions.load_active
+
+    def spy_load_active(*args, **kwargs):
+        load_calls.append((args, kwargs))
+        return orig_load_active(*args, **kwargs)
+
+    monkeypatch.setattr(backup_decisions, 'load_active', spy_load_active)
+
+    notice_calls = []
+
+    def spy_notice(**kw):
+        notice_calls.append(kw)
+        return {'sent': True, 'key': f"delete-guard:{kw['session']}:{kw['call_id']}"}
+
+    home = decisions_store['home']
+    managed_scratch = home / '.gemini' / 'antigravity-cli' / 'brain' / 'abc' / 'scratch'
+
+    # 1. Initial managed refusal: zero load_active I/O, zero notice_sender calls, truthful purge guidance.
+    dec_managed = guard.check(
+        f'rm -rf {managed_scratch}',
+        '/tmp',
+        session='agy-1',
+        backend='antigravity',
+        env=decisions_store['env'],
+        decisions_dir=decisions_store['decisions'],
+        call_id='call_mgd_1',
+        notice_sender=spy_notice,
+    )
+    assert dec_managed is not None and dec_managed.deny is True
+    assert dec_managed.record['outcome'] == 'refused'
+    assert dec_managed.record['refusal']['code'] == 'managed'
+    assert 'oc.sh history purge --key K [--apply]' in dec_managed.message
+    assert 'oc.sh backup decide' not in dec_managed.message
+    assert 'oc.sh ask "role:desk"' not in dec_managed.message
+    assert 'Nothing in this command ran.' in dec_managed.message
+    assert 'Never rephrase a refused delete to get past the guard.' in dec_managed.message
+    assert load_calls == []
+    assert notice_calls == []
+    assert 'notice' not in dec_managed.record
+
+    # 2. danger and default refusals still invoke notice_sender.
+    dec_danger = guard.check(
+        'rm -rf "$HOME"',
+        '/tmp',
+        session='agy-1',
+        backend='antigravity',
+        env=decisions_store['env'],
+        decisions_dir=decisions_store['decisions'],
+        call_id='call_dng_1',
+        notice_sender=spy_notice,
+    )
+    assert dec_danger is not None and dec_danger.deny is True
+    assert dec_danger.record['refusal']['code'] == 'danger'
+    assert len(notice_calls) == 1 and dec_danger.record['notice']['sent'] is True
+
+    other_child = config_child(decisions_store, 'other-tool')
+    dec_default = guard.check(
+        f'rm -rf {other_child}',
+        '/tmp',
+        session='agy-1',
+        backend='antigravity',
+        env=decisions_store['env'],
+        decisions_dir=decisions_store['decisions'],
+        call_id='call_def_1',
+        notice_sender=spy_notice,
+    )
+    assert dec_default is not None and dec_default.deny is True
+    assert dec_default.record['refusal']['code'] == 'default'
+    assert len(notice_calls) == 2 and dec_default.record['notice']['sent'] is True
+
+    # 3. Mixed <approved-default> <managed>: denies as managed before witness/stamp/consume, with zero Desk notice.
+    approved = config_child(decisions_store, 'approved-dir')
+    record = approved_delete(decisions_store, approved)
+    notice_calls.clear()
+    load_calls.clear()
+    dec_mixed = guard.check(
+        f'rm -rf {approved} {managed_scratch}',
+        '/tmp',
+        session='agy-1',
+        backend='antigravity',
+        env=decisions_store['env'],
+        decisions_dir=decisions_store['decisions'],
+        call_id='call_mix_1',
+        notice_sender=spy_notice,
+    )
+    assert dec_mixed is not None and dec_mixed.deny is True
+    assert dec_mixed.record['outcome'] == 'refused'
+    assert dec_mixed.record['refusal']['code'] == 'managed'
+    assert 'oc.sh history purge --key K [--apply]' in dec_mixed.message
+    assert 'oc.sh backup decide' not in dec_mixed.message
+    assert 'oc.sh ask "role:desk"' not in dec_mixed.message
+    assert notice_calls == []
+    assert 'notice' not in dec_mixed.record
+    live = decision_json(decisions_store, record.decision_id)
+    assert live['targets'][0]['admitted_at'] is None
+    assert receipts(decisions_store) == [] and consumed(decisions_store) == []
+
+    # Mixed <managed-first> <approved-second> skips load_active completely.
+    load_calls.clear()
+    dec_mixed_first = guard.check(
+        f'rm -rf {managed_scratch} {approved}',
+        '/tmp',
+        session='agy-1',
+        backend='antigravity',
+        env=decisions_store['env'],
+        decisions_dir=decisions_store['decisions'],
+        call_id='call_mix_2',
+        notice_sender=spy_notice,
+    )
+    assert dec_mixed_first is not None and dec_mixed_first.deny is True
+    assert dec_mixed_first.record['refusal']['code'] == 'managed'
+    assert load_calls == []
+    assert notice_calls == []
+
+    # 4. Shadow mode logs would_refuse with code='managed' and zero Desk notices.
+    cfg['configure'](mode='shadow')
+    load_calls.clear()
+    notice_calls.clear()
+    with caplog.at_level('WARNING'):
+        dec_shadow = guard.check(
+            f'rm -rf {managed_scratch}',
+            '/tmp',
+            session='agy-1',
+            backend='antigravity',
+            env=decisions_store['env'],
+            decisions_dir=decisions_store['decisions'],
+            call_id='call_shd_1',
+            notice_sender=spy_notice,
+        )
+    assert dec_shadow is not None and dec_shadow.deny is False and dec_shadow.message is None
+    assert dec_shadow.record['outcome'] == 'would_refuse'
+    assert dec_shadow.record['refusal']['code'] == 'managed'
+    assert load_calls == []
+    assert notice_calls == []
+    assert 'notice' not in dec_shadow.record
+    assert any('managed' in rec.message for rec in caplog.records)

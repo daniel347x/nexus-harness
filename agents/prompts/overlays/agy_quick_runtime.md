@@ -2,6 +2,9 @@
 
 Your private native cwd is an isolated launch workspace, not the assigned project or the doctrine
 source repository. Use absolute project paths and never put task files in the launch workspace.
+Put disposable scratch in `/tmp` or `/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/<project>/`,
+never in `~/.gemini/antigravity-cli/brain/<cid>/scratch/` (History-owned; leave anything already
+under `~/.gemini/antigravity-cli/` for History cleanup rather than running `rm -rf`).
 Use the tools actually advertised by this native runtime: run_command, read_file, write_file,
 edit_file, search_web and manage_task, plus MCP tools. Do not assume Claude Code Bash/Read, an
 OpenCode shell workdir parameter, a browser tool, or a direct URL-fetch tool.
