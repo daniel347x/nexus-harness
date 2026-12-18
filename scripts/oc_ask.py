@@ -2,9 +2,10 @@
 """oc_ask.py — send one question through Mail.send and observe its answer in Room (U4-P1 + U4-P7).
 
 Every ask is one keyed Mail.send(kind='ask') row in the one store, using the same next-pause
-delivery default as steering; --queue explicitly requests turn-boundary delivery. --wait and --wait-on run a bounded
-read-only observer over Room.message(root_id), Room.message_by_key('answer:<root_id>'), and
-Room.messages(supersedes=...) without polling turns, reading transcripts, or calling any host.
+delivery default as steering; --queue explicitly requests turn-boundary delivery. Post-commit and
+keyed-retry visibility reads Room.recipient_disposition and emits advisory program-holder context
+without refusing. --wait and --wait-on run a bounded read-only observer over Room.message(root_id)
+and Room.active_answer_for(root_id) without polling turns, reading transcripts, or calling any host.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import anchor_ids  # noqa: E402
 import oc_claude  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
-from engine.msg import vocab  # noqa: E402
+from engine.msg import vocab, worker as msg_worker  # noqa: E402
 from engine.msg.store import Mail  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
@@ -383,40 +384,68 @@ def _capture_workflowy_qa(parent_ap: str, title: str, body: str) -> str:
     return cites[0]
 
 
-class _RoomReadError(Exception):
-    """Non-not_found Room error raised inside _active_answer so observe_answer surfaces it by name."""
-
-    def __init__(self, ans: Mapping[str, Any]) -> None:
-        self.code = ans.get("code")
-        self.message = ans.get("message")
-        super().__init__(f"{self.code}: {self.message}")
-
-
-def _active_answer(room: Room, root_id: int) -> dict[str, Any] | None:
-    """Resolve the active answer for root_id strictly through 2b's locked Room reads."""
-    ans = room.message_by_key(f"answer:{root_id}")
-    if not ans["ok"]:
-        if ans.get("code") == "not_found":
-            return None
-        raise _RoomReadError(ans)
-    cur = ans["data"]
-    visited: set[int] = {int(cur["id"])}
-    while True:
-        sup = room.messages(supersedes=cur["id"])
-        if not sup["ok"]:
-            raise _RoomReadError(sup)
-        if not sup["items"]:
-            break
-        fresh = [item for item in sup["items"] if int(item["id"]) not in visited]
-        if not fresh:
-            break
-        non_returned = [item for item in fresh if item["state"] != "returned"]
-        nxt = non_returned[-1] if non_returned else fresh[-1]
-        visited.add(int(nxt["id"]))
-        cur = nxt
-    if cur["state"] == "returned":
+def advisory_program_context_note(disp: Mapping[str, Any]) -> str | None:
+    """Return an advisory-only context note for an open program holder via oc_claude.evaluate_context_guard."""
+    if disp.get("target_kind") != "program":
         return None
-    return cur
+    holder_state = disp.get("holder_state")
+    if not isinstance(holder_state, Mapping) or holder_state.get("close_requested_at") is not None:
+        return None
+    ev = oc_claude.evaluate_context_guard(holder_state)
+    state = ev.get("state")
+    if state == "ok":
+        return None
+    holder_id = disp.get("holder") or holder_state.get("id") or disp.get("target")
+    target = disp.get("target") or holder_id
+    if state == "not_known":
+        reason = ev.get("reason") or "context reading is not known"
+        return f"context (advisory): {target} holder {holder_id} context is not known ({reason})"
+    tokens = ev.get("context_tokens")
+    eff_win = ev.get("effective_window")
+    frac = ev.get("fraction")
+    line = ev.get("crossed_line")
+    if (
+        isinstance(tokens, int)
+        and isinstance(eff_win, int)
+        and eff_win > 0
+        and isinstance(frac, (int, float))
+        and isinstance(line, (int, float))
+    ):
+        when = oc_claude._format_context_at(ev.get("context_at"))
+        line_name = "land-by" if state == "refuse" else "handoff"
+        return (
+            f"⚠️ context (advisory): {target} holder {holder_id} is at {frac:.0%} of its window "
+            f"({tokens:,} / {eff_win:,} tokens, context_at {when}), at or past its {line_name} line "
+            f"({line:.0%}); message stored (program send not refused)"
+        )
+    return None
+
+
+def emit_delivery_and_context_notes(
+    room: Room,
+    row: Mapping[str, Any],
+    *,
+    out: Callable[[str], Any] = print,
+) -> dict[str, Any] | None:
+    """Read Room.recipient_disposition for a committed message row and emit truthful disposition & advisory notes."""
+    to_addr = row.get("to")
+    delivery = row.get("delivery")
+    if not isinstance(to_addr, str) or not to_addr or not isinstance(delivery, str) or not delivery:
+        return None
+    disp_ans = room.recipient_disposition(to_addr, delivery=delivery, live=True)
+    if not isinstance(disp_ans, Mapping) or not disp_ans.get("ok"):
+        return None
+    disp = disp_ans.get("data")
+    if not isinstance(disp, Mapping):
+        return None
+    vis = msg_worker.format_delivery_disposition(disp, row)
+    if vis is not None:
+        out(vis["message"])
+    if row.get("state") == "waiting":
+        ctx_note = advisory_program_context_note(disp)
+        if ctx_note is not None:
+            out(ctx_note)
+    return vis
 
 
 def observe_answer(
@@ -428,7 +457,7 @@ def observe_answer(
     sleep: Callable[[float], Any] = time.sleep,
     out: Callable[[str], Any] = print,
 ) -> tuple[int, dict[str, Any] | None]:
-    """Bounded read-only observer over Room.message + Room.message_by_key + Room.messages(supersedes=...)."""
+    """Bounded read-only observer over Room.message + Room.active_answer_for (delegating chain walk to Room)."""
     deadline = clock() + max(0.0, float(budget_s))
     while True:
         root_ans = room.message(root_id)
@@ -443,11 +472,14 @@ def observe_answer(
             else:
                 out(f"⚠️ NEEDS ATTENTION: M-{root_id} returned (returned_why: not recorded)")
             return EXIT_ATTENTION, None
-        try:
-            active = _active_answer(room, root_id)
-        except _RoomReadError as err:
-            out(f"⚠️ NEEDS ATTENTION: M-{root_id}: {err.code}: {err.message}")
-            return EXIT_ATTENTION, None
+        ans_res = room.active_answer_for(root_id)
+        if not ans_res["ok"]:
+            if ans_res.get("code") != "not_found":
+                out(f"⚠️ NEEDS ATTENTION: M-{root_id}: {ans_res.get('code')}: {ans_res.get('message')}")
+                return EXIT_ATTENTION, None
+            active = None
+        else:
+            active = ans_res["data"]
         if active is not None:
             body = active.get("body")
             if body is None:
@@ -547,7 +579,7 @@ def _resolve_target(
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Send one correlated kind='ask' message through Mail.send using its steer default unless --queue is explicit, with wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
+#   comment=Send one correlated kind='ask' message through Mail.send using its steer default unless --queue is explicit, with wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, emitting Room.recipient_disposition and advisory program-holder context notes on commit and keyed retry, or re-attach read-only via --wait-on using Room.message and Room.active_answer_for.,
 # ]
 def ask(
     a: argparse.Namespace,
@@ -631,6 +663,7 @@ def ask(
                 existing = hit["data"]
                 mid = int(existing["id"])
                 out(f"📨 sent → {existing['to']} ({existing['state']}) · message M-{mid}")
+                emit_delivery_and_context_notes(room, existing, out=out)
                 if not a.wait:
                     return 0
                 rc, _ans = observe_answer(room, mid, a.max, clock=clock, sleep=sleep, out=out)
@@ -693,6 +726,7 @@ def ask(
 
         mid = int(row["id"])
         out(f"📨 sent → {row['to']} ({row['state']}) · message M-{mid}")
+        emit_delivery_and_context_notes(room, row, out=out)
         if not a.wait:
             return 0
         rc, _ans = observe_answer(room, mid, a.max, clock=clock, sleep=sleep, out=out)

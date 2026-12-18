@@ -759,67 +759,6 @@ def _format_receipt(row: Mapping[str, Any]) -> str:
     return f"M-{row['id']} · to={row['to']} · kind={row['kind']} · delivery={row['delivery']} · state={row['state']}{rec}"
 
 
-def _neon_delivery_visibility_note(room: Room, row: Mapping[str, Any]) -> str | None:
-    """Read-only Room check reporting queued Neon turn-boundary delivery or direct already-closed targets."""
-    to_addr = row.get("to")
-    if not isinstance(to_addr, str) or not to_addr:
-        return None
-    mid = row.get("id")
-    msg_state = row.get("state")
-    is_seat = to_addr in vocab.STANDING_SEATS or to_addr.startswith("program:")
-    if is_seat:
-        if msg_state != "waiting" or row.get("delivery") != "queue":
-            return None
-        seat_ans = room.seat(to_addr)
-        if not isinstance(seat_ans, Mapping) or not seat_ans.get("ok"):
-            return None
-        seat_data = seat_ans.get("data") or {}
-        holder_id = seat_data.get("holder")
-        if not isinstance(holder_id, str) or not holder_id or seat_data.get("engine") != "antigravity":
-            return None
-        live_ans = room.session(holder_id, live=True)
-        if not isinstance(live_ans, Mapping) or not live_ans.get("ok"):
-            return None
-        sess = live_ans.get("data") or {}
-        if sess.get("close_requested_at") is None and sess.get("turn") == "prompt open":
-            return (
-                f"⚠️ neon_prompt_open: M-{mid} to {to_addr} (current holder {holder_id}) is queued for the next "
-                "turn boundary (self-close guarded by waiting_mail_pending; not delivered mid-turn)"
-            )
-        return None
-
-    base_ans = room.session(to_addr, live=False)
-    if not isinstance(base_ans, Mapping) or not base_ans.get("ok"):
-        return None
-    base_sess = base_ans.get("data") or {}
-    if base_sess.get("close_requested_at") is not None:
-        if msg_state == "waiting":
-            return (
-                f"⚠️ target_closed: direct target {to_addr} already has close requested; "
-                f"M-{mid} is waiting and will be returned session_closed"
-            )
-        if msg_state == "returned":
-            why = row.get("returned_why") or "returned"
-            return (
-                f"⚠️ target_closed: direct target {to_addr} already has close requested; "
-                f"M-{mid} is returned ({why})"
-            )
-        return None
-
-    if base_sess.get("engine") != "antigravity" or msg_state != "waiting" or row.get("delivery") != "queue":
-        return None
-    live_ans = room.session(to_addr, live=True)
-    if not isinstance(live_ans, Mapping) or not live_ans.get("ok"):
-        return None
-    sess = live_ans.get("data") or {}
-    if sess.get("close_requested_at") is None and sess.get("turn") == "prompt open":
-        return (
-            f"⚠️ neon_prompt_open: M-{mid} to {to_addr} is queued for the next turn boundary "
-            "(self-close guarded by waiting_mail_pending; not delivered mid-turn)"
-        )
-    return None
-
-
 def _observe_if_requested(
     args: argparse.Namespace,
     room: Room,
@@ -1050,9 +989,7 @@ def _run_impl(
             if hit["ok"]:
                 existing = hit["data"]
                 out(_format_receipt(existing))
-                vis_note = _neon_delivery_visibility_note(room, existing)
-                if vis_note is not None:
-                    out(vis_note)
+                oc_ask.emit_delivery_and_context_notes(room, existing, out=out)
                 return _observe_if_requested(args, room, int(existing["id"]), clock=clock, sleep=sleep, out=out)
             if hit.get("code") != "not_found":
                 _err(f"REFUSED: {hit.get('code')}: {hit.get('message')}")
@@ -1254,9 +1191,7 @@ def _run_impl(
         if record_ap is not None:
             if not created:
                 out(f"{_format_receipt(row)} · deduplicated; orphan record {record_ap} not frozen")
-                vis_note = _neon_delivery_visibility_note(room, row)
-                if vis_note is not None:
-                    out(vis_note)
+                oc_ask.emit_delivery_and_context_notes(room, row, out=out)
                 return _observe_if_requested(args, room, int(row["id"]), clock=clock, sleep=sleep, out=out)
             basis_ref = f"M-{row['id']}"
             try:
@@ -1269,9 +1204,7 @@ def _run_impl(
                 return EXIT_FREEZE_FAILED
 
         out(_format_receipt(row))
-        vis_note = _neon_delivery_visibility_note(room, row)
-        if vis_note is not None:
-            out(vis_note)
+        oc_ask.emit_delivery_and_context_notes(room, row, out=out)
         return _observe_if_requested(args, room, int(row["id"]), clock=clock, sleep=sleep, out=out)
     finally:
         if owned_store is not None:
@@ -1282,7 +1215,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and G7, deduplicate before optional capture, and commit one correlated ask or steer through Mail.send with steer delivery unless --queue is explicit. Preserve --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes and read-only delivery observations. --resend delegates once to the existing Room mail-resolution owner without a second send or delivery path.,
+#   comment=Single oc.sh steer path: resolve I-3 caller and explicit Room target, enforce speaker/Manager admission and direct-session G7, deduplicate before optional capture, and commit one correlated ask or steer through Mail.send with steer delivery unless --queue is explicit. Reports delivery-aware Room.recipient_disposition and advisory program-holder context (never refusing program steers) on commit and keyed retry; preserves --about, delegated rulings, recorded follow-ups, frozen record acknowledgements, F6 scheduled wakes, and --resend via Room mail-resolution.,
 # ]
 def run(
     args: argparse.Namespace,

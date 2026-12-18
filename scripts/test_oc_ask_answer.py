@@ -64,11 +64,14 @@ def _seed_session(
     context_window: int | None = None,
     context_at: float | None = None,
     context_target: float | None = None,
+    pid: int | None = None,
+    pid_start: int | None = None,
+    boot_id: str | None = None,
 ) -> dict[str, str]:
     gen = 1 if engine in ("claude", "antigravity") else None
     secret = f"sec-{sid}" if engine in ("claude", "antigravity") else None
     bhash = _sha256(secret) if secret else None
-    boot_id = "boot-ask-1" if engine in ("claude", "antigravity") else None
+    eff_boot_id = boot_id if boot_id is not None else ("boot-ask-1" if engine in ("claude", "antigravity") else None)
     run_dir = "/tmp/run-ask" if engine in ("claude", "antigravity") else None
 
     with store.write("state") as tx:
@@ -76,11 +79,11 @@ def _seed_session(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
                 model, requested_model,
-                generation, boot_id, binding_sha256, run_dir,
+                generation, pid, pid_start, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
                 context_tokens, context_window, context_at, context_target,
                 started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
             (
                 sid,
                 engine,
@@ -90,7 +93,9 @@ def _seed_session(
                 model,
                 requested_model,
                 gen,
-                boot_id,
+                pid,
+                pid_start,
+                eff_boot_id,
                 bhash,
                 run_dir,
                 seat,
@@ -534,8 +539,20 @@ def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_h
     assert mgr_hi["state"] == "ok"
 
 
-def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(tmp_path: Path) -> None:
+def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """WO 17 / F15: real Room.session G7 enforcement on oc_ask (exact sid and socket targets)."""
+    from engine.state import process as state_process
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "7721").mkdir(parents=True, exist_ok=True)
+    (fake_proc / "7721" / "stat").write_text("7721 (claude) S " + "0 " * 18 + "8821\n", encoding="utf-8")
+    fake_boot = tmp_path / "boot_id"
+    fake_boot.write_text("boot-ask-1\n", encoding="utf-8")
+    monkeypatch.setattr(state_process, "PROC", fake_proc)
+    monkeypatch.setattr(state_process, "BOOT_ID_PATH", fake_boot)
+
     store = _open_store(tmp_path)
     try:
         asker_env = _seed_session(store, "ses_g7_asker", socket="[ap:ASKG70]")
@@ -549,6 +566,8 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(t
             context_tokens=660_000,
             context_window=1_000_000,
             context_at=1797354000.0,  # 2026-12-15T17:00:00Z
+            pid=7721,
+            pid_start=8821,
         )
         _seed_session(
             store,
@@ -559,6 +578,8 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(t
             context_tokens=620_000,
             context_window=1_000_000,
             context_at=1797354000.0,
+            pid=7721,
+            pid_start=8821,
         )
         _seed_session(
             store,
@@ -569,6 +590,8 @@ def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(t
             context_tokens=400_000,
             context_window=1_000_000,
             context_at=1797354000.0,
+            pid=7721,
+            pid_start=8821,
         )
         qf = _write_q(tmp_path, "qg7.md", "Context guard test.")
         captures: list[str] = []
@@ -694,7 +717,7 @@ def test_ask_g7_not_known_fill_or_profile_sends_and_says_so(tmp_path: Path, monk
 
 
 def test_ask_wait_observer_reads_message_by_key_only_and_exits_2_on_max(tmp_path: Path) -> None:
-    """CQ-1: observe_answer reads ONLY Room.message, Room.message_by_key('answer:<id>'), and Room.messages(supersedes=...)."""
+    """CQ-1 / Range 2A: observe_answer delegates strictly to Room.message and Room.active_answer_for (single Room chain walker)."""
     store = _open_store(tmp_path)
     try:
         asker_env = _seed_session(store, "ses_wait_asker")
@@ -712,13 +735,9 @@ def test_ask_wait_observer_reads_message_by_key_only_and_exits_2_on_max(tmp_path
                 self.calls.append(("message", message_id))
                 return self._inner.message(message_id)
 
-            def message_by_key(self, key: str) -> dict[str, Any]:
-                self.calls.append(("message_by_key", key))
-                return self._inner.message_by_key(key)
-
-            def messages(self, **kwargs: Any) -> dict[str, Any]:
-                self.calls.append(("messages", kwargs))
-                return self._inner.messages(**kwargs)
+            def active_answer_for(self, root: int | str) -> dict[str, Any]:
+                self.calls.append(("active_answer_for", root))
+                return self._inner.active_answer_for(root)
 
             def __getattr__(self, name: str) -> Any:
                 raise AssertionError(f"unexpected Room method called by observe_answer: {name}")
@@ -737,10 +756,10 @@ def test_ask_wait_observer_reads_message_by_key_only_and_exits_2_on_max(tmp_path
         assert rc == 2
         assert got is None
         assert ("message", root_id) in rec.calls
-        assert ("message_by_key", f"answer:{root_id}") in rec.calls
-        assert all(name in ("message", "message_by_key", "messages") for name, _ in rec.calls)
+        assert ("active_answer_for", root_id) in rec.calls
+        assert all(name in ("message", "active_answer_for") for name, _ in rec.calls)
 
-        # 2. First answer lands, then a superseding revision lands -> observer follows supersedes chain and returns 0
+        # 2. First answer lands, then a superseding revision lands -> Room.active_answer_for follows supersedes chain and returns 0
         ans1, _ = mail.send(kind="answer", reply_to=root_id, body="Initial answer", env=ans_env)
         ans2, _ = mail.send(
             kind="steer",
@@ -756,7 +775,7 @@ def test_ask_wait_observer_reads_message_by_key_only_and_exits_2_on_max(tmp_path
         assert rc2 == 0
         assert got2 is not None and got2["id"] == ans2["id"]
         assert printed == ["Revised answer"]
-        assert ("messages", {"supersedes": ans1["id"]}) in rec2.calls
+        assert ("active_answer_for", root_id) in rec2.calls
 
         # 3. Root ask marked returned -> observer exits 4
         ask_ret, _ = mail.send(kind="ask", body="Drop me", key="ask:ses_wait_asker:w2", to="ses_wait_target", env=asker_env)
@@ -1023,20 +1042,20 @@ def test_observe_answer_surfaces_non_not_found_room_errors_without_stale_answer(
         root_id = ask_row["id"]
         real_room = Room.over(store)
 
-        # 1. Non-not_found error from Room.message_by_key surfaces immediately (exit 4, not timeout exit 2)
-        class KeyErrorRoom:
+        # 1. Non-not_found error from Room.active_answer_for surfaces immediately (exit 4, not timeout exit 2)
+        class ErrorAnswerRoom:
+            def __init__(self, msg: str) -> None:
+                self._msg = msg
+
             def message(self, message_id: int | str) -> dict[str, Any]:
                 return real_room.message(message_id)
 
-            def message_by_key(self, key: str) -> dict[str, Any]:
-                return {"ok": False, "code": "unknown_coverage", "message": "stale schema floor"}
-
-            def messages(self, **kwargs: Any) -> dict[str, Any]:
-                return real_room.messages(**kwargs)
+            def active_answer_for(self, root: int | str) -> dict[str, Any]:
+                return {"ok": False, "code": "unknown_coverage", "message": self._msg}
 
         lines_key: list[str] = []
         rc_key, got_key = oc_ask.observe_answer(
-            KeyErrorRoom(),  # type: ignore[arg-type]
+            ErrorAnswerRoom("stale schema floor"),  # type: ignore[arg-type]
             root_id,
             10.0,
             out=lines_key.append,
@@ -1045,7 +1064,7 @@ def test_observe_answer_surfaces_non_not_found_room_errors_without_stale_answer(
         assert got_key is None
         assert any("unknown_coverage" in line and "stale schema floor" in line for line in lines_key)
 
-        # 2. Error from Room.messages(supersedes=...) surfaces immediately (exit 4, NEVER stale answer exit 0)
+        # 2. Even after an answer + revision exist, Room.active_answer_for error surfaces immediately (NEVER stale answer exit 0)
         ans1, _ = mail.send(kind="answer", reply_to=root_id, body="STALE SUPERSEDED ANSWER", env=ans_env)
         mail.send(
             kind="steer",
@@ -1056,19 +1075,9 @@ def test_observe_answer_surfaces_non_not_found_room_errors_without_stale_answer(
             env=ans_env,
         )
 
-        class SupersedesErrorRoom:
-            def message(self, message_id: int | str) -> dict[str, Any]:
-                return real_room.message(message_id)
-
-            def message_by_key(self, key: str) -> dict[str, Any]:
-                return real_room.message_by_key(key)
-
-            def messages(self, **kwargs: Any) -> dict[str, Any]:
-                return {"ok": False, "code": "unknown_coverage", "message": "sqlite read failed"}
-
         lines_sup: list[str] = []
         rc_sup, got_sup = oc_ask.observe_answer(
-            SupersedesErrorRoom(),  # type: ignore[arg-type]
+            ErrorAnswerRoom("sqlite read failed"),  # type: ignore[arg-type]
             root_id,
             10.0,
             out=lines_sup.append,

@@ -92,6 +92,10 @@ def _seed_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Store,
             "UPDATE messages SET state = 'passed', passed_to = 'agy_seat_holder', generation = 1, passed_seq = 1, replied_at = NULL WHERE id = ?",
             (m_seat_p["id"],),
         )
+        tx.execute(
+            "UPDATE sessions SET seat_input = ? WHERE id = 'agy_seat_holder'",
+            (m_seat_p["id"],),
+        )
 
         # 3. Idle Neon worker (replied_at IS NOT NULL -> 'no prompt open')
         tx.execute(

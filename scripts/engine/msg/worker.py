@@ -32,7 +32,14 @@ from ..state import (
     sessions as state_sessions,
 )
 from ..store import Store
-from .vocab import STANDING_SEATS, parse_message_id
+from .vocab import (
+    DELIVERIES,
+    STANDING_SEATS,
+    InvalidEnvelope,
+    InvalidRecipient,
+    parse_message_id,
+    parse_recipient,
+)
 
 DEFAULT_HALT_LOCK = Path("/var/lib/oc-tripwire/halt.lock")
 ROOM_ANSWER_CMD = (
@@ -90,33 +97,496 @@ def _target_program_lifecycle(tx: Any, to_addr: str, target_session: Mapping[str
     return None if prow is None else prow["lifecycle"]
 
 
-def resolve_target_session(tx: Any, to_addr: str) -> dict[str, Any] | None:
-    """Resolve a canonical message `to` address to its current target `sessions` row, or None."""
-    if to_addr.startswith("program:"):
-        prog_id = to_addr[len("program:") :]
+# @beacon[
+#   id=msg@inspect_recipient,
+#   slice_labels=opc-mail,opc-addressing,opc-data-questions,
+#   kind=ast,
+#   comment=Single pure delivery-aware recipient-eligibility evaluator shared by MailWorker.check_claim_predicates and Room.recipient_disposition: validates recipient and messages.delivery strictly, evaluates Priorities 1-14 (programs, seats, sessions, close_requested_at, first_input_gate, generation, I-9 OS process, and 38d5b2e59 delivery-aware Neon prompt holds), and returns closed disposition, blocking_state, deliverable_now, action_needed, and claim_reason.,
+# ]
+def inspect_recipient(
+    tx: Any,
+    to_addr: str,
+    *,
+    delivery: str = "steer",
+    message_id: int | None = None,
+    read_proc: Callable[..., str] = state_process.read_process,
+    boot_id_path: Path = state_process.BOOT_ID_PATH,
+) -> dict[str, Any]:
+    """Evaluate recipient structural eligibility and delivery-aware admission in exact Priority 1-14 order."""
+    canonical_target = parse_recipient(to_addr)
+    if not isinstance(delivery, str) or delivery not in DELIVERIES:
+        raise InvalidEnvelope(f"delivery must be 'steer' or 'queue', got {delivery!r}")
+
+    if canonical_target.startswith("program:"):
+        target_kind = "program"
+        prog_id: str | None = canonical_target[len("program:") :]
+    elif canonical_target in STANDING_SEATS:
+        target_kind = "standing_seat"
+        prog_id = None
+    else:
+        target_kind = "session"
+        prog_id = None
+
+    def _result(
+        *,
+        disposition: str,
+        deliverable_now: bool | None,
+        action_needed: str,
+        claim_reason: str | None,
+        program: str | None = prog_id,
+        program_lifecycle: str | None = None,
+        holder_row: dict[str, Any] | None = None,
+        session: dict[str, Any] | None = None,
+        blocking_state: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "target": canonical_target,
+            "target_kind": target_kind,
+            "delivery": delivery,
+            "disposition": disposition,
+            "blocking_state": blocking_state,
+            "deliverable_now": deliverable_now,
+            "action_needed": action_needed,
+            "claim_reason": claim_reason,
+            "program": program,
+            "program_lifecycle": program_lifecycle,
+            "holder": holder_row["id"] if holder_row is not None else None,
+            "holder_row": holder_row,
+            "session": session,
+        }
+
+    program_lifecycle: str | None = None
+    sess: dict[str, Any] | None = None
+
+    # Priorities 1-7: target resolution and program lifecycle checks.
+    if target_kind == "program":
+        assert prog_id is not None
         prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
-        if prow is None or prow["lifecycle"] != "open":
+        if prow is None:
+            return _result(
+                disposition="no_program",
+                deliverable_now=False,
+                action_needed="none",
+                claim_reason="no_target_holder",
+            )
+        program_lifecycle = prow["lifecycle"]
+        if program_lifecycle == "sealed":
+            return _result(
+                disposition="program_sealed",
+                deliverable_now=False,
+                action_needed="reopen_and_resume",
+                claim_reason="no_target_holder",
+                program_lifecycle="sealed",
+            )
+        if program_lifecycle != "open":
+            return _result(
+                disposition="lifecycle_not_recorded",
+                deliverable_now=False,
+                action_needed="declare_lifecycle",
+                claim_reason="no_target_holder",
+                program_lifecycle=program_lifecycle,
+            )
+        srow = tx.execute(
+            "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+            (canonical_target,),
+        ).fetchone()
+        if srow is None:
+            return _result(
+                disposition="no_holder",
+                deliverable_now=False,
+                action_needed="resume_required",
+                claim_reason="no_target_holder",
+                program_lifecycle="open",
+            )
+        sess = dict(srow)
+    elif target_kind == "standing_seat":
+        srow = tx.execute(
+            "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+            (canonical_target,),
+        ).fetchone()
+        if srow is None:
+            return _result(
+                disposition="no_holder",
+                deliverable_now=False,
+                action_needed="seat_recovery_or_launch",
+                claim_reason="no_target_holder",
+            )
+        sess = dict(srow)
+        prog_id = sess.get("program")
+    else:
+        srow = tx.execute("SELECT * FROM sessions WHERE id = ?", (canonical_target,)).fetchone()
+        if srow is None:
+            return _result(
+                disposition="no_session_row",
+                deliverable_now=False,
+                action_needed="none",
+                claim_reason="no_target_holder",
+            )
+        sess = dict(srow)
+        if sess.get("program") is not None:
+            prog_id = str(sess["program"])
+            prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (prog_id,)).fetchone()
+            if prow is None:
+                return _result(
+                    disposition="no_program",
+                    deliverable_now=False,
+                    action_needed="none",
+                    claim_reason="no_target_holder",
+                    program=prog_id,
+                    program_lifecycle=None,
+                    holder_row=sess,
+                    session=None,
+                )
+            program_lifecycle = prow["lifecycle"]
+            if program_lifecycle == "sealed":
+                return _result(
+                    disposition="program_sealed",
+                    deliverable_now=False,
+                    action_needed="none",
+                    claim_reason="no_target_holder",
+                    program=prog_id,
+                    program_lifecycle="sealed",
+                    holder_row=sess,
+                    session=None,
+                )
+            if program_lifecycle != "open":
+                return _result(
+                    disposition="lifecycle_not_recorded",
+                    deliverable_now=False,
+                    action_needed="none",
+                    claim_reason="no_target_holder",
+                    program=prog_id,
+                    program_lifecycle=program_lifecycle,
+                    holder_row=sess,
+                    session=None,
+                )
+
+    assert sess is not None
+
+    # Priority 8: close requested on resolved holder / target session.
+    if sess["close_requested_at"] is not None:
+        if target_kind == "program":
+            disp, action = "holder_closed", "resume_required"
+        elif target_kind == "standing_seat":
+            disp, action = "holder_closed", "seat_recovery_or_launch"
+        else:
+            disp, action = "target_closed", "none"
+        return _result(
+            disposition=disp,
+            deliverable_now=False,
+            action_needed=action,
+            claim_reason="session_closed",
+            program=prog_id,
+            program_lifecycle=program_lifecycle,
+            holder_row=sess,
+            session=sess,
+        )
+
+    # Priority 9: first-input gate (§5.2) on held seats (message_id == seat_input bypasses).
+    if sess["holds_seat"] == 1:
+        seat_input_id = sess["seat_input"]
+        if seat_input_id is None:
+            return _result(
+                disposition="awaiting_first_input",
+                deliverable_now=False,
+                action_needed="wait",
+                claim_reason="nothing_claimed_while_seat_input_null",
+                program=prog_id,
+                program_lifecycle=program_lifecycle,
+                holder_row=sess,
+                session=sess,
+            )
+        seat_input_row = tx.execute(
+            "SELECT state FROM messages WHERE id = ?",
+            (seat_input_id,),
+        ).fetchone()
+        if seat_input_row is None or seat_input_row["state"] != "passed":
+            if message_id is None or int(message_id) != int(seat_input_id):
+                return _result(
+                    disposition="awaiting_first_input",
+                    deliverable_now=False,
+                    action_needed="wait",
+                    claim_reason="first_input_gate",
+                    program=prog_id,
+                    program_lifecycle=program_lifecycle,
+                    holder_row=sess,
+                    session=sess,
+                )
+
+    # Priorities 10-12 & engine validation (strictly from sessions.engine, never id prefix).
+    engine = sess["engine"]
+    if engine in ("claude", "antigravity"):
+        if sess["generation"] is None:
+            return _result(
+                disposition="generation_not_recorded",
+                deliverable_now=False,
+                action_needed="wait_or_inspect",
+                claim_reason="generation_not_recorded",
+                program=prog_id,
+                program_lifecycle=program_lifecycle,
+                holder_row=sess,
+                session=sess,
+            )
+        if read_proc is state_process.read_process and boot_id_path is not state_process.BOOT_ID_PATH:
+            pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"], boot_id_path=boot_id_path)
+        else:
+            pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
+        if pstate == "gone":
+            disp = "holder_process_gone" if target_kind in ("program", "standing_seat") else "process_gone"
+            return _result(
+                disposition=disp,
+                deliverable_now=False,
+                action_needed="resume_or_recover",
+                claim_reason="process_gone",
+                program=prog_id,
+                program_lifecycle=program_lifecycle,
+                holder_row=sess,
+                session=sess,
+            )
+        if pstate != "alive":
+            return _result(
+                disposition="process_not_known",
+                deliverable_now=None,
+                action_needed="inspect",
+                claim_reason=f"process_{pstate.replace(' ', '_')}",
+                program=prog_id,
+                program_lifecycle=program_lifecycle,
+                holder_row=sess,
+                session=sess,
+            )
+    elif engine == "opencode":
+        # Stored-fact check only: OpenCode OS process is not known; zero read_proc call.
+        pass
+    else:
+        return _result(
+            disposition="unknown_engine",
+            deliverable_now=False,
+            action_needed="none",
+            claim_reason="unknown_engine",
+            program=prog_id,
+            program_lifecycle=program_lifecycle,
+            holder_row=sess,
+            session=sess,
+        )
+
+    # Priority 13: 38d5b2e59 delivery-aware Neon prompt hold.
+    # Native Neon steers may overlap already-passed prompts; uncertainty ('not known') and
+    # in-flight writes ('passing') hold every delivery kind; explicit 'queue' waits for replies.
+    if engine == "antigravity":
+        blocking = tx.execute(
+            """SELECT state FROM messages
+               WHERE passed_to = ? AND generation = ?
+                 AND (state IN ('passing', 'not known') OR (state = 'passed' AND replied_at IS NULL))
+                 AND (? = 'queue' OR state != 'passed')
+               ORDER BY CASE state WHEN 'not known' THEN 0 WHEN 'passing' THEN 1 ELSE 2 END
+               LIMIT 1""",
+            (sess["id"], sess["generation"], delivery),
+        ).fetchone()
+        if blocking is not None:
+            bstate = str(blocking["state"])
+            return _result(
+                disposition="neon_prompt_open",
+                blocking_state=bstate,
+                deliverable_now=False,
+                action_needed="inspect" if bstate == "not known" else "wait",
+                claim_reason="neon_prompt_open",
+                program=prog_id,
+                program_lifecycle=program_lifecycle,
+                holder_row=sess,
+                session=sess,
+            )
+
+    # Priority 14: deliverable now.
+    return _result(
+        disposition="deliverable",
+        deliverable_now=True,
+        action_needed="none",
+        claim_reason=None,
+        program=prog_id,
+        program_lifecycle=program_lifecycle,
+        holder_row=sess,
+        session=sess,
+    )
+
+
+# @beacon[
+#   id=msg@format_delivery_disposition,
+#   slice_labels=opc-mail,
+#   kind=ast,
+#   comment=Single delivery-aware disposition formatter shared by oc_steer, oc_ask, and oc_room: suppresses stale notes on passed/passing rows, emits turn-boundary wording strictly for explicit delivery='queue' Neon holds (blocking_state='passed'), and renders truthful uncertainty, in-flight, closed-holder, absent-holder, sealed, and advisory notices.,
+# ]
+def format_delivery_disposition(
+    disp: Mapping[str, Any],
+    message_row: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Format a Room.recipient_disposition dict + optional committed message row into one CLI notice, or None."""
+    target = str(disp.get("target") or "")
+    target_kind = str(disp.get("target_kind") or "")
+    holder = disp.get("holder")
+    delivery = disp.get("delivery")
+    blocking_state = disp.get("blocking_state")
+    action_needed = disp.get("action_needed")
+    disposition = str(disp.get("disposition") or "")
+    advisories = list(disp.get("advisories") or ())
+    holder_clause = f" (current holder {holder})" if target_kind != "session" and holder else ""
+
+    mid = message_row.get("id") if isinstance(message_row, Mapping) else None
+    kind = message_row.get("kind") if isinstance(message_row, Mapping) else None
+    msg_state = message_row.get("state") if isinstance(message_row, Mapping) else None
+    if mid is not None:
+        label = f"answer M-{mid}" if kind == "answer" else f"M-{mid}"
+    else:
+        label = "answer" if kind == "answer" else "message"
+
+    def _pack(code: str, message: str, *, action: Any = action_needed) -> dict[str, Any]:
+        return {
+            "code": code,
+            "target": target,
+            "holder": holder,
+            "delivery": delivery,
+            "blocking_state": blocking_state,
+            "action_needed": action,
+            "message": message,
+        }
+
+    # Message-state guards when a committed row is supplied.
+    if message_row is not None:
+        if msg_state in ("passed", "passing"):
             return None
-        row = tx.execute(
-            "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
-            (to_addr,),
-        ).fetchone()
-        return None if row is None else dict(row)
-    if to_addr in STANDING_SEATS:
-        row = tx.execute(
-            "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
-            (to_addr,),
-        ).fetchone()
-        return None if row is None else dict(row)
-    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (to_addr,)).fetchone()
-    if row is None:
+        if msg_state == "not known":
+            mid_token = f"M-{mid}" if mid is not None else "M-<id>"
+            return _pack(
+                "delivery_not_known",
+                f"⚠️ delivery_not_known: {label} to {target}{holder_clause} is in state 'not known'; "
+                f"resolve explicitly (oc.sh room mail resolve {mid_token} drop|resend)",
+                action="inspect",
+            )
+        if msg_state == "returned":
+            why = message_row.get("returned_why") or "returned"
+            if target_kind == "session" and disposition == "target_closed":
+                return _pack(
+                    "target_closed",
+                    f"⚠️ target_closed: direct target {target} already has close requested; {label} is returned ({why})",
+                )
+            if disposition == "program_sealed":
+                return _pack(
+                    "program_sealed",
+                    f"⚠️ program_sealed: {label} returned ({why}) — {target} is sealed; reopen requires Dan's words",
+                )
+            return _pack(
+                "returned",
+                f"⚠️ returned: {label} to {target}{holder_clause} is returned ({why})",
+            )
+
+    if disposition == "deliverable":
+        if not advisories:
+            return None
+        adv = str(advisories[0])
+        return _pack(
+            adv,
+            f"⚠️ {adv}: {label} to {target}{holder_clause} is deliverable, but holder's last turn failed; inspect holder",
+            action="inspect",
+        )
+
+    prog_ap = disp.get("program") or (target[len("program:") :] if target.startswith("program:") else target)
+    if disposition == "holder_closed":
+        if target_kind == "program":
+            return _pack(
+                "holder_closed",
+                f"⚠️ holder_closed: {label} stored (waiting), NOT delivered — {target} holder {holder} has close requested; "
+                f'resume required (oc.sh launch "{prog_ap}" --resume ...)',
+            )
+        return _pack(
+            "holder_closed",
+            f"⚠️ holder_closed: {label} stored (waiting), NOT delivered — {target} has closed holder {holder}; "
+            "awaiting standing recovery or seating",
+        )
+    if disposition == "no_holder":
+        if target_kind == "program":
+            return _pack(
+                "no_holder",
+                f"⚠️ no_holder: {label} stored (waiting), NOT delivered — {target} has no Conductor; "
+                f'resume required (oc.sh launch "{prog_ap}" --resume ...)',
+            )
+        return _pack(
+            "no_holder",
+            f"⚠️ no_holder: {label} stored (waiting), NOT delivered — {target} has no holder; "
+            "awaiting standing recovery or seating",
+        )
+    if disposition == "program_sealed":
+        return _pack(
+            "program_sealed",
+            f"⚠️ program_sealed: {label} stored (waiting), NOT delivered — {target} is sealed; reopen requires Dan's words",
+        )
+    if disposition == "lifecycle_not_recorded":
+        return _pack(
+            "lifecycle_not_recorded",
+            f"⚠️ lifecycle_not_recorded: {label} stored (waiting), NOT delivered — {target} lifecycle is not recorded; "
+            "declare lifecycle before delivery",
+        )
+    if disposition == "target_closed":
+        return _pack(
+            "target_closed",
+            f"⚠️ target_closed: direct target {target} already has close requested; "
+            f"{label} is waiting and will be returned session_closed",
+        )
+    if disposition == "neon_prompt_open":
+        if blocking_state == "passed":
+            return _pack(
+                "neon_prompt_open",
+                f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is queued for the next turn boundary "
+                "(self-close guarded by waiting_mail_pending; not delivered mid-turn)",
+            )
+        if blocking_state == "not known":
+            return _pack(
+                "neon_prompt_open",
+                f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is waiting — prior Neon delivery on this "
+                "generation is not known; holds all deliveries until resolved (oc.sh room mail resolve)",
+            )
+        if blocking_state == "passing":
+            return _pack(
+                "neon_prompt_open",
+                f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is waiting — another write is currently "
+                "passing to this Neon generation; delivers once that write settles",
+            )
+        return _pack(
+            "neon_prompt_open",
+            f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is waiting (blocking_state={blocking_state})",
+        )
+    if disposition in ("holder_process_gone", "process_gone"):
+        return _pack(
+            disposition,
+            f"⚠️ {disposition}: {label} stored (waiting), NOT delivered — {target}{holder_clause} process is gone; "
+            "resume or recover required",
+        )
+    if disposition == "process_not_known":
+        return _pack(
+            "process_not_known",
+            f"⚠️ process_not_known: {label} to {target}{holder_clause} cannot verify OS process liveness "
+            "(process is not known); inspect holder",
+        )
+    if disposition == "awaiting_first_input":
+        return _pack(
+            "awaiting_first_input",
+            f"⚠️ awaiting_first_input: {label} stored (waiting) — {target}{holder_clause} is awaiting its first input (seat_input)",
+        )
+    if disposition == "generation_not_recorded":
+        return _pack(
+            "generation_not_recorded",
+            f"⚠️ generation_not_recorded: {label} stored (waiting) — {target}{holder_clause} has no recorded generation yet",
+        )
+    return _pack(
+        disposition or "not_deliverable",
+        f"⚠️ {disposition or 'not_deliverable'}: {label} stored (waiting), NOT delivered — {target}{holder_clause}",
+    )
+
+
+def resolve_target_session(tx: Any, to_addr: str) -> dict[str, Any] | None:
+    """Resolve a canonical message `to` address to its current target `sessions` row via inspect_recipient, or None."""
+    try:
+        return inspect_recipient(tx, to_addr, delivery="steer")["session"]
+    except InvalidRecipient:
         return None
-    sess = dict(row)
-    if sess.get("program") is not None:
-        prow = tx.execute("SELECT lifecycle FROM programs WHERE id = ?", (sess["program"],)).fetchone()
-        if prow is None or prow["lifecycle"] != "open":
-            return None
-    return sess
 
 
 def _read_effective_exclusions(tx: Any, target_session: Mapping[str, Any]) -> tuple[list[str] | None, str | None]:
@@ -182,10 +652,22 @@ def check_claim_predicates(
     if state_messages.is_superseded(tx, int(root["id"])):
         return False, "superseded", None, None, None
 
-    sess = resolve_target_session(tx, row["to"])
+    try:
+        insp = inspect_recipient(
+            tx,
+            row["to"],
+            delivery=row["delivery"],
+            message_id=int(row["id"]),
+            read_proc=read_proc,
+            boot_id_path=boot_id_path,
+        )
+    except InvalidRecipient:
+        return False, "no_target_holder", None, None, None
+
+    sess = insp["session"]
     if sess is None:
         return False, "no_target_holder", None, None, None
-    if sess["close_requested_at"] is not None:
+    if insp["claim_reason"] == "session_closed":
         return False, "session_closed", None, None, None
 
     # X-13: required F8 gate X21 when halt.lock holds live incident I.
@@ -204,47 +686,12 @@ def check_claim_predicates(
     if passing is not None:
         return False, "session_has_passing", None, None, None
 
-    # First-input gate (§5.2): a seat holder receives nothing while seat_input IS NULL, and
-    # receives ONLY seat_input until seat_input has reached state = 'passed'.
-    if sess["holds_seat"] == 1:
-        seat_input_id = sess["seat_input"]
-        if seat_input_id is None:
-            return False, "nothing_claimed_while_seat_input_null", None, None, None
-        seat_input_row = tx.execute(
-            "SELECT state FROM messages WHERE id = ?",
-            (seat_input_id,),
-        ).fetchone()
-        if seat_input_row is None or seat_input_row["state"] != "passed":
-            if int(row["id"]) != int(seat_input_id):
-                return False, "first_input_gate", None, None, None
+    # Priorities 9-13 from single evaluator inspect_recipient (first_input_gate, generation,
+    # I-9 process checks, unknown_engine, and 38d5b2e59 delivery-aware neon_prompt_open).
+    if insp["claim_reason"] is not None:
+        return False, insp["claim_reason"], None, None, None
 
-    # Engine & liveness predicate (chosen strictly from sessions.engine, never from id shape).
     engine = sess["engine"]
-    if engine in ("claude", "antigravity"):
-        if sess["generation"] is None:
-            return False, "generation_not_recorded", None, None, None
-        pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
-        if pstate != "alive":
-            return False, f"process_{pstate.replace(' ', '_')}", None, None, None
-    elif engine == "opencode":
-        # Stored-fact claim only: OpenCode process is not known; zero read_proc call.
-        pass
-    else:
-        return False, "unknown_engine", None, None, None
-
-    # Native Neon steers may overlap prompt RPCs. Uncertainty still holds every kind;
-    # only explicit queues wait for all successful prior prompt replies.
-    if engine == "antigravity":
-        blocking = tx.execute(
-            """SELECT 1 FROM messages
-               WHERE passed_to = ? AND generation = ?
-                  AND (state IN ('passing', 'not known') OR (state = 'passed' AND replied_at IS NULL))
-                  AND (? = 'queue' OR state != 'passed')
-                LIMIT 1""",
-            (sess["id"], sess["generation"], row["delivery"]),
-        ).fetchone()
-        if blocking is not None:
-            return False, "neon_prompt_open", None, None, None
 
     # Protected-program X11 claim predicate (D4-19; Dan [ap:JN7YK8]).
     exclusions, ex_err = _read_effective_exclusions(tx, sess)
@@ -411,7 +858,7 @@ def _read_fork_report_for_ring(
 #   id=msg@compose_delivered_text,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Sole writer of the delivered `[M-<id>]` prefix: places a blank line between `[M-<id>]` and non-empty body across every delivered message so line-1 Markdown headings and blocks render cleanly, then appends claim-time deadline evidence, held rang_on, manager_fork report APs, and the ask answer command.,
+#   comment=Sole writer of the delivered `[M-<id>]` prefix: places a blank line between `[M-<id>]` and non-empty body across every delivered message so line-1 Markdown headings and blocks render cleanly, then appends claim-time deadline evidence, held rang_on, manager_fork report APs, the ask answer command, and stored messages.reply_to correlation on kind='answer' and carries of kind='answer'.,
 # ]
 def compose_delivered_text(
     row: Mapping[str, Any],
@@ -423,7 +870,7 @@ def compose_delivered_text(
     fork_report: Mapping[str, Any] | None = None,
     tx: Any = None,
 ) -> str:
-    """Compose delivered input text with `[M-<id>]` + blank line, claim-time deadline evidence, held `rang_on`, manager_fork report APs, and ask answer command."""
+    """Compose delivered input text with `[M-<id>]` + blank line, claim-time deadline evidence, held `rang_on`, manager_fork report APs, ask answer command, and stored reply_to on answers."""
     prefix = f"[M-{row['id']}]"
     if deadline_claim is not None:
         uncovered_items = list(deadline_claim.get("uncovered") or ())
@@ -471,6 +918,11 @@ def compose_delivered_text(
     if row["kind"] == "ask" or root["kind"] == "ask":
         answer_line = f"Answer this ask by running: {ROOM_ANSWER_CMD} M-{root['id']} --file <path>"
         text = f"{text}\n{answer_line}"
+    if row["kind"] == "answer" or root["kind"] == "answer":
+        eff_reply_to = row.get("reply_to") if row.get("reply_to") is not None else root.get("reply_to")
+        if eff_reply_to is not None:
+            reply_line = f"Answer to ask M-{int(eff_reply_to)} (kind=answer · reply_to=M-{int(eff_reply_to)})"
+            text = f"{text}\n{reply_line}"
     return text
 
 

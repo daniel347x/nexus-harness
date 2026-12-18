@@ -169,10 +169,11 @@ def parser():
     p_mail.add_argument("--to")
     p_mail.add_argument("--state")
     p_mail.add_argument("--kind")
-    p_mail.add_argument("--from", dest="sender")
+    p_mail.add_argument("--from", "--sender", dest="sender")
     p_mail.add_argument("--wake")
     p_mail.add_argument("--newest", action="store_true")
     p_mail.add_argument("--all", action="store_true")
+    p_mail.add_argument("--unanswered", action="store_true")
     p_mail.add_argument("--body", action="store_true")
 
     p_send = verbs.add_parser("send", parents=[common])
@@ -897,6 +898,8 @@ def _mail_read(room: Room, a: dict, page: dict) -> dict:
             cursor=page["cursor"],
         )
     if sub == "asks":
+        if a.get("unanswered"):
+            return _mail_asks_unanswered(room, a, page)
         return room.messages(
             to=a.get("to"),
             state=a.get("state") or (None if a.get("all") else "waiting"),
@@ -920,7 +923,92 @@ def _mail_read(room: Room, a: dict, page: dict) -> dict:
             limit=page["limit"],
             cursor=page["cursor"],
         )
-    raise ValueError("expected mail pending|asks|M-<n>|--key K")
+    raise ValueError("expected mail pending|asks|obligation M-<n>|M-<n>|--key K")
+
+
+def _mail_asks_unanswered(room: Room, a: dict, page: dict) -> dict:
+    """Bounded indexed ask reader filtered strictly to obligation_state in ('unanswered', 'answer_returned')."""
+    from engine.room import _cursor
+
+    to_addr = a.get("to")
+    explicit_state = a.get("state")
+    sender = a.get("sender")
+    wake = a.get("wake")
+    newest = bool(a.get("newest"))
+    lim = page["limit"]
+    cursor = page["cursor"]
+
+    if explicit_state is not None or to_addr is None:
+        raw = room.messages(
+            to=to_addr,
+            state=explicit_state,
+            kind="ask",
+            sender=sender,
+            wake=wake,
+            newest=newest,
+            limit=lim,
+            cursor=cursor,
+        )
+        if not raw.get("ok"):
+            return raw
+        page_items = list(raw.get("items") or ())
+        more = bool(raw.get("has_more"))
+        next_cursor = raw.get("next_cursor")
+    else:
+        by_id: dict[int, dict] = {}
+        any_more = False
+        for st in ("waiting", "passing", "not known", "passed"):
+            part = room.messages(
+                to=to_addr,
+                state=st,
+                kind="ask",
+                sender=sender,
+                wake=wake,
+                newest=newest,
+                limit=lim,
+                cursor=cursor,
+            )
+            if not part.get("ok"):
+                return part
+            if part.get("has_more"):
+                any_more = True
+            for item in part.get("items") or ():
+                by_id[int(item["id"])] = item
+        merged = sorted(by_id.values(), key=lambda r: int(r["id"]), reverse=newest)
+        more = (len(merged) > lim) or any_more
+        page_items = merged[:lim]
+        next_cursor = _cursor("messages", int(page_items[-1]["id"])) if (more and page_items) else None
+
+    filtered: list[dict] = []
+    for item in page_items:
+        ob = room.ask_obligation(item["id"])
+        if not ob.get("ok"):
+            return ob
+        ob_data = ob["data"]
+        if ob_data["obligation_state"] in ("unanswered", "answer_returned"):
+            filtered.append({**item, "obligation": ob_data})
+    return room._answer(items=filtered, more=more, cursor=next_cursor)
+
+
+def _attach_delivery_disposition(room: Room, msg: dict, data: dict) -> None:
+    """Attach read-only Room.recipient_disposition and stderr notice (only when non-None) to send/answer data."""
+    from engine.msg import worker as msg_worker
+
+    to_addr = msg.get("to")
+    delivery = msg.get("delivery")
+    if not isinstance(to_addr, str) or not to_addr or not isinstance(delivery, str) or not delivery:
+        return
+    disp_ans = room.recipient_disposition(to_addr, delivery=delivery, live=True)
+    if not isinstance(disp_ans, dict) or not disp_ans.get("ok"):
+        return
+    disp = disp_ans.get("data")
+    if not isinstance(disp, dict):
+        return
+    data["recipient_disposition"] = disp
+    visibility = msg_worker.format_delivery_disposition(disp, msg)
+    if visibility is not None:
+        print(visibility["message"], file=sys.stderr)
+        data["delivery_notice"] = visibility
 
 
 def _mail_send(room: Room, a: dict, *, env=None) -> dict:
@@ -939,7 +1027,9 @@ def _mail_send(room: Room, a: dict, *, env=None) -> dict:
         wake=wake,
         env=env,
     )
-    return room._answer(data={**msg, "created": created})
+    data = {**msg, "created": created}
+    _attach_delivery_disposition(room, msg, data)
+    return room._answer(data=data)
 
 
 def _mail_withdraw(room: Room, a: dict, *, env=None) -> dict:
@@ -998,94 +1088,11 @@ def _append_answer_display(record_ap: str, msg: dict, body: str, *, wf_factory=N
     return {"record": record_ap, "appended": True}
 
 
-def _answer_delivery_visibility(room: Room, msg: dict) -> dict | None:
-    """Read-only Room visibility for queued Neon turn-boundary answers or direct already-closed targets."""
-    from engine.msg import vocab
-
-    to_addr = msg.get("to")
-    if not isinstance(to_addr, str) or not to_addr:
-        return None
-    mid = msg.get("id")
-    msg_state = msg.get("state")
-    is_seat = to_addr in vocab.STANDING_SEATS or to_addr.startswith("program:")
-    if is_seat:
-        if msg_state != "waiting" or msg.get("delivery") != "queue":
-            return None
-        seat_ans = room.seat(to_addr)
-        if not isinstance(seat_ans, dict) or not seat_ans.get("ok"):
-            return None
-        seat_data = seat_ans.get("data") or {}
-        holder_id = seat_data.get("holder")
-        if not isinstance(holder_id, str) or not holder_id or seat_data.get("engine") != "antigravity":
-            return None
-        live_ans = room.session(holder_id, live=True)
-        if not isinstance(live_ans, dict) or not live_ans.get("ok"):
-            return None
-        sess = live_ans.get("data") or {}
-        if sess.get("close_requested_at") is None and sess.get("turn") == "prompt open":
-            return {
-                "code": "neon_prompt_open",
-                "target": to_addr,
-                "holder": holder_id,
-                "message": (
-                    f"⚠️ neon_prompt_open: answer M-{mid} to {to_addr} (current holder {holder_id}) is queued for "
-                    "the next turn boundary (self-close guarded by waiting_mail_pending; not delivered mid-turn)"
-                ),
-            }
-        return None
-
-    base_ans = room.session(to_addr, live=False)
-    if not isinstance(base_ans, dict) or not base_ans.get("ok"):
-        return None
-    base_sess = base_ans.get("data") or {}
-    if base_sess.get("close_requested_at") is not None:
-        if msg_state == "waiting":
-            return {
-                "code": "target_closed",
-                "target": to_addr,
-                "holder": to_addr,
-                "message": (
-                    f"⚠️ target_closed: direct target {to_addr} already has close requested; "
-                    f"answer M-{mid} is waiting and will be returned session_closed"
-                ),
-            }
-        if msg_state == "returned":
-            why = msg.get("returned_why") or "returned"
-            return {
-                "code": "target_closed",
-                "target": to_addr,
-                "holder": to_addr,
-                "message": (
-                    f"⚠️ target_closed: direct target {to_addr} already has close requested; "
-                    f"answer M-{mid} is returned ({why})"
-                ),
-            }
-        return None
-
-    if base_sess.get("engine") != "antigravity" or msg_state != "waiting" or msg.get("delivery") != "queue":
-        return None
-    live_ans = room.session(to_addr, live=True)
-    if not isinstance(live_ans, dict) or not live_ans.get("ok"):
-        return None
-    sess = live_ans.get("data") or {}
-    if sess.get("close_requested_at") is None and sess.get("turn") == "prompt open":
-        return {
-            "code": "neon_prompt_open",
-            "target": to_addr,
-            "holder": to_addr,
-            "message": (
-                f"⚠️ neon_prompt_open: answer M-{mid} to {to_addr} is queued for the next turn boundary "
-                "(self-close guarded by waiting_mail_pending; not delivered mid-turn)"
-            ),
-        }
-    return None
-
-
 # @beacon[
 #   id=oc-room@_mail_answer,
 #   slice_labels=opc-room-api,opc-mail,
 #   kind=ast,
-#   comment=Answer one ask M-<n> with --file F via I-3 attested Mail.send(kind='answer', reply_to=n, body=body) using steering delivery; append the answer to its record AP after commit when set, and report direct target_closed or an explicit queued Neon hold from Room without a second deliverer or close_on_done refusal.,
+#   comment=Answer one ask M-<n> with --file F via I-3 attested Mail.send(kind='answer', reply_to=n, body=body) using steering delivery; append the answer to its record AP after commit when set, and attach delivery-aware Room.recipient_disposition and formatted stderr notice without a second deliverer or close_on_done refusal.,
 # ]
 def _mail_answer(room: Room, a: dict, *, env=None, wf_factory=None) -> dict:
     """Answer one ask (exact 2 CLI args: M-<n> and --file F); post-commit record append never rolls back."""
@@ -1113,10 +1120,7 @@ def _mail_answer(room: Room, a: dict, *, env=None, wf_factory=None) -> dict:
             print(f"warning: answer M-{msg['id']} committed, but display append to {record_ap} failed: {err_text}", file=sys.stderr)
             data["display"] = {"record": record_ap, "appended": False, "error": err_text}
 
-    visibility = _answer_delivery_visibility(room, msg)
-    if visibility is not None:
-        print(visibility["message"], file=sys.stderr)
-        data["delivery_notice"] = visibility
+    _attach_delivery_disposition(room, msg, data)
     return room._answer(data=data)
 
 
@@ -2127,8 +2131,14 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
     if verb == "mail":
         if a.get("sub") == "resolve":
             return _mail_resolve(room, a, env=env)
+        if a.get("sub") == "obligation":
+            if any(a.get(key) is not None for key in ("resolve_action", "action")):
+                raise ValueError("resolve actions are only valid with mail resolve")
+            if not a.get("target"):
+                raise ValueError("expected mail obligation M-<n>")
+            return room.ask_obligation(_parse_mail_id(a["target"]))
         if any(a.get(key) is not None for key in ("target", "resolve_action", "action")):
-            raise ValueError("extra operands and --action are only valid with mail resolve")
+            raise ValueError("extra operands and --action are only valid with mail resolve or mail obligation")
         return _mail_read(room, a, page)
     if verb == "send":
         return _mail_send(room, a, env=env)
@@ -2339,8 +2349,9 @@ def _t3_lines(answer: dict, verb: str, at: str) -> list[str]:
 
 def _format_mail_row(row: dict) -> str:
     mid = f"M-{row['id']}" if row.get("id") is not None else (row.get("mail_id") or "M-?")
+    reply_part = f" · reply_to M-{row['reply_to']}" if row.get("reply_to") is not None else ""
     return (
-        f"{mid} · {row.get('kind') or '?'} · {row.get('state') or '?'}"
+        f"{mid} · {row.get('kind') or '?'} · {row.get('state') or '?'}{reply_part}"
         f" · to {row.get('to') or '?'} · from {row.get('sender') or 'not recorded'}"
     )
 
@@ -2560,9 +2571,35 @@ def present(answer: dict, verb: str) -> str:
                 f"{data['mail_id']} · {data['action']} · {data['state']}"
                 f" · returned why {data['returned_why'] or 'none'}"
             )
+        elif "obligation_state" in data and data.get("root_id") is not None:
+            ms = data.get("mail_state") or {}
+            m_state = ms.get("state") or "?"
+            m_latest = ms.get("latest_message_id")
+            m_why = f" ({ms['returned_why']})" if ms.get("returned_why") else ""
+            cov = "not known" if data.get("covered") is None else ("yes" if data["covered"] else "no")
+            ans_id = data.get("answer_id")
+            ans_state = data.get("answer_state")
+            ans_why = f" ({data['answer_returned_why']})" if data.get("answer_returned_why") else ""
+            ans_txt = f"M-{ans_id} ({ans_state}{ans_why})" if ans_id is not None else "none"
+            rec_txt = data.get("recorded_ruling_id") or "none"
+            sdisp = data.get("sender_disposition") or "none"
+            lines.append(
+                f"M-{data['root_id']} · obligation {data['obligation_state']}"
+                f" · delivery {data.get('delivery') or '?'}"
+                f" · custodian {data.get('custodian') or '?'}"
+                f" · as of {at}"
+            )
+            lines.append(
+                f"mail_state {m_state}{m_why} (latest M-{m_latest}) · covered {cov}"
+                f" · sender_disposition {sdisp}"
+            )
+            lines.append(f"answer {ans_txt} · recorded_ruling {rec_txt}")
         elif answer.get("items") is not None:
             for row in answer["items"]:
-                lines.append(_format_mail_row(row))
+                line = _format_mail_row(row)
+                if isinstance(row.get("obligation"), dict):
+                    line += f" · obligation {row['obligation'].get('obligation_state') or '?'}"
+                lines.append(line)
             if not answer["items"]:
                 lines.append(f"no matching messages · as of {at}")
         elif data:
