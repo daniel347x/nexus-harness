@@ -922,7 +922,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (10 F6 operational incl. desk_released_roots/desk_item_status + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (50 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (10 F6 operational incl. desk_released_roots/desk_item_status + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1102,7 +1102,7 @@ class Room:
         opencode_active_loaded: bool = False,
         opencode_active: set[str] | None = None,
     ) -> dict[str, Any]:
-        """Project 40 core columns plus process, message overlays, §3.2 live display, and §3.3 shows."""
+        """Project 50 non-secret session columns (incl. app_act) plus process, message overlays, §3.2 live display, and §3.3 shows."""
         data = _project_session_core(row)
         sid = row["id"]
         engine = row["engine"]
@@ -1372,11 +1372,11 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 49 non-secret columns (42 core incl. D-3 cwd/effort + 7 locked F1/F3 cols, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session strictly by PK sessions(id): projects all 50 non-secret columns (42 core incl. D-3 cwd/effort + 8 locked F1/F3 cols incl. step-10 app_act, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One session strictly by PK sessions(id) with 47 non-secret columns, owes_work, live display, and §3.3 shows."""
+        """One session strictly by PK sessions(id) with 50 non-secret columns (incl. app_act), owes_work, live display, and §3.3 shows."""
         sid = _non_empty_str(session_id, "session_id")
         live_enabled = bool(live and tx is None)
 
@@ -1474,7 +1474,7 @@ class Room:
     #   id=engine-room@Room.seat_by_number,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number (O24), returning 49 non-secret core session columns or not_found.,
+    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number (O24), returning 50 non-secret session columns or not_found.,
     # ]
     @_query
     def seat_by_number(self, seat: str, number: int, *, tx: Any = None) -> dict[str, Any]:
@@ -2177,7 +2177,7 @@ class Room:
     #   id=engine-room@Room.session_by_prefix,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=PK range seek on sessions(id) using upper-bound arithmetic (never LIKE scan): returns the unique 40-column session dict (excluding binding_sha256), not_found on zero matches, or ambiguous_prefix with bounded match ids (up to 20 plus truncated flag).,
+    #   comment=PK range seek on sessions(id) using upper-bound arithmetic (never LIKE scan): returns the unique 50-column non-secret session dict (excluding binding_sha256), not_found on zero matches, or ambiguous_prefix with bounded match ids (up to 20 plus truncated flag).,
     # ]
     @_query
     def session_by_prefix(self, prefix: str, *, tx: Any = None) -> dict[str, Any]:
@@ -2202,7 +2202,7 @@ class Room:
     #   id=engine-room@Room.session_by_label,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact lookup of an unclosed labeled session via UNIQUE partial index idx_sessions_open_label (close_requested_at IS NULL AND label = ?), returning 40 non-secret core columns or not_found.,
+    #   comment=Exact lookup of an unclosed labeled session via UNIQUE partial index idx_sessions_open_label (close_requested_at IS NULL AND label = ?), returning 50 non-secret session columns or not_found.,
     # ]
     @_query
     def session_by_label(self, label: str, *, tx: Any = None) -> dict[str, Any]:
@@ -2364,7 +2364,7 @@ class Room:
     #   id=engine-room@Room.sessions_by_engine_session_id,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact indexed lookup via idx_sessions_engine_session_id returning all matching 40-column session rows (excluding binding_sha256) ordered by id ASC.,
+    #   comment=Exact indexed lookup via idx_sessions_engine_session_id returning all matching 50-column non-secret session rows (excluding binding_sha256) ordered by id ASC.,
     # ]
     @_query
     def sessions_by_engine_session_id(self, engine_session_id: str, *, tx: Any = None) -> dict[str, Any]:

@@ -22,7 +22,7 @@ flowchart TB
 
     subgraph MAIL["Core Mail Engine · engine/msg/{vocab,store,worker}.py + oc_engine.py (M3)"]
         SEND["Mail.send (I-5 · Store.write('state'))<br/>closed kinds: steer | ask | answer | ring | notice | carry<br/>deliveries: steer | queue · wakes: None | now | at:<T> | covered:<id><br/>runs F6 X14 (5-min scheduled wake), F4 X14 (door/provenance), F6 X18 (custodian)"]
-        TBL[("engine.sqlite3 · state.messages (state v6)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
+        TBL[("engine.sqlite3 · state.messages (state v10)<br/>states: waiting | passing | passed | not known | returned<br/>idx_messages_to_wake_id · post-COMMIT 0-byte state.wake")]
         LOOP["scripts/oc_engine.py (M3 · oc-engine.service · Type=notify WatchdogSec=3600 [ap:GFLHZS])<br/>run | pass | pass-one | settle-one | stop-pass | stopped | alert | status | capture | daily<br/>checks read_halt_lock + F8 X21 while halted -> spawns per-claim unit"]
         DUTIES["M3 Scheduled Units & Windows Duties (engine/windows_duties.py + config/windows_watch.toml)<br/>oc-seat-cutoff (pause, X19 1 h [ap:MGS0KW]) · oc-infra-watch (run, [[units]] registry)<br/>oc-access-heal (run, Tailscale fail-closed empty_serve_status_output) ·<br/>oc-workflowy-tab (run) · oc-windows-watch (run) · oc-standing-recover & oc-check-in (O1)"]
         WORK["MailWorker (scripts/engine/msg/worker.py)<br/>pass_one (U4-P3): delivers claimed message to Claude/Neon host or OpenCode<br/>settle_one (U4-P4): settles OpenCode delivery via exact inbox match"]
