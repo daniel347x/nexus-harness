@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
-**Status:** Ground truth verified at `173201ba2` (`scripts/engine/store.py` 17 compositions, `scripts/engine/state/schema.py` v9, `config/field_ownership.toml` 493 `[[fields]]`, `scripts/engine/room.py` 130 public methods, and all 23 kept `scripts/engine/*/schema.py` & `prog/*.py` modules; `C0`, `O3`, `O5`/`O11`, `W1`, `K1`, `K2`, `[ap:ERM79I]`, `[ap:U2PV19]`, `[ap:95BZJ7]`, and `[ap:CDRNX9]` applied). Only the 23 retired schema entries remain in `SCHEMA_CODE_VERSIONS` until C7 step 7c drops them.
+**Status:** Current ground truth applied on `cf62a6e6b` (`scripts/engine/store.py` 17 compositions, `scripts/engine/state/schema.py` v9, `config/field_ownership.toml` 493 `[[fields]]`, `scripts/engine/room.py` 130 public methods, and all 23 kept `scripts/engine/*/schema.py` & `prog/*.py` modules; `C0`, `O3`, `O5`/`O11`, `W1`, `K1`, `K2`, `[ap:ERM79I]`, `[ap:U2PV19]`, `[ap:95BZJ7]`, `[ap:CDRNX9]`, and `[ap:IPJAQ8]` Stage 4 title rev 2 `[ap:AG8RCT]` applied). Only the 23 retired schema entries remain in `SCHEMA_CODE_VERSIONS` until C7 step 7c drops them.
 
 One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `130` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
 
@@ -112,35 +112,33 @@ flowchart LR
     ROOM_MSG --> F1_R
 ```
 
-## 5. `programs.title` ownership, current writers, and converged `Room` readers (Before, `173201ba2`)
+## 5. `programs.title` ownership, single writer module, and converged `Room` readers
 
-`programs.title` is an existing nullable core `TEXT` column (`scripts/engine/state/schema.py:40`, zero SQL default, zero index, zero trigger; `config/field_ownership.toml:743–750`). It is display-only metadata: zero control-plane decider, seal, lifecycle transition, or purge/trim predicate reads it. Today only `programs.birth` and `programs.promote` write `programs.title`; no null-only Manager declaring act exists, leaving carried pre-C7 programs with `title = NULL`.
+`programs.title` is an existing nullable core `TEXT` column (`scripts/engine/state/schema.py:40`, zero SQL default, zero index, zero trigger; `config/field_ownership.toml:743–750`). It is display-only metadata: zero control-plane decider, seal, lifecycle transition, or purge/trim predicate reads it. All writes flow strictly through the single owner module `scripts/engine/state/programs.py` (`Store.write("state")`): `programs.birth` at program birth, `programs.promote` when `--title` is supplied on `quick -> full`, and Manager-only `programs.declare_title` (CAS `WHERE title IS NULL`, called by `oc_room._program_meta_set` and the removable one-time `oc_program_titles.apply_titles` client). All display consumers read `programs.title` strictly through `Room.program` / `Room.programs` with zero dynamic Workflowy fallback.
 
 ```mermaid
 flowchart LR
-    subgraph CONTRACT["Current Ownership (Before · 173201ba2)"]
-        TOML_T["config/field_ownership.toml:743-750<br/>owner_script = oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_promote<br/>moment = at program birth; updated when promotion passes --title"]
+    subgraph CONTRACT["Aligned Ownership (After)"]
+        TOML_T["config/field_ownership.toml:743-750<br/>owner_script = oc_launch.seed_program_birth; oc_quick.seed_program_birth;<br/>oc_promote; oc_room._program_meta_set; oc_program_titles.apply_titles<br/>moment = at birth; on promote --title; once from null by role:primary"]
         SCHEMA_T["schema.py:40 (state v9, unchanged)<br/>programs.title TEXT (nullable, zero default, zero index)"]
     end
 
-    subgraph WRITERS_T["Current Sole Module: scripts/engine/state/programs.py (Store.write('state'))"]
-        W_B["programs.birth (optional title at row insert)"]
-        W_P["programs.promote (optional title on quick -> full CAS)"]
-        W_GAP["GAP: no declare_title act;<br/>oc_room._program_meta_set exposes only --kind, --exclusions, --export-opt-out"]
+    subgraph WRITERS_T["Sole Writer Module: scripts/engine/state/programs.py (Store.write('state'))"]
+        W_B["programs.birth (unchanged)"]
+        W_P["programs.promote (unchanged; quick -> full --title kept)"]
+        W_D["programs.declare_title (role:primary in tx · CAS WHERE title IS NULL)"]
     end
 
     subgraph READ_T["Single Authorized Read API: scripts/engine/room.py"]
-        R_P["Room.program / Room.programs (room.py:1177)<br/>projects row['title'] verbatim"]
+        R_P["Room.program / Room.programs (room.py:1177)<br/>projects row['title'] verbatim · zero Workflowy fallback"]
     end
 
     subgraph CONS_T["Display-Only Consumers (Zero Control-Plane Deciders)"]
         CLI_T["oc_room · oc_running · oc_starred · oc_human · oc_freeze · oc_view_now<br/>oc_archive_sealed · oc_seal_status"]
-        APP_T["pane_program_cards (row.get('title') or core)<br/>pane_tokens._fast_program_names (rejects titles matching oc_running.program_handle(name) == handle)"]
+        APP_T["pane_program_cards · pane_tokens._fast_program_names"]
     end
 
-    SCHEMA_T --> W_B & W_P
-    TOML_T -. "matches Design §2.1" .-> W_B & W_P
-    W_B & W_P --> R_P
-    W_GAP -. "799 carried rows stay NULL" .-> R_P
-    R_P --> CLI_T & APP_T
+    SCHEMA_T --> W_B & W_P & W_D
+    TOML_T -. "matches Design §2.1 + Stage 4 grant" .-> W_B & W_P & W_D
+    W_B & W_P & W_D --> R_P --> CLI_T & APP_T
 ```

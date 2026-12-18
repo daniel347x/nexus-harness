@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-program-core`, `opc-room-api`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Workflowy archiving](opc-archive.md) (`opc-archive`).
-**Status:** Ground truth verified at `173201ba2` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/programs.py`, `scripts/engine/state/sessions.py`, `scripts/engine/room.py` 130 public methods, `scripts/oc_room.py`, `scripts/oc_seal_status.py`, `scripts/workflowy_invocation.py`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, and SkyView `[ap:GWFTUU]` rev 5 applied).
+**Status:** Current ground truth applied on `cf62a6e6b` (`scripts/engine/state/schema.py` v9, `scripts/engine/state/programs.py` incl. `declare_title`, `scripts/engine/state/sessions.py`, `scripts/engine/room.py` 130 public methods, `scripts/oc_room.py` incl. `program-meta set --title/--title-file`, `scripts/oc_program_titles.py`, `scripts/oc_seal_status.py`, `scripts/workflowy_invocation.py`; `C0`, `C1`, `G1`, `K1`, `K2 L1/K2e`, `O3`, Dan `[ap:ERM79I]`, SkyView `[ap:GWFTUU]` rev 5, and `[ap:IPJAQ8]` Stage 4 title rev 2 `[ap:AG8RCT]` applied).
 
 By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (briefs, specs, working notes, results) remain **unmanaged** so programs run on their own; everything needed to **manage** programs externally has **one** ground truth in `engine.sqlite3` (`state` v9 + `prog` + feature modules) opened under U8-P9's shared `<store>.maintenance.lock` flock (`C0`) and read strictly through `Room` (`I-4`, `130` public methods). Per Dan `[ap:ERM79I]`, there is **zero** `records` table and **zero** record-type metadata parameter on Workflowy calls.
 
@@ -11,14 +11,14 @@ By SkyView `[ap:GWFTUU]` rev 5, a program's own internal Workflowy records (brie
 ```mermaid
 flowchart TB
     subgraph CALLERS["Landed Program-Core Callers (C0 · C1 · C3 · G1 · K1 · K2 · O3)"]
-        ROOM_CLI["scripts/oc_room.py (C1 · one JSON envelope)<br/>program | programs | session | sessions | seat | policy | close | pause | unpause | seal | reopen<br/>program-meta set | session-meta set | mail send/withdraw | answer | allocator | marks/notes/views<br/>boom | prog record | rulings | cards | owed | fork | reports | relay roots/series | cutover"]
+        ROOM_CLI["scripts/oc_room.py (C1 · one JSON envelope)<br/>program | programs | session | sessions | seat | policy | close | pause | unpause | seal | reopen<br/>program-meta set (--kind|--exclusions|--export-opt-out|--title/--title-file) | session-meta set<br/>mail send/withdraw | answer | allocator | marks/notes/views | boom | prog record | rulings | cards | owed | fork | reports | relay roots/series | cutover"]
         LIFE["Birth, Seat & Lifecycle CLIs (C1 · K2 L1/K2e)<br/>oc_launch.py (prompt_source) · oc_quick.py · oc_seat.py (14 verbs · _walk_choose_seat_and_start ·<br/>sealed_writer one-shot passthrough) · oc_card · oc_pause · oc_seal · oc_promote · oc_html"]
         C3["C3 Step & Loads + G1 Archival + C0 Retention<br/>oc_step.py (page-blind keyed dispatch) · conductor_loads.py (pure U3 v1)<br/>oc_archive_sealed.py (G1 -> operations.program_archives, archive_program act)<br/>oc_engine_retention.py (C0 -> drop_body + prune_older_than + prune_refusals)"]
         CUT["One-Time C7 Cutover · scripts/engine/state/cutover.py<br/>apply_7a · apply_7b · apply_7c (count_remaining_baton_rows)"]
     end
 
     subgraph CORE["Core state Module (v9 · C0 opener flock) · scripts/engine/state/{programs,sessions,messages}.py"]
-        W_PROG["programs.py (I-11)<br/>birth · declare_kind · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
+        W_PROG["programs.py (I-11)<br/>birth · declare_kind · declare_title · promote · set_exclusions · set_pause ·<br/>declare_notes_ap · set_pointers · set_stance · seal · reopen · set_export_opt_out"]
         W_SESS["sessions.py (I-3 / I-7 / I-8 / X11)<br/>check_caller · holds · owes_work · pre_effect_start · start · seat ·<br/>declare_socket · declare_label · stop · request_close · recovery_work · next_generation · clear_run_scope_after_drain"]
         W_MSG["messages.py (I-5)<br/>insert_message · send_message · root_of · carry · notice ·<br/>mark_restored · drop_body · withdraw_waiting · resolve_not_known"]
         T_CORE[("engine.sqlite3 · state tables (schema v9)<br/>programs (22 cols) · sessions (50 cols incl. pool, pool_read) · messages (36 cols incl. ref) · cutover (3 cols)<br/>additive indexes incl. idx_messages_to_wake_id, idx_messages_ref, idx_messages_sender_id,<br/>idx_sessions_parent_id & idx_sessions_daily_counted (ZERO records table [ap:ERM79I])")]
@@ -97,37 +97,37 @@ flowchart TB
     ROOM --> OPT & CLI_INFO
 ```
 
-## 4. `programs.title` writers, `program-meta set`, `Room` readers, and existing Workflowy source reads (Before, `173201ba2`)
+## 4. `programs.title` writers, `program-meta set`, `Room` readers, and typed Workflowy identity client
 
-Today `programs.title` (nullable `TEXT`, zero SQL default) is written only by `programs.birth` (at program birth) and `programs.promote` (optional `--title` on `quick -> full`); **no `declare_title` act exists**, and `oc.sh room program-meta set` (`oc_room._program_meta_set`) accepts only `--kind`, `--exclusions`, or `--export-opt-out`. Carried pre-C7 programs therefore remain `title = NULL` even though `Room.program` / `Room.programs` already project `title` to all CLI and App readers. On the Workflowy client side (`oc_common.WorkflowyHTTP` + `workflowy_invocation`), two read-safe surfaces already exist without wiring to `programs.title`: `oc_seal_status.read_root` calls `node.scry(depth=0, size_limit=1, allow_anchor_dock=True)` — which walks the cached subtree, returns full `root.note` alongside `name`/`parent_id`/`id`, and collapses non-`not_found` errors (including live NEXUS `operation_failed` misses/duplicates) into `"transient"` with stripped `detail[:300]` — while `workflowy_invocation.READ_SAFE["anchor"]` already admits `"point.resolve"` beside full-envelope `tool_error` / `tool_error_code` decoding (used today only by `oc_preflight.resolve_handle` with a 90-char crop, calling NEXUS's non-raising 0/1/N `anchor.point.resolve(ap_id)` identity verb with read-only archive provenance and no `root.note` body).
+`programs.title` (nullable `TEXT`, zero SQL default; `state` v9 unchanged) has one owner module (`scripts/engine/state/programs.py`): `programs.birth` (at birth), `programs.promote` (optional `--title` on `quick -> full`), and the Manager-only set-once act `programs.declare_title` (checks `sessions.check_caller` + `role:primary` hold inside `BEGIN IMMEDIATE`, CAS `WHERE id = ? AND title IS NULL`, idempotent on equal title, refuses `conflict` on different recorded title and `not_found` if absent). `oc.sh room program-meta set` (`oc_room._program_meta_set`) exposes `--title` / `--title-file` (read outside `Store.write`) beside `--kind`, `--exclusions`, and `--export-opt-out`. The removable one-time Manager client `scripts/oc_program_titles.py` (`oc.sh program_titles`, dry-run by default) drains `Room.programs(include_sealed=True, live=False)` keyset pages before I/O, resolves each selected null-title root once off-transaction through NEXUS's non-raising `anchor.point.resolve(ap_id=pid)` over `oc_common.WorkflowyHTTP` + full-envelope `workflowy_invocation` error decoding (zero `node.scry` or error-prose inference), extracts plain display titles deterministically using shared `anchor_ids` / `oc_export_layout` / `workflowy_read` rules and documented archive provenance, and declares per row via `programs.declare_title` (separating post-COMMIT `StateWakeSignalError` from pre-COMMIT `StoreError`). All display readers continue reading strictly through `Room.program` / `Room.programs` with zero dynamic Workflowy fallback.
 
 ```mermaid
 flowchart TB
-    subgraph WRITERS["Current programs.title Writers & Set-Once Patterns (Before)"]
+    subgraph WRITERS["All programs.title Writers (After · Single Owner Module)"]
         BIRTH["oc_quick.seed_program_birth · oc_launch.seed_program_birth<br/>-> programs.birth (optional title at row insert)"]
         PROMO["oc_promote.main (--title)<br/>-> programs.promote (quick -> full CAS; optional title update)"]
-        PM_CLI["oc.sh room program-meta set (oc_room._program_meta_set)<br/>mutually exclusive --kind | --exclusions | --export-opt-out ONLY<br/>(no --title / --title-file; no declare_title act)"]
-        TWINS["Existing set-once twins in programs.py (no title twin yet)<br/>declare_kind (role:primary in tx, CAS WHERE kind IS NULL)<br/>declare_notes_ap (lead or role:primary, CAS WHERE notes_ap IS NULL)"]
+        PM_CLI["oc.sh room program-meta set (oc_room._program_meta_set)<br/>mutually exclusive --kind | --exclusions | --export-opt-out | --title | --title-file<br/>(--title-file read outside Store.write)"]
+        ONE_TIME["One-time Manager client: oc.sh program_titles (oc_program_titles.py)<br/>dry-run default · reads Room.programs(title IS NULL) + resolve_program_root<br/>-> extract_program_title -> programs.declare_title (removable post-pass)"]
+        DECL["programs.declare_title (scripts/engine/state/programs.py)<br/>role:primary hold in tx · CAS WHERE title IS NULL<br/>idempotent on equal · conflict on different · not_found if absent"]
     end
 
     subgraph STORE["Core state Table (v9, unchanged)"]
-        T_PROG[("programs.title TEXT (nullable, zero SQL default)<br/>post-C7 births titled · 799 carried rows title = NULL")]
+        T_PROG[("programs.title TEXT (nullable, zero SQL default)<br/>no schema change · missing/ambiguous/unavailable roots stay NULL")]
     end
 
     subgraph READERS["Single Read Path (Room) & Display Readers"]
-        ROOM_P["Room.program / Room.programs (room.py:1177)<br/>projects programs.title directly; zero fallback"]
+        ROOM_P["Room.program / Room.programs (room.py:1177)<br/>projects programs.title directly; zero dynamic fallback"]
         CONS_P["Display consumers:<br/>oc_room · oc_running · oc_starred · oc_human · oc_freeze · oc_view_now<br/>oc_archive_sealed · oc_seal_status · pane_program_cards · pane_tokens"]
     end
 
-    subgraph WF_SRC["Existing Workflowy Read Surfaces (Before · Unconnected to programs.title)"]
-        SCRY["oc_seal_status.read_root(wf, handle) over oc_common.WorkflowyHTTP<br/>node.scry(depth=0, size_limit=1, allow_anchor_dock=True): walks cached subtree + full root.note<br/>returns {name, note, parent_id, id, archived, error: unreadable(not_found only)|transient, detail[:300]}"]
-        RESOLVE["oc_common.WorkflowyHTTP + workflowy_invocation (READ_SAFE['anchor'] incl. 'point.resolve')<br/>full-envelope tool_error/tool_error_code · NEXUS anchor.point.resolve(ap_id) 0/1/N identity record<br/>(no root.note body; read-only archive provenance; used today only by oc_preflight.resolve_handle [:90])"]
+    subgraph WF_SRC["Typed Workflowy Identity Read (Read-Only, Outside SQLite Tx)"]
+        RESOLVE["oc_program_titles.resolve_program_root(wf, pid) over WorkflowyHTTP + workflowy_invocation<br/>anchor.point.resolve(ap_id=pid) -> typed 0/1/N match_count + resolved_via=='anchor_point'<br/>+ ap_id/resolved_ap_id/uuid + documented archived/archive_warning provenance (no root.note body)"]
     end
 
     BIRTH --> T_PROG
     PROMO --> T_PROG
-    PM_CLI --> TWINS
-    TWINS -. "writes kind / notes_ap only" .-> T_PROG
+    PM_CLI --> DECL --> T_PROG
+    RESOLVE --> ONE_TIME --> DECL
+    ROOM_P -. "enumerates title IS NULL" .-> ONE_TIME
     T_PROG --> ROOM_P --> CONS_P
-    SCRY -. "display/archive reads only; not wired to programs.title" .-> CONS_P
 ```

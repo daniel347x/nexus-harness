@@ -746,8 +746,8 @@ field = "title"
 plane = "managed"
 table = "programs"
 column = "title"
-owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_promote"
-moment = "at program birth; updated when promotion passes --title"
+owner_script = "oc_launch.seed_program_birth; oc_quick.seed_program_birth; oc_promote; oc_room._program_meta_set; oc_program_titles.apply_titles"
+moment = "at program birth; updated when promotion passes --title; once from null by role:primary declaring act"
 
 [[fields]]
 block = "engine.state.programs"

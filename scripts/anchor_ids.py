@@ -26,6 +26,38 @@ def canonical_ap(value) -> str | None:
     return f"[ap:{core.upper()}]" if core else None
 
 
+def leading_ws_and_emoji_end(text: str) -> int:
+    """Return the offset immediately after NEXUS's leading whitespace and emoji decoration run."""
+    text = str(text or "")
+    offset = 0
+    while offset < len(text):
+        ch = text[offset]
+        if ch.isspace():
+            offset += 1
+        elif ch in "0123456789#*":
+            end = offset + 1
+            if end < len(text) and text[end] == "\ufe0f":
+                end += 1
+            if end >= len(text) or text[end] != "\u20e3":
+                break
+            offset = end + 1
+        elif ord(ch) in _VS16_BASES:
+            if offset + 1 >= len(text) or text[offset + 1] != "\ufe0f":
+                break
+            offset += 2
+        elif ch in "\u200d\ufe0f\ufe0e" or ord(ch) >= 0x1F000 or unicodedata.category(ch) in ("So", "Sk", "Mn", "Cs"):
+            offset += 1
+        else:
+            break
+    return offset
+
+
+def lstrip_leading_ws_and_emoji(text: str) -> str:
+    """Return ``text`` with NEXUS's leading whitespace and emoji decoration run removed."""
+    text = str(text or "")
+    return text[leading_ws_and_emoji_end(text):]
+
+
 # @beacon[
 #   id=anchor-ids@leading_ap,
 #   slice_labels=opc-engine,
@@ -39,27 +71,7 @@ def leading_ap(name) -> re.Match | None:
     ``_lstrip_leading_ws_and_emoji`` (also used by the archive inventory).
     """
     name = str(name or "")
-    offset = 0
-    while offset < len(name):
-        ch = name[offset]
-        if ch.isspace():
-            offset += 1
-        elif ch in "0123456789#*":
-            end = offset + 1
-            if end < len(name) and name[end] == "\ufe0f":
-                end += 1
-            if end >= len(name) or name[end] != "\u20e3":
-                break
-            offset = end + 1
-        elif ord(ch) in _VS16_BASES:
-            if offset + 1 >= len(name) or name[offset + 1] != "\ufe0f":
-                break
-            offset += 2
-        elif ch in "\u200d\ufe0f\ufe0e" or ord(ch) >= 0x1F000 or unicodedata.category(ch) in ("So", "Sk", "Mn", "Cs"):
-            offset += 1
-        else:
-            break
-    return _AP.match(name, offset)
+    return _AP.match(name, leading_ws_and_emoji_end(name))
 
 
 def own_ap(name) -> str | None:

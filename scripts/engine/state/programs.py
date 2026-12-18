@@ -193,6 +193,58 @@ def declare_kind(
 
 
 # @beacon[
+#   id=engine.state.programs@declare_title,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Manager-only declaring act for programs.title: checks role:primary hold in tx, validates non-empty trimmed single-line title, CAS WHERE title IS NULL, idempotent on equal title, refuses conflict on different recorded title.,
+# ]
+def declare_title(
+    tx: Any,
+    *,
+    id: str,
+    title: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Declare `programs.title` from NULL by the `role:primary` holder."""
+    from . import sessions
+
+    caller_row = sessions.check_caller(tx, caller, env)
+    if not sessions.holds(tx, caller_row["id"], "role:primary"):
+        held = caller_row["seat"] if caller_row["holds_seat"] == 1 else "none"
+        raise StateRefused(
+            "no_authority",
+            f"only the Manager declares a program's title; {caller_row['id']} holds {held}",
+        )
+    prog_id = _validate_ap_id(id, field="id")
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or title != title.strip()
+        or "\n" in title
+        or "\r" in title
+    ):
+        raise StateRefused("invalid_argument", "title must be a non-empty trimmed single-line string")
+
+    row = tx.execute("SELECT title FROM programs WHERE id = ?", (prog_id,)).fetchone()
+    if row is None:
+        raise StateRefused(
+            "not_found",
+            f"{prog_id} has no program row: a row is written at its birth, and the declaring act writes none",
+        )
+    if row["title"] == title:
+        return {"id": prog_id, "title": title, "declared": False}
+    if row["title"] is not None:
+        raise StateRefused(
+            "conflict",
+            f"the title of {prog_id} is already recorded: the declaring act never changes a recorded title",
+            details={"id": prog_id, "title": row["title"], "requested_title": title},
+        )
+    cur = tx.execute("UPDATE programs SET title = ? WHERE id = ? AND title IS NULL", (title, prog_id))
+    return {"id": prog_id, "title": title, "declared": cur.rowcount == 1}
+
+
+# @beacon[
 #   id=engine.state.programs@promote,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,

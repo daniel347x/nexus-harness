@@ -146,6 +146,8 @@ def parser():
     pm_attr.add_argument("--kind", choices=("quick", "full"))
     pm_attr.add_argument("--exclusions")
     pm_attr.add_argument("--export-opt-out", dest="export_opt_out", choices=("true", "false"))
+    pm_attr.add_argument("--title")
+    pm_attr.add_argument("--title-file", dest="title_file")
 
     p_sm = verbs.add_parser("session-meta", parents=[common])
     sm_sub = p_sm.add_subparsers(dest="sm_verb", required=True, parser_class=_Parser)
@@ -677,13 +679,22 @@ def _seat_cli(room: Room, a: dict, *, env=None) -> dict:
 #   id=oc-room@_program_meta_set,
 #   slice_labels=opc-room-api,opc-program-core,opc-data-map,
 #   kind=ast,
-#   comment=Single-act CLI dispatcher for oc.sh room program-meta set: routes mutually exclusive --kind (declare_kind), --exclusions (set_exclusions), or --export-opt-out (set_export_opt_out) inside one Store.write('state') transaction; no --title or --notes-ap flag yet.,
+#   comment=Single-act CLI dispatcher for oc.sh room program-meta set: routes mutually exclusive --kind (declare_kind), --exclusions (set_exclusions), --export-opt-out (set_export_opt_out), or --title/--title-file (declare_title; file/stdin read outside tx with OSError/UnicodeError mapped to invalid_argument) inside one Store.write('state') transaction.,
 # ]
 def _program_meta_set(room: Room, a: dict, *, env=None) -> dict:
-    """Single-act program metadata setters: --kind, --exclusions, or --export-opt-out (mutually exclusive)."""
+    """Single-act program metadata setters: --kind, --exclusions, --export-opt-out, --title, or --title-file (mutually exclusive)."""
     from engine.state import programs as state_programs
 
     pid = _canonical_program(a["target"])
+    raw_title: str | None = None
+    if a.get("title_file") is not None:
+        try:
+            raw_title = _read_text_arg(a["title_file"]).strip()
+        except (OSError, UnicodeError) as err:
+            raise ValueError(f"cannot read --title-file {a['title_file']!r}: {err}") from None
+    elif a.get("title") is not None:
+        raw_title = str(a["title"]).strip()
+
     with room.store.write("state") as tx:
         if a.get("kind") is not None:
             res = state_programs.declare_kind(tx, id=pid, kind=a["kind"], env=env)
@@ -694,8 +705,12 @@ def _program_meta_set(room: Room, a: dict, *, env=None) -> dict:
             res = state_programs.set_export_opt_out(
                 tx, id=pid, opt_out=(a["export_opt_out"] == "true"), env=env
             )
+        elif raw_title is not None:
+            res = state_programs.declare_title(tx, id=pid, title=raw_title, env=env)
         else:
-            raise ValueError("program-meta set requires one of --kind, --exclusions, or --export-opt-out")
+            raise ValueError(
+                "program-meta set requires one of --kind, --exclusions, --export-opt-out, --title, or --title-file"
+            )
     return room._answer(data=res)
 
 
@@ -2364,14 +2379,18 @@ def present(answer: dict, verb: str) -> str:
             lines.append(f"{data.get('program') or '?'} · {data.get('kind') or 'not recorded'} · as of {at}")
         elif (answer.get("error") or {}).get("code") == "not_recorded":
             lines.append(f"policy · not recorded · as of {at}")
-    elif verb == "program-meta" and data:
+    elif verb == "program-meta" and answer.get("ok") and data:
         detail = (
             f"kind={data['kind']}"
             if "kind" in data
             else (
-                f"excluded_families={data['excluded_families']}"
-                if "excluded_families" in data
-                else f"export_opt_out={data.get('export_opt_out')}"
+                f"title={data['title']} · {'declared' if data.get('declared') else 'already recorded'}"
+                if "title" in data
+                else (
+                    f"excluded_families={data['excluded_families']}"
+                    if "excluded_families" in data
+                    else f"export_opt_out={data.get('export_opt_out')}"
+                )
             )
         )
         lines.append(f"{data.get('id') or '?'} · {detail} · as of {at}")
