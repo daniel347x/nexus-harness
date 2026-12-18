@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-v2`, `opc-v2-reader`, `opc-v2-toggle`, `opc-v2-programs`, `opc-v2-conversation`, `opc-v2-rounds`.
 **Related diagrams:** [App surface](opc-app-surface.md) (`opc-app-surface`), [Programs](opc-programs.md) (`opc-programs`), [Manager](opc-manager.md) (`opc-manager`), [view](opc-view.md) (`opc-view`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`.
+**Status:** Kept and replaced whole against merged `2a578068a` source (`manager-v2/{server,reader,marks_bridge}.py`, `manager-v2/static/*.js`, `scripts/{claude,agy,opencode}_records.py`, `transcription-pane/{server,claude_live,history_archive}.py`, `transcription-pane/static/{m,sessions,tag-filter,tool-inspector}.js`). Seam `pending final changed-dependency check`: `App consumer [ap:SSQI4H]`. Current Room-to-App Manager and session projection Before seam (§2 `opc-v2-reader` file list, §4 diagram and notes) updated against committed `9b55473c1` (`docs/architecture/opc-manager.md` §3 holds the paired Send Before seam).
 
 The legacy standalone V2 daemon (`:9912`), private V2 SQLite store, updater threads, and caches are **retired**. What survives — carrying the live `opc-v2*` beacons — is an **in-process stateless dispatcher** (`manager-v2/server.py`) called directly from `transcription-pane/server.py` on `:9911` behind the same verified Dan door, answering every `/api/v2/*` request live from `Room`, the three pure engine record decoders, `history_archive.select_copy`, and `engine.mark.MarkStore`.
 
@@ -42,7 +42,7 @@ flowchart TB
 
 | Beacon label(s) | Live files on `2a578068a` | Role in Destination 2 |
 |---|---|---|
-| `opc-v2-reader` | `scripts/claude_records.py`, `scripts/agy_records.py`, `scripts/opencode_records.py`, `transcription-pane/history_archive.py` | Pure stateless decoders over each engine's own native records and History archive copies (shared with `oc_view`, `usage_db`, `oc_mem`, and `manager-v2/reader.py`). |
+| `opc-v2-reader` | `manager-v2/reader.py`, `scripts/claude_records.py`, `scripts/agy_records.py`, `scripts/opencode_records.py`, `transcription-pane/history_archive.py` | Stateless Room/session payload builders (`session_meta`, `programs_payload`, `managers_payload`, `rounds_payload`, `session_payload`, `turns_payload`, `tool_payload`, `turn_capture`) and pure engine decoders over each engine's native records and History archive copies (shared with `oc_view`, `usage_db`, and `oc_mem`). |
 | `opc-v2`, `opc-v2-toggle` | `transcription-pane/claude_live.py`, `transcription-pane/static/{m,sessions}.js` | Stateless Manager/session read adapters and direct-mount shell wiring (`wireV2Direct`) over `/api/v2/managers` and `/api/v2/sessions/<sid>`. |
 | `opc-v2-programs` | `transcription-pane/static/{m,sessions}.js` → `manager-v2/static/v2-programs-pane.js` | Desktop `#v2-programs-host` and phone `#m-programs-host` program cards and session trees read live from `/api/v2/programs`. |
 | `opc-v2-conversation` | `transcription-pane/static/{m,sessions,tool-inspector}.js` → `manager-v2/static/v2-conversation-core.js` | Live conversation turns and `showV2Tool` inspector over `/api/v2/sessions/<sid>` and pure decoders. |
@@ -63,4 +63,30 @@ flowchart LR
     ROOM --> META
     MARKS --> META
     META --> PROG --> UI
+```
+
+## 4. Current Room-to-App Manager & session projection seam (Before · `9b55473c1`)
+
+This section records committed `9b55473c1` projection facts and current defects verbatim; it does not describe proposed `holds_seat`/`is_primary` changes as implemented.
+
+```mermaid
+flowchart LR
+    ROOM_CORE["Room._project_session_core (room.py)<br/>exports 49 non-secret cols incl.<br/>seat · seat_number · holds_seat (bool) · close_requested_at<br/>(no direct is_primary col; UNIQUE idx_sessions_seat_held)"]
+    ROOM_SEAT["Room.seat('role:primary') & Room.open_sessions(role)<br/>held primary holder + seat_number<br/>(fallback Room.seat_latest_number when no_holder)"]
+    S_META["manager-v2/reader.py::session_meta()<br/>projects id, runtime, role, row, seat, seat_number,<br/>state, process, turn, turn_live, context, model, label, is_manager<br/>(Before defect: OMITS holds_seat and is_primary)"]
+    H_META["manager-v2/reader.py::history_meta()<br/>archived unrowed fallback: honest None for seat, seat_number<br/>(also omits holds_seat and is_primary)"]
+    S_PAY["session_payload() -> GET /api/v2/sessions/‹sid›<br/>returns {ok, session, context, source, copy, rev}<br/>(never emits retired data.target, data.title, or witness)"]
+    M_PAY["managers_payload() -> GET /api/v2/managers<br/>computes is_primary = (entry.id == primary)<br/>(Before gap: omits holds_seat and seat on manager items)"]
+    CONS_D["Desktop consumers (app.js · sessions.js · opencode-manager.js)<br/>roomTargetFromSession omits holds_seat/is_primary;<br/>currentManager returns {id, backend, names, sendable, targetNames} (omits isPrimary);<br/>acceptOpenCodeManager/replyManagerOrigin/revalidateRefineTarget read absent data.target/title/witness"]
+    CONS_P["Phone consumers (m.js)<br/>managerRow maps raw.is_primary === true;<br/>(Before defects: sessionTarget infers isPrimary: meta.seat === 'role:primary';<br/>refreshRoomState merges listed.isPrimary || fresh.isPrimary;<br/>phoneLoadManagers spreads {...row, ...state.roomSession})"]
+
+    ROOM_CORE --> S_META
+    S_META --> S_PAY
+    H_META --> S_PAY
+    ROOM_SEAT --> M_PAY
+    S_META --> M_PAY
+    S_PAY --> CONS_D
+    S_PAY --> CONS_P
+    M_PAY --> CONS_D
+    M_PAY --> CONS_P
 ```

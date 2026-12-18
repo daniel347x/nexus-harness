@@ -1,8 +1,8 @@
 # Manager launch, operational view, standing seats, App presses, and Claude account switch
 
-**Beacon tags:** `opc-manager`, `opc-pane`, `opc-app-surface`.
-**Related diagrams:** [App surface](opc-app-surface.md) (`opc-app-surface`), [Programs](opc-programs.md) (`opc-programs`), [V2 in-process observation](opc-v2.md) (`opc-v2`), [host core](opc-host-core.md) (`opc-host-core`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`).
-**Status:** Replaced whole against merged `2a578068a` source (`transcription-pane/{server,claude_accounts,claude_renewal,claude_launch,claude_live}.py`, `transcription-pane/static/{app,account-switch,sessions,m}.js`, `scripts/oc_managers.py`, `scripts/oc_standing.py`, `scripts/oc_claude_restart.py`, `scripts/oc_steer.py`, `scripts/claude_headless/manager.py`, `scripts/claude_manager_headless.py`; Dan's Cut 4 `[ap:CDRNX9]` applied — cancel route removed from `server.py`, zero private switch JSON, zero idle-close restart flag). Seams `pending final changed-dependency check`: `B1 C3` and `account-switch [ap:UC8EUD]` (`static/account-switch.js` cancel-button cleanup).
+**Beacon tags:** `opc-manager`, `opc-pane`, `opc-app-surface`, `opc-composer`, `opc-mail`.
+**Related diagrams:** [App surface](opc-app-surface.md) (`opc-app-surface`), [Addressing](opc-addressing.md) (`opc-addressing`, `opc-mail`), [Programs](opc-programs.md) (`opc-programs`), [V2 in-process observation](opc-v2.md) (`opc-v2`), [host core](opc-host-core.md) (`opc-host-core`), [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`).
+**Status:** Replaced whole against merged `2a578068a` source (`transcription-pane/{server,claude_accounts,claude_renewal,claude_launch,claude_live}.py`, `transcription-pane/static/{app,account-switch,sessions,m}.js`, `scripts/oc_managers.py`, `scripts/oc_standing.py`, `scripts/oc_claude_restart.py`, `scripts/oc_steer.py`, `scripts/claude_headless/manager.py`, `scripts/claude_manager_headless.py`; Dan's Cut 4 `[ap:CDRNX9]` applied — cancel route removed from `server.py`, zero private switch JSON, zero idle-close restart flag). Seams `pending final changed-dependency check`: `B1 C3` and `account-switch [ap:UC8EUD]` (`static/account-switch.js` cancel-button cleanup). Current Send and target-selection Before seam (§1 Send labels, §2 Send rows, §3 diagram) updated against committed `9b55473c1` (`docs/architecture/opc-v2.md` §4 holds the paired Room-projection Before seam).
 
 The primary Manager (`role:primary`), its sub-sessions (`NNN-x`), and the three standing seats (`role:inbox`, `role:desk`, `role:allocator`) are governed strictly by `engine.sqlite3` (`Room.seat`, `Room.session`, `Room.seat_by_number`). Manager App presses route through `transcription-pane/server.py` under `app:oc-manager-app` + `is_dan_door`, while CLI inspection and seating run through `oc_managers.py` (`O2`), `oc_standing.py` (`O1`/`O5`), and `oc_claude_restart.py`.
 
@@ -11,7 +11,7 @@ The primary Manager (`role:primary`), its sub-sessions (`NNN-x`), and the three 
 ```mermaid
 flowchart TB
     subgraph UI["Manager App Browser UI (transcription-pane/static/)"]
-        DESK_UI["app.js · sessions.js (desktop /) · m.js (phone /m)<br/>New Manager · Send (POST /api/send) · Close · Seal/Reopen/Pause<br/>Effort control · Claude & ChatGPT account switchers"]
+        DESK_UI["app.js · sessions.js (desktop /) · m.js (phone /m)<br/>New Manager · Send (POST /api/send · #send-target-select / #m-send-target) · Close · Seal/Reopen/Pause<br/>Effort control · Claude & ChatGPT account switchers"]
         AC_JS["account-switch.js · claude-renewal.js · chatgpt-accounts.js<br/>(account-switch.js cancel-button cleanup: [ap:UC8EUD] pending)"]
     end
 
@@ -19,7 +19,7 @@ flowchart TB
         LAUNCH_R["POST /api/launch-manager · GET /api/claude/launch-defaults<br/>claude_launch.py -> model_catalog + claude_headless/manager.py"]
         LIVE_R["claude_live.py (stateless per-request)<br/>ClaudeFacade · PaneHostClient · PaneManagerClient<br/>room_session() · room_open_managers() · shared_history_read()"]
         ACC_R["GET/POST /api/claude/{accounts,account-default,account-switch,account-renewal}<br/>(Cut 4 [ap:CDRNX9]: cancel route deleted from server.py)<br/>claude_accounts.py::AccountSwitch -> engine.login + oc_claude_restart.py<br/>claude_renewal.py::LoginRenewals -> Room.login_watch_health + browser flow"]
-        SEND_R["POST /api/send -> Mail.send (F4 X14 door & provenance)<br/>POST /api/session/close · POST /api/program-seal"]
+        SEND_R["POST /api/send (_send_route -> Mail.send, Class B · F4 X14)<br/>POST /api/session/close · POST /api/program-seal"]
     end
 
     subgraph CLI["CLI Manager Operations (scripts/)"]
@@ -51,3 +51,40 @@ flowchart TB
 | Manager operational view | `scripts/oc_managers.py` | Strictly read-only over `Room` (`seat`, `session`, `deadline`, `standing_stand_down`, `program_waits`) plus read-only `oc_steer.manager_admission` (X-8). |
 | Core-closed Manager rows | `scripts/oc_steer.py` (Cut 3 `[ap:CDRNX9]`) | Open and `🔚` page-closed (`close_requested_at IS NULL`) `NNN` / `NNN-x` sessions stay addressable; core-closed (`close_requested_at IS NOT NULL`) Manager rows refuse `target_closed` (zero continuation tip). |
 | Standing seats | `scripts/oc_standing.py` | 6 kept verbs (`holder`, `hand-over`, `recover`, `stop`, `wait-on`, `check-in`); `oc-standing-recover.service` and `oc-check-in.service` run as declared system timers. |
+| App Send HTTP → Mail boundary (`9b55473c1` Before) | `transcription-pane/server.py` (`_send_route`, `_route`), `scripts/engine/msg/{store,vocab,worker}.py` | Class B door route (`MUTATION_PATHS`): validates `role:primary\|inbox\|desk` or `session:‹sid›`, strips `session:` for `Room.session(sid)` and gone Claude/Neon `oc_seat.resume_session`, commits via `Mail.send(kind="steer", ...)` with F4 `X14` provenance (`author_kind="dan_app"` on verified Dan door) and idempotent `messageUuid`. **Current defects:** passes unstripped `"session:‹sid›"` to `Mail.send` (rejected by `vocab.parse_recipient` with `InvalidRecipient`, uncaught in `_route` → HTTP `503 request_failed`); does not refuse already-closed sessions (`close_requested_at IS NOT NULL`) with `409 target_closed`; `_route` maps `InvalidRecipient`/`InvalidEnvelope` to generic `503`. |
+| Desktop & phone Send selection / delivery (`9b55473c1` Before) | `transcription-pane/static/{app,m,sessions,opencode-manager}.js` | Desktop `#send-target-select` and phone `#m-send-target` offer `role:primary`, `role:inbox`, `role:desk`, plus raw `session:‹sid›`; `sessions.js::currentManager` reads `v2MarksClient.getManagers()` (read-only). **Current defects:** `ensureSendTargetOptions()` in `app.js` and `m.js` leaves `role:primary` sticky when selecting a non-primary Manager; `app.js::sendWithStructure` reads `sendTargetValue()` late (after `sendGate`), `freezeRefineTarget` omits `sendTarget` (so `origin`-bound RA&S ignores `#send-target-select`), `send()` lacks a mid-switch `pendingTarget`/`targetValidationAbort` guard, and `moveToCurrentManager` does not `await` Claude/Neon `open()`; desktop OpenCode consumers (`acceptOpenCodeManager`, `replyManagerOrigin`, `revalidateRefineTarget`) still read retired `data.target`/`data.title`/`witness` absent from `GET /api/v2/sessions/‹sid›`; phone `m.js::sendDeliveryFor` infers `steer` vs `queue` from display-only `turnLive === true`. |
+
+## 3. Current App Send & target-selection seam (Before · `9b55473c1`)
+
+This diagram records committed `9b55473c1` behavior and current defects verbatim. Proposed fixes remain in the design specification and are not implemented here.
+
+```mermaid
+flowchart TB
+    subgraph DESKTOP["Desktop Browser (transcription-pane/static/app.js · sessions.js · opencode-manager.js)"]
+        D_SEL["sessions.js::browse / useTarget / currentManager<br/>app.js::opcTargetIntent -> acceptClaudeTarget / acceptOpenCodeManager<br/>(Before defects: roomTargetFromSession omits holds_seat/is_primary;<br/>acceptOpenCodeManager/replyManagerOrigin/revalidateRefineTarget read absent data.target/title/witness)"]
+        D_DROP["app.js::ensureSendTargetOptions (#send-target-select)<br/>fixed role:primary|inbox|desk + raw session:‹sid›<br/>(Before defect: keeps sel.value stuck on role:primary for non-primary Managers)"]
+        D_SEND["app.js::send / sendWithStructure / refineAndSend / moveToCurrentManager / deliverCoreReply<br/>(Before defects: sendWithStructure reads target late; freezeRefineTarget omits sendTarget;<br/>send() lacks pendingTarget guard; moveToCurrentManager does not await async open();<br/>deliverCoreReply always posts session:‹sid›)"]
+    end
+
+    subgraph PHONE["Phone /m Browser (transcription-pane/static/m.js)"]
+        P_SEL["phoneLoadManagers (/api/v2/managers -> managerRow)<br/>selectManager / refreshRoomState (/api/v2/sessions/‹sid› -> sessionTarget)<br/>(Before defects: sessionTarget infers isPrimary from meta.seat === 'role:primary';<br/>refreshRoomState OR-merges stale listed.isPrimary; phoneLoadManagers spreads stale roomSession)"]
+        P_DROP["m.js::ensureSendTargetOptions (#m-send-target)<br/>fixed role:primary|inbox|desk + raw session:‹sid›<br/>(Before defect: keeps sel.value stuck on role:primary for non-primary Managers)"]
+        P_SEND["capturedSendTarget -> phoneSendDelivery -> sendBodyFor -> sendDeliveryFor<br/>(Before defect: sendDeliveryFor infers 'steer' iff target startsWith 'session:' and manager.turnLive === true, else 'queue')"]
+    end
+
+    subgraph SERVER["Manager App Server (transcription-pane/server.py · :9911)"]
+        ROUTE["Handler._route (door + write_class 'B' in MUTATION_PATHS)<br/>catches ReaderError / ToolError / StateRefused / StaleBuildError / record errors<br/>(Before defect: InvalidRecipient & InvalidEnvelope uncaught -> HTTP 503 request_failed)"]
+        S_ROUTE["Handler._send_route (POST /api/send)<br/>strips 'session:' for Room.session(sid) + gone Claude/Neon oc_seat.resume_session<br/>(Before defects: passes unstripped to=target to Mail.send;<br/>does not refuse close_requested_at != None with 409 target_closed)"]
+    end
+
+    subgraph MAIL["Core Mail Authority (scripts/engine/msg/)"]
+        MSEND["Mail.send -> vocab.parse_recipient(to)<br/>accepts role:primary|inbox|desk|allocator, program:[ap:CORE], bare ‹sid›<br/>REJECTS 'session:‹sid›' (colon forbidden -> InvalidRecipient)"]
+        MWORK["state.messages.send_message + F4 X14 provenance<br/>MailWorker.resolve_target_session (holds_seat=1 for role:*, id=‹sid› for bare id;<br/>§5.6 handover carry applies strictly to to='role:primary')"]
+    end
+
+    D_SEL --> D_DROP --> D_SEND
+    P_SEL --> P_DROP --> P_SEND
+    D_SEND --> ROUTE
+    P_SEND --> ROUTE
+    ROUTE --> S_ROUTE --> MSEND --> MWORK
+```
