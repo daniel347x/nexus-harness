@@ -823,10 +823,10 @@ def _validate_turn_failure_payload(raw_text: str) -> dict:
 #   id=oc-room@_report_turn_failure,
 #   slice_labels=opc-room-api,opc-session-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=CLI door for oc.sh room report-turn-failure: validates OpenCode session.execution.failed stdin JSON, attests OPENCODE_SESSION_ID == session_id off-tx and pre-checks Room.session(live=False) to skip foreign/closed rows cleanly, builds the factual notice body (honest not-known context until Split A's Room.opencode_live_context lands), and delegates in one Store.write('state') tx to sessions.report_native_turn_failure.,
+#   comment=CLI door for oc.sh room report-turn-failure: validates OpenCode session.execution.failed stdin JSON, attests OPENCODE_SESSION_ID == session_id off-tx and pre-checks Room.session(live=False) to skip foreign/closed rows cleanly, enriches the factual notice body off-tx via Room.opencode_live_context (falling back to honest not-known on absence/failure without blocking notice emission), and delegates in one Store.write('state') tx to sessions.report_native_turn_failure.,
 # ]
 def _report_turn_failure(room: Room, a: dict, *, env=None) -> dict:
-    """Validate OpenCode turn-failure stdin JSON, pre-check Room off-tx, and emit via `sessions.report_native_turn_failure`."""
+    """Validate OpenCode turn-failure stdin JSON, pre-check Room and enrich live context off-tx via `Room.opencode_live_context`, and emit via `sessions.report_native_turn_failure`."""
     from engine import identity
     from engine.state import StateRefused, sessions as state_sessions
 
@@ -861,9 +861,49 @@ def _report_turn_failure(room: Room, a: dict, *, env=None) -> dict:
             f"report-turn-failure admits only engine='opencode', got {sess_data.get('engine')!r}",
         )
 
-    # Split A's Room.opencode_live_context interface is not yet published on main;
-    # report honest unknown here without any second HTTP reader or hasattr shim (Decision [ap:LWYVIY]).
-    context_summary = "not known (Room.opencode_live_context not yet landed; Split A enrichment pending)"
+    # Off-transaction live context enrichment via Room's single OpenCode reader (never blocks notice emission).
+    try:
+        lc_ans = room.opencode_live_context(sid)
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc).strip() or type(exc).__name__
+        context_summary = f"not known (Room.opencode_live_context failed: {detail})"
+    else:
+        if not isinstance(lc_ans, dict) or not lc_ans.get("ok"):
+            err_obj = lc_ans.get("error") if isinstance(lc_ans, dict) and isinstance(lc_ans.get("error"), dict) else {}
+            err_code = (lc_ans.get("code") if isinstance(lc_ans, dict) else None) or err_obj.get("code") or "room_error"
+            err_msg = (lc_ans.get("message") if isinstance(lc_ans, dict) else None) or err_obj.get("message") or ""
+            reason = f"{err_code}: {err_msg}".strip(": ") if err_msg else str(err_code)
+            context_summary = f"not known ({reason})"
+        else:
+            lc = lc_ans.get("data")
+            if not isinstance(lc, dict):
+                context_summary = "not known (Room.opencode_live_context returned malformed data)"
+            elif lc.get("state") == "measured":
+                tokens = lc.get("tokens")
+                window = lc.get("window")
+                model = lc.get("model")
+                if (
+                    isinstance(tokens, int)
+                    and not isinstance(tokens, bool)
+                    and tokens >= 0
+                    and isinstance(window, int)
+                    and not isinstance(window, bool)
+                    and window > 0
+                    and isinstance(model, str)
+                    and model.strip()
+                ):
+                    pct = (tokens / window) * 100.0
+                    context_summary = f"{tokens} / {window} ({pct:.1f}%) · model: {model.strip()}"
+                else:
+                    context_summary = "not known (Room.opencode_live_context returned incomplete measured payload)"
+            else:
+                raw_reason = lc.get("reason")
+                reason = (
+                    raw_reason.strip()
+                    if isinstance(raw_reason, str) and raw_reason.strip()
+                    else "opencode live_context is not known"
+                )
+                context_summary = f"not known ({reason})"
 
     role_txt = sess_data.get("role") or "not recorded"
     scope_parts: list[str] = []

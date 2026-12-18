@@ -20,10 +20,12 @@ _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
+import oc_client
 import oc_room
 from engine import identity
 from engine.login import fillers as login_fillers
 from engine.msg import Mail, worker as msg_worker
+import engine.room as room_mod
 from engine.room import Room
 from engine.state import (
     StateRefused,
@@ -134,7 +136,7 @@ def _mark_passed(
 
 def test_worktree_imports_resolve_from_this_checkout() -> None:
     """Prove the test runner imports this worktree's modules, not a published snapshot or primary checkout."""
-    for mod in (state_messages, state_sessions, login_fillers, oc_room, msg_worker):
+    for mod in (state_messages, state_sessions, login_fillers, room_mod, oc_client, oc_room, msg_worker):
         mod_path = Path(mod.__file__).resolve()
         assert mod_path.is_relative_to(_SCRIPTS.resolve()), f"{mod.__name__} loaded from {mod_path}, expected under {_SCRIPTS}"
 
@@ -496,6 +498,20 @@ def test_oc_room_report_turn_failure_cli_open_closed_foreign_and_malformed(
     finally:
         store.close()
 
+    # Stub native OpenCode transport leaves so zero live HTTP occurs and off-tx skip can be asserted.
+    transport_calls: list[tuple[str, str]] = []
+
+    def _stub_recent(sid: str, *, n: int = 10, type: str | None = None):
+        transport_calls.append(("recent", sid))
+        return []
+
+    def _stub_models():
+        transport_calls.append(("models", ""))
+        return []
+
+    monkeypatch.setattr(oc_client, "oc_recent_messages", _stub_recent)
+    monkeypatch.setattr(oc_client, "oc_models", _stub_models)
+
     def _run_cli(payload_text: str, env: dict[str, str]) -> tuple[int, dict[str, Any]]:
         monkeypatch.setattr(sys, "stdin", io.StringIO(payload_text))
         rc = oc_room.main(["report-turn-failure", "--json", "--db", str(db_path)], env=env)
@@ -532,19 +548,22 @@ def test_oc_room_report_turn_failure_cli_open_closed_foreign_and_malformed(
     assert ans_dup["data"]["emitted"] is False
     assert ans_dup["data"]["notices"][0]["created"] is False
 
-    # 3. Closed session -> skipped="close_requested", zero notice inserted.
+    # 3. Closed session -> skipped="close_requested", zero notice inserted, zero live-context HTTP calls.
+    transport_calls.clear()
     closed_payload = {**payload, "session_id": "ses_closed_1", "event_id": "evt_cli_closed"}
     rc_cl, ans_cl = _run_cli(json.dumps(closed_payload), {"OPENCODE_SESSION_ID": "ses_closed_1"})
     assert rc_cl == 0 and ans_cl["ok"] is True
     assert ans_cl["data"]["emitted"] is False
     assert ans_cl["data"]["skipped"] == "close_requested"
+    assert transport_calls == []
 
-    # 4. Foreign / unrowed OpenCode session -> skipped="no_session_row", zero notice inserted.
+    # 4. Foreign / unrowed OpenCode session -> skipped="no_session_row", zero notice inserted, zero live-context HTTP calls.
     foreign_payload = {**payload, "session_id": "ses_foreign_999", "event_id": "evt_cli_foreign"}
     rc_fg, ans_fg = _run_cli(json.dumps(foreign_payload), {"OPENCODE_SESSION_ID": "ses_foreign_999"})
     assert rc_fg == 0 and ans_fg["ok"] is True
     assert ans_fg["data"]["emitted"] is False
     assert ans_fg["data"]["skipped"] == "no_session_row"
+    assert transport_calls == []
 
     # 5. Identity mismatch -> exit 3 (identity_mismatch).
     rc_mm, ans_mm = _run_cli(json.dumps(payload), {"OPENCODE_SESSION_ID": "ses_other"})
@@ -560,6 +579,279 @@ def test_oc_room_report_turn_failure_cli_open_closed_foreign_and_malformed(
         assert check_store2.read("SELECT COUNT(*) AS c FROM messages WHERE kind = 'notice'")[0]["c"] == 1
     finally:
         check_store2.close()
+
+
+def test_oc_room_report_turn_failure_enriches_measured_context_off_tx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real-owner enrichment: _report_turn_failure reads Room.opencode_live_context off-tx and formats measured tokens/window/model."""
+    store = _open_store(tmp_path)
+    db_path = tmp_path / "engine.sqlite3"
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:PENR1]", lifecycle="open")
+            _seed_session(tx, "ses_enr_grok", engine="opencode", role="standing", seat="role:inbox", holds_seat=1)
+            _seed_session(
+                tx,
+                "ses_enr_sol",
+                engine="opencode",
+                role="conductor",
+                program="[ap:PENR1]",
+                seat="program:[ap:PENR1]",
+                holds_seat=1,
+            )
+    finally:
+        store.close()
+
+    in_write_tx = False
+    orig_write = Store.write
+
+    class _WriteTracker:
+        def __init__(self, cm: Any) -> None:
+            self._cm = cm
+
+        def __enter__(self) -> Any:
+            nonlocal in_write_tx
+            in_write_tx = True
+            return self._cm.__enter__()
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+            nonlocal in_write_tx
+            try:
+                return self._cm.__exit__(exc_type, exc, tb)
+            finally:
+                in_write_tx = False
+
+    monkeypatch.setattr(Store, "write", lambda self, *args, **kwargs: _WriteTracker(orig_write(self, *args, **kwargs)))
+
+    recent_calls: list[tuple[str, int, str | None, bool]] = []
+    model_calls: list[bool] = []
+
+    def _stub_recent(sid: str, *, n: int = 10, type: str | None = None) -> list[dict[str, Any]]:
+        recent_calls.append((sid, n, type, in_write_tx))
+        if sid == "ses_enr_grok":
+            return [
+                # Newer errored frame with tokens=None must be skipped in favor of the prior valid frame.
+                {
+                    "id": "msg_err_2",
+                    "type": "assistant",
+                    "finish": "error",
+                    "model": {"providerID": "xai", "id": "grok-4.7"},
+                    "time": {"created": 1797612440000, "completed": 1797612441000},
+                    "tokens": None,
+                },
+                {
+                    "id": "msg_ok_1",
+                    "type": "assistant",
+                    "finish": "stop",
+                    "model": {"providerID": "xai", "id": "grok-4.7"},
+                    "time": {"created": 1797612430000, "completed": 1797612435500},
+                    "tokens": {"input": 1264, "output": 300, "reasoning": 0, "cache": {"read": 497792, "write": 100}},
+                },
+            ]
+        if sid == "ses_enr_sol":
+            return [
+                {
+                    "id": "msg_sol_1",
+                    "type": "assistant",
+                    "finish": "stop",
+                    "model": {"providerID": "openai", "id": "gpt-6.2-sol"},
+                    "time": {"created": 1797612500000, "completed": 1797612505000},
+                    "tokens": {"input": 100000, "output": 1200, "reasoning": 500, "cache": {"read": 500000, "write": 20000}},
+                },
+            ]
+        return []
+
+    def _stub_models() -> list[dict[str, Any]]:
+        model_calls.append(in_write_tx)
+        return [
+            {"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500000, "output": 65536}},
+            {"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 1050000, "input": 922000, "output": 128000}},
+        ]
+
+    monkeypatch.setattr(oc_client, "oc_recent_messages", _stub_recent)
+    monkeypatch.setattr(oc_client, "oc_models", _stub_models)
+
+    def _run_cli(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        rc = oc_room.main(
+            ["report-turn-failure", "--json", "--db", str(db_path)],
+            env={"OPENCODE_SESSION_ID": payload["session_id"]},
+        )
+        return rc, json.loads(capsys.readouterr().out)
+
+    # 1. Standing Grok session: limit.context (500000), cache.write included (499156 / 500000 = 99.8%).
+    rc1, ans1 = _run_cli(
+        {
+            "session_id": "ses_enr_grok",
+            "event_id": "evt_enr_grok_1",
+            "created_ms": 1797612442000,
+            "error": {"type": "provider.invalid-request", "message": "input_too_large", "status": 400, "retry_after_ms": None},
+        }
+    )
+    assert rc1 == 0 and ans1["ok"] is True and ans1["data"]["emitted"] is True
+    assert ans1["data"]["notices"][0]["key"] == "turn-error:ses_enr_grok:evt_enr_grok_1:role:primary"
+
+    # 2. Conductor Sol session: limit.input < limit.context (922000), 620000 / 922000 = 67.2%.
+    rc2, ans2 = _run_cli(
+        {
+            "session_id": "ses_enr_sol",
+            "event_id": "evt_enr_sol_1",
+            "created_ms": 1797612510000,
+            "error": {"type": "provider.rate-limit", "message": "rate limited", "status": 429, "retry_after_ms": 5000},
+        }
+    )
+    assert rc2 == 0 and ans2["ok"] is True and ans2["data"]["emitted"] is True
+    assert ans2["data"]["notices"][0]["key"] == "turn-error:ses_enr_sol:evt_enr_sol_1:role:inbox"
+
+    # Prove native reads ran strictly off-transaction with bounded assistant-only Room.opencode_live_context call.
+    assert recent_calls == [
+        ("ses_enr_grok", 10, "assistant", False),
+        ("ses_enr_sol", 10, "assistant", False),
+    ]
+    assert model_calls == [False, False]
+
+    check_store = Store.open(db_path, create=False)
+    try:
+        grok_body = check_store.read(
+            "SELECT body FROM messages WHERE key = ?",
+            ("turn-error:ses_enr_grok:evt_enr_grok_1:role:primary",),
+        )[0]["body"]
+        assert "last measured context: 499156 / 500000 (99.8%) · model: xai/grok-4.7" in grok_body
+        assert "Split A enrichment pending" not in grok_body
+
+        sol_body = check_store.read(
+            "SELECT body FROM messages WHERE key = ?",
+            ("turn-error:ses_enr_sol:evt_enr_sol_1:role:inbox",),
+        )[0]["body"]
+        assert "last measured context: 620000 / 922000 (67.2%) · model: openai/gpt-6.2-sol" in sol_body
+        assert "Split A enrichment pending" not in sol_body
+
+        # Stored OpenCode context columns MUST remain strictly NULL (zero stored mirror).
+        for sid in ("ses_enr_grok", "ses_enr_sol"):
+            srow = check_store.read(
+                "SELECT model, context_tokens, context_window, context_at FROM sessions WHERE id = ?",
+                (sid,),
+            )[0]
+            assert (srow["model"], srow["context_tokens"], srow["context_window"], srow["context_at"]) == (
+                None,
+                None,
+                None,
+                None,
+            )
+    finally:
+        check_store.close()
+
+
+def test_oc_room_report_turn_failure_honest_unknown_and_read_failure_never_block_emission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real-owner unknown/failure enrichment: transport failure, absent tokens, missing model, Room error, and exception still emit with honest not-known reason."""
+    store = _open_store(tmp_path)
+    db_path = tmp_path / "engine.sqlite3"
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_unk_1", engine="opencode", role="standing", seat="role:inbox", holds_seat=1)
+    finally:
+        store.close()
+
+    def _run_event(event_id: str) -> tuple[int, dict[str, Any], str]:
+        payload = {
+            "session_id": "ses_unk_1",
+            "event_id": event_id,
+            "created_ms": 1797612600000,
+            "error": {"type": "provider.error", "message": "upstream failure", "status": 502, "retry_after_ms": None},
+        }
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        rc = oc_room.main(
+            ["report-turn-failure", "--json", "--db", str(db_path)],
+            env={"OPENCODE_SESSION_ID": "ses_unk_1"},
+        )
+        ans = json.loads(capsys.readouterr().out)
+        verify_store = Store.open(db_path, create=False)
+        try:
+            body = verify_store.read(
+                "SELECT body FROM messages WHERE key = ?",
+                (f"turn-error:ses_unk_1:{event_id}:role:primary",),
+            )[0]["body"]
+        finally:
+            verify_store.close()
+        return rc, ans, body
+
+    # 1. oc_recent_messages raises transport error -> Room.opencode_live_context returns not_known; notice still emits.
+    def _fail_recent(sid: str, *, n: int = 10, type: str | None = None) -> list[dict[str, Any]]:
+        raise RuntimeError("opencode loopback refused")
+
+    monkeypatch.setattr(oc_client, "oc_recent_messages", _fail_recent)
+    monkeypatch.setattr(oc_client, "oc_models", lambda: [])
+    rc1, ans1, body1 = _run_event("evt_unk_transport")
+    assert rc1 == 0 and ans1["ok"] is True and ans1["data"]["emitted"] is True
+    assert "last measured context: not known (oc_recent_messages failed: opencode loopback refused)" in body1
+    assert "Split A enrichment pending" not in body1
+
+    # 2. Only errored assistant frames with tokens=None -> honest absence reason (zero fabricated zeros).
+    monkeypatch.setattr(
+        oc_client,
+        "oc_recent_messages",
+        lambda sid, *, n=10, type=None: [
+            {
+                "id": "msg_only_err",
+                "type": "assistant",
+                "finish": "error",
+                "model": {"providerID": "xai", "id": "grok-4.7"},
+                "time": {"created": 1797612600000, "completed": 1797612601000},
+                "tokens": None,
+            }
+        ],
+    )
+    rc2, ans2, body2 = _run_event("evt_unk_notokens")
+    assert rc2 == 0 and ans2["ok"] is True and ans2["data"]["emitted"] is True
+    assert "last measured context: not known (no completed assistant message with valid tokens in recent 10 assistant messages)" in body2
+    assert "Split A enrichment pending" not in body2
+
+    # 3. Valid assistant frame but live oc_models() omits exact (providerID, id) -> honest model-omission reason.
+    monkeypatch.setattr(
+        oc_client,
+        "oc_recent_messages",
+        lambda sid, *, n=10, type=None: [
+            {
+                "id": "msg_ok_nomodel",
+                "type": "assistant",
+                "finish": "stop",
+                "model": {"providerID": "xai", "id": "grok-4.7"},
+                "time": {"created": 1797612600000, "completed": 1797612601000},
+                "tokens": {"input": 1000, "output": 100, "reasoning": 0, "cache": {"read": 2000, "write": 50}},
+            }
+        ],
+    )
+    monkeypatch.setattr(oc_client, "oc_models", lambda: [])
+    rc3, ans3, body3 = _run_event("evt_unk_omitted_model")
+    assert rc3 == 0 and ans3["ok"] is True and ans3["data"]["emitted"] is True
+    assert "last measured context: not known (live GET /api/model omits exact ('xai', 'grok-4.7'))" in body3
+
+    # 4. Typed Room error envelope (ok=False) from Room.opencode_live_context -> honest not-known, notice still emits.
+    monkeypatch.setattr(
+        Room,
+        "opencode_live_context",
+        lambda self, sid, *, before=None: {
+            "ok": False,
+            "code": "unknown_coverage",
+            "message": "reader floor mismatch",
+            "error": {"code": "unknown_coverage", "message": "reader floor mismatch"},
+        },
+    )
+    rc4, ans4, body4 = _run_event("evt_unk_room_err")
+    assert rc4 == 0 and ans4["ok"] is True and ans4["data"]["emitted"] is True
+    assert "last measured context: not known (unknown_coverage: reader floor mismatch)" in body4
+
+    # 5. Unexpected exception escaping Room.opencode_live_context -> caught, honest not-known, notice still emits.
+    def _boom_context(self: Room, sid: str, *, before: str | None = None) -> dict[str, Any]:
+        raise RuntimeError("unexpected live context boom")
+
+    monkeypatch.setattr(Room, "opencode_live_context", _boom_context)
+    rc5, ans5, body5 = _run_event("evt_unk_exc")
+    assert rc5 == 0 and ans5["ok"] is True and ans5["data"]["emitted"] is True
+    assert "last measured context: not known (Room.opencode_live_context failed: unexpected live context boom)" in body5
 
 
 def test_f1_x13_single_emitter_routing_close_fence_and_replay(tmp_path: Path) -> None:
@@ -684,3 +976,21 @@ def test_static_ast_single_emitter_and_zero_forbidden_shortcuts() -> None:
     assert not any("supervision" in mod or "deadlines" in mod for mod in imported_modules)
     assert "reporting_seat_for" not in messages_src
     assert "_seat_has_open_holder" not in messages_src
+
+    # 4. oc_room.py::_report_turn_failure MUST call room.opencode_live_context directly with zero hasattr shim or direct oc_client reader.
+    oc_room_src = (_SCRIPTS / "oc_room.py").read_text(encoding="utf-8")
+    oc_room_tree = ast.parse(oc_room_src)
+    rtf_nodes = [n for n in ast.walk(oc_room_tree) if isinstance(n, ast.FunctionDef) and n.name == "_report_turn_failure"]
+    assert len(rtf_nodes) == 1
+    rtf_node = rtf_nodes[0]
+    rtf_attr_calls = {
+        n.func.attr for n in ast.walk(rtf_node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    }
+    rtf_name_calls = {
+        n.func.id for n in ast.walk(rtf_node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    assert "opencode_live_context" in rtf_attr_calls
+    assert "oc_recent_messages" not in rtf_attr_calls
+    assert "oc_models" not in rtf_attr_calls
+    assert "hasattr" not in rtf_name_calls
+    assert "getattr" not in rtf_name_calls
