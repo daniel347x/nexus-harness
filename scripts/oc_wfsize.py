@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 import gzip
 import html
@@ -39,7 +40,11 @@ UTC = timezone.utc
 MANAGER_SESSIONS_DOCK = "adee3c89-5cf4-4c77-8887-a7c08b28f5cf"
 INBOX_LOG = re.compile(r"^📜\s*Inbox log\s*·\s*\d{4}-\d{2}-\d{2}(?:\s+#\S+)*$")
 NIGHT_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.(?:json\.gz|json|txt)$")
-MESSAGE_BUDGET = 190_000
+NOTICE_ALERTS_LIMIT = 20
+NOTICE_PROGRAM_GROWTH_LIMIT = 15
+NOTICE_GROWTH_SOURCES_LIMIT = 15
+NOTICE_DEV_ROOTS_LIMIT = 25
+NOTICE_LABEL_MAX_BYTES = 120
 
 
 def state_dir() -> Path:
@@ -476,7 +481,49 @@ def budget_line(report: dict[str, Any]) -> str:
     return line
 
 
+def _notice_label(value: Any, max_bytes: int = NOTICE_LABEL_MAX_BYTES) -> str:
+    """Single-line display title capped on a UTF-8 boundary for Mail notices (disk JSON stays unmodified)."""
+    text = " ".join(str(value or "").split())
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[: max(0, max_bytes - 3)].decode("utf-8", errors="ignore").rstrip() + "..."
+
+
+def _notice_identity_line(row: Mapping[str, Any]) -> str:
+    """Display-bounded equivalent of identity_line() for structured Mail notices."""
+    if row.get("program"):
+        program = f"{row['program']} {_notice_label(row.get('program_title'))}"
+    else:
+        program = "outside a program"
+    return f"{row['handle']} {_notice_label(row.get('title'))} · {row['bytes']:,} bytes · program {program}"
+
+
+def _format_retained_dev_roots_for_notice(lines_in: Sequence[str], pointer_label: str) -> list[str]:
+    """Keep failure lines verbatim first, emit up to NOTICE_DEV_ROOTS_LIMIT active roots, and append an explicit overflow pointer."""
+    failures: list[str] = []
+    active: list[str] = []
+    for line in lines_in:
+        text = str(line)
+        if text.startswith("Retained dev-roots report failed:"):
+            failures.append(text)
+        else:
+            active.append(text)
+    out = [*failures, *active[:NOTICE_DEV_ROOTS_LIMIT]]
+    if len(active) > NOTICE_DEV_ROOTS_LIMIT:
+        omitted = len(active) - NOTICE_DEV_ROOTS_LIMIT
+        out.append(f"... and {omitted} more retained dev root(s); {pointer_label}")
+    return out
+
+
+# @beacon[
+#   id=oc-wfsize@report_text,
+#   slice_labels=opc-workflowy-size,
+#   kind=ast,
+#   comment=Formats bounded structured nightly Workflowy size Mail notices (<=20 alerts/kind, <=15 program_growth, <=15 growth_sources, <=25 retained_dev_roots with failure lines always verbatim, 120-byte single-line title cap, always keeping repeat_bytes, Full local report path, and no-acknowledgement footer; zero post-hoc tail-chopping).,
+# ]
 def report_text(report: dict[str, Any], report_path: Path) -> str:
+    """Format one structurally bounded Mail notice pointing to the complete local JSON report."""
     lines = [budget_line(report)]
     if base := report.get("base"):
         lines.append(
@@ -497,62 +544,90 @@ def report_text(report: dict[str, Any], report_path: Path) -> str:
                 "Gap: apply the one-day thresholds to the whole interval, not its daily average; "
                 "the peak day is unknown."
             )
-    for row in sorted(report.get("program_growth", []), key=lambda r: (-r["added_bytes"], r["id"])):
+
+    alerts = list(report.get("alerts", []))
+    doc_alerts = [row for row in alerts if row.get("kind") == "document"]
+    prog_alerts = sorted(
+        (row for row in alerts if row.get("kind") not in ("document", "node")),
+        key=lambda r: (-r["added_bytes"], r["id"]),
+    )
+    node_alerts = sorted(
+        (row for row in alerts if row.get("kind") == "node"),
+        key=lambda r: (-r["added_bytes"], r["id"]),
+    )
+
+    for row in doc_alerts[:1]:
         lines.append(
-            f"Program {row['handle']} {row['title']} · {row['bytes']:,} bytes total · "
+            f"Document additions exceed 2 MB: +{row['added_bytes']:,} bytes; {row['bytes']:,} bytes total."
+        )
+    for row in prog_alerts[:NOTICE_ALERTS_LIMIT]:
+        lines.append(
+            f"Program additions exceed 1 MB: {row['handle']} {_notice_label(row.get('title'))} · "
+            f"+{row['added_bytes']:,} bytes; {row['bytes']:,} bytes total."
+        )
+    if len(prog_alerts) > NOTICE_ALERTS_LIMIT:
+        omitted_rows = prog_alerts[NOTICE_ALERTS_LIMIT:]
+        omitted_bytes = sum(r["added_bytes"] for r in omitted_rows)
+        lines.append(
+            f"... and {len(omitted_rows)} more program alert(s) covering +{omitted_bytes:,} bytes; "
+            f"full list in {report_path}"
+        )
+    for row in node_alerts[:NOTICE_ALERTS_LIMIT]:
+        lines.append(f"{row['reason']}: {_notice_identity_line(row)} · additions +{row['added_bytes']:,} bytes")
+    if len(node_alerts) > NOTICE_ALERTS_LIMIT:
+        omitted_rows = node_alerts[NOTICE_ALERTS_LIMIT:]
+        omitted_bytes = sum(r["added_bytes"] for r in omitted_rows)
+        lines.append(
+            f"... and {len(omitted_rows)} more node alert(s) covering +{omitted_bytes:,} bytes; "
+            f"full list in {report_path}"
+        )
+
+    prog_growth = sorted(report.get("program_growth", []), key=lambda r: (-r["added_bytes"], r["id"]))
+    for row in prog_growth[:NOTICE_PROGRAM_GROWTH_LIMIT]:
+        lines.append(
+            f"Program {row['handle']} {_notice_label(row.get('title'))} · {row['bytes']:,} bytes total · "
             f"additions +{row['added_bytes']:,} bytes · net {row['net_bytes']:+,} bytes"
         )
-    for row in report.get("alerts", []):
-        if row["kind"] == "node":
-            lines.append(f"{row['reason']}: {identity_line(row)} · additions +{row['added_bytes']:,} bytes")
-        elif row["kind"] == "document":
+    if len(prog_growth) > NOTICE_PROGRAM_GROWTH_LIMIT:
+        omitted_rows = prog_growth[NOTICE_PROGRAM_GROWTH_LIMIT:]
+        omitted_bytes = sum(r["added_bytes"] for r in omitted_rows)
+        lines.append(
+            f"... and {len(omitted_rows)} more growing program(s) covering +{omitted_bytes:,} bytes; "
+            f"full list in {report_path}"
+        )
+
+    if any(row.get("kind") in ("document", "program") for row in alerts):
+        named = {row["id"] for row in alerts if row.get("kind") == "node"}
+        sources = [
+            row
+            for row in sorted(report.get("growth_sources", []), key=lambda r: (-r["added_bytes"], r["id"]))
+            if row["id"] not in named
+        ]
+        for row in sources[:NOTICE_GROWTH_SOURCES_LIMIT]:
+            lines.append(f"Addition source: {_notice_identity_line(row)} · additions +{row['added_bytes']:,} bytes")
+        if len(sources) > NOTICE_GROWTH_SOURCES_LIMIT:
+            omitted_rows = sources[NOTICE_GROWTH_SOURCES_LIMIT:]
+            omitted_bytes = sum(r["added_bytes"] for r in omitted_rows)
             lines.append(
-                f"Document additions exceed 2 MB: +{row['added_bytes']:,} bytes; " f"{row['bytes']:,} bytes total."
+                f"... and {len(omitted_rows)} further growth source(s) covering +{omitted_bytes:,} bytes; "
+                f"full list in {report_path}"
             )
-        else:
-            lines.append(
-                f"Program additions exceed 1 MB: {row['handle']} {row['title']} · "
-                f"+{row['added_bytes']:,} bytes; {row['bytes']:,} bytes total."
-            )
-    if any(row["kind"] in ("document", "program") for row in report.get("alerts", [])):
-        named = {row["id"] for row in report["alerts"] if row["kind"] == "node"}
-        for row in sorted(report.get("growth_sources", []), key=lambda r: (-r["added_bytes"], r["id"])):
-            if row["id"] not in named:
-                lines.append(f"Addition source: {identity_line(row)} · additions +{row['added_bytes']:,} bytes")
+
     if report.get("repeat_bytes"):
         lines.append(
             f"Known daily inbox logs: {report['repeat_nodes']} new page(s), "
             f"+{report['repeat_bytes']:,} bytes; summary only, not a fresh node alert."
         )
-    lines.extend(report.get("retained_dev_roots", []))
+    lines.extend(_format_retained_dev_roots_for_notice(report.get("retained_dev_roots", []), f"full list in {report_path}"))
     lines.append(f"Full local report: {report_path}")
     lines.append("This is a size report, not a halt or a repair order. No acknowledgement is needed.")
     return "\n".join(lines)
 
 
-def notice_message(text: str, path: Path) -> str:
-    """Whole rows within the message budget; explicit overflow points to the whole report."""
-    if len(text) <= MESSAGE_BUDGET:
-        return text
-    lines = text.splitlines()
-    tail = (
-        f"\nFurther rows are in the full local report: {path}\n"
-        "This is a size report, not a halt. No acknowledgement is needed."
-    )
-    kept = []
-    used = len(tail) + 120
-    for line in lines:
-        if used + len(line) + 1 > MESSAGE_BUDGET:
-            break
-        kept.append(line)
-        used += len(line) + 1
-    return "\n".join(kept) + f"\n{len(lines) - len(kept)} further report rows were not inlined." + tail
-
-
 def send_notice(
     day: str,
     text: str,
-    report_path: Path,
+    report_path: Path | None = None,
     *,
     kind_key: str = "report",
     store: Any = None,
@@ -560,8 +635,9 @@ def send_notice(
     env: Any = None,
 ) -> dict[str, Any]:
     """Send act-2 Mail notice to role:inbox under job:oc-wfsize (T2U7C-3) directly via Mail."""
+    del report_path  # retained in signature for direct callers; report_text() already formats bounded notices
     key = f"wfsize:{kind_key}:{day}"
-    body = notice_message(text, report_path)
+    body = text
     if send_fn is not None:
         return send_fn(kind="notice", to="role:inbox", key=key, body=body, attested_actor=True, act="notice", env=env)
     from engine.msg.store import Mail
@@ -742,7 +818,11 @@ def _record_failure(folder: Path, now: datetime, error: Exception, *, extra_line
             "No new growth measurement is available. No acknowledgement is needed."
         )
         if extra_lines:
-            text += "\n" + "\n".join(extra_lines)
+            formatted_roots = _format_retained_dev_roots_for_notice(
+                extra_lines,
+                "full list via oc.sh dev_artifacts list --state active",
+            )
+            text += "\n" + "\n".join(formatted_roots)
         send_notice(now.date().isoformat(), text, path, kind_key="error", store=store, send_fn=send_fn, env=env)
 
 
@@ -750,10 +830,10 @@ def _record_failure(folder: Path, now: datetime, error: Exception, *, extra_line
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Nightly oc-wfsize.service runner: shares one read-only Room across measure() and retained_dev_root_lines() over Room.dev_roots (zero oc_relay subprocess), compares against one named base, stores report['retained_dev_roots'] when non-empty, prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends Mail notice to role:inbox under job:oc-wfsize on alerts, non-empty dev_root_lines, or failure, and exits non-zero on failure so ExecStopPost= reports it.,
+#   comment=Nightly oc-wfsize.service runner: shares one read-only Room across measure() and retained_dev_root_lines() over Room.dev_roots (zero oc_relay subprocess), compares against one named base, writes complete unclipped JSON to reports/YYYY-MM-DD.json (with retained_dev_roots when non-empty), prunes to KEEP_NIGHTS=30 by YYYY-MM-DD filename, sends structurally bounded Mail notices (bounded alerts/program_growth/growth_sources/retained_dev_roots with explicit omitted counts and Full local report path) to role:inbox under job:oc-wfsize on alerts, non-empty dev_root_lines, or failure, and exits non-zero on failure so ExecStopPost= reports it.,
 # ]
 def run_nightly(folder: Path, now: datetime, *, runtime=None, room=None, store=None, send_fn=None, env=None) -> int:
-    """Publish an auditable nightly comparison, prune 30 nights, and deliver act-2 notices under job:oc-wfsize."""
+    """Publish complete nightly JSON report, prune 30 nights, and deliver structurally bounded act-2 notices under job:oc-wfsize."""
     owned_room: Any = None
     active_room: Any = room
     dev_root_lines: list[str] | None = None
