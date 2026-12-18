@@ -271,6 +271,65 @@ def test_allocator_command_help_lists_current_writers_and_posture_options() -> N
         assert current in text
 
 
+def test_allocator_lines_use_the_atomic_directive_writer_not_a_labeled_send() -> None:
+    text = "\n".join(_load_help_strings(entry_id="al-run"))
+    for current in (
+        'oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V',
+        "commit_directive_and_notify", "actual decision JSON", "current version",
+        "same transaction", "not a policy writer", "historical",
+    ):
+        assert current in text
+    assert 'oc.sh steer "[ap:ROOT]" --allocator --writes --record' not in text
+    pause = "\n".join(_load_help_strings(entry_id="al-pause"))
+    assert "--decision D --expected-version V" in pause
+    assert "same atomic directive act" in pause
+
+
+def test_allocator_notices_have_complete_inputs_and_explicit_routing() -> None:
+    import oc_steer
+
+    strings = _load_help_strings(entry_id="al-notice")
+    text = "\n".join(strings)
+    for current in (
+        "--file F", "role:primary", "role:inbox", "not an automatic redirect",
+        "caller-chosen kind", "original ask", "Room.messages",
+    ):
+        assert current in text
+    for retired in ("primary` or not", "runaway spike goes straight through", "within a day"):
+        assert retired not in text
+    commands = [line for line in strings if line.startswith("oc.sh steer ")]
+    assert commands
+    for command in commands:
+        args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
+        assert args.file == "F"
+        assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks")) == 1
+
+
+def test_allocator_obedience_uses_recorded_policy_and_declared_start_admission() -> None:
+    text = "\n".join(_load_help_strings(entry_id="al-obeys"))
+    for current in (
+        "Room.allocator", "actual Mail sender", "not a text parser", "choose_seat",
+        "excluded_families", "not recorded", "explicit model", "no band ranking",
+        "per-seat work-line metadata", "not established",
+    ):
+        assert current in text
+    for retired in (
+        "that parses", "warns; it never refuses", "cached copy", "governed at defaults",
+        "any `lines` keeps it running", "quick_state.allocator",
+    ):
+        assert retired not in text
+
+
+def test_allocator_queue_and_ladders_do_not_invent_defaults_or_page_authority() -> None:
+    text = "\n".join(sum((_load_help_strings(entry_id=entry) for entry in
+                        ("al-class", "al-care", "al-ladders", "al-cast", "al-starts")), []))
+    for retired in ("default `flexible`", "ordinary` reads as important", "cached copy", "it lifts itself"):
+        assert retired not in text
+    for current in ("explicit class", "explicit care", "Room.allocator_ladders",
+                    "one-way", "excluded_families", "actual hold state"):
+        assert current in text
+
+
 def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
     text = "\n".join(_load_help_strings(entry_id="allocator"))
     for retired in (

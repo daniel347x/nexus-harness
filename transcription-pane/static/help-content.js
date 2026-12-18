@@ -1788,7 +1788,7 @@ window.opcHelpContent = {
           {group: 'Step 1 · You say it', sub: 'your words land on two pages', cat: 'al-once'},
           {text: [
             '**You tell the Manager; the queue records your words.** The authority is `alloc_queue`, `alloc_holds` and `alloc_spikes` in `engine.sqlite3`, read through Room. 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) is a one-way display mirror, not YAML that callers edit for code to read. Entries record your order, class, care, note and unlined choice; holds record their reason and release. Use `oc.sh allocator_queue add "[ap:PROG]" --class CLASS --care CARE --note-file F` for a new entry, or `oc.sh allocator_queue set "[ap:PROG]" --note-file F` for an existing one. Supply the actual class, care and words; an absent entry is not a recorded policy. {{al-hold|Holds and release}}',
-            '**You edit your seat ladders,** yourself or through the Manager. 🪜 SEAT LADDERS ([ap:UM3CSW]) lists, for each kind of role, the seats you allow in three rungs (preferred, acceptable, last resort), which role uses which ladder, and the rules that are never traded.',
+            '**Your seat ladders are typed records,** changed by authorized allocator acts and read through `Room.allocator_ladders`. 🪜 SEAT LADDERS ([ap:UM3CSW]) is their one-way display mirror: preferred, acceptable and last-resort rungs, with the roles each ladder serves. Editing the display does not change a launch.',
             '**A ruling for the allocator itself** (*go live*, *freeze*, a hold, a pin) goes to it as a message from the Manager: `oc.sh steer --sid ‹allocator id› --rules --file F`. It records the ruling at the top of its page and obeys it until you lift it.',
             'What each field changes, and how to say it: {{al-you|What you say}}.',
           ]},
@@ -1808,7 +1808,7 @@ window.opcHelpContent = {
           ]},
           {group: 'Step 4 · It tells whoever must act', sub: 'a line, a login, a notice: only on a change', cat: 'al-program'},
           {text: [
-            '**To a program\'s Conductor: one line,** only when that program\'s posture changes, at most once in 3 hours, about eight a day across all programs. Sent with `oc.sh steer "[ap:ROOT]" --allocator`, it arrives as *Seat allocator writes: 🎛️ ALLOCATOR · run · …*: how many workers at most, which subscriptions are closed, which seats by default, then a sentence or two of priced advice.',
+            '**To a program\'s Conductor: a committed directive,** only when its posture changes under the allocator\'s rules. `oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V` commits policy, the directive and its Mail steer in one transaction. D is the actual decision JSON file; V is the current version, not a guessed retry value. A labeled `oc.sh steer` alone does not write allocator policy. {{al-sends/al-run|The directive act}}',
             '**Logins:** it moves new Claude work with `oc.sh claude_accounts use ‹login›` and the ChatGPT account with `oc.sh chatgpt_accounts use ‹login›`. While it covers, the Manager no longer switches logins.',
             '**Neon stays yours to switch.** Enroll a label with `oc.sh subscriptions enroll neon:LABEL`. You sign in at your keyboard through the official `agy acp --login` flow, then `oc.sh subscriptions use neon:LABEL --mode record` records your declaration for future readings. That metadata action changes no authentication and is not native identity verification; older unattributed readings are not assigned retroactively. No program or App signs in or rotates accounts. Hand fallback: `oc.sh usage_neon --account neon:LABEL --import-reading /absolute/reading.json --json`.',
             '**To the Manager:** at most one batched notice a wake, only when something needs it (a start worth making, a wall, a runaway it paused, a login moved, a planned spike, the status page out of date). It arrives as *Seat allocator writes: …*, and the Manager acts as it judges and brings you what needs you.',
@@ -1817,9 +1817,9 @@ window.opcHelpContent = {
           ]},
           {group: 'Step 5 · The programs obey', sub: 'at the next start, never by stopping work', cat: 'al-program'},
           {text: [
-            '**A Conductor obeys a line from its next start of a worker.** It keeps the line in its program\'s state record (the `allocator:` block of its [[ConductorState]], or `quick_state.allocator` in a quick program), so a successor obeys it too. Running workers land on the seats they started on.',
-            '**A fork that launches a program seeds it from the same reading:** it reads `oc.sh posture` and the priced menu and writes an *Allocator seed advice* block, the cast and the lines into the new program\'s [[Brief]].',
-            '**A quick launch prints its seats\' posture:** one line naming each seat\'s subscription and band, and a warning that names the next open seat when one reads hot or wall.',
+            '**A Conductor obeys the committed policy from its next start of a worker.** `Room.allocator` is the current policy reader; a ConductorState note is a work record, not the launch authority. Running workers land on the seats they started on.',
+            '**A launching fork may record seed advice in the Brief:** read the current facts and the priced menu, then state the chosen cast and lines. That prose does not declare exclusions, create queue policy or replace start admission.',
+            '**A start chooses from declared facts:** `choose_seat` reads exclusions, pool closures and typed ladders, with live pool evidence where required. An explicit model is admitted as requested or refused by name; there is no band-ranked warning-and-continue route. {{al-obeys/al-o-launch|At a launch}}',
             'How each one reads it: {{al-obeys|How programs obey}}.',
           ]},
           {group: 'Who decides what', sub: 'code, the allocator\'s judgment, or you', cat: 'al-layer'},
@@ -1846,7 +1846,7 @@ window.opcHelpContent = {
         title: 'What you say',
         sub: 'your words, where they land, what each changes',
         lead: [
-          '**Everything you tell the allocator goes through the Manager onto one of two pages, and the allocator reads both at every wake.** You never have to edit a field by hand: the Manager writes your words, in your words, the moment you say them.',
+          '**Tell the Manager what matters, in your words.** Authorized acts record queue, hold, spike and ladder choices in `engine.sqlite3`; Room reads them. The two Workflowy pages display those records in one direction, not as a second input channel.',
         ],
         cards: [
           {cat: 'al-once', title: 'The status page', lines: [
@@ -1892,17 +1892,17 @@ window.opcHelpContent = {
           {
             id: 'al-class', cat: 'al-once', name: 'Class', tag: '`critical` · `important` · `background`',
             in: 'How much a program matters.',
-            lives: '**critical**: never paused on a forecast, keeps one worker at a wall, never stepped down for a planned spike. **important**: the default. **background**: runs only on room that would otherwise go unused.',
+            lives: '**critical**: never paused on a forecast, keeps one worker at a wall, never stepped down for a planned spike. **important**: paused only under its stated rules. **background**: runs only on room that would otherwise go unused. These are the allocator\'s judgment rules, not inferred queue values.',
             back: '**You**; the allocator applies it, by judgment.',
             brief: [
               {title: 'What each word does', lines: [
                 '- **critical**: never paused on a forecast. At a wall it keeps one worker on the cheapest seat that still runs; with none left, it is paused at the measured wall and the Manager is told. It is not stepped down for a planned spike (the lowered line itself is the same for every program on that subscription).',
-                '- **important**: the default. Paused only at a measured wall or for a measured runaway, never on a forecast.',
+                '- **important**: paused only at a measured wall or for a measured runaway, never on a forecast.',
                 '- **background**: runs only on room that would otherwise expire unused.',
               ]},
             ],
             fields: [
-              ['Default', '`important`. The old allocator\'s `ordinary` reads as important.'],
+              ['Required choice', 'A new queue entry needs an explicit class: `critical`, `important` or `background`. Missing class is not recorded; `ordinary` is not an accepted alias.'],
               ['Stands', 'Until you change it.'],
             ],
             fine: [
@@ -1912,7 +1912,7 @@ window.opcHelpContent = {
           {
             id: 'al-care', cat: 'al-once', name: 'Care', tag: '`strict` · `careful` · `flexible` · `open`',
             in: 'How careful a program must be: how far down a ladder its seats may go.',
-            lives: 'From `strict` (the cast as written) to `open` (last resorts too); default `flexible`. When hot: `open` lets its implementers drop to last-resort seats; `careful` and `strict` cost it a worker instead.',
+            lives: 'From `strict` (the cast as written) to `open` (last resorts too). A new queue entry needs explicit care; missing care is not recorded. Under the allocator\'s judgment rules, `open` allows cheaper implementer rungs; `careful` and `strict` preserve the seats and reduce workers instead.',
             back: '**You**; the allocator applies it, by judgment.',
             brief: [
               {title: 'What it changes', lines: [
@@ -2022,7 +2022,7 @@ window.opcHelpContent = {
             id: 'al-ladders', cat: 'al-format', name: 'Your seat ladders', toc: 'Seat ladders',
             in: 'For each kind of role, the models you allow, best first.',
             lives: 'Three rungs: `preferred`, `acceptable`, `last_resort`; a seat on no rung never runs there. A hot subscription moves a role down to its next rung on an open one; the `rules:` are never traded.',
-            back: '**You** edit it; the allocator and quick launches read it.',
+            back: '**You** choose the seats; authorized acts commit them; the allocator and starts read Room.',
             brief: [
               {title: 'What it is for', lines: [
                 'When the allocator moves a role off a hot or closed subscription, it takes the next rung of that role\'s ladder on an open one; when room would go unused, it may move a role up. It never names a seat that is not on the role\'s ladder.',
@@ -2044,14 +2044,14 @@ window.opcHelpContent = {
               '  adjudicator: deciding',
             ],
             fields: [
-              ['Which role uses which ladder', 'The page\'s `roles:` map. A line names roles by these names (`prompt author`, `findings auditor`).'],
-              ['Read by', 'The allocator at every wake; a quick launch\'s posture check, live (else from the old allocator\'s cached copy).'],
-              ['Stands', 'Until you edit it.'],
+              ['Which role uses which ladder', 'The typed ladder\'s recorded roles. `choose_seat` resolves an explicit ladder or the program-scoped role ladder before its global ladder.'],
+              ['Read by', '`Room.allocator_ladders`; `choose_seat` walks the declared tiers. The Workflowy page is a one-way mirror, not a cached-copy fallback.'],
+              ['Stands', 'Until an authorized act changes the committed ladder.'],
             ],
             fine: [
-              '- The page\'s `pools:` block (`claude_reserve_points_a_day: 10`, `openrouter_dollars_a_day: 20`, `wallets: off`) is read by no code today: the Claude lane of 10 points a day is a constant in `oc_posture.py`, with the same value.',
+              '- A displayed `pools:` block is not a current budget writer. `oc_posture.build_posture` reports evidence without subtracting a Claude reserve or allocating an OpenRouter daily budget.',
               '- The page still opens with *Manager placeholders for Dan to correct*.',
-              '- Code: `scripts/oc_seat_posture.py` (`read_ladders`, `next_open`). The schema `seat-ladders/1` is the old allocator\'s, unchanged.',
+              '- Code: `scripts/oc_seat_posture.py` (`read_ladders`, `choose_seat`), `Room.allocator_ladders` and the typed `Allocator` ladder writers.',
             ],
           },
           {group: 'To the allocator itself', sub: 'rulings, and checking it is on duty', cat: 'al-command'},
@@ -2732,8 +2732,8 @@ window.opcHelpContent = {
           {
             id: 'al-logins', cat: 'al-correct', name: 'Logins',
             in: 'Which Claude login and which ChatGPT account take new work.',
-            lives: 'It follows the reading\'s proposal (stay, or switch: at 95%, or early to rescue room about to expire), adds its own memory, and runs the switch.',
-            back: '**Code** proposes; **the allocator** decides.',
+            lives: 'The allocator judges whether to stay or switch from current account evidence and its job rules. `oc.sh posture` reports selected logins, not a login proposal; it does not compute a switch or rescue.',
+            back: '**The allocator** decides; the selected-login reader reports facts only.',
             brief: [
               {title: 'Its memory', lines: [
                 'A switch it did not make (yours, through the Manager) stands for six hours unless a wall forces otherwise; a rescue happens at most once per reset. Neither is in the code: the script has no memory.',
@@ -2750,7 +2750,7 @@ window.opcHelpContent = {
           {
             id: 'al-starts', cat: 'al-correct', name: 'Starts, openings and halts',
             in: 'What it suggests instead of doing.',
-            lives: 'It never launches, resumes or halts. A start, a halt, a hold worth lifting before its release: told to the Manager, priced; a hold whose release is met it lifts itself. An opening (room that would expire): offered in a line\'s advice, priced.',
+            lives: 'It never launches, resumes or halts. A start, a halt or a hold worth lifting is a priced recommendation to the Manager. Read the actual hold state: timed and sealed releases have typed owners, while automatic release on resume is not established. An opening may be offered in advice, priced. {{al-you/al-hold|Hold ownership}}',
             back: '**The allocator** suggests; **you and the Manager** decide.',
             brief: [
               {title: 'An opening, as it would read', lines: [
@@ -2764,7 +2764,7 @@ window.opcHelpContent = {
           {
             id: 'al-cast', cat: 'al-correct', name: 'A program\'s own cast',
             in: 'What a program itself rules out stays ruled out.',
-            lives: 'Before binding anything it reads the program\'s cast (its [[policy|StageConfiguration]] and its [[Brief]]): it never binds a seat or opens a subscription the program excludes.',
+            lives: 'Read the program\'s cast and Brief before choosing a directive, and preserve their restrictions. Start admission reads the program\'s recorded `excluded_families` through Room, not those notes as a policy parser; missing exclusions are not recorded, not an empty list. A directive cannot grant an excluded model.',
             back: '**The allocator**, by its rule.',
             brief: [
               {title: 'When the cast blocks the cheapest move', lines: [
@@ -2799,7 +2799,7 @@ window.opcHelpContent = {
         title: 'What it sends',
         sub: 'a line, a login, a notice: word for word',
         lead: [
-          '**The allocator speaks only when something changes.** A quiet wake sends nothing: of Allocator-002\'s first seven wakes on 18 November, five sent nothing at all. Everything it sends goes through `oc.sh steer`, labelled as its own: *Seat allocator writes: … (from Seat allocator, not Dan)*. It never speaks in your voice.',
+          '**The allocator speaks on its own authority, never in your voice.** A policy change uses the atomic directive writer; a Manager notice uses an explicit Mail recipient, caller-chosen kind and actual file. A display label is not authentication and a Mail send alone is not a policy change.',
         ],
         cards: [
           {cat: 'al-program', title: 'To a Conductor', lines: [
@@ -2812,10 +2812,10 @@ window.opcHelpContent = {
         items: [
           {group: 'To a program\'s Conductor', cat: 'al-program'},
           {
-            id: 'al-run', cat: 'al-program', name: 'A line: run', toc: 'A run line', cmd: 'oc.sh steer "[ap:ROOT]" --allocator --writes --record',
+            id: 'al-run', cat: 'al-program', name: 'A line: run', toc: 'A run line', cmd: 'oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V',
             in: 'How hard a program may run from its Conductor\'s next start.',
             lives: '`🎛️ ALLOCATOR · run · ‹program› [ap:ROOT] · lines N · closed: … · seats: ‹role› ‹seat› · conductor ‹seat› at the next handoff · why: … · look ‹time› UTC`, then advice.',
-            back: '**The allocator** writes it; the Conductor obeys it.',
+            back: '**The allocator or primary holder** commits it; the Conductor follows the recorded policy.',
             brief: [
               {title: 'Its three parts', lines: [
                 '- **Binding**, followed exactly: the verb; `lines N`, a ceiling on running primary workers; `closed:`, the subscriptions where no new seat starts; `conductor … at the next handoff`.',
@@ -2826,7 +2826,7 @@ window.opcHelpContent = {
                 '15:00 UTC, 18 November, to Conversation view\'s Kimi Conductor: below, word for word. It was applied by 15:54.',
               ]},
             ],
-            runLabel: 'The first live line, word for word',
+            runLabel: 'The first live line, word for word · historical record, not a current command template',
             run: [
               'Seat allocator writes: 🎛️ ALLOCATOR · run · conversation view [ap:6MU3WV] · lines 1 · closed: none · seats: prompt author opus55-xhigh · conductor kimi31-max at the next handoff · why: Claude is hot (programs may draw about 0.5 points an hour; your last active day drew about 1.9 an hour at two lines, a third of it an Opus Conductor); ChatGPT, Grok, Kimi, GLM and Go have room · look 2026-11-18 15:00 UTC',
               'Advice: write the obvious prompts yourself and keep Claude for verdicts, the fidelity audit and the Phase 1 checkpoint (its Opus max audit is about 1.5 Claude once). Dan asked to test DeepSeek here: a relay series of DeepSeek legs on Go, run off-peak (never weekdays 01:00–04:00 or 06:00–10:00 UTC), costs about 0.2 Claude and 1 Go a leg (designed, not yet measured), against about 1.5 Claude a leg on per-unit split audits.',
@@ -2834,23 +2834,24 @@ window.opcHelpContent = {
               '(from Seat allocator, not Dan)',
             ],
             fields: [
-              ['The command', '`oc.sh steer "[ap:ROOT]" --allocator --writes --record --file ‹file›`: delivered into the Conductor\'s conversation, and kept as a `📨 Steer` record in the program\'s working notes.'],
+              ['The command', '`oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V`: D is the actual decision JSON file and V the current version. `Allocator.commit_directive_and_notify` writes the directive, policy and core Mail steer in the same transaction. A plain labeled steer is not a policy writer; do not send it again as a second act.'],
               ['When', 'Only when that program\'s posture changes; at most one in 3 hours to one program; about eight a day in all, unless walls or resets force more. Never to a held program.'],
-              ['A field appears', 'Only when it binds or advises. A field left out stays as it was.'],
+              ['A field appears', 'Omitted policy fields carry forward. An explicitly empty seat map clears seats; explicit empty closures reopen pools. A missing prior value stays null, not a default. Read `Room.allocator` and the actual directive receipt.'],
               ['How it is read', '{{al-obeys|How programs obey}}'],
             ],
             fine: [
               '- The `why` names each hot or closed subscription plainly ("Claude and Grok are hot").',
               '- Roles carry the ladders page\'s names (`prompt author`, `findings auditor`); a role the line does not name keeps its cast.',
               '- `audit …` is no longer sent: audits are priced in advice, never bound. An older line that carries one keeps its meaning.',
-              '- Code: the label comes from `oc.sh steer --allocator` (`scripts/oc_steer.py`); the grammar is the job page\'s §9 A and the Allocator lines page [ap:1Z061L].',
+              '- Code: `allocator_actuation.send_steer` delegates to `Allocator.commit_directive_and_notify`; authority is the attested holder of `role:allocator` or `role:primary`, with strict version comparison. The prose is a one-way display, not a text parser.',
             ],
           },
           {
             id: 'al-pause', cat: 'al-program', name: 'A line: pause', toc: 'A pause',
             in: 'Start nothing new: a subscription has no room for this program now.',
             lives: '`🎛️ ALLOCATOR · pause · ‹program› [ap:ROOT] · why: ‹one clause› · look ‹time› UTC`, then a fixed paragraph. No advice. Running work lands.',
-            back: '**The allocator**; its own next `run` line lifts it.',
+            back: '**The allocator** commits `pause` through the same atomic directive act; a later committed `run` changes the allocator policy state.',
+            cmd: 'oc.sh allocator actuate steer "[ap:ROOT]" --decision D --expected-version V',
             brief: [
               {title: 'When', lines: [
                 'As the last of the hot steps, at a measured wall, or at once for a measured runaway the program draws: never for a critical program, never on a forecast, and for an important one only at a measured wall or for a runaway. A pause is about the fleet\'s budget, never the program\'s work.',
@@ -2859,7 +2860,7 @@ window.opcHelpContent = {
             runLabel: 'How it is written',
             run: [
               '🎛️ ALLOCATOR · pause · ‹program words› [ap:ROOT] · why: ‹one clause› · look ‹YYYY-MM-DD HH:MM› UTC',
-              'Start nothing new, support workers included; let running work land and record it, then end your turn. A run line from me, or the Manager on Dan\'s word, wakes you. This pause is about the fleet\'s budget, not your program\'s work. If a piece must start for a reason I cannot see (a deadline Dan gave you, a fix another program waits on), ask the Manager (oc.sh steer --manager --asks).',
+              'Start nothing new, support workers included; let running work land and record it, then end your turn. A committed run directive, or the Manager on Dan\'s word, authorizes continuation. This pause is about the fleet\'s budget, not your program\'s work. If a piece must start for a reason the allocator cannot see, ask the Manager with `oc.sh steer --manager primary --asks --file F` using the actual question file.',
             ],
             fine: [
               '- None has been sent yet: {{al-today|Where it stands}}.',
@@ -2871,7 +2872,7 @@ window.opcHelpContent = {
             id: 'al-switch', cat: 'al-correct', name: 'A login switch',
             in: 'Moves which Claude login, or which ChatGPT account, new work uses.',
             lives: 'Claude: `oc.sh claude_accounts use ‹login›`, new work only. ChatGPT: `oc.sh chatgpt_accounts use ‹login›`, every running GPT session\'s next calls (one selector for all).',
-            back: '**The allocator**, on the reading\'s proposal; then a line in its next notice.',
+            back: '**The allocator**, by judgment on current evidence; then a line in its next notice.',
             brief: [
               {title: 'One decider per budget', lines: [
                 'While the allocator covers, the Manager does not switch logins: it did until 18 November, and stood down when the allocator went live. Only your direct word, through the Manager, switches one; the Manager then writes it on the status page so the allocator matches it.',
@@ -2883,17 +2884,20 @@ window.opcHelpContent = {
             ],
             fine: [
               '- None so far: every proposal has been *stay*.',
-              '- Code: the proposal is `propose_logins` in `scripts/oc_posture.py`; the switch commands are `oc.sh claude_accounts` and `oc.sh chatgpt_accounts`.',
+              '- `oc_posture.read_selected_logins` reports Claude\'s recorded Room selection and ChatGPT\'s live active selection. It proposes no switch; the actual switch commands are `oc.sh claude_accounts use LABEL` and `oc.sh chatgpt_accounts use LABEL`.',
             ],
           },
           {group: 'To the Manager', cat: 'al-once'},
           {
-            id: 'al-notice', cat: 'al-once', name: 'A notice to the Manager', toc: 'A notice', cmd: 'oc.sh steer --manager primary --asks --allocator --record',
+            id: 'al-notice', cat: 'al-once', name: 'A notice to the Manager', toc: 'A notice', cmd: 'oc.sh steer --manager primary --asks --allocator --record --file F',
             in: 'Something needs the Manager, or you.',
             lives: 'At most one batched notice a wake, for: a start worth making, a wall, a runaway paused, a login moved, a planned spike, drift on the status page, its own status-page edits, a program stuck.',
             back: '**The allocator** sends it; **the Manager** acts as it judges.',
-            runLabel: 'How it is written',
+            runLabel: 'Send the actual file · use the caller-chosen kind',
             run: [
+              'oc.sh steer --manager primary --asks --allocator --record --file F',
+              'oc.sh steer --manager primary --writes --allocator --record --file F',
+              '# File F carries the actual notice or question, for example:',
               '🎛️ Allocator-‹NNN› → Manager · ‹start? | wall | login | spike | drift | stuck› · ‹headline›',
               '- Saw: ‹readings at one decimal›',
               '- Did (or would): ‹act›',
@@ -2902,12 +2906,13 @@ window.opcHelpContent = {
             ],
             fields: [
               ['A move, as it would read', '*"ask Dan whether Conversation view restarts now: it would run Claude lean, ChatGPT normal, 2 lines, about 1.5 ChatGPT and 0.5 Claude points an hour"* (the job page\'s own example).'],
-              ['Drift', 'Where the status page and the machines disagree: a full program running but not listed; a listed one with no calls for 24 hours and no hold, unless it waits on you, resumed within 3 hours, is done or is unlined; a held one running before its release; a hold with no reason, or one whose blocker is sealed. Told within a day.'],
-              ['Its three mechanical edits', 'Through `oc.sh allocator_queue`, each said as a fact in its next notice: remove a sealed program\'s entry (a backstop: the seal removes it already), remove a spike past its `release_by`, and lift a hold whose release is met. Everything else it leaves to the Manager.'],
-              ['While the inbox covers', 'The notice reaches the [[inbox agent]] instead, `--manager primary` or not, and rides its next batch to the Manager; a runaway spike goes straight through. {{ib-reaches/ib-r-allocator|The allocator\'s notices}}'],
+              ['Drift', '`oc.sh posture` lists stored contradictions: a sealed program still queued, an active hold without a reason, or a spike stored as expired. It does not infer a 24-hour inactivity finding or decide that a new program is stale. Other concerns need their own actual source evidence.'],
+              ['Mechanical maintenance', 'The seal transaction removes its queue entry and releases eligible sealed holds. The attested keep job releases due timed holds and advances spike states. An authorized explicit lift still requires the actual program and `--why-file F`; do not fabricate a release from a notice.'],
+              ['Recipient', '`--manager primary` addresses role:primary. Bare `--manager`, or `--manager inbox`, addresses role:inbox. Inbox custody is not an automatic redirect of an explicit primary recipient; urgency words do not select another route. {{ib-reaches|Manager routing}}'],
+              ['Question or notice', 'Use the caller-chosen kind: `--asks` for a question, `--writes` for information, `--rules` for an instruction. A question is answered against its original ask M number with `oc.sh room answer M-<n> --file A`; chat alone is not that answer. Read actual delivery and custody through Room.messages.'],
             ],
             fine: [
-              '- The code lists drift (`oc.sh posture`, *Drift*); the allocator judges it. A program just added, before its first call, reads as *no calls for 24 hours*, and it says so.',
+              '- Automatic batch-window scheduling, urgent classification, halt/watch disposition and answer fan-out are not established by the current Mail and inbox readers. A notice does not implement those features.',
               '- Four notices on 18 November, to 21:15 UTC: [ap:H6BL8I], [ap:WR6RW7], [ap:IGLQ51], [ap:6L5UGM].',
               '- Code: drift in `build_posture` (`scripts/oc_posture.py`); the notice: job page §9 C and §P5c.',
             ],
@@ -2951,7 +2956,7 @@ window.opcHelpContent = {
         title: 'How programs obey',
         sub: 'at the next start; seed advice at a launch',
         lead: [
-          '**A line changes what a Conductor starts next, never what is running.** The Conductor reads it the moment it arrives, keeps it in its program\'s state record, and applies it from its next start of a worker; running workers land on the seats they started on. Its rules are on the Allocator lines page ([ap:1Z061L]), which every Conductor reads when a line reaches it.',
+          '**A directive changes what a Conductor starts next, never what is running.** Read current policy through `Room.allocator`, together with the actual Mail sender, recipient and directive receipt. The message body is a display, not a text parser or a replacement policy store. Running workers land on the seats they started on; the Allocator lines page ([ap:1Z061L]) supplies the Conductor\'s work rules.',
         ],
         cards: [
           {cat: 'al-correct', title: 'Binding: followed exactly', lines: [
@@ -2979,6 +2984,7 @@ window.opcHelpContent = {
             fine: [
               '- Lowered below what runs: start none until the count falls under N; stop none.',
               '- Under the ceiling, how many run stays the Conductor\'s own judgment of its work.',
+              '- First-class per-seat work-line metadata is not established in the current writers. Do not reconstruct it from a title, role guess or transcript; the counting feature remains unresolved.',
             ],
           },
           {
@@ -2995,7 +3001,7 @@ window.opcHelpContent = {
             fine: [
               '- A seat is an agent name from the cast; the role starts on that agent (its `quick-` twin where the role runs as a quick worker).',
               '- `sol61-fast-xhigh ×2 then kimi31-max ×1` is a fill order.',
-              '- A seat that will not start, stays rate-limited, or that a standing rule forbids: the role starts on its cast, and the Manager is told.',
+              '- `choose_seat` admits the actual requested model or walks the permitted ladder under recorded exclusions, closures and launch rules. An explicit model is not silently swapped; a refusal is reported by name, not bypassed with the cast.',
             ],
           },
           {
@@ -3016,16 +3022,16 @@ window.opcHelpContent = {
           {
             id: 'al-o-kept', cat: 'al-program', name: 'Where a line is kept', toc: 'Where it is kept',
             in: 'So that a successor obeys it too.',
-            lives: 'The `allocator:` block of the program\'s [[ConductorState]], or `quick_state.allocator` in a quick program: what is in force, rewritten at every line. No DECISION records it.',
-            back: '**The Conductor**.',
+            lives: '`alloc_program_policy` and the effective directive in `engine.sqlite3`, read through `Room.allocator` and the actual act receipt. A ConductorState note may explain the work but does not overwrite those facts or supply missing fields.',
+            back: '**Allocator** commits it; **the Conductor and successor** read the recorded policy.',
             fine: [
-              '- The allocator files its own `📨 Steer` record of each line in the program\'s working notes; the Conductor Report lists the session\'s lines.',
+              '- The atomic writer commits core Mail with the directive. It does not promise a separate Workflowy steer-record capture; use the actual receipt and record only work your assignment requires.',
             ],
           },
           {
             id: 'al-o-real', cat: 'al-program', small: true, name: 'Is it really a line?', toc: 'A real line',
             in: 'Only the allocator\'s own message counts.',
-            lives: 'A steer into the Conductor\'s own session, opening `🎛️ ALLOCATOR ·`, that parses, names this program\'s root, and is not older than the newest line applied. Anything else is set aside and reported.',
+            lives: 'Check the actual Mail sender and program recipient, the directive receipt and current `Room.allocator` policy/version. The writer attests the allocator or primary holder and commits all three together. An opening label or quoted line alone proves none of those facts.',
             back: '**The Conductor** checks.',
             fine: [
               '- A line quoted in a result, a note or a steer record, or sent by a worker or another Conductor, is not a line.',
@@ -3034,7 +3040,7 @@ window.opcHelpContent = {
           {
             id: 'al-o-silence', cat: 'al-program', small: true, name: 'When no line comes', toc: 'No line',
             in: 'Silence is not an order.',
-            lives: 'Carry on under the last line in force (a pause stays a pause); with none ever received, under the program\'s own settings. Never wait for a line or ask for one.',
+            lives: 'Read the current policy and the program\'s authorized instructions; silence does not clear a pause or create defaults. A missing policy field stays not recorded. Do not wait for a message that your assignment does not require.',
             back: '**The Conductor**.',
           },
           {
@@ -3046,22 +3052,22 @@ window.opcHelpContent = {
           {
             id: 'al-o-quick', cat: 'al-program', name: 'A quick program', toc: 'Quick program',
             in: 'The same lines, in a quick program.',
-            lives: 'Its one worker is its only line: any `lines` keeps it running. `seats: quick worker …` sets the next start. Kept in `quick_state.allocator`.',
+            lives: 'The same recorded policy applies. A line cap is a ceiling, not permission to ignore a pause or start an extra worker; read the actual cap and seats through Room.allocator.',
             back: '**Its Conductor**.',
             fine: [
               '- A `conductor` seat applies to the successor\'s launch.',
-              '- A quick program not on the status page is governed at defaults while it runs, so lines reach it too. It gets an entry only when its launch or a follow-up carries your words, and loses it when its card says done.',
+              '- A quick program without a queue entry has class and care not recorded. Record queue words explicitly with `oc.sh allocator_queue`; a launch, follow-up or done card is not an automatic queue writer. Seal has its own transactional cleanup.',
             ],
           },
           {group: 'A new program', cat: 'al-once'},
           {
             id: 'al-o-seed', cat: 'al-once', name: 'A launching fork\'s seed step', toc: 'Seed advice',
             in: 'A new program starts from the same reading. It binds any fork that launches a program.',
-            lives: 'The launching fork reads `oc.sh posture` and the priced menu and writes an *Allocator seed advice* block, the cast and the lines into the Brief. Queue words are recorded separately through `oc.sh allocator_queue`, with actual class and care when creating an entry.',
+            lives: 'The launching fork reads current facts and the priced menu and records its judgment, cast and lines in the Brief. `oc.sh posture` supplies no open-band decision or seed writer. Declare actual `excluded_families` through the launch contract; record queue words separately with explicit class and care. The Brief is not a policy input channel.',
             back: '**The launching fork**; it may ask the allocator.',
             brief: [
               {title: 'Its rules', lines: [
-                'Your own words about audits, seats and lines always win. With no word about audits, it adds none and prices an end audit as an option instead. The seats come from the ladders\' rungs that the reading leaves open.',
+                'Your own words about audits, seats and lines always win. With no word about audits, it adds none and prices an end audit as an option instead. Choose only permitted ladder rungs under recorded exclusions and closures; a reading with no band is not an open-band declaration.',
               ]},
               {title: 'Where it goes', lines: [
                 'Into the Brief, beside its Pieces block: where a Conductor already takes its instructions, and may reshape them by DECISION as the work shows.',
@@ -3086,24 +3092,23 @@ window.opcHelpContent = {
           },
           {group: 'A quick launch', cat: 'al-command'},
           {
-            id: 'al-o-launch', cat: 'al-command', name: 'The posture a quick launch prints', toc: 'At a quick launch',
-            in: 'A warning when a seat\'s subscription runs hot.',
-            lives: '`oc.sh quick` and `oc.sh seat quick` print each seat\'s subscription and band; a hot or wall one adds a ⚠️ line naming the next open seat on that role\'s ladder. It warns; it never refuses.',
-            back: '**Code**.',
-            runLabel: 'What it prints',
+            id: 'al-o-launch', cat: 'al-command', name: 'Seat choice at a quick launch', toc: 'At a quick launch',
+            in: 'Declared seat choice and start admission, not a band warning.',
+            lives: '`choose_seat` uses recorded program exclusions or explicit freestanding exclusions, typed ladders and pool closures. It uses no band ranking. An explicit model is admitted as requested or refused by name; it is never silently exchanged for another seat.',
+            back: '**Code** chooses on declared facts; the caller supplies the actual launch inputs.',
+            runLabel: 'Current source owners',
             run: [
-              '🎛️ posture 20:49 UTC · Conductor claude on line · worker claude on line',
-              '# and, for a seat whose subscription reads hot or wall:',
-              '⚠️🎛️ the worker\'s subscription family grok reads HOT on the allocator\'s posture: the next open seat on the implementers ladder [ap:UM3CSW] is ‹seat› (‹how to start it›). Starting as asked (this warns, never refuses); relaunch with that seat unless this one is deliberate.',
+              'oc_seat_posture.choose_seat → declared ladder, exclusions and pool closures',
+              'engine.alloc.fillers.build_f3_fillers → start-act provider admission',
             ],
             fields: [
-              ['Which seats', 'A quick program\'s Conductor, and its worker on the fresh route (a forked worker takes the Manager\'s model and is not checked); a fresh quick worker. Not a helper.'],
-              ['The next open seat', 'The first on that role\'s ladder (preferred, then acceptable, then last resort) whose subscription is known and neither hot nor at a wall. A subscription with no stored reading (OpenRouter) counts as open. A quick program\'s Conductor is never offered Kimi: its four seats are kept for full programs.'],
+              ['Ladder order', 'Preferred, acceptable, then last resort, subject to declared rules. Eligible consecutive DeepSeek pooled rungs use fresh provider evidence and remaining room; that is not posture-band ranking.'],
+              ['Missing facts', 'Program exclusions that are null refuse as not recorded. An unreadable required pool observation is not room; OpenRouter start admission has its own actual preflight. No reserve for full programs is inferred from a quick role.'],
             ],
             fine: [
-              '- The ladders are read live (8 seconds at most), else from the old allocator\'s cached copy.',
-              '- Printed since 20:03 UTC on 18 November.',
-              '- Code: `scripts/oc_seat_posture.py` (`posture_lines`, `next_open`, `read_bands`), called by `oc_quick.py` and `oc_seat.py`.',
+              '- Readers: `Room.program`, `Room.allocator` and `Room.allocator_ladders`. No Workflowy ladder scraping or cached-copy fallback supplies current admission.',
+              '- The remaining per-seat line and reading-only extension writers are not established; those missing features are not replaced by launch prose.',
+              '- Code: `scripts/oc_seat_posture.py` (`choose_seat`) and `scripts/engine/alloc/fillers.py` (`build_f3_fillers`).',
             ],
           },
           {group: 'Not settled', cat: 'al-once'},
