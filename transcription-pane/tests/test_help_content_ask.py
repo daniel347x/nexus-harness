@@ -442,3 +442,51 @@ def test_quick_program_start_help_names_exclusions_and_separate_purpose() -> Non
     assert 'oc.sh card "[ap:ROOT]" --purpose-file P' in text
     assert "--row CODE` is optional" in text
     assert "oc.sh steer --manager --asks --file F" in text
+
+
+def test_follow_up_help_separates_generation_resume_from_input_delivery() -> None:
+    import oc_seat
+
+    strings = _load_help_strings(entry_id="follow-up")
+    text = "\n".join(strings)
+    for obsolete in ("seat wait", "--check-only", "--force", "--max 3000",
+                     "follow_up_prompt", "CONTEXT_PROFILES", "Refused for a busy"):
+        assert obsolete not in text
+    assert "NO input" in text
+    assert "OpenCode has no generation resume" in text
+    assert "does not change the recorded socket" in text
+    assert "caller-chosen kind" in text
+    assert "actual follow-up message" in text
+    assert "oc.sh ring --on M-<n>" in text
+    commands = re.findall(r"`(oc\.sh seat resume SID)`", text)
+    assert commands
+    for command in commands:
+        args = oc_seat.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh seat ")))
+        assert args.cmd == "resume"
+        assert not hasattr(args, "socket")
+
+
+def test_prepass_help_uses_ordinary_dispatch_and_explicit_extension_inputs() -> None:
+    for entry_id in ("ps-f-prepass", "cd-p-prepass"):
+        text = "\n".join(_load_help_strings(entry_id=entry_id))
+        for obsolete in ("--pre-pass", "--extend", "PLAN_THEN_READ", "dispatch_prompt"):
+            assert obsolete not in text
+        assert "ordinary lead seat" in text
+        assert "reading assignment" in text
+        assert "no pre-pass-specific extension" in text
+    author = "\n".join(_load_help_strings(entry_id="ps-f-author"))
+    assert '--socket "[ap:AUTHOR]"' in author
+
+
+def test_conductor_continuation_help_has_no_retired_resume_or_registry_calls() -> None:
+    for entry_id in ("cd-next", "cd-context", "cd-shape", "cd-pages"):
+        text = "\n".join(_load_help_strings(entry_id=entry_id))
+        for obsolete in ("--check-only", "--extend", "--pre-pass", "oc.sh registry",
+                         "resume ‹id› --socket", "resume ‹worker id› --socket",
+                         "oc_seat.sh wait", "fork | resume | wait"):
+            assert obsolete not in text
+    text = "\n".join(_load_help_strings(entry_id="cd-n-resume"))
+    assert "oc.sh room session SID --json" in text
+    assert "not known" in text
+    assert "NO input" in text
+    assert "oc.sh steer --sid SID --writes --file F" in text
