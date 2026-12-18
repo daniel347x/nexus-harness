@@ -146,10 +146,10 @@ def _make_catalog(tmp_path: Path, *, with_library: bool = False) -> tuple[catalo
         "known_ephemeral": {".local/state/opencode-companion": ["backup"], ".claude": ["cache"]},
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0},
         "retention_domains": {
-            "ladder": {"keep": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
-            "engine": {"keep": {"15m": 4, "hourly": 4, "daily": 4, "weekly": 4}, "max_removals_per_run": 4},
-            "library-daily": {"keep": {"daily": 4, "monthly_firsts": True}, "max_removals_per_run": 4},
-            "library-weekly": {"keep": {"weekly": 4}, "max_removals_per_run": 4},
+            "ladder": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
+            "engine": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "daily": 4, "weekly": 4}, "max_removals_per_run": 4},
+            "library-daily": {"keep": {"daily": 4, "monthly": 0, "max_copies": 1000}, "max_removals_per_run": 4},
+            "library-weekly": {"keep": {"weekly": 4, "max_copies": 1000}, "max_removals_per_run": 4},
         },
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
@@ -563,7 +563,7 @@ def _make_first_catalog(tmp_path: Path, *, due_override: dict[str, int] | None =
         "known_ephemeral": {},
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0},
         "retention_domains": {
-            "ladder": {"keep": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
+            "ladder": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
         },
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 100, "db_min_bytes": 100},
         "backup_due_s": due_override if due_override is not None else {"15m": 2700, "daily": 93600, "verify": 691200},

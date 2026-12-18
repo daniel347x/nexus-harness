@@ -130,6 +130,8 @@ def _make_multi_tier_env(tmp_path: Path):
             },
         },
     }
+    for domain in cfg["retention_domains"].values():
+        domain["keep"]["max_copies"] = 1000
     cfg_path = tmp_path / "backup.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     cat = catalog.load_catalog(cfg_path, dec_dir)
@@ -447,7 +449,7 @@ def _make_lifecycle_env(
             "folder": "nodes",
             "tiers": ["1h"],
         }
-        retention_domains["nodes"] = {"keep": {"1h": 4, "daily": 4}, "max_removals_per_run": 4}
+        retention_domains["nodes"] = {"keep": {"max_copies": 1000, "1h": 4, "daily": 4}, "max_removals_per_run": 4}
         backup_due_s["1h"] = 9000
 
     cfg = {
@@ -470,6 +472,8 @@ def _make_lifecycle_env(
         "gzip_workers": 2,
         "groups": groups,
     }
+    for domain in cfg["retention_domains"].values():
+        domain["keep"]["max_copies"] = 1000
     cfg_path = tmp_path / "backup.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     cat = catalog.load_catalog(cfg_path, dec_dir)
@@ -506,8 +510,8 @@ def test_tool_commit_reads_materialized_published_snapshot_without_git(tmp_path,
     cfg["library_credentials"] = "none"
     cfg["library_retention"] = {"daily": 2, "weekly": 2}
     cfg["groups"]["A"]["library"] = {"daily": True}
-    cfg["retention_domains"]["library-daily"] = {"keep": {"daily": 2, "monthly_firsts": True}, "max_removals_per_run": 4}
-    cfg["retention_domains"]["library-weekly"] = {"keep": {"weekly": 2}, "max_removals_per_run": 4}
+    cfg["retention_domains"]["library-daily"] = {"keep": {"daily": 2, "monthly": 0, "max_copies": 1000}, "max_removals_per_run": 4}
+    cfg["retention_domains"]["library-weekly"] = {"keep": {"weekly": 2, "max_copies": 1000}, "max_removals_per_run": 4}
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     cat = catalog.load_catalog(cfg_path, dec_dir)
     vault.init_vaults(cat)

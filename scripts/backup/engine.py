@@ -143,6 +143,7 @@ from .vault import (
     gzip_file,
     iso,
     list_snapshots,
+    parse_stamp,
     read_json,
     refuse_in_syncback_window,
     run_lock,
@@ -2106,7 +2107,7 @@ def _week_start(day: Any) -> Any:
 #   id=backup@plan_thinning,
 #   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
-#   comment=Unconditional per-domain retention planner with universal Last-Good Pin: counts only clean receipts (status ok, no missing_required) toward own-folder newest/keep-ladder floors, treats zero weekly or monthly shared-ladder counts as disabled tiers, pauses ONLY latched domains, pins last-good snapshots for active degraded notices and missed Git repositories, enforces depends_on closure, and caps removals per domain.,
+#   comment=Domain-owned retention with every zero band disabled: admits recorded dependency closures within per-group/carried-folder budgets; preserves newest clean points, Last-Good Pins, unreadable receipts and domain pauses, reporting normal selection, protected excess and cap-deferred inventory separately.,
 # ]
 def plan_thinning(
     snaps: list[dict[str, Any]],
@@ -2116,15 +2117,56 @@ def plan_thinning(
     latched_domains: set[str] | frozenset[str] = frozenset(),
     pinned_snapshots: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Plan per-domain retention; zero weekly/monthly counts disable those shared-ladder tiers."""
+    """Select clean points by declared bands, budgeting their complete recorded closure."""
     tz = tz or datetime.now().astimezone().tzinfo
-    keep: dict[str, list[str]] = {}
+    normal: dict[str, list[str]] = {}
+    protected: dict[str, list[str]] = {}
+    dependencies: dict[str, list[str]] = {}
+    errors: list[str] = []
     paused = set(latched_domains)
+    by_name = {s["name"]: s for s in snaps}
+
+    def closure(name: str) -> set[str]:
+        found: set[str] = set()
+        queue = [name]
+        while queue:
+            current = queue.pop()
+            if current in found:
+                continue
+            if current not in by_name:
+                error = f"{name}: recorded dependency {current} is missing"
+                if error not in errors:
+                    errors.append(error)
+                continue
+            found.add(current)
+            queue.extend((by_name[current].get("receipt") or {}).get("depends_on") or [])
+        return found
+
+    def mark_into(target: dict[str, list[str]], name: str, why: str) -> None:
+        for member in closure(name):
+            reason = why if member == name else f"needed by {name}"
+            if reason not in target.setdefault(member, []):
+                target[member].append(reason)
+            if member != name:
+                dependencies.setdefault(member, []).append(f"needed by {name}")
 
     def mark(snap: dict[str, Any], why: str) -> None:
-        keep.setdefault(snap["name"], []).append(why)
+        mark_into(protected, snap["name"], why)
 
-    by_name = {s["name"]: s for s in snaps}
+    def counts(names: set[str]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for name in names:
+            for group in (by_name[name].get("receipt") or {}).get("groups") or {}:
+                out[group] = out.get(group, 0) + 1
+        return out
+
+    def fits(names: set[str]) -> bool:
+        for group, count in counts(names).items():
+            if group in cat.groups:
+                rules = cat.domain_for(group).keep
+                if count > rules["max_copies"]:
+                    return False
+        return True
 
     # Build own-folder domain registry from catalog.
     folder_to_group: dict[str, Asset] = {
@@ -2150,86 +2192,44 @@ def plan_thinning(
                 mark(snap, "domain ladder alarm latched: kept")
 
     local = lambda s: s["at"].astimezone(tz)
-    week = lambda s: _week_start(local(s).date())
-
-    # 1. Own-folder retention domains (engine, usage, host, nodes, claude, git, memory, state).
-    for folder, asset in folder_to_group.items():
-        dom_id = asset.retention_domain
-        dom_spec = cat.retention_domains.get(dom_id)
-        rules = asset.raw.get("retention") or (dom_spec.keep if dom_spec is not None else {})
+    optional: list[tuple[int, dict[str, Any], str]] = []
+    for asset in cat.groups.values():
+        if not asset.tiers:
+            continue
+        rules = cat.domain_for(asset.group).keep
         own = [
             s
             for s in snaps
-            if s.get("label") == folder
+            if s.get("label") == asset.folder
             and s["tier"] in asset.tiers
             and is_clean_group_receipt(((s["receipt"] or {}).get("groups") or {}).get(asset.group))
         ]
         if not own:
             continue
 
-        # Newest/primary-cadence count.
-        if "newest" in rules:
-            newest_n = int(rules["newest"])
-        elif "15m" in rules:
-            newest_n = int(rules["15m"])
-        elif asset.tiers and asset.tiers[0] in rules:
-            newest_n = int(rules[asset.tiers[0]])
-        else:
-            newest_n = 4
-        for snap in own[-newest_n:]:
-            mark(snap, f"{asset.group} ({dom_id}): among the newest {newest_n}")
-
-        if rules.get("hourly"):
-            for snap in _bucket_firsts(own, lambda s: local(s).strftime("%Y%m%d%H"))[-int(rules["hourly"]) :]:
-                mark(snap, f"{asset.group} hourly: first of {local(snap):%H}:00")
-        if rules.get("6h"):
-            for snap in _bucket_firsts(own, lambda s: (local(s).date(), local(s).hour // 6))[-int(rules["6h"]) :]:
-                mark(snap, f"{asset.group} 6-hourly: first of {local(snap).hour // 6 * 6:02d}:00 block")
-        if rules.get("daily"):
-            for snap in _bucket_firsts(own, lambda s: local(s).date())[-int(rules["daily"]) :]:
-                mark(snap, f"{asset.group} daily: first of {local(snap):%a %d %b}")
-        if rules.get("weekly"):
-            for snap in _bucket_firsts(own, week)[-int(rules["weekly"]) :]:
-                mark(snap, f"{asset.group} weekly: first of week from Sunday {week(snap):%d %b}")
-        if rules.get("monthly"):
-            for snap in _bucket_firsts(own, lambda s: local(s).strftime("%Y%m"))[-int(rules["monthly"]) :]:
-                mark(snap, f"{asset.group} monthly: {local(snap):%b %Y}")
-
-        mark(own[-1], f"the newest copy of {asset.group}")
-        if len(own) <= newest_n:
-            for snap in own:
-                mark(snap, f"floor: only {len(own)} copies of {asset.group}, none is removed")
         if asset.group == "K":
             missed = own[-1]["receipt"]["groups"]["K"].get("missed_repositories") or {}
             for source, held in sorted(_git_last_good(own, missed).items()):
                 mark(held, f"last-good pin: K missed {source}")
-
-    # 2. Shared ladder domain.
-    ladder_dom = cat.retention_domains.get("ladder")
-    ladder = ladder_dom.keep if ladder_dom is not None else (cat.ladder or {})
-    pool = [s for s in snaps if s.get("label") is None and s["tier"] in LADDER_TIERS and s["receipt"]]
-    for snap in pool[-int(ladder.get("15m", 8)) :]:
-        mark(snap, "15-minute: among the newest")
-    for snap in _bucket_firsts(pool, lambda s: local(s).strftime("%Y%m%d%H"))[-int(ladder.get("hourly", 12)) :]:
-        mark(snap, f"hourly: first of {local(snap):%H}:00")
-    for snap in _bucket_firsts(pool, lambda s: (local(s).date(), local(s).hour // 6))[-int(ladder.get("6h", 8)) :]:
-        mark(snap, f"6-hourly: first of the {local(snap).hour // 6 * 6:02d}:00 block")
-    dailies = [s for s in pool if s["tier"] == "daily"]
-    for snap in _bucket_firsts(dailies, lambda s: local(s).date())[-int(ladder.get("daily", 14)) :]:
-        mark(snap, f"daily: {local(snap):%a %d %b}")
-    if int(ladder.get("weekly", 8)):
-        for snap in _bucket_firsts(dailies, week)[-int(ladder.get("weekly", 8)) :]:
-            mark(snap, f"weekly: week from Sunday {week(snap):%d %b}")
-    if int(ladder.get("monthly", 12)):
-        for snap in _bucket_firsts(dailies, lambda s: local(s).strftime("%Y%m"))[-int(ladder.get("monthly", 12)) :]:
-            mark(snap, f"monthly: {local(snap):%b %Y}")
-    if pool:
-        mark(pool[-1], "the newest snapshot")
-    for tier, count in (("15m", ladder.get("15m", 8)), ("daily", ladder.get("daily", 14))):
-        same = [s for s in pool if s["tier"] == tier]
-        if len(same) <= int(count):
-            for snap in same:
-                mark(snap, f"floor: only {len(same)} {tier} snapshot(s), none is removed")
+        daily_pool = own if asset.folder else [s for s in own if s["tier"] == "daily"]
+        bands = {
+            "newest": own, "15m": own, "1h": own,
+            "hourly": _bucket_firsts(own, lambda s: local(s).strftime("%Y%m%d%H")),
+            "6h": _bucket_firsts(own, lambda s: (local(s).date(), local(s).hour // 6)),
+            "daily": _bucket_firsts(daily_pool, lambda s: local(s).date()),
+            "weekly": _bucket_firsts(daily_pool, lambda s: _week_start(local(s).date())),
+            "monthly": _bucket_firsts(daily_pool, lambda s: local(s).strftime("%Y%m")),
+        }
+        for band, count in rules.items():
+            if band not in bands or count == 0:
+                continue
+            for snap in reversed(bands[band][-count:]):
+                why = f"{band}: {asset.group} selected from its domain"
+                if band == "newest":
+                    mark_into(normal, snap["name"], why)
+                else:
+                    priority = 0 if band == "daily" and own[-1]["at"] - snap["at"] > timedelta(days=1) else 1
+                    optional.append((priority, snap, why))
 
     # 3. Universal Last-Good Pin (replaces K-only git_notes hack across every asset/domain!).
     for pin_snap, reasons in (pinned_snapshots or {}).items():
@@ -2237,16 +2237,11 @@ def plan_thinning(
             for why in reasons:
                 mark(by_name[pin_snap], f"last-good pin: {why}")
 
-    # 4. Dependency closure (`depends_on` for delta bases C/S and unchanged holders D).
-    queue = list(keep)
-    while queue:
-        sname = queue.pop()
-        for dep in ((by_name.get(sname) or {}).get("receipt") or {}).get("depends_on") or []:
-            if dep in by_name and dep not in keep:
-                mark(by_name[dep], f"needed by {sname}")
-                queue.append(dep)
-            elif dep in by_name:
-                keep[dep].append(f"needed by {sname}")
+    optional.sort(key=lambda row: (row[0], -row[1]["at"].timestamp(), row[1]["name"]))
+    for _, snap, why in optional:
+        if fits(set(normal) | set(protected) | closure(snap["name"])):
+            mark_into(normal, snap["name"], why)
+    keep = {n: normal.get(n, []) + protected.get(n, []) for n in set(normal) | set(protected)}
 
     # 5. Per-domain removal capping so one domain's backlog never starves sibling domains.
     remove: list[dict[str, Any]] = []
@@ -2260,8 +2255,7 @@ def plan_thinning(
         candidates_by_domain.setdefault(dom_id, []).append(snap)
 
     for dom_id, cands in sorted(candidates_by_domain.items()):
-        dom_spec = cat.retention_domains.get(dom_id)
-        cap = dom_spec.max_removals_per_run if dom_spec is not None else cat.max_removals_per_run
+        cap = cat.retention_domains[dom_id].max_removals_per_run
         for snap in cands[:cap]:
             remove.append(
                 {
@@ -2274,6 +2268,18 @@ def plan_thinning(
 
     return {
         "keep": keep,
+        "normal_keep": normal,
+        "protected_keep": protected,
+        "dependency_keep": dependencies,
+        "dependency_counts": counts(set(dependencies)),
+        "selected_counts": counts(set(normal)),
+        "protected_counts": counts(set(protected)),
+        "protected_excess": {
+            g: n - cat.domain_for(g).keep["max_copies"]
+            for g, n in counts(set(keep)).items()
+            if g in cat.groups and n > cat.domain_for(g).keep["max_copies"]
+        },
+        "dependency_errors": errors,
         "remove": remove,
         "deferred": deferred,
         "paused_domains": sorted(paused),
@@ -3091,6 +3097,9 @@ def _run_tier_locked(
         "removed": removed,
         "deferred": len(tplan["deferred"]),
         "paused_domains": tplan["paused_domains"],
+        **{key: tplan[key] for key in ("normal_keep", "protected_keep", "selected_counts",
+                                     "protected_counts", "protected_excess", "dependency_keep", "dependency_counts",
+                                     "dependency_errors")},
     }
 
     # Optional K second disk copy (pauses second-disk thinning ONLY if "git" domain is alarmed).
@@ -3958,17 +3967,159 @@ def _check_item(item: dict[str, Any], out_dir: Path, needles: list[tuple[bytes, 
     return item
 
 
-def _library_c_state(lib: Path, ctx: dict[str, Any]) -> dict[str, Any] | None:
-    if ctx.get("c_state") is not None:
-        return ctx["c_state"]
-    sets = _library_sets(lib / "daily", LIBRARY_DAILY_RE) + _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE)
-    for snap in sorted(sets, key=lambda s: (s["at"], s["name"]), reverse=True):
-        if not (snap["path"] / "C-manifest.json.gz").exists():
-            continue
+class _LibraryCDependencyError(SnapshotError):
+    """A named dependency failed to read; its identity still requires protection."""
+
+    def __init__(self, base: str, message: str) -> None:
+        super().__init__(message)
+        self.base = base
+
+
+def _library_c_payload(cat: Catalog, snap: dict[str, Any]) -> dict[str, int]:
+    """Check packed bytes with the existing workers and return regular-file membership."""
+    item = ((snap.get("receipt") or {}).get("items") or {}).get("C") or {}
+    packed = item.get("packed")
+    if not is_clean_group_receipt(item) or not isinstance(packed, list) or not packed:
+        raise SnapshotError(f"{snap['name']}: no clean packed C item")
+    _verify_packed(snap["path"], packed)
+    jobs = [(str(snap["path"] / p["file"]), cat, zones(cat)["stage"], "C")
+            for p in packed if p["file"].endswith(".tar.gz")]
+    if not jobs:
+        raise SnapshotError(f"{snap['name']}: no C tar payload")
+    with _pool(min(cat.gzip_workers, len(jobs))) as pool:
+        results = list(pool.map(_verify_tar_job, jobs))
+    verdict = _tar_verdict(cat, "C", results, DefaultLibrarySettingsPort(), {
+        "files": item.get("changed", item.get("files")), "bytes": item.get("raw_bytes")})
+    if verdict["status"] != "ok":
+        raise SnapshotError(f"{snap['name']}: {verdict.get('error') or 'C tar integrity was not checked'}")
+    members: dict[str, int] = {}
+    for result in results:
+        if result["error"]:
+            raise SnapshotError(f"{snap['name']}: {result['error']}")
+        if set(members) & set(result["members"]):
+            raise SnapshotError(f"{snap['name']}: duplicate C payload members")
+        members.update(result["members"])
+    return members
+
+
+# @beacon[
+#   id=backup@_library_c_base,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Sole decoder/resolver of receipt.items.C.library_base: absent is legacy/unrecorded, null is a checked self-contained full, and a string resolves only its exact clean compatible weekly full; never infers a predecessor or substitutes another base.,
+# ]
+def _library_c_base(cat: Catalog, snap: dict[str, Any], cache: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read the one Library dependency fact and validate the full it promises."""
+    cache = cache if cache is not None else {}
+    if snap["name"] in cache:
+        return cache[snap["name"]]
+    item = ((snap.get("receipt") or {}).get("items") or {}).get("C") or {}
+    if "library_base" not in item:
+        return {"kind": "unrecorded", "base": None}
+    value = item["library_base"]
+    match = LIBRARY_WEEKLY_RE.fullmatch(value) if isinstance(value, str) else None
+    if value is not None and (match is None or match[2] != "transcripts" or cat.library_root is None):
+        raise SnapshotError(f"{snap['name']}: invalid Library C base {value!r}")
+
+    def failed(message: str) -> SnapshotError:
+        return _LibraryCDependencyError(value, message) if isinstance(value, str) else SnapshotError(message)
+
+    if not is_clean_group_receipt(item):
+        raise failed(f"{snap['name']}: C item is not clean")
+    try:
         manifest = _load_manifest(snap["path"], "C")
-        if manifest and isinstance(manifest.get("files"), dict):
-            return manifest["files"]
+        files = manifest["files"]
+        if not isinstance(files, dict) or any(
+            not isinstance(rel, str) or not isinstance(value, list) or len(value) != 2
+            or type(value[0]) is not int or value[0] < 0
+            or not isinstance(value[1], (int, float))
+            for rel, value in files.items()
+        ):
+            raise ValueError("invalid target file states")
+    except (OSError, ValueError, KeyError, TypeError, EOFError, zlib.error) as error:
+        raise failed(f"{snap['name']}: C manifest is unreadable: {error}") from error
+    fingerprint = item.get("catalog_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint:
+        raise failed(f"{snap['name']}: C scope fingerprint is missing")
+    decoded: dict[str, Any] = {"files": files, "base": None, "fingerprint": fingerprint}
+    if value is None:
+        members = _library_c_payload(cat, snap)
+        if members != {rel: state[0] for rel, state in files.items()}:
+            raise SnapshotError(f"{snap['name']}: C full payload does not cover its complete manifest")
+        decoded.update(kind="full", members=members)
+    elif isinstance(value, str):
+        assert match is not None and cat.library_root is not None
+        path = cat.library_root / "weekly" / value
+        if path.is_symlink():
+            raise _LibraryCDependencyError(value, f"{snap['name']}: Library C base {value} is a symlink")
+        try:
+            receipt = read_json(path / "receipt.json")
+        except (OSError, ValueError) as error:
+            raise _LibraryCDependencyError(value, f"{snap['name']}: Library C base {value} is unreadable: {error}") from error
+        if not isinstance(receipt, dict) or receipt.get("kind") != "transcripts":
+            raise _LibraryCDependencyError(value, f"{snap['name']}: Library C base {value} is not a transcript full")
+        base = dict(name=value, path=path, receipt=receipt, at=parse_stamp(match[1]), label="transcripts")
+        # A weekly item cannot itself depend on another weekly item.
+        base_item = (receipt.get("items") or {}).get("C") or {}
+        if base_item.get("library_base", "unrecorded") is not None:
+            raise _LibraryCDependencyError(value, f"{snap['name']}: Library C base {value} is not self-contained")
+        try:
+            base_read = _library_c_base(cat, base, cache)
+        except (SnapshotError, GuardError, OSError) as error:
+            raise _LibraryCDependencyError(value, f"{snap['name']}: Library C base {value}: {error}") from error
+        if base_read["fingerprint"] != fingerprint:
+            raise _LibraryCDependencyError(value, f"{snap['name']}: Library C base {value} has an incompatible scope")
+        decoded.update(kind="delta", base=base, base_read=base_read)
+    else:
+        raise SnapshotError(f"{snap['name']}: invalid Library C base {value!r}")
+    cache[snap["name"]] = decoded
+    return decoded
+
+
+# @beacon[
+#   id=backup@_library_c_state,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Selects identity and state of a compatible published weekly C full through the sole base reader; never uses daily points or staged context state; records damaged candidates rather than certifying them.,
+# ]
+def _library_c_state(cat: Catalog, ctx: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Only a compatible durably published weekly full can supply a new daily base."""
+    cache: dict[str, Any] = {}
+    for snap in reversed(_library_sets(ctx["lib"] / "weekly", LIBRARY_WEEKLY_RE,
+                                      problems=ctx.setdefault("c_base_errors", []))):
+        if snap["label"] != "transcripts":
+            continue
+        try:
+            if not snap["receipt"] or snap["receipt"].get("kind") != "transcripts":
+                raise SnapshotError(f"{snap['name']}: not a readable transcript receipt")
+            decoded = _library_c_base(cat, snap, cache)
+        except (SnapshotError, GuardError, OSError) as error:
+            ctx.setdefault("c_base_errors", []).append(f"{snap['name']}: {error}")
+            continue
+        if decoded["kind"] == "full" and decoded["fingerprint"] == catalog_fingerprint(cat.groups["C"]):
+            return snap, decoded["files"]
     return None
+
+
+def _verify_library_c(cat: Catalog, snap: dict[str, Any], cache: dict[str, Any]) -> dict[str, Any]:
+    """Prove target-only reconstruction from the exact recorded full or own full payload."""
+    decoded = _library_c_base(cat, snap, cache)
+    if decoded["kind"] == "unrecorded":
+        _library_c_payload(cat, snap)
+        return {"status": "skipped", "error": "legacy C dependency is unrecorded; reconstruction is not certified"}
+    if decoded["kind"] == "delta":
+        target = decoded["files"]
+        base = decoded["base_read"]["files"]
+        required = {rel: state[0] for rel, state in target.items() if base.get(rel) != state}
+        members = _library_c_payload(cat, snap)
+        if members != required:
+            missing = sorted(set(required) - set(members))
+            unexpected = sorted(set(members) - set(required))
+            raise SnapshotError(
+                f"{snap['name']}: C cumulative payload differs from required members "
+                f"(missing {missing[:3]}, unexpected {unexpected[:3]})")
+    return {"status": "ok", "tree_files": len(decoded["files"]),
+            "library_base": decoded["base"]["name"] if decoded["base"] else None}
 
 
 def _write_c_manifest(tmpdir: Path, state: dict[str, Any], base: str, changed: int) -> dict[str, Any]:
@@ -3983,15 +4134,26 @@ def _write_c_manifest(tmpdir: Path, state: dict[str, Any], base: str, changed: i
     }
 
 
+# @beacon[
+#   id=backup@_library_c_changed,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Builds cumulative C deltas against an exact published weekly full; without a usable full calls the existing full writer inside the daily set, recording null rather than refusing capture or guessing history.,
+# ]
 def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any]], tmpdir: Path, sec: SecretSet, ctx: dict[str, Any], workers: int) -> dict[str, Any]:
+    """Pack all current differences from the named weekly full, never from yesterday."""
     snap, result = source
     asset_c = cat.groups["C"]
-    base_files = (_load_manifest(snap["path"], "C") or {}).get("files") or {}
-    if not base_files:
+    base_files = (_load_manifest(snap["path"], "C") or {}).get("files")
+    if not isinstance(base_files, dict):
         raise SnapshotError(f"{snap['name']} has no readable C manifest")
-    state = _library_c_state(ctx["lib"], ctx)
-    if state is None:
-        raise SnapshotError("the Library holds no C copy yet: the weekly transcripts set comes first")
+    selected = _library_c_state(cat, ctx)
+    if selected is None:
+        item = _library_c_full(cat, source, tmpdir, sec, ctx, workers)
+        if ctx.get("c_base_errors"):
+            item["note"] = "Independent daily full; unusable weekly candidates: " + "; ".join(ctx["c_base_errors"])
+        return item
+    weekly, state = selected
     rules = _rules(cat, "C", sec)
     wanted = {
         rel
@@ -4019,9 +4181,10 @@ def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any
         if asset_admits_member(asset_c, rel) and not _omitted(rel, rules["omit"])
     }
     packed.append(_write_c_manifest(tmpdir, new_state, snap["name"], len(members)))
-    ctx["c_state"] = new_state
     return {
         "status": "ok",
+        "library_base": weekly["name"],
+        "catalog_fingerprint": catalog_fingerprint(asset_c),
         "from": snap["name"],
         "changed": len(members),
         "tree_files": len(new_state),
@@ -4032,10 +4195,19 @@ def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any
     }
 
 
+# @beacon[
+#   id=backup@_library_c_full,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Builds a scoped self-contained C payload and target manifest with explicit null Library base and captured catalog fingerprint, for weekly fulls and daily bootstrap alike.,
+# ]
 def _library_c_full(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any]], tmpdir: Path, sec: SecretSet, ctx: dict[str, Any], workers: int) -> dict[str, Any]:
+    """Emit the same explicit self-contained representation for weekly and daily fulls."""
     snap, result = source
     asset_c = cat.groups["C"]
-    base_files = (_load_manifest(snap["path"], "C") or {}).get("files") or {}
+    base_files = (_load_manifest(snap["path"], "C") or {}).get("files")
+    if not isinstance(base_files, dict):
+        raise SnapshotError(f"{snap['name']} has no readable C manifest")
     rules = _rules(cat, "C", sec)
     _verify_packed(snap["path"], result["packed"])
     state = {
@@ -4057,12 +4229,13 @@ def _library_c_full(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any]],
         files_count = sum(s["files"] for s in stats_list)
         raw_bytes = sum(s["raw_bytes"] for s in stats_list)
     packed.append(_write_c_manifest(tmpdir, state, snap["name"], len(state)))
-    ctx["c_state"] = state
     masked: dict[str, int] = {}
     for st_res in stats_list:
         _add_counts(masked, st_res["masked"])
     return {
         "status": "ok",
+        "library_base": None,
+        "catalog_fingerprint": catalog_fingerprint(asset_c),
         "from": snap["name"],
         "files": files_count,
         "raw_bytes": raw_bytes,
@@ -4198,11 +4371,19 @@ def _library_repository(cat: Catalog, tmpdir: Path, zl: dict[str, Zone]) -> dict
     return item
 
 
+def _library_daily_groups(cat: Catalog) -> list[str]:
+    """The existing daily membership is shared by construction and clean-set selection."""
+    groups = [g for g in ("A", "B", "C", "G", "H", "I") if g in cat.groups]
+    if "N" in cat.groups and cat.groups["N"].library.get("daily"):
+        groups.append("N")
+    return groups
+
+
 # @beacon[
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library set (daily including Group N engine.sqlite3 when configured, separate memory and nexus-data items, new exports, or weekly transcripts/host) in staging with best-effort credential scrubbing; filters Group C tar members (files, dirs, symlinks, hardlinks) and C-manifest.json.gz through catalog.asset_admits_member/scope_admits_member and disables verbatim _copy_file whenever catalog_fingerprint mismatches, with zero copied exclusions in library.omit; an item counts as built only under the one clean-receipt rule.,
+#   comment=Builds daily, memory, nexus-data, export and weekly sets with existing scope/scrub/clean-item rules; daily C is full or cumulative against its recorded published weekly full; filters all C member types and manifests through the catalog predicate and disables verbatim copying on scope mismatch; daily includes N when configured.,
 # ]
 def library_build_set(
     cat: Catalog,
@@ -4213,6 +4394,7 @@ def library_build_set(
     zl: dict[str, Zone],
     ctx: dict[str, Any],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Build the existing set membership; C writers return explicit dependency facts."""
     none_mode = cat.library_credentials == "none"
     workers = cat.scan_workers
     items: dict[str, dict[str, Any]] = {}
@@ -4263,10 +4445,7 @@ def library_build_set(
         }
 
     if kind == "daily":
-        daily_groups = ["A", "B", "C", "G", "H", "I"]
-        if "N" in cat.groups and (cat.groups["N"].library or {}).get("daily"):
-            daily_groups.append("N")
-        for group in daily_groups:
+        for group in _library_daily_groups(cat):
             if group not in cat.groups:
                 continue
             if group not in sources:
@@ -4327,7 +4506,7 @@ def library_build_set(
 #   id=backup@plan_library_thinning,
 #   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
-#   comment=Per-domain Library rotation planner: pauses only Library domains whose upstream local domain is alarmed, rotating unalarmed daily, weekly, memory, and nexus-data sets unconditionally while never rotating exports and counting only clean-set memory and nexus-data items as good copies.,
+#   comment=Domain-owned clean Library targets with monthly firsts ended: retains exact C bases including paused points within the normal C union budget; holds the whole available legacy cohort until new coverage fills, then expires old daily identities and drains under independent domain caps; exports never rotate.,
 # ]
 def plan_library_thinning(
     daily: list[dict[str, Any]],
@@ -4339,81 +4518,127 @@ def plan_library_thinning(
     *,
     latched_domains: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
+    """Separate normal recovery promises from protected and expired physical inventory."""
     memory = memory or []
     repository = repository or []
-    tz = tz or datetime.now().astimezone().tzinfo
-    rules = cat.library_retention or {}
-    keep_days = int(rules.get("daily", 14))
-    keep_weeks = int(rules.get("weekly", 4))
-    keep: dict[str, list[str]] = {}
+    normal: dict[str, list[str]] = {}
+    protected: dict[str, list[str]] = {}
     paused = set(latched_domains)
+    populations = {"library-daily": daily, "library-weekly": weekly,
+                   "library-memory": memory, "library-repository": repository}
+    by_name = {s["name"]: s for population in populations.values() for s in population}
+    decoded: dict[str, Any] = {}
+    cache: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    base_names: dict[str, str] = {}
 
-    def mark(snap: dict[str, Any], why: str) -> None:
-        keep.setdefault(snap["name"], []).append(why)
+    def mark(target: dict[str, list[str]], name: str, why: str) -> None:
+        if name not in by_name:
+            return
+        target.setdefault(name, []).append(why)
+        base = base_names.get(name)
+        if base is not None and base in by_name:
+            target.setdefault(base, []).append(f"needed by {name}")
 
-    local = lambda s: s["at"].astimezone(tz)
-    for snap in daily + weekly + memory + repository:
-        if not snap["receipt"]:
-            mark(snap, "its receipt is unreadable: kept")
+    for snap in daily + [s for s in weekly if s["label"] == "transcripts"]:
+        if "C" not in cat.groups:
+            continue
+        try:
+            value = _library_c_base(cat, snap, cache)
+            decoded[snap["name"]] = value
+            if value["base"] is not None:
+                base_names[snap["name"]] = value["base"]["name"]
+        except (SnapshotError, GuardError, OSError) as error:
+            errors[snap["name"]] = str(error)
+            if isinstance(error, _LibraryCDependencyError):
+                base_names[snap["name"]] = error.base
+            mark(protected, snap["name"], f"C dependency unreadable: {error}")
+    expected = _library_daily_groups(cat)
+    clean_daily = [s for s in daily if s["receipt"] and all(
+        is_clean_group_receipt((s["receipt"].get("items") or {}).get(g)) for g in expected)]
+    legacy = [s for s in daily if decoded.get(s["name"], {}).get("kind") == "unrecorded"]
+    new = [s for s in clean_daily if "C" not in cat.groups or
+           decoded.get(s["name"], {}).get("kind") in ("full", "delta")]
+    target = cat.retention_domains["library-daily"].keep["daily"]
+    c_budget = cat.retention_domains["library-daily"].keep["max_copies"]
+    weekly_budget = cat.retention_domains["library-weekly"].keep["max_copies"]
 
-    if "ladder" in paused or "library-daily" in paused:
-        for snap in daily:
-            mark(snap, "upstream ladder alarm latched: kept")
-    good = [s for s in daily if s["receipt"]]
-    for snap in _bucket_firsts(good, lambda s: local(s).date())[-keep_days:]:
-        mark(snap, f"daily: first of {local(snap):%a %d %b}")
-    for snap in _bucket_firsts(good, lambda s: local(s).strftime("%Y%m")):
-        mark(snap, f"monthly: first of {local(snap):%b %Y}")
-    if good:
-        mark(good[-1], "the newest set")
-    if len(good) <= keep_days:
-        for snap in good:
-            mark(snap, f"floor: only {len(good)} daily sets, none is removed")
+    def c_names(names: set[str]) -> set[str]:
+        return {name for name in names if
+                "C" in ((by_name[name].get("receipt") or {}).get("items") or {})}
 
-    for label, upstream in (("host", "host"), ("transcripts", "ladder")):
-        own = [s for s in weekly if s["label"] == label and s["receipt"]]
-        if upstream in paused or "library-weekly" in paused:
-            for snap in own:
-                mark(snap, f"upstream {upstream} alarm latched: kept")
-        for snap in own[-keep_weeks:]:
-            mark(snap, f"weekly {label}: among the newest {keep_weeks}")
+    def admit(snap: dict[str, Any], why: str) -> bool:
+        names = set(normal) | {snap["name"]}
+        if snap["name"] in base_names:
+            names.add(base_names[snap["name"]])
+        if len(c_names(names)) > min(c_budget, weekly_budget):
+            return False
+        mark(normal, snap["name"], why)
+        return True
 
-    newest_m = int(((cat.groups.get("M").library if "M" in cat.groups else None) or {}).get("newest", 3))
-    good_m = [s for s in memory if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("M"))]
-    if "memory" in paused or "library-memory" in paused:
-        for snap in memory:
-            mark(snap, "upstream memory alarm latched: kept")
-    for snap in good_m[-newest_m:]:
-        mark(snap, f"daily memory: among the newest {newest_m} good copies")
-
-    newest_r = int((cat.library_repository or {}).get("newest", 3))
-    good_r = [s for s in repository if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("K"))]
-    if "git" in paused or "library-repository" in paused:
-        for snap in repository:
-            mark(snap, "upstream git alarm latched: kept")
-    for snap in good_r[-newest_r:]:
-        mark(snap, f"daily repository: among the newest {newest_r} good copies")
-
-    candidates = sorted((s for s in daily + weekly + memory + repository if s["name"] not in keep), key=lambda s: (s["at"], s["name"]))
-    cap = cat.max_removals_per_run
+    selected_daily = []
+    for snap in reversed(new):
+        if len(selected_daily) == target:
+            break
+        if admit(snap, "daily: among the newest clean new-format sets"):
+            selected_daily.append(snap["name"])
+    hold = bool(legacy) and len(selected_daily) < target
+    if hold:
+        for snap in legacy + [s for s in weekly if s["label"] == "transcripts"]:
+            mark(protected, snap["name"], "legacy cohort hold: clean new coverage is still filling")
+    for domain, population in populations.items():
+        upstream = {"library-daily": "ladder", "library-memory": "memory",
+                    "library-repository": "git"}
+        for snap in population:
+            alarm_domain = (("host" if snap["label"] == "host" else "ladder")
+                            if domain == "library-weekly" else upstream[domain])
+            if not snap["receipt"]:
+                mark(protected, snap["name"], "its receipt is unreadable: kept")
+            if domain in paused or alarm_domain in paused:
+                mark(protected, snap["name"], f"domain {alarm_domain} alarm latched: kept")
+    weekly_count = cat.retention_domains["library-weekly"].keep["weekly"]
+    for label, group in (("transcripts", "C"), ("host", "F")):
+        own = [s for s in weekly if s["label"] == label and
+               is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get(group))
+               and s["name"] not in errors]
+        if weekly_count:
+            for snap in reversed(own[-weekly_count:]):
+                admit(snap, f"weekly {label}: among the newest clean sets")
+    for domain, population, group in (("library-memory", memory, "M"),
+                                       ("library-repository", repository, "K")):
+        if not population:
+            continue
+        count = cat.retention_domains[domain].keep["newest"]
+        good = [s for s in population if
+                is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get(group))]
+        if count:
+            for snap in good[-count:]:
+                mark(normal, snap["name"], f"{domain}: among the newest clean sets")
+    keep = {n: normal.get(n, []) + protected.get(n, []) for n in set(normal) | set(protected)}
+    remove = []
+    deferred = []
+    for domain, population in populations.items():
+        candidates = sorted((s for s in population if s["name"] not in keep),
+                            key=lambda s: (s["at"], s["name"]))
+        if not candidates:
+            continue
+        cap = cat.retention_domains[domain].max_removals_per_run
+        remove.extend({"name": s["name"], "zone": domain} for s in candidates[:cap])
+        deferred.extend(s["name"] for s in candidates[cap:])
     return {
         "keep": keep,
-        "remove": [
-            {
-                "name": s["name"],
-                "zone": (
-                    "library-repository"
-                    if s in repository
-                    else "library-memory"
-                    if s in memory
-                    else "library-daily"
-                    if s in daily
-                    else "library-weekly"
-                ),
-            }
-            for s in candidates[:cap]
-        ],
-        "deferred": [s["name"] for s in candidates[cap:]],
+        "normal_keep": normal,
+        "protected_keep": protected,
+        "dependency_keep": {n: base for n, base in base_names.items() if n in keep},
+        "dependency_counts": {"C": len({base for n, base in base_names.items() if n in keep})},
+        "selected_counts": {"daily": len(selected_daily), "C": len(c_names(set(normal)))},
+        "protected_counts": {"C": len(c_names(set(protected)))},
+        "protected_excess": {"C": max(0, len(c_names(set(keep))) - c_budget)},
+        "transition_hold": hold,
+        "dependency_errors": errors,
+        "paused_domains": sorted(paused),
+        "remove": remove,
+        "deferred": deferred,
     }
 
 
@@ -4568,7 +4793,7 @@ def _library_guarded(
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Library job under kernel flock run.lock (tier="library"; standalone blocking, 1h catch-up fast-path/non-blocking): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window (recording health._tool_commit() in receipts), reconciles legacy ALARM.json and Catalog-superseded alarms via reconcile_alarms before pausing alarmed upstream domains in plan_library_thinning, renews backup-due rings for clean built sets after durable receipts, and republishes health.json atomically.,
+#   comment=Library job under run.lock (standalone blocking, hourly catch-up non-blocking): publishes scoped/scrubbed daily, memory, nexus-data, exports and weekly receipts before dependency-aware per-domain thinning; only published weekly payload supplies a daily C base; preserves SyncBack refusal, alarm reconciliation, tool commit, due rings and recorded health.,
 # ]
 def run_library(
     cat: Catalog,
@@ -4579,6 +4804,7 @@ def run_library(
     catch_up: bool = False,
     writer_unit: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
+    """Publish before thinning; a staged weekly attempt is never a daily dependency."""
     ports = ports or default_ports()
     if catch_up and not library_due(cat, ports.clock.local_now()):
         return 0, None
@@ -4610,6 +4836,12 @@ def run_library(
         return code, res
 
 
+# @beacon[
+#   id=backup@_library_locked,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Durable Library orchestrator under run.lock: serializes item dependency facts in receipt.json before publishing each folder, then computes and records the one dependency-aware plan and delegates removal to the existing guarded apply path.,
+# ]
 def _library_locked(
     cat: Catalog,
     root: Path,
@@ -4621,6 +4853,7 @@ def _library_locked(
     *,
     writer_unit: str = "job:wsl-backup-library",
 ) -> tuple[int, dict[str, Any]]:
+    """Write dependency-bearing receipts before publication and report computed retention."""
     clock = time.monotonic()
     title = f"wsl-backup library {entry['set']}"
     try:
@@ -4745,6 +4978,7 @@ def _library_locked(
             repository=_library_sets(lib / "nexus-data", LIBRARY_REPOSITORY_RE),
             latched_domains=set(latched_map.keys()),
         )
+        entry["thinning"].update(tplan)
         entry["thinning"]["removed"], probs = apply_library_thinning(cat, tplan, zl)
         entry["problems"] += probs
 
@@ -5151,7 +5385,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
 #   id=backup@run_verify,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Full or single-snapshot verification under blocking kernel flock run.lock: picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass; _verify_plan_local checks absent critical groups across active asset.tiers groups only while still verifying retained retired-group snapshots), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the verify due ring after durable receipts on full verify success.,
+#   comment=Full or single-snapshot verification under blocking run.lock: checks new-format retained/protected daily C reconstruction against exact full dependencies, not just archive integrity; preserves clean local/retired receipts, strict G envelopes, SHA-256, tar/JSON/SQLite, C/S local manifests, Git, exports and delete receipts, renewing the verify due ring only after durable full success.,
 # ]
 def run_verify(
     cat: Catalog,
@@ -5159,6 +5393,7 @@ def run_verify(
     *,
     snapshot: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    """Verify existing formats and every retained new daily C reconstruction under run.lock."""
     ports = ports or default_ports()
     started = ports.clock.utc_now().astimezone(timezone.utc)
     vname = f"{started.strftime(STAMP)}-verify"
@@ -5202,6 +5437,12 @@ def run_verify(
             return EXIT_FAILED, entry
 
 
+# @beacon[
+#   id=backup@_verify_locked,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Production verification orchestrator: verifies every normal or genuinely protected new daily C point by set identity against its exact recorded full using the sole base reader, preserving local, SQLite, Git, export and delete-receipt checks; legacy absence never becomes reconstructed success.,
+# ]
 def _verify_locked(
     cat: Catalog,
     root: Path,
@@ -5211,6 +5452,7 @@ def _verify_locked(
     prefix: str,
     ports: BackupPorts,
 ) -> tuple[int, dict[str, Any]]:
+    """Verify retained C reconstruction plus the existing integrity and owner checks."""
     clock = time.monotonic()
     _sync_unmirrored_delete_receipts(cat, root)
     stage = zones_["stage"]
@@ -5331,8 +5573,25 @@ def _verify_locked(
         daily = newest.get("daily", [])[-1:] if lib else []
         if lib and not daily:
             checks["Library daily"] = {"status": "failed", "error": "the Library holds no daily set"}
+        if lib and "C" in cat.groups:
+            lplan = plan_library_thinning(
+                lib_sets.get("daily", []), lib_sets.get("weekly", []), cat,
+                memory=lib_sets.get("memory", []), repository=lib_sets.get("repository", []),
+                latched_domains=set(load_alarms(root, cat).keys()))
+            c_cache: dict[str, Any] = {}
+            for retained in lib_sets.get("daily", []):
+                if retained["name"] not in lplan["keep"]:
+                    continue
+                key = f"Library C {retained['name']}"
+                try:
+                    checks[key] = dict(_verify_library_c(cat, retained, c_cache),
+                                       snapshot=retained["name"])
+                except (SnapshotError, GuardError, OSError, ValueError, EOFError, zlib.error) as error:
+                    checks[key] = {"status": "failed", "snapshot": retained["name"], "error": str(error)}
         for s in daily:
             for g, item in (s["receipt"].get("items") or {}).items():
+                if g == "C":
+                    continue
                 if not is_clean_group_receipt(item) or not item.get("packed"):
                     continue
                 key = f"Library daily {g}"
@@ -5354,8 +5613,15 @@ def _verify_locked(
                 if group == "F":
                     db_jobs.append((key, s["path"], "F", item, ()))
                 else:
-                    tars(key, s["path"], item.get("packed") or [], "C")
-                    post.append((key, "C", item, s))
+                    try:
+                        value = _library_c_base(cat, s)
+                        if value["kind"] == "unrecorded":
+                            members = _library_c_payload(cat, s)
+                            files = (_load_manifest(s["path"], "C") or {})["files"]
+                            if members != {rel: state[0] for rel, state in files.items()}:
+                                raise SnapshotError(f"{s['name']}: legacy weekly full coverage differs")
+                    except (SnapshotError, GuardError, OSError, ValueError, KeyError, EOFError, zlib.error) as error:
+                        checks[key].update(status="failed", error=str(error))
         if lib and "M" in cat.groups:
             good_m = [s for s in newest.get("memory", []) if is_clean_group_receipt((s["receipt"].get("items") or {}).get("M"))]
             key = "Library daily memory"
@@ -5452,7 +5718,7 @@ def _verify_locked(
     for key, group, gentry, snap in post:
         is_lib = key.startswith("Library")
         expect = {
-            "files": gentry.get("changed" if key == "Library daily C" else "files"),
+            "files": gentry.get("files"),
             "bytes": gentry.get("raw_bytes" if is_lib else "bytes"),
         }
         verdict = _tar_verdict(cat, group, results.get(key, []), ports.library_settings, expect)
@@ -5472,15 +5738,7 @@ def _verify_locked(
             if files_m is None and (group == "C" or (gentry.get("mode") == "delta")):
                 verdict.update(status="failed", error=f"its {group} manifest is missing or unreadable")
             elif files_m is not None:
-                if is_lib:
-                    state_m = {rel: v[0] for rel, v in files_m.items()}
-                    wrong = [m for m, sz in members.items() if state_m.get(m) != sz]
-                    if key.endswith("transcripts") and set(state_m) - set(members):
-                        wrong += sorted(set(state_m) - set(members))
-                    if wrong:
-                        verdict.update(status="failed", error=f"{len(wrong)} file(s) differ from its {group} manifest: {wrong[:3]}")
-                    verdict["tree_files"] = len(files_m)
-                else:
+                if not is_lib:
                     own = {rel: e[0] for rel, e in files_m.items() if e[2] == snap["name"]}
                     wrong = [rel for rel, sz in own.items() if members.get(rel) != sz]
                     if wrong:

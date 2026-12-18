@@ -201,12 +201,12 @@ def _make_engine_fixture(tmp_path: Path, *, with_git: bool = False, with_library
         "known_unbacked": {".config": ["procps"]},
         "known_ephemeral": {".local/state/opencode-companion": ["backup"], ".claude": ["cache"]},
         "retention_domains": {
-            "ladder": {"keep": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 2, "monthly": 2}, "max_removals_per_run": 4},
-            "engine": {"keep": {"15m": 2, "hourly": 2, "daily": 2, "weekly": 2}, "max_removals_per_run": 4},
-            "state": {"keep": {"daily": 2, "weekly": 2}, "max_removals_per_run": 4},
-            "git": {"keep": {"newest": 1, "daily": 2, "weekly": 2}, "max_removals_per_run": 4},
-            "library-daily": {"keep": {"daily": 2, "monthly_firsts": True}, "max_removals_per_run": 4},
-            "library-weekly": {"keep": {"weekly": 2}, "max_removals_per_run": 4},
+            "ladder": {"keep": {"max_copies": 1000, "15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 2, "monthly": 2}, "max_removals_per_run": 4},
+            "engine": {"keep": {"max_copies": 1000, "15m": 2, "hourly": 2, "daily": 2, "weekly": 2}, "max_removals_per_run": 4},
+            "state": {"keep": {"max_copies": 1000, "daily": 2, "weekly": 2}, "max_removals_per_run": 4},
+            "git": {"keep": {"max_copies": 1000, "newest": 1, "daily": 2, "weekly": 2}, "max_removals_per_run": 4},
+            "library-daily": {"keep": {"daily": 2, "monthly": 0, "max_copies": 5}, "max_removals_per_run": 4},
+            "library-weekly": {"keep": {"weekly": 2, "max_copies": 5}, "max_removals_per_run": 4},
         },
         "ladder": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 2, "monthly": 2},
         "max_removals_per_run": 4,
@@ -337,7 +337,7 @@ def test_unconditional_per_domain_thinning_and_universal_last_good_pin(tmp_path)
 @pytest.mark.parametrize("weekly,monthly", [(8, 12), (0, 12), (8, 0), (0, 0)])
 def test_shared_ladder_zero_long_tiers_disable_only_the_named_tier(tmp_path, weekly, monthly):
     cat, _cfg, _home, _local_root, _state, _dec_dir = _make_engine_fixture(tmp_path)
-    rules = {"15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": weekly, "monthly": monthly}
+    rules = {"max_copies": 1000, "15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": weekly, "monthly": monthly}
     cat = dataclasses.replace(cat, retention_domains={
         **cat.retention_domains,
         "ladder": catalog.RetentionDomain("ladder", rules, 4),
@@ -364,7 +364,7 @@ def test_shared_ladder_zero_long_tiers_disable_only_the_named_tier(tmp_path, wee
 
 def test_prune_daily_only_ladder_preserves_newest_pins_and_delta_bases(tmp_path):
     cat, _cfg, _home, local_root, _state, _dec_dir = _make_engine_fixture(tmp_path)
-    rules = {"15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": 0, "monthly": 0}
+    rules = {"max_copies": 1000, "15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": 0, "monthly": 0}
     cat = dataclasses.replace(cat, retention_domains={
         **cat.retention_domains,
         "ladder": catalog.RetentionDomain("ladder", rules, 4),
@@ -1180,7 +1180,7 @@ def test_legacy_ok_receipt_with_missing_required_is_never_selected_anywhere(tmp_
     assert after_ack.groups["A"]["snapshot"] == clean
 
     plan = plan_thinning(list_snapshots(local_root), cat)
-    assert clean in plan["keep"] and any("newest" in why or "floor" in why for why in plan["keep"][clean])
+    assert clean in plan["normal_keep"]
     assert clean_engine in plan["keep"]
     assert not any("newest" in why or "floor" in why for why in plan["keep"].get(legacy_engine, []))
     assert legacy_engine in {r["name"] for r in plan["remove"]}
@@ -1596,8 +1596,11 @@ def _make_git_k_fixture(tmp_path: Path, *, repo_names: tuple[str, ...] = ("repo_
         "known_unbacked": {},
         "known_ephemeral": {},
         "retention_domains": {
-            "ladder": {"keep": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
-            "git": {"keep": {"newest": 1, "daily": 1, "weekly": 0}, "max_removals_per_run": 4},
+            "ladder": {"keep": {"max_copies": 1000, "15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
+            "git": {"keep": {"max_copies": 1000, "newest": 1, "daily": 1, "weekly": 0}, "max_removals_per_run": 4},
+            "library-daily": {"keep": {"daily": 3, "max_copies": 5}, "max_removals_per_run": 4},
+            "library-weekly": {"keep": {"weekly": 2, "max_copies": 5}, "max_removals_per_run": 4},
+            "library-repository": {"keep": {"newest": 3, "max_copies": 5}, "max_removals_per_run": 4},
         },
         "ladder": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 0, "monthly": 0},
         "max_removals_per_run": 4,
@@ -1927,7 +1930,7 @@ def test_active_git_k_missing_root_stays_latched_red_visible_and_thinning_paused
         [], [], cat, repository=repo_sets, latched_domains=set(health.load_alarms(local_root, cat))
     )
     assert lib_plan["remove"] == []
-    assert all(any("upstream git alarm latched" in why for why in lib_plan["keep"][s["name"]]) for s in repo_sets)
+    assert all(any("domain git alarm latched" in why for why in lib_plan["keep"][s["name"]]) for s in repo_sets)
 
     # Explicit ack clears git alarm and writes acknowledged archive.
     acked = health.ack_alarms(cat, local_root, domain="git", systemd_port=sd, now=t0 + timedelta(days=1, minutes=10))
@@ -1983,7 +1986,7 @@ def test_active_cross_tier_degraded_notices_survive_unrelated_15m_run(tmp_path):
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     daemon = tmp_path / "daemon"
     daemon.mkdir(parents=True)
-    cfg["retention_domains"]["nodes"] = {"keep": {"1h": 2, "daily": 2}, "max_removals_per_run": 4}
+    cfg["retention_domains"]["nodes"] = {"keep": {"max_copies": 1000, "1h": 2, "daily": 2}, "max_removals_per_run": 4}
     cfg["groups"]["G"] = {
         "title": "nodes",
         "kind": "nodes",

@@ -127,7 +127,9 @@ def _make_nodes_env(
         "known_unbacked": {},
         "known_ephemeral": {},
         "retention_domains": {
-            "nodes": {"keep": {"1h": 4, "daily": 4}, "max_removals_per_run": 4},
+            "nodes": {"keep": {"max_copies": 1000, "1h": 4, "daily": 4}, "max_removals_per_run": 4},
+            "library-daily": {"keep": {"max_copies": 5, "daily": 3}, "max_removals_per_run": 4},
+            "library-weekly": {"keep": {"max_copies": 5, "weekly": 2}, "max_removals_per_run": 4},
         },
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},

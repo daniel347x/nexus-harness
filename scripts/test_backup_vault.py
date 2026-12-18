@@ -60,9 +60,9 @@ def _make_config(tmp_path: Path, *, in_place_n: bool = False) -> tuple[Path, Pat
         "known_unbacked": {".config": ["procps"]},
         "known_ephemeral": {".local/state/opencode-companion": ["backup"]},
         "retention_domains": {
-            "ladder": {"keep": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2}, "max_removals_per_run": 4},
-            "engine": {"keep": {"15m": 4, "hourly": 4, "daily": 4, "weekly": 2}, "max_removals_per_run": 4},
-            "state": {"keep": {"daily": 4, "weekly": 2}, "max_removals_per_run": 4},
+            "ladder": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2}, "max_removals_per_run": 4},
+            "engine": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "daily": 4, "weekly": 2}, "max_removals_per_run": 4},
+            "state": {"keep": {"max_copies": 1000, "daily": 4, "weekly": 2}, "max_removals_per_run": 4},
         },
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2},
         "max_removals_per_run": 4,

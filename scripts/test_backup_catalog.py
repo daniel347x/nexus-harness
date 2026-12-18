@@ -122,11 +122,20 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     }
     assert expected_domains.issubset(set(cat.retention_domains))
     assert cat.retention_domains["ladder"].keep == {
-        "15m": 8, "hourly": 12, "6h": 8, "daily": 14, "weekly": 0, "monthly": 0,
+        "newest": 1, "max_copies": 5, "15m": 0, "hourly": 0, "6h": 0,
+        "daily": 3, "weekly": 0, "monthly": 0,
     }
-    assert cat.ladder == cat.retention_domains["ladder"].keep
-    assert cat.retention_domains["engine"].keep == {"15m": 8, "hourly": 12, "daily": 14, "weekly": 4}
-    assert cat.retention_domains["state"].keep == {"daily": 14, "weekly": 4}
+    for removed in ("ladder", "max_removals_per_run", "library_retention"):
+        assert not hasattr(cat, removed)
+        assert removed not in cat.raw
+    assert all("retention" not in asset.raw for asset in cat.groups.values())
+    assert "newest" not in cat.groups["M"].library
+    assert "newest" not in cat.library_repository
+    for domain in ("engine", "usage", "host", "nodes", "git", "memory", "state"):
+        assert cat.retention_domains[domain].keep["newest"] == 1
+        assert cat.retention_domains[domain].keep["daily"] == 3
+        assert cat.retention_domains[domain].keep["max_copies"] == 5
+    assert all(domain.max_removals_per_run == 4 for domain in cat.retention_domains.values())
 
     # Group A: explicit allowlist, never catch-all roots.
     grp_a = cat.groups["A"]
@@ -394,8 +403,9 @@ def test_census_catalog_known_good_binaries_preserve_j_policy(tmp_path):
     assert asset.only_when_changed is True
     assert asset.folder == "claude"
     assert asset.retention_domain == "claude"
-    assert asset.raw["retention"] == {"newest": 2}
-    assert cat.retention_domains["claude"].keep == {"newest": 2}
+    assert cat.domain_for("J").keep["newest"] == 2
+    assert "retention" not in asset.raw
+    assert cat.retention_domains["claude"].keep == {"newest": 2, "max_copies": 5}
 
 
 @pytest.mark.parametrize(

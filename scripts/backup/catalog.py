@@ -77,7 +77,7 @@ FORBIDDEN_SYSTEM_ROOTS = frozenset({
 class RetentionDomain:
     domain_id: str
     keep: dict[str, Any]
-    max_removals_per_run: int = 4
+    max_removals_per_run: int
 
 
 @dataclass(frozen=True)
@@ -126,14 +126,11 @@ class Catalog:
     known_ephemeral: dict[str, tuple[str, ...]]
     retention_domains: dict[str, RetentionDomain]
     groups: dict[str, Asset]
-    ladder: dict[str, int]
-    max_removals_per_run: int
     shrink: dict[str, Any]
     backup_due_s: dict[str, int]
     gzip_workers: int
     parallel_gzip_min_bytes: int
     stage_reserve_bytes: int
-    library_retention: dict[str, Any]
     scan_workers: int
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -256,7 +253,6 @@ def _validate_watched_and_known(
 def _parse_retention_domains(
     cfg: dict[str, Any],
     path: Path,
-    default_max_removals: int,
 ) -> dict[str, RetentionDomain]:
     raw_domains = cfg.get("retention_domains")
     if not isinstance(raw_domains, dict) or not raw_domains:
@@ -270,8 +266,13 @@ def _parse_retention_domains(
         keep = spec.get("keep")
         if not isinstance(keep, dict) or not keep:
             raise GuardError(f"{path}: retention_domains[{domain_id!r}].keep must be a non-empty object")
-        max_rem = int(spec.get("max_removals_per_run", default_max_removals))
-        if max_rem < 1:
+        if "max_copies" not in keep:
+            raise GuardError(f"{path}: retention_domains[{domain_id!r}].keep.max_copies is required")
+        for band, count in keep.items():
+            if type(count) is not int or count < 0:
+                raise GuardError(f"{path}: retention_domains[{domain_id!r}].keep.{band} must be a nonnegative integer")
+        max_rem = spec.get("max_removals_per_run")
+        if type(max_rem) is not int or max_rem < 1:
             raise GuardError(f"{path}: retention_domains[{domain_id!r}].max_removals_per_run must be >= 1")
         out[domain_id] = RetentionDomain(domain_id=domain_id, keep=dict(keep), max_removals_per_run=max_rem)
     return out
@@ -436,13 +437,13 @@ def validate_backup_due_s(cat: Catalog) -> dict[str, int]:
 #   id=backup@load_catalog,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Loads config/backup.json v2 merged with active allowlist decisions (no env overrides); treats explicit empty tiers: [] as a retired group excluded from tier capture while historical snapshots remain restorable (e.g. Group V); populates Asset.required as the missing_required owner for tree/sqlite kinds while kind == "git" leaves Asset.required == (); refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, retention_domains, and strict positive-int backup_due_s; resolves library_repository.source strictly from export.json (default_source ONLY when that file is absent; any unreadable, malformed, non-object, empty or relative repository fails closed).,
+#   comment=Loads config/backup.json v2 merged with active allowlist decisions (no env overrides); retention counts and caps come only from declared domains with no global/group/Library count fallback; treats explicit empty tiers: [] as a retired group excluded from tier capture while historical snapshots remain restorable; populates Asset.required for tree/sqlite kinds while git leaves it empty; refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, retention_domains and strict positive-int backup_due_s; resolves library_repository.source strictly from export.json (default_source ONLY when absent; invalid settings fail closed).,
 # ]
 def load_catalog(
     config_path: Path | str | None = None,
     decisions_dir: Path | str | None = None,
 ) -> Catalog:
-    """Load config/backup.json v2, merge active allowlist decisions, and enforce all catalog guards."""
+    """Load the catalog and domain-owned retention counts/caps, merging active allowlist decisions."""
     resolved_cfg_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     try:
         cfg = json.loads(resolved_cfg_path.read_text(encoding="utf-8"))
@@ -495,8 +496,7 @@ def load_catalog(
     universal_excludes = tuple(x.strip() for x in raw_uex)
 
     watched_roots, known_unbacked, known_ephemeral = _validate_watched_and_known(cfg, resolved_cfg_path)
-    default_max_rem = int(cfg.get("max_removals_per_run", 4))
-    retention_domains = _parse_retention_domains(cfg, resolved_cfg_path, default_max_rem)
+    retention_domains = _parse_retention_domains(cfg, resolved_cfg_path)
 
     raw_groups = cfg.get("groups")
     if not isinstance(raw_groups, dict) or not raw_groups:
@@ -671,14 +671,11 @@ def load_catalog(
         known_ephemeral=known_ephemeral,
         retention_domains=retention_domains,
         groups=groups,
-        ladder=dict(cfg.get("ladder") or {}),
-        max_removals_per_run=default_max_rem,
         shrink=dict(cfg.get("shrink") or {}),
         backup_due_s=_parse_backup_due_s(cfg, resolved_cfg_path),
         gzip_workers=int(cfg.get("gzip_workers", 8)),
         parallel_gzip_min_bytes=int(cfg.get("parallel_gzip_min_bytes", 268435456)),
         stage_reserve_bytes=int(cfg.get("stage_reserve_bytes", 8589934592)),
-        library_retention=dict(cfg.get("library_retention") or {}),
         scan_workers=int(cfg.get("scan_workers", 16)),
         raw=cfg,
     )

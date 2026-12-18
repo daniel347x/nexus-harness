@@ -69,7 +69,7 @@ def catalog_fixture(tmp_path, *, groups=("B", "D", "E", "F", "N"), repository=No
         "local_root": str(tmp_path / "vault"), "state_dir": str(tmp_path / "state"),
         "decisions_dir": str(tmp_path / "decisions"), "library_root": None,
         "watched_roots": [], "known_unbacked": {}, "known_ephemeral": {},
-        "retention_domains": {name: {"keep": {"15m": 4, "hourly": 4, "daily": 4},
+        "retention_domains": {name: {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "daily": 4},
                                      "max_removals_per_run": 4} for name in set(domains.values())},
         "ladder": {"15m": 4, "hourly": 4, "daily": 4}, "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},

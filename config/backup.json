@@ -9,7 +9,6 @@
   "library_repository": {
     "export_settings_path": "~/.config/opencode-companion/export.json",
     "default_source": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
-    "newest": 3,
     "level": 6
   },
   "state_dir": "/var/lib/wsl-backup",
@@ -81,21 +80,15 @@
       ".last-update-result.json"
     ]
   },
-  "ladder": {
-    "15m": 8,
-    "hourly": 12,
-    "6h": 8,
-    "daily": 14,
-    "weekly": 0,
-    "monthly": 0
-  },
   "retention_domains": {
     "ladder": {
       "keep": {
-        "15m": 8,
-        "hourly": 12,
-        "6h": 8,
-        "daily": 14,
+        "newest": 1,
+        "max_copies": 5,
+        "15m": 0,
+        "hourly": 0,
+        "6h": 0,
+        "daily": 3,
         "weekly": 0,
         "monthly": 0
       },
@@ -103,90 +96,118 @@
     },
     "engine": {
       "keep": {
-        "15m": 8,
-        "hourly": 12,
-        "daily": 14,
-        "weekly": 4
+        "newest": 1,
+        "max_copies": 5,
+        "15m": 0,
+        "hourly": 0,
+        "6h": 0,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "usage": {
       "keep": {
-        "6h": 4,
-        "daily": 7
+        "newest": 1,
+        "max_copies": 5,
+        "6h": 0,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "host": {
       "keep": {
-        "6h": 4,
-        "daily": 7,
-        "weekly": 4
+        "newest": 1,
+        "max_copies": 5,
+        "6h": 0,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "nodes": {
       "keep": {
-        "1h": 24,
-        "daily": 14,
-        "weekly": 8
+        "newest": 1,
+        "max_copies": 5,
+        "1h": 0,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "claude": {
       "keep": {
-        "newest": 2
+        "newest": 2,
+        "max_copies": 5
       },
       "max_removals_per_run": 4
     },
     "git": {
       "keep": {
         "newest": 1,
-        "daily": 14,
-        "weekly": 4
+        "max_copies": 5,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "memory": {
       "keep": {
-        "newest": 1
+        "newest": 1,
+        "max_copies": 5,
+        "6h": 0,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "state": {
       "keep": {
-        "daily": 14,
-        "weekly": 4
+        "newest": 1,
+        "max_copies": 5,
+        "daily": 3,
+        "weekly": 0,
+        "monthly": 0
       },
       "max_removals_per_run": 4
     },
     "library-daily": {
       "keep": {
-        "daily": 14,
-        "monthly_firsts": true
+        "daily": 3,
+        "monthly": 0,
+        "max_copies": 5
       },
       "max_removals_per_run": 4
     },
     "library-weekly": {
       "keep": {
-        "weekly": 4
+        "weekly": 2,
+        "max_copies": 5
       },
       "max_removals_per_run": 4
     },
     "library-memory": {
       "keep": {
-        "newest": 3
+        "newest": 3,
+        "max_copies": 5
       },
       "max_removals_per_run": 4
     },
     "library-repository": {
       "keep": {
-        "newest": 3
+        "newest": 3,
+        "max_copies": 5
       },
       "max_removals_per_run": 4
     }
   },
-  "max_removals_per_run": 4,
   "shrink": {
     "limit": 0.3,
     "min_files": 20,
@@ -338,12 +359,6 @@
         "15m",
         "daily"
       ],
-      "retention": {
-        "15m": 8,
-        "hourly": 12,
-        "daily": 14,
-        "weekly": 4
-      },
       "library": {
         "daily": true
       },
@@ -465,10 +480,6 @@
       "folder": "usage",
       "level": 1,
       "required": true,
-      "retention": {
-        "6h": 4,
-        "daily": 7
-      },
       "restore": {
         "user_units": [
           "usage-db-sample.timer",
@@ -495,11 +506,6 @@
       "folder": "host",
       "level": 1,
       "required": true,
-      "retention": {
-        "6h": 4,
-        "daily": 7,
-        "weekly": 4
-      },
       "library": {
         "weekly": "host",
         "only_when_clean": true
@@ -524,11 +530,6 @@
       ],
       "folder": "nodes",
       "level": 6,
-      "retention": {
-        "1h": 24,
-        "daily": 14,
-        "weekly": 8
-      },
       "library": {}
     },
     "H": {
@@ -666,10 +667,7 @@
       ],
       "folder": "claude",
       "only_when_changed": true,
-      "level": 1,
-      "retention": {
-        "newest": 2
-      }
+      "level": 1
     },
     "K": {
       "title": "local Git stores and working changes",
@@ -682,11 +680,6 @@
       ],
       "folder": "git",
       "level": 1,
-      "retention": {
-        "newest": 1,
-        "daily": 14,
-        "weekly": 4
-      },
       "roots": [
         "/mnt/e/__daniel347x/__Dan_Root/__repos"
       ],
@@ -758,12 +751,8 @@
       "folder": "memory",
       "level": 1,
       "required": true,
-      "retention": {
-        "newest": 1
-      },
       "library": {
-        "daily": "memory",
-        "newest": 3
+        "daily": "memory"
       }
     },
     "S": {
@@ -781,10 +770,6 @@
       ],
       "folder": "state",
       "level": 1,
-      "retention": {
-        "daily": 14,
-        "weekly": 4
-      },
       "sources": [
         ".local/state/opencode-companion/conductor-bookkeeping",
         ".local/state/opencode-companion/view-summaries/v2/questions",
@@ -846,11 +831,6 @@
         "6h",
         "daily"
       ],
-      "retention": {
-        "6h": 4,
-        "daily": 14,
-        "weekly": 4
-      },
       "restore": {
         "in_place_enabled": true,
         "units": [
@@ -872,10 +852,5 @@
   "gzip_workers": 8,
   "parallel_gzip_min_bytes": 268435456,
   "stage_reserve_bytes": 8589934592,
-  "library_retention": {
-    "daily": 14,
-    "monthly_firsts": "every month, as the usage backup keeps",
-    "weekly": 4
-  },
   "scan_workers": 16
 }

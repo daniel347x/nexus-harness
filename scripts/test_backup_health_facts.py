@@ -118,7 +118,7 @@ def _make_group_c_config(
     group_c = copy.deepcopy(group_c_override if group_c_override is not None else real["groups"]["C"])
     group_c["full_shards"] = 1  # single-shard deterministic archives for fast tests
 
-    ladder = dict(ladder_override or real["ladder"])
+    ladder = dict(ladder_override or real["retention_domains"]["ladder"]["keep"])
     cfg: dict[str, Any] = {
         "schema_version": 2,
         "user": "test",
@@ -131,18 +131,16 @@ def _make_group_c_config(
         "watched_roots": [".config", ".local/state/opencode-companion", ".claude"],
         "known_unbacked": {".config": ["procps"]},
         "known_ephemeral": {".local/state/opencode-companion": ["backup"], ".claude": ["cache"]},
-        "ladder": ladder,
         "retention_domains": {
-            "ladder": {"keep": dict(ladder), "max_removals_per_run": 4},
-            "library-daily": {"keep": {"daily": 7}, "max_removals_per_run": 4},
-            "library-weekly": {"keep": {"weekly": 4}, "max_removals_per_run": 4},
+            "ladder": {"keep": dict(ladder, max_copies=1000), "max_removals_per_run": 4},
+            "library-daily": {"keep": {"daily": 7, "max_copies": 1000}, "max_removals_per_run": 4},
+            "library-weekly": {"keep": {"weekly": 4, "max_copies": 1000}, "max_removals_per_run": 4},
         },
         "shrink": {"percent_drop": 50, "tree_min_bytes": 100, "db_min_bytes": 100},
         "backup_due_s": dict(real["backup_due_s"]),
         "gzip_workers": 2,
         "scan_workers": 2,
         "stage_reserve_bytes": 0,
-        "library_retention": {"daily": 7, "weekly": 4, "memory": 7, "repository": 7},
         "groups": {
             "A": {
                 "title": "config allowlist",
@@ -506,7 +504,7 @@ def test_group_c_omits_antigravity_native_stores_and_hooks_bin_in_local_and_libr
     vcode, ventry = run_verify(cat, _ports(t0 + timedelta(hours=2, minutes=10)))
     assert vcode == 0 and ventry["outcome"] == "ok", ventry
     assert ventry["checks"]["Library weekly transcripts"]["status"] == "ok"
-    assert ventry["checks"]["Library daily C"]["status"] == "ok"
+    assert ventry["checks"][f"Library C {daily_lib_dir.name}"]["status"] == "ok"
 
 
 def test_group_a_keeps_config_antigravity_and_group_d_keeps_reduced_history(tmp_path):
@@ -669,13 +667,15 @@ def test_library_daily_and_weekly_from_pre_change_full_group_c_omit_antigravity_
             encoding="utf-8",
         )
 
-        # 1. Daily Library run ONLY (weekly=False) against pre-change local full snapshot + stale Library state.
+        # 1. A legacy weekly state is not a recorded compatible full base.
+        # Daily-only capture uses a complete independent full instead.
         t1 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
         code_d, entry_d = run_library(cat, _ports(t1), weekly=False)
         assert code_d == 0 and entry_d["outcome"] == "ok", entry_d
         daily_dir = sorted((lib_root / "daily").glob("*-library"))[-1]
         daily_members = _tar_member_details([daily_dir / "C.tar.gz"])
-        assert set(daily_members) == expected_kept_files - {".claude/projects/p1/conv.jsonl"}
+        assert {name for name, member in daily_members.items() if member.isfile()} == expected_kept_files
+        assert json.loads((daily_dir / "receipt.json").read_text())["items"]["C"]["library_base"] is None
         daily_manifest = _read_manifest_files(daily_dir, "C")
         assert set(daily_manifest) == expected_kept_files  # stale out-of-scope entries dropped cleanly!
 
@@ -734,7 +734,8 @@ def test_library_daily_and_weekly_from_pre_change_full_group_c_omit_antigravity_
         vcode, ventry = run_verify(cat, _ports(t2 + timedelta(minutes=5)))
         assert vcode == 0 and ventry["outcome"] == "ok", f"{cred_mode}/{fp_mode}: {ventry}"
         assert ventry["checks"]["Library weekly transcripts"]["status"] == "ok"
-        assert ventry["checks"]["Library daily C"]["status"] == "ok"
+        assert all(check["status"] == "ok" for key, check in ventry["checks"].items()
+                   if key.startswith("Library C "))
 
     # 3. Also prove clear-mode matching-fingerprint verbatim _copy_file fast path passes run_verify!
     fast_root = tmp_path / "clear-matching-fp-fast-path"

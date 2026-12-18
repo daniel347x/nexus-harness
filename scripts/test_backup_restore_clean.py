@@ -188,8 +188,8 @@ def _make_restore_env(
         "known_ephemeral": {".local/state/opencode-companion": ["backup"]},
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0},
         "retention_domains": {
-            "ladder": {"keep": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
-            "engine": {"keep": {"15m": 4, "hourly": 4, "daily": 4, "weekly": 4}, "max_removals_per_run": 4},
+            "ladder": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
+            "engine": {"keep": {"max_copies": 1000, "15m": 4, "hourly": 4, "daily": 4, "weekly": 4}, "max_removals_per_run": 4},
         },
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 100, "db_min_bytes": 100},
         "backup_due_s": {"15m": 2700, "daily": 93600},
