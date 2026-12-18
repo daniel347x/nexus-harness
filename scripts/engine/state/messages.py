@@ -1,7 +1,7 @@
 """Core single-owner writers for the `messages` table (Destination 2, I-5, Design §5 & §7)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime, timezone
 import inspect
 import math
@@ -514,6 +514,276 @@ def is_superseded(tx: Any, root_id: int) -> bool:
         tx.execute("SELECT 1 FROM messages WHERE supersedes = ? LIMIT 1", (root_id,)).fetchone()
         is not None
     )
+
+
+_STANDING_FAILURE_SEATS: frozenset[str] = frozenset({
+    "role:inbox",
+    "role:desk",
+    "role:allocator",
+})
+_STANDING_FAILURE_ROLES: frozenset[str] = frozenset({
+    "standing",
+    "inbox",
+    "desk",
+    "allocator",
+})
+_PRIMARY_ESCALATED_ROLES: frozenset[str] = frozenset({
+    "desk-explain",
+    "desk-grill",
+    "manager_sub",
+    "manager_fork",
+    "manager",
+})
+
+
+def resolve_sender_notice_target(
+    tx: Any,
+    sender: Any,
+    *,
+    exclude_to: str | Collection[str] | None = None,
+    fallback_if_excluded: str | None = None,
+) -> str | None:
+    """Resolve one canonical notice destination for a sender or parent session ID (shared across failure & Mail notices)."""
+    if exclude_to is None:
+        excluded: set[str] = set()
+    elif isinstance(exclude_to, str):
+        excluded = {exclude_to}
+    else:
+        excluded = {item for item in exclude_to if isinstance(item, str) and item}
+
+    sender_row = (
+        tx.execute(
+            "SELECT id, seat, holds_seat, program, close_requested_at FROM sessions WHERE id = ?",
+            (sender,),
+        ).fetchone()
+        if isinstance(sender, str) and sender
+        else None
+    )
+    if sender_row is not None:
+        seat = sender_row["seat"]
+        if isinstance(seat, str) and seat:
+            if seat.startswith("program:"):
+                prow = tx.execute(
+                    "SELECT lifecycle FROM programs WHERE id = ?",
+                    (seat[len("program:") :],),
+                ).fetchone()
+                target = seat if (prow is not None and prow["lifecycle"] == "open") else "role:primary"
+            else:
+                target = seat
+        elif sender_row["close_requested_at"] is None:
+            target = str(sender_row["id"])
+        elif isinstance(sender_row["program"], str) and sender_row["program"]:
+            prow = tx.execute(
+                "SELECT lifecycle FROM programs WHERE id = ?",
+                (sender_row["program"],),
+            ).fetchone()
+            target = (
+                f"program:{sender_row['program']}"
+                if (prow is not None and prow["lifecycle"] == "open")
+                else "role:primary"
+            )
+        else:
+            target = "role:primary"
+    else:
+        target = "role:primary"
+
+    if target in excluded:
+        if fallback_if_excluded is None or fallback_if_excluded in excluded:
+            return None
+        return fallback_if_excluded
+    return target
+
+
+# @beacon[
+#   id=engine.state.messages@resolve_supervisor_targets,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
+#   kind=ast,
+#   comment=ONE veto-clean cross-runtime failure-supervisor target router using first-class sessions birth columns (role:primary exempt; standing seat/role -> role:primary; coupled Neon message_row carry_of-chain waiting covered: rings with closed/absent waiter normalization; unconditional desk-run -> role:desk, desk-explain/grill/manager_* -> role:primary, conductor -> role:inbox, workers/helpers via sessions.parent -> resolve_sender_notice_target -> open program:P -> role:primary; self-address dropped; zero emit-time down-seat probe, zero uncoupled messages scan, zero deadlines import).,
+# ]
+def resolve_supervisor_targets(
+    tx: Any,
+    *,
+    failed_session_row: Mapping[str, Any],
+    message_row: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Resolve ordered, deduplicated supervisor target addresses for one failed session row."""
+    srow = dict(failed_session_row)
+    sid = str(srow["id"])
+    raw_seat = srow.get("seat")
+    seat = raw_seat if isinstance(raw_seat, str) and raw_seat else None
+    holds_seat = int(srow["holds_seat"]) if srow.get("holds_seat") is not None else 0
+    role = srow.get("role")
+
+    self_addrs: set[str] = {sid}
+    if holds_seat == 1 and seat is not None:
+        self_addrs.add(seat)
+
+    # Rule 1 — Primary Manager is the human supervision boundary (zero self-loop).
+    if seat == "role:primary":
+        return []
+
+    # Rule 2 — Standing seat or standing role escalates unconditionally to role:primary.
+    if seat in _STANDING_FAILURE_SEATS or role in _STANDING_FAILURE_ROLES:
+        return ["role:primary"]
+
+    # Rule 3 — Coupled covered: ring waiters (ONLY when message_row is supplied, i.e., coupled Neon reply).
+    if message_row is not None:
+        mrow = dict(message_row)
+        msg_id = int(mrow["id"])
+        raw_carry = mrow.get("carry_of")
+        root_id = int(raw_carry) if raw_carry is not None else msg_id
+        carry_ids = [
+            int(r["id"])
+            for r in tx.execute(
+                "SELECT id FROM messages WHERE carry_of = ? ORDER BY id ASC",
+                (root_id,),
+            ).fetchall()
+        ]
+        chain_ids = sorted({root_id, msg_id, *carry_ids})
+        ring_wakes = tuple(f"covered:{cid}" for cid in chain_ids)
+        wake_ph = ", ".join("?" for _ in ring_wakes)
+        ring_rows = tx.execute(
+            f'SELECT id, carry_of, "to" FROM messages '
+            f"WHERE state = 'waiting' AND kind = 'ring' AND wake IN ({wake_ph}) "
+            f"ORDER BY id ASC",
+            ring_wakes,
+        ).fetchall()
+        ring_targets: list[str] = []
+        for r in ring_rows:
+            ring_root_id = int(r["carry_of"]) if r["carry_of"] is not None else int(r["id"])
+            if is_superseded(tx, ring_root_id):
+                continue
+            raw_to = str(r["to"])
+            if raw_to.startswith("role:") or raw_to.startswith("program:"):
+                resolved: str | None = raw_to
+            else:
+                r_sess = tx.execute(
+                    "SELECT close_requested_at FROM sessions WHERE id = ?",
+                    (raw_to,),
+                ).fetchone()
+                if r_sess is None or r_sess["close_requested_at"] is not None:
+                    resolved = resolve_sender_notice_target(
+                        tx,
+                        raw_to,
+                        exclude_to=self_addrs,
+                        fallback_if_excluded=None,
+                    )
+                else:
+                    resolved = raw_to
+            if resolved and resolved not in self_addrs:
+                ring_targets.append(resolved)
+        dedup_rings = list(dict.fromkeys(ring_targets))
+        if dedup_rings:
+            return dedup_rings
+
+    # Rule 4 — Unconditional birth-column supervisor routing (zero emit-time live-status probing).
+    candidates: list[str]
+    if role == "desk-run":
+        candidates = ["role:desk"]
+    elif role in _PRIMARY_ESCALATED_ROLES and seat != "role:primary":
+        candidates = ["role:primary"]
+    elif ((seat or "").startswith("program:") and holds_seat == 1) or role == "conductor":
+        candidates = ["role:inbox"]
+    else:
+        parent = srow.get("parent")
+        parent_target: str | None = None
+        if isinstance(parent, str) and parent.strip():
+            parent_target = resolve_sender_notice_target(
+                tx,
+                parent.strip(),
+                exclude_to=self_addrs,
+                fallback_if_excluded=None,
+            )
+        if parent_target is not None:
+            candidates = [parent_target]
+        else:
+            prog = srow.get("program")
+            if isinstance(prog, str) and prog.strip():
+                prow = tx.execute(
+                    "SELECT lifecycle FROM programs WHERE id = ?",
+                    (prog.strip(),),
+                ).fetchone()
+                if prow is not None and prow["lifecycle"] == "open":
+                    candidates = [f"program:{prog.strip()}"]
+                else:
+                    candidates = ["role:primary"]
+            else:
+                candidates = ["role:primary"]
+
+    # Rule 5 — Drop self-addresses and deduplicate preserving order (no raw message_row["sender"] fallback).
+    return list(dict.fromkeys(t for t in candidates if t and t not in self_addrs))
+
+
+# @beacon[
+#   id=engine.state.messages@emit_turn_failure_notice,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
+#   kind=ast,
+#   comment=ONE committed-close-fenced turn-failure notice emitter shared across OpenCode report_native_turn_failure, Neon record_output, and Claude F1 x13_hook: checks close_requested_at IS NULL and session existence inside tx, resolves targets via resolve_supervisor_targets, and inserts immutable keyed notices (<event_key_prefix>:<target>, kind='notice', delivery='steer', wake=None honoring F6 X14) without advancing covered_seq or auto-closing.,
+# ]
+def emit_turn_failure_notice(
+    tx: Any,
+    *,
+    session_id: str,
+    sender: str,
+    event_key_prefix: str,
+    body: str,
+    message_id: int | None = None,
+    now: float | None = None,
+    exts: CoreExtensions | None = None,
+) -> list[dict[str, Any]]:
+    """Emit committed-close-fenced, immutable-keyed turn-failure notices to every resolved supervisor target."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise StateRefused("invalid_argument", "session_id must be a non-empty string")
+    if not isinstance(sender, str) or not sender.strip():
+        raise StateRefused("invalid_argument", "sender must be a non-empty string")
+    if not isinstance(event_key_prefix, str) or not event_key_prefix.strip():
+        raise StateRefused("invalid_argument", "event_key_prefix must be a non-empty string")
+    if not isinstance(body, str) or not body.strip():
+        raise StateRefused("invalid_argument", "body must be a non-empty string")
+
+    sess_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if sess_row is None or sess_row["close_requested_at"] is not None:
+        return []
+
+    message_row: Any = None
+    if message_id is not None:
+        if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+            raise StateRefused("invalid_argument", f"message_id must be a positive int or None, got {message_id!r}")
+        message_row = tx.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+
+    targets = resolve_supervisor_targets(tx, failed_session_row=sess_row, message_row=message_row)
+    if not targets:
+        return []
+
+    ts = time.time() if now is None else float(now)
+    emitted: list[dict[str, Any]] = []
+    for target in targets:
+        row, created = _insert_message_impl(
+            tx,
+            key=f"{event_key_prefix}:{target}",
+            kind="notice",
+            sender=sender,
+            to=target,
+            body=body,
+            delivery="steer",
+            record=None,
+            reply_to=None,
+            supersedes=None,
+            carry_of=None,
+            wake=None,
+            door=None,
+            now=ts,
+            exts=exts,
+        )
+        emitted.append(
+            {
+                "id": int(row["id"]),
+                "key": str(row["key"]),
+                "to": str(row["to"]),
+                "created": bool(created),
+            }
+        )
+    return emitted
 
 
 def _carry_impl(

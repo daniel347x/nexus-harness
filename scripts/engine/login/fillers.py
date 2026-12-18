@@ -404,10 +404,10 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=Builds F1 bound fillers for seat/fork caps, the shared role/act subscription admission policy, birth-immutable row/context_target/app_act and login facts; resumes read stored identity through Room, X3/X4/X15 preserve held-generation inputs, X4 verifies initialize account/scope, and X13 emits keyed refusal notices.,
+#   comment=Builds F1 bound fillers for seat/fork caps, the shared role/act subscription admission policy, birth-immutable row/context_target/app_act and login facts; resumes read stored identity through Room, X3/X4/X15 preserve held-generation inputs, X4 verifies initialize account/scope, and X13 delegates refusal notices to messages.emit_turn_failure_notice (same-tx committed-close fence, claude-refusal:<sid>:<gen>:<offset>:<target>, wake=None).,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
-    """Build F1's bound fillers, including X13 notices keyed by real spool offsets with rate-limit details."""
+    """Build F1's bound fillers, including close-fenced X13 refusal notices via `messages.emit_turn_failure_notice`."""
     _ = ctx
 
     def x1_hook(
@@ -571,7 +571,7 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         owes_work: bool = False,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Emit a keyed refusal notice using a real spool offset and the native rate-limit details."""
+        """Emit a close-fenced, target-suffixed refusal notice via `messages.emit_turn_failure_notice`."""
         _ = (role, context_tokens, context_window, context_at, neon_replies, owes_work)
         if not isinstance(wire_refusal, Mapping) or not wire_refusal:
             return None
@@ -582,27 +582,23 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         rate_limit_info = wire_refusal.get("rate_limit_info")
         if isinstance(rate_limit_info, Mapping) and rate_limit_info:
             summary += "; rate_limit_info: " + json.dumps(dict(rate_limit_info), ensure_ascii=False)
-        key = f"claude-refusal:{session}:{generation}:{offset}"
-        existing = tx.execute("SELECT id FROM messages WHERE key = ? LIMIT 1", (key,)).fetchone()
-        if existing is not None:
-            return {"sent": False, "duplicate": True, "key": key, "id": existing["id"]}
-        inserted, _created = state_messages.insert_message(
+        emitted = state_messages.emit_turn_failure_notice(
             tx,
-            kind="notice",
+            session_id=session,
             sender="claude-host",
-            to="role:inbox",
-            key=key,
+            event_key_prefix=f"claude-refusal:{session}:{generation}:{offset}",
             body=f"Claude wire refusal on {session} generation {generation} (offset {offset}): {summary}",
-            delivery="steer",
-            record=None,
-            reply_to=None,
-            supersedes=None,
-            carry_of=None,
-            wake="now",
-            door=None,
+            message_id=None,
             now=now,
         )
-        return {"sent": True, "duplicate": False, "key": key, "id": inserted["id"]}
+        return {
+            "emitted": emitted,
+            "sent": any(row["created"] for row in emitted),
+            "duplicate": bool(emitted) and all(not row["created"] for row in emitted),
+            "keys": [row["key"] for row in emitted],
+            "key": emitted[0]["key"] if len(emitted) == 1 else None,
+            "id": emitted[0]["id"] if len(emitted) == 1 else None,
+        }
 
     def x15_hook(
         tx: Any,
