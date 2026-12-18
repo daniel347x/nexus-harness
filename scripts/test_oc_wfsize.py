@@ -835,3 +835,201 @@ def test_run_nightly_measure_failure_still_reports_retained_dev_roots(tmp_path):
         assert room.programs(include_sealed=True, live=False)["ok"] is True
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------ S4URTW rev 2 failing-first proofs (Tests 1-3)
+
+
+def test_report_text_bounds_8500_growth_sources_and_preserves_retained_dev_roots_and_footer(tmp_path):
+    """S4URTW §6.3 Test 1: real run_nightly bounds large growth reports, keeps full disk JSON, repeat_bytes, dev roots & footer."""
+    sent: list[dict[str, Any]] = []
+
+    def fake_send(**kwargs):
+        sent.append(kwargs)
+        return {"ok": True}
+
+    store, _ = _open_isolated_store(tmp_path, with_relay_schema=False)
+    try:
+        # 30 open programs (22 will exceed >1 MB program alert threshold; all 30 grow) + 1 sealed unkept with active dev roots.
+        for idx in range(1, 31):
+            _seed_program(store, f"[ap:PR{idx:04d}]", kind="full", lifecycle="open")
+        _seed_program(store, "[ap:SEAL99]", kind="full", lifecycle="sealed", sealed_at=200.0)
+        for d_idx in range(3):
+            _seed_dev_root(
+                store,
+                f"/tmp/scratch/seal99-root-{d_idx:02d}",
+                "[ap:SEAL99]",
+                kind="scratch",
+                created_at=f"2026-12-17T10:0{d_idx}:00Z",
+            )
+
+        # Day 1 baseline nodes.
+        day1_nodes: list[dict[str, Any]] = [
+            {"id": "root-ms", "name": "Manager Sessions", "note": "", "parent_id": None},
+            {"id": "inbox-box", "name": "Inbox Logs", "note": "", "parent_id": "root-ms"},
+        ]
+        for idx in range(1, 31):
+            day1_nodes.append(
+                {"id": f"prog-{idx:02d}", "name": f"[ap:PR{idx:04d}] Program {idx:02d}", "note": "a" * 64, "parent_id": "root-ms"}
+            )
+        runtime1 = _write_synthetic_runtime(tmp_path, day1_nodes, epoch=100, snapshot_ts="2026-12-15T19:00:00Z", name="rt-day1")
+
+        room = Room.over(store)
+        wf_dir = tmp_path / "wfsize-bounded"
+        assert size.run_nightly(wf_dir, NOW, runtime=runtime1, room=room, send_fn=fake_send) == 0
+        # Day 1 baseline notifies because SEAL99 has 3 retained dev roots.
+        assert len(sent) == 1
+        sent.clear()
+
+        # Day 2 massive growth: >2 MB document alert, 22 program alerts (>20), 25 node alerts (>20),
+        # 30 growing programs (>15), 2,500 growth_sources (including a 300-byte multibyte title),
+        # repeat_bytes > 0 (two daily Inbox log pages under inbox-box), and active retained_dev_roots.
+        day2_nodes: list[dict[str, Any]] = list(day1_nodes)
+        long_mb_title = ("🔥 Huge Multibyte Title — " + "é" * 20 + " · ") * 6  # >300 UTF-8 bytes
+        assert len(long_mb_title.encode("utf-8")) > 300
+        # 25 node alerts (>=100 KiB each); first 22 also push programs 1..22 past >1 MB each!
+        for idx in range(1, 26):
+            parent = f"prog-{idx:02d}" if idx <= 22 else "prog-23"
+            note_len = 1_050_000 if idx <= 22 else 120_000
+            node_title = long_mb_title if idx == 1 else f"Big Node {idx:02d}"
+            day2_nodes.append({"id": f"node-alert-{idx:02d}", "name": node_title, "note": "x" * note_len, "parent_id": parent})
+        # Remaining programs 24..30 grow below 1 MB (30 growing programs total).
+        for idx in range(24, 31):
+            day2_nodes.append({"id": f"prog-grow-{idx:02d}", "name": f"Grow {idx:02d}", "note": "g" * 10_000, "parent_id": f"prog-{idx:02d}"})
+        # Two new daily Inbox log pages under inbox-box -> first named alert + second counted in repeat_bytes!
+        day2_nodes.append(
+            {"id": "inbox-log-1", "name": "📜 Inbox log · 2026-12-15", "note": "r" * 110_000, "parent_id": "inbox-box"}
+        )
+        day2_nodes.append(
+            {"id": "inbox-log-2", "name": "📜 Inbox log · 2026-12-16", "note": "r" * 110_000, "parent_id": "inbox-box"}
+        )
+        # 2,500 smaller growth sources (below 100 KiB node alert threshold), including a >300-byte multibyte title on top one.
+        for g_idx in range(2500):
+            g_name = long_mb_title if g_idx == 0 else f"Growth Leaf {g_idx:04d}"
+            g_size = 50_000 - (g_idx % 500) if g_idx < 30 else 200
+            day2_nodes.append({"id": f"src-{g_idx:04d}", "name": g_name, "note": "s" * g_size, "parent_id": "prog-01"})
+
+        runtime2 = _write_synthetic_runtime(tmp_path, day2_nodes, epoch=101, snapshot_ts="2026-12-16T19:00:00Z", name="rt-day2")
+        day2 = NOW + timedelta(days=1)
+        assert size.run_nightly(wf_dir, day2, runtime=runtime2, room=room, send_fn=fake_send) == 0
+        assert len(sent) == 1
+
+        notice_body = sent[0]["body"]
+        notice_bytes = len(notice_body.encode("utf-8"))
+        report_path = wf_dir / "reports" / f"{day2.date().isoformat()}.json"
+        disk_report = size.read_json(report_path)
+
+        # Disk report stays 100% complete and unmodified (all 2,500+ growth_sources, full 300-byte title, all dev roots).
+        assert len(disk_report["growth_sources"]) >= 2500
+        assert any(row["title"] == long_mb_title.strip() for row in disk_report["growth_sources"])
+        assert len(disk_report["program_growth"]) == 30
+        assert len(disk_report["retained_dev_roots"]) == 3
+        assert disk_report["repeat_bytes"] > 0
+
+        # Notice is structurally bounded (< 24 KiB UTF-8) and keeps every required section and footer.
+        assert notice_bytes < 24_000, f"notice UTF-8 bytes {notice_bytes} exceeded 24,000"
+        lines = notice_body.splitlines()
+        prog_alert_lines = [ln for ln in lines if ln.startswith("Program additions exceed 1 MB: ")]
+        src_lines = [ln for ln in lines if ln.startswith("Addition source: ")]
+        prog_growth_lines = [ln for ln in lines if ln.startswith("Program [ap:PR")]
+        dev_root_lines = [ln for ln in lines if ln.startswith("Retained dev root: ")]
+
+        assert any(ln.startswith("Document additions exceed 2 MB:") for ln in lines)
+        assert len(prog_alert_lines) == 20
+        assert "... and 2 more program alert(s) covering +" in notice_body
+        assert f"; full list in {report_path}" in notice_body
+        # 25 regular node alerts + 1 daily inbox log first named = 26 node alerts -> 20 inline + 6 omitted.
+        assert "... and 6 more node alert(s) covering +" in notice_body
+        assert len(prog_growth_lines) == 15
+        assert "... and 15 more growing program(s) covering +" in notice_body
+        assert len(src_lines) == 15
+        assert "... and " in notice_body and " further growth source(s) covering +" in notice_body
+        # 300-byte multibyte title was clipped cleanly in notice lines (not emitted untruncated).
+        assert long_mb_title.strip() not in notice_body
+        # repeat_bytes, retained_dev_roots, Full local report, and no-acknowledgement footer are NEVER dropped.
+        assert any(ln.startswith("Known daily inbox logs: ") for ln in lines)
+        assert len(dev_root_lines) == 3
+        assert lines[-2] == f"Full local report: {report_path}"
+        assert lines[-1] == "This is a size report, not a halt or a repair order. No acknowledgement is needed."
+
+        # Failure-line variant: even under the same 2,500+ growth_sources overflow, a retained-dev-roots Room failure stays verbatim.
+        fault_report = {**disk_report, "retained_dev_roots": ["Retained dev-roots report failed: RuntimeError: Room.dev_roots refused"]}
+        fault_notice = size.report_text(fault_report, report_path)
+        assert len(fault_notice.encode("utf-8")) < 24_000
+        assert "Retained dev-roots report failed: RuntimeError: Room.dev_roots refused" in fault_notice
+        assert fault_notice.splitlines()[-2] == f"Full local report: {report_path}"
+    finally:
+        store.close()
+
+
+def test_wfsize_deleted_message_budget_and_notice_message_negative_postcondition(tmp_path):
+    """S4URTW §6.3 Test 2: MESSAGE_BUDGET & notice_message are deleted; _record_failure bounds >25 dev roots with dev_artifacts pointer."""
+    assert not hasattr(size, "MESSAGE_BUDGET")
+    assert not hasattr(size, "notice_message")
+
+    src_text = (Path(size.__file__)).read_text(encoding="utf-8")
+    tree = ast.parse(src_text)
+    defined_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined_names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defined_names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined_names.add(node.target.id)
+    assert "MESSAGE_BUDGET" not in defined_names
+    assert "notice_message" not in defined_names
+
+    sent: list[dict[str, Any]] = []
+    extra_lines = [
+        f"Retained dev root: /tmp/scratch/fail-root-{idx:02d} · program [ap:SEAL01] · kind scratch · active after seal"
+        for idx in range(40)
+    ]
+    extra_lines.append("Retained dev-roots report failed: RuntimeError: partial page error")
+    size._record_failure(
+        tmp_path / "wfsize-fail",
+        NOW,
+        RuntimeError("snapshot missing"),
+        extra_lines=extra_lines,
+        send_fn=lambda **kw: (sent.append(kw), {"ok": True})[1],
+    )
+    assert len(sent) == 1
+    body = sent[0]["body"]
+    lines = body.splitlines()
+    assert any("RuntimeError: snapshot missing" in ln for ln in lines)
+    fail_idx = lines.index("Retained dev-roots report failed: RuntimeError: partial page error")
+    root_indices = [i for i, ln in enumerate(lines) if ln.startswith("Retained dev root: ")]
+    assert len(root_indices) == 25
+    assert fail_idx < root_indices[0]
+    assert "... and 15 more retained dev root(s); full list via oc.sh dev_artifacts list --state active" in lines
+
+
+def test_wfsize_retained_dev_roots_over_25_and_failure_line_bounded_visibly(tmp_path):
+    """S4URTW §6.3 Test 3: report_text keeps failure line verbatim first, emits 25 active dev roots, and appends explicit overflow line."""
+    report_path = tmp_path / "reports" / "2026-12-18.json"
+    active_roots = [
+        f"Retained dev root: /tmp/scratch/root-{idx:02d} · program [ap:SEAL01] · kind scratch · active after seal"
+        for idx in range(40)
+    ]
+    failure_line = "Retained dev-roots report failed: RuntimeError: Room.dev_roots failed"
+    # Place failure line AFTER active roots in input to verify failure-first ordering.
+    report = {
+        "text_bytes": 10_000_000,
+        "snapshot_timestamp": "2026-12-18T19:00:00Z",
+        "alerts": [],
+        "program_growth": [],
+        "growth_sources": [],
+        "retained_dev_roots": [*active_roots, failure_line],
+    }
+    text = size.report_text(report, report_path)
+    lines = text.splitlines()
+    fail_idx = lines.index(failure_line)
+    active_emitted = [(i, ln) for i, ln in enumerate(lines) if ln.startswith("Retained dev root: ")]
+    assert len(active_emitted) == 25
+    assert fail_idx < active_emitted[0][0]
+    assert [ln for _, ln in active_emitted] == active_roots[:25]
+    assert f"... and 15 more retained dev root(s); full list in {report_path}" in lines
+    assert lines[-2] == f"Full local report: {report_path}"
+    assert lines[-1] == "This is a size report, not a halt or a repair order. No acknowledgement is needed."

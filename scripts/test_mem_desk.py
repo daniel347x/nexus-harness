@@ -920,3 +920,814 @@ def test_grill_collect_round_two_never_collects_stale_round_one(cfg, desk, db, c
     assert "FRESH ROUND TWO" in collected["view"] and "STALE ROUND ONE" not in collected["view"]
     assert collected["answers"][0]["verified"] is True
     assert collected["grill"] == {"used": True, "proxy_session": PROXY_SES, "rounds": 2}
+
+
+# ------------------------------------------------------------------ S4URTW rev 2 failing-first proofs (Tests 4-9)
+
+
+def _extract_m1_item_payloads(m1_text: str) -> list[dict]:
+    out = []
+    for line in m1_text.splitlines():
+        if line.startswith('{"root_message_id":'):
+            out.append(json.loads(line))
+    return out
+
+
+def _seed_relayed_desk_item(
+    desk,
+    *,
+    root_key: str,
+    root_body: str | None,
+    relay_key: str,
+    relay_body: str | None,
+    root_kind: str = "notice",
+    root_sender: str = "ses_asker",
+    seq_base: int = 100,
+) -> tuple[int, int]:
+    """Create a real root message passed to role:inbox and relay it to role:desk via Desk.record_inbox_relay."""
+    root_id = _insert_desk_message(
+        desk.store,
+        key=root_key,
+        kind=root_kind,
+        sender=root_sender,
+        to="role:inbox",
+        passed_to="ses_inbox",
+        passed_seq=seq_base,
+        body=root_body,
+    )
+    rel = desk.record_inbox_relay(
+        "role:desk",
+        [root_id],
+        key=relay_key,
+        body=relay_body,
+        caller="ses_inbox",
+        env={"OPENCODE_SESSION_ID": "ses_inbox"},
+        now=(NOW + seq_base * 1000) / 1000,
+    )
+    src_id = int(rel["relay_message_id"])
+    # Mark the relay message passed to ses_desk (same state produced by MailWorker on role:desk delivery).
+    with desk.store.write("state") as tx:
+        tx.execute(
+            "UPDATE messages SET state = 'passed', passed_to = 'ses_desk', passed_at = ?, passed_seq = ? WHERE id = ?",
+            ((NOW + seq_base * 1000 + 500) / 1000, seq_base + 1, src_id),
+        )
+    return root_id, src_id
+
+
+def _read_body_via_real_oc_room(db_path: str, mid: int, capsys) -> str:
+    import oc_room
+
+    capsys.readouterr()
+    rc = oc_room.main(["mail", f"M-{mid}", "--body", "--db", str(db_path)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    # Line 1 is _format_mail_row(data); everything after the first newline (minus print's trailing \n) is the exact body.
+    assert "\n" in out
+    body = out.partition("\n")[2]
+    assert body.endswith("\n")
+    return body[:-1]
+
+
+def test_first_message_oversized_single_item_bounds_m1_preserves_horizon_and_feed_and_points_to_room(
+    cfg, desk, capsys, monkeypatch
+):
+    """S4URTW §6.3 Test 4: 200 KB UTF-8 root + Inbox relay bounds M1 <= 176 KB, preserves Horizon/feed, retrieves verbatim via oc_room.main, and distinguishes empty/null from Room errors."""
+    import oc_client
+    from engine.room import Room
+
+    # Ensure Horizon file exists so M1 emits an active Horizon path.
+    horizon_path = Path(cfg["nexus_data"]) / "memory" / "horizon.md"
+    horizon_path.parent.mkdir(parents=True, exist_ok=True)
+    horizon_path.write_text("# Horizon\nStay focused.\n", encoding="utf-8")
+
+    # 200,000+ UTF-8 bytes with multibyte chars and JSON-escaped sequences.
+    chunk = 'Addition source: [ap:BIG001] 🧭 Multibyte — item · "quoted" \\ path\n'
+    repeat_n = (200_500 // len(chunk.encode("utf-8"))) + 1
+    big_root_body = (chunk * repeat_n) + "END_SENTINEL_200KB_TAIL"
+    big_root_bytes = len(big_root_body.encode("utf-8"))
+    assert big_root_bytes > 200_000
+
+    relay_body = (
+        "Inbox relay summary · wfsize growth alert — 16.9 MB added; "
+        'see "reports/2026-12-18.json" and check retained dev roots.\n'
+    ) * 7
+    assert 600 < len(relay_body.encode("utf-8")) < 1200
+
+    root_id, src_id = _seed_relayed_desk_item(
+        desk,
+        root_key="wfsize:report:oversized-1",
+        root_body=big_root_body,
+        relay_key="wfsize-oversized-1",
+        relay_body=relay_body,
+        seq_base=200,
+    )
+    desk_page = "## STANDING DESK INSTRUCTIONS\n" + ("Keep every item and human context.\n" * 600)
+    feed_text = "## Dan's recent conversation with the Manager\n" + ("Dan: Do it right — no side channels.\n" * 800)
+
+    # 1. Dry-run check.
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: pytest.fail("dry run must not launch"))
+    rc_dry = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src_id}", "--dry-run", "--json"),
+        cfg,
+        desk=desk,
+        read_desk_page=lambda _h: desk_page,
+        conversation=lambda _c, _p: feed_text,
+    )
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    dry_m1 = dry_out["message"]
+
+    # 2. Live cmd_run check (only native session creator stubbed).
+    live_counter = 0
+
+    def _next_oversized_session(**_kw):
+        nonlocal live_counter
+        live_counter += 1
+        return {"id": f"ses_desk_oversized_{live_counter}"}
+
+    monkeypatch.setattr(oc_client, "oc_create_session", _next_oversized_session)
+    rc_live = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src_id}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: desk_page,
+        conversation=lambda _c, _p: feed_text,
+        catalog=DESK_CATALOG,
+        now=(NOW + 5000) / 1000,
+    )
+    assert rc_live == 0
+    live_out = json.loads(capsys.readouterr().out)
+    live_m1 = desk.store.read("SELECT body FROM messages WHERE id = ?", (live_out["m1_message_id"],))[0]["body"]
+
+    for label, m1 in (("dry-run", dry_m1), ("live", live_m1)):
+        m1_bytes = len(m1.encode("utf-8"))
+        assert m1_bytes <= 176_000, f"{label} M1 was {m1_bytes} B > 176,000"
+        assert m1_bytes <= oc_desk.DESK_M1_MAX_BYTES, f"{label} M1 was {m1_bytes} B > {oc_desk.DESK_M1_MAX_BYTES}"
+        assert desk_page in m1
+        assert f"Horizon: {horizon_path}" in m1
+        assert m1.index(desk_page) < m1.index(f"Horizon: {horizon_path}") < m1.index(f"## M-{root_id}")
+        assert oc_desk.FEED_HEAD in m1 and feed_text in m1
+        assert (
+            f"Root body M-{root_id} is NOT inlined in full ({big_root_bytes:,} UTF-8 bytes / "
+            f"{len(big_root_body):,} chars; preview only). Read the complete original before ruling: "
+            f"oc.sh room mail M-{root_id} --body"
+        ) in m1
+        assert f"Source relay body M-{src_id} is NOT inlined in full" not in m1
+        payloads = _extract_m1_item_payloads(m1)
+        assert len(payloads) == 1
+        item_json = payloads[0]
+        assert item_json["root_message_id"] == root_id
+        assert item_json["source_message_id"] == src_id
+        assert item_json["body"] is None
+        assert item_json["body_complete"] is False
+        assert item_json["body_bytes"] == big_root_bytes
+        assert item_json["body_chars"] == len(big_root_body)
+        assert item_json["body_preview"] and big_root_body.startswith(item_json["body_preview"])
+        preview_bytes = len(item_json["body_preview"].encode("utf-8"))
+        assert preview_bytes <= oc_desk.DESK_ITEM_PREVIEW_BYTES
+        assert item_json["body_omitted_bytes"] == big_root_bytes - preview_bytes
+        assert item_json["retrieve_body"] == f"oc.sh room mail M-{root_id} --body"
+        assert item_json["source_body"] == relay_body
+        assert item_json["source_body_complete"] is True
+        assert item_json["source_body_bytes"] == len(relay_body.encode("utf-8"))
+
+    # Zero sidecar body files created under state_dir / desk/runs/.
+    assert not (Path(cfg["state_dir"]) / "desk" / "runs").exists()
+
+    # Complete verbatim original retrieval through real oc_room.main!
+    assert _read_body_via_real_oc_room(cfg["engine_store_path"], root_id, capsys) == big_root_body
+    assert _read_body_via_real_oc_room(cfg["engine_store_path"], src_id, capsys) == relay_body
+
+    # 3. Successful empty/null root and distinct source bodies vs failed Room read.
+    for empty_val in ("", None):
+        empty_m1 = oc_desk.first_message(
+            "DK-empty",
+            "Desk-empty",
+            "ses_empty",
+            [
+                {
+                    "root_message_id": 901,
+                    "source_message_id": 902,
+                    "prior_released_run_id": None,
+                    "root_message": {"kind": "notice", "sender": "ses_a", "to": "role:inbox", "body": empty_val, "created_at": 1.0},
+                    "source_message": {"kind": "steer", "sender": "ses_inbox", "to": "role:desk", "body": empty_val, "created_at": 2.0},
+                    "program": None,
+                }
+            ],
+            cfg,
+            modes(),
+            desk_page="Short Desk page.",
+            feed="Short feed.",
+        )
+        p = _extract_m1_item_payloads(empty_m1)[0]
+        assert p["body"] == empty_val
+        assert p["body_complete"] is True
+        assert p["body_bytes"] == 0 and p["body_chars"] == 0
+        assert "retrieve_body" not in p and "body_preview" not in p
+        assert p["source_message_id"] == 902
+        assert not any(k.startswith("source_body") or k == "retrieve_source_body" for k in p)
+        assert "NOT inlined in full" not in empty_m1
+
+    # Failed distinct source read in _preview_batch_items / _compose_m1 fails closed via _room_ok.
+    root2, src2 = _seed_relayed_desk_item(
+        desk,
+        root_key="wfsize:report:src-fail-root",
+        root_body="Valid root body",
+        relay_key="wfsize-src-fail-relay",
+        relay_body="",
+        seq_base=220,
+    )
+    # First confirm empty distinct source succeeds cleanly on --dry-run without source_body* keys.
+    rc_empty_src = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src2}", "--dry-run", "--json"),
+        cfg,
+        desk=desk,
+        read_desk_page=lambda _h: "Short Desk page.",
+        conversation=lambda _c, _p: "Short feed.",
+    )
+    assert rc_empty_src == 0
+    p_empty_src = _extract_m1_item_payloads(json.loads(capsys.readouterr().out)["message"])[0]
+    assert p_empty_src["root_message_id"] == root2 and p_empty_src["source_message_id"] == src2
+    assert p_empty_src["body"] == "Valid root body" and p_empty_src["body_complete"] is True
+    assert not any(k.startswith("source_body") or k == "retrieve_source_body" for k in p_empty_src)
+
+    # Now inject Room failure specifically on distinct source lookup during live _compose_m1.
+    orig_room_message = Room.message
+    src2_calls = 0
+
+    def _fail_src2_in_compose(self, message_id, *, tx=None):
+        nonlocal src2_calls
+        if int(str(message_id).removeprefix("M-")) == src2:
+            src2_calls += 1
+            # Pre-Tx1 reads src2 inside tx; _compose_m1 reads src2 without tx.
+            if tx is None:
+                return {"ok": False, "code": "not_found", "message": f"message M-{src2} unavailable"}
+        return orig_room_message(self, message_id, tx=tx)
+
+    monkeypatch.setattr(Room, "message", _fail_src2_in_compose)
+    runs_before = desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0]
+    items_before = desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0]
+    rc_src_fail = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src2}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: "Short Desk page.",
+        conversation=lambda _c, _p: "Short feed.",
+        catalog=DESK_CATALOG,
+        now=(NOW + 9000) / 1000,
+    )
+    assert rc_src_fail == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False and err_payload["error"]["code"] == "not_found"
+    assert desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0] == runs_before
+    assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == items_before
+
+
+def test_first_message_multi_item_mixed_sizes_inlines_small_items_and_never_starves_trailing_items(
+    cfg, desk, capsys, monkeypatch
+):
+    """S4URTW §6.3 Test 5: 4-item mixed batch (195 KB + three 2.5 KB items) inlines all small items verbatim and preserves order, Horizon, and feed."""
+    import oc_client
+
+    horizon_path = Path(cfg["nexus_data"]) / "memory" / "horizon.md"
+    horizon_path.parent.mkdir(parents=True, exist_ok=True)
+    horizon_path.write_text("# Horizon\nMixed batch.\n", encoding="utf-8")
+
+    huge_unit = 'Big notice row · 🧭 — "escaped" \\ line\n'
+    body1 = huge_unit * ((195_000 // len(huge_unit.encode("utf-8"))) + 1)
+    small_bodies = [
+        f'Small item #{idx} — asks for ruling · "quote {idx}" \\ path\n' + ("Detail — é · " * 145)
+        for idx in (2, 3, 4)
+    ]
+    for sb in small_bodies:
+        assert 2_400 <= len(sb.encode("utf-8")) <= 2_700
+
+    ids = [
+        _insert_desk_message(desk.store, key="mixed:1", kind="notice", body=body1, passed_seq=301),
+        _insert_desk_message(desk.store, key="mixed:2", kind="ask", body=small_bodies[0], passed_seq=302),
+        _insert_desk_message(desk.store, key="mixed:3", kind="steer", body=small_bodies[1], passed_seq=303),
+        _insert_desk_message(desk.store, key="mixed:4", kind="ask", body=small_bodies[2], passed_seq=304),
+    ]
+    desk_page = "## DESK PAGE\n" + ("Standing rule — read completely.\n" * 750)  # ~25 KB
+    feed_text = "## Dan's recent conversation\n" + ("Dan: Keep small items verbatim — never starve.\n" * 1150)  # ~55 KB
+
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_mixed"})
+    rc = oc_desk.cmd_run(
+        args("run", "--from-messages", ",".join(f"M-{i}" for i in ids), "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: desk_page,
+        conversation=lambda _c, _p: feed_text,
+        catalog=DESK_CATALOG,
+        now=(NOW + 12_000) / 1000,
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    m1 = desk.store.read("SELECT body FROM messages WHERE id = ?", (out["m1_message_id"],))[0]["body"]
+
+    m1_bytes = len(m1.encode("utf-8"))
+    assert m1_bytes <= 176_000, f"mixed-batch M1 was {m1_bytes} B > 176,000"
+    assert m1_bytes <= oc_desk.DESK_M1_MAX_BYTES
+    assert f"Horizon: {horizon_path}" in m1
+    assert m1.index(f"Horizon: {horizon_path}") < m1.index(f"## M-{ids[0]}")
+    assert oc_desk.FEED_HEAD in m1 and feed_text in m1
+
+    payloads = _extract_m1_item_payloads(m1)
+    assert [p["root_message_id"] for p in payloads] == ids
+    assert [p["source_message_id"] for p in payloads] == ids
+
+    # ONLY Item 1 is omitted; Items 2, 3, and 4 are inlined 100% verbatim!
+    assert payloads[0]["body"] is None
+    assert payloads[0]["body_complete"] is False
+    assert payloads[0]["retrieve_body"] == f"oc.sh room mail M-{ids[0]} --body"
+    for idx, expected_body in enumerate(small_bodies, start=1):
+        assert payloads[idx]["body_complete"] is True
+        assert payloads[idx]["body"] == expected_body
+        assert "retrieve_body" not in payloads[idx]
+
+
+def test_first_message_tight_multi_program_feed_rebudgets_cleanly_without_silent_crop(
+    cfg, desk, capsys, monkeypatch
+):
+    """S4URTW §6.3 Test 6: unshrinkable injected feed emits canonical separate-command pointer; shared _select_desk_feed re-selects through real manager_turns across --dry-run and live."""
+    import oc_client
+    from memory import manager_turns
+
+    desk_page = "## DESK PAGE\n" + ("Standing rule — exact UTF-8 budget.\n" * 700)  # ~25 KB
+    big_feed = "HUGE_FEED_SENTINEL_LINE — Dan's context.\n" * 4000  # >165 KB
+    assert len(big_feed.encode("utf-8")) > 165_000
+    items = [
+        {
+            "root_message_id": 501,
+            "source_message_id": 501,
+            "prior_released_run_id": None,
+            "root_message": {"kind": "ask", "sender": "program:[ap:PROG1]", "to": "role:desk", "body": "Question one. " * 200, "created_at": 1.0},
+            "program": "[ap:PROG1]",
+        },
+        {
+            "root_message_id": 502,
+            "source_message_id": 502,
+            "prior_released_run_id": None,
+            "root_message": {"kind": "ask", "sender": "program:[ap:PROG1]", "to": "role:desk", "body": "Question two. " * 200, "created_at": 2.0},
+            "program": "[ap:PROG1]",
+        },
+    ]
+
+    # Part A: direct first_message with unshrinkable 165 KB injected feed omits feed explicitly (no silent slice!).
+    m1_direct = oc_desk.first_message(
+        "DK-feed-1",
+        "Desk-feed",
+        "ses_feed",
+        items,
+        cfg,
+        modes(),
+        desk_page=desk_page,
+        feed=big_feed,
+    )
+    m1_direct_bytes = len(m1_direct.encode("utf-8"))
+    assert m1_direct_bytes <= 176_000, f"tight-feed M1 was {m1_direct_bytes} B > 176,000"
+    assert m1_direct_bytes <= oc_desk.DESK_M1_MAX_BYTES
+    assert oc_desk.FEED_HEAD in m1_direct
+    assert f"Manager conversation feed omitted from M1 ({len(big_feed.encode('utf-8')):,} UTF-8 bytes exceeded remaining M1 budget)." in m1_direct
+    assert "Read directly: oc.sh desk conversation --chars 60000 --sessions 2" in m1_direct
+    assert '; for program-specific turns: oc.sh desk conversation --program "[ap:PROG1]"' in m1_direct
+    assert "--sessions 2 --program" not in m1_direct
+    assert "HUGE_FEED_SENTINEL_LINE" not in m1_direct
+    payloads_direct = _extract_m1_item_payloads(m1_direct)
+    assert all(p["body_complete"] is True for p in payloads_direct)
+
+    # Part B: real cmd_run (--dry-run AND live with conversation=None) exercises shared _select_desk_feed over real manager_turns.desk_feed.
+    # Build synthetic multi-program conversation entries including multibyte prose and a >4,000-char turn clipped by manager_turns.block.
+    conv = manager_turns.Conversation(
+        key="claude:cc-mgr-tight",
+        id="cc-mgr-tight",
+        name="Manager-Session-450",
+        last_at=NOW,
+        copy="live",
+        engine="claude",
+    )
+    entries = []
+    # 20 recent turns (~3,000 chars each, including multibyte — / · / 🧭) + 1 long >4,500-char turn + 4 program-specific turns!
+    for seq in range(1, 21):
+        who = "dan" if seq % 2 == 1 else "manager"
+        text = f"Turn {seq} about [ap:PROGAA] [ap:31RYU5] — multibyte · 🧭 prose. " * 60
+        entries.append(manager_turns.Entry(conv.name, conv.id, seq, NOW - (30 - seq) * 60_000, who, text))
+    # One turn >4,000 chars so manager_turns.block clips it via per_turn=4000 (honest existing contract).
+    entries.append(
+        manager_turns.Entry(conv.name, conv.id, 21, NOW - 10_000, "dan", ("Long dictated turn — " * 260))
+    )
+    # Program-mention turns earlier in session for 4 distinct programs.
+    prog_handles = ["[ap:PROGAA]", "[ap:31RYU5]", "[ap:PROGCC]", "[ap:PROGDD]"]
+    for p_idx, ph in enumerate(prog_handles):
+        for k in range(3):
+            seq_num = 100 + p_idx * 10 + k
+            entries.insert(
+                0,
+                manager_turns.Entry(
+                    conv.name,
+                    conv.id,
+                    seq_num,
+                    NOW - (200 - seq_num) * 60_000,
+                    "dan",
+                    f"Earlier discussion of {ph} — decision context · " * 80,
+                ),
+            )
+
+    monkeypatch.setattr(
+        manager_turns,
+        "conversations",
+        lambda **_kw: ([conv], {"live": "on", "sources": ["live"]}),
+    )
+    monkeypatch.setattr(manager_turns.Reader, "__call__", lambda self, _conv: list(entries))
+
+    # Spy on manager_turns.desk_feed to verify shared _select_desk_feed re-budgeting runs on BOTH --dry-run and live.
+    real_desk_feed = manager_turns.desk_feed
+    desk_feed_calls: list[dict] = []
+
+    def _spy_desk_feed(progs=(), **kw):
+        desk_feed_calls.append({"programs": list(progs), "kwargs": dict(kw)})
+        return real_desk_feed(progs, **kw)
+
+    monkeypatch.setattr(manager_turns, "desk_feed", _spy_desk_feed)
+
+    # Create 4 items for the 4 programs, plus a large 90 KB desk_page so default ~108 KB feed triggers _select_desk_feed re-selection!
+    tight_page = "## DESK PAGE\n" + ("Standing Desk instruction — keep human context.\n" * 1850)  # ~90 KB
+    tight_ids = [
+        _insert_desk_message(
+            desk.store,
+            key=f"tight-feed:{idx}",
+            kind="ask",
+            sender=f"program:{ph}",
+            body=f"Item {idx} for {ph}: " + ("Please rule on this. " * 250),  # ~5.3 KB each -> 21 KB total
+            passed_seq=400 + idx,
+        )
+        for idx, ph in enumerate(prog_handles, start=1)
+    ]
+
+    # Dry-run with conversation=None (uses real _select_desk_feed -> manager_turns.desk_feed).
+    desk_feed_calls.clear()
+    rc_dry = oc_desk.cmd_run(
+        args("run", "--from-messages", ",".join(f"M-{i}" for i in tight_ids), "--dry-run", "--json"),
+        cfg,
+        desk=desk,
+        read_desk_page=lambda _h: tight_page,
+        conversation=None,
+    )
+    assert rc_dry == 0
+    dry_m1 = json.loads(capsys.readouterr().out)["message"]
+    dry_calls = list(desk_feed_calls)
+
+    # Live with conversation=None (uses the exact same _select_desk_feed).
+    desk_feed_calls.clear()
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_tight_feed"})
+    rc_live = oc_desk.cmd_run(
+        args("run", "--from-messages", ",".join(f"M-{i}" for i in tight_ids), "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: tight_page,
+        conversation=None,
+        catalog=DESK_CATALOG,
+        now=(NOW + 18_000) / 1000,
+    )
+    assert rc_live == 0
+    live_out = json.loads(capsys.readouterr().out)
+    live_m1 = desk.store.read("SELECT body FROM messages WHERE id = ?", (live_out["m1_message_id"],))[0]["body"]
+    live_calls = list(desk_feed_calls)
+
+    # Both --dry-run and live made the default call followed by the shrunk re-selection call!
+    assert len(dry_calls) == 2 and "recent_chars" in dry_calls[1]["kwargs"]
+    assert len(live_calls) == 2 and "recent_chars" in live_calls[1]["kwargs"]
+    assert dry_calls[1]["programs"] == live_calls[1]["programs"] == prog_handles
+    for label, m1 in (("dry-run", dry_m1), ("live", live_m1)):
+        m1_bytes = len(m1.encode("utf-8"))
+        assert m1_bytes <= 176_000, f"{label} tight-feed M1 was {m1_bytes} B > 176,000"
+        assert m1_bytes <= oc_desk.DESK_M1_MAX_BYTES, label
+        assert "earlier turns not shown" in m1
+        assert "characters not shown" in m1  # proves untouched manager_turns.block per_turn=4000 clipping ran honestly
+        payloads = _extract_m1_item_payloads(m1)
+        assert [p["root_message_id"] for p in payloads] == tight_ids
+        assert all(p["body_complete"] is True for p in payloads)
+
+    # Equal-input parity check: calling _select_desk_feed twice with identical inputs returns byte-identical feed.
+    eq_mid = _insert_desk_message(desk.store, key="tight-feed:eq", kind="ask", sender="program:[ap:PROGAA]", body="Short ask.", passed_seq=450)
+    eq_items = oc_desk._preview_batch_items(oc_desk.Room.over(desk.store), desk.store, [eq_mid])
+    f1 = oc_desk._select_desk_feed("DK-eq", "Desk-eq", "ses_eq", eq_items, cfg, modes(), ["[ap:PROGAA]"], desk_page=tight_page)
+    f2 = oc_desk._select_desk_feed("DK-eq", "Desk-eq", "ses_eq", eq_items, cfg, modes(), ["[ap:PROGAA]"], desk_page=tight_page)
+    assert f1 == f2
+
+
+def test_cmd_run_compose_m1_fails_closed_on_room_message_error_and_mandatory_frame_overflow(
+    cfg, desk, capsys, monkeypatch
+):
+    """S4URTW §6.3 Test 7: _compose_m1 fails closed on Room.message error (root & distinct source) and on mandatory-frame overflow; Tx 2 never commits so batch stays unclaimed and retryable."""
+    import oc_client
+    from engine.room import Room
+
+    root_id, src_id = _seed_relayed_desk_item(
+        desk,
+        root_key="fail-closed:root",
+        root_body="Important ask body.",
+        relay_key="fail-closed-relay",
+        relay_body="Inbox relay note.",
+        seq_base=500,
+    )
+    sess_counter = 0
+
+    def _fake_create(**_kw):
+        nonlocal sess_counter
+        sess_counter += 1
+        return {"id": f"ses_desk_fc_{sess_counter}"}
+
+    monkeypatch.setattr(oc_client, "oc_create_session", _fake_create)
+    orig_room_message = Room.message
+
+    # (a1) Room.message(root_id) fails during _compose_m1 (outside tx): MUST refuse, zero desk_runs/desk_run_items/M1!
+    def _fail_root_in_compose(self, message_id, *, tx=None):
+        if int(str(message_id).removeprefix("M-")) == root_id and tx is None:
+            return {"ok": False, "code": "not_found", "message": f"root M-{root_id} missing"}
+        return orig_room_message(self, message_id, tx=tx)
+
+    monkeypatch.setattr(Room, "message", _fail_root_in_compose)
+    rc_root_err = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src_id}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: "Short Desk page.",
+        conversation=lambda _c, _p: "Short feed.",
+        catalog=DESK_CATALOG,
+        now=(NOW + 20_000) / 1000,
+    )
+    assert rc_root_err == 1
+    out_root = json.loads(capsys.readouterr().out)
+    assert out_root["ok"] is False and out_root["error"]["code"] == "not_found"
+    assert desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0] == 0
+    assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == 0
+    assert desk.store.read("SELECT COUNT(*) FROM messages WHERE key LIKE 'desk-run:%'")[0][0] == 0
+
+    # (a2) Room.message(src_id) fails during _compose_m1 (outside tx): MUST refuse, zero Tx 2 rows!
+    def _fail_src_in_compose(self, message_id, *, tx=None):
+        if int(str(message_id).removeprefix("M-")) == src_id and tx is None:
+            return {"ok": False, "code": "unknown_coverage", "message": f"source M-{src_id} unreadable"}
+        return orig_room_message(self, message_id, tx=tx)
+
+    monkeypatch.setattr(Room, "message", _fail_src_in_compose)
+    rc_src_err = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src_id}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: "Short Desk page.",
+        conversation=lambda _c, _p: "Short feed.",
+        catalog=DESK_CATALOG,
+        now=(NOW + 21_000) / 1000,
+    )
+    assert rc_src_err == 1
+    out_src = json.loads(capsys.readouterr().out)
+    assert out_src["ok"] is False and out_src["error"]["code"] == "unknown_coverage"
+    assert desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0] == 0
+    assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == 0
+    assert desk.store.read("SELECT COUNT(*) FROM messages WHERE key LIKE 'desk-run:%'")[0][0] == 0
+
+    # Restore Room.message.
+    monkeypatch.setattr(Room, "message", orig_room_message)
+
+    # (b) Mandatory frame overflow (desk_page > DESK_M1_MAX_BYTES): fails closed with m1_budget_exceeded, zero Tx 2 rows, never truncates desk_page!
+    giant_page = "P" * (oc_desk.DESK_M1_MAX_BYTES + 4_000)
+    rc_overflow = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src_id}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: giant_page,
+        conversation=lambda _c, _p: "Short feed.",
+        catalog=DESK_CATALOG,
+        now=(NOW + 22_000) / 1000,
+    )
+    assert rc_overflow == 1
+    out_ov = json.loads(capsys.readouterr().out)
+    assert out_ov["ok"] is False and out_ov["error"]["code"] == "m1_budget_exceeded"
+    assert desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0] == 0
+    assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == 0
+    assert desk.store.read("SELECT COUNT(*) FROM messages WHERE key LIKE 'desk-run:%'")[0][0] == 0
+
+    # Because Tx 2 never committed on any refusal above, the exact same batch remains unclaimed and immediately retryable!
+    rc_retry = oc_desk.cmd_run(
+        args("run", "--from-messages", f"M-{src_id}", "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: "Normal Desk page.",
+        conversation=lambda _c, _p: "Short feed.",
+        catalog=DESK_CATALOG,
+        now=(NOW + 23_000) / 1000,
+    )
+    assert rc_retry == 0
+    retry_out = json.loads(capsys.readouterr().out)
+    assert retry_out["status"] == "started"
+    assert desk.store.read("SELECT COUNT(*) FROM desk_runs")[0][0] == 1
+    assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == 1
+
+
+def test_desk_md_documents_room_retrieval_and_omits_stale_conversation_md():
+    """S4URTW §6.3 Test 8: agents/memory/desk.md documents oc.sh room mail & body_complete and deletes stale conversation.md claim."""
+    text = (oc_desk.REPO / "agents/memory/desk.md").read_text(encoding="utf-8")
+    assert "oc.sh room mail" in text
+    assert "body_complete" in text
+    assert "conversation.md" not in text
+
+
+def test_first_message_near_full_relayed_multi_item_batch_reserves_source_metadata_without_spurious_refusal(
+    cfg, desk, capsys, monkeypatch
+):
+    """S4URTW §6.3 Test 9 (Tower blocking obligation): 5-root + 5-distinct-source near-full escaped/multibyte batch succeeds <= 176 KB without spurious m1_budget_exceeded and retrieves all 10 originals via real oc_room.main."""
+    import oc_client
+
+    horizon_path = Path(cfg["nexus_data"]) / "memory" / "horizon.md"
+    horizon_path.parent.mkdir(parents=True, exist_ok=True)
+    horizon_path.write_text("# Horizon\nTower proof.\n", encoding="utf-8")
+
+    desk_page = "## THE DESK PAGE\n" + ("Standing Desk rule — keep all 5 relayed items · no side channels.\n" * 370)  # ~25 KB
+    feed_text = "## Dan's recent conversation with the Manager\n" + (
+        "Dan: Check all five relayed items — preserve Horizon & Room retrieval · 🧭\n" * 640
+    )  # ~50 KB
+
+    # Five distinct non-empty source relay bodies (multibyte UTF-8 + JSON-escaped quotes/backslashes/newlines):
+    # src 1..4 are <= 1,500 B raw (eligible for Step 4b full inline); src 5 is > 3,000 B raw (stays omitted + preview!).
+    src_bodies = [
+        'Relay #1 · 🧭 — tiny summary "ok" \\ done\n' + ("Note 1 — é · " * 35),
+        'Relay #2 · 🧭 — summary "check" \\ path\n' + ("Note 2 — é · " * 45),
+        'Relay #3 · 🧭 — summary "audit" \\ log\n' + ("Note 3 — é · " * 55),
+        'Relay #4 · 🧭 — summary "merge" \\ ref\n' + ("Note 4 — é · " * 65),
+        'Relay #5 · 🧭 — long revision memo "strict" \\ detail\n' + ("Long relay memo — é · \"quoted\" \\ line\n" * 80),
+    ]
+    for s_body in src_bodies[:4]:
+        assert 500 < len(s_body.encode("utf-8")) <= 1_500
+    assert len(src_bodies[4].encode("utf-8")) > 3_000
+
+    # Four smaller root bodies (with multibyte UTF-8 and JSON escaping); 5th root body calibrated empirically below
+    # so that ALL 5 roots WITHOUT source omission metadata land ~100-250 B below DESK_M1_MAX_BYTES (176,000 B)!
+    root_bodies_1_to_4 = [
+        'Approve merge · rev 2 — "ok" \\ yes?',
+        ('Root #2 · 🧭 — "escaped" \\ detail\n' + ("Body two — é · " * 350)),
+        ('Root #3 · 🧭 — "escaped" \\ detail\n' + ("Body three — é · " * 800)),
+        ('Root #4 · 🧭 — "escaped" \\ detail\n' + ("Body four — é · " * 1400)),
+    ]
+
+    # Measure ACTUAL serialized size of the 5-item prompt WITHOUT source metadata to calibrate root #5 empirically
+    # (never trusting illustrative arithmetic!).
+    probe_root5_prefix = 'Root #5 · 🧭 — large relayed report "quoted" \\ path\n'
+    probe_unit = 'Row — é · "val" \\ end\n'
+    # Build provisional 5-item list (no source_message attached) to measure exact overhead before root #5 payload.
+    probe_items = [
+        {
+            "root_message_id": 600 + i,
+            "source_message_id": 700 + i,
+            "prior_released_run_id": None,
+            "root_message": {
+                "kind": "notice" if i == 5 else "ask",
+                "sender": "ses_asker",
+                "to": "role:inbox",
+                "body": root_bodies_1_to_4[i - 1] if i <= 4 else probe_root5_prefix,
+                "created_at": float(NOW / 1000),
+            },
+            "program": None,
+        }
+        for i in range(1, 6)
+    ]
+    base_without_sources = oc_desk.first_message(
+        "DK-dry-run",
+        "Desk-dry-run",
+        "dry-run-session",
+        probe_items,
+        cfg,
+        modes(),
+        desk_page=desk_page,
+        feed=feed_text,
+    )
+    base_without_sources_bytes = len(base_without_sources.encode("utf-8"))
+    # Each probe_unit serializes in JSON with escaped \" (2 B), \\ (2 B), \n (2 B): measure exact serialized unit delta!
+    cap = 176_000
+    probe_unit_json_bytes = len(json.dumps(probe_unit, ensure_ascii=False).encode("utf-8")) - 2
+    target_root_only_bytes = cap - 150  # ~175,850 B (< 176,000, leaving ~150 B << ~1,800 B source skeletons!)
+    need_units = max(1, (target_root_only_bytes - base_without_sources_bytes) // probe_unit_json_bytes)
+    root5_body = probe_root5_prefix + (probe_unit * need_units)
+    probe_items[4]["root_message"]["body"] = root5_body
+    measured_root_only_bytes = len(
+        oc_desk.first_message(
+            "DK-dry-run",
+            "Desk-dry-run",
+            "dry-run-session",
+            probe_items,
+            cfg,
+            modes(),
+            desk_page=desk_page,
+            feed=feed_text,
+        ).encode("utf-8")
+    )
+    # Confirm empirically that all 5 root bodies WITHOUT distinct source metadata fit right below 176,000 B (0 omitted roots!).
+    assert cap - 400 <= measured_root_only_bytes <= cap - 50, (
+        f"calibrated root-only bytes {measured_root_only_bytes} not in near-full window"
+    )
+
+    all_root_bodies = [*root_bodies_1_to_4, root5_body]
+    pairs: list[tuple[int, int]] = []
+    for idx in range(5):
+        r_id, s_id = _seed_relayed_desk_item(
+            desk,
+            root_key=f"tower-q1:root:{idx + 1}",
+            root_body=all_root_bodies[idx],
+            relay_key=f"tower-q1-relay-{idx + 1}",
+            relay_body=src_bodies[idx],
+            root_kind="notice" if idx == 4 else "ask",
+            seq_base=600 + idx * 10,
+        )
+        pairs.append((r_id, s_id))
+
+    from_tokens = ",".join(f"M-{s_id}" for _, s_id in pairs)
+
+    # 1. Dry-run on real Store/Room/Desk/first_message.
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: pytest.fail("dry run must not launch"))
+    rc_dry = oc_desk.cmd_run(
+        args("run", "--from-messages", from_tokens, "--dry-run", "--json"),
+        cfg,
+        desk=desk,
+        read_desk_page=lambda _h: desk_page,
+        conversation=lambda _c, _p: feed_text,
+    )
+    assert rc_dry == 0
+    dry_m1 = json.loads(capsys.readouterr().out)["message"]
+
+    # 2. Live cmd_run on real Store/Room/Mail/Desk (only native session creator stubbed).
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_tower_q1"})
+    rc_live = oc_desk.cmd_run(
+        args("run", "--from-messages", from_tokens, "--json"),
+        cfg,
+        desk=desk,
+        caller="ses_desk",
+        env=DESK_ENV,
+        read_desk_page=lambda _h: desk_page,
+        conversation=lambda _c, _p: feed_text,
+        catalog=DESK_CATALOG,
+        now=(NOW + 30_000) / 1000,
+    )
+    assert rc_live == 0
+    live_out = json.loads(capsys.readouterr().out)
+    live_m1 = desk.store.read("SELECT body FROM messages WHERE id = ?", (live_out["m1_message_id"],))[0]["body"]
+
+    for label, m1 in (("dry-run", dry_m1), ("live", live_m1)):
+        actual_bytes = len(m1.encode("utf-8"))
+        assert actual_bytes <= 176_000, f"{label} exceeded cap: {actual_bytes}"
+        assert desk_page in m1
+        assert f"Horizon: {horizon_path}" in m1
+        assert m1.index(f"Horizon: {horizon_path}") < m1.index(f"## M-{pairs[0][0]}")
+        assert oc_desk.FEED_HEAD in m1 and feed_text in m1
+        assert actual_bytes <= oc_desk.DESK_M1_MAX_BYTES, f"{label} exceeded DESK_M1_MAX_BYTES: {actual_bytes}"
+
+        payloads = _extract_m1_item_payloads(m1)
+        assert [(p["root_message_id"], p["source_message_id"]) for p in payloads] == pairs
+
+        # Roots 1..4 inline verbatim; Root 5 cleanly omitted with warning + preview + Room retrieval pointer!
+        for idx in range(4):
+            assert payloads[idx]["body_complete"] is True
+            assert payloads[idx]["body"] == all_root_bodies[idx]
+            assert payloads[idx]["source_body_complete"] is True
+            assert payloads[idx]["source_body"] == src_bodies[idx]
+
+        p5 = payloads[4]
+        r5, s5 = pairs[4]
+        assert p5["body"] is None
+        assert p5["body_complete"] is False
+        assert p5["body_bytes"] == len(root5_body.encode("utf-8"))
+        assert p5["body_chars"] == len(root5_body)
+        assert p5["body_preview"] and root5_body.startswith(p5["body_preview"])
+        assert len(p5["body_preview"].encode("utf-8")) <= oc_desk.DESK_ITEM_PREVIEW_BYTES
+        assert p5["body_omitted_bytes"] == p5["body_bytes"] - len(p5["body_preview"].encode("utf-8"))
+        assert p5["retrieve_body"] == f"oc.sh room mail M-{r5} --body"
+        assert f"Root body M-{r5} is NOT inlined in full" in m1
+
+        assert p5["source_body"] is None
+        assert p5["source_body_complete"] is False
+        assert p5["source_body_bytes"] == len(src_bodies[4].encode("utf-8"))
+        assert p5["source_body_preview"] and src_bodies[4].startswith(p5["source_body_preview"])
+        assert len(p5["source_body_preview"].encode("utf-8")) <= oc_desk.DESK_SOURCE_PREVIEW_BYTES
+        assert p5["source_body_omitted_bytes"] == p5["source_body_bytes"] - len(p5["source_body_preview"].encode("utf-8"))
+        assert p5["retrieve_source_body"] == f"oc.sh room mail M-{s5} --body"
+        assert f"Source relay body M-{s5} is NOT inlined in full" in m1
+
+    # 3. Complete original retrieval of ALL 5 roots AND ALL 5 distinct sources through real oc_room.main!
+    for idx, (r_id, s_id) in enumerate(pairs):
+        assert _read_body_via_real_oc_room(cfg["engine_store_path"], r_id, capsys) == all_root_bodies[idx]
+        assert _read_body_via_real_oc_room(cfg["engine_store_path"], s_id, capsys) == src_bodies[idx]

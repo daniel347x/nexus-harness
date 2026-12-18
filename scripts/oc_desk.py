@@ -39,6 +39,10 @@ from engine.store import StaleBuildError, StoreError
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
 PROXY_AGENT_DOC = "agents/memory/proxy.md"
+DESK_M1_MAX_BYTES = 176_000
+DESK_ITEM_PREVIEW_BYTES = 2_000
+DESK_SOURCE_PREVIEW_BYTES = 1_500
+DESK_MIN_ITEMS_RESERVE_BYTES = 24_000
 
 FEED_HEAD = (
     "# Context for your judgment\n"
@@ -258,25 +262,206 @@ def desk_page_text(
     return body
 
 
-# @beacon[
-#   id=opc-memory@desk_first_message,
-#   slice_labels=opc-memory,opc-desk-delivery,
-#   kind=ast,
-#   comment=Composes every Desk v4 run's M1 message carrying verbatim workflowy.desk_page standing instructions, the published Desk doctrine path (REPO/agents/memory/desk.md) after Desk page:, explicit v4 CLI commands (rule --deliver, ask-proxy, finish), each claimed root/source message pair with prior_released_run_id retry notes and program bar/Grill Me mode, horizon pointer, and conversation feed.,
-# ]
-def first_message(
+def _utf8_head_preview(text: str, max_bytes: int) -> str:
+    """Return the longest valid UTF-8 prefix of text within max_bytes (zero fake prose appended)."""
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _fit_serialized_preview(
+    render_with_preview: Callable[[str], str],
+    text: str,
+    max_raw_bytes: int,
+    budget_left: int,
+) -> tuple[str, str, int]:
+    """Select the longest UTF-8-safe prefix whose actual serialized UTF-8 item-block delta fits budget_left."""
+    base_block = render_with_preview("")
+    base_bytes = len(base_block.encode("utf-8"))
+    if budget_left <= 0 or max_raw_bytes <= 0 or not text:
+        return "", base_block, 0
+    raw_len = len(text.encode("utf-8"))
+    hi = min(raw_len, max_raw_bytes, budget_left)
+    lo = 0
+    best: tuple[str, str, int] = ("", base_block, 0)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        preview = _utf8_head_preview(text, mid)
+        cand_block = render_with_preview(preview)
+        delta = len(cand_block.encode("utf-8")) - base_bytes
+        if delta <= budget_left:
+            best = (preview, cand_block, delta)
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _omitted_feed_line(feed_bytes: int, items: Sequence[Mapping[str, Any]]) -> str:
+    """Canonical non-silent feed retrieval pointer (separate --program alternative matching cmd_conversation)."""
+    line = (
+        f"Manager conversation feed omitted from M1 ({feed_bytes:,} UTF-8 bytes exceeded remaining M1 budget). "
+        "Read directly: oc.sh desk conversation --chars 60000 --sessions 2"
+    )
+    batch_programs: list[str] = []
+    for item in items:
+        prog = item.get("program")
+        if isinstance(prog, str) and prog.strip() and prog not in batch_programs:
+            batch_programs.append(prog)
+    if batch_programs:
+        flags = " ".join(f'--program "{prog}"' for prog in batch_programs)
+        line += f"; for program-specific turns: oc.sh desk conversation {flags}"
+    return line
+
+
+def _prepare_item_spec(item: Mapping[str, Any], modes: Mapping[str, Any]) -> dict[str, Any]:
+    root_id = item["root_message_id"]
+    src_id = item["source_message_id"]
+    prior_rel = item.get("prior_released_run_id")
+    root_msg = item.get("root_message") or {}
+    prog = item.get("program")
+    mode = records.mode_for(modes, prog)
+
+    raw_root_body = root_msg.get("body")
+    has_nonempty_root = isinstance(raw_root_body, str) and raw_root_body != ""
+    root_body_bytes = len(raw_root_body.encode("utf-8")) if isinstance(raw_root_body, str) else 0
+    root_body_chars = len(raw_root_body) if isinstance(raw_root_body, str) else 0
+
+    src_msg = item.get("source_message")
+    has_nonempty_source = (
+        src_id != root_id
+        and isinstance(src_msg, Mapping)
+        and isinstance(src_msg.get("body"), str)
+        and src_msg["body"] != ""
+    )
+    raw_src_body = src_msg["body"] if has_nonempty_source else None
+    src_body_bytes = len(raw_src_body.encode("utf-8")) if has_nonempty_source and isinstance(raw_src_body, str) else 0
+
+    return {
+        "root_id": root_id,
+        "src_id": src_id,
+        "prior_rel": prior_rel,
+        "root_msg": root_msg,
+        "prog": prog,
+        "mode": mode,
+        "raw_root_body": raw_root_body,
+        "has_nonempty_root": has_nonempty_root,
+        "root_body_bytes": root_body_bytes,
+        "root_body_chars": root_body_chars,
+        "raw_src_body": raw_src_body,
+        "has_nonempty_source": has_nonempty_source,
+        "src_body_bytes": src_body_bytes,
+    }
+
+
+def _render_desk_item(
+    spec: Mapping[str, Any],
+    *,
+    root_inline: bool,
+    root_preview: str,
+    src_inline: bool,
+    src_preview: str,
+) -> str:
+    root_id = spec["root_id"]
+    src_id = spec["src_id"]
+    prior_rel = spec["prior_rel"]
+    root_msg = spec["root_msg"]
+    prog = spec["prog"]
+    mode = spec["mode"]
+    has_nonempty_root = spec["has_nonempty_root"]
+    root_body_bytes = spec["root_body_bytes"]
+    root_body_chars = spec["root_body_chars"]
+    has_nonempty_source = spec["has_nonempty_source"]
+    src_body_bytes = spec["src_body_bytes"]
+
+    lines = [
+        f"## M-{root_id} · source M-{src_id} · {root_msg.get('kind') or 'unknown'} · sender {root_msg.get('sender') or 'not known'}"
+    ]
+    if prior_rel:
+        lines.append(
+            f"Prior released run: {prior_rel} — this item was released from an earlier uncompleted run; "
+            "consult Room.session before repeating any close-before-ruling act."
+        )
+    lines.append(f"Program: {prog or 'none'}")
+    lines.append(f"Bar: {','.join(map(str, mode['bar']))} · Grill Me: {mode['grill']}")
+    lines.append("Pass this bar explicitly as --bar in every decision search.")
+
+    if has_nonempty_root and not root_inline:
+        lines.append(
+            f"Root body M-{root_id} is NOT inlined in full ({root_body_bytes:,} UTF-8 bytes / "
+            f"{root_body_chars:,} chars; preview only). Read the complete original before ruling: "
+            f"oc.sh room mail M-{root_id} --body"
+        )
+    if has_nonempty_source and not src_inline:
+        lines.append(
+            f"Source relay body M-{src_id} is NOT inlined in full ({src_body_bytes:,} UTF-8 bytes; "
+            f"preview only). Read the complete original before ruling: "
+            f"oc.sh room mail M-{src_id} --body"
+        )
+
+    payload: dict[str, Any] = {
+        "root_message_id": root_id,
+        "source_message_id": src_id,
+        "prior_released_run_id": prior_rel,
+        "kind": root_msg.get("kind"),
+        "sender": root_msg.get("sender"),
+        "to": root_msg.get("to"),
+    }
+    if not has_nonempty_root or root_inline:
+        payload["body"] = spec["raw_root_body"]
+        payload["body_complete"] = True
+        payload["body_bytes"] = root_body_bytes
+        payload["body_chars"] = root_body_chars
+    else:
+        preview_bytes = len(root_preview.encode("utf-8"))
+        payload["body"] = None
+        payload["body_complete"] = False
+        payload["body_bytes"] = root_body_bytes
+        payload["body_chars"] = root_body_chars
+        payload["body_preview"] = root_preview
+        payload["body_omitted_bytes"] = root_body_bytes - preview_bytes
+        payload["retrieve_body"] = f"oc.sh room mail M-{root_id} --body"
+
+    if has_nonempty_source:
+        if src_inline:
+            payload["source_body"] = spec["raw_src_body"]
+            payload["source_body_complete"] = True
+            payload["source_body_bytes"] = src_body_bytes
+        else:
+            src_preview_bytes = len(src_preview.encode("utf-8"))
+            payload["source_body"] = None
+            payload["source_body_complete"] = False
+            payload["source_body_bytes"] = src_body_bytes
+            payload["source_body_preview"] = src_preview
+            payload["source_body_omitted_bytes"] = src_body_bytes - src_preview_bytes
+            payload["retrieve_source_body"] = f"oc.sh room mail M-{src_id} --body"
+
+    payload["created_at"] = root_msg.get("created_at")
+    lines.append(json.dumps(payload, ensure_ascii=False))
+    return "\n".join(lines)
+
+
+def _m1_prefix_lines(
     run_id: str,
     desk_label: str,
     desk_session: str,
     items: Sequence[Mapping[str, Any]],
     cfg: Mapping[str, Any],
-    modes: Mapping[str, Any],
     *,
     desk_page: str,
-    feed: str | None = None,
     path: Path | None = None,
-) -> str:
+) -> list[str]:
     page_handle = (cfg.get("workflowy") or {}).get("desk_page")
+    nexus_data = cfg.get("nexus_data")
+    horizon = Path(nexus_data) / "memory/horizon.md" if nexus_data else None
+    horizon_line = (
+        f"Horizon: {horizon}"
+        if (horizon is not None and horizon.exists())
+        else "Horizon is not present yet; omit it."
+    )
     lines = [
         f"You are the Desk (session {desk_session}), working one batch.",
         f"Run: {run_id} · label: {desk_label}" + (f" · folder: {path}" if path is not None else ""),
@@ -296,44 +481,263 @@ def first_message(
         "",
         "## End of the Desk page",
         "",
+        horizon_line,
     ]
-    for item in items:
-        root_id = item["root_message_id"]
-        src_id = item["source_message_id"]
-        prior_rel = item.get("prior_released_run_id")
-        root_msg = item.get("root_message") or {}
-        prog = item.get("program")
-        mode = records.mode_for(modes, prog)
-        header = f"## M-{root_id} · source M-{src_id} · {root_msg.get('kind') or 'unknown'} · sender {root_msg.get('sender') or 'not known'}"
-        lines.append(header)
-        if prior_rel:
-            lines.append(
-                f"Prior released run: {prior_rel} — this item was released from an earlier uncompleted run; "
-                "consult Room.session before repeating any close-before-ruling act."
-            )
-        lines.append(f"Program: {prog or 'none'}")
-        lines.append(f"Bar: {','.join(map(str, mode['bar']))} · Grill Me: {mode['grill']}")
-        lines.append("Pass this bar explicitly as --bar in every decision search.")
-        lines.append(json.dumps(
-            {
-                "root_message_id": root_id,
-                "source_message_id": src_id,
-                "prior_released_run_id": prior_rel,
-                "kind": root_msg.get("kind"),
-                "sender": root_msg.get("sender"),
-                "to": root_msg.get("to"),
-                "body": root_msg.get("body"),
-                "created_at": root_msg.get("created_at"),
-            },
-            ensure_ascii=False,
-        ))
-        lines.append("")
-    nexus_data = cfg.get("nexus_data")
-    horizon = Path(nexus_data) / "memory/horizon.md" if nexus_data else None
-    lines.append(f"Horizon: {horizon}" if (horizon is not None and horizon.exists()) else "Horizon is not present yet; omit it.")
+    if items:
+        batch_ids = ", ".join(f"M-{item['root_message_id']}" for item in items)
+        lines += ["", f"Batch items ({len(items)}): {batch_ids}"]
+    return lines
+
+
+def _join_m1(prefix_lines: Sequence[str], item_blocks: Sequence[str], feed_text: str | None) -> str:
+    parts = ["\n".join(prefix_lines)]
+    if item_blocks:
+        parts.append("\n\n".join(item_blocks))
+    if feed_text is not None:
+        parts.append(f"{FEED_HEAD}\n\n{feed_text}")
+    return "\n\n".join(parts)
+
+
+def _select_desk_feed(
+    run_id: str,
+    desk_label: str,
+    desk_session: str,
+    items: Sequence[Mapping[str, Any]],
+    cfg: Mapping[str, Any],
+    modes: Mapping[str, Any],
+    programs: Sequence[str],
+    *,
+    desk_page: str,
+    path: Path | None = None,
+    conversation: Callable[[Mapping[str, Any], Sequence[str]], str] | None = None,
+    max_bytes: int = DESK_M1_MAX_BYTES,
+) -> str:
+    """Shared feed-sizing pass for live _compose_m1 and --dry-run (exact UTF-8 enforcement stays in first_message)."""
+    if conversation is not None:
+        return conversation(cfg, programs)
+
+    default_feed = conversation_feed(cfg, programs)
+    if not default_feed:
+        return default_feed
+
+    specs = [_prepare_item_spec(item, modes) for item in items]
+    prefix_lines = _m1_prefix_lines(run_id, desk_label, desk_session, items, cfg, desk_page=desk_page, path=path)
+    minimal_blocks = [
+        _render_desk_item(
+            spec,
+            root_inline=not spec["has_nonempty_root"],
+            root_preview="",
+            src_inline=False,
+            src_preview="",
+        )
+        for spec in specs
+    ]
+    minimal_without_feed_bytes = len(_join_m1(prefix_lines, minimal_blocks, None).encode("utf-8"))
+    if minimal_without_feed_bytes > max_bytes:
+        # Mandatory frame already exceeds max_bytes; let first_message Step 2 refuse cleanly without a second feed query.
+        return default_feed
+
+    sum_item_body_bytes = sum(spec["root_body_bytes"] + spec["src_body_bytes"] for spec in specs)
+    item_floor = min(sum_item_body_bytes, DESK_MIN_ITEMS_RESERVE_BYTES)
+    feed_section_utf8 = (
+        len(_join_m1(prefix_lines, minimal_blocks, default_feed).encode("utf-8")) - minimal_without_feed_bytes
+    )
+    if minimal_without_feed_bytes + item_floor + feed_section_utf8 <= max_bytes:
+        return default_feed
+
+    from memory import manager_turns
+
+    avail_chars = max(
+        0,
+        max_bytes - minimal_without_feed_bytes - item_floor - len(FEED_HEAD.encode("utf-8")) - 2048,
+    )
+    cfg_settings = manager_turns.settings(cfg)
+    base_recent = max(0, int(cfg_settings.get("recent_chars", 60_000)))
+    base_programs = max(0, int(cfg_settings.get("programs_chars", 48_000)))
+    base_per_program = max(0, int(cfg_settings.get("program_chars", 12_000)))
+    if not programs or base_programs <= 0:
+        target_recent = avail_chars
+        target_programs = 0
+        target_per_program = 0
+    else:
+        total_weight = max(1, base_recent + base_programs)
+        target_recent = (avail_chars * base_recent + total_weight - 1) // total_weight
+        target_programs = max(0, avail_chars - target_recent)
+        target_per_program = min(base_per_program, target_programs)
+
+    return manager_turns.desk_feed(
+        list(programs),
+        cfg=cfg,
+        recent_chars=target_recent,
+        programs_chars=target_programs,
+        program_chars=target_per_program,
+    )
+
+
+# @beacon[
+#   id=opc-memory@desk_first_message,
+#   slice_labels=opc-memory,opc-desk-delivery,
+#   kind=ast,
+#   comment=Composes every Desk v4 run's M1 within DESK_M1_MAX_BYTES (176,000 UTF-8 B, grounded in Neon's 192,000-byte converter cap) in order Header -> verbatim Desk Page -> Horizon -> Batch Items -> Feed: reserves complete minimal serialized frame for every root AND distinct non-empty source_message (omission metadata, warnings, oc.sh room mail retrieval pointers, actual JSON escaping) before admitting feed and smallest-first exact-UTF-8-delta root/source bodies and binary-searched previews, emits explicit non-silent feed pointer fallback (separate --program command), and fails closed m1_budget_exceeded on mandatory-frame overflow.,
+# ]
+def first_message(
+    run_id: str,
+    desk_label: str,
+    desk_session: str,
+    items: Sequence[Mapping[str, Any]],
+    cfg: Mapping[str, Any],
+    modes: Mapping[str, Any],
+    *,
+    desk_page: str,
+    feed: str | None = None,
+    path: Path | None = None,
+    max_bytes: int = DESK_M1_MAX_BYTES,
+) -> str:
+    """Compose one bounded Desk v4 M1 prompt within max_bytes actual UTF-8 bytes."""
+    page_handle = (cfg.get("workflowy") or {}).get("desk_page")
+    specs = [_prepare_item_spec(item, modes) for item in items]
+    prefix_lines = _m1_prefix_lines(run_id, desk_label, desk_session, items, cfg, desk_page=desk_page, path=path)
+
+    # Step 1: render & measure the COMPLETE mandatory minimal serialized frame (root + distinct source omission skeletons).
+    root_inline_state = [not spec["has_nonempty_root"] for spec in specs]
+    src_inline_state = [False for _ in specs]
+    root_previews = ["" for _ in specs]
+    current_blocks = [
+        _render_desk_item(
+            spec,
+            root_inline=root_inline_state[i],
+            root_preview="",
+            src_inline=False,
+            src_preview="",
+        )
+        for i, spec in enumerate(specs)
+    ]
+
+    omitted_feed_text = _omitted_feed_line(len(feed.encode("utf-8")), items) if feed else None
+    minimal_m1 = _join_m1(prefix_lines, current_blocks, omitted_feed_text)
+    base_bytes = len(minimal_m1.encode("utf-8"))
+
+    # Step 2: fail-closed mandatory-frame check (never silently cut desk_page, Horizon, items, or retrieval skeletons).
+    if base_bytes > max_bytes:
+        raise DeskError(
+            f"Desk M1 mandatory frame ({base_bytes} bytes) exceeds {max_bytes}-byte transport budget; "
+            f"split --from-messages into smaller batches or shorten Desk page {page_handle}",
+            code="m1_budget_exceeded",
+        )
+
+    # Step 3: exact UTF-8 feed admission (verbatim if it fits, else explicit canonical pointer; never mid-string slice).
     if feed:
-        lines += ["", FEED_HEAD, "", feed]
-    return "\n".join(lines)
+        with_feed_bytes = len(_join_m1(prefix_lines, current_blocks, feed).encode("utf-8"))
+        if with_feed_bytes <= max_bytes:
+            chosen_feed: str | None = feed
+            remaining = max_bytes - with_feed_bytes
+        else:
+            chosen_feed = omitted_feed_text
+            remaining = max_bytes - base_bytes
+    else:
+        chosen_feed = None
+        remaining = max_bytes - base_bytes
+
+    # Step 4a: smallest-first (water-filling) root-body inlining by exact serialized UTF-8 delta.
+    root_candidates: list[tuple[int, int, str]] = []
+    for i, spec in enumerate(specs):
+        if not spec["has_nonempty_root"]:
+            continue
+        cand_block = _render_desk_item(
+            spec,
+            root_inline=True,
+            root_preview="",
+            src_inline=False,
+            src_preview="",
+        )
+        delta_root = len(cand_block.encode("utf-8")) - len(current_blocks[i].encode("utf-8"))
+        root_candidates.append((delta_root, i, cand_block))
+    root_candidates.sort(key=lambda entry: (entry[0], entry[1]))
+
+    non_empty_root_count = len(root_candidates)
+    if non_empty_root_count > 0:
+        if remaining >= non_empty_root_count * (DESK_ITEM_PREVIEW_BYTES + 64):
+            p_reserve = DESK_ITEM_PREVIEW_BYTES
+        else:
+            p_reserve = max(0, (remaining // non_empty_root_count) - 64)
+        remaining_omitted = non_empty_root_count
+        for delta_root, i, cand_block in root_candidates:
+            other_omitted = remaining_omitted - 1
+            if delta_root <= 0 or (delta_root + other_omitted * (p_reserve + 64) <= remaining):
+                root_inline_state[i] = True
+                current_blocks[i] = cand_block
+                remaining -= delta_root
+                remaining_omitted -= 1
+
+    # Step 4b: smallest-first distinct source_body inlining (raw <= DESK_SOURCE_PREVIEW_BYTES) against actual root state.
+    src_candidates: list[tuple[int, int, str]] = []
+    for i, spec in enumerate(specs):
+        if not spec["has_nonempty_source"] or spec["src_body_bytes"] > DESK_SOURCE_PREVIEW_BYTES:
+            continue
+        cand_block = _render_desk_item(
+            spec,
+            root_inline=root_inline_state[i],
+            root_preview="",
+            src_inline=True,
+            src_preview="",
+        )
+        delta_src = len(cand_block.encode("utf-8")) - len(current_blocks[i].encode("utf-8"))
+        src_candidates.append((delta_src, i, cand_block))
+    src_candidates.sort(key=lambda entry: (entry[0], entry[1]))
+
+    for delta_src, i, cand_block in src_candidates:
+        if delta_src <= remaining:
+            src_inline_state[i] = True
+            current_blocks[i] = cand_block
+            remaining -= delta_src
+
+    # Step 4c: bounded exact-serialized UTF-8 preview fill (omitted root previews first, then omitted source previews).
+    omitted_roots = [i for i, spec in enumerate(specs) if spec["has_nonempty_root"] and not root_inline_state[i]]
+    for pos, i in enumerate(omitted_roots):
+        slots_left = len(omitted_roots) - pos
+        share = remaining // slots_left
+        spec = specs[i]
+        preview, new_block, delta = _fit_serialized_preview(
+            lambda p, sp=spec, si=src_inline_state[i]: _render_desk_item(
+                sp,
+                root_inline=False,
+                root_preview=p,
+                src_inline=si,
+                src_preview="",
+            ),
+            str(spec["raw_root_body"]),
+            DESK_ITEM_PREVIEW_BYTES,
+            share,
+        )
+        root_previews[i] = preview
+        current_blocks[i] = new_block
+        remaining -= delta
+
+    omitted_sources = [i for i, spec in enumerate(specs) if spec["has_nonempty_source"] and not src_inline_state[i]]
+    for pos, i in enumerate(omitted_sources):
+        slots_left = len(omitted_sources) - pos
+        share = remaining // slots_left
+        spec = specs[i]
+        _, new_block, delta = _fit_serialized_preview(
+            lambda p, sp=spec, ri=root_inline_state[i], rp=root_previews[i]: _render_desk_item(
+                sp,
+                root_inline=ri,
+                root_preview=rp,
+                src_inline=False,
+                src_preview=p,
+            ),
+            str(spec["raw_src_body"]),
+            DESK_SOURCE_PREVIEW_BYTES,
+            share,
+        )
+        current_blocks[i] = new_block
+        remaining -= delta
+
+    # Step 4d: hard invariant assert (guaranteed by construction from exact serialized UTF-8 deltas).
+    rendered = _join_m1(prefix_lines, current_blocks, chosen_feed)
+    rendered_bytes = len(rendered.encode("utf-8"))
+    assert rendered_bytes <= max_bytes, f"Desk M1 serialized bytes ({rendered_bytes}) exceeded max_bytes ({max_bytes})"
+    return rendered
 
 
 def _program_from_message(msg: Mapping[str, Any] | None) -> str | None:
@@ -384,11 +788,13 @@ def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -
             if status["open_run_id"] is not None:
                 raise StateRefused("item_claimed", f"root M-{root_id} is already open in Desk run {status['open_run_id']}")
             root_msg = _room_ok(room.message(root_id, tx=snap))["data"]
+            source_msg = _room_ok(room.message(src_id, tx=snap))["data"] if src_id != root_id else None
             out.append({
                 "root_message_id": root_id,
                 "source_message_id": src_id,
                 "prior_released_run_id": status["prior_released_run_id"],
                 "root_message": root_msg,
+                "source_message": source_msg,
                 "program": _program_from_message(root_msg),
             })
         return out
@@ -398,7 +804,7 @@ def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Starts one Desk v4 batch run from explicit --from-messages M-ids: reads workflowy.desk_page verbatim first (refusing desk_page_unreadable with zero writes/spawns), supports read-only --dry-run, and delegates Pre-Tx1 validation + U2-P5 X8 dispatch to Desk.start_run.,
+#   comment=Starts one Desk v4 batch run from explicit --from-messages M-ids: reads workflowy.desk_page verbatim first (refusing desk_page_unreadable with zero writes/spawns), uses fail-closed _room_ok Room.message reads for both root_message and distinct source_message (src_id != root_id), shares _select_desk_feed over manager_turns.desk_feed across --dry-run and live _compose_m1, and delegates Pre-Tx1 validation + U2-P5 X8 dispatch to Desk.start_run.,
 # ]
 def cmd_run(
     args: Any,
@@ -415,7 +821,7 @@ def cmd_run(
     engine_store: Any = None,
     desk: Desk | None = None,
 ) -> int:
-    """Read Desk page verbatim (refusing desk_page_unreadable), then start one Desk v4 run via Desk.start_run."""
+    """Read Desk page verbatim (refusing desk_page_unreadable), compose bounded M1 over fail-closed Room reads, and start one Desk v4 run via Desk.start_run."""
     try:
         desk_page = desk_page_text(cfg, read_desk_page=read_desk_page)
     except DeskError as err:
@@ -436,8 +842,19 @@ def cmd_run(
 
             if getattr(args, "dry_run", False):
                 preview_items = _preview_batch_items(room, d.store, msg_ids)
-                programs = [it["program"] for it in preview_items if it.get("program")]
-                feed = (conversation or conversation_feed)(cfg, programs)
+                programs = list(dict.fromkeys(it["program"] for it in preview_items if it.get("program")))
+                feed = _select_desk_feed(
+                    "DK-dry-run",
+                    "Desk-dry-run",
+                    "dry-run-session",
+                    preview_items,
+                    cfg,
+                    modes,
+                    programs,
+                    desk_page=desk_page,
+                    path=None,
+                    conversation=conversation,
+                )
                 text = first_message(
                     "DK-dry-run",
                     "Desk-dry-run",
@@ -466,14 +883,32 @@ def cmd_run(
                 enriched: list[dict[str, Any]] = []
                 programs: list[str] = []
                 for it in items:
-                    m_res = room.message(int(it["root_message_id"]))
-                    root_msg = m_res["data"] if m_res.get("ok") else {}
+                    root_id = int(it["root_message_id"])
+                    src_id = int(it["source_message_id"])
+                    root_msg = _room_ok(room.message(root_id))["data"]
+                    source_msg = _room_ok(room.message(src_id))["data"] if src_id != root_id else None
                     prog = _program_from_message(root_msg)
                     if prog and prog not in programs:
                         programs.append(prog)
-                    enriched.append({**dict(it), "root_message": root_msg, "program": prog})
-                feed = (conversation or conversation_feed)(cfg, programs)
+                    enriched.append({
+                        **dict(it),
+                        "root_message": root_msg,
+                        "source_message": source_msg,
+                        "program": prog,
+                    })
                 rdir = run_dir(cfg, run_id) if cfg.get("state_dir") else None
+                feed = _select_desk_feed(
+                    run_id,
+                    desk_label,
+                    desk_session,
+                    enriched,
+                    cfg,
+                    modes,
+                    programs,
+                    desk_page=desk_page,
+                    path=rdir,
+                    conversation=conversation,
+                )
                 return first_message(
                     run_id,
                     desk_label,
