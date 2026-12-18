@@ -175,3 +175,122 @@ def test_retired_symbols_are_deleted():
         "_neon_forbidden_ladder",
     ):
         assert not hasattr(sp, retired), f"retired symbol {retired!r} still present"
+
+
+def test_concurrent_neon_allowed_forwarded_across_all_candidate_paths_and_background_wins(tmp_path: Path):
+    """R3: concurrent_neon_allowed is enforced separately from neon_allowed across explicit model, unmapped agent, ladder rung, non-ladder agent, and pooled group."""
+    import allocator_providers
+
+    catalog = allocator_providers.load_provider_data()
+    store, room, alloc, actor = _seed_store(tmp_path)
+    try:
+        # 1. Explicit model path: background ban wins over concurrent opt-in; foreground opt-in distinct code.
+        with pytest.raises(sp.SeatChoiceError) as exc_exp_bg:
+            sp.choose_seat(
+                "worker", None, None, "antigravity/gemini-4-neon", "xhigh",
+                neon_allowed=False, concurrent_neon_allowed=False, room=room, catalog=catalog,
+            )
+        assert exc_exp_bg.value.code == "neon_forbidden_for_background"
+
+        with pytest.raises(sp.SeatChoiceError) as exc_exp_fg:
+            sp.choose_seat(
+                "worker", None, None, "antigravity/gemini-4-neon", "xhigh",
+                neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+            )
+        assert exc_exp_fg.value.code == "concurrent_neon_worker_requires_opt_in"
+
+        ok_exp = sp.choose_seat(
+            "worker", None, None, "antigravity/gemini-4-neon", "xhigh",
+            neon_allowed=True, concurrent_neon_allowed=True, room=room, catalog=catalog,
+        )
+        assert ok_exp.model == "antigravity/gemini-4-neon"
+
+        # 2. Unmapped-role explicit Neon agent path
+        with pytest.raises(sp.SeatChoiceError) as exc_unmapped:
+            sp.choose_seat(
+                "unmapped_custom_role", None, "quick-neon-xhigh", None, None,
+                neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+            )
+        assert exc_unmapped.value.code == "concurrent_neon_worker_requires_opt_in"
+
+        with pytest.raises(sp.SeatChoiceError) as exc_unmapped_bg:
+            sp.choose_seat(
+                "unmapped_custom_role", None, "quick-neon-xhigh", None, None,
+                neon_allowed=False, concurrent_neon_allowed=False, room=room, catalog=catalog,
+            )
+        assert exc_unmapped_bg.value.code == "neon_forbidden_for_background"
+
+        # 3. Single-candidate ladder rung AND non-ladder explicit agent paths
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global:*:workers",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles_json": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-neon-xhigh"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "quick-sol61-xhigh"},
+            ],
+            **actor,
+        )
+        picked_fg = sp.choose_seat(
+            "worker", None, "quick-neon-xhigh", None, None,
+            neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+        )
+        assert picked_fg.agent == "quick-sol61-xhigh"
+        assert any(
+            e.get("agent") == "quick-neon-xhigh" and e.get("reason") == "concurrent_neon_worker_requires_opt_in"
+            for e in picked_fg.passed_over
+        )
+
+        # Non-ladder explicit Neon agent (e.g. 'neon-high' not in ladder rungs) passes over with opt-in reason -> falls through to sol61.
+        picked_nonladder = sp.choose_seat(
+            "worker", None, "neon-high", None, None,
+            neon_allowed=True, concurrent_neon_allowed=False, room=room, catalog=catalog,
+        )
+        assert picked_nonladder.agent == "quick-sol61-xhigh"
+        assert any(
+            e.get("agent") == "neon-high" and e.get("reason") == "concurrent_neon_worker_requires_opt_in"
+            for e in picked_nonladder.passed_over
+        )
+
+        # Default concurrent_neon_allowed=True preserves ordinary Neon admission!
+        picked_default = sp.choose_seat(
+            "worker", None, "quick-neon-xhigh", None, None,
+            neon_allowed=True, room=room, catalog=catalog,
+        )
+        assert picked_default.agent == "quick-neon-xhigh"
+
+        # 4. Direct _evaluate_pooled_group forwarding check
+        passed_over: list[dict] = []
+        pool_read_pools: dict[str, dict] = {}
+        after_refusal: list[dict] = []
+        cands = [
+            {"rung_id": "preferred:0", "agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon", "pool": "neon"},
+            {"rung_id": "preferred:1", "agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon", "pool": "neon"},
+        ]
+        winner, _pr = sp._evaluate_pooled_group(
+            [0, 1],
+            cands,
+            exclusions=(),
+            closed_pools=frozenset(),
+            neon_allowed=True,
+            concurrent_neon_allowed=False,
+            refused_entries=(),
+            catalog=catalog,
+            passed_over=passed_over,
+            pool_read_pools=pool_read_pools,
+            after_refusal_records=after_refusal,
+        )
+        assert winner is None
+        assert [e["reason"] for e in passed_over] == [
+            "concurrent_neon_worker_requires_opt_in",
+            "concurrent_neon_worker_requires_opt_in",
+        ]
+    finally:
+        store.close()
+

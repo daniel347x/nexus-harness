@@ -426,10 +426,12 @@ def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, m
         assert rc == 0
         assert payload["worker"]["session"] == "cc-fresh-w1"
         assert len(choose_calls) == 1
-        # neon_allowed=True for foreground row IMPL.primary + launcher oc_quick.worker
+        # Pre-birth call: program=None, exclusions=['rule:no_chinese'], neon_allowed=True, concurrent_neon_allowed=False
         assert choose_calls[0]["args"][0] == "worker"
-        assert choose_calls[0]["args"][1] == "[ap:QPRG02]"
+        assert choose_calls[0]["args"][1] is None
         assert choose_calls[0]["args"][5] is True
+        assert choose_calls[0]["kwargs"]["exclusions"] == ["rule:no_chinese"]
+        assert choose_calls[0]["kwargs"]["concurrent_neon_allowed"] is False
         # Chinese worker swapped by choose_seat onto non-Chinese rung; engine rerouted to claude!
         assert len(dispatch_calls) == 1
         dcall = dispatch_calls[0]
@@ -705,3 +707,598 @@ def test_select_models_and_opencode_default_use_ordinary_sol_during_claude_freez
     )
     cfg = json.loads((Path(oc_quick.__file__).resolve().parent.parent / "config" / "opencode.json").read_text("utf-8"))
     assert cfg["model"] == "openai/gpt-6.1-sol#high"
+
+
+# ==============================================================================
+# [ap:AOSNVP] R3 · Concurrent-Neon pre-birth admission, effects, and dry-run
+# ==============================================================================
+
+
+def test_r3_explicit_neon_fresh_refuses_before_check_runtimes_and_background_takes_precedence(
+    tmp_path, monkeypatch
+):
+    """R3(b): Explicit Neon --route fresh refuses BEFORE check_runtimes/oc_backend.connect; background ban wins."""
+    job_file = tmp_path / "job_neon.md"
+    job_file.write_text("# Job\nExplicit Neon.\n", encoding="utf-8")
+
+    connect_calls: list[Any] = []
+    check_calls: list[Any] = []
+    orig_check = oc_quick.check_runtimes
+
+    def spy_connect(*args, **kwargs):
+        connect_calls.append((args, kwargs))
+        raise AssertionError("oc_backend.connect must not be called before explicit Neon policy refusal")
+
+    def spy_check(*args, **kwargs):
+        check_calls.append((args, kwargs))
+        return orig_check(*args, **kwargs)
+
+    monkeypatch.setattr(oc_backend, "connect", spy_connect)
+    monkeypatch.setattr(oc_quick, "check_runtimes", spy_check)
+
+    ap = oc_quick.build_parser()
+    # 1. Foreground row without --allow-concurrent-neon -> concurrent_neon_worker_requires_opt_in before check_runtimes
+    args_fg = ap.parse_args(
+        [
+            "--parent", "[ap:PAR001]",
+            "--title", "Neon Fresh",
+            "--job", str(job_file),
+            "--exclusions", "none",
+            "--route", "fresh",
+            "--worker", "quick-neon-xhigh",
+            "--row", "IMPL.primary",
+            "--authority", "[ap:AUTH01]",
+            "--model", "openai/gpt-6.1-sol",
+            "--variant", "high",
+            "--no-wait",
+        ]
+    )
+    with pytest.raises(oc_backend.SeatError) as exc_fg:
+        oc_quick._run_quick(ap, args_fg)
+    assert exc_fg.value.code == "concurrent_neon_worker_requires_opt_in"
+    assert connect_calls == []
+    assert check_calls == []
+
+    # 2. Dry-run explicit Neon without opt-in ALSO refuses identically before check_runtimes
+    args_dry = ap.parse_args(
+        [
+            "--parent", "[ap:PAR001]",
+            "--title", "Neon Dry",
+            "--job", str(job_file),
+            "--exclusions", "none",
+            "--route", "fresh",
+            "--worker", "quick-neon-xhigh",
+            "--row", "IMPL.primary",
+            "--authority", "[ap:AUTH01]",
+            "--model", "openai/gpt-6.1-sol",
+            "--variant", "high",
+            "--dry-run",
+        ]
+    )
+    with pytest.raises(oc_backend.SeatError) as exc_dry:
+        oc_quick._run_quick(ap, args_dry)
+    assert exc_dry.value.code == "concurrent_neon_worker_requires_opt_in"
+    assert connect_calls == []
+    assert check_calls == []
+
+    # 3. Background row -> neon_forbidden_for_background takes precedence before check_runtimes
+    args_bg = ap.parse_args(
+        [
+            "--parent", "[ap:PAR001]",
+            "--title", "Neon Bg",
+            "--job", str(job_file),
+            "--exclusions", "none",
+            "--route", "fresh",
+            "--worker", "quick-neon-xhigh",
+            "--row", "MGR_TOOL.watch",
+            "--authority", "[ap:AUTH01]",
+            "--model", "openai/gpt-6.1-sol",
+            "--variant", "high",
+            "--no-wait",
+        ]
+    )
+    with pytest.raises(oc_backend.SeatError) as exc_bg:
+        oc_quick._run_quick(ap, args_bg)
+    assert exc_bg.value.code == "neon_forbidden_for_background"
+    assert connect_calls == []
+    assert check_calls == []
+
+
+def test_r3_prebirth_ladder_exhaustion_emits_effects_and_creates_no_orphan_root(
+    tmp_path, monkeypatch, capsys
+):
+    """R3(c): Pre-birth ladder exhaustion runs oc_seat refusal/meter/stderr effects and prevents orphan create_home/birth_program."""
+    import allocator_providers
+    import oc_launch
+    import oc_seat_posture
+    import oc_usage_api
+    from engine.alloc.store import Allocator
+    from engine.refusals import schema as refusals_schema
+
+    job_file = tmp_path / "job_exhaust.md"
+    job_file.write_text("# Job\nPre-birth exhaustion.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    refusals_schema.ensure(store)
+    try:
+        alloc = Allocator(store)
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global-workers-exhaust",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles_json": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-ds41go-flash"},
+                {"tier": "preferred", "ordinal": 1, "agent": "quick-ds41ollama-flash"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "quick-neon-xhigh"},
+            ],
+            caller="ses_mgr",
+            env={},
+        )
+
+        def fake_read_provider(name: str, **_kw):
+            return {"ok": False, "status": "not_known", "stale": False, "error": "HTTP 503"}
+
+        create_home_calls: list[int] = []
+        birth_calls: list[int] = []
+
+        async def spy_check_handles(_a):
+            return {"parent": {"uuid": "parent-uuid"}, "maps": ["[ap:MAP001]"], "skyview": "[ap:SKY001]"}
+
+        async def spy_create_home(_a, _job_text):
+            create_home_calls.append(1)
+            return "[ap:ORPHAN]", "orphan-uuid", "[ap:OJOB01]"
+
+        orig_birth = oc_launch.birth_program
+
+        def spy_birth(*args, **kwargs):
+            birth_calls.append(1)
+            return orig_birth(*args, **kwargs)
+
+        monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
+        monkeypatch.setattr(oc_quick, "check_handles", spy_check_handles)
+        monkeypatch.setattr(oc_quick, "create_home", spy_create_home)
+        monkeypatch.setattr(oc_launch, "birth_program", spy_birth)
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_never"})
+
+        real_catalog = allocator_providers.load_provider_data()
+        ap = oc_quick.build_parser()
+        args = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Exhaust Prebirth",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fresh",
+                "--worker", "quick-ds41go-flash",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--no-wait",
+            ]
+        )
+        with pytest.raises(oc_seat_posture.SeatChoiceError) as exc:
+            oc_quick._run_quick(
+                ap,
+                args,
+                store=store,
+                room=room,
+                catalog=real_catalog,
+                env={"OPENCODE_SESSION_ID": "ses_mgr"},
+            )
+        assert exc.value.code == "ladder_exhausted"
+        assert create_home_calls == []
+        assert birth_calls == []
+        neon_po = [e for e in exc.value.passed_over if e.get("agent") == "quick-neon-xhigh"]
+        assert len(neon_po) == 1
+        assert neon_po[0]["reason"] == "concurrent_neon_worker_requires_opt_in"
+        assert neon_po[0]["reason"] != "neon_forbidden_for_background"
+
+        stderr = capsys.readouterr().err
+        assert "passed over" in stderr
+        assert "concurrent_neon_worker_requires_opt_in" in stderr
+
+        ref_rows = store.read("SELECT act, code, program FROM refusals_events WHERE code = 'ladder_exhausted'")
+        assert len(ref_rows) == 1
+        assert ref_rows[0]["act"] == "start"
+        assert ref_rows[0]["program"] is None
+
+        meter_notices = store.read("SELECT key FROM messages WHERE key LIKE 'pool-meter:%'")
+        assert len(meter_notices) >= 1
+    finally:
+        store.close()
+
+
+def test_r3_prebirth_fork_neon_base_refuses_before_birth_and_missing_row_refuses(tmp_path, monkeypatch):
+    """R3(c): Live --route fork checks actual base row engine and opt-in BEFORE create_home/birth_program."""
+    import oc_launch
+
+    job_file = tmp_path / "job_fork.md"
+    job_file.write_text("# Job\nFork Neon.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, row)
+                   VALUES ('agy-base-1', 'antigravity', 'worker', 'freestanding', 0, 0, 0, 100.0, 'IMPL.primary')"""
+            )
+
+        create_home_calls: list[int] = []
+        birth_calls: list[int] = []
+
+        async def spy_check_handles(_a):
+            return {"parent": {"uuid": "parent-uuid"}, "maps": ["[ap:MAP001]"], "skyview": "[ap:SKY001]"}
+
+        async def spy_create_home(_a, _job_text):
+            create_home_calls.append(1)
+            return "[ap:ORPHF1]", "orphf-uuid", "[ap:OJOBF1]"
+
+        orig_birth = oc_launch.birth_program
+
+        def spy_birth(*args, **kwargs):
+            birth_calls.append(1)
+            return orig_birth(*args, **kwargs)
+
+        monkeypatch.setattr(oc_quick, "check_handles", spy_check_handles)
+        monkeypatch.setattr(oc_quick, "create_home", spy_create_home)
+        monkeypatch.setattr(oc_launch, "birth_program", spy_birth)
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_never"})
+
+        ap = oc_quick.build_parser()
+        # 1. Neon base without opt-in refuses pre-birth
+        args_neon = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Fork Neon",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fork",
+                "--fork-from", "agy-base-1",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--no-wait",
+            ]
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_neon:
+            oc_quick._run_quick(ap, args_neon, store=store, room=room, env={"OPENCODE_SESSION_ID": "ses_mgr"})
+        assert exc_neon.value.code == "concurrent_neon_worker_requires_opt_in"
+        assert create_home_calls == []
+        assert birth_calls == []
+
+        # 2. Missing base session row refuses no_session_row pre-birth
+        args_miss = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Fork Missing",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fork",
+                "--fork-from", "agy-no-such-row",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--no-wait",
+            ]
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_miss:
+            oc_quick._run_quick(ap, args_miss, store=store, room=room, env={"OPENCODE_SESSION_ID": "ses_mgr"})
+        assert exc_miss.value.code == "no_session_row"
+        assert create_home_calls == []
+        assert birth_calls == []
+    finally:
+        store.close()
+
+
+def test_r3_dry_run_fork_supplied_store_and_storeless_zero_io(tmp_path, monkeypatch):
+    """R3(a): --dry-run --route fork checks supplied store/room truthfully; store-less dry-run opens zero store and guesses nothing."""
+    job_file = tmp_path / "job_dry_fork.md"
+    job_file.write_text("# Job\nDry fork.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, row)
+                   VALUES ('agy-dry-base', 'antigravity', 'worker', 'freestanding', 0, 0, 0, 100.0, 'IMPL.primary')"""
+            )
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, row)
+                   VALUES ('ses-dry-oc', 'opencode', 'worker', 'freestanding', 0, 0, 0, 100.0, 'IMPL.primary')"""
+            )
+
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+
+        ap = oc_quick.build_parser()
+        # 1. Supplied store + Neon base without opt-in -> refuses concurrent_neon_worker_requires_opt_in
+        args_neon = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Dry Fork Neon",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fork",
+                "--fork-from", "agy-dry-base",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--dry-run",
+            ]
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_dn:
+            oc_quick._run_quick(ap, args_neon, store=store, room=room)
+        assert exc_dn.value.code == "concurrent_neon_worker_requires_opt_in"
+
+        # 2. Supplied store + OpenCode base -> checked, fork_base_engine='opencode'
+        args_oc = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Dry Fork OC",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fork",
+                "--fork-from", "ses-dry-oc",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--dry-run",
+            ]
+        )
+        rc_oc, plan_oc = oc_quick._run_quick(ap, args_oc, store=store, room=room)
+        assert rc_oc == 0
+        assert plan_oc["fork_base_engine"] == "opencode"
+        assert plan_oc["concurrent_neon_check"] == "checked"
+
+        # 3. Store-less dry-run (store=None, room=None) with agy- prefix opens ZERO store and guesses nothing!
+        monkeypatch.setattr(Room, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("Room.open forbidden in store-less dry-run")))
+        monkeypatch.setattr(Store, "reader", lambda *a, **k: (_ for _ in ()).throw(AssertionError("Store.reader forbidden in store-less dry-run")))
+        monkeypatch.setattr(Store, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("Store.open forbidden in store-less dry-run")))
+
+        rc_sl, plan_sl = oc_quick._run_quick(ap, args_neon)
+        assert rc_sl == 0
+        assert plan_sl["fork_base_engine"] is None
+        assert plan_sl["concurrent_neon_check"] == "deferred_no_store_in_dry_run"
+        assert plan_sl["allow_concurrent_neon"] is False
+    finally:
+        store.close()
+
+
+def test_r3_allow_concurrent_neon_opt_in_background_precedence_and_dry_run_modes(tmp_path, monkeypatch):
+    """R3: --allow-concurrent-neon admits foreground fresh/fork Neon, never bypasses background ban, is not_applicable on full/scouted, and defers non-Neon fresh dry-run."""
+    import oc_usage_api
+
+    job_file = tmp_path / "job_optin.md"
+    job_file.write_text("# Job\nOpt-in tests.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, row)
+                   VALUES ('agy-fg-base', 'antigravity', 'worker', 'freestanding', 0, 0, 0, 100.0, 'IMPL.primary')"""
+            )
+            tx.execute(
+                """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at, row)
+                   VALUES ('agy-bg-base', 'antigravity', 'worker', 'freestanding', 0, 0, 0, 100.0, 'MGR_TOOL.watch')"""
+            )
+
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        monkeypatch.setattr(
+            oc_usage_api,
+            "read_provider",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry-run must not query live provider meters")),
+        )
+
+        ap = oc_quick.build_parser()
+        # 1. Explicit Neon fresh WITH --allow-concurrent-neon on foreground row -> dry-run ok & checked
+        args_fg_ok = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Neon OptIn", "--job", str(job_file),
+                "--exclusions", "none", "--route", "fresh", "--worker", "quick-neon-xhigh",
+                "--allow-concurrent-neon", "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        rc1, plan1 = oc_quick._run_quick(ap, args_fg_ok)
+        assert rc1 == 0
+        assert plan1["allow_concurrent_neon"] is True
+        assert plan1["concurrent_neon_check"] == "checked"
+
+        # 2. Explicit Neon fresh WITH --allow-concurrent-neon on background row -> STILL refuses neon_forbidden_for_background!
+        args_bg_opt = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Neon Bg OptIn", "--job", str(job_file),
+                "--exclusions", "none", "--route", "fresh", "--worker", "quick-neon-xhigh",
+                "--allow-concurrent-neon", "--row", "MGR_TOOL.watch", "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_bg:
+            oc_quick._run_quick(ap, args_bg_opt)
+        assert exc_bg.value.code == "neon_forbidden_for_background"
+
+        # 3. Non-Neon fresh dry-run -> zero live meter read, ladder_deferred_in_dry_run
+        args_non_neon = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "NonNeon Dry", "--job", str(job_file),
+                "--exclusions", "none", "--route", "fresh", "--worker", "quick-ds41go-flash",
+                "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        rc3, plan3 = oc_quick._run_quick(ap, args_non_neon)
+        assert rc3 == 0
+        assert plan3["concurrent_neon_check"] == "ladder_deferred_in_dry_run"
+
+        # 4. --full and --route scouted with --allow-concurrent-neon -> not_applicable (unused, not refused)
+        args_full = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Full OptIn", "--job", str(job_file),
+                "--exclusions", "none", "--full", "--allow-concurrent-neon",
+                "--authority", "[ap:AUTH01]", "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        rc4, plan4 = oc_quick._run_quick(ap, args_full)
+        assert rc4 == 0
+        assert plan4["allow_concurrent_neon"] is True
+        assert plan4["concurrent_neon_check"] == "not_applicable"
+
+        args_scout = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Scout OptIn", "--job", str(job_file),
+                "--exclusions", "none", "--route", "scouted", "--allow-concurrent-neon",
+                "--authority", "[ap:AUTH01]", "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        rc5, plan5 = oc_quick._run_quick(ap, args_scout)
+        assert rc5 == 0
+        assert plan5["concurrent_neon_check"] == "not_applicable"
+
+        # 5. Fork dry-run with supplied store: foreground Neon + opt-in succeeds; background source_row still refuses!
+        args_fk_ok = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Fork OptIn", "--job", str(job_file),
+                "--exclusions", "none", "--route", "fork", "--fork-from", "agy-fg-base",
+                "--allow-concurrent-neon", "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        rc6, plan6 = oc_quick._run_quick(ap, args_fk_ok, store=store, room=room)
+        assert rc6 == 0
+        assert plan6["fork_base_engine"] == "antigravity"
+        assert plan6["concurrent_neon_check"] == "checked"
+
+        args_fk_bg = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Fork Bg Source", "--job", str(job_file),
+                "--exclusions", "none", "--route", "fork", "--fork-from", "agy-bg-base",
+                "--allow-concurrent-neon", "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--dry-run",
+            ]
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_fk_bg:
+            oc_quick._run_quick(ap, args_fk_bg, store=store, room=room)
+        assert exc_fk_bg.value.code == "neon_forbidden_for_background"
+
+        # 6. Supplied store StoreError (e.g., store_maintenance) is NEVER swallowed in dry-run fork!
+        from engine.store import StoreError
+
+        class _BrokenRoom:
+            def session(self, *_a, **_k):
+                raise StoreError("store_maintenance: db locked for maintenance")
+
+        with pytest.raises(StoreError, match="store_maintenance"):
+            oc_quick._run_quick(ap, args_fk_ok, room=_BrokenRoom())  # type: ignore[arg-type]
+    finally:
+        store.close()
+
+
+def test_r3_pooled_fresh_runs_provider_read_once_with_no_duplicate_notices(tmp_path, monkeypatch, capsys):
+    """R3(c): Pooled fresh launch calls choose_seat and read_provider ONCE (initial_choice reused, zero duplicate notices/stderr)."""
+    import allocator_providers
+    import oc_seat_posture
+    import oc_usage_api
+    import oc_usage_ollama
+    from engine.alloc.store import Allocator
+
+    job_file = tmp_path / "job_once.md"
+    job_file.write_text("# Job\nSingle read.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    try:
+        alloc = Allocator(store)
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global-workers-once",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles_json": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-ds41go-flash"},
+                {"tier": "preferred", "ordinal": 1, "agent": "quick-ds41ollama-flash"},
+            ],
+            caller="ses_mgr",
+            env={},
+        )
+
+        ollama_parsed = oc_usage_ollama.parse_ollama(
+            {
+                "included": {
+                    "allowance_usd": 100.0,
+                    "balance_usd": 80.0,
+                    "period": {"from": "2026-12-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"},
+                }
+            }
+        )
+        meter_reads: list[str] = []
+
+        def fake_read_provider(name: str, **_kw):
+            meter_reads.append(name)
+            if name == "opencode-go":
+                return {"ok": False, "status": "not_known", "stale": False, "error": "HTTP 503"}
+            return {
+                "ok": True,
+                "status": "ok",
+                "stale": False,
+                "windows": ollama_parsed["windows"],
+                "balances": ollama_parsed["balances"],
+                "provider_data": ollama_parsed["provider_data"],
+            }
+
+        choose_count = 0
+        orig_choose = oc_seat_posture.choose_seat
+
+        def spy_choose(*args, **kwargs):
+            nonlocal choose_count
+            choose_count += 1
+            return orig_choose(*args, **kwargs)
+
+        created_ids = iter(["ses_qcond_once", "ses_qwk_once"])
+        monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
+        monkeypatch.setattr(oc_seat_posture, "choose_seat", spy_choose)
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": next(created_ids)})
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        _patch_quick_workflowy(monkeypatch, root="[ap:QPRG19]", job="[ap:QJOB19]")
+
+        real_catalog = allocator_providers.load_provider_data()
+        ap = oc_quick.build_parser()
+        args = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]", "--title", "Single Read", "--job", str(job_file),
+                "--exclusions", "none", "--route", "fresh", "--worker", "quick-ds41go-flash",
+                "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol", "--variant", "high", "--no-wait",
+            ]
+        )
+        rc, payload = oc_quick._run_quick(
+            ap, args, store=store, room=room, catalog=real_catalog, env={"OPENCODE_SESSION_ID": "ses_mgr"}
+        )
+        assert rc == 0
+        assert payload["worker"]["session"] == "ses_qwk_once"
+        assert choose_count == 1
+        assert meter_reads == ["opencode-go", "ollama"]
+        stderr_lines = [ln for ln in capsys.readouterr().err.splitlines() if "passed over" in ln]
+        assert len(stderr_lines) == 1
+        notices = store.read("SELECT key FROM messages WHERE key LIKE 'pool-meter:%'")
+        assert len(notices) == 1
+    finally:
+        store.close()
+
+

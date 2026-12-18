@@ -581,6 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
     thinking.add_argument("--variant", metavar="LVL", choices=oc_seat.VARIANTS, help=f"Conductor thinking (default {DEFAULT_VARIANT})")
     thinking.add_argument("--conductor-thinking", metavar="L", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    ap.add_argument("--allow-concurrent-neon", action="store_true", help="opt in to concurrent Neon worker")
     ap.add_argument("--no-wait", action="store_true", help="skip awaiting M1 delivery confirmation")
     ap.add_argument("--dry-run", action="store_true", help="validate and print plan; no writes")
     ap.add_argument("--json", action="store_true", help="emit JSON output")
@@ -591,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validate quick or full launch flags and exclusions, call backend_for once per start, validate runtimes with that single backend answer, create Workflowy root/job, birth program + seat Conductor in one Core transaction (I-11 + I-6 case 3 + Desk D-648 point 2 M1 watch), and start optional fork quick worker via oc_seat.dispatch_two_tx or fresh quick worker via oc_seat._walk_choose_seat_and_start with F3 pool/pool_read/preflight forwarding and keyed pool-meter notices.,
+#   comment=Validate quick or full launch flags and exclusions, call backend_for once per start, enforce background_seat_policy and explicit --allow-concurrent-neon opt-in strictly above check_runtimes, report truthful dry-run concurrent_neon_check (zero-I/O store-less fork deferral vs explicit store/room fork check), run pre-birth fork-base admission or single oc_seat._choose_seat_with_effects (preserving refusal/meter/stderr effects) strictly before Workflowy root/job creation and Core birth_program + Conductor seating (I-11 + I-6 case 3 + Desk D-648 point 2 M1 watch), and start optional fork quick worker via oc_seat.dispatch_two_tx or fresh quick worker via oc_seat._walk_choose_seat_and_start consuming initial_choice once with shared effect-dedup sets and F3 pool/pool_read/preflight forwarding.,
 # ]
 def _run_quick(
     ap: argparse.ArgumentParser,
@@ -646,9 +647,36 @@ def _run_quick(
             f"❌ --fork-from / --before belong to the fork route, not {a.route!r}", oc_backend.EXIT_ERROR
         )
 
-    # Single backend_for call per start (RB-3), passed directly into check_runtimes.
+    # Single backend_for call per start (RB-3), passed directly into policy guard and check_runtimes.
     conductor_backend = oc_backend.backend_for(a.model)
     worker_backend = oc_backend.backend_for(a.worker) if (not a.full and a.route == "fresh" and a.worker) else None
+
+    # R3(b): Enforce declared background policy and explicit Neon opt-in STRICTLY ABOVE check_runtimes.
+    bg_neon_allowed = True
+    if not a.full and a.route in ("fresh", "fork"):
+        try:
+            bg_neon_allowed = background_seat_policy.neon_allowed(
+                own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
+                path=provider_data_path,
+            )
+        except background_seat_policy.BackgroundSeatError as exc:
+            raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
+    if not a.full and a.route == "fresh" and worker_backend == "antigravity":
+        if not bg_neon_allowed:
+            raise oc_backend.SeatError(
+                f"❌ neon_forbidden_for_background: worker {a.worker!r} routes to antigravity "
+                f"for background row {a.row!r}",
+                oc_backend.EXIT_ERROR,
+                code="neon_forbidden_for_background",
+            )
+        if not a.allow_concurrent_neon:
+            raise oc_backend.SeatError(
+                f"❌ concurrent_neon_worker_requires_opt_in: worker {a.worker!r} routes to antigravity; "
+                "pass --allow-concurrent-neon or use --route scouted",
+                oc_backend.EXIT_ERROR,
+                code="concurrent_neon_worker_requires_opt_in",
+            )
+
     check_runtimes(
         a.worker if (not a.full and a.route == "fresh") else None,
         a.model,
@@ -661,6 +689,37 @@ def _run_quick(
     )
 
     if a.dry_run:
+        fork_base_engine: str | None = None
+        if a.full or a.route == "scouted":
+            concurrent_neon_check = "not_applicable"
+        elif a.route == "fresh":
+            concurrent_neon_check = "checked" if worker_backend == "antigravity" else "ladder_deferred_in_dry_run"
+        elif room is not None or store is not None:
+            check_room = room if room is not None else Room.over(store)
+            dry_base = oc_seat._require_room_session(check_room, a.fork_from, live=False)
+            fork_base_engine = dry_base["engine"]
+            try:
+                background_seat_policy.check_launch(
+                    backend=fork_base_engine,
+                    own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
+                    source_seat=dry_base.get("seat"),
+                    source_row=dry_base.get("row"),
+                    path=provider_data_path,
+                )
+            except background_seat_policy.BackgroundSeatError as exc:
+                raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
+            if fork_base_engine == "antigravity" and not a.allow_concurrent_neon:
+                raise oc_backend.SeatError(
+                    f"❌ concurrent_neon_worker_requires_opt_in: fork base {a.fork_from!r} uses engine "
+                    "'antigravity'; pass --allow-concurrent-neon or use --route scouted",
+                    oc_backend.EXIT_ERROR,
+                    code="concurrent_neon_worker_requires_opt_in",
+                )
+            concurrent_neon_check = "checked"
+        else:
+            fork_base_engine = None
+            concurrent_neon_check = "deferred_no_store_in_dry_run"
+
         day, now = datetime.now().strftime("%Y-%m-%d"), datetime.now().strftime("%Y-%m-%d %H:%M")
         maps = [] if a.no_map else _map_arguments(a.map)
         skyview_list = [d["handle"] for d in skyview_declarations(a.skyview) if d["handle"]]
@@ -676,6 +735,8 @@ def _run_quick(
             "variant": a.variant,
             "worker": a.worker,
             "worker_backend": worker_backend,
+            "allow_concurrent_neon": bool(a.allow_concurrent_neon),
+            "concurrent_neon_check": concurrent_neon_check,
             "maps": maps,
             "skyview": skyview,
             "root_note": root_note_text(
@@ -699,6 +760,8 @@ def _run_quick(
                 brief="[ap:BRIEF]" if a.brief_text is not None else None,
             ),
         }
+        if a.route == "fork":
+            plan["fork_base_engine"] = fork_base_engine
         return 0, plan
 
     conductor_launch_fence(env=env, room=room)
@@ -707,39 +770,89 @@ def _run_quick(
     map_handles = [] if a.no_map else found["maps"]
     skyview = found.get("skyview")
 
-    root, root_uuid, job = asyncio.run(create_home(a, job_text))
-    birth_res = oc_launch.birth_program(
-        program=root,
-        kind="full" if a.full else "quick",
-        exclusions=excluded_families,
-        model=a.model,
-        variant=a.variant,
-        title=a.title,
-        briefs=[a.brief_handle] if a.brief_handle else (),
-        job=None if a.full else job,
-        skyview=skyview,
-        brief_ap=a.brief_handle,
-        project_map=map_handles[0] if map_handles else None,
-        allow_gpt62=a.allow_gpt62,
-        no_wait=a.no_wait,
-        engine=conductor_backend,
-        queue_act=queue_act,
-        store=store,
-        room=room,
-        host=host,
-        catalog=catalog,
-        env=env,
-    )
-
-    worker_res: dict[str, Any] | None = None
-    worker_sid: str | None = None
-    worker_record: str | None = None
-    state = "seeded"
-    if not a.full and a.route in ("fresh", "fork"):
+    need_worker = not a.full and a.route in ("fresh", "fork")
+    target_store: Store | None = store
+    target_room: Room | None = room
+    owned = False
+    fork_base_row: dict[str, Any] | None = None
+    initial_choice: oc_seat_posture.SeatChoice | None = None
+    seen_passed: set[tuple[Any, ...]] = set()
+    sent_meter_keys: set[str] = set()
+    if need_worker:
         target_store, target_room, owned = oc_launch._open_store_and_room(store=store, room=room)
-        try:
+    try:
+        if need_worker:
+            assert target_store is not None and target_room is not None
             if a.route == "fork":
-                base_row = oc_seat._require_room_session(target_room, a.fork_from, live=False)
+                fork_base_row = oc_seat._require_room_session(target_room, a.fork_from, live=False)
+                try:
+                    background_seat_policy.check_launch(
+                        backend=fork_base_row["engine"],
+                        own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
+                        source_seat=fork_base_row.get("seat"),
+                        source_row=fork_base_row.get("row"),
+                        path=provider_data_path,
+                    )
+                except background_seat_policy.BackgroundSeatError as exc:
+                    raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
+                if fork_base_row["engine"] == "antigravity" and not a.allow_concurrent_neon:
+                    raise oc_backend.SeatError(
+                        f"❌ concurrent_neon_worker_requires_opt_in: fork base {a.fork_from!r} uses engine "
+                        "'antigravity'; pass --allow-concurrent-neon or use --route scouted",
+                        oc_backend.EXIT_ERROR,
+                        code="concurrent_neon_worker_requires_opt_in",
+                    )
+            else:
+                initial_choice = oc_seat._choose_seat_with_effects(
+                    store=target_store,
+                    room=target_room,
+                    role="worker",
+                    program=None,
+                    agent=a.worker,
+                    model=None,
+                    variant=None,
+                    neon_allowed=bg_neon_allowed,
+                    concurrent_neon_allowed=bool(a.allow_concurrent_neon),
+                    exclusions=excluded_families,
+                    catalog=catalog,
+                    env=env,
+                    seen_passed=seen_passed,
+                    sent_meter_keys=sent_meter_keys,
+                )
+
+        root, root_uuid, job = asyncio.run(create_home(a, job_text))
+        birth_res = oc_launch.birth_program(
+            program=root,
+            kind="full" if a.full else "quick",
+            exclusions=excluded_families,
+            model=a.model,
+            variant=a.variant,
+            title=a.title,
+            briefs=[a.brief_handle] if a.brief_handle else (),
+            job=None if a.full else job,
+            skyview=skyview,
+            brief_ap=a.brief_handle,
+            project_map=map_handles[0] if map_handles else None,
+            allow_gpt62=a.allow_gpt62,
+            no_wait=a.no_wait,
+            engine=conductor_backend,
+            queue_act=queue_act,
+            store=target_store,
+            room=target_room,
+            host=host,
+            catalog=catalog,
+            env=env,
+        )
+
+        worker_res: dict[str, Any] | None = None
+        worker_sid: str | None = None
+        worker_record: str | None = None
+        state = "seeded"
+        if need_worker:
+            assert target_store is not None and target_room is not None
+            if a.route == "fork":
+                assert fork_base_row is not None
+                base_row = fork_base_row
                 w_engine = base_row["engine"]
                 if w_engine == "opencode":
                     w_model = None
@@ -775,17 +888,6 @@ def _run_quick(
                     before=a.before,
                 )
             else:
-                try:
-                    neon_allowed = background_seat_policy.neon_allowed(
-                        own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
-                    )
-                except background_seat_policy.BackgroundSeatError as exc:
-                    raise oc_backend.SeatError(
-                        f"❌ {exc}",
-                        oc_backend.EXIT_ERROR,
-                        code=exc.code,
-                    ) from exc
-
                 def _attempt_fresh_worker(
                     choice: oc_seat_posture.SeatChoice,
                     merged_pool_read: dict[str, Any] | None,
@@ -845,15 +947,20 @@ def _run_quick(
                     agent=a.worker,
                     model=None,
                     variant=None,
-                    neon_allowed=neon_allowed,
+                    neon_allowed=bg_neon_allowed,
+                    concurrent_neon_allowed=bool(a.allow_concurrent_neon),
                     catalog=catalog,
                     env=env,
                     provider_data_path=provider_data_path,
+                    initial_choice=initial_choice,
+                    seen_passed=seen_passed,
+                    sent_meter_keys=sent_meter_keys,
                     start_fn=_attempt_fresh_worker,
                 )
             worker_sid = worker_res["session"]
             state = "running"
-        finally:
+    finally:
+        if owned and target_store is not None:
             oc_launch._close_if_owned(target_store, owned)
 
     day, now = datetime.now().strftime("%Y-%m-%d"), datetime.now().strftime("%Y-%m-%d %H:%M")

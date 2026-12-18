@@ -614,6 +614,7 @@ def _evaluate_candidate_rules(
     exclusions: Sequence[str],
     closed_pools: frozenset[str],
     neon_allowed: bool,
+    concurrent_neon_allowed: bool = True,
     refused_entries: Sequence[Mapping[str, Any]],
     catalog: Mapping[str, Any],
 ) -> dict[str, Any] | None:
@@ -644,6 +645,16 @@ def _evaluate_candidate_rules(
             **base,
             "reason": "neon_forbidden_for_background",
             "detail": f"model {bare_model!r} routes to antigravity while neon_allowed is false",
+        }
+
+    if not concurrent_neon_allowed and _is_neon_backend(bare_model, cand.get("agent")):
+        return {
+            **base,
+            "reason": "concurrent_neon_worker_requires_opt_in",
+            "detail": (
+                f"model {bare_model!r} routes to antigravity; "
+                "pass --allow-concurrent-neon or use --route scouted"
+            ),
         }
 
     admit = state_sessions.x11_admit_request(exclusions, requested_model=bare_model, catalog=catalog)
@@ -1026,6 +1037,7 @@ def _evaluate_pooled_group(
     exclusions: Sequence[str],
     closed_pools: frozenset[str],
     neon_allowed: bool,
+    concurrent_neon_allowed: bool = True,
     refused_entries: Sequence[Mapping[str, Any]],
     catalog: Mapping[str, Any],
     passed_over: list[dict[str, Any]],
@@ -1042,6 +1054,7 @@ def _evaluate_pooled_group(
             exclusions=exclusions,
             closed_pools=closed_pools,
             neon_allowed=neon_allowed,
+            concurrent_neon_allowed=concurrent_neon_allowed,
             refused_entries=refused_entries,
             catalog=catalog,
         )
@@ -1114,7 +1127,7 @@ def _evaluate_pooled_group(
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14, AOSNVP R3): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for; neon_forbidden_for_background takes precedence), concurrent-Neon opt-in (separate concurrent_neon_allowed -> concurrent_neon_worker_requires_opt_in across all candidate and explicit-model paths), and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,
@@ -1129,6 +1142,7 @@ def choose_seat(
     exclusions: Sequence[str] | None = None,
     room: Any = None,
     catalog: Mapping[str, Any] | None = None,
+    concurrent_neon_allowed: bool = True,
 ) -> SeatChoice:
     """Choose one launchable seat from declared facts only; refuse by name when unreadable or exhausted."""
     from engine.state import sessions as state_sessions
@@ -1217,6 +1231,12 @@ def choose_seat(
                     f"neon_forbidden_for_background: explicit model {bare_model!r} routes to antigravity",
                     code="neon_forbidden_for_background",
                 )
+            if not concurrent_neon_allowed and _is_neon_backend(bare_model):
+                raise SeatChoiceError(
+                    f"concurrent_neon_worker_requires_opt_in: explicit model {bare_model!r} routes to antigravity; "
+                    "pass --allow-concurrent-neon or use --route scouted",
+                    code="concurrent_neon_worker_requires_opt_in",
+                )
             admit = state_sessions.x11_admit_request(eff_exclusions, requested_model=bare_model, catalog=eff_catalog)
             if not admit["proved"]:
                 raise SeatChoiceError(
@@ -1279,6 +1299,7 @@ def choose_seat(
                     exclusions=eff_exclusions,
                     closed_pools=closed_pools,
                     neon_allowed=neon_allowed,
+                    concurrent_neon_allowed=concurrent_neon_allowed,
                     refused_entries=refused_entries,
                     catalog=eff_catalog,
                 )
@@ -1339,6 +1360,7 @@ def choose_seat(
                     exclusions=eff_exclusions,
                     closed_pools=closed_pools,
                     neon_allowed=neon_allowed,
+                    concurrent_neon_allowed=concurrent_neon_allowed,
                     refused_entries=refused_entries,
                     catalog=eff_catalog,
                     passed_over=passed_over,
@@ -1364,6 +1386,7 @@ def choose_seat(
                 exclusions=eff_exclusions,
                 closed_pools=closed_pools,
                 neon_allowed=neon_allowed,
+                concurrent_neon_allowed=concurrent_neon_allowed,
                 refused_entries=refused_entries,
                 catalog=eff_catalog,
             )
@@ -1430,6 +1453,7 @@ def choose_seat(
                     exclusions=eff_exclusions,
                     closed_pools=closed_pools,
                     neon_allowed=neon_allowed,
+                    concurrent_neon_allowed=concurrent_neon_allowed,
                     refused_entries=refused_entries,
                     catalog=eff_catalog,
                 )

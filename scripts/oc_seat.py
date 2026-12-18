@@ -1398,6 +1398,74 @@ def _precheck_opencode_f3(
                 )
 
 
+def _choose_seat_with_effects(
+    *,
+    store: Store,
+    room: Room,
+    role: str,
+    program: str | None,
+    agent: str | None,
+    model: str | None,
+    variant: str | None,
+    neon_allowed: bool,
+    concurrent_neon_allowed: bool = True,
+    refused: Sequence[Any] = (),
+    ladder: str | None = None,
+    exclusions: Sequence[str] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+    attested_job_start: bool = False,
+    seen_passed: set[tuple[Any, ...]] | None = None,
+    sent_meter_keys: set[str] | None = None,
+) -> oc_seat_posture.SeatChoice:
+    """Run the single seat chooser and emit pool-meter notices, passed-over stderr, and SeatChoiceError refusals."""
+    try:
+        choice = oc_seat_posture.choose_seat(
+            role,
+            program,
+            agent,
+            model,
+            variant,
+            neon_allowed,
+            refused=refused,
+            ladder=ladder,
+            exclusions=exclusions,
+            room=room,
+            catalog=catalog,
+            concurrent_neon_allowed=concurrent_neon_allowed,
+        )
+    except oc_seat_posture.SeatChoiceError as exc:
+        _send_pool_meter_notices(
+            store,
+            pool_read=None,
+            passed_over=exc.passed_over,
+            env=env,
+            attested_job_start=attested_job_start,
+            sent_keys=sent_meter_keys,
+        )
+        _print_passed_over(exc.passed_over, seen=seen_passed)
+        _record_seat_refusal(
+            store,
+            act="start",
+            code=exc.code,
+            model=model,
+            program=program,
+            detail=str(exc),
+        )
+        raise
+
+    _send_pool_meter_notices(
+        store,
+        pool_read=choice.pool_read,
+        passed_over=choice.passed_over,
+        env=env,
+        attested_job_start=attested_job_start,
+        sent_keys=sent_meter_keys,
+    )
+    _print_passed_over(choice.passed_over, seen=seen_passed)
+    return choice
+
+
 def _walk_choose_seat_and_start(
     *,
     store: Store,
@@ -1408,6 +1476,7 @@ def _walk_choose_seat_and_start(
     model: str | None,
     variant: str | None,
     neon_allowed: bool,
+    concurrent_neon_allowed: bool = True,
     ladder: str | None = None,
     exclusions: Sequence[str] | None = None,
     catalog: Mapping[str, Any] | None = None,
@@ -1416,6 +1485,9 @@ def _walk_choose_seat_and_start(
     attested_job_start: bool = False,
     provider_data_path: Path | str | None = None,
     recent_messages_fn: Callable[..., Any] | None = None,
+    initial_choice: oc_seat_posture.SeatChoice | None = None,
+    seen_passed: set[tuple[Any, ...]] | None = None,
+    sent_meter_keys: set[str] | None = None,
     start_fn: Callable[[oc_seat_posture.SeatChoice, dict[str, Any] | None, bool], dict[str, Any]],
 ) -> tuple[oc_seat_posture.SeatChoice, dict[str, Any]]:
     """Run choose_seat -> pre-native start with at-most-once-per-rung move-on on admission refusals."""
@@ -1431,54 +1503,35 @@ def _walk_choose_seat_and_start(
         )
         refused.append(ref_entry)
 
-    seen_passed: set[tuple[Any, ...]] = set()
-    sent_meter_keys: set[str] = set()
+    active_seen_passed: set[tuple[Any, ...]] = seen_passed if seen_passed is not None else set()
+    active_sent_meter_keys: set[str] = sent_meter_keys if sent_meter_keys is not None else set()
     tried_rungs: set[tuple[Any, ...]] = set()
+    pending_choice: oc_seat_posture.SeatChoice | None = initial_choice
 
     while True:
-        try:
-            choice = oc_seat_posture.choose_seat(
-                role,
-                program,
-                agent,
-                model,
-                variant,
-                neon_allowed,
+        if pending_choice is not None:
+            choice = pending_choice
+            pending_choice = None
+        else:
+            choice = _choose_seat_with_effects(
+                store=store,
+                room=room,
+                role=role,
+                program=program,
+                agent=agent,
+                model=model,
+                variant=variant,
+                neon_allowed=neon_allowed,
+                concurrent_neon_allowed=concurrent_neon_allowed,
                 refused=refused,
                 ladder=ladder,
                 exclusions=exclusions,
-                room=room,
                 catalog=catalog,
-            )
-        except oc_seat_posture.SeatChoiceError as exc:
-            _send_pool_meter_notices(
-                store,
-                pool_read=None,
-                passed_over=exc.passed_over,
                 env=env,
                 attested_job_start=attested_job_start,
-                sent_keys=sent_meter_keys,
+                seen_passed=active_seen_passed,
+                sent_meter_keys=active_sent_meter_keys,
             )
-            _print_passed_over(exc.passed_over, seen=seen_passed)
-            _record_seat_refusal(
-                store,
-                act="start",
-                code=exc.code,
-                model=model,
-                program=program,
-                detail=str(exc),
-            )
-            raise
-
-        _send_pool_meter_notices(
-            store,
-            pool_read=choice.pool_read,
-            passed_over=choice.passed_over,
-            env=env,
-            attested_job_start=attested_job_start,
-            sent_keys=sent_meter_keys,
-        )
-        _print_passed_over(choice.passed_over, seen=seen_passed)
 
         can_walk = (model is None) and (choice.ladder is not None)
         rung_key = (choice.rung, choice.agent, choice.model, choice.pool)
@@ -1514,7 +1567,7 @@ def _walk_choose_seat_and_start(
                     "detail": str(exc),
                 }
                 refused.append(ref_item)
-                _print_passed_over([ref_item], seen=seen_passed)
+                _print_passed_over([ref_item], seen=active_seen_passed)
                 continue
             if can_walk and not getattr(exc, "_refusal_recorded", False):
                 _record_seat_refusal(
