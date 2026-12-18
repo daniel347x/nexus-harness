@@ -68,3 +68,15 @@ def test_manager_account_guide_has_current_login_and_usage_owners():
     assert "Room.login_watch_health" in text
     assert "annual credential admits no Claude start" in text
     assert "same token bytes" in text
+
+
+def test_allocator_reference_uses_typed_queue_and_explicit_hold_inputs():
+    text = _section("The allocator overlay")
+    for obsolete in ("--queue-", "--keep-hold", "read-only `check`", "`normalize`",
+                     "default to `resume`", "important, flexible", "retries a changed entry"):
+        assert obsolete not in text
+    assert "one-way display mirror" in text
+    assert "--class CLASS --care-file C" in text
+    assert '--why-file W --release RELEASE' in text
+    assert "no verified launch or steer caller" in text
+    assert "not recorded" in text

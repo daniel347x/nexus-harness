@@ -453,8 +453,8 @@ conversation (`--manager`), labelled with its true sender.
   Explicit `--queue` holds the message until the current turn ends; it does not change an ask's correlation.
   `--wait --max SECONDS` and `--deliver-wait SECONDS` observe committed Mail state read-only; neither chooses
   a different delivery path or resends the message. `--dry-run` validates and previews without sending.
-  Optional allocator overlay flags (`--queue-class`, `--queue-care[-file]`, `--queue-note[-file]`,
-  `--queue-hold[-file]`, `--keep-hold`): see *The allocator overlay* below.
+  Allocator queue inputs are separate typed writes through `oc.sh allocator_queue`;
+  see *The allocator overlay* below. Sending a steer does not itself prove a hold was released.
 
 ## The boom
 
@@ -1905,33 +1905,36 @@ same quiet output (enriched with host session names without letting host records
 
 ## The allocator overlay
 
-`oc.sh allocator_queue` is the one writer of Dan's YAML status page [ap:153CP4]:
-`show [PROGRAM] [--json]`, `add PROGRAM`, `set PROGRAM`, `hold PROGRAM --why-file W [--release "…"]`,
-`lift PROGRAM [--why-file W]`, `remove PROGRAM`, `move PROGRAM --before PROGRAM2` (or `--after`),
-`spike add --for PROGRAM… --from "UTC time" --pace 0.3 --release-by "UTC time" --why-file W`,
-`spike remove N` (the one-based number from `show`), and read-only `check`.
-`add` and `set` accept `--words`/`--words-file`, `--class`, `--care`/`--care-file`, `--note`/`--note-file`,
-`--release` and `--unlined true|false`.
-Use `--page HANDLE` before the verb to work on a scratch copy; `normalize` converts old boolean hold comments once.
-The writer preserves other entries and unknown fields, prints before and after, and retries a changed entry once.
+`oc.sh allocator_queue` writes typed allocator rows in `engine.sqlite3`; [ap:153CP4] is a one-way display mirror.
+Read through Room or `show [PROGRAM] [--json] [-v]`. Each mutation uses the attested allocator writer
+and one atomic transaction, with explicit expected versions rather than note-text search and retry.
 
-Full launches ensure an entry. Quick launches write one only with an optional `--queue-class`, `--queue-care-file`,
-`--queue-note-file` or `--queue-hold-file` (`--queue-care`, `--queue-note` and `--queue-hold` remain for short words);
-these same flags on `launch` and `steer` carry later words.
-A quick card's transition to done queues removal without delaying the card; a full done entry is dormant until seal.
-Every seal route removes its entry, including the App and daily quick seal. A seal never changes the archive timer's enabled state.
-Resumes lift `release: resume` unless `--keep-hold` is passed to `launch`, `steer` or `seal --reopen`.
-A Conductor hand-over neither lifts a hold nor advances the card's `resumed_at`, so it cannot
-satisfy posture's resume-release backstop. A quick Unseal, confirmed halted-card resume, actual Claude process
-resume and the formal `follow-up [ap:F]: …` line do release a resume hold; a word in prose does not. While Dan's
-pause is in force (*Paused programs*), a steer releases it only with that follow-up line.
-New holds default to `resume` and carry factual `held_at`; the other releases are `dan`, `sealed [ap:X]` and `at TIME`.
-Posture reports released holds for the allocator to `lift`, and measured one-hour runaways with their program contributors.
-Every running, non-held program is governed unless `unlined: true`; unlisted programs use `important, flexible`
-below Dan's listed order. Running needs an attributed call in the last 15 minutes or a live session observed busy;
-registry rows, boom groups and aggregate in-flight counts alone are not running evidence.
-An exited Claude process is not live, even when an unfinished input receipt still gives it a running phase.
-`check` prompts when a note's cited Manager Session lags a recorded `Dan rules:` steer; it edits nothing.
+```text
+oc.sh allocator_queue add "[ap:P]" --class CLASS --care-file C --words-file W
+oc.sh allocator_queue set "[ap:P]" --note-file N
+oc.sh allocator_queue hold "[ap:P]" --why-file W --release RELEASE
+oc.sh allocator_queue lift "[ap:P]" [--why-file W]
+oc.sh allocator_queue remove "[ap:P]"
+oc.sh allocator_queue move "[ap:P]" --before "[ap:OTHER]"
+```
+
+Choose CLASS from critical, important or background, and care from strict, careful, flexible or open.
+Creating an entry requires both; missing values stay not recorded, not a default policy.
+Filenames above are real input files. An existing-entry `set` changes only the supplied fields.
+`add` and `set` also accept words, note, release and unlined, plus explicit lines-fixed, demand-lines
+and share declarations and their corresponding clear flags. None is inferred from session counts.
+`move` takes exactly one of `--before` and `--after`.
+
+Choose RELEASE explicitly: `manual` (also spelled `dan`), `resume`, `sealed [ap:BLOCKER]`
+(one or more actual blocker programs), or `at TIME`. The hold reason and release are required.
+`spike add` requires `--for PROGRAM…`, `--from TIME`, `--pace PACE`, `--release-by TIME`
+and `--why-file W`, with optional `--on`; `spike remove N` uses the one-based number from show.
+`--page HANDLE`, before the verb, changes the display destination only; it does not create isolated allocator state.
+
+Queue declaration, launch admission, pause and lifecycle cleanup are distinct owner acts. A stored
+resume-release hold has no verified launch or steer caller for automatic release; a successful resume
+or a follow-up line is not evidence that it was lifted. Inspect the actual hold and use the explicit
+lift act when authorized. Do not infer missing policy, class, care, model or allowance from this page.
 
 ## Quick-run model selection
 
@@ -1941,7 +1944,7 @@ Write Purpose afterward with `oc.sh card "[ap:ROOT]" --purpose-file P`, using th
 The launch creates the root, job and optional shape Brief,
 acknowledges the canonical root note, then writes the card and places it first among the children before starting
 only the Conductor, through INIT; the Conductor writes the StageConfiguration from the job.
-The Brief holds Dan's shape words for the Conductor alone. Full launches take the same Conductor, map and queue
+The Brief holds Dan's shape words for the Conductor alone. Full launches take the same Conductor and map
 flags, but no `--route`, fork or worker flags; `--brief-file` is full-only. `--dry-run` shows the records and
 ignition without writes. `launch --seeded` only finishes a root `quick` created (`seed.kind: quick | job`);
 it no longer creates a full program or takes `--purpose` / `--owed`. Procedure: [ap:XUWU84].
