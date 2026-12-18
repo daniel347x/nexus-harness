@@ -21,7 +21,7 @@ flowchart TB
     subgraph STORE["engine.sqlite3 · optimizer module (v1) + Room (I-4)"]
         WR["engine/optimizer/store.py · record_pass_event<br/>sole writer inside Store.write('optimizer')"]
         TBL[("optimizer_passes (10 cols · 2 optimizer_passes_* indexes)<br/>id · program · kind (done | skip | skip_clear | release)<br/>session · hot_list · next_at · skip_until · why · at · by<br/>(zero scheduling copies · zero defaults · zero FKs)")]
-        ROOM["Room (I-4, engine.sqlite3)<br/>Room.optimizer_passes · Room.optimizer_program_summary<br/>Room.programs · Room.open_sessions · Room.sessions_overlapping<br/>Room.allocator · Room.seat"]
+        ROOM["Room (I-4, engine.sqlite3)<br/>Room.optimizer_passes · Room.optimizer_program_summary<br/>Room.programs · Room.open_sessions · Room.sessions_overlapping<br/>Room.allocator · Room.seat · Room.session"]
     end
 
     subgraph SESSION["Bounded Optimizer Session (U2-P5 Act 5)"]

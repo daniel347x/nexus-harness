@@ -1335,7 +1335,9 @@ Under Destination 2 (Database Design [ap:CQBBJZ]), all managed state lives in on
 - **One read path (`Room` / `I-4`):** `oc.sh room` is the sole managed-state reader across programs, sessions,
   messages, rings, cards, reports, marks, Desk rulings, allocator policy/ladders, proxy exchanges and refusals.
 - **One write discipline (`I-3`):** every managed write attests caller identity inside its transaction; `oc.sh room
-  answer M-‹n› --file F` writes the answer to an ask; `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions.
+  answer M-‹n› --file F` writes the answer to an ask; `oc.sh room session-meta set ‹S› --socket [ap:X]` declares a
+  session's Workflowy socket once (`WHERE socket IS NULL`, by self or `role:primary`, delegated to
+  `engine.state.sessions.declare_socket`); `oc.sh seat close ‹S›` and `oc.sh room close ‹S›` close sessions.
 - **Retired:** the old Program Core overlay (`engine/meta`), the Switchboard (`engine/switchboard`), automatic
   PAGE/COMMITMENT return execution (`[ap:U2PV19]`), and every records table or NEXUS write-log reader (Dan
   `[ap:ERM79I]`: zero records table, zero birth-kind metadata, zero `activity-YYYY-MM.jsonl` reader). See
