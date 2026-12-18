@@ -1,11 +1,8 @@
-"""Pane-side New Manager and its display records.
+"""Pane-side New Manager display records: names, launch defaults and first messages.
 
-The New Manager press is one call to U2-P5's own Manager start (I-6 case 4): the operator launcher
-``claude_manager_headless.run_launch`` composes and publishes the Manager prompt, makes one host
-``launch``, then seats ``role:primary`` in the engine store with its typed number and its first
-input. The pane composes nothing of its own: no launch client, no host start, no transition wait,
-no filesystem evidence and no registered-UUID replay table. The browser's own UUID is the replay
-key, so a repeated or lost-reply press cannot create a second conversation.
+The New Manager press itself is ``server.Handler._launch_manager_route`` (POST /api/launch-manager),
+which calls F4's ``oc_seat.launch_manager_session`` with the form's operationId as the replay key
+and then writes the form's name on the session the start returned, through ``SessionNames.set``.
 
 Display names and typed manager_session stamps are MarkStore ``name`` marks, read and written
 through the one marks door per request; saved first messages are the Library's own
@@ -18,7 +15,6 @@ from pathlib import Path
 import re
 import sys
 import threading
-import uuid as uuid_module
 
 from claude_reader import ReaderError
 import mark_document
@@ -35,7 +31,6 @@ REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / 'scripts'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
-BACKENDS = ('claude', 'antigravity')
 
 _MANAGER_SESSION_RE = re.compile(r'0*(\d{1,6})(-[a-z])?', re.I)
 _KEEP = object()
@@ -63,7 +58,7 @@ def valid_manager_session(value):
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=Display-only names and optional typed manager_session numbers as MarkStore name marks, read and written through the one marks door per request: storage is the canonical session:cc-/agy-/ses_ subject, get/set/set_manager_session/forget require the exact recorded session id with zero bare-UUID-to-Claude-or-Neon guessing or candidate lookup, while all()/manager_sessions() answer by the record's own native key. set/set_manager_session/forget preserve any existing typed manager_session stamp. Display names never grant identity or Send authority.,
+#   comment=Display-only names and optional typed manager_session numbers as MarkStore name marks, read and written through the one marks door per request: storage is the canonical session:cc-/agy-/ses_ subject, get/set/set_manager_session/forget require the exact recorded session id with zero bare-UUID-to-Claude-or-Neon guessing or candidate lookup, while all()/manager_sessions() answer by the record's own native key. set/set_manager_session/forget preserve any existing typed manager_session stamp. Written at New Manager launch (server._launch_manager_route, on the session id the start returned) and by the sidebar Rename (/api/claude/rename). Display names never grant identity or Send authority.,
 # ]
 class SessionNames:
     """Durable display names and typed manager_session stamps in MarkStore; prefixed storage, native readers."""
@@ -355,128 +350,3 @@ def launch_defaults_payload():
                             'effort': antigravity['launch_default']['effort'],
                             'models': list(antigravity['models']),
                             'efforts': list(antigravity['models'][agy_model]['efforts'])}}
-
-
-def _validated_choices(model, effort, backend='claude'):
-    if backend not in BACKENDS:
-        raise ReaderError(400, 'schema', 'backend must be claude or antigravity')
-    if backend == 'antigravity':
-        clean_model = model.strip() if isinstance(model, str) else ''
-        clean_effort = effort.strip() if isinstance(effort, str) else ''
-        if (not clean_model or len(clean_model) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in clean_model)
-                or not clean_effort or len(clean_effort) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in clean_effort)):
-            raise ReaderError(400, 'schema', 'nonempty printable Antigravity model and thinking level are required')
-        return clean_model, clean_effort
-    from claude_headless.launch import _validated_effort, _validated_model
-    try:
-        return _validated_model(model), _validated_effort(effort)
-    except ValueError as error:
-        raise ReaderError(400, 'schema', str(error)) from error
-
-
-# @beacon[
-#   id=opc-pane@launch_new_manager,
-#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-agents-prompts,
-#   kind=ast,
-#   comment=One New Manager as a thin attested wrapper over F4's oc_seat.launch_manager_session (U2-P5 / I-6 case 4): validates the browser UUID, name, model, effort and optional typed number, stamps the display name, and delegates directly to oc_seat.launch_manager_session (or an injected start callable in unit tests), mapping SeatError cleanly.,
-# ]
-def launch_new_manager(*, native_uuid, name, model, effort, names, manager_session=None,
-                       backend='claude', start=None, first_input=None, door=None,
-                       store=None, room=None, host=None, env=None, catalog=None):
-    """One fresh Manager through F4's published `oc_seat.launch_manager_session` (I-6 case 4).
-
-    When ``start`` is injected (unit tests), calls it directly with ``native_uuid``, ``name``,
-    ``model``, ``effort``, ``manager_session`` and ``first_input``. Otherwise delegates to
-    ``oc_seat.launch_manager_session`` with ``m1_key=f'app:new-manager:{native_uuid}'``,
-    ``no_wait=True``, ``attested_app_start=True`` and the caller's verified Dan ``door``.
-    """
-    if not isinstance(native_uuid, str) or not native_uuid:
-        raise ReaderError(400, 'schema', 'a canonical native UUID is required')
-    try:
-        canonical = str(uuid_module.UUID(native_uuid))
-    except (ValueError, AttributeError) as error:
-        raise ReaderError(400, 'schema', 'a canonical native UUID is required') from error
-    if canonical != native_uuid:
-        raise ReaderError(400, 'schema', 'a canonical native UUID is required')
-    clean = valid_name(name)
-    if clean is None:
-        raise ReaderError(400, 'schema', 'the name must be printable text of at most 80 characters')
-    stamped_session = None
-    if manager_session is not None and str(manager_session).strip():
-        stamped_session = valid_manager_session(manager_session)
-        if stamped_session is None:
-            raise ReaderError(400, 'schema', 'managerSession must be a Manager-Session number (e.g. 364 or 364-a)')
-    model, effort = _validated_choices(model, effort, backend=backend)
-    sid = ('agy-' if backend == 'antigravity' else 'cc-') + native_uuid
-
-    def _default_start(**_kwargs):
-        import oc_backend
-        import oc_seat
-        from engine.room import Room
-        from engine.store import Store
-
-        owned = store is None
-        target_store = Store.open() if owned else store
-        try:
-            target_room = room if room is not None else Room.over(target_store)
-            number = int(stamped_session) if stamped_session and stamped_session.isdigit() else None
-            body = first_input if isinstance(first_input, str) and first_input else FirstMessages().get()['manager']
-            try:
-                return oc_seat.launch_manager_session(
-                    store=target_store,
-                    room=target_room,
-                    engine=backend,
-                    body=body,
-                    m1_key=f'app:new-manager:{native_uuid}',
-                    model=model,
-                    variant=effort,
-                    title=clean,
-                    number=number,
-                    no_wait=True,
-                    attested_app_start=True,
-                    door=door,
-                    env=env,
-                    catalog=catalog,
-                    host=host,
-                )
-            except oc_backend.SeatError as err:
-                code = getattr(err, 'code', None) or 'refused'
-                http_code = (
-                    403 if code in ('dan_door_required', 'door_required', 'not_attested', 'no_authority', 'act_not_listed')
-                    else 400 if code in ('invalid_argument', 'invalid_door')
-                    else 409
-                )
-                raise ReaderError(http_code, code, str(err)) from err
-        finally:
-            if owned:
-                target_store.close()
-
-    runner = start if start is not None else _default_start
-    if stamped_session is not None:
-        names.set(sid, clean, manager_session=stamped_session)
-    else:
-        names.set(sid, clean)  # the row shows its name from its very first appearance
-    try:
-        result = runner(native_uuid=native_uuid, name=clean, model=model, effort=effort,
-                        manager_session=stamped_session, first_input=first_input)
-    except ReaderError:
-        raise
-    except (RuntimeError, ValueError) as error:
-        raise ReaderError(409, 'refused', f'the Manager launch was refused: {error}; nothing was launched') from error
-    except OSError as error:
-        raise ReaderError(502, 'reply-lost', 'the manager start did not answer; the App reads Room when '
-                          'the launch appears') from error
-    record = result.get('record') if isinstance(result, dict) else None
-    record_uuid = record.get('native_uuid') if isinstance(record, dict) else None
-    if not isinstance(result, dict) or record_uuid not in (None, native_uuid):
-        raise ReaderError(502, 'reply-mismatch', 'the start answered a different session; re-read the session list')
-    session_id = result.get('session') or sid
-    return {'executionId': session_id, 'sid': session_id, 'session_id': session_id,
-            'session': session_id, 'uuid': native_uuid, 'name': clean,
-            'generation': record.get('generation') if isinstance(record, dict) else None,
-            'state': record.get('state') if isinstance(record, dict) else None,
-            'seat': result.get('seat'), 'seatNumber': result.get('seat_number'),
-            'model': model, 'effort': effort, 'sent': False,
-            'warnings': [str(w)[:400] for w in (result.get('warnings') or [])][:20],
-            'backend': backend,
-            **({'managerSession': stamped_session} if stamped_session is not None else {})}

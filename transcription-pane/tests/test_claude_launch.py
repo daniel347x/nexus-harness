@@ -1,18 +1,15 @@
-"""New Manager (claude_launch.py): one U2-P5 start act and the display records around it.
+"""New Manager's display records (claude_launch.py): the next number, names and first messages.
 
-Every double is test-named and injected: the runner is a plain function, the name store is a
-dict-backed double, and nothing opens the engine store, the host or a live file.
+The launch route itself, and the name it writes, are tested over a real Handler and MarkStore in
+test_w5a_app_marks_routes.py. Nothing here opens the engine store, the host or a live file.
 """
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-import unittest.mock
-import uuid
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts'))
@@ -20,118 +17,6 @@ sys.path.insert(0, str(REPO / 'transcription-pane'))
 
 import claude_launch  # noqa: E402
 from claude_reader import ReaderError  # noqa: E402
-
-CLAUDE = 'claude-opus-4-5'
-
-
-class Names:
-    """The SessionNames double: remembers one set call per session."""
-
-    def __init__(self):
-        self.saved = {}
-
-    def set(self, native_uuid, name, *, manager_session=None):
-        self.saved[native_uuid] = (name, manager_session)
-        return name
-
-
-class Runner:
-    """U2-P5's manager-start double: records the exact request and answers its own record."""
-
-    def __init__(self, answer=None):
-        self.calls = []
-        self.answer = answer
-
-    def __call__(self, **request):
-        self.calls.append(request)
-        if self.answer is not None:
-            return self.answer
-        return {'status': 'launch_requested', 'sent': False, 'session': 'cc-' + request['native_uuid'],
-                'seat': 'role:primary', 'seat_number': 9, 'seat_input': 'first', 'warnings': ['w'],
-                'record': {'native_uuid': request['native_uuid'], 'generation': 1, 'state': 'ready'}}
-
-
-def launch(runner, **overrides):
-    args = {'native_uuid': str(uuid.uuid4()), 'name': 'Manager-Session-9', 'model': CLAUDE,
-            'effort': 'high', 'names': Names(), 'manager_session': '9', 'start': runner}
-    args.update(overrides)
-    return claude_launch.launch_new_manager(**args)
-
-
-class NewManagerTests(unittest.TestCase):
-    def test_one_u2_p5_start_with_the_browser_uuid_and_the_typed_number(self):
-        runner, names = Runner(), Names()
-        reply = launch(runner, names=names)
-        self.assertEqual(len(runner.calls), 1)
-        request = runner.calls[0]
-        self.assertEqual(request['model'], CLAUDE)
-        self.assertEqual(request['effort'], 'high')
-        self.assertEqual(request['manager_session'], '9')
-        self.assertEqual(request['name'], 'Manager-Session-9')
-        self.assertIsNone(request['first_input'])
-        self.assertNotIn('number', request)
-        self.assertEqual(names.saved['cc-' + request['native_uuid']], ('Manager-Session-9', '9'))
-        self.assertEqual(reply['executionId'], 'cc-' + request['native_uuid'])
-        self.assertEqual(reply['seat'], 'role:primary')
-        self.assertEqual(reply['seatNumber'], 9)
-        self.assertEqual(reply['generation'], 1)
-        self.assertFalse(reply['sent'])
-        self.assertEqual(reply['managerSession'], '9')
-        self.assertEqual(reply['warnings'], ['w'])
-
-    def test_the_browser_uuid_is_the_only_replay_key(self):
-        native = str(uuid.uuid4())
-        runner = Runner()
-        first = launch(runner, native_uuid=native)
-        second = launch(runner, native_uuid=native)
-        self.assertEqual(first['executionId'], second['executionId'])
-        self.assertEqual([call['native_uuid'] for call in runner.calls], [native, native])
-
-    def test_the_default_start_requires_attested_app_and_dan_door(self):
-        from engine.store import Store
-
-        with tempfile.TemporaryDirectory() as folder:
-            store_dir = Path(folder) / 'engine'
-            Store.open(store_dir / 'engine.sqlite3', create=True).close()
-            with unittest.mock.patch.dict(os.environ, {'OC_ENGINE_DIR': str(store_dir)}):
-                with self.assertRaises(ReaderError) as caught:
-                    launch(None, start=None, first_input='opener')
-        self.assertEqual(caught.exception.code, 403)
-        self.assertIn(caught.exception.status, ('not_attested', 'dan_door_required'))
-
-    def test_schema_refusals_before_any_launch(self):
-        runner = Runner()
-        cases = [
-            ({'native_uuid': 'not-a-uuid'}, 400),
-            ({'native_uuid': str(uuid.uuid4()).upper()}, 400),
-            ({'name': '  '}, 400),
-            ({'name': 'x' * 81}, 400),
-            ({'manager_session': 'nope'}, 400),
-            ({'effort': 'ultra'}, 400),
-            ({'backend': 'opencode'}, 400),
-        ]
-        for overrides, code in cases:
-            with self.subTest(overrides=overrides):
-                with self.assertRaises(ReaderError) as caught:
-                    launch(runner, **overrides)
-                self.assertEqual(caught.exception.code, code)
-        self.assertEqual(runner.calls, [])
-
-    def test_a_different_session_answer_is_refused(self):
-        other = str(uuid.uuid4())
-        runner = Runner({'status': 'launch_requested', 'session': 'cc-' + other,
-                         'record': {'native_uuid': other, 'generation': 1, 'state': 'ready'}})
-        with self.assertRaises(ReaderError) as caught:
-            launch(runner)
-        self.assertEqual((caught.exception.code, caught.exception.status), (502, 'reply-mismatch'))
-
-    def test_a_refusing_launcher_is_reported_as_refused(self):
-        def refuse(**request):
-            raise RuntimeError('primary_already_seated')
-        with self.assertRaises(ReaderError) as caught:
-            launch(refuse)
-        self.assertEqual((caught.exception.code, caught.exception.status), (409, 'refused'))
-        self.assertIn('primary_already_seated', str(caught.exception))
 
 
 class RecordTests(unittest.TestCase):

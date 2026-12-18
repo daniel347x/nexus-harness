@@ -3247,7 +3247,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@launch_manager_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-manager,
     #   kind=ast,
-    #   comment=POST /api/launch-manager delegates to F4's oc_seat.launch_manager_session (I-6 case 4) or, when optional positive integer subSessionOf is given, oc_seat.launch_manager_sub_session (birth role='manager_sub' under primary N, M1 from body/opening/subSession default) across claude, opencode, and antigravity with operationId dedupe key app:new-manager:<id>, returning sid and session_id beside session for 9h wire parity.,
+    #   comment=POST /api/launch-manager (both New Manager forms) delegates to F4's oc_seat.launch_manager_session (I-6 case 4) or, when optional positive integer subSessionOf is given, oc_seat.launch_manager_sub_session (birth role='manager_sub' under primary N, M1 from body/opening/subSession default) across claude, opencode, and antigravity with operationId dedupe key app:new-manager:<id>, returning sid and session_id beside session for 9h wire parity. A primary launch then writes the form's name as the returned session's name mark through claude_launch.SessionNames.set (the sidebar Rename's writer; a typed number only when the request carried one); a failed name write is reported in the reply's warnings, never swallowed. The ↳ sub-session branch writes no name mark.,
     # ]
     def _launch_manager_route(self, query):
         door = self._admit_write("/api/launch-manager")
@@ -3367,6 +3367,17 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(sid, str) and sid:
             reply.setdefault("sid", sid)
             reply.setdefault("session_id", sid)
+            name = args.get("name") or args.get("title")
+            if isinstance(name, str) and name.strip():
+                # The form's name becomes the started session's name mark, through the one writer the
+                # sidebar Rename uses. The launch has already happened, so a failed write is reported in
+                # the reply's warnings rather than turned into an error that would invite a second launch.
+                try:
+                    claude_launch.SessionNames().set(
+                        sid, name, **({"manager_session": str(number)} if number is not None else {}))
+                except Exception as error:  # noqa: BLE001 - reported to the caller, never swallowed
+                    reply["warnings"] = [*(reply.get("warnings") or []),
+                                         f"the name {name!r} was not saved for {sid}: {error}"]
         return self._json(200, reply)
 
     def _claude_route(self, path, query):

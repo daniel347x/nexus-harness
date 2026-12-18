@@ -346,6 +346,33 @@ def test_fresh_store_routes_and_prefixed_rename_and_writer_result(tmp_path, monk
         assert output["note_parts"] == parts
 
 
+def test_new_manager_launch_names_the_session_its_start_returned(tmp_path, monkeypatch):
+    """New Manager's name lands as the name mark of the session the start returned, through SessionNames."""
+    with pane(tmp_path, monkeypatch) as (path, settings, httpd, request, _captures):
+        starts = []
+
+        def start(**kwargs):
+            starts.append(kwargs)
+            return {"session": CC, "seat": "role:primary", "seat_number": 440}
+
+        httpd.manager_start = start
+        launch = {"schemaVersion": 1, "operationId": "op-440", "engine": "claude",
+                  "model": "claude-opus-5-5", "effort": "xhigh", "name": "Manager-Session-440",
+                  "opening": "Read the Manager Sessions description."}
+        code, reply, _headers = request("/api/launch-manager", "POST", launch)
+        assert code == 200, reply
+        assert reply["sid"] == CC and len(starts) == 1
+        assert sql_rows(path, "SELECT subject,value FROM mark_marks WHERE kind='name'") == [
+            {"subject": "session:" + CC, "value": "Manager-Session-440"}]
+        # A start that names no session leaves no name mark anywhere.
+        httpd.manager_start = lambda **kwargs: {"session": None}
+        code, reply, _headers = request("/api/launch-manager", "POST", {**launch, "operationId": "op-none",
+                                                                          "name": "Never written"})
+        assert code == 200, reply
+        assert [r["value"] for r in sql_rows(path, "SELECT value FROM mark_marks WHERE kind='name'")] == [
+            "Manager-Session-440"]
+
+
 def test_session_names_bare_uuid_reader_contract(tmp_path, monkeypatch):
     path, settings = scenario(tmp_path, monkeypatch)
     monkeypatch.syspath_prepend(str(ROOT / "transcription-pane"))
