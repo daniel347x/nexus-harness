@@ -30,13 +30,20 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   `oc.sh seat quick --agent AGENT --socket "[ap:JOB]"`, choosing the actual registered agent and socket;
   do not replace it with a native subagent or swarm. A job resting on this conversation uses
   `oc.sh seat quick --fork-self [--override-context] [--variant V] --row CODE --title 'short title'`.
-  That call discovers your bound identity (`I-3`), keeps your native model and level, and prints
-  its session id and first-input `M-‹n›`. It is not an OpenCode fork. Native account enrollment or
-  selection remains an explicit operator action, not an automatic reaction to a quota reading.
+  That call discovers your bound identity (`I-3`), keeps your native model and level, prints its
+  session id and first-input `M-‹n›`, and auto-arms its canonical `wake='covered:M-‹n›'` Room ring.
+  The fork commits its report with `oc.sh seat report` and ends its turn with
+  `oc.sh card --done --covers M-‹id›` (omitting `--close` so warm follow-ups stay open); close the
+  finished fork explicitly with `oc.sh seat close ‹id›` once no follow-up is needed. It is not an
+  OpenCode fork. Native account enrollment or selection remains an explicit operator action, not an
+  automatic reaction to a quota reading.
 - **Rings and long commands.** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) is
-  the sole wake for workers, forks and timers: arm your ring, answer Dan, record your covering stop
-  `oc.sh card --‹kind› --covers M-‹your input›`, and **end your turn (call no more tools)** so Dan's
-  next message reaches you at once and the ring wakes you when ready. Keep `run_command` with
+  the sole wake for workers, forks and timers. Session-launched `oc.sh seat quick`/`dispatch`/`fork`
+  and `oc.sh step` already auto-arm the canonical `wake='covered:M-‹n›'` Room ring (do not add a
+  duplicate `oc.sh ring --on` or custom `--key`; use bare `oc.sh ring --on M-‹n›` only for
+  external/ask wakes or idempotent checks, and `oc.sh ring --at ‹TIME›` for timers): answer Dan,
+  record your covering stop `oc.sh card --‹kind› --covers M-‹your input›`, and **end your turn (call
+  no more tools)** so Dan's next message reaches you at once and the ring wakes you when ready. Keep `run_command` with
   **`WaitMsBeforeAsync: 500` and `IsDaemon: false`** only for genuinely long local commands —
   `oc.sh quick`, `oc.sh view … -v`/`--wait`/`--wait-on`/`--find`, `oc.sh ask … --wait`/`--wait-on`,
   and `oc.sh steer --queue` — so Antigravity promotes them into tracked non-daemon tasks (`task-…`)
