@@ -295,8 +295,18 @@ def test_clock_tower_and_veto_prompt_wording():
     tower_prompt = O.compose_prompt(program=P, records=full_rec, closed=set(), note="grill rev 1", mode="tower")
     assert "Tower mode" in tower_prompt
     assert "Your primary purpose is correct architecture: your absolute first priority, with no exceptions" in tower_prompt
+    assert "permanently, for every program" in tower_prompt
     assert "never hold clearance for an edge case Dan would not care about" in tower_prompt
     assert "Veto the vetoes." in tower_prompt
+    assert "I don't care a whit about" in tower_prompt
+    assert "one domain model, one writer and one read API" in tower_prompt
+    assert "Destination 2" not in tower_prompt
+    assert "Engine Room Destination" not in tower_prompt
+    assert (
+        tower_prompt.index("(1) Overriding everything")
+        < tower_prompt.index("(2) Second — do not remove features for the sake of a clean architecture or of avoiding side channels")
+        < tower_prompt.index("(3) Third — no side channels, one domain model, one writer and one read API")
+    )
     assert "SkyView: [ap:SKYVW1] (the program's engine record): read it in full before your first round" in tower_prompt
     assert "never call `oc.sh optimizer done`" in tower_prompt
     assert "oc.sh card --done" not in tower_prompt
@@ -304,6 +314,17 @@ def test_clock_tower_and_veto_prompt_wording():
     veto_prompt = O.compose_prompt(program=P, records=full_rec, closed=set(), note="draft [ap:SPEC01] rev 2", mode="veto")
     assert veto_prompt.startswith("session_role: SIDE_CHANNEL_VETO\n")
     assert O.VETO_PAGE in veto_prompt
+    assert "three permanent architecture rules" in veto_prompt
+    assert "Veto the vetoes." in veto_prompt
+    assert "I don't care a whit about" in veto_prompt
+    assert "one domain model, one writer and one read API" in veto_prompt
+    assert "Destination 2" not in veto_prompt
+    assert "Engine Room Destination" not in veto_prompt
+    assert (
+        veto_prompt.index("(1) Overriding everything")
+        < veto_prompt.index("(2) Second — do not remove features for the sake of a clean architecture or of avoiding side channels")
+        < veto_prompt.index("(3) Third — no side channels: one domain model, one writer and one read API")
+    )
     assert "SkyView: [ap:SKYVW1] (the program's engine record): read it in full before you rule" in veto_prompt
     assert "oc.sh optimizer done" not in veto_prompt
 

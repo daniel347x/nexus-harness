@@ -289,8 +289,7 @@ def first_message(
         f"Grill Me: oc.sh desk ask-proxy --run {run_id} --round-file rounds/round-1.yaml",
         f"Finish: oc.sh desk finish --run {run_id}",
         "",
-        f"## THE DESK PAGE {page_handle}, verbatim: Dan's standing instructions. Read all of it before you"
-        " decide anything; its first section binds every item on the Engine Room Destination and Destination 2.",
+        f"## THE DESK PAGE {page_handle}, verbatim: Dan's standing instructions. Read all of it before you decide anything.",
         "",
         desk_page,
         "",

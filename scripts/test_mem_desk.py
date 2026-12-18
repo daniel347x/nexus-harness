@@ -687,6 +687,9 @@ def test_first_message_carries_the_desk_page_verbatim_or_a_loud_notice(cfg):
     cfg["workflowy"]["desk_page"] = "[ap:DGIFE2]"
     page = "## FIRST, ABOVE EVERYTHING\nveto side channels and brittle algorithms"
     carried = oc_desk.first_message("DK-1", "Desk-001", "cc-fake", [], cfg, modes(), desk_page=page)
+    assert "## THE DESK PAGE [ap:DGIFE2], verbatim: Dan's standing instructions. Read all of it before you decide anything." in carried
+    assert "Engine Room Destination" not in carried
+    assert "Destination 2" not in carried
     assert page in carried
     assert carried.index(page) < carried.index("Horizon")
     with pytest.raises(oc_desk.DeskError) as exc_info:

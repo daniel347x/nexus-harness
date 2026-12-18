@@ -807,7 +807,7 @@ def _program_prompt_context(
 #   id=oc-optimizer@compose_prompt,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line and never call `optimizer done`.,
+#   comment=Composes clock-mode, Tower-mode, or side-channel veto prompts strictly from Room facts and explicit flags; clock mode ends with `oc.sh optimizer done` followed by Core I-7 `oc.sh card --done --covers M-‹n› --close` (CQ-1/CQ-2 [ap:VT71R3]); Tower and veto prompts carry the SkyView line plus the three permanent architecture rules in priority order (edge-case restraint, no feature cuts, no side channels) and never call `optimizer done`.,
 # ]
 def compose_prompt(
     *,
@@ -838,11 +838,20 @@ def compose_prompt(
             "session_role: SIDE_CHANNEL_VETO",
             (
                 f"You are this program's side-channel veto seat. Read your page first, in full: {VETO_PAGE}. "
-                "Your one job is to rule `pass` or `fail` on the draft named below, on one question only: does it rest on "
-                "side channels, inferred or guessed state, or brittle, made-up algorithms that do not use the ground truth "
-                "at the core of the data model, or does it cut a feature instead of supporting it on first-class facts? "
-                "A cut fails like a side channel, and so does a side channel kept to save a feature; never rule on "
-                "correctness or fit. You edit nothing but this socket."
+                "Your one job is to rule `pass` or `fail` on the draft named below under Dan's three permanent "
+                "architecture rules, in priority order: "
+                "(1) Overriding everything — do not fail a draft or demand top-heavy over-design for unnecessary, "
+                "irrelevant edge cases Dan would not care about (never happened in the records, tiny, or only he could "
+                "cause by hand) simply to take \"never removing a feature\" literally; the simple behavior stands with "
+                "at most one line under Tolerated (Dan: \"Veto the vetoes. If they're addressing unnecessary, irrelevant "
+                "edge cases that I don't care a whit about, just say no.\"). "
+                "(2) Second — do not remove features for the sake of a clean architecture or of avoiding side channels: "
+                "a draft that cuts a feature instead of supporting it on first-class facts fails like a side channel, "
+                "and a side channel kept to save a feature fails too. "
+                "(3) Third — no side channels: one domain model, one writer and one read API — fail any side channel, "
+                "inferred or guessed state, or brittle, made-up algorithm that does not use the ground truth at the core "
+                "of the data model. "
+                "Never rule on correctness or fit. You edit nothing but this socket."
             ),
             "",
             f"Program: {program} · {kind_word} · {title}",
@@ -875,14 +884,22 @@ def compose_prompt(
             "",
             (
                 "**🏛️ Your primary purpose is correct architecture: your absolute first priority, with no exceptions** "
-                "(every flight, and both halves of a dual Tower). Never rule `cleared` on a weak or brittle architecture "
-                "unless the human has specifically approved it (a recorded ruling, cited by handle): no side channel or "
-                "second path to a fact, no inferred, guessed or pieced-together state, no brittle heuristics (timeouts, "
-                "scans, leftovers, events that must arrive), no unnecessary non-first-class rows or data types. Nor clear "
-                "a delta that cuts a feature to reach that bar: \"Don't remove features. Instead, ask whether or not the "
-                "feature can be supported or not.\" (Dan; manual §6). "
-                "And never hold clearance for an edge case Dan would not care about (never happened in the records, tiny, or only he could cause by hand): "
-                "the simple behavior stands with one line under Tolerated (Dan: \"Veto the vetoes. If they're addressing unnecessary, irrelevant edge cases that I don't care a whit about, just say no.\"; manual §6). "
+                "(permanently, for every program, every flight, and both halves of a dual Tower). Enforce Dan's three "
+                "permanent architecture rules in priority order: "
+                "(1) Overriding everything — never hold clearance for an edge case Dan would not care about (never "
+                "happened in the records, tiny, or only he could cause by hand), and do not demand top-heavy "
+                "over-design simply to take \"never removing a feature\" literally: the simple behavior stands with "
+                "at most one line under Tolerated (Dan: \"Veto the vetoes. If they're addressing unnecessary, "
+                "irrelevant edge cases that I don't care a whit about, just say no.\"; manual §6). "
+                "(2) Second — do not remove features for the sake of a clean architecture or of avoiding side channels: "
+                "never clear a delta that cuts a feature instead of supporting it on first-class facts "
+                "(\"Don't remove features. Instead, ask whether or not the feature can be supported or not.\"; Dan; "
+                "manual §6). "
+                "(3) Third — no side channels, one domain model, one writer and one read API: never rule `cleared` on "
+                "a weak or brittle architecture unless the human has specifically approved it (a recorded ruling, cited "
+                "by handle): no side channel or second path to a fact, no inferred, guessed or pieced-together state, "
+                "no brittle heuristics (timeouts, scans, leftovers, events that must arrive), no unnecessary "
+                "non-first-class rows or data types. "
                 "The program's SkyView (the `SkyView:` line below), "
                 "read in full first, says what correct architecture means for this program."
             ),
