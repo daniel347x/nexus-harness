@@ -39,9 +39,13 @@ ALL_14_PROFILES = frozenset({
     "claude_cast_worker",
     "claude_conductor",
     "claude_manager",
+    "claude_desk_run",
+    "claude_desk_grill",
     "agy_quick_worker",
     "agy_conductor",
     "agy_manager",
+    "agy_desk_run",
+    "agy_desk_grill",
 })
 
 ADAPTED_7_NATIVE_PROFILES = (
@@ -49,9 +53,13 @@ ADAPTED_7_NATIVE_PROFILES = (
     "claude_cast_worker",
     "claude_conductor",
     "claude_manager",
+    "claude_desk_run",
+    "claude_desk_grill",
     "agy_quick_worker",
     "agy_conductor",
     "agy_manager",
+    "agy_desk_run",
+    "agy_desk_grill",
 )
 
 LEAKED_MARKER_RE = re.compile(

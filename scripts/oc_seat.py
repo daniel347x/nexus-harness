@@ -568,36 +568,154 @@ def _validate_engine_launch_choice(
     return {"model": model, "canonical_model": canonical, "effort": variant, "model_ref": model}
 
 
+_COMPOSE_PROMPT_MODES: frozenset[str] = frozenset({"quick", "cast", "desk-run", "desk-grill"})
+_DESK_PROMPT_PROFILES: dict[tuple[str, str], str] = {
+    ("claude", "desk-run"): "claude_desk_run",
+    ("antigravity", "desk-run"): "agy_desk_run",
+    ("claude", "desk-grill"): "claude_desk_grill",
+    ("antigravity", "desk-grill"): "agy_desk_grill",
+}
+
+
 # @beacon[
 #   id=oc-seat@_compose_system_prompt,
-#   slice_labels=opc-agents-prompts,
+#   slice_labels=opc-agents-prompts,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Composes fresh native system_prompt for ordinary oc_seat launches: returns None on OpenCode, routes Claude mode='quick' to quick-worker and any other mode to cast-worker via seat_prompt or prompt_composer, routes Antigravity to agy_quick_worker regardless of mode, and refuses unsupported engines; v4 Desk launch routes currently bypass this helper and pass system_prompt=None.,
+#   comment=Composes fresh native Claude/Neon system_prompt from config/prompt_slots.toml for declared modes (quick, cast, desk-run, desk-grill), printing slot drift to stderr, refusing empty text or unknown mode/engine, and returning None on OpenCode.,
 # ]
 def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str | None:
     """Compose fresh Claude/Neon launch system_prompt via the declared doctrine builders."""
+    if engine not in ("opencode", "claude", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_engine: unsupported engine {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_engine",
+        )
+    if mode not in _COMPOSE_PROMPT_MODES:
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: unsupported prompt composition mode {mode!r} "
+            f"(expected one of {', '.join(sorted(_COMPOSE_PROMPT_MODES))})",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
     if engine == "opencode":
         return None
+    if mode in ("desk-run", "desk-grill"):
+        import prompt_composer
+
+        profile_id = _DESK_PROMPT_PROFILES[(engine, mode)]
+        composed = prompt_composer.compose(profile_id, agent=agent)
+        for warning in composed.get("drift") or ():
+            print(warning, file=sys.stderr)
+        text = composed.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise oc_backend.SeatError(
+                f"❌ empty_system_prompt: prompt profile {profile_id!r} rendered empty text",
+                oc_backend.EXIT_ERROR,
+                code="empty_system_prompt",
+            )
+        return text
     if engine == "claude":
         if agent:
             from claude_headless import seat_prompt
 
             if mode == "quick":
-                return seat_prompt.compose_quick_worker_prompt(agent)["text"]
-            return seat_prompt.compose_cast_worker_prompt(agent)["text"]
-        import prompt_composer
+                text = seat_prompt.compose_quick_worker_prompt(agent)["text"]
+            else:
+                text = seat_prompt.compose_cast_worker_prompt(agent)["text"]
+        else:
+            import prompt_composer
 
-        profile = "claude_quick_worker" if mode == "quick" else "claude_cast_worker"
-        return prompt_composer.compose(profile)["text"]
-    if engine == "antigravity":
-        from claude_headless import antigravity as agy_mod
+            profile = "claude_quick_worker" if mode == "quick" else "claude_cast_worker"
+            composed = prompt_composer.compose(profile)
+            for warning in composed.get("drift") or ():
+                print(warning, file=sys.stderr)
+            text = composed.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise oc_backend.SeatError(
+                f"❌ empty_system_prompt: Claude prompt for mode {mode!r} rendered empty text",
+                oc_backend.EXIT_ERROR,
+                code="empty_system_prompt",
+            )
+        return text
+    from claude_headless import antigravity as agy_mod
 
-        return agy_mod.compose_quick_worker_prompt(agent or "quick-neon-xhigh")["text"]
-    raise oc_backend.SeatError(
-        f"❌ invalid_engine: unsupported engine {engine!r}",
-        oc_backend.EXIT_ERROR,
-        code="invalid_engine",
+    text = agy_mod.compose_quick_worker_prompt(agent or "quick-neon-xhigh")["text"]
+    if not isinstance(text, str) or not text.strip():
+        raise oc_backend.SeatError(
+            f"❌ empty_system_prompt: Antigravity prompt for mode {mode!r} rendered empty text",
+            oc_backend.EXIT_ERROR,
+            code="empty_system_prompt",
+        )
+    return text
+
+
+# @beacon[
+#   id=oc-seat@prepare_launch_inputs,
+#   slice_labels=opc-agents-prompts,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Single per-engine launch-input builder over _validate_engine_launch_choice and _compose_system_prompt: resolves bare OpenCode agent model/effort via agent_catalog, keeps cwd=None on Antigravity (preserving private workspace + delete-guard hook) and str(REPO) on Claude, and leaves prompt_source attestation to _start_engine_session.,
+# ]
+def prepare_launch_inputs(
+    engine: str,
+    *,
+    mode: str,
+    agent: str | None = None,
+    model: str | None = None,
+    variant: str | None = None,
+    cwd: str | None = None,
+    allow_gpt62: bool = False,
+) -> dict[str, Any]:
+    """Resolve validated model/effort/agent, engine cwd, and native system_prompt for one fresh dispatch."""
+    if engine not in ("opencode", "claude", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_engine: unsupported engine {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_engine",
+        )
+    eff_model = model
+    eff_variant = variant
+    if engine == "opencode" and eff_model is None and agent is not None:
+        try:
+            spec = agent_catalog.require_agent(agent)
+        except agent_catalog.UnknownAgentError as err:
+            raise oc_backend.SeatError(
+                f"❌ unknown_agent: {err}",
+                oc_backend.EXIT_ERROR,
+                code="unknown_agent",
+            ) from None
+        eff_model = spec.model
+        eff_variant = eff_variant or spec.effort
+
+    validated = _validate_engine_launch_choice(
+        engine,
+        agent=agent,
+        model=eff_model,
+        variant=eff_variant,
+        allow_gpt62=allow_gpt62,
     )
+    eff_agent = validated.get("agent") or agent
+    if engine in ("claude", "antigravity"):
+        out_model = validated["canonical_model"]
+        out_variant = validated["effort"]
+    else:
+        out_model = eff_model
+        out_variant = eff_variant
+    if engine == "claude":
+        eff_cwd: str | None = cwd or str(REPO)
+    elif engine == "antigravity":
+        eff_cwd = cwd
+    else:
+        eff_cwd = None
+    system_prompt = _compose_system_prompt(engine, mode=mode, agent=eff_agent)
+    return {
+        "model": out_model,
+        "requested_model": validated["canonical_model"],
+        "variant": out_variant,
+        "agent": eff_agent,
+        "cwd": eff_cwd,
+        "system_prompt": system_prompt,
+    }
 
 
 def _resolve_prompt_source() -> str | None:

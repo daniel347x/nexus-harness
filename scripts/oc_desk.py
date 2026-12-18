@@ -262,7 +262,7 @@ def desk_page_text(
 #   id=opc-memory@desk_first_message,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Composes every Desk v4 run's M1 message carrying verbatim workflowy.desk_page standing instructions, explicit v4 CLI commands (rule --deliver, ask-proxy, finish), each claimed root/source message pair with prior_released_run_id retry notes and program bar/Grill Me mode, horizon pointer, and conversation feed (currently omits agents/memory/desk.md).,
+#   comment=Composes every Desk v4 run's M1 message carrying verbatim workflowy.desk_page standing instructions, the published Desk doctrine path (REPO/agents/memory/desk.md) after Desk page:, explicit v4 CLI commands (rule --deliver, ask-proxy, finish), each claimed root/source message pair with prior_released_run_id retry notes and program bar/Grill Me mode, horizon pointer, and conversation feed.,
 # ]
 def first_message(
     run_id: str,
@@ -284,6 +284,7 @@ def first_message(
         f"Working pages for helper sockets: {(cfg.get('workflowy') or {}).get('working_parent')}",
         f"Permission page: {(cfg.get('workflowy') or {}).get('permission_page')}",
         f"Desk page: {page_handle} · Dan's standing instructions; read it before you decide anything",
+        f"Desk doctrine: {REPO / 'agents/memory/desk.md'}",
         "Open cards first: oc.sh desk cards --open --json",
         f"Rule: oc.sh desk rule --run {run_id} --root M-<id> --deliver answer|to-program|to-manager|recorded --file drafts/1.yaml",
         f"Grill Me: oc.sh desk ask-proxy --run {run_id} --round-file rounds/round-1.yaml",
@@ -1099,7 +1100,7 @@ def _explain_brief(rid: str, ruling: Mapping[str, Any]) -> tuple[str, str]:
 #   id=opc-memory@desk_explain,
 #   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk_report', launcher='oc_desk.explain') before page capture or dispatch, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 with row='MGR_TOOL.desk_report' (never writing pre_c7_report); currently dispatches directly with system_prompt=None, prompt_source=None, cwd=None, and requested_model=None when desk_reports.writer is a bare agent string (bypassing _compose_system_prompt and _validate_engine_launch_choice).,
+#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk_report', launcher='oc_desk.explain'), resolving bare-string/dict writer specs and composing mode='quick' (never desk.md/proxy.md) through oc_seat.prepare_launch_inputs before page capture or dispatch, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 with row='MGR_TOOL.desk_report' (never writing pre_c7_report).,
 # ]
 def cmd_explain(
     args: Any,
@@ -1170,6 +1171,20 @@ def cmd_explain(
         )
     except BackgroundSeatError as err:
         return _emit_refusal(err.code, str(err), args)
+
+    import oc_backend
+    import oc_seat
+
+    try:
+        launch_inputs = oc_seat.prepare_launch_inputs(
+            seat_spec["engine"],
+            mode="quick",
+            agent=seat_spec["agent"],
+            model=seat_spec["requested_model"],
+            variant=seat_spec["variant"],
+        )
+    except oc_backend.SeatError as err:
+        return _emit_refusal(err.code or "invalid_argument", str(err), args)
     ts = time.time() if now is None else float(now)
 
     results: list[dict[str, Any]] = []
@@ -1194,8 +1209,6 @@ def cmd_explain(
                     r_data = _room_ok(room.desk_ruling(rid))["data"]
                     if r_data is not None:
                         targets.append((rid, r_data, None))
-
-        import oc_seat
 
         for rid, ruling, err_msg in targets:
             if err_msg is not None or ruling is None:
@@ -1231,16 +1244,19 @@ def cmd_explain(
                     "body": worker_body,
                     "m1_key": m1_key,
                     "delivery": "steer",
-                    "requested_model": seat_spec["requested_model"],
-                    "variant": seat_spec["variant"],
+                    "model": launch_inputs["model"],
+                    "requested_model": launch_inputs["requested_model"],
+                    "variant": launch_inputs["variant"],
                     "title": page_name,
-                    "agent": seat_spec["agent"],
+                    "agent": launch_inputs["agent"],
                     "row": "MGR_TOOL.desk_report",
                     "target": seat_spec["target"],
                     "no_wait": True,
                     "env": env,
                     "catalog": catalog,
                     "host": host,
+                    "cwd": launch_inputs["cwd"],
+                    "system_prompt": launch_inputs["system_prompt"],
                     "now": ts,
                 }
                 disp = (dispatch_fn or oc_seat.dispatch_two_tx)(**dispatch_kwargs)
@@ -1868,7 +1884,7 @@ def _find_grill_rounds(room: Room, run_id: str) -> list[tuple[int, dict[str, Any
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,opc-desk-rulings,opc-desk-delivery,
 #   kind=ast,
-#   comment=Runs Grill Me rounds on U2-P5 (role='desk-grill', row='MGR_TOOL') enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session) before dispatch, core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling; currently dispatches directly with system_prompt=None, prompt_source=None, and cwd=None (bypassing _compose_system_prompt and _validate_engine_launch_choice, and citing bare relative agents/memory/proxy.md only in M1).,
+#   comment=Runs Grill Me rounds on U2-P5 (role='desk-grill', row='MGR_TOOL') enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session), composing mode='desk-grill' (claude_desk_grill/agy_desk_grill carrying agents/memory/proxy.md, or None on OpenCode with published REPO/agents/memory/proxy.md M1 path) via oc_seat.prepare_launch_inputs before dispatch, core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
 # ]
 def cmd_ask_proxy(
     args: Any,
@@ -2040,34 +2056,53 @@ def cmd_ask_proxy(
                 except BackgroundSeatError as err:
                     raise StateRefused(err.code, str(err)) from None
 
+                import oc_backend
+
+                try:
+                    launch_inputs = oc_seat.prepare_launch_inputs(
+                        seat_spec["engine"],
+                        mode="desk-grill",
+                        agent=seat_spec["agent"],
+                        model=seat_spec["requested_model"],
+                        variant=seat_spec["variant"],
+                    )
+                except oc_backend.SeatError as err:
+                    raise StateRefused(err.code or "invalid_argument", str(err)) from None
+
                 m1_body = (
                     f"You are the Grill Me stand-in for Desk run {run_id} ({run_row.get('desk_label')}).\n"
-                    f"Follow {PROXY_AGENT_DOC}. Answer each round ask with `oc.sh room answer M-<id> --file F` "
+                    f"Follow {REPO / PROXY_AGENT_DOC}. Answer each round ask with `oc.sh room answer M-<id> --file F` "
                     "and close cleanly when finished."
                 )
-                disp = (dispatch_fn or oc_seat.dispatch_two_tx)(
-                    store=d.store,
-                    room=room,
-                    engine=seat_spec["engine"],
-                    role="desk-grill",
-                    program=None,
-                    socket=None,
-                    body=m1_body,
-                    m1_key=f"desk-grill:{run_id}",
-                    delivery="steer",
-                    parent=caller_id,
-                    requested_model=seat_spec["requested_model"],
-                    variant=seat_spec["variant"],
-                    title=f"Grill Me · {run_id}",
-                    agent=seat_spec["agent"],
-                    row="MGR_TOOL",
-                    target=seat_spec["target"],
-                    no_wait=True,
-                    env=env,
-                    catalog=catalog,
-                    host=host,
-                    now=ts,
-                )
+                try:
+                    disp = (dispatch_fn or oc_seat.dispatch_two_tx)(
+                        store=d.store,
+                        room=room,
+                        engine=seat_spec["engine"],
+                        role="desk-grill",
+                        program=None,
+                        socket=None,
+                        body=m1_body,
+                        m1_key=f"desk-grill:{run_id}",
+                        delivery="steer",
+                        parent=caller_id,
+                        model=launch_inputs["model"],
+                        requested_model=launch_inputs["requested_model"],
+                        variant=launch_inputs["variant"],
+                        title=f"Grill Me · {run_id}",
+                        agent=launch_inputs["agent"],
+                        row="MGR_TOOL",
+                        target=seat_spec["target"],
+                        no_wait=True,
+                        env=env,
+                        catalog=catalog,
+                        host=host,
+                        cwd=launch_inputs["cwd"],
+                        system_prompt=launch_inputs["system_prompt"],
+                        now=ts,
+                    )
+                except oc_backend.SeatError as err:
+                    raise StateRefused(err.code or "dispatch_failed", str(err)) from None
                 proxy_session = disp["session"]
 
             round_body = formats._dump(round_)
