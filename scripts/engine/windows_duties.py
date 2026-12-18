@@ -8,7 +8,8 @@
   while an open failed-attempt fault stands in `Room.unit_notice("windows", "workflowy-tab")`.
 - `windows_watch` (`job:oc-windows-watch`): native observation of Tailscale service, Serve mappings,
   NEXUS `system.ping` + broker endpoints, and Windows Task Scheduler `State`/`LastRunTime`/`LastTaskResult`
-  for configured tasks (`oc-tripwire-e`, `wsl-backup-watchdog`); zero file-age or mount substitutes.
+  for configured tasks (`oc-tripwire-e`, `wsl-backup-watchdog`), preceded by direct WSL integration
+  observations and first-fault evidence under [ap:X2LJEU]; no file-age health substitutes.
 
 All three duties read their `Room.unit_notice("windows", target)` predecessor BEFORE performing
 native reads and publish solely through `UnitNotices.observe` (zero private state store).
@@ -811,7 +812,7 @@ def workflowy_tab(
 #   id=engine.windows_duties@windows_watch,
 #   slice_labels=opc-engine,opc-engine-check,opc-mail,
 #   kind=ast,
-#   comment=D4-9 Duty 3 (job:oc-windows-watch, Design §5.1 act 11): reads config/windows_watch.toml and Room.unit_notice predecessors, performs native-only reads of Tailscale service, Serve mappings, NEXUS system.ping+broker, and Windows Task Scheduler State/LastRunTime/LastTaskResult (zero file-age or mount substitutes), and publishes through UnitNotices.observe (notices.py strips LastRunTime from canonical fault identity).,
+#   comment=Five-minute job:oc-windows-watch: first observes WSL/Windows App HTTP and fresh/keeper mounts with first-fault evidence via the core notice identity, then preserves native Tailscale/Serve, NEXUS and Task Scheduler checks; one Room predecessor and UnitNotices owner, no repair.,
 # ]
 def windows_watch(
     store: Any,
@@ -821,8 +822,14 @@ def windows_watch(
     read_nexus: Callable[..., Mapping[str, Any]] | None = None,
     unit_notices: Any = None,
     clock: Callable[[], float] = time.time,
+    read_integration: Callable[[], dict[str, Any]] | None = None,
+    integration_folder: Path | None = None,
 ) -> dict[str, Any]:
-    """Observe configured Windows-side targets strictly from native reads and publish via `UnitNotices.observe`."""
+    """Observe WSL integration and existing Windows targets; publish only through core notices."""
+    from . import wsl_integration
+    from .supervision import UnitNotices
+    from published_source import identity_from_file
+
     cfg = load_windows_watch_config(config_path)
     ts_cfg = cfg["tailscale"]
     service_name: str = ts_cfg["service"]
@@ -836,6 +843,50 @@ def windows_watch(
     now = float(clock())
     sender = "job:oc-windows-watch"
     observations: list[dict[str, Any]] = []
+
+    # Revision 1 [ap:X2LJEU]: independent Linux evidence must precede Windows-dependent duties.
+    prior = _read_predecessor(store, WINDOWS_MANAGER, "wsl-integration")
+    integration = (read_integration or wsl_integration.sample)()
+    integration["companion_source"] = identity_from_file(__file__)
+    outcomes = wsl_integration.categories(integration)
+    healthy = all(value == "success" for value in outcomes.values())
+    labels = {
+        "wsl_app": "App GET from WSL", "windows_app": "App GET from Windows",
+        "windows_control": "Windows OpenCode GET on port 4096",
+        "fresh_c": "C: read in the fresh view", "fresh_e": "E: read in the fresh view",
+        "keeper_c": "C: read in the keeper view", "keeper_e": "E: read in the keeper view",
+    }
+    fact = _base_watch_fact(
+        unit="wsl-integration", sender=sender, now=now,
+        meaning="all_clear" if healthy else "fault",
+        reason="recovered" if healthy else "infrastructure_failed",
+        native_facts=outcomes,
+        detail="; ".join(f"{labels[key]}: {value}" for key, value in outcomes.items())
+        + "\nNative observations: " + json.dumps(integration, sort_keys=True),
+    )
+    folder = integration_folder if integration_folder is not None else wsl_integration.evidence_folder()
+    evidence: dict[str, Any] = {}
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        wsl_integration.retain(folder, now)
+    except OSError as exc:
+        evidence["cleanup_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        if healthy:
+            wsl_integration.remember_success(folder, integration)
+        elif not UnitNotices.same_fault(prior, fact):
+            evidence.update(wsl_integration.capture(folder, integration))
+    except (OSError, ValueError) as exc:
+        evidence["capture_error"] = f"{type(exc).__name__}: {exc}"
+    fact["detail"] += (
+        "\nEvidence: " + json.dumps(evidence, sort_keys=True)
+        + "\n" + wsl_integration.CAPTURE_LIMIT
+        + "\nIndependent Cloudflare door: https://mgr.example-app.test/m"
+    )
+    observations.append({
+        "unit": "wsl-integration", "action": "healthy" if healthy else "fault",
+        "evidence": evidence, "notice_result": _observe_unit_notice(store, unit_notices, fact),
+    })
 
     # 1. Windows Tailscale service.
     _read_predecessor(store, WINDOWS_MANAGER, "tailscale")
@@ -1014,4 +1065,7 @@ def windows_watch(
                 action = "healthy"
         observations.append({"unit": task_name, "action": action, "notice_result": _observe_unit_notice(store, unit_notices, fact)})
 
-    return {"ok": True, "code": 0, "observed": len(observations), "observations": observations}
+    return {
+        "ok": True, "code": 0, "observed": len(observations), "observations": observations,
+        "companion_source": identity_from_file(__file__),
+    }
