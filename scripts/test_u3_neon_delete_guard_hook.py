@@ -567,8 +567,13 @@ def test_runtime_hook_validation_binding_generation_adopted_and_malformed_args(
         eng.close()
 
 
-def test_workspace_hooks_json_cq3_policy_private_vs_external_cwd(tmp_path: Path) -> None:
-    """CQ-3: write .agents/hooks.json ONLY in session_dir/workspace; external --cwd writes nothing and does not refuse."""
+def test_neon_workspace_hooks_and_add_dir_launch_attach_fork_and_builder_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 1A: always materialize private workspace hooks (PreInvocation + PreToolUse),
+    gate --add-dir by resolved path across launch/attach/fork, preserve external cwd untouched,
+    and honor strict 5-arg legacy builders vs add_dirs/**kwargs builders and build_launch."""
     eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
     h = _make_host(tmp_path, eng)
 
@@ -579,8 +584,86 @@ def test_workspace_hooks_json_cq3_policy_private_vs_external_cwd(tmp_path: Path)
     sentinel_hooks = '{"custom-user-hook": {"Stop": []}}\n'
     (external_existing / ".agents" / "hooks.json").write_text(sentinel_hooks, encoding="utf-8")
 
+    recorded_add_dirs: list[tuple[str, int, Any]] = []
+
+    def _add_dirs_builder(
+        *,
+        execution_id: str,
+        generation: int,
+        run_dir: Path,
+        host_socket: Path,
+        binding: str,
+        add_dirs: Any = (),
+    ) -> dict[str, Any]:
+        recorded_add_dirs.append((execution_id, generation, tuple(add_dirs)))
+        return _stub_builder(
+            execution_id=execution_id,
+            generation=generation,
+            run_dir=run_dir,
+            host_socket=host_socket,
+            binding=binding,
+        )
+
+    def _kwargs_builder(
+        *,
+        execution_id: str,
+        generation: int,
+        run_dir: Path,
+        host_socket: Path,
+        binding: str,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        recorded_add_dirs.append((execution_id, generation, tuple(extra.get("add_dirs", ()))))
+        return _stub_builder(
+            execution_id=execution_id,
+            generation=generation,
+            run_dir=run_dir,
+            host_socket=host_socket,
+            binding=binding,
+        )
+
+    def _assert_hooks_payload(hooks_path: Path, binding: str | None = None) -> None:
+        assert hooks_path.is_file()
+        raw_text = hooks_path.read_text(encoding="utf-8")
+        if binding:
+            assert binding not in raw_text
+        doc = json.loads(raw_text)
+        assert set(doc.keys()) == {"engine-room"}
+        eng_room = doc["engine-room"]
+        assert set(eng_room.keys()) == {"PreInvocation", "PreToolUse"}
+        # PreInvocation is a flat handler list (no matcher wrapper).
+        pre_inv = eng_room["PreInvocation"]
+        assert isinstance(pre_inv, list) and len(pre_inv) == 1
+        assert pre_inv[0]["type"] == "command"
+        assert "matcher" not in pre_inv[0]
+        assert "timeout" not in pre_inv[0]
+        assert "agy_hooks.py" in pre_inv[0]["command"]
+        # PreToolUse keeps its matcher='run_command' group.
+        pre_tool = eng_room["PreToolUse"]
+        assert isinstance(pre_tool, list) and len(pre_tool) == 1
+        assert pre_tool[0]["matcher"] == "run_command"
+        assert pre_tool[0]["hooks"][0]["type"] == "command"
+        assert pre_tool[0]["hooks"][0]["command"] == pre_inv[0]["command"]
+
     async def _run() -> None:
-        # 1. Default workspace (cwd=None) -> creates session_dir/workspace/.agents/hooks.json.
+        # 1. Strict legacy 5-arg builder (_stub_builder) still succeeds with no TypeError.
+        res_legacy = await h.antigravity.launch(
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            cwd=str(external_clean),
+            system_prompt="legacy builder ext cwd",
+            role="worker",
+            auto_setup=False,
+        )
+        _assert_hooks_payload(
+            Path(res_legacy["run_dir"]) / "workspace" / ".agents" / "hooks.json",
+            h.antigravity.sessions[res_legacy["execution_id"][4:]].binding,
+        )
+        assert not (external_clean / ".agents").exists()
+
+        # 2. Explicit add_dirs-accepting builder:
+        #    (a) Default private workspace (cwd=None) -> add_dirs == ().
+        h.antigravity.builder = _add_dirs_builder
         res_priv = await h.antigravity.launch(
             model="antigravity/gemini-4-neon",
             effort="xhigh",
@@ -588,10 +671,11 @@ def test_workspace_hooks_json_cq3_policy_private_vs_external_cwd(tmp_path: Path)
             role="worker",
             auto_setup=False,
         )
-        priv_hooks = Path(res_priv["run_dir"]) / "workspace" / ".agents" / "hooks.json"
-        assert priv_hooks.is_file()
+        priv_ws = (Path(res_priv["run_dir"]) / "workspace").resolve()
+        _assert_hooks_payload(priv_ws / ".agents" / "hooks.json")
+        assert recorded_add_dirs[-1] == (res_priv["execution_id"], 1, ())
 
-        # 2. Explicit external cwd with no .agents/ -> succeeds, creates NO hooks.json anywhere.
+        #    (b) Explicit clean external cwd -> private hooks materialized, external cwd untouched, add_dirs=(private_ws,).
         res_ext1 = await h.antigravity.launch(
             model="antigravity/gemini-4-neon",
             effort="xhigh",
@@ -600,10 +684,13 @@ def test_workspace_hooks_json_cq3_policy_private_vs_external_cwd(tmp_path: Path)
             role="worker",
             auto_setup=False,
         )
+        ext1_ws = (Path(res_ext1["run_dir"]) / "workspace").resolve()
+        _assert_hooks_payload(ext1_ws / ".agents" / "hooks.json")
         assert not (external_clean / ".agents").exists()
-        assert not (Path(res_ext1["run_dir"]) / "workspace" / ".agents" / "hooks.json").exists()
+        assert recorded_add_dirs[-1] == (res_ext1["execution_id"], 1, (str(ext1_ws),))
+        assert Room.over(eng).session(res_ext1["execution_id"], live=False)["data"]["cwd"] == str(external_clean)
 
-        # 3. Explicit external cwd with pre-existing .agents/hooks.json -> succeeds, never clobbers it.
+        #    (c) Explicit external cwd with pre-existing .agents/hooks.json -> external hooks byte-identical.
         res_ext2 = await h.antigravity.launch(
             model="antigravity/gemini-4-neon",
             effort="xhigh",
@@ -612,8 +699,102 @@ def test_workspace_hooks_json_cq3_policy_private_vs_external_cwd(tmp_path: Path)
             role="worker",
             auto_setup=False,
         )
+        ext2_ws = (Path(res_ext2["run_dir"]) / "workspace").resolve()
+        _assert_hooks_payload(ext2_ws / ".agents" / "hooks.json")
         assert (external_existing / ".agents" / "hooks.json").read_text(encoding="utf-8") == sentinel_hooks
-        assert not (Path(res_ext2["run_dir"]) / "workspace" / ".agents" / "hooks.json").exists()
+        assert recorded_add_dirs[-1] == (res_ext2["execution_id"], 1, (str(ext2_ws),))
+
+        #    (d) Symlink / trailing-slash / '..' alias resolving to private_ws -> add_dirs == ().
+        alias_id = f"agy-{uuid.uuid4()}"
+        alias_ws = h.root / "antigravity" / alias_id[4:] / "workspace"
+        alias_ws.mkdir(parents=True, exist_ok=True)
+        ws_symlink = tmp_path / "ws_alias_link"
+        ws_symlink.symlink_to(alias_ws)
+        alias_cwd = f"{tmp_path}/../{tmp_path.name}/{ws_symlink.name}/"
+        h.antigravity.builder = _kwargs_builder
+        res_alias = await h.antigravity.launch(
+            execution_id=alias_id,
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            cwd=alias_cwd,
+            system_prompt="symlink alias ws",
+            role="worker",
+            auto_setup=False,
+        )
+        _assert_hooks_payload(alias_ws / ".agents" / "hooks.json")
+        assert recorded_add_dirs[-1] == (alias_id, 1, ())
+
+        #    (e) Runtime.fork inheriting private base workspace -> child hooks materialized & add_dirs=(child_ws,).
+        base_id = res_priv["execution_id"]
+        with eng.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET model = 'antigravity/gemini-4-neon', engine_session_id = ? WHERE id = ?",
+                (str(uuid.uuid4()), base_id),
+            )
+        h.antigravity.builder = _add_dirs_builder
+        res_fork = await h.antigravity.fork(
+            source_execution_id=base_id,
+            auto_setup=False,
+        )
+        fork_ws = (Path(res_fork["run_dir"]) / "workspace").resolve()
+        _assert_hooks_payload(fork_ws / ".agents" / "hooks.json")
+        assert recorded_add_dirs[-1] == (res_fork["execution_id"], 1, (str(fork_ws),))
+        assert Room.over(eng).session(res_fork["execution_id"], live=False)["data"]["cwd"] == str(priv_ws)
+
+        #    (f) Runtime._attach (resume) on external cwd AND on symlink-alias cwd -> resolved-path gating matches launch.
+        for attach_exec_id, expected_add_dirs in (
+            (res_ext1["execution_id"], (str(ext1_ws),)),
+            (alias_id, ()),
+        ):
+            sid = attach_exec_id[4:]
+            old_sess = h.antigravity.sessions[sid]
+            scope_dir = h.antigravity.cgroup_root / old_sess.run_scope.lstrip("/")
+            (scope_dir / "cgroup.events").write_text("populated 0\nfrozen 0\n", encoding="utf-8")
+            old_sess.process.terminate()
+            await asyncio.wait_for(old_sess.drained_event.wait(), timeout=5.0)
+            with eng.write("state") as tx:
+                tx.execute(
+                    "UPDATE sessions SET model = 'antigravity/gemini-4-neon', "
+                    "engine_session_id = ?, drained_generation = 1 WHERE id = ?",
+                    (str(uuid.uuid4()), attach_exec_id),
+                )
+            # Remove hooks.json first to prove _attach re-materializes it.
+            hooks_file = Path(old_sess.run_dir).parent / "workspace" / ".agents" / "hooks.json"
+            hooks_file.unlink()
+            res_att = await h.antigravity._attach(
+                mode="resume",
+                execution_id=attach_exec_id,
+                expect_generation=1,
+                auto_setup=False,
+            )
+            assert res_att["generation"] == 2
+            _assert_hooks_payload(hooks_file)
+            assert recorded_add_dirs[-1] == (attach_exec_id, 2, expected_add_dirs)
+
+        # 3. Production build_launch(..., add_dirs=...) appends repeatable --add-dir pairs.
+        from claude_headless import launch as claude_launch
+
+        monkeypatch.setattr(claude_launch, "resolve_workflowy_endpoint", lambda: {"url": "http://127.0.0.1:9/mcp"})
+        monkeypatch.setattr(claude_launch, "_resolve_bearer", lambda _env: "test-bearer")
+        spec_none = antigravity.build_launch(
+            execution_id=f"agy-{uuid.uuid4()}",
+            generation=1,
+            run_dir=tmp_path / "bl-none",
+            host_socket=h.socket_path,
+            binding="b-none",
+        )
+        assert "--add-dir" not in spec_none["argv"]
+        spec_two = antigravity.build_launch(
+            execution_id=f"agy-{uuid.uuid4()}",
+            generation=1,
+            run_dir=tmp_path / "bl-two",
+            host_socket=h.socket_path,
+            binding="b-two",
+            add_dirs=(str(ext1_ws), str(ext2_ws)),
+        )
+        argv = spec_two["argv"]
+        pairs = [(argv[i], argv[i + 1]) for i in range(len(argv) - 1) if argv[i] == "--add-dir"]
+        assert pairs == [("--add-dir", str(ext1_ws)), ("--add-dir", str(ext2_ws))]
 
     try:
         asyncio.run(_run())
@@ -1070,6 +1251,613 @@ def test_neon_pretooluse_managed_store_denies_with_purge_hint_and_zero_desk_noti
         finally:
             server.close()
             await server.wait_closed()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        _terminate_sessions(h)
+        eng.close()
+
+
+def test_neon_hook_transcript_path_validation_child_subagent_stale_adopted_and_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 1A: conversation-scoped transcript_path validation, memo, adopted DB check,
+    child subagent isolation + delete-guard preservation, stale-generation non-conflict,
+    and confirmed same-generation PreInvocation/PreToolUse conflict stop without overwriting."""
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _seed_delete_guard_mode(eng, "enforce")
+    h = _make_host(tmp_path, eng)
+
+    stop_calls: list[dict[str, Any]] = []
+
+    async def _spy_stop_generation(owner, session_id, generation, **kwargs):
+        stop_calls.append({"session_id": session_id, "generation": generation, **kwargs})
+        return {"status": "stopped", "code": None, "reason": kwargs.get("reason"), "pids": []}
+
+    monkeypatch.setattr(antigravity.close_task, "stop_generation", _spy_stop_generation)
+
+    cas_calls: list[tuple[str, int, str]] = []
+    real_record = session_writers.record_transcript_path
+
+    def _spy_record(tx, *, session, generation, transcript_path):
+        cas_calls.append((session, generation, transcript_path))
+        return real_record(tx, session=session, generation=generation, transcript_path=transcript_path)
+
+    monkeypatch.setattr(antigravity.session_writers, "record_transcript_path", _spy_record)
+
+    parent_cid = str(uuid.uuid4())
+    child_cid = str(uuid.uuid4())
+    parent_adir = tmp_path / "brain" / parent_cid
+    parent_tpath = parent_adir / ".system_generated" / "logs" / "transcript_full.jsonl"
+    parent_tpath.parent.mkdir(parents=True, exist_ok=True)
+    parent_tpath.write_text('{"step_index":1}\n', encoding="utf-8")
+
+    child_adir = tmp_path / "brain" / child_cid
+    child_tpath = child_adir / ".system_generated" / "logs" / "transcript_full.jsonl"
+    child_tpath.parent.mkdir(parents=True, exist_ok=True)
+    child_tpath.write_text('{"step_index":1}\n', encoding="utf-8")
+
+    # Symlink / escape fixtures for negative validation cases.
+    outside_file = tmp_path / "outside" / "transcript_full.jsonl"
+    outside_file.parent.mkdir(parents=True, exist_ok=True)
+    outside_file.write_text('{"escape":1}\n', encoding="utf-8")
+    sym_tpath = parent_adir / "sym_logs" / "transcript_full.jsonl"
+    sym_tpath.parent.mkdir(parents=True, exist_ok=True)
+    sym_tpath.symlink_to(outside_file)
+    escape_dir = parent_adir / "escape_dir"
+    escape_dir.symlink_to(outside_file.parent)
+    sym_adir = tmp_path / "sym-brain" / parent_cid
+    sym_adir.parent.mkdir(parents=True, exist_ok=True)
+    sym_adir.symlink_to(parent_adir)
+
+    async def _run() -> None:
+        launched = await h.antigravity.launch(
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            system_prompt="neon path validation test",
+            role="worker",
+            auto_setup=False,
+        )
+        exec_id = launched["execution_id"]
+        sid = exec_id[4:]
+        sess = h.antigravity.sessions[sid]
+        sess.engine_session_id = parent_cid
+        good_binding = sess.binding
+        assert isinstance(good_binding, str)
+
+        # 1. Invalid/missing transcriptPath & artifactDirectoryPath -> logged, NULL preserved, no terminate.
+        invalid_cases = [
+            {"hookEventName": "PreInvocation", "conversationId": parent_cid},
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(parent_adir),
+                "transcriptPath": "relative/transcript_full.jsonl",
+            },
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(tmp_path / "brain" / "wrong-cid"),
+                "transcriptPath": str(tmp_path / "brain" / "wrong-cid" / "transcript_full.jsonl"),
+            },
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(parent_adir),
+                "transcriptPath": str(parent_adir / ".system_generated" / "logs" / "wrong_name.jsonl"),
+            },
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(parent_adir),
+                "transcriptPath": str(parent_adir / ".." / child_cid / ".system_generated" / "logs" / "transcript_full.jsonl"),
+            },
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(parent_adir),
+                "transcriptPath": str(sym_tpath),
+            },
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(parent_adir),
+                "transcriptPath": str(escape_dir / "transcript_full.jsonl"),
+            },
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": parent_cid,
+                "artifactDirectoryPath": str(sym_adir),
+                "transcriptPath": str(sym_adir / ".system_generated" / "logs" / "transcript_full.jsonl"),
+            },
+        ]
+        with caplog.at_level("WARNING"):
+            for bad_payload in invalid_cases:
+                res = await h.antigravity.dispatch(
+                    operation="_hook",
+                    execution_id=exec_id,
+                    generation=1,
+                    binding=good_binding,
+                    raw=json.dumps(bad_payload),
+                )
+                assert json.loads(res["response_text"]) == {}
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec_id,))[0]["transcript_path"] is None
+        assert cas_calls == []
+        assert stop_calls == []
+        assert sess.closing is False
+
+        # Invalid transcriptPath on PreToolUse STILL evaluates delete_guard normally.
+        bad_pretool = _pretool_payload(command='rm -rf "$HOME"', call_id="toolu_invalid_tpath", cwd=str(tmp_path))
+        bad_pretool["conversationId"] = parent_cid
+        bad_pretool["artifactDirectoryPath"] = str(parent_adir)
+        bad_pretool["transcriptPath"] = str(sym_tpath)
+        res_bad_pt = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(bad_pretool),
+        )
+        assert json.loads(res_bad_pt["response_text"])["decision"] == "deny"
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec_id,))[0]["transcript_path"] is None
+        assert stop_calls == []
+        assert sess.closing is False
+
+        # 2. Matching conversationId on PreInvocation -> records once, repeat hits memo with 0 extra DB writes.
+        valid_preinv = {
+            "hookEventName": "PreInvocation",
+            "conversationId": parent_cid,
+            "artifactDirectoryPath": str(parent_adir),
+            "transcriptPath": str(parent_tpath),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+        }
+        res_ok1 = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(valid_preinv),
+        )
+        assert json.loads(res_ok1["response_text"]) == {}
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec_id,))[0]["transcript_path"] == str(parent_tpath)
+        assert len(cas_calls) == 1
+        assert getattr(sess, "_recorded_transcript_path", None) == str(parent_tpath)
+
+        res_ok2 = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(valid_preinv),
+        )
+        assert json.loads(res_ok2["response_text"]) == {}
+        assert len(cas_calls) == 1  # Memo hit skipped redundant DB write!
+
+        # 3. Child subagent (distinct conversationId) -> skips recording without conflict; PreToolUse delete_guard stays active!
+        child_preinv = {
+            "hookEventName": "PreInvocation",
+            "conversationId": child_cid,
+            "rootConversationId": parent_cid,
+            "artifactDirectoryPath": str(child_adir),
+            "transcriptPath": str(child_tpath),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+        }
+        res_child_pi = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(child_preinv),
+        )
+        assert json.loads(res_child_pi["response_text"]) == {}
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec_id,))[0]["transcript_path"] == str(parent_tpath)
+        assert stop_calls == []
+        assert sess.closing is False
+
+        child_pretool = _pretool_payload(command='rm -rf "$HOME"', call_id="toolu_child_sub", cwd=str(tmp_path))
+        child_pretool["conversationId"] = child_cid
+        child_pretool["artifactDirectoryPath"] = str(child_adir)
+        child_pretool["transcriptPath"] = str(child_tpath)
+        res_child_pt = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(child_pretool),
+        )
+        assert json.loads(res_child_pt["response_text"])["decision"] == "deny"
+        assert Room.over(eng).message_by_key(f"delete-guard:{exec_id}:toolu_child_sub")["ok"] is True
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec_id,))[0]["transcript_path"] == str(parent_tpath)
+        assert stop_calls == []
+        assert sess.closing is False
+
+        # 4. Warm-adopted Native starts with _recorded_transcript_path = None -> verifies DB CAS once on first hook.
+        adopted_sess = antigravity.Native(
+            h.antigravity,
+            sid=sid,
+            execution_id=exec_id,
+            generation=1,
+            process=sess.process,
+            spool_path=sess.spool_path,
+            run_dir=sess.run_dir,
+            run_scope=sess.run_scope,
+            engine_session_id=parent_cid,
+            boot_id=sess.boot_id,
+            binding=good_binding,
+            adopted=True,
+        )
+        assert getattr(adopted_sess, "_recorded_transcript_path", "MISSING") is None
+        h.antigravity.sessions[sid] = adopted_sess
+        await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(valid_preinv),
+        )
+        assert len(cas_calls) == 2  # Adopted instance verified DB CAS once!
+        assert adopted_sess._recorded_transcript_path == str(parent_tpath)
+
+        # 5. PreToolUse can record transcript_path on first matching hook when DB starts NULL.
+        launched2 = await h.antigravity.launch(
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            system_prompt="pretool path test",
+            role="worker",
+            auto_setup=False,
+        )
+        exec2 = launched2["execution_id"]
+        sess2 = h.antigravity.sessions[exec2[4:]]
+        cid2 = str(uuid.uuid4())
+        sess2.engine_session_id = cid2
+        adir2 = tmp_path / "brain" / cid2
+        tpath2 = adir2 / ".system_generated" / "logs" / "transcript_full.jsonl"
+        tpath2.parent.mkdir(parents=True, exist_ok=True)
+        pt2 = _pretool_payload(command="ls -la", call_id="toolu_pt_record", cwd=str(tmp_path))
+        pt2["conversationId"] = cid2
+        pt2["artifactDirectoryPath"] = str(adir2)
+        pt2["transcriptPath"] = str(tpath2)
+        res_pt2 = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec2,
+            generation=1,
+            binding=sess2.binding,
+            raw=json.dumps(pt2),
+        )
+        assert json.loads(res_pt2["response_text"]) == {"decision": "allow"}
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec2,))[0]["transcript_path"] == str(tpath2)
+
+        # 6. Stale / superseded generation (DB advanced to generation 2) -> CAS False, reread sees != gen -> NO conflict stop!
+        other_tpath2 = adir2 / "alt" / "transcript_full.jsonl"
+        other_tpath2.parent.mkdir(parents=True, exist_ok=True)
+        with eng.write("state") as tx:
+            tx.execute("UPDATE sessions SET generation = 2 WHERE id = ?", (exec2,))
+        stale_preinv = {
+            "hookEventName": "PreInvocation",
+            "conversationId": cid2,
+            "artifactDirectoryPath": str(adir2),
+            "transcriptPath": str(other_tpath2),
+        }
+        res_stale = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec2,
+            generation=1,
+            binding=sess2.binding,
+            raw=json.dumps(stale_preinv),
+        )
+        assert json.loads(res_stale["response_text"]) == {}
+        assert sess2.closing is False
+        assert stop_calls == []
+        assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec2,))[0]["transcript_path"] == str(tpath2)
+
+        # 7. Confirmed same-generation conflict on PreToolUse -> deny + closing + stop_generation, close_requested_at NULL.
+        with eng.write("state") as tx:
+            tx.execute("UPDATE sessions SET generation = 1 WHERE id = ?", (exec2,))
+        conflict_pt2 = _pretool_payload(command="ls -la", call_id="toolu_pt_conflict", cwd=str(tmp_path))
+        conflict_pt2["conversationId"] = cid2
+        conflict_pt2["artifactDirectoryPath"] = str(adir2)
+        conflict_pt2["transcriptPath"] = str(other_tpath2)
+        res_conf_pt = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec2,
+            generation=1,
+            binding=sess2.binding,
+            raw=json.dumps(conflict_pt2),
+        )
+        out_conf_pt = json.loads(res_conf_pt["response_text"])
+        assert set(out_conf_pt.keys()) == {"decision", "reason"}
+        assert out_conf_pt["decision"] == "deny"
+        assert "conflicting transcript_path" in out_conf_pt["reason"]
+        assert sess2.closing is True
+        await h.antigravity.await_hook_threads()
+        assert len(stop_calls) == 1
+        assert stop_calls[0]["session_id"] == exec2
+        assert stop_calls[0]["generation"] == 1
+        assert stop_calls[0]["reason"] == "close"
+        row2 = eng.read("SELECT transcript_path, close_requested_at FROM sessions WHERE id = ?", (exec2,))[0]
+        assert row2["transcript_path"] == str(tpath2)
+        assert row2["close_requested_at"] is None
+
+        # 8. Confirmed same-generation conflict on PreInvocation -> strict protojson terminate (no top-level errorMessage)
+        #    and does NOT set closing on a replacement generation if live generation already advanced.
+        conflict_path1 = parent_adir / "alt_logs" / "transcript_full.jsonl"
+        conflict_path1.parent.mkdir(parents=True, exist_ok=True)
+        conflict_preinv = {
+            "hookEventName": "PreInvocation",
+            "conversationId": parent_cid,
+            "artifactDirectoryPath": str(parent_adir),
+            "transcriptPath": str(conflict_path1),
+        }
+        res_conf_pi = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(conflict_preinv),
+        )
+        out_conf_pi = json.loads(res_conf_pi["response_text"])
+        assert set(out_conf_pi.keys()) == {"injectSteps", "terminationBehavior"}
+        assert "errorMessage" not in out_conf_pi
+        assert out_conf_pi["terminationBehavior"] == "terminate"
+        assert len(out_conf_pi["injectSteps"]) == 1
+        assert set(out_conf_pi["injectSteps"][0].keys()) == {"errorMessage"}
+        assert "conflicting transcript_path" in out_conf_pi["injectSteps"][0]["errorMessage"]["userMessage"]
+        assert adopted_sess.closing is True
+        await h.antigravity.await_hook_threads()
+        assert len(stop_calls) == 2
+        assert stop_calls[1]["session_id"] == exec_id
+        assert stop_calls[1]["generation"] == 1
+        assert stop_calls[1]["reason"] == "close"
+        row1 = eng.read("SELECT transcript_path, close_requested_at FROM sessions WHERE id = ?", (exec_id,))[0]
+        assert row1["transcript_path"] == str(parent_tpath)
+        assert row1["close_requested_at"] is None
+
+        # Replacement generation guard: _schedule_conflict_stop for gen 1 never marks gen 2 closing.
+        replacement = antigravity.Native(
+            h.antigravity,
+            sid=sid,
+            execution_id=exec_id,
+            generation=2,
+            process=sess.process,
+            spool_path=sess.spool_path,
+            run_dir=sess.run_dir,
+            engine_session_id=parent_cid,
+            boot_id=sess.boot_id,
+            binding=good_binding,
+        )
+        h.antigravity.sessions[sid] = replacement
+        h.antigravity._schedule_conflict_stop(
+            {
+                "execution_id": exec_id,
+                "generation": 1,
+                "witness": sess.process.proof,
+                "run_scope": sess.run_scope,
+                "recorded_boot_id": sess.boot_id,
+            }
+        )
+        assert replacement.closing is False
+        await h.antigravity.await_hook_threads()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        _terminate_sessions(h)
+        eng.close()
+
+
+def test_concurrent_duplicate_preinvocation_bridge_matching_and_conflict_drain_proof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Q1.3 / R2 required production-path proof: two concurrent real agy_hooks.py PreInvocation
+    subprocesses through real AF_UNIX Host + Runtime._handle_hook + hook lock + record_transcript_path
+    + DeliveryQueue + held stop_generation + Native.send refusal + Host.drain_and_exit exclusion."""
+    from claude_headless import restart_record
+
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _seed_delete_guard_mode(eng, "enforce")
+    h = _make_host(tmp_path, eng)
+    h.start_operation = "op-conflict-drain"
+    with h.store.transaction() as db:
+        db.execute(
+            """INSERT INTO restart_operations (
+                   operation_id, kind, target_commit, warm_after_compact,
+                   old_host_pid, old_host_pid_start, old_host_boot_id,
+                   old_host_drained, phase, created_at, updated_at
+               ) VALUES ('op-conflict-drain', 'warm', 'abc123', 0, ?, ?, ?, 0, 'stopping_old', 1.0, 1.0)""",
+            (h.own_witness["pid"], h.own_witness["pid_start"], h.own_witness["boot_id"]),
+        )
+
+    cid = str(uuid.uuid4())
+    artifact_dir = tmp_path / "brain" / cid
+    tpath_a = artifact_dir / ".system_generated" / "logs" / "transcript_full.jsonl"
+    tpath_b = artifact_dir / "alt_logs" / "transcript_full.jsonl"
+    tpath_a.parent.mkdir(parents=True, exist_ok=True)
+    tpath_b.parent.mkdir(parents=True, exist_ok=True)
+    tpath_a.write_text('{"step_index":1}\n', encoding="utf-8")
+    tpath_b.write_text('{"step_index":1}\n', encoding="utf-8")
+
+    step_output = artifact_dir / ".system_generated" / "steps" / "2" / "output.txt"
+    step_output.parent.mkdir(parents=True, exist_ok=True)
+    step_output.write_text("CONCURRENT_RETAINED_MARKER_" + ("Z" * 4096), encoding="utf-8")
+
+    cas_calls: list[tuple[str, int, str]] = []
+    real_record = session_writers.record_transcript_path
+
+    def _spy_record(tx, *, session, generation, transcript_path):
+        cas_calls.append((session, generation, transcript_path))
+        return real_record(tx, session=session, generation=generation, transcript_path=transcript_path)
+
+    monkeypatch.setattr(antigravity.session_writers, "record_transcript_path", _spy_record)
+
+    async def _run() -> None:
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+        stop_invocations: list[dict[str, Any]] = []
+
+        async def _held_stop_generation(owner, session_id, generation, **kwargs):
+            stop_invocations.append({"session_id": session_id, "generation": generation, **kwargs})
+            stop_entered.set()
+            await release_stop.wait()
+            return {"status": "stopped", "code": None, "reason": kwargs.get("reason"), "pids": []}
+
+        monkeypatch.setattr(antigravity.close_task, "stop_generation", _held_stop_generation)
+
+        server = await asyncio.start_unix_server(h.connection, path=str(h.socket_path))
+        h.server = server
+        try:
+            launched = await h.antigravity.launch(
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                system_prompt="concurrent hook proof",
+                role="worker",
+                auto_setup=False,
+            )
+            exec_id = launched["execution_id"]
+            sid = exec_id[4:]
+            sess = h.antigravity.sessions[sid]
+            sess.engine_session_id = cid
+            sess.setup_complete = True
+            sess.ready.set()
+            assert isinstance(sess.binding, str)
+
+            hook_env = {
+                **os.environ,
+                "AGY_CONTEXT_EXECUTION_ID": exec_id,
+                "AGY_CONTEXT_GENERATION": "1",
+                "AGY_CONTEXT_BINDING": sess.binding,
+                "AGY_CONTEXT_HOST_SOCKET": str(h.socket_path),
+                "AGY_SCRIPTS": _SCRIPTS,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+
+            async def _invoke(payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+                return await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-B", str(HOOK_SCRIPT)],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    env=hook_env,
+                    check=False,
+                )
+
+            # Seed retained Workflowy payload via real PostToolUse.
+            post_res = await _invoke(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": cid,
+                    "artifactDirectoryPath": str(artifact_dir),
+                    "stepIdx": 2,
+                    "toolCall": {
+                        "id": "call_wf_conc_1",
+                        "name": "mcp_workflowy_node",
+                        "args": {"verb": "read", "params": {"node_handle": "[ap:CONC01]"}},
+                    },
+                    "result": "The tool's output was truncated due to being too long.",
+                }
+            )
+            assert post_res.returncode == 0, post_res.stderr
+
+            # Part A: Two CONCURRENT matching PreInvocation subprocesses -> 1 CAS write, 1 injectSteps, 1 benign {}.
+            match_payload = {
+                "hookEventName": "PreInvocation",
+                "conversationId": cid,
+                "rootConversationId": cid,
+                "artifactDirectoryPath": str(artifact_dir),
+                "transcriptPath": str(tpath_a),
+                "invocationNum": 0,
+                "initialNumSteps": 3,
+                "cwd": str(tmp_path),
+            }
+            with caplog.at_level("WARNING"):
+                r1, r2 = await asyncio.gather(_invoke(match_payload), _invoke(match_payload))
+            assert r1.returncode == 0 and r2.returncode == 0
+            outs = [json.loads(r1.stdout), json.loads(r2.stdout)]
+            injected = [o for o in outs if "injectSteps" in o]
+            empty = [o for o in outs if o == {}]
+            assert len(injected) == 1 and len(empty) == 1
+            assert "CONCURRENT_RETAINED_MARKER_" in "".join(s["userMessage"] for s in injected[0]["injectSteps"])
+            assert any("initialNumSteps=3 <= watermark=3" in rec.getMessage() for rec in caplog.records)
+            assert len(cas_calls) == 1
+            assert eng.read("SELECT transcript_path FROM sessions WHERE id = ?", (exec_id,))[0]["transcript_path"] == str(tpath_a)
+
+            # Part B: Two CONCURRENT conflicting PreInvocation subprocesses while stop_generation is held.
+            conflict_payload = {
+                "hookEventName": "PreInvocation",
+                "conversationId": cid,
+                "rootConversationId": cid,
+                "artifactDirectoryPath": str(artifact_dir),
+                "transcriptPath": str(tpath_b),
+                "invocationNum": 1,
+                "initialNumSteps": 4,
+                "cwd": str(tmp_path),
+            }
+            c1, c2 = await asyncio.gather(_invoke(conflict_payload), _invoke(conflict_payload))
+            assert c1.returncode == 0 and c2.returncode == 0
+            for res in (c1, c2):
+                parsed = json.loads(res.stdout)
+                assert set(parsed.keys()) == {"injectSteps", "terminationBehavior"}
+                assert "errorMessage" not in parsed
+                assert parsed["terminationBehavior"] == "terminate"
+                assert "conflicting transcript_path" in parsed["injectSteps"][0]["errorMessage"]["userMessage"]
+
+            # Synchronous closing is set BEFORE stop_generation finishes; concurrent Native.send refuses session_closing!
+            assert sess.closing is True
+            send_ans = await sess.send(
+                generation=1,
+                message_id=1,
+                native_id="rpc-blocked-by-closing",
+                witness={"pid": os.getpid(), "pid_start": 1, "boot_id": "b"},
+                text="must be refused while closing",
+                delivery="steer",
+            )
+            assert send_ans["status"] == "refused" and send_ans["code"] == "session_closing"
+
+            await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+            # Keyed deduplication by (execution_id, generation): exactly 1 stop_generation task!
+            assert len(stop_invocations) == 1
+            assert stop_invocations[0]["session_id"] == exec_id
+            assert stop_invocations[0]["generation"] == 1
+            assert stop_invocations[0]["reason"] == "close"
+            assert stop_invocations[0]["run_scope"] == sess.run_scope
+            assert stop_invocations[0]["recorded_boot_id"] == sess.boot_id
+            assert stop_invocations[0]["witness"] == sess.process.proof
+            # Operational closing does NOT fabricate returncode or close_requested_at, nor overwrite transcript_path.
+            assert sess.process.returncode is None
+            db_row = eng.read("SELECT transcript_path, close_requested_at FROM sessions WHERE id = ?", (exec_id,))[0]
+            assert db_row["transcript_path"] == str(tpath_a)
+            assert db_row["close_requested_at"] is None
+
+            # Warm shutdown pauses stdout; drain_and_exit MUST wait for held conflict stop, then finish WITHOUT
+            # deadlocking on paused stdout, and MUST EXCLUDE the closing stream even while returncode is None!
+            h.begin_shutdown(exit_process=False)
+            assert sess.process.paused is True
+            await asyncio.sleep(0.05)
+            assert h.shutdown_task is not None and not h.shutdown_task.done()
+
+            release_stop.set()
+            drain_res = await asyncio.wait_for(h.shutdown_task, timeout=2.0)
+            assert drain_res["marked"] is True
+            assert sess.process.returncode is None
+            assert not sess.drained_event.is_set()
+            assert (exec_id, 1) not in drain_res["streams"]
+            drained_rows = h.store.db.execute(
+                "SELECT session_id, generation FROM restart_drained_streams WHERE operation_id = 'op-conflict-drain'"
+            ).fetchall()
+            assert (exec_id, 1) not in [(r["session_id"], r["generation"]) for r in drained_rows]
+            # Verify restart_record view matches exclusion.
+            assert restart_record.stopping_operation_for(h.store, h.own_witness) == "op-conflict-drain"
+        finally:
+            if h.server is not None:
+                h.server.close()
+                await h.server.wait_closed()
 
     try:
         asyncio.run(_run())

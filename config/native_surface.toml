@@ -433,6 +433,7 @@ stop_task = { status = "consumed" }
 "--verbose" = { status = "consumed" }
 
 [surface.antigravity.cli_flag]
+"--add-dir" = { status = "consumed" }
 "--process-per-session" = { status = "consumed" }
 "--dangerously-skip-permissions" = { status = "consumed" }
 "--log-file" = { status = "consumed" }

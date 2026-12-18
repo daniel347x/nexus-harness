@@ -1151,3 +1151,192 @@ def test_stopping_operation_for_refuses_missing_and_ambiguous_rows(tmp_path):
     finally:
         h.close_stores()
         eng.close()
+
+
+def test_await_hook_threads_drains_active_events_conflict_stops_and_filters_done_items(tmp_path):
+    """R2 / Tower Q2: await_hook_threads drains active hook handoff events and keyed conflict-stop
+    tasks, filters already-done/set items so pending discard callbacks never spin, and never awaits
+    drained_event against shutdown-paused stdout."""
+    import concurrent.futures
+
+    eng = _open_engine(tmp_path)
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        operation_id="op-r2-drain",
+    )
+    _seed_restart_op(h.store, operation_id="op-r2-drain", old_witness=h.own_witness)
+
+    async def scenario():
+        assert hasattr(h.antigravity, "_active_hook_events")
+        assert hasattr(h.antigravity, "_conflict_stop_tasks")
+
+        # 1. Already-done futures/tasks and already-set events still sitting in the sets (before discard callbacks run)
+        #    MUST be filtered out so await_hook_threads exits immediately without spinning.
+        done_cfut: concurrent.futures.Future[str] = concurrent.futures.Future()
+        done_cfut.set_result("ok")
+        done_afut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        done_afut.set_result("ok")
+        done_event = asyncio.Event()
+        done_event.set()
+        done_stop = asyncio.create_task(asyncio.sleep(0))
+        await done_stop
+
+        h.antigravity._hook_thread_futures.add(done_cfut)
+        h.antigravity._hook_tasks.add(done_afut)
+        h.antigravity._active_hook_events.add(done_event)
+        h.antigravity._conflict_stop_tasks[("agy-done", 1)] = done_stop
+
+        await asyncio.wait_for(h.antigravity.await_hook_threads(), timeout=1.0)
+
+        h.antigravity._hook_thread_futures.discard(done_cfut)
+        h.antigravity._hook_tasks.discard(done_afut)
+        h.antigravity._active_hook_events.discard(done_event)
+        h.antigravity._conflict_stop_tasks.pop(("agy-done", 1), None)
+
+        # 2. Pending active hook event AND subsequent keyed conflict-stop task MUST both block drain_and_exit.
+        hook_done = asyncio.Event()
+        stop_release = asyncio.Event()
+        stop_finished = False
+        h.antigravity._active_hook_events.add(hook_done)
+
+        async def _conflict_stop():
+            nonlocal stop_finished
+            await stop_release.wait()
+            stop_finished = True
+
+        h.begin_shutdown(exit_process=False)
+        await asyncio.sleep(0.05)
+        assert h.shutdown_task is not None and not h.shutdown_task.done()
+
+        # Register conflict-stop task BEFORE releasing hook_done (exact _handle_hook handoff ordering).
+        stop_task = asyncio.create_task(_conflict_stop())
+        h.antigravity._conflict_stop_tasks[("agy-live", 1)] = stop_task
+        stop_task.add_done_callback(lambda _t: h.antigravity._conflict_stop_tasks.pop(("agy-live", 1), None))
+        hook_done.set()
+        h.antigravity._active_hook_events.discard(hook_done)
+
+        await asyncio.sleep(0.05)
+        assert not h.shutdown_task.done()
+        assert stop_finished is False
+
+        stop_release.set()
+        drain_res = await asyncio.wait_for(h.shutdown_task, timeout=2.0)
+        assert stop_finished is True
+        assert drain_res["marked"] is True
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_drain_and_exit_excludes_closing_streams_while_returncode_is_none(tmp_path, monkeypatch):
+    """R2: Host.drain_and_exit excludes any closing stream from known_streams / restart_drained_streams
+    even when input_stream_known is True and process.returncode is still None; successor adopts it read-only."""
+    _bind_f1_x1(tmp_path, monkeypatch, "_f1_closing_excl")
+    eng = _open_engine(tmp_path)
+    host_root = tmp_path / "host"
+    uid_live = str(uuid.uuid4())
+    uid_closing = str(uuid.uuid4())
+    exec_live = f"cc-{uid_live}"
+    exec_closing = f"cc-{uid_closing}"
+
+    async def scenario():
+        h1 = host_mod.Host(
+            root=host_root,
+            socket_path=tmp_path / "h1.sock",
+            engine_store=eng,
+            operation_id="op-closing-excl",
+            launch_builder=lambda gen_dir, **kw: {
+                "argv": [sys.executable, "-c", "import time; time.sleep(60)"],
+                "env": dict(os.environ),
+            },
+        )
+        h1_closed = False
+        try:
+            _seed_restart_op(h1.store, operation_id="op-closing-excl", old_witness=h1.own_witness)
+            await h1.launch(
+                native_uuid=uid_live,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=False,
+            )
+            await h1.launch(
+                native_uuid=uid_closing,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=False,
+            )
+            s_live = h1.sessions[uid_live]
+            s_closing = h1.sessions[uid_closing]
+            s_closing.closing = True
+            assert s_live.input_stream_known is True and s_live.process.returncode is None
+            assert s_closing.input_stream_known is True and s_closing.process.returncode is None
+
+            h1.begin_shutdown(exit_process=False)
+            assert h1.shutdown_task is not None
+            drain_res = await asyncio.wait_for(h1.shutdown_task, timeout=2.0)
+            assert drain_res["marked"] is True
+            assert (exec_live, 1) in drain_res["streams"]
+            assert (exec_closing, 1) not in drain_res["streams"]
+            recorded = {
+                (r["session_id"], r["generation"])
+                for r in h1.store.db.execute(
+                    "SELECT session_id, generation FROM restart_drained_streams WHERE operation_id = 'op-closing-excl'"
+                ).fetchall()
+            }
+            assert recorded == {(exec_live, 1)}
+
+            # Detach h1 without killing children so h2 adopts both and proves read-only adoption of excluded closing stream.
+            for s in list(h1.sessions.values()):
+                for t in s.tasks:
+                    t.cancel()
+                await asyncio.gather(*s.tasks, return_exceptions=True)
+                s.process.close_readers()
+                if s.process.pidfd is not None:
+                    asyncio.get_running_loop().remove_reader(s.process.pidfd)
+                    os.close(s.process.pidfd)
+                    s.process.pidfd = None
+            h1.close_stores()
+            h1_closed = True
+        finally:
+            if not h1_closed:
+                for s in list(h1.sessions.values()):
+                    try:
+                        s.process.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        s.process.close_readers()
+                    except Exception:
+                        pass
+                h1.close_stores()
+
+        h2 = host_mod.Host(
+            root=host_root,
+            socket_path=tmp_path / "h2.sock",
+            engine_store=eng,
+            operation_id="op-closing-excl",
+        )
+        try:
+            await adoption.start(h2)
+            assert h2.sessions[uid_live].input_stream_known is True
+            assert h2.sessions[uid_closing].input_stream_known is False
+            for eid, uid in ((exec_live, uid_live), (exec_closing, uid_closing)):
+                sess = h2.sessions[uid]
+                await h2.stop_session(eid, 1, stop_grace_s=1.0, kill_grace_s=1.0)
+                await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+        finally:
+            h2.close_stores()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        eng.close()

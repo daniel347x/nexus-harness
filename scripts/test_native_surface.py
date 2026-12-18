@@ -75,7 +75,7 @@ REQUIRED_CLAUDE_FLAGS = {
     '--strict-mcp-config', '--system-prompt-file', '--thinking-display', '--tools', '--verbose',
 }
 REQUIRED_HIDDEN_FLAGS = {'--thinking-display', '--system-prompt-file', '--append-system-prompt-file'}
-REQUIRED_ANTIGRAVITY_FLAGS = {'--process-per-session', '--dangerously-skip-permissions', '--log-file', '--json'}
+REQUIRED_ANTIGRAVITY_FLAGS = {'--process-per-session', '--dangerously-skip-permissions', '--log-file', '--json', '--add-dir'}
 REQUIRED_ACP_METHODS = {'initialize', 'session/new', 'session/load', 'session/fork', 'session/prompt',
                         'session/set_config_option', 'session/request_permission', 'session/update'}
 REQUIRED_STEP_TYPES = {'PLANNER_RESPONSE', 'USER_INPUT', 'CHECKPOINT', 'GENERIC', 'SYSTEM_MESSAGE'}

@@ -1450,7 +1450,7 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and leaving null transcript_path honestly uncaptured.,
+#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and reporting post-C7 missing/blank transcript_path rows in neon_without_transcript_path.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
             recorded_by=None, require_caller=False, env=None, _lock_held=False):
@@ -1476,6 +1476,7 @@ def _archive_body(con, selection, *, sources, room, settings, engine_store, reco
     report = {'archived': 0, 'unchanged': 0, 'failed': 0, 'skipped': 0,
               'written': [], 'failures': [], 'source_failures': [], 'facts_error': [],
               'incomplete': [], 'deferred': [], 'unresolved': [],
+              'neon_without_transcript_path': [],
               'source_counts': {'claude': 0, 'subagents': 0, 'opencode': 0, 'antigravity': 0}}
     start, wanted = time.perf_counter(), selection.sessions
     old = {row['key']: dict(row) for row in con.execute('SELECT * FROM sessions')} if con is not None else {}
@@ -1627,6 +1628,8 @@ def _archive_body(con, selection, *, sources, room, settings, engine_store, reco
                 if not isinstance(tpath, str) or not tpath.strip():
                     if wanted is not None:
                         failure(key, NeonCaptureError('capture_source_missing', f'{sid}: transcript_path is not recorded'))
+                    elif managed.get('boot_id') is not None:
+                        report['neon_without_transcript_path'].append(sid)
                     continue
                 try:
                     if selection.dry_run:
@@ -1828,6 +1831,9 @@ def capture_summary(result):
         items = result.get(name, [])
         summary[name] = len(items)
         summary[name + '_ids'] = [_summary_text(value, 48) for value in items[:3]]
+    null_neon = result.get('neon_without_transcript_path', [])
+    summary['neon_without_transcript_path'] = len(null_neon)
+    summary['neon_without_transcript_path_ids'] = [_summary_text(value, 48) for value in null_neon[:10]]
     for name in ('failures', 'source_failures', 'facts_error', 'unresolved'):
         items = result.get(name, [])
         summary[name] = _summary_failures(items)
@@ -1839,7 +1845,7 @@ def capture_summary(result):
 #   id=opc-history@sweep_summary,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Project the existing bounded diagnostic counts and failure samples plus F2 purge counts without mutating full sweep evidence or exit truth; no growing success payload reaches stdout.,
+#   comment=Project the existing bounded diagnostic counts and failure samples (including post-C7 neon_without_transcript_path count and up to 10 bounded IDs via capture_summary) plus F2 purge counts without mutating full sweep evidence or exit truth; no growing success payload reaches stdout.,
 # ]
 def sweep_summary(result):
     exports = result['exports']

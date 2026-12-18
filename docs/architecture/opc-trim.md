@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
-**Status:** Replaced whole against merged `b304a43c3` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/oc_history_settings.py`, `scripts/history_trim.py`, `config/session-history.json`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied, Level 1 Tower B1 touch-up removing non-existent Step-3 `purge-held:<hash>` branch, and `[ap:AOSNVP]` Items 1B/1D: post-C7 Claude carried-path `boot_id IS NULL` fence and dead 13th settings switch retirement; Items 1A and 1C remain open).
+**Status:** Replaced whole against `[ap:AOSNVP]` Items 1A, 1B, 1C, and 1D source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/oc_history_settings.py`, `scripts/history_trim.py`, `config/session-history.json`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied, Level 1 Tower B1 touch-up removing non-existent Step-3 `purge-held:<hash>` branch, and `[ap:AOSNVP]` Items 1A/1B/1C/1D applied: post-C7 Neon missing-path capture visibility, post-C7 Claude carried-path `boot_id IS NULL` fence, R4 bounded held-purge notice display, and dead 13th settings switch retirement).
 
 ## 1. F2 purge state machine and 5-level Neon lock order (`§3.9`)
 
@@ -12,7 +12,7 @@ flowchart TD
     X12["load / fork pre-effect tx via core X12<br/>refuses deleting; writes purge_uses: active"] -. "fact 8 holds until ended or reboot" .-> PL
     P0 --> PL{"step 3 planning predicate (rowed only)<br/>facts 1-5, fact 7 store half, fact 8<br/>selects pending & withdrawn;<br/>skips plan_returned, deleting & same-run withdrawals"}
     PL -- "P empty" --> NO["no Mail notice sent<br/>(held pairs returned in result['held'] only)"]
-    PL -- "P non-empty" --> PN["ONE (purge, state) tx: planned (plan_count + 1)<br/>+ Mail.send purge-plan:<hash> (P and H) to role:inbox"]
+    PL -- "P non-empty" --> PN["ONE (purge, state) tx: planned (plan_count + 1)<br/>+ Mail.send purge-plan:&lt;hash&gt; to role:inbox<br/>(complete P; held display &lt; 4 KiB via &lt;=25 inline or &gt;25<br/>committed engine + reason-code groups + --list footer;<br/>stored purges.why &amp; public result['held'] unclipped)"]
     PN --> N2{"step 2 (later run, rowed):<br/>plan_notice_key state?"}
     N2 -- "waiting / passing / not known" --> PN
     N2 -- "returned" --> PR["plan_returned (sticky; no auto re-plan)<br/>explicit --replan -> pending | --apply"]
@@ -61,15 +61,14 @@ flowchart TD
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
 
-## 3. Store tables, as-built `[ap:AOSNVP]` 1B/1D state, open 1A/1C gaps, and retired paths
+## 3. Store tables, as-built `[ap:AOSNVP]` 1A–1D state, and retired paths
 
 - **F2 tables in `engine.sqlite3`:** `purge` module (`purges`, `purge_uses`, `history_captures`), plus companion modules `dev_roots` (`dev_roots`), `snapshots` (`snapshots`), and `neon_gate` (`neon_gate`).
-- **Landed `[ap:AOSNVP]` Items 1B & 1D behavior:**
-  1. `history_trim._resolve_claude_rowed_paths` invokes `_claude_carried_archive_path` strictly when no transcript path is resolved and `facts.get('boot_id') is None` (pre-C7 carried Claude rows); post-C7 null-path Claude rows hold `PurgeHold('transcript_path_not_recorded')` with zero `projects/` scan while recorded and explicit `--path` routes keep their existing semantics.
-  2. `config/session-history.json` and `oc_history_settings.py` (`DEFAULTS`, `Settings`, `load`) hold the 12 active keys only, and `history_trim.plan()`, `oc_history.status()`, and Manager App Help (`ab-s-trim`) no longer expose the dead legacy switch.
-- **Remaining open `[ap:AOSNVP]` gaps (Items 1A & 1C, not yet landed):**
-  1. `oc_history.py:1626-1630` silently `continue`s (zero skip count) on post-C7 Neon rows whose `sessions.transcript_path` is null, and `oc_history.capture_summary` (`:1823-1835`) projects a fixed allowlist without a null-path Neon diagnostic field.
-  2. `history_trim._format_plan_notice_body` (`:3335-3346`) lists every held row inline without bounding (unbounded `purge-plan:` notice; Step 3 sends `purge-plan:<hash>` only when `committed` planned targets `P` are non-empty, sending no Mail notice when `P` is empty).
+- **Landed `[ap:AOSNVP]` Items 1A–1D behavior:**
+  1. **Item 1A (History capture visibility):** `oc_history._archive_body` collects post-C7 managed Neon rows (`boot_id IS NOT NULL`) with missing or blank `transcript_path` into `report['neon_without_transcript_path']` during ordinary capture (preserving explicit-target `capture_source_missing` failure), and `oc_history.capture_summary` projects the integer count plus up to 10 bounded IDs (`_summary_text(value, 48)`) into `meta['last_capture']`, `sweep_summary`, and CLI stdout.
+  2. **Item 1B (Claude carried-path fence):** `history_trim._resolve_claude_rowed_paths` invokes `_claude_carried_archive_path` strictly when no transcript path is resolved and `facts.get('boot_id') is None` (pre-C7 carried Claude rows); post-C7 null-path Claude rows hold `PurgeHold('transcript_path_not_recorded')` with zero `projects/` scan while recorded and explicit `--path` routes keep their existing semantics.
+  3. **Item 1C (R4 bounded held-purge notice display):** `history_trim._format_plan_notice_body` lists every planned entry completely and bounds the held section under 4,096 UTF-8 bytes using pure single-line whitespace collapse + UTF-8 byte clipping (`_clean_notice_token`, limits `48`/`16`/`80`/`64`), inline for `<= 25` rows and grouped by committed `(purges.engine, reason.partition(':')[0])` (`<= 25` groups + overflow) for `> 25` rows, always appending `Full held list: oc.sh history purge --list` when held rows exist; `sweep_purges` tracks committed `purges.engine` on both `fresh_active` and transaction-recheck paths while leaving stored `purges.why`, public `result['held']` `(target, reason)` tuples, and `P empty -> no notice` untouched.
+  4. **Item 1D (dead switch retirement):** `config/session-history.json` and `oc_history_settings.py` (`DEFAULTS`, `Settings`, `load`) hold the 12 active keys only, and `history_trim.plan()`, `oc_history.status()`, and Manager App Help (`ab-s-trim`) no longer expose the dead legacy switch.
 - **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
 - **Deleted mechanisms (`[ap:HAOAN5]`, `[ap:TNKX15]`, Unit 7 LOCK):** foreign-file quarantine folder and undo moves, host-assisted Neon native restore and `host.sqlite3` tombstones, 30-day file-time unnamed Neon sweeps, `history_host_prune.py`, `history_restore_proof.py`, `session_times` mtime/epoch-0 fallbacks, regex turn classifiers, and `history_trim.py` adapter class hierarchy (`ClaudeTrim`/`OpenCodeTrim`/`NeonTrim`).
 

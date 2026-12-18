@@ -3506,7 +3506,7 @@ class Host:
     #   id=opc@Host.drain_and_exit,
     #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
     #   kind=ast,
-    #   comment=Wait without time bound for every started Claude and Neon stdin frame to enter its kernel pipe (or its peer to exit) and for every running Neon hook thread to finish, close the listener, and record mark_drained on the operation that is stopping this host (stopping_operation_for; its own start operation only as a fallback) naming strictly streams whose framing this host knew.,
+    #   comment=Wait without time bound for every started Claude and Neon stdin frame to enter its kernel pipe (or its peer to exit) and for every running Neon hook thread, active hook handoff, and conflict stop to finish, close the listener, and record mark_drained on the operation that is stopping this host (stopping_operation_for; its own start operation only as a fallback) naming strictly non-closing live streams whose framing this host knew.,
     # ]
     async def drain_and_exit(self, *, exit_process: bool = True) -> dict[str, Any]:
         """Finish every started frame and Neon hook thread with NO time bound, then call mark_drained."""
@@ -3539,11 +3539,12 @@ class Host:
         # Await all running Neon hook worker threads without time bound.
         await self.antigravity.await_hook_threads()
 
-        # Collect ONLY streams whose input framing THIS host knew (never inherited input_stream_not_known).
+        # Collect ONLY non-closing live streams whose input framing THIS host knew (never inherited input_stream_not_known or closing generations).
         known_streams = [
             (sess.execution_id, sess.generation)
             for sess in owners()
             if getattr(sess, "input_stream_known", False)
+            and not getattr(sess, "closing", False)
             and getattr(sess, "process", None) is not None
             and sess.process.returncode is None
         ]
