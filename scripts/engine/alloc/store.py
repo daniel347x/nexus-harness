@@ -402,7 +402,7 @@ class Allocator:
     #   id=engine-alloc@commit_directive_and_notify,
     #   slice_labels=opc-allocator,opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Sole directive act in one Store.write(('alloc', 'state')) transaction: attests caller via I-3 check_caller + holds for role:allocator or role:primary (refusing not_holder), enforces strict expected_version CAS (refusing stale_directive naming current_version, zero retry hashing), enforces R15 (c) alloc_queue.lines_fixed for non-primary lines changes (refusing lines_fixed), writes alloc_program_policy by exact omission/carry-forward rules (NULL vs '[]', stop->stopped vs halt->halted, _normalize_role_key rank-0 role_seats), inserts the Mail steer via core I-5 insert_message (sender=caller session, zero delivery copy), and records the effective alloc_directives + alloc_directive_seats rows.,
+    #   comment=Sole directive act in one Store.write(('alloc', 'state')) transaction: attests caller via I-3 check_caller and admits role:allocator, role:primary, or attested open non-legacy desk-run via core sessions.active_desk_run (excluding standing role:desk and program:<P>; refusing not_holder; refusing no_authority if a desk-run sets lines_held_by_dan=1; leaving _authorize_alloc_act queue/hold/spike/ladder fences unchanged), enforces strict expected_version CAS (refusing stale_directive naming current_version, zero retry hashing), enforces R15 (c) alloc_queue.lines_fixed for non-primary lines changes (refusing lines_fixed), writes alloc_program_policy by exact omission/carry-forward rules (NULL vs '[]', stop->stopped vs halt->halted, _normalize_role_key rank-0 role_seats), inserts the Mail steer via core I-5 insert_message (sender=caller session, zero delivery copy), and records the effective alloc_directives + alloc_directive_seats rows.,
     # ]
     def commit_directive_and_notify(
         self,
@@ -542,15 +542,26 @@ class Allocator:
         record = replace(record, program=prog, has_seats=has_seats)
 
         with self.store.write(("alloc", "state")) as tx:
-            # (1) I-3 caller attestation & hold check first (R9/A16: role:allocator or role:primary).
+            # (1) I-3 caller attestation & hold check first (R9/A16: role:allocator, role:primary, or active open desk-run).
             caller_row = state_sessions.check_caller(tx, caller, env)
             actor_sid = str(caller_row["id"])
             holds_allocator = state_sessions.holds(tx, actor_sid, "role:allocator")
             holds_primary = state_sessions.holds(tx, actor_sid, "role:primary")
-            if not (holds_allocator or holds_primary):
+            is_active_desk_run = (
+                not holds_allocator
+                and not holds_primary
+                and state_sessions.active_desk_run(tx, caller_row) is not None
+            )
+            if not (holds_allocator or holds_primary or is_active_desk_run):
                 raise StateRefused(
                     "not_holder",
-                    f"session {actor_sid!r} holds neither role:allocator nor role:primary",
+                    f"session {actor_sid!r} holds neither role:allocator nor role:primary (nor an active open desk-run)",
+                )
+            if record.lines_held_by_dan and is_active_desk_run:
+                raise StateRefused(
+                    "no_authority",
+                    f"active desk-run {actor_sid!r} may not set lines_held_by_dan; "
+                    "only role:primary or role:allocator may record Dan-held lines",
                 )
 
             # (2) Read current effective directive and current alloc_program_policy.

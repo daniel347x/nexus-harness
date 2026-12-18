@@ -130,9 +130,16 @@ def start_seams(tmp_path: Path, monkeypatch):
         seen.update(parent=parent, name=name, content=content, tags=tags)
         return SOCK_AP
 
-    def fake_start_seat(agent, socket, program, *, row=O.ROW):
-        seen.update(agent=agent, socket=socket, program=program, row=row)
-        return "ses_newpass1111111", "ok", 0
+    def fake_start_seat(agent, socket, program, *, row=O.ROW, keep_open=False):
+        seen.update(agent=agent, socket=socket, program=program, row=row, keep_open=keep_open)
+        return {
+            "session": "ses_newpass1111111",
+            "message_id": 15606,
+            "ring_id": 15607,
+            "ring_to": f"program:{P}",
+            "output": "ok",
+            "returncode": 0,
+        }
 
     monkeypatch.setattr(O, "digest", fake_digest)
     monkeypatch.setattr(O, "write_socket", fake_write_socket)
@@ -256,7 +263,7 @@ def test_start_slot_refusal_and_released_pass_does_not_block(store: Store, start
 
 @pytest.mark.parametrize("branch", ["refusal", "dry_run", "clock", "tower", "veto", "resume"])
 def test_completion_hints_do_not_teach_retired_seat_wait(store: Store, start_seams, capsys, branch):
-    """Every completion hint names the ring template and the missing first-input fact."""
+    """Starts and warm resumes print real armed rings; blocking refusal and dry-run omit ring hints; no retired template."""
     lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
     if branch == "resume":
         rc = O.cmd_resume(
@@ -281,12 +288,20 @@ def test_completion_hints_do_not_teach_retired_seat_wait(store: Store, start_sea
     assert "oc_seat.sh wait" not in out
     assert "exit 2 = still running" not in out
     assert "start the same wait again" not in out
-    assert "Template only (not runnable): oc.sh ring --on M-‹first-input›" in out
-    assert "actual first-input M-number is required" in out
-    assert "this producer does not supply it" in out
+    assert "Template only (not runnable)" not in out
     if branch in ("refusal", "dry_run"):
         assert "no input was created" in out
+        assert "Completion wake" not in out
+        assert "oc.sh ring --on" not in out
         assert "content" not in start_seams
+    elif branch == "resume":
+        assert f"Completion wake armed for ses_tower111111111: ring M-" in out
+        assert f"-> program:{P}" in out
+        assert "idempotent: oc.sh ring --on M-" in out
+    else:
+        assert f"Completion wake armed for ses_newpass1111111: ring M-15607 -> program:{P}" in out
+        assert "covers M-15606; idempotent: oc.sh ring --on M-15606" in out
+        assert start_seams["keep_open"] is (branch in ("tower", "veto"))
 
 
 def test_start_records_skip_clear_over_active_skip(store: Store, start_seams, capsys):
@@ -805,3 +820,378 @@ def test_production_birth_opencode_and_neon_optimizer_rows_satisfy_status_resume
 
     recorded = room.optimizer_passes(p_prod)["items"]
     assert [r["session"] for r in recorded] == [ne_clock, oc_clock]
+
+
+def test_oc_optimizer_start_and_resume_admit_active_desk_run_via_core_owner(store: Store, start_seams, capsys):
+    """Test #14 ([ap:5PS34L] Piece 4): cmd_start (veto/tower/clock+skip_clear) & cmd_resume admit active desk-run; refuse role:desk/finished/worker."""
+    from engine.desk import schema as desk_schema
+
+    desk_schema.ensure(store)
+    with store.write("state") as tx:
+        _seed_session(tx, "ses_desk_disp11111", program=None, role="desk", seat="role:desk", holds_seat=1)
+        _seed_session(tx, "ses_dr_open1111111", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_dr_fin11111111", program=None, role="desk-run", holds_seat=0)
+    with store.write("desk") as dtx:
+        dtx.execute(
+            "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+            "VALUES ('DK-O-OPEN', 'Desk-1', 'ses_dr_open1111111', 'ses_desk_disp11111', 'open', 1, 100.0, 0)"
+        )
+        dtx.execute(
+            "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+            "VALUES ('DK-O-FIN', 'Desk-2', 'ses_dr_fin11111111', 'ses_desk_disp11111', 'finished', 2, 100.0, 0)"
+        )
+
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    dr_env = {"OPENCODE_SESSION_ID": "ses_dr_open1111111"}
+    room = Room.over(store)
+
+    # Free clock slot and set an active skip so clock mode exercises BOTH _require_holder AND record_pass_event(skip_clear).
+    assert O.cmd_release(P, "ses_clock111111111", "free slot", store=store, env=lead_env, now=NOW) == 0
+    assert O.cmd_skip(P, "4h", "temporary skip", False, store=store, env=lead_env, now=NOW + 1) == 0
+    capsys.readouterr()
+
+    # Active desk-run succeeds on veto, tower, clock (clearing active skip), and warm resume.
+    assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", store=store, env=dr_env, now=NOW + 2) == 0
+    assert start_seams["row"] == O.VETO_ROW and start_seams["keep_open"] is True
+    start_seams.clear()
+    capsys.readouterr()
+
+    assert O.cmd_start(P, mode="tower", note="grill rev 1", store=store, env=dr_env, now=NOW + 3) == 0
+    assert start_seams["row"] == O.TOWER_ROW and start_seams["keep_open"] is True
+    start_seams.clear()
+    capsys.readouterr()
+
+    assert O.cmd_start(P, mode="clock", store=store, env=dr_env, now=NOW + 4) == 0
+    assert start_seams["row"] == O.ROW and start_seams["keep_open"] is False
+    assert room.optimizer_passes(P)["items"][0]["kind"] == "skip_clear"
+    assert room.optimizer_passes(P)["items"][0]["by"] == "ses_dr_open1111111"
+    start_seams.clear()
+    capsys.readouterr()
+
+    assert O.cmd_resume(P, "ses_veto1111111111", mode="veto", note="rev 2", store=store, env=dr_env, now=NOW + 5) == 0
+    out_res = capsys.readouterr().out
+    assert "Completion wake armed for ses_veto1111111111:" in out_res
+    assert "-> ses_dr_open1111111" in out_res
+
+    # Standing role:desk, finished desk-run, and unseated worker exit 2 (no_authority) before any socket capture.
+    for bad_sid in ("ses_desk_disp11111", "ses_dr_fin11111111", "ses_worker11111111"):
+        start_seams.clear()
+        rc_s = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", store=store, env={"OPENCODE_SESSION_ID": bad_sid}, now=NOW + 6)
+        out_s = capsys.readouterr().out
+        assert rc_s == 2 and "no_authority" in out_s and "content" not in start_seams
+        rc_r = O.cmd_resume(P, "ses_tower111111111", mode="tower", note="rev 2", store=store, env={"OPENCODE_SESSION_ID": bad_sid}, now=NOW + 7)
+        out_r = capsys.readouterr().out
+        assert rc_r == 2 and "no_authority" in out_r and "content" not in start_seams
+
+
+def test_oc_optimizer_has_no_local_readonly_tx_or_duplicate_holds():
+    """Test #15 ([ap:5PS34L] Piece 4): oc_optimizer.py has zero _ReadOnlyTx/_ReadOnlyCursor or local sessions.holds."""
+    import ast
+    import inspect
+
+    src = (ROOT / "scripts" / "oc_optimizer.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    class_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+    assert "_ReadOnlyTx" not in class_names
+    assert "_ReadOnlyCursor" not in class_names
+    assert "_ReadOnlyTx" not in src
+    assert "_ReadOnlyCursor" not in src
+    req_src = inspect.getsource(O._require_holder)
+    assert "check_program_authority_snapshot" in req_src
+    assert "sessions.holds(" not in req_src
+    assert not hasattr(O, "completion_hint")
+
+
+def test_oc_optimizer_start_reads_contract_c_receipt_and_prints_armed_ring(store: Store, tmp_path: Path, monkeypatch, capsys):
+    """Test #18 ([ap:5PS34L] Piece 5): start_seat reads real v2 Contract C receipt; cmd_start prints armed/runnable wake; omits on refusal/dry-run."""
+    from types import SimpleNamespace
+    import oc_receipt
+
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    monkeypatch.setattr(O, "write_socket", lambda parent, name, content, tags=("prog-recon",): SOCK_AP)
+
+    # 1. Real v2 Contract C receipt with message_id/ring_id/ring_to -> armed wake line.
+    rec_armed = oc_receipt.build_receipt(
+        "ok",
+        session="ses_veto_new111111",
+        socket=SOCK_AP,
+        agent="quick-neon-xhigh",
+        root=P,
+        allocation="created",
+        ignited=True,
+        message_id=15606,
+        ring_id=15607,
+        ring_to=f"program:{P}",
+    )
+
+    def fake_run_armed(cmd, **kw):
+        oc_receipt.write_receipt_file(cmd[cmd.index("--receipt-file") + 1], rec_armed)
+        return SimpleNamespace(returncode=0, stdout="noise without M number\n", stderr="")
+
+    monkeypatch.setattr(O.subprocess, "run", fake_run_armed)
+    rc = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", store=store, env=lead_env, now=NOW)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"🛎️ Completion wake armed for ses_veto_new111111: ring M-15607 -> program:{P} (covers M-15606; idempotent: oc.sh ring --on M-15606)" in out
+    assert "Template only" not in out
+
+    # 2. Deduped start (message_id present, ring_id=None) -> runnable oc.sh ring --on M-15606.
+    rec_dedupe = oc_receipt.build_receipt(
+        "ok",
+        session="ses_tower_dup11111",
+        socket=SOCK_AP,
+        agent="quick-sol61-xhigh",
+        root=P,
+        allocation="adopted",
+        ignited=True,
+        message_id=15606,
+        ring_id=None,
+        ring_to=None,
+    )
+    monkeypatch.setattr(
+        O.subprocess,
+        "run",
+        lambda cmd, **kw: (
+            oc_receipt.write_receipt_file(cmd[cmd.index("--receipt-file") + 1], rec_dedupe),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )[1],
+    )
+    rc_dup = O.cmd_start(P, mode="tower", note="grill rev 1", store=store, env=lead_env, now=NOW)
+    out_dup = capsys.readouterr().out
+    assert rc_dup == 0
+    assert "🛎️ Completion wake for ses_tower_dup11111: oc.sh ring --on M-15606" in out_dup
+    assert "Template only" not in out_dup
+
+    # 3. Missing message_id fail-honest fallback points at oc.sh room mail --to <sid> --newest.
+    fallback = O.format_completion_wake("ses_x", message_id=None, ring_id=None, ring_to=None)
+    assert "oc.sh room mail --to ses_x --newest" in fallback and "Template only" not in fallback
+
+    # 4. Blocking-pass refusal and --dry-run omit any ring hint completely.
+    assert O.cmd_start(P, mode="clock", store=store, env=lead_env, now=NOW) == 2
+    out_blk = capsys.readouterr().out
+    assert "ses_clock111111111" in out_blk
+    assert "oc.sh optimizer status" in out_blk and "oc.sh optimizer release" in out_blk
+    assert "Completion wake" not in out_blk and "oc.sh ring --on" not in out_blk and "Template only" not in out_blk
+
+    assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", dry_run=True, store=store, env=lead_env, now=NOW) == 0
+    out_dry = capsys.readouterr().out
+    assert "--keep-open" in out_dry
+    assert "Completion wake" not in out_dry and "oc.sh ring --on" not in out_dry and "Template only" not in out_dry
+
+
+def test_oc_optimizer_tower_veto_round1_done_then_warm_resume_and_atomic_ring(store: Store, monkeypatch, capsys):
+    """Test #19 ([ap:5PS34L] Piece 5 · Option 4A): tower/veto keep-open survives Round 1 done; Round 2 warm resume commits steer+ring atomically and deduplicates with oc_ring."""
+    from engine.state import messages as state_messages, sessions as state_sessions
+    import oc_ring
+
+    # 1. seat_command Option 4A guard: --keep-open on tower/veto only; ANALYST.wallclock raises ValueError.
+    assert "--keep-open" in O.seat_command("quick-neon-xhigh", SOCK_AP, P, row=O.VETO_ROW, keep_open=True)
+    assert "--keep-open" in O.seat_command("quick-sol61-xhigh", SOCK_AP, P, row=O.TOWER_ROW, keep_open=True)
+    assert "--keep-open" not in O.seat_command("quick-sol61-xhigh", SOCK_AP, P, row=O.ROW, keep_open=False)
+    with pytest.raises(ValueError, match="ANALYST.wallclock"):
+        O.seat_command("quick-sol61-xhigh", SOCK_AP, P, row=O.ROW, keep_open=True)
+
+    # 2. Seed a warm veto seat with close_on_done=0 (as started with --keep-open) and deliver Round 1 M1.
+    veto_sid = "ses_vetowarm111111"
+    with store.write("state") as tx:
+        _seed_session(tx, veto_sid, row=O.VETO_ROW, close_on_done=0)
+        m1, _ = state_messages.insert_message(
+            tx,
+            key="veto:round1:m1",
+            kind="steer",
+            sender="ses_lead1111111111",
+            to=veto_sid,
+            body="Round 1 veto",
+            delivery="steer",
+            now=NOW,
+        )
+        tx.execute(
+            "UPDATE messages SET state='passed', passed_to=?, passed_at=?, passed_seq=1 WHERE id=?",
+            (veto_sid, NOW + 1, int(m1["id"])),
+        )
+    # Round 1 done without --close leaves close_requested_at NULL because close_on_done == 0!
+    state_sessions.stop(
+        store,
+        caller=veto_sid,
+        kind="done",
+        covers=int(m1["id"]),
+        close=False,
+        env={"OPENCODE_SESSION_ID": veto_sid},
+        now=NOW + 2,
+    )
+
+    room = Room.over(store)
+    assert room.session(veto_sid, live=False)["data"]["close_requested_at"] is None
+
+    # 3. Round 2 cmd_resume commits BOTH steer and completion ring to program:<P> atomically.
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    monkeypatch.setattr(O, "write_socket", lambda parent, name, content, tags=("prog-recon",): "[ap:SOCKR2]")
+    rc = O.cmd_resume(P, veto_sid, mode="veto", note="rev 2 remediation", store=store, env=lead_env, now=NOW + 5)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"-> program:{P}" in out
+
+    steer_msg = room.message_by_key(f"optimizer:resume:{P}:[ap:SOCKR2]")["data"]
+    assert steer_msg["kind"] == "steer" and steer_msg["to"] == veto_sid
+    mid = int(steer_msg["id"])
+    ring_msg = room.message_by_key(f"ring:program:{P}:{mid}")["data"]
+    assert ring_msg["kind"] == "ring"
+    assert ring_msg["to"] == f"program:{P}"
+    assert ring_msg["wake"] == f"covered:{mid}"
+    assert f"ring M-{ring_msg['id']} -> program:{P} (covers M-{mid}; idempotent: oc.sh ring --on M-{mid})" in out
+
+    # 4. Retry of resume_seat and manual oc_ring.ring_on both deduplicate cleanly with zero duplicate rings!
+    retry = O.resume_seat(veto_sid, "[ap:SOCKR2]", program=P, mode="veto", store=store, env=lead_env)
+    assert retry == {"ok": True, "returncode": 0, "message_id": mid, "ring_id": int(ring_msg["id"]), "ring_to": f"program:{P}", "error": None}
+    manual = oc_ring.ring_on(store, mid, env=lead_env)
+    assert manual["created"] is False and manual["id"] == int(ring_msg["id"]) and manual["to"] == f"program:{P}"
+
+
+def test_oc_optimizer_resume_seat_enforces_current_authority_in_tx_after_finish_run_and_handover(
+    store: Store, monkeypatch, capsys, tmp_path: Path
+):
+    """Test #23 ([ap:5PS34L] rev 6 · Tower [ap:ACZQ0D] T-1): genuine Desk.finish_run and non-closing handover between preflight and resume_seat commit refuse no_authority with zero steer & zero ring."""
+    import inspect
+    from engine.desk import schema as desk_schema
+    from engine.desk.store import Desk
+    from engine.state import seat_write_modules, sessions as state_sessions
+
+    desk_schema.ensure(store)
+    room = Room.over(store)
+
+    # Seed active open non-legacy desk-run W, standing role:desk, successor Conductor C2, and fault-matrix desk-runs.
+    with store.write("state") as tx:
+        _seed_session(tx, "ses_desk_disp23111", program=None, role="desk", seat="role:desk", holds_seat=1)
+        _seed_session(tx, "ses_dr_case_a11111", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_dr_case_c_ok11", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_dr_case_c_leg1", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_dr_case_c_sup1", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_dr_case_c_fin1", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_dr_case_c_no11", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "ses_condc211111111", role="conductor", seat=None, holds_seat=0)
+        tx.execute("UPDATE sessions SET seat_number = 1 WHERE id = 'ses_lead1111111111'")
+    with store.write("desk") as dtx:
+        for rid, dsid, st_val, leg in (
+            ("DK-T23-A", "ses_dr_case_a11111", "open", 0),
+            ("DK-T23-C-OK", "ses_dr_case_c_ok11", "open", 0),
+            ("DK-T23-C-LEG", "ses_dr_case_c_leg1", "open", 1),
+            ("DK-T23-C-SUP", "ses_dr_case_c_sup1", "superseded", 0),
+            ("DK-T23-C-FIN", "ses_dr_case_c_fin1", "finished", 0),
+        ):
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES (?, ?, ?, 'ses_desk_disp23111', ?, 1, 100.0, ?)",
+                (rid, rid, dsid, st_val, leg),
+            )
+
+    # --- Case A: Genuine Desk.finish_run between _require_holder preflight and resume_seat commit ---
+    # _require_holder succeeds; inside write_socket, real Desk.finish_run flips desk_runs.state -> 'finished'
+    # while leaving ses_dr_case_a11111 open (close_requested_at IS NULL).
+    w_env = {"OPENCODE_SESSION_ID": "ses_dr_case_a11111"}
+    case_a_hook_ran = {"done": False}
+
+    def write_socket_finish_run(parent, name, content, tags=("prog-recon",)):
+        Desk(store).finish_run(run_id="DK-T23-A", caller="ses_dr_case_a11111", env=w_env, now=NOW + 1)
+        case_a_hook_ran["done"] = True
+        return "[ap:SCK23A]"
+
+    monkeypatch.setattr(O, "write_socket", write_socket_finish_run)
+    rc_a = O.cmd_resume(P, "ses_tower111111111", mode="tower", note="rev 6", store=store, env=w_env, now=NOW + 2)
+    out_a = capsys.readouterr().out
+    assert case_a_hook_ran["done"] is True
+    assert room.session("ses_dr_case_a11111", live=False)["data"]["close_requested_at"] is None
+    assert rc_a != 0 and "no_authority" in out_a
+    assert room.messages(to="ses_tower111111111", state="waiting")["items"] == []
+    assert room.messages(to="ses_dr_case_a11111", state="waiting")["items"] == []
+
+    # --- Case B: Genuine non-closing program:<P> seat handover between _require_holder preflight and resume_seat commit ---
+    # C1 holds program:<P>; _require_holder succeeds; inside write_socket, real sessions.seat transfers
+    # program:<P> to C2 with handoff_close_outgoing=False while C1 stays open (close_requested_at IS NULL).
+    c1_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
+    case_b_hook_ran = {"done": False}
+
+    def write_socket_handover(parent, name, content, tags=("prog-recon",)):
+        with store.write(seat_write_modules()) as tx:
+            state_sessions.seat(
+                tx,
+                seat=f"program:{P}",
+                session="ses_condc211111111",
+                expect_holder="ses_lead1111111111",
+                first_input={
+                    "key": f"handover:{P}:c2",
+                    "kind": "steer",
+                    "sender": "ses_lead1111111111",
+                    "body": "handover to C2",
+                    "delivery": "steer",
+                },
+                caller="ses_lead1111111111",
+                env=c1_env,
+                handoff_close_outgoing=False,
+                now=NOW + 3,
+            )
+        case_b_hook_ran["done"] = True
+        return "[ap:SCK23B]"
+
+    monkeypatch.setattr(O, "write_socket", write_socket_handover)
+    rc_b = O.cmd_resume(P, "ses_veto1111111111", mode="veto", note="rev 6", store=store, env=c1_env, now=NOW + 4)
+    out_b = capsys.readouterr().out
+    assert case_b_hook_ran["done"] is True
+    assert room.session("ses_lead1111111111", live=False)["data"]["close_requested_at"] is None
+    assert room.session("ses_lead1111111111", live=False)["data"]["holds_seat"] is False
+    assert rc_b != 0 and "no_authority" in out_b
+    assert room.messages(to="ses_veto1111111111", state="waiting")["items"] == []
+    assert [m for m in room.messages(to=f"program:{P}", state="waiting")["items"] if m["kind"] == "ring"] == []
+    assert room.messages(to="ses_lead1111111111", state="waiting")["items"] == []
+
+    # --- Case C: Direct resume_seat fault matrix, missing desk_runs fail-closed, & happy-path parity ---
+    # (i) standing role:desk & (ii) legacy/superseded/finished/no-row desk-run -> no_authority, zero steer/ring.
+    for bad_sid in (
+        "ses_desk_disp23111",
+        "ses_dr_case_c_leg1",
+        "ses_dr_case_c_sup1",
+        "ses_dr_case_c_fin1",
+        "ses_dr_case_c_no11",
+    ):
+        res_bad = O.resume_seat(
+            "ses_tower111111111", f"[ap:BAD{bad_sid[-3:].upper()}]",
+            program=P, mode="tower", store=store, env={"OPENCODE_SESSION_ID": bad_sid},
+        )
+        assert res_bad["ok"] is False and "no_authority" in (res_bad["error"] or "")
+        assert res_bad["message_id"] is None and res_bad["ring_id"] is None and res_bad["ring_to"] is None
+    assert room.messages(to="ses_tower111111111", state="waiting")["items"] == []
+
+    # (iii) State-only store missing desk_runs -> fail-closed unknown_coverage, zero steer/ring.
+    with Store.open(tmp_path / "state-only-23.sqlite3", create=True) as s_only:
+        ensure_state(s_only)
+        with s_only.write("state") as tx:
+            tx.execute("INSERT INTO programs (id, kind, lifecycle, excluded_families) VALUES (?, 'full', 'open', '[]')", (P,))
+            _seed_session(tx, "ses_dr_nodsk111111", program=None, role="desk-run", holds_seat=0)
+            _seed_session(tx, "ses_tower_nodsk111", row=O.TOWER_ROW)
+        res_cov = O.resume_seat(
+            "ses_tower_nodsk111", "[ap:SCKCOV]",
+            program=P, mode="tower", store=s_only, env={"OPENCODE_SESSION_ID": "ses_dr_nodsk111111"},
+        )
+        assert res_cov["ok"] is False and "unknown_coverage" in (res_cov["error"] or "")
+        assert Room.over(s_only).messages(to="ses_tower_nodsk111", state="waiting")["items"] == []
+
+    # (iv) Happy-path atomic steer+ring parity for program:<P> (C2), role:primary, and active open desk-run.
+    for caller_sid, sock, expect_waiter in (
+        ("ses_condc211111111", "[ap:SCK23C1]", f"program:{P}"),
+        ("ses_mgr11111111111", "[ap:SCK23C2]", "role:primary"),
+        ("ses_dr_case_c_ok11", "[ap:SCK23C3]", "ses_dr_case_c_ok11"),
+    ):
+        ok_res = O.resume_seat(
+            "ses_tower111111111", sock,
+            program=P, mode="tower", store=store, env={"OPENCODE_SESSION_ID": caller_sid},
+        )
+        assert ok_res["ok"] is True and ok_res["returncode"] == 0
+        assert ok_res["ring_to"] == expect_waiter
+        m_steer = room.message(ok_res["message_id"])["data"]
+        m_ring = room.message(ok_res["ring_id"])["data"]
+        assert m_steer["kind"] == "steer" and m_steer["to"] == "ses_tower111111111"
+        assert m_ring["kind"] == "ring" and m_ring["to"] == expect_waiter and m_ring["wake"] == f"covered:{ok_res['message_id']}"
+
+    # Mechanical check: resume_seat delegates directly to core sessions.holds_program_authority (zero local holds()).
+    res_src = inspect.getsource(O.resume_seat)
+    assert "holds_program_authority(" in res_src
+    assert ".holds(" not in res_src

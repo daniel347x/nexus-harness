@@ -612,6 +612,10 @@ def test_card_show_uses_program_cards_load_for_pause_open_report_and_over_ten_re
                 )""",
                 (PROG,),
             )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_card_show_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+            )
         with store.write("prog") as tx:
             for idx in range(1, 11):
                 rap = f"[ap:RPT{idx:03d}]"
@@ -632,6 +636,8 @@ def test_card_show_uses_program_cards_load_for_pause_open_report_and_over_ten_re
             )
         cards_schema.CardsStore(store).upsert_card(
             PROG,
+            caller="ses_card_show_prim",
+            env={"OPENCODE_SESSION_ID": "ses_card_show_prim"},
             purpose_text="Ship cleanly",
             purpose_at=1000.0,
             purpose_by="ses_init",

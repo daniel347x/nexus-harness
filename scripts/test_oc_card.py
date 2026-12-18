@@ -394,8 +394,16 @@ def test_show_historical_card_without_program_row_and_honest_headers(env, capsys
     orphan = "[ap:ORPH01]"
     untitled = "[ap:NOTITL]"
 
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_card_fixture_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+        )
+    prim_env = {"OPENCODE_SESSION_ID": "ses_card_fixture_prim"}
     CardsStore(store).upsert_card(
         orphan,
+        caller="ses_card_fixture_prim",
+        env=prim_env,
         purpose_text="Historical card prose.",
         purpose_at=1800000000.0,
         purpose_by="Manager-Session-400",
@@ -417,7 +425,12 @@ def test_show_historical_card_without_program_row_and_honest_headers(env, capsys
             "INSERT INTO programs(id, kind, title, lifecycle) VALUES (?, 'quick', NULL, 'open')",
             (untitled,),
         )
-    CardsStore(store).upsert_card(untitled, purpose_text="Present row without title.")
+    CardsStore(store).upsert_card(
+        untitled,
+        caller="ses_card_fixture_prim",
+        env=prim_env,
+        purpose_text="Present row without title.",
+    )
     assert run_cli(env, [ROOT, "--purpose", "Live purpose"]) == 0
     capsys.readouterr()
 
@@ -454,5 +467,140 @@ def test_show_historical_card_without_program_row_and_honest_headers(env, capsys
     # 5. Missing card + missing program still exits 1 with not_found.
     assert run_cli(env, ["[ap:NOPE99]", "--show"]) == 1
     assert "not_found" in capsys.readouterr().err
+
+
+def test_cards_store_direct_mutators_enforce_authority(env):
+    """Test #11 ([ap:5PS34L] Piece 3): direct CardsStore.{upsert_card, put_owed, close_owed} enforce I-3 & authority in tx."""
+    from engine.state import StateRefused
+
+    _, _, store, _ = env
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_worker_direct', 'opencode', ?, 'worker', 0, 0, 0)",
+            (ROOT,),
+        )
+    cards = CardsStore(store)
+    lead_env = {"OPENCODE_SESSION_ID": CALLER}
+    worker_env = {"OPENCODE_SESSION_ID": "ses_worker_direct"}
+
+    # Seed card and Owed legitimately as holder.
+    cards.upsert_card(ROOT, caller=CALLER, env=lead_env, purpose_text="Seeded")
+    cards.put_owed(ROOT, "ow-direct", caller=CALLER, env=lead_env, action_kind="action", text="Act", owners=["manager"])
+
+    # Missing identity -> StateRefused("no_identity")
+    with pytest.raises(StateRefused) as err:
+        cards.upsert_card(ROOT, env={}, purpose_text="nope")
+    assert err.value.code == "no_identity"
+    with pytest.raises(StateRefused) as err:
+        cards.put_owed(ROOT, "ow-x", env={}, action_kind="action", text="nope", owners=["manager"])
+    assert err.value.code == "no_identity"
+    with pytest.raises(StateRefused) as err:
+        cards.close_owed(ROOT, "ow-direct", env={})
+    assert err.value.code == "no_identity"
+
+    # Unseated worker -> StateRefused("no_authority")
+    with pytest.raises(StateRefused) as err:
+        cards.upsert_card(ROOT, caller="ses_worker_direct", env=worker_env, purpose_text="hijack")
+    assert err.value.code == "no_authority"
+    with pytest.raises(StateRefused) as err:
+        cards.put_owed(ROOT, "ow-x", caller="ses_worker_direct", env=worker_env, action_kind="action", text="hijack", owners=["manager"])
+    assert err.value.code == "no_authority"
+    with pytest.raises(StateRefused) as err:
+        cards.close_owed(ROOT, "ow-direct", caller="ses_worker_direct", env=worker_env)
+    assert err.value.code == "no_authority"
+
+
+def test_active_desk_run_owed_close_scope_unified_across_card_and_room(env, tmp_path, capsys):
+    """Test #12 ([ap:5PS34L] Piece 3 · Option 2.1a): active desk-run closes manager/desk Owed via card & room; Dan/prose/non-open refused."""
+    import oc_room
+    from engine.desk import schema as desk_schema
+
+    wf, _, store, _ = env
+    desk_schema.ensure(store)
+    with store.write("state") as tx:
+        for sid in ("ses_dr_open", "ses_dr_fin", "ses_dr_sup", "ses_dr_norow"):
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES (?, 'opencode', 'desk-run', 0, 0, 0)",
+                (sid,),
+            )
+    with store.write("desk") as dtx:
+        dtx.execute(
+            "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+            "VALUES ('DK-C-OPEN', 'Desk-1', 'ses_dr_open', 'ses_card_lead', 'open', 1, 100.0, 0)"
+        )
+        dtx.execute(
+            "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+            "VALUES ('DK-C-FIN', 'Desk-2', 'ses_dr_fin', 'ses_card_lead', 'finished', 2, 100.0, 0)"
+        )
+        dtx.execute(
+            "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+            "VALUES ('DK-C-SUP', 'Desk-3', 'ses_dr_sup', 'ses_card_lead', 'superseded', 3, 100.0, 0)"
+        )
+
+    cards = CardsStore(store)
+    lead_env = {"OPENCODE_SESSION_ID": CALLER}
+    cards.upsert_card(ROOT, caller=CALLER, env=lead_env, purpose_text="Unified scope")
+    cards.put_owed(ROOT, "ow-mgr", caller=CALLER, env=lead_env, action_kind="action", text="Mgr act", owners=["manager"])
+    cards.put_owed(ROOT, "ow-desk", caller=CALLER, env=lead_env, action_kind="action", text="Desk act", owners=["desk"])
+    cards.put_owed(ROOT, "ow-dan", caller=CALLER, env=lead_env, action_kind="decision", text="Dan act", owners=["dan"])
+    cards.put_owed(ROOT, "ow-joint", caller=CALLER, env=lead_env, action_kind="decision", text="Joint act", owners=["dan", "manager"])
+    cards.put_owed(ROOT, "ow-mgr-2", caller=CALLER, env=lead_env, action_kind="action", text="Mgr act 2", owners=["manager"])
+
+    dr_open_env = {"OPENCODE_SESSION_ID": "ses_dr_open"}
+    db_path = str(store.path)
+
+    # 1. Active desk-run closes manager-owned Owed via oc.sh card --owed-close (also exercises _mirror -> record_card_page env threading!).
+    assert cli.main([ROOT, "--owed-close", "ow-mgr"], store=store, env=dr_open_env, wf=wf) == 0
+    capsys.readouterr()
+    by_id = {i["owed_id"]: i for i in CardsStore.list_owed(store, program=ROOT)}
+    assert by_id["ow-mgr"]["state"] == "done"
+    assert CardsStore.get_card(store, ROOT)["card_ap"] is not None
+
+    # 2. Active desk-run closes desk-owned Owed via oc.sh room owed close.
+    rc_room_desk = oc_room.main(["owed", "close", ROOT, "ow-desk", "--db", db_path, "--json"], env=dr_open_env)
+    assert rc_room_desk == 0
+    capsys.readouterr()
+    by_id = {i["owed_id"]: i for i in CardsStore.list_owed(store, program=ROOT)}
+    assert by_id["ow-desk"]["state"] == "done"
+
+    # 3. Dan-owned and joint dan+manager Owed items refused no_authority on BOTH oc.sh card and oc.sh room.
+    for dan_id in ("ow-dan", "ow-joint"):
+        assert cli.main([ROOT, "--owed-close", dan_id], store=store, env=dr_open_env, wf=wf) == 1
+        assert "no_authority" in capsys.readouterr().err
+        rc_r = oc_room.main(["owed", "close", ROOT, dan_id, "--db", db_path, "--json"], env=dr_open_env)
+        out_r = json.loads(capsys.readouterr().out)
+        assert rc_r == 3 and out_r["error"]["code"] == "no_authority"
+        by_id = {i["owed_id"]: i for i in CardsStore.list_owed(store, program=ROOT)}
+        assert by_id[dan_id]["state"] == "open"
+
+    # 4. Card prose, --owed none, --owed-item, owed put, and --card-page all refused no_authority for active desk-run.
+    for bad_card_argv in (
+        [ROOT, "--purpose", "Nope"],
+        [ROOT, "--progress", "Nope"],
+        [ROOT, "--result", "Nope", "--done"],
+        [ROOT, "--owed", "none"],
+        [ROOT, "--owed-item", "New item", "--owed-owners", "manager"],
+        [ROOT, "--card-page", "[ap:CRD999]"],
+    ):
+        assert cli.main(bad_card_argv, store=store, env=dr_open_env, wf=wf) == 1
+        assert "no_authority" in capsys.readouterr().err
+    for bad_room_argv in (
+        ["card", "set", ROOT, "--purpose-text", "Nope"],
+        ["owed", "put", ROOT, "ow-new", "--action-kind", "action", "--owners", "manager", "--urgency", "batch", "--text", "Nope"],
+    ):
+        rc_b = oc_room.main([*bad_room_argv, "--db", db_path, "--json"], env=dr_open_env)
+        assert rc_b == 3 and json.loads(capsys.readouterr().out)["error"]["code"] == "no_authority"
+
+    # 5. Finished, superseded, and un-dispatched desk-run refused no_authority on BOTH doors.
+    for bad_sid in ("ses_dr_fin", "ses_dr_sup", "ses_dr_norow"):
+        bad_env = {"OPENCODE_SESSION_ID": bad_sid}
+        assert cli.main([ROOT, "--owed-close", "ow-mgr-2"], store=store, env=bad_env, wf=wf) == 1
+        assert "no_authority" in capsys.readouterr().err
+        rc_bad = oc_room.main(["owed", "close", ROOT, "ow-mgr-2", "--db", db_path, "--json"], env=bad_env)
+        assert rc_bad == 3 and json.loads(capsys.readouterr().out)["error"]["code"] == "no_authority"
+    by_id = {i["owed_id"]: i for i in CardsStore.list_owed(store, program=ROOT)}
+    assert by_id["ow-mgr-2"]["state"] == "open"
 
 

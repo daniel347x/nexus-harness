@@ -7,7 +7,7 @@ the last nonempty line of stdout on its existing controlled return paths:
     {"receipt":1,"outcome":"ok","session":null,"socket":null,"agent":null,
      "root":null,"row":null,"allocation":null,"ignited":null,"bound":null,
      "predecessor":null,"report":null,"tools":null,"checks_failed":null,
-     "error":null}
+     "error":null,"message_id":null,"ring_id":null,"ring_to":null}
 
 Null means unavailable or inapplicable, never proof of absence. Unknown
 outcomes are logged and left for callers' existing generic failure/unknown
@@ -44,6 +44,9 @@ FIELDS: tuple[str, ...] = (
     "tools",
     "checks_failed",
     "error",
+    "message_id",
+    "ring_id",
+    "ring_to",
 )
 FIELD_SET = frozenset(FIELDS)
 OUTCOMES = frozenset({"ok", "failed", "unknown", "not_run", "degraded", "dry_run"})
@@ -150,11 +153,19 @@ def make_error(error_or_code: BaseException | dict[str, Any] | str, message: str
     return out
 
 
+def _is_opt_positive_int(value: Any) -> bool:
+    return value is None or (_is_int(value) and value >= 1)
+
+
+def _is_opt_nonempty_str(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and bool(value.strip()))
+
+
 # @beacon[
 #   id=oc-receipt@build_receipt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build and validate one Contract C (§3) 15-field command receipt dictionary with canonical field order and strict producer typing.,
+#   comment=Build and validate one Contract C (§3) 18-field command receipt dictionary (including optional typed message_id, ring_id, and ring_to) with canonical field order and strict producer typing.,
 # ]
 def build_receipt(
     outcome: str,
@@ -172,8 +183,11 @@ def build_receipt(
     tools: list[dict[str, Any]] | None = None,
     checks_failed: int | None = None,
     error: dict[str, Any] | None = None,
+    message_id: int | None = None,
+    ring_id: int | None = None,
+    ring_to: str | None = None,
 ) -> dict[str, Any]:
-    """Construct and validate one exact 15-field Contract C command receipt."""
+    """Construct and validate one exact 18-field Contract C command receipt."""
     if outcome not in OUTCOMES:
         raise ValueError(f"invalid receipt outcome: {outcome!r}")
     if not all(_is_opt_str(v) for v in (session, socket, agent, root)):
@@ -194,6 +208,12 @@ def build_receipt(
         raise ValueError(f"checks_failed must be a nonnegative int or None, got {checks_failed!r}")
     if not _valid_error(error):
         raise ValueError(f"invalid error: {error!r}")
+    if not _is_opt_positive_int(message_id):
+        raise ValueError(f"message_id must be a positive int or None, got {message_id!r}")
+    if not _is_opt_positive_int(ring_id):
+        raise ValueError(f"ring_id must be a positive int or None, got {ring_id!r}")
+    if not _is_opt_nonempty_str(ring_to):
+        raise ValueError(f"ring_to must be a non-empty string or None, got {ring_to!r}")
     return {
         "receipt": SCHEMA_VERSION,
         "outcome": outcome,
@@ -210,6 +230,9 @@ def build_receipt(
         "tools": tools,
         "checks_failed": checks_failed,
         "error": error,
+        "message_id": message_id,
+        "ring_id": ring_id,
+        "ring_to": ring_to,
     }
 
 
@@ -253,7 +276,7 @@ def write_receipt_file(path: str | Path, receipt: dict[str, Any]) -> Path:
 #   id=oc-receipt@read_receipt_file,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one Contract C v2 receipt file: an absent file is None, while corrupt JSON or a non-v2 or schema-violating document raises ValueError instead of fabricating success or degrading to prose.,
+#   comment=Read one Contract C v2 18-field receipt file (carrying optional typed message_id, ring_id, and ring_to): an absent file is None, while corrupt JSON or a non-v2 or schema-violating document raises ValueError instead of fabricating success or degrading to prose.,
 # ]
 def read_receipt_file(path: str | Path) -> dict[str, Any] | None:
     """Read one v2 receipt file; absent is None, present-but-invalid raises ValueError."""
@@ -340,6 +363,12 @@ def _validate_decoded(obj: Any) -> dict[str, Any] | None:
         return None
     if not _valid_error(obj["error"]):
         return None
+    if not _is_opt_positive_int(obj["message_id"]):
+        return None
+    if not _is_opt_positive_int(obj["ring_id"]):
+        return None
+    if not _is_opt_nonempty_str(obj["ring_to"]):
+        return None
     if outcome not in OUTCOMES:
         LOG.warning("unknown command receipt outcome: %r", outcome)
     if allocation is not None and allocation not in ALLOCATIONS:
@@ -399,6 +428,9 @@ def _cli(argv: list[str] | None = None) -> int:
     em.add_argument("--row", type=int)
     em.add_argument("--allocation", choices=sorted(ALLOCATIONS))
     em.add_argument("--checks-failed", type=int)
+    em.add_argument("--message-id", type=int)
+    em.add_argument("--ring-id", type=int)
+    em.add_argument("--ring-to")
     em.add_argument("--receipt-file", help="publish a v2 receipt atomically to this caller-owned file instead of stdout")
     em.add_argument("--error-code")
     em.add_argument("--error-message")
@@ -418,6 +450,9 @@ def _cli(argv: list[str] | None = None) -> int:
             row=args.row,
             allocation=args.allocation,
             checks_failed=args.checks_failed,
+            message_id=args.message_id,
+            ring_id=args.ring_id,
+            ring_to=args.ring_to,
             error=err,
             receipt_file=args.receipt_file,
         )

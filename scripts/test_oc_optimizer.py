@@ -238,7 +238,16 @@ def test_start_seat_reads_contract_c_receipt_without_timeout(monkeypatch):
 
     sid = "cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     rec = oc_receipt.build_receipt(
-        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-opus55-xhigh", root=P, allocation="created", ignited=True
+        "ok",
+        session=sid,
+        socket="[ap:SOCKET]",
+        agent="quick-opus55-xhigh",
+        root=P,
+        allocation="created",
+        ignited=True,
+        message_id=421,
+        ring_id=422,
+        ring_to=f"program:{P}",
     )
     seen: dict = {}
 
@@ -249,8 +258,9 @@ def test_start_seat_reads_contract_c_receipt_without_timeout(monkeypatch):
         return SimpleNamespace(returncode=0, stdout=f"{sid} M-1\n", stderr="")
 
     monkeypatch.setattr(O.subprocess, "run", fake_run)
-    got, _out, code = O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", P)
-    assert got == sid and code == 0
+    started = O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", P)
+    assert started["session"] == sid and started["returncode"] == 0
+    assert (started["message_id"], started["ring_id"], started["ring_to"]) == (421, 422, f"program:{P}")
     assert seen["cmd"][2:-2] == [
         "quick", "--agent", "quick-opus55-xhigh", "--socket", "[ap:SOCKET]",
         "--program", P, "--row", O.ROW, "--no-wait", "--json",
@@ -258,7 +268,7 @@ def test_start_seat_reads_contract_c_receipt_without_timeout(monkeypatch):
     assert "--keep-open" not in seen["cmd"]
     # Prose-only output with no Contract C receipt file returns None (no prose scraping).
     monkeypatch.setattr(O.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=f"🚀 {sid}\n", stderr=""))
-    assert O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", P)[0] is None
+    assert O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", P)["session"] is None
 
 
 # ------------------------------------------------------------------------------ prompt wording (clock, tower, veto)
@@ -332,7 +342,21 @@ def test_clock_tower_and_veto_prompt_wording():
 def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, monkeypatch, capsys):
     seen: dict = {}
     monkeypatch.setattr(O, "write_socket", lambda parent, name, content, tags=("prog-recon",): seen.update(parent=parent, name=name, content=content) or "[ap:SOCK99]")
-    monkeypatch.setattr(O, "start_seat", lambda agent, socket, program, *, row=O.ROW: (seen.update(agent=agent, row=row) or "ses_started1111111", "ok", 0))
+    monkeypatch.setattr(
+        O,
+        "start_seat",
+        lambda agent, socket, program, *, row=O.ROW, keep_open=False: (
+            seen.update(agent=agent, row=row, keep_open=keep_open)
+            or {
+                "session": "ses_started1111111",
+                "message_id": 501,
+                "ring_id": 502,
+                "ring_to": f"program:{P}",
+                "output": "ok",
+                "returncode": 0,
+            }
+        ),
+    )
 
     with Store.open(tmp_path / "t.sqlite3", create=True) as st:
         ensure_state(st)

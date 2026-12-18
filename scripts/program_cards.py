@@ -432,16 +432,16 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.set_card_page,
     #   slice_labels=opc-basic,opc-cards-reports,
     #   kind=ast,
-    #   comment=Record the caller-named existing card page once with I-3 and the program or primary hold checked inside the same prog transaction; never discover a page or overwrite an existing handle.,
+    #   comment=Record the caller-named existing card page once with I-3, env threading, and unified CardsStore._authorize_write (program or primary hold) checked inside the same prog transaction; never discover a page or overwrite an existing handle.,
     # ]
-    def set_card_page(self, program, page, *, caller):
+    def set_card_page(self, program, page, *, caller, env=None):
         with self._writer() as writer:
-            recorded, wrote = writer.record_card_page(program, page, caller=caller, require_hold=True)
+            recorded, wrote = writer.record_card_page(program, page, caller=caller, env=env, require_hold=True)
         if not wrote and recorded != program_handle(page):
             self.warn(f"card_page_duplicate: {program} already records {recorded}; named page {page} left untouched")
         return recorded
 
-    async def _mirror(self, wf, program, *, caller):
+    async def _mirror(self, wf, program, *, caller, env=None):
         card = self.load(program)
         if card is None:
             opened = Room.open() if self.store is None else Room.over(self.store, clock=self.clock)
@@ -463,7 +463,7 @@ class ProgramCards:
                 raise RuntimeError(str(error))
             try:
                 with self._writer() as writer:
-                    recorded, wrote = writer.record_card_page(program, page, caller=caller)
+                    recorded, wrote = writer.record_card_page(program, page, caller=caller, env=env)
             except Exception as error:
                 raise RuntimeError(f"card_page_not_recorded: created {page}; name it with --card-page: {error}") from error
             if not wrote:
@@ -498,9 +498,9 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
     #   kind=ast,
-    #   comment=Merge explicit retained prose and Owed then commit through CardsStore with I-3 and its hold inside the write transaction; after commit render the recorded card page whole one way and warn on Workflowy failure without rollback.,
+    #   comment=Merge explicit retained prose and Owed then commit through CardsStore.commit_card (unified _authorize_write gate, threading env through commit_card and _mirror -> record_card_page); after commit render the recorded card page whole one way and warn on Workflowy failure without rollback.,
     # ]
-    async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
+    async def write(self, wf, root, *, by, env=None, purpose=None, progress=None, result=None, owed=None, state=None,
                     why=None, report=None, no_report=None, seal_request=None, owed_close=None, expected_version=None):
         handle = program_handle(root)
         previous = self.load(handle)
@@ -538,10 +538,10 @@ class ProgramCards:
                 closing.get("version") if isinstance(closing, dict) else
                 current[ident]["version"] if ident in current else None)))
         with self._writer() as writer:
-            writer.commit_card(handle, caller=by, expected_version=expected_version,
+            writer.commit_card(handle, caller=by, env=env, expected_version=expected_version,
                                clear_open_owed=clears, owed_puts=puts, owed_closes=closes, **values)
         try:
-            await self._mirror(wf, handle, caller=by)
+            await self._mirror(wf, handle, caller=by, env=env)
         except Exception as error:
             if str(error).startswith("card_page_not_recorded:"):
                 raise
@@ -552,20 +552,20 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
     #   kind=ast,
-    #   comment=Refresh the whole card page from Room after checking the session caller, or accepting the calling act's already attested App identity; needs no seat and writes no prose or Owed, only a missing page handle once.,
+    #   comment=Refresh the whole card page from Room after checking the session caller (threading env into check_caller and _mirror -> record_card_page), or accepting the calling act's already attested App identity; needs no seat and writes no prose or Owed, only a missing page handle once.,
     # ]
-    async def sync(self, wf, program, *, caller):
+    async def sync(self, wf, program, *, caller, env=None):
         handle = program_handle(program)
         if not caller.startswith("app:"):
             owned = self.store is None
             store = Store.reader() if owned else self.store
             try:
                 with store.read_snapshot() as tx:
-                    sessions.check_caller(_CallerRead(tx), caller)
+                    sessions.check_caller(_CallerRead(tx), caller, env)
             finally:
                 if owned:
                     store.close()
-        return await self._mirror(wf, handle, caller=caller)
+        return await self._mirror(wf, handle, caller=caller, env=env)
 
 
 class _CallerRead:

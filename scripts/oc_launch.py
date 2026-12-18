@@ -1102,6 +1102,33 @@ def resume_program(
         prior_num = int(seat_data.get("seat_number") or 0)
         preview_n = seat_number if seat_number is not None else (prior_num + 1 if prior_num else 1)
 
+        # Pre-effect authority check via core caller_can_seat_program_case2 BEFORE native spawn.
+        try:
+            with target_store.read_snapshot() as snap:
+                snap_tx = state_sessions._SnapshotTx(snap)
+                caller_row = state_sessions.check_caller(snap_tx, caller_id, env)
+                cur_holder_row = snap_tx.execute(
+                    "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+                    (f"program:{prog_id}",),
+                ).fetchone()
+                if not state_sessions.caller_can_seat_program_case2(
+                    snap_tx,
+                    caller_row,
+                    prog_id,
+                    current_holder=cur_holder_row,
+                ):
+                    cur_holder_id = cur_holder_row["id"] if cur_holder_row is not None else None
+                    raise StateRefused(
+                        "no_authority",
+                        f"caller is not authorized to seat 'program:{prog_id}' (current holder: {cur_holder_id!r})",
+                    )
+        except StateRefused as exc:
+            raise oc_backend.SeatError(
+                f"❌ {exc.code}: {exc.message}",
+                oc_backend.EXIT_ERROR,
+                code=exc.code,
+            ) from None
+
         short = title or prog_row.get("title") or prog_id
         session_title = f"{prog_id}-{preview_n:03d} · {short}"
         sid, host_reply = _start_conductor_no_input(

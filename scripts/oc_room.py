@@ -1224,7 +1224,6 @@ def _card_cli(room: Room, args: dict, *, env=None) -> dict:
         return room.card(args["program"])
     if sub == "list":
         return room.program_cards(limit=args.get("limit", 20))
-    _require_i3_caller(room.store, env=env)
     names = ("card_ap", "purpose_rev", "purpose_why", "result_state", "result_report_ap", "expected_version")
     values = {key: args[key] for key in names if key in args}
     values.update(
@@ -1236,7 +1235,11 @@ def _card_cli(room: Room, args: dict, *, env=None) -> dict:
             ),
         )
     )
-    return room._answer(data=CardsStore(room.store, clock=room.clock).upsert_card(args["program"], **values))
+    return room._answer(
+        data=CardsStore(room.store, clock=room.clock).upsert_card(
+            args["program"], caller=None, env=env, **values
+        )
+    )
 
 
 def _owed_cli(room: Room, args: dict, *, env=None) -> dict:
@@ -1251,16 +1254,17 @@ def _owed_cli(room: Room, args: dict, *, env=None) -> dict:
             exclude_action_kinds=args["exclude_action_kind"],
             limit=args.get("limit", 20),
         )
-    _require_i3_caller(room.store, env=env)
     cards = CardsStore(room.store, clock=room.clock)
     values = {"state": args["state"], "expected_version": args.get("expected_version")}
     if sub == "close":
-        item = cards.close_owed(args["program"], args["owed_id"], **values)
+        item = cards.close_owed(args["program"], args["owed_id"], caller=None, env=env, **values)
     else:
         values.update(_t3_text_values(args, ("text",)))
         item = cards.put_owed(
             args["program"],
             args["owed_id"],
+            caller=None,
+            env=env,
             action_kind=args["action_kind"],
             owners=args["owners"].split(","),
             urgency=args["urgency"],

@@ -927,9 +927,17 @@ def test_historical_cards_without_program_rows_across_view_routes_over_real_room
                 "VALUES ('ses_live01', 'opencode', ?, 'conductor', ?, 1, 1, 0, ?, 0, 'Conductor -001')",
                 (live_p, f"program:{live_p}", now - 4500),
             )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, started_at, close_on_done) "
+                "VALUES ('ses_view_prim', 'opencode', 'manager', 'role:primary', 1, 1, 0, ?, 0)",
+                (now - 5000,),
+            )
 
+        prim_env = {"OPENCODE_SESSION_ID": "ses_view_prim"}
         cards.upsert_card(
             live_p,
+            caller="ses_view_prim",
+            env=prim_env,
             purpose_text="Current live program.",
             purpose_at=now - 4500,
             purpose_by="Manager-Session-442",
@@ -942,6 +950,8 @@ def test_historical_cards_without_program_rows_across_view_routes_over_real_room
         )
         cards.upsert_card(
             nokind_p,
+            caller="ses_view_prim",
+            env=prim_env,
             purpose_text="Program with kind not recorded.",
             purpose_at=now - 3500,
             purpose_by="Manager-Session-442",
@@ -955,6 +965,8 @@ def test_historical_cards_without_program_rows_across_view_routes_over_real_room
         )
         cards.upsert_card(
             done_orph,
+            caller="ses_view_prim",
+            env=prim_env,
             purpose_text="Historical done card.",
             purpose_at=now - 200_000,
             purpose_by="Manager-Session-300",
@@ -968,6 +980,8 @@ def test_historical_cards_without_program_rows_across_view_routes_over_real_room
         )
         cards.upsert_card(
             halt_orph,
+            caller="ses_view_prim",
+            env=prim_env,
             purpose_text="Historical halted card.",
             purpose_at=now - 200_000,
             purpose_by="Manager-Session-301",
@@ -981,6 +995,8 @@ def test_historical_cards_without_program_rows_across_view_routes_over_real_room
         )
         cards.upsert_card(
             null_orph,
+            caller="ses_view_prim",
+            env=prim_env,
             purpose_text="Historical null-result card.",
             purpose_at=now - 210_000,
             purpose_by="Manager-Session-302",

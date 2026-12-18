@@ -54,7 +54,7 @@ def _validate_event(
 #   id=engine.optimizer.store@record_pass_event,
 #   slice_labels=opc-optimizer-clock,opc-data-map,
 #   kind=ast,
-#   comment=The one optimizer writer: attests the caller, checks the locked event shape, program, current seat authority (or unseated caller row == ANALYST.wallclock for done) and any exact wallclock session id (target row == ANALYST.wallclock; historical pre-fix NULL rows stay honestly refused with no_authority/wrong_row) inside one Store.write('optimizer'), then appends and returns one declaration; no start row, scheduling, release CAS, updates or deletes.,
+#   comment=The one optimizer writer: attests the caller, checks the locked event shape, program, unified core sessions.holds_program_authority(allow_desk_run=True, allow_role_desk=False) (admitting program:<P>, role:primary, and attested open non-legacy desk-run while excluding standing role:desk; plus unseated caller row == ANALYST.wallclock for done), and any exact wallclock session id (target row == ANALYST.wallclock; historical pre-fix NULL rows stay honestly refused with no_authority/wrong_row) inside one Store.write('optimizer'), then appends and returns one declaration; no start row, scheduling, release CAS, updates or deletes.,
 # ]
 def record_pass_event(
     store: Store, *, program: str, kind: str, session: str | None = None,
@@ -75,8 +75,12 @@ def record_pass_event(
         room = Room.over(store)
         if not room.program(program, tx=tx, live=False)["ok"]:
             raise StateRefused("not_found", f"program not found: {program}")
-        holder = sessions.holds(tx, caller_id, f"program:{program}") or sessions.holds(
-            tx, caller_id, "role:primary"
+        holder = sessions.holds_program_authority(
+            tx,
+            caller_row,
+            program,
+            allow_desk_run=True,
+            allow_role_desk=False,
         )
         clock_pass = (
             caller_row["program"] == program

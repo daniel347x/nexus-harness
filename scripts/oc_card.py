@@ -73,22 +73,6 @@ _STOP_ONLY_PREFIXES: tuple[str, ...] = ("--covers=", "--note=", "--note-file=", 
 clock: Callable[[], float] = time.time
 
 
-class _SnapshotCursor:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def fetchone(self) -> Any:
-        return self._rows[0] if self._rows else None
-
-
-class _SnapshotTx:
-    def __init__(self, snap: Any) -> None:
-        self._snap = snap
-
-    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
-        return _SnapshotCursor(list(self._snap.read(sql, args)))
-
-
 def _parse_program(raw: Any) -> str:
     if not isinstance(raw, str) or _BRACKETED_AP_RE.fullmatch(raw.strip()) is None:
         raise ValueError(f'invalid_argument: program must be one bracketed [ap:CORE] handle (got {raw!r})')
@@ -145,20 +129,21 @@ def _check_caller_and_hold(
     env: Mapping[str, Any] | None,
     *,
     program: str | None = None,
+    desk_run_owed_close_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Attest caller via I-3 check_caller (and optional program:<P> / role:primary hold) on a read snapshot."""
+    """Attest caller via I-3 check_caller (delegating write-authority preflight to CardsStore.check_write_authority)."""
+    if program is not None:
+        from engine.prog.cards import CardsStore
+
+        return CardsStore.check_write_authority(
+            store,
+            program,
+            caller=caller,
+            env=env,
+            desk_run_owed_close_ids=desk_run_owed_close_ids,
+        )
     with store.read_snapshot() as snap:
-        snap_tx = _SnapshotTx(snap)
-        row = sessions.check_caller(snap_tx, caller, env)
-        if program is not None and not (
-            sessions.holds(snap_tx, row["id"], f"program:{program}")
-            or sessions.holds(snap_tx, row["id"], "role:primary")
-        ):
-            raise StateRefused(
-                "no_authority",
-                f"caller {row['id']} holds neither program:{program} nor role:primary",
-            )
-        return row
+        return sessions.check_caller(sessions._SnapshotTx(snap), caller, env)
 
 
 # ----------------------------------------------------------------------------- pure Owed parser & birth helpers
@@ -531,7 +516,7 @@ def _card_show_header(card: Any, prog_id: str) -> str:
 #   id=oc-card@run,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, unifies --show and post---sync/--card-page --show onto ProgramCards(store=active_store).load (rendering historical cards cleanly with '(no current program row)' when program_row_present is False without inventing a title or lifecycle), checks I-3 caller and hold, forwards selected store into ProgramCards(store=active_store), loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
+#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, unifies --show and post---sync/--card-page --show onto ProgramCards(store=active_store).load (rendering historical cards cleanly with '(no current program row)' when program_row_present is False without inventing a title or lifecycle), delegates write-authority preflight to CardsStore.check_write_authority and threads env into ProgramCards.set_card_page/write/sync, loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
 # ]
 async def run(
     args: argparse.Namespace,
@@ -614,11 +599,35 @@ async def run(
     caller = identity.session_identity(env)
     active_store = Store.open(target_db) if owned else store
     try:
+        is_owed_close_only = (
+            writing
+            and not setting_page
+            and owed_close is not None
+            and bool(owed_close)
+            and all(
+                value is None
+                for value in (
+                    args.purpose,
+                    args.progress,
+                    args.result,
+                    args.owed,
+                    args.owed_item,
+                    args.owed_json,
+                    args.seal_request,
+                )
+            )
+        )
+        desk_run_owed_close_ids = (
+            [item["owed_id"] if isinstance(item, Mapping) else str(item) for item in owed_close]
+            if is_owed_close_only
+            else None
+        )
         _check_caller_and_hold(
             active_store,
             caller,
             env,
             program=prog_id if (writing or setting_page) else None,
+            desk_run_owed_close_ids=desk_run_owed_close_ids,
         )
 
         if cards_factory is not None:
@@ -632,7 +641,7 @@ async def run(
             card_out: Any = None
             pin_failures: list[tuple[str, str]] = []
             if setting_page:
-                res = cards.set_card_page(prog_id, card_page, caller=caller)
+                res = cards.set_card_page(prog_id, card_page, caller=caller, env=env)
                 if inspect.isawaitable(res):
                     res = await res
                 card_out = res
@@ -641,6 +650,7 @@ async def run(
                     active_wf,
                     prog_id,
                     by=caller,
+                    env=env,
                     purpose=args.purpose,
                     progress=args.progress,
                     result=args.result,
@@ -665,7 +675,7 @@ async def run(
                         except (oc_freeze.FreezeRefused, oc_freeze.FreezeUnavailable, OSError, RuntimeError, ValueError) as err:
                             pin_failures.append((handle, str(err)))
             elif syncing:
-                card_out = await cards.sync(active_wf, prog_id, caller=caller)
+                card_out = await cards.sync(active_wf, prog_id, caller=caller, env=env)
             return card_out, pin_failures
 
         if wf is not None or (setting_page and not writing and not syncing):

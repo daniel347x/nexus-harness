@@ -2162,7 +2162,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch with existing I-3 and X11 authority, forwarding an explicit app_act only after successful App attestation; preserves standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
+#   comment=Admitted two-transaction dispatch with existing I-3 and X11 authority, resolving default auto-ring destination through core sessions.waiter_address_for (held seat when seated, else raw caller id; returning ring_to on every path) and forwarding an explicit app_act only after successful App attestation; preserves standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2314,6 +2314,7 @@ def dispatch_two_tx(
                 "message_id": row_data["id"],
                 "key": m1_key,
                 "ring_id": None,
+                "ring_to": None,
                 "deduped": True,
             }
 
@@ -2655,6 +2656,7 @@ def dispatch_two_tx(
             "deduped": False,
             "message_id": None,
             "ring_id": None,
+            "ring_to": None,
             "writer_result": sealed_writer_result,
         }
 
@@ -2727,6 +2729,7 @@ def dispatch_two_tx(
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
     ring_id: int | None = None
+    eff_ring_to: str | None = None
     sender_actor = job_sender if attested_job_start else (app_sender if attested_app_start else caller_id)
     eff_body = body(sid) if callable(body) else body
     x8_results: dict[str, Any] = {}
@@ -2819,7 +2822,11 @@ def dispatch_two_tx(
                     )
                 m1_id = int(msg_row["id"])
                 if caller_id is not None and not attested_job_start and not attested_app_start:
-                    eff_ring_to = ring_to if ring_to is not None else caller_id
+                    if ring_to is None:
+                        caller_row = state_sessions.check_caller(tx, caller_id, env)
+                        eff_ring_to = state_sessions.waiter_address_for(caller_row)
+                    else:
+                        eff_ring_to = ring_to
                     eff_ring_key = ring_key if ring_key is not None else f"ring:{eff_ring_to}:{m1_id}"
                     ring_row, _rc = state_messages.send_message(
                         tx,
@@ -2917,6 +2924,7 @@ def dispatch_two_tx(
         "message_id": m1_id,
         "key": m1_key,
         "ring_id": ring_id,
+        "ring_to": eff_ring_to,
         "deduped": False,
         "engine": engine,
     }
@@ -3723,7 +3731,11 @@ def _run_opencode_self_fork(
             env=env,
         )
         m1_id = int(m1_row["id"])
-        eff_ring_to = ring_to if ring_to is not None else caller_id
+        if ring_to is None:
+            attested_row = state_sessions.check_caller(tx, caller_id, env)
+            eff_ring_to = state_sessions.waiter_address_for(attested_row)
+        else:
+            eff_ring_to = ring_to
         ring_row, _c2 = state_messages.send_message(
             tx,
             kind="ring",
@@ -3739,6 +3751,7 @@ def _run_opencode_self_fork(
         "session": new_id,
         "message_id": m1_id,
         "ring_id": int(ring_row["id"]),
+        "ring_to": eff_ring_to,
         "engine": "opencode",
         "role": fork_role,
     }
@@ -3751,7 +3764,7 @@ def _run_opencode_self_fork(
 #   id=oc-seat@_start_self_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Unified Manager/Conductor self-fork across Claude, Neon, and OpenCode: accepts explicit row (staying None when omitted) and forwards it to both OpenCode _run_opencode_self_fork and Claude/Neon dispatch_two_tx.,
+#   comment=Unified Manager/Conductor self-fork across Claude, Neon, and OpenCode: accepts explicit row (staying None when omitted) and delegates default completion-ring addressing to core sessions.waiter_address_for via ring_to=None in both OpenCode _run_opencode_self_fork and Claude/Neon dispatch_two_tx (zero holds_seat-ignoring role:primary special case).,
 # ]
 def _start_self_fork(
     *,
@@ -3828,12 +3841,6 @@ def _start_self_fork(
             body = "\n".join(parts)
             m1_key = f"self-fork:{caller_id}:{uuid.uuid4().hex}"
 
-        ring_to: str | None = (
-            "role:primary"
-            if fork_role == "manager_fork" and caller_row.get("seat") == "role:primary"
-            else None
-        )
-
         if engine == "opencode":
             out = _run_opencode_self_fork(
                 store=target_store,
@@ -3849,7 +3856,7 @@ def _start_self_fork(
                 config_path=config_path,
                 catalog=eff_catalog,
                 row=row,
-                ring_to=ring_to,
+                ring_to=None,
                 provider_data_path=provider_data_path,
                 openrouter_preflight_reader=openrouter_preflight_reader,
             )
@@ -3912,7 +3919,7 @@ def _start_self_fork(
             host=host,
             fork_base=caller_id,
             override_context=override_context,
-            ring_to=ring_to,
+            ring_to=None,
             cwd=cwd,
         )
         out.setdefault("program", caller_row.get("program"))
@@ -4160,6 +4167,9 @@ def cmd_create(
                 "root": a.program,
                 "allocation": "adopted" if res.get("deduped") else "created",
                 "ignited": True,
+                "message_id": res.get("message_id"),
+                "ring_id": res.get("ring_id"),
+                "ring_to": res.get("ring_to"),
             })
         print(res["session"])
         return 0
@@ -4210,6 +4220,9 @@ def cmd_fork_self(
             "root": res.get("program"),
             "allocation": "adopted" if res.get("deduped") else "created",
             "ignited": True,
+            "message_id": res.get("message_id"),
+            "ring_id": res.get("ring_id"),
+            "ring_to": res.get("ring_to"),
         })
     print(f"{res['session']} M-{res['message_id']}")
     return 0
@@ -4219,7 +4232,7 @@ def cmd_fork_self(
 #   id=oc-seat@cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C receipt directly.,
+#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C 18-field receipt (including message_id, ring_id, ring_to) directly.,
 # ]
 def cmd_fork(
     a: argparse.Namespace,
@@ -4331,6 +4344,9 @@ def cmd_fork(
                 "root": program,
                 "allocation": "adopted" if res.get("deduped") else "created",
                 "ignited": True,
+                "message_id": res.get("message_id"),
+                "ring_id": res.get("ring_id"),
+                "ring_to": res.get("ring_to"),
             })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
@@ -4342,7 +4358,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh program worker or lead seat in two transactions via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi pre-create and X1 wiring), setting close_on_done=0 for --lead/--keep-open else 1, with single RB-3 backend_for per attempt, Core X11 admission, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
+#   comment=Dispatch a fresh program worker or lead seat in two transactions via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi pre-create and X1 wiring), setting close_on_done=0 for --lead/--keep-open else 1, emitting typed Contract C message_id/ring_id/ring_to receipt fields, with single RB-3 backend_for per attempt, Core X11 admission, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -4458,6 +4474,9 @@ def cmd_dispatch(
                 "root": a.program,
                 "allocation": "adopted" if res.get("deduped") else "created",
                 "ignited": True,
+                "message_id": res.get("message_id"),
+                "ring_id": res.get("ring_id"),
+                "ring_to": res.get("ring_to"),
             })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
@@ -4469,7 +4488,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via _walk_choose_seat_and_start (prefer_quick=True so bare ladder rungs resolve to quick-* twins; choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), one-hop parent seat/row inheritance, single backend_for per attempt, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via _walk_choose_seat_and_start (prefer_quick=True so bare ladder rungs resolve to quick-* twins; choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), emitting typed Contract C message_id/ring_id/ring_to receipt fields, one-hop parent seat/row inheritance, single backend_for per attempt, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -4517,6 +4536,9 @@ def cmd_quick(
                 "root": res.get("program"),
                 "allocation": "adopted" if res.get("deduped") else "created",
                 "ignited": True,
+                "message_id": res.get("message_id"),
+                "ring_id": res.get("ring_id"),
+                "ring_to": res.get("ring_to"),
             })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
@@ -4604,6 +4626,9 @@ def cmd_quick(
                     "root": program,
                     "allocation": "adopted" if res.get("deduped") else "created",
                     "ignited": True,
+                    "message_id": res.get("message_id"),
+                    "ring_id": res.get("ring_id"),
+                    "ring_to": res.get("ring_to"),
                 })
             print(f"{res['session']} M-{res['message_id']}")
             return 0
@@ -4715,6 +4740,9 @@ def cmd_quick(
                 "root": program,
                 "allocation": "adopted" if res.get("deduped") else "created",
                 "ignited": True,
+                "message_id": res.get("message_id"),
+                "ring_id": res.get("ring_id"),
+                "ring_to": res.get("ring_to"),
             })
         print(f"{res['session']} M-{res['message_id']}")
         return 0

@@ -360,3 +360,63 @@ def test_i13_declares_exact_optimizer_fact_owner_actor_and_unit(store):
     }]
     assert not any("optimizer" in str(r) for r in config["extension_fillers"])
     assert not any("optimizer" in str(r) for r in config["message_key_families"])
+
+
+def test_record_pass_event_admits_active_desk_run_and_refuses_non_open_or_role_desk(store: Store, tmp_path: Path):
+    """Test #13 ([ap:5PS34L] Piece 4): record_pass_event admits active desk-run via core holds_program_authority; refuses role:desk/non-open/missing desk_runs."""
+    from engine.desk import schema as desk_schema
+
+    # (e) Existing non-desk-run callers work on a store WITHOUT desk_runs (fast-path verified).
+    res_lead = _event(store, "done", caller="lead", env={"OPENCODE_SESSION_ID": "lead"})
+    assert res_lead["by"] == "lead"
+
+    # (d) desk-run on a store WITHOUT desk_runs fails closed with unknown_coverage.
+    with store.write("state") as tx:
+        _seed_session(tx, "dr_notbl", program=None, role="desk-run", holds_seat=0)
+    with pytest.raises(StateRefused) as err:
+        _event(store, "skip", caller="dr_notbl", env={"OPENCODE_SESSION_ID": "dr_notbl"})
+    assert err.value.code == "unknown_coverage"
+
+    # Now add desk schema and verify active desk-run + full fault matrix.
+    desk_schema.ensure(store)
+    with store.write("state") as tx:
+        _seed_session(tx, "desk_disp", program=None, role="desk", seat="role:desk", holds_seat=1)
+        _seed_session(tx, "dr_open", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "dr_norow", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "dr_fin", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "dr_sup", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "dr_leg", program=None, role="desk-run", holds_seat=0)
+        _seed_session(tx, "dr_closed", program=None, role="desk-run", holds_seat=0, close_requested_at=50.0)
+    with store.write("desk") as dtx:
+        for rid, dsid, st_val, leg in (
+            ("DK-OPT-OPEN", "dr_open", "open", 0),
+            ("DK-OPT-FIN", "dr_fin", "finished", 0),
+            ("DK-OPT-SUP", "dr_sup", "superseded", 0),
+            ("DK-OPT-LEG", "dr_leg", "open", 1),
+            ("DK-OPT-CLD", "dr_closed", "open", 0),
+        ):
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES (?, ?, ?, 'desk_disp', ?, 1, 100.0, ?)",
+                (rid, rid, dsid, st_val, leg),
+            )
+
+    # Active open non-legacy desk-run succeeds on all 4 declaration kinds with honest by == dr_open.
+    for kind in ("done", "skip", "skip_clear", "release"):
+        row = _event(store, kind, caller="dr_open", env={"OPENCODE_SESSION_ID": "dr_open"})
+        assert row["by"] == "dr_open" and row["kind"] == kind
+
+    before_count = len(Room.over(store).optimizer_passes(P)["items"])
+    # (a) Standing role:desk refused no_authority; (b) non-open/legacy/norow desk-run refused no_authority; (c) closed refused close_requested.
+    for bad_caller, expect_code in (
+        ("desk_disp", "no_authority"),
+        ("dr_norow", "no_authority"),
+        ("dr_fin", "no_authority"),
+        ("dr_sup", "no_authority"),
+        ("dr_leg", "no_authority"),
+        ("dr_closed", "close_requested"),
+    ):
+        with pytest.raises(StateRefused) as err:
+            _event(store, "skip", caller=bad_caller, env={"OPENCODE_SESSION_ID": bad_caller})
+        assert err.value.code == expect_code, (bad_caller, err.value.code)
+    assert len(Room.over(store).optimizer_passes(P)["items"]) == before_count

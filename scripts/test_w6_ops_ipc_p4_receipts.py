@@ -246,9 +246,9 @@ def test_optimizer_uses_the_file_session_not_stdout_guessing(tmp_path, monkeypat
     import oc_optimizer as optimizer
     folder, calls, _ = producer_edge(tmp_path, monkeypatch, session="ses_file_winner")
     monkeypatch.setattr(optimizer, "HERE", folder)
-    sid, display, code = optimizer.start_seat("quick-sol61-max", "[ap:SOCK01]", None)
-    assert (sid, code) == ("ses_file_winner", 0)
-    assert "human progress after the decoy" in display
+    started = optimizer.start_seat("quick-sol61-max", "[ap:SOCK01]", None)
+    assert (started["session"], started["returncode"]) == ("ses_file_winner", 0)
+    assert "human progress after the decoy" in started["output"]
     assert_file_channel(calls)
 
 

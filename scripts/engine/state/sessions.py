@@ -244,6 +244,163 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
     return row is not None and row["id"] == session_id
 
 
+class _SnapshotCursor:
+    """Minimal read-only cursor over rows fetched from a Store ReadSnapshot."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _SnapshotTx:
+    """Single read-only execute adapter over a Store ReadSnapshot carrying .store for Room reads."""
+
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+        self.store = snap.store
+
+    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
+        return _SnapshotCursor(list(self._snap.read(sql, args)))
+
+
+# @beacon[
+#   id=engine.state.sessions@active_desk_run,
+#   slice_labels=opc-program-core,opc-desk-rulings,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole core active Desk-run attestation predicate: fast-paths None for non-desk-run/seated/closing callers with zero desk_runs reads, and verifies open non-legacy desk_runs(state='open', legacy_imported=0) via Room.desk_open_run_for_session on tx, failing closed with StateRefused(unknown_coverage) when desk_runs is absent.,
+# ]
+def active_desk_run(tx: Any, caller_row: Mapping[str, Any]) -> str | None:
+    """Return attested open non-legacy desk_runs.run_id for caller_row, else None (fails closed on missing desk_runs)."""
+    if (
+        caller_row.get("role") != "desk-run"
+        or caller_row.get("holds_seat") != 0
+        or caller_row.get("close_requested_at") is not None
+    ):
+        return None
+    store = getattr(tx, "store", None)
+    if store is None:
+        raise StateRefused("unknown_coverage", "cannot attest desk_runs without Store handle")
+    from ..room import Room
+
+    res = Room.over(store).desk_open_run_for_session(str(caller_row["id"]), tx=tx)
+    if not isinstance(res, Mapping) or not res.get("ok"):
+        err = res.get("error") if isinstance(res, Mapping) and isinstance(res.get("error"), Mapping) else {}
+        code = str((res.get("code") if isinstance(res, Mapping) else None) or err.get("code") or "unknown_coverage")
+        msg = str(
+            (res.get("message") if isinstance(res, Mapping) else None)
+            or err.get("message")
+            or "cannot verify open desk_runs row"
+        )
+        raise StateRefused(code, msg)
+    run = res.get("data")
+    if (
+        isinstance(run, Mapping)
+        and run.get("state") == "open"
+        and run.get("legacy_imported") == 0
+        and run.get("desk_session") == caller_row["id"]
+        and isinstance(run.get("run_id"), str)
+        and bool(run["run_id"])
+    ):
+        return str(run["run_id"])
+    return None
+
+
+# @beacon[
+#   id=engine.state.sessions@holds_program_authority,
+#   slice_labels=opc-program-core,opc-desk-rulings,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole core program-authority predicate shared across sessions.seat, oc_launch, oc_optimizer (_require_holder and resume_seat), engine.optimizer.store.record_pass_event, and CardsStore: admits program:<P> holder, role:primary holder, optional role:desk, and optional attested open non-legacy desk-run via active_desk_run.,
+# ]
+def holds_program_authority(
+    tx: Any,
+    caller_row: Mapping[str, Any],
+    program: str,
+    *,
+    allow_desk_run: bool = False,
+    allow_role_desk: bool = False,
+) -> bool:
+    """Return True iff caller_row holds authority over `program` inside `tx`."""
+    cid = str(caller_row["id"])
+    if holds(tx, cid, f"program:{program}"):
+        return True
+    if holds(tx, cid, "role:primary"):
+        return True
+    if allow_role_desk and holds(tx, cid, "role:desk"):
+        return True
+    if allow_desk_run and active_desk_run(tx, caller_row) is not None:
+        return True
+    return False
+
+
+def check_program_authority_snapshot(
+    store: Any,
+    program: str,
+    *,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    allow_desk_run: bool = False,
+    allow_role_desk: bool = False,
+) -> dict[str, Any]:
+    """Read-snapshot preflight: check_caller + holds_program_authority; returns caller_row or raises StateRefused."""
+    with store.read_snapshot() as snap:
+        tx = _SnapshotTx(snap)
+        caller_row = check_caller(tx, caller, env)
+        if not holds_program_authority(
+            tx,
+            caller_row,
+            program,
+            allow_desk_run=allow_desk_run,
+            allow_role_desk=allow_role_desk,
+        ):
+            suffix = " (nor an active open desk-run)" if allow_desk_run else ""
+            raise StateRefused(
+                "no_authority",
+                f"caller {caller_row['id']} holds neither program:{program} nor role:primary{suffix}",
+            )
+        return caller_row
+
+
+def caller_can_seat_program_case2(
+    tx: Any,
+    caller_row: Mapping[str, Any],
+    program: str,
+    *,
+    current_holder: Mapping[str, Any] | None,
+    expect_holder_generation: int | None = None,
+) -> bool:
+    """Shared predicate for program:[ap:P] Case 2 seating: role:primary, role:desk (Option 3A), active desk-run, or role:allocator over a gone/closing holder."""
+    if holds_program_authority(
+        tx,
+        caller_row,
+        program,
+        allow_desk_run=True,
+        allow_role_desk=True,
+    ):
+        return True
+    return holds(tx, str(caller_row["id"]), "role:allocator") and _holder_cannot_act(
+        current_holder,
+        expect_holder_generation,
+    )
+
+
+# @beacon[
+#   id=engine.state.sessions@waiter_address_for,
+#   slice_labels=opc-program-core,opc-seat-lifecycle,opc-return-loop,
+#   kind=ast,
+#   comment=Sole canonical completion-wake destination for an attested caller across oc_ring, oc_seat (dispatch_two_tx and _run_opencode_self_fork), and oc_optimizer.resume_seat: returns the caller's held seat when holds_seat == 1 and seat is non-empty, else raw session id.,
+# ]
+def waiter_address_for(caller_row: Mapping[str, Any]) -> str:
+    """Canonical wake destination for an attested caller: held seat when seated, else raw session id."""
+    if caller_row.get("holds_seat") == 1 and caller_row.get("seat"):
+        return str(caller_row["seat"])
+    return str(caller_row["id"])
+
+
 def _owed_messages(
     tx: Any,
     session_id: str,
@@ -1270,7 +1427,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 6 authority cases in tx (case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2 receiving caller=caller_actor.,
+#   comment=Core seating CAS: checks all 6 authority cases in tx (case 2 on program:P uses unified caller_can_seat_program_case2 admitting role:primary, role:desk Option 3A, attested open non-legacy desk-run via active_desk_run, or role:allocator on gone/closing holder while standing role:* seats stay unchanged; case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6 (admitting attested active desk-run and role:desk on program:* only); and bound X2 receiving caller=caller_actor.,
 # ]
 def seat(
     tx: Any,
@@ -1340,6 +1497,7 @@ def seat(
     # Evaluate the 6 exact authority cases inside tx (Design §3.5).
     case_num: int | None = None
     caller_actor: str | None = None
+    caller_row: dict[str, Any] | None = None
 
     if birth_program is not None:
         if (
@@ -1386,13 +1544,17 @@ def seat(
             caller_actor = cid
             if expect_holder == cid and holds(tx, cid, seat):
                 case_num = 1
+            elif is_program_seat:
+                assert target_program is not None
+                if caller_can_seat_program_case2(
+                    tx,
+                    caller_row,
+                    target_program,
+                    current_holder=current_holder,
+                    expect_holder_generation=expect_holder_generation,
+                ):
+                    case_num = 2
             elif holds(tx, cid, "role:primary"):
-                case_num = 2
-            elif is_program_seat and holds(tx, cid, "role:desk"):
-                case_num = 2
-            elif is_program_seat and holds(tx, cid, "role:allocator") and _holder_cannot_act(
-                current_holder, expect_holder_generation
-            ):
                 case_num = 2
         if case_num is None and seat == "role:primary" and _holder_cannot_act(
             current_holder, expect_holder_generation
@@ -1409,9 +1571,23 @@ def seat(
     if handoff_close_outgoing:
         if expect_holder is None or expect_holder == session:
             raise StateRefused("invalid_argument", "handoff_close_outgoing requires a distinct expect_holder")
-        if caller_actor is None or not (
-            caller_actor == expect_holder or holds(tx, caller_actor, "role:primary")
-        ):
+        can_close_outgoing = caller_actor is not None and (
+            caller_actor == expect_holder
+            or holds(tx, caller_actor, "role:primary")
+            or (
+                is_program_seat
+                and target_program is not None
+                and caller_row is not None
+                and holds_program_authority(
+                    tx,
+                    caller_row,
+                    target_program,
+                    allow_desk_run=True,
+                    allow_role_desk=True,
+                )
+            )
+        )
+        if not can_close_outgoing:
             raise StateRefused(
                 "no_authority",
                 f"caller {caller_actor!r} may not close outgoing holder {expect_holder!r}",

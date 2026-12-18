@@ -2,9 +2,9 @@
 
 **Beacon tags:** `opc-optimizer-clock`, `opc-basic`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [seat allocator](opc-allocator.md) (`opc-allocator`), [program core](opc-program-core.md) (`opc-program-core`), [return loop](opc-return-loop.md) (`opc-return-loop`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/optimizer/{schema,store}.py`, `scripts/oc_optimizer.py`, `scripts/systemd/oc-optimizer.{service,timer}`, `scripts/engine/room.py`, `config/field_ownership.toml`; `9c` and `J2` X-12 `check_timer_registry_for_enable` installer gate applied). Before completion ownership and existing chooser/ladder/background-policy facts verified and corrected against `bbef7641d` (`scripts/oc_optimizer.py`, `scripts/engine/optimizer/store.py`, `scripts/oc_seat_posture.py`, `scripts/oc_seat.py`, `scripts/background_seat_policy.py`, `scripts/engine/neon_gate/store.py`, `config/allocator-providers.json`; no proposed `--ladder` forwarding, single-owner `background_seat_policy` read, or pre-capture Neon-gate repair drawn as live).
+**Status:** Authority, typed Contract C receipt, Option 4A warm-resume, and held-seat ring edges updated in place for Authority Track 2 (`[ap:5PS34L]` rev 6, Pieces 4 & 5 + Tower `[ap:ACZQ0D]` T-1) across `scripts/oc_optimizer.py`, `scripts/engine/optimizer/store.py`, `scripts/oc_receipt.py`, `scripts/oc_seat.py`, `scripts/oc_ring.py`, and `scripts/engine/state/sessions.py`. Existing chooser/ladder/background-policy Before facts (`bbef7641d` / `4a767d119` `[ap:OBIDWE]`) are preserved intact for sibling chooser/ladder work (no proposed `--ladder` forwarding, single-owner `background_seat_policy` read, or pre-capture Neon-gate repair drawn as live).
 
-The wall-clock optimizer runs strictly on first-class `engine.sqlite3` facts through `Room` and its single declaration table (`optimizer_passes`). Its scheduled systemd unit (`oc-optimizer.{service,timer}`, attested as `job:oc-optimizer`, installed strictly through O9's X-12 `oc_tripwire.check_timer_registry_for_enable` gate in `J2`) runs `oc.sh optimizer once-over`, which launches a programless cross-program once-over session in-process via attested `oc_seat.cmd_quick` (concluding with `oc.sh card --done --covers M-‹n› --close`, not `oc.sh optimizer done`) or closes an overdue (`>= 1h`) once-over and sends an act-2 `optimizer-timed-out:<sid>` notice to `role:primary`. Per-program clock passes (`start --mode clock`, `ANALYST.wallclock`) conclude with `oc.sh optimizer done` then `oc.sh card --done --covers M-‹n› --close`; Tower (`ANALYST.tower`) and side-channel veto (`ANALYST.veto`) sessions write their ruling in their socket, never call `oc.sh optimizer done` (refused `no_authority`), and support warm resume via Core `Mail.send`. Every legacy doorbell sweep, Docket query, Switchboard projection, and timer-wait edge is deleted.
+The wall-clock optimizer runs strictly on first-class `engine.sqlite3` facts through `Room` and its single declaration table (`optimizer_passes`). Its scheduled systemd unit (`oc-optimizer.{service,timer}`, attested as `job:oc-optimizer`, installed strictly through O9's X-12 `oc_tripwire.check_timer_registry_for_enable` gate in `J2`) runs `oc.sh optimizer once-over`, which launches a programless cross-program once-over session in-process via attested `oc_seat.cmd_quick` (concluding with `oc.sh card --done --covers M-‹n› --close`, not `oc.sh optimizer done`) or closes an overdue (`>= 1h`) once-over and sends an act-2 `optimizer-timed-out:<sid>` notice to `role:primary`. All three optimizer authority gates (`_require_holder` snapshot preflight, `record_pass_event` in `Store.write('optimizer')`, and `resume_seat` in `Store.write('state')`) delegate to ONE core predicate `sessions.holds_program_authority(..., allow_desk_run=True, allow_role_desk=False)` (admitting `program:<P>`, `role:primary`, and attested open non-legacy `desk-run` while excluding standing `role:desk`). Per-program clock passes (`start --mode clock`, `ANALYST.wallclock`, strictly `close_on_done=1`, never `--keep-open`) conclude with `oc.sh optimizer done` then `oc.sh card --done --covers M-‹n› --close`; Tower (`ANALYST.tower`) and side-channel veto (`ANALYST.veto`) seats start with `--keep-open` (`close_on_done=0`, Option 4A) so multi-round warm resume works after Round 1 done, return typed Contract C `(message_id, ring_id, ring_to)` receipts with zero stdout scraping, never call `oc.sh optimizer done` (refused `no_authority`), and warm-resume via atomic authority-checked `resume_seat` (`Store.write('state')`: `check_caller` + `holds_program_authority` -> steer + `covered:<mid>` ring to `sessions.waiter_address_for(caller_row)` with exact `oc_ring` parity). Blocking-pass refusal and `--dry-run` omit ring hints. Every legacy doorbell sweep, Docket query, Switchboard projection, and timer-wait edge is deleted.
 
 ## 1. Scheduled `job:oc-optimizer` (`J2` X-12 gated), `optimizer_passes` declarations, existing chooser/launch seams, and `Room` reads
 
@@ -14,45 +14,51 @@ flowchart TB
         TMR["oc-optimizer.{service,timer} (pause-class)<br/>job:oc-optimizer · I-13 acts: own_failure, notice, scheduled_start, close<br/>oc_optimizer.py install gated via X-12 oc_tripwire.check_timer_registry_for_enable (J2)<br/>literal systemd deadline + ExecStopPost="]
     end
 
-    subgraph CLI["Wall-Clock Optimizer CLI · scripts/oc_optimizer.py (BEFORE bbef7641d)"]
-        OPS["Lifecycle & Inspection Verbs<br/>once-over (reads Room · >=1h cutoff close + notice · starts cross-program once-over)<br/>start [--mode clock|tower|veto] · resume [--mode tower|veto]<br/>done (--hot-list, --next | --why-file) · skip (--until | --clear)<br/>release (--session, --why-file) · status · digest · install (X-12)<br/>BEFORE chooser: choose_seat(wallclock_optimizers | side_channel_veto)<br/>hardcoded neon_allowed=True (cmd_start) / False (_once_over_seat) · no prefer_quick · no pre-check require_open"]
+    subgraph CLI["Wall-Clock Optimizer CLI · scripts/oc_optimizer.py (Authority After · Chooser Before bbef7641d)"]
+        OPS["Lifecycle & Inspection Verbs<br/>once-over (reads Room · >=1h cutoff close + notice · starts cross-program once-over)<br/>start [--mode clock|tower|veto] (preflight via core sessions.check_program_authority_snapshot;<br/>Option 4A --keep-open on tower|veto ONLY, ANALYST.wallclock strictly close_on_done=1;<br/>reads typed Contract C message_id/ring_id/ring_to receipt; omits ring hint on blocking refusal & dry-run)<br/>resume [--mode tower|veto] (in-tx check_caller + core sessions.holds_program_authority<br/>-> atomic steer + covered:mid ring to sessions.waiter_address_for)<br/>done (--hot-list, --next | --why-file) · skip (--until | --clear) · release · status · digest · install (X-12)<br/>BEFORE chooser: choose_seat(wallclock_optimizers | side_channel_veto)<br/>hardcoded neon_allowed=True (cmd_start) / False (_once_over_seat) · no prefer_quick · no pre-check require_open"]
     end
 
-    subgraph LAUNCH["Quick Launch Owner · scripts/oc_seat.py (BEFORE bbef7641d)"]
-        QS["oc_seat.sh quick (subprocess from cmd_start) / oc_seat.cmd_quick (in-process from once-over)<br/>BEFORE receives --agent &lt;chosen&gt; with ladder=None (requested_ladder/rung NULL; can_walk=False)<br/>consults background_seat_policy.neon_allowed (config/allocator-providers.json: ANALYST.*=false -> True)<br/>enforces F3 X1 engine.neon_gate.require_open inside sessions.start"]
+    subgraph LAUNCH["Quick Launch Owner · scripts/oc_seat.py + scripts/oc_receipt.py (Receipt/Ring After · Chooser Before bbef7641d)"]
+        QS["oc_seat.sh quick (subprocess from cmd_start) / oc_seat.cmd_quick (in-process from once-over)<br/>auto-rings core sessions.waiter_address_for(caller_row) (held seat or caller id; oc_ring key parity)<br/>emits typed 18-field Contract C receipt (message_id, ring_id, ring_to)<br/>BEFORE receives --agent &lt;chosen&gt; with ladder=None (requested_ladder/rung NULL; can_walk=False)<br/>consults background_seat_policy.neon_allowed (config/allocator-providers.json: ANALYST.*=false -> True)<br/>enforces F3 X1 engine.neon_gate.require_open inside sessions.start"]
     end
 
-    subgraph STORE["engine.sqlite3 · optimizer module (v1) + alloc + neon_gate + Room (I-4)"]
-        WR["engine/optimizer/store.py · record_pass_event<br/>sole writer inside Store.write('optimizer')<br/>admits holder (program:&lt;P&gt; | role:primary) or unseated ANALYST.wallclock on done only"]
+    subgraph STORE["engine.sqlite3 · optimizer module (v1) + state + desk + alloc + neon_gate + Room (I-4)"]
+        AUTH["Core Authority & Waiter Owner · scripts/engine/state/sessions.py<br/>holds_program_authority(allow_desk_run=True, allow_role_desk=False) via Room.desk_open_run_for_session<br/>waiter_address_for(caller_row) (shared by oc_ring, oc_seat, oc_optimizer.resume_seat)"]
+        WR["engine/optimizer/store.py · record_pass_event<br/>sole writer inside Store.write('optimizer')<br/>delegates to core sessions.holds_program_authority(allow_desk_run=True, allow_role_desk=False)<br/>(admits program:&lt;P&gt; | role:primary | attested open desk-run; excludes role:desk; keeps ANALYST.wallclock on done)"]
         TBL[("optimizer_passes (10 cols · 2 optimizer_passes_* indexes)<br/>id · program · kind (done | skip | skip_clear | release)<br/>session · hot_list · next_at · skip_until · why · at · by<br/>(zero scheduling copies · zero defaults · zero FKs)")]
-        ROOM["Room (I-4, engine.sqlite3)<br/>Room.optimizer_passes · Room.optimizer_program_summary<br/>Room.programs · Room.open_sessions · Room.sessions_overlapping<br/>Room.allocator · Room.allocator_ladders · Room.neon_gate · Room.seat · Room.session"]
+        ROOM["Room (I-4, engine.sqlite3)<br/>Room.optimizer_passes · Room.optimizer_program_summary · Room.desk_open_run_for_session<br/>Room.programs · Room.open_sessions · Room.sessions_overlapping<br/>Room.allocator · Room.allocator_ladders · Room.neon_gate · Room.seat · Room.session"]
     end
 
     subgraph SESSIONS["Bounded Optimizer Sessions (U2-P5 Act 5)"]
-        CLK["Per-Program Clock Pass (ANALYST.wallclock)<br/>reads Room, digest & hot list<br/>calls oc.sh optimizer done + oc.sh card --done --covers M-n --close"]
+        CLK["Per-Program Clock Pass (ANALYST.wallclock · close_on_done=1)<br/>reads Room, digest & hot list<br/>calls oc.sh optimizer done + oc.sh card --done --covers M-n --close"]
         OO["Scheduled Cross-Program Once-Over (job:oc-optimizer · ANALYST.wallclock · program=None)<br/>reads Room open programs & hot lists beneath role:primary socket<br/>ends with oc.sh card --done --covers M-n --close (NOT optimizer done)"]
-        TV["Tower (ANALYST.tower) & Side-Channel Veto (ANALYST.veto)<br/>writes cleared|not cleared or pass|fail in socket ## Result<br/>NEVER calls oc.sh optimizer done (refused no_authority)<br/>warm resume via Core Mail.send(kind='steer')"]
+        TV["Tower (ANALYST.tower) & Side-Channel Veto (ANALYST.veto) · --keep-open (Option 4A)<br/>writes cleared|not cleared or pass|fail in socket ## Result · explicit seat close after clearance<br/>NEVER calls oc.sh optimizer done (refused no_authority)<br/>warm resume via atomic authority-checked Store.write('state') steer + completion ring"]
     end
 
     TMR -->|"oc.sh optimizer once-over"| OPS
     OPS -->|"read-only projection, digest & choose_seat"| ROOM
-    OPS -->|"BEFORE: --agent &lt;chosen&gt; (ladder=None)"| QS
+    OPS -->|"preflight, resume_seat in-tx authority & waiter"| AUTH
+    OPS -->|"BEFORE chooser: --agent &lt;chosen&gt; (ladder=None) · AFTER: --keep-open (tower|veto)"| QS
+    QS -->|"typed Contract C receipt (message_id, ring_id, ring_to)"| OPS
+    QS -->|"waiter_address_for auto-ring"| AUTH
     QS -->|"F3 X1 require_open & sessions.start"| ROOM
     QS -->|"U2-P5 start"| CLK & OO & TV
-    OPS -->|"resume -> Core Mail.send (steer)"| TV
-    OPS -->|"done | skip | skip_clear | release"| WR --> TBL --> ROOM
+    OPS -->|"resume_seat -> Store.write('state'): holds_program_authority + steer + ring"| TV
+    OPS -->|"done | skip | skip_clear | release"| WR --> AUTH
+    WR --> TBL --> ROOM
     CLK -->|"oc.sh optimizer done"| WR
-    CLK & OO & TV -->|"oc.sh card --done --close"| ROOM
+    CLK & OO -->|"oc.sh card --done --close"| ROOM
+    TV -->|"oc.sh card --done (warm) · oc.sh seat close when finished"| ROOM
 ```
 
 ## 2. Declaration kinds (`scripts/engine/optimizer/schema.py`), existing chooser/ladder facts (`bbef7641d`), and removed paths (`2a578068a`)
 
 | `optimizer_passes.kind` | Allowed payload constraints (enforced by SQLite `CHECK`) | Caller |
 |---|---|---|
-| `done` | `skip_until IS NULL` and (`next_at IS NOT NULL` or non-empty `why`); optional `session`, `hot_list` | `oc.sh optimizer done` (`program:<P>`/`role:primary` holder, or unseated `ANALYST.wallclock` for that `program`; Tower/Veto and programless once-over refused `no_authority`) |
-| `skip` | `next_at`, `hot_list`, `session` all `NULL`; non-empty `why`; optional `skip_until` | `oc.sh optimizer skip` (`program:<P>` or `role:primary` holder) |
-| `skip_clear` | `next_at`, `skip_until`, `hot_list`, `session` all `NULL` | `oc.sh optimizer skip --clear` (`program:<P>` or `role:primary` holder) |
-| `release` | `next_at`, `skip_until`, `hot_list` all `NULL`; non-empty `session` and `why` | `oc.sh optimizer release` (`program:<P>` or `role:primary` holder; target `row == ANALYST.wallclock`) |
+| `done` | `skip_until IS NULL` and (`next_at IS NOT NULL` or non-empty `why`); optional `session`, `hot_list` | `oc.sh optimizer done` (`program:<P>`, `role:primary`, or attested active `desk-run`, or unseated `ANALYST.wallclock` for that `program`; standing `role:desk`, Tower/Veto, and programless once-over refused `no_authority`) |
+| `skip` | `next_at`, `hot_list`, `session` all `NULL`; non-empty `why`; optional `skip_until` | `oc.sh optimizer skip` (`program:<P>`, `role:primary`, or attested active `desk-run`; standing `role:desk` refused) |
+| `skip_clear` | `next_at`, `skip_until`, `hot_list`, `session` all `NULL` | `oc.sh optimizer skip --clear` (`program:<P>`, `role:primary`, or attested active `desk-run`; standing `role:desk` refused) |
+| `release` | `next_at`, `skip_until`, `hot_list` all `NULL`; non-empty `session` and `why` | `oc.sh optimizer release` (`program:<P>`, `role:primary`, or attested active `desk-run`; standing `role:desk` refused; target `row == ANALYST.wallclock`) |
 
 - **Existing chooser, ladder, and background-policy Before facts (`bbef7641d`, pre-repair):**
   - `scripts/oc_optimizer.py` calls `oc_seat_posture.choose_seat` over `Room.allocator_ladders` (`wallclock_optimizers` for clock/tower/once-over; `side_channel_veto` for `--mode veto`; global ladders are owned solely by `role:primary` per `engine/alloc/store.py:1554` and `opc-allocator.md`).

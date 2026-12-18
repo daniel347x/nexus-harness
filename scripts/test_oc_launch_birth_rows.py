@@ -722,3 +722,85 @@ def test_opencode_conductor_start_from_a_claude_or_neon_caller(monkeypatch):
         )
         assert sid.startswith("ses_cond_") and reply is None
         assert seen[-1] == expect_parent
+
+
+def test_oc_launch_resume_from_active_desk_run_and_pre_effect_refusal(monkeypatch):
+    """Test #8 ([ap:5PS34L] Piece 2): active desk-run resumes program; unauthorized/finished callers refuse BEFORE native spawn."""
+    from engine.desk import schema as desk_schema
+
+    store, room = _setup_store()
+    try:
+        desk_schema.ensure(store)
+        prog = "[ap:LNC008]"
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "
+                "VALUES (?, 'full', 'Launch Desk', 'open', '[]', 100.0, 'ses_mgr')",
+                (prog,),
+            )
+            for sid, role, seat, snum, holds, p_id in (
+                ("ses_old_cond", "conductor", f"program:{prog}", 1, 1, prog),
+                ("ses_dr_open", "desk-run", None, None, 0, None),
+                ("ses_dr_done", "desk-run", None, None, 0, None),
+                ("ses_worker_unauth", "worker", None, None, 0, prog),
+            ):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done, started_at) "
+                    "VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0, 100.0)",
+                    (sid, p_id, role, seat, snum, holds),
+                )
+        with store.write("desk") as dtx:
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('DK-LNC-OPEN', 'Desk-1', 'ses_dr_open', 'ses_mgr', 'open', 1, 100.0, 0)"
+            )
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('DK-LNC-DONE', 'Desk-2', 'ses_dr_done', 'ses_mgr', 'finished', 2, 100.0, 0)"
+            )
+
+        spawns: list[dict[str, Any]] = []
+
+        def fake_start(**kw):
+            spawns.append(dict(kw))
+            return f"ses_spawned_{len(spawns)}", None
+
+        monkeypatch.setattr(oc_launch, "_start_conductor_no_input", fake_start)
+
+        # 1. Unauthorized worker and finished desk-run refuse no_authority BEFORE native spawn (zero spawns!).
+        for bad_caller in ("ses_worker_unauth", "ses_dr_done"):
+            with pytest.raises(oc_backend.SeatError) as exc:
+                oc_launch.resume_program(
+                    program=prog,
+                    model="openai/gpt-6.1-sol",
+                    variant="xhigh",
+                    no_wait=True,
+                    store=store,
+                    room=room,
+                    catalog=_CATALOG,
+                    env={"OPENCODE_SESSION_ID": bad_caller},
+                )
+            assert exc.value.code == "no_authority"
+        assert spawns == []
+
+        # 2. Attested active open non-legacy desk-run succeeds and seats successor with honest parent/sender.
+        res = oc_launch.resume_program(
+            program=prog,
+            model="openai/gpt-6.1-sol",
+            variant="xhigh",
+            no_wait=True,
+            store=store,
+            room=room,
+            catalog=_CATALOG,
+            env={"OPENCODE_SESSION_ID": "ses_dr_open"},
+        )
+        assert res["ok"] is True
+        assert res["session"] == "ses_spawned_1"
+        assert res["seat_number"] == 2
+        assert res["previous"] == "ses_old_cond"
+        assert len(spawns) == 1
+        assert spawns[0]["parent"] == "ses_dr_open"
+        m1 = room.message(res["message_id"])["data"]
+        assert m1["sender"] == "ses_dr_open"
+    finally:
+        store.close()

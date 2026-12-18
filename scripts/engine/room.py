@@ -922,7 +922,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (50 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (10 F6 operational incl. desk_released_roots/desk_item_status + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (50 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (11 F6 operational incl. desk_open_run_for_session, desk_released_roots, desk_item_status + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -3618,6 +3618,24 @@ class Room:
             more=more,
             cursor=_cursor("desk_open_runs", [float(page[-1]["started_at"]), page[-1]["run_id"]]) if more else None,
         )
+
+    # @beacon[
+    #   id=engine-room@Room.desk_open_run_for_session,
+    #   slice_labels=opc-room-api,opc-desk-rulings,opc-program-core,
+    #   kind=ast,
+    #   comment=Indexed 0..1 lookup of a session's active open desk_runs row via UNIQUE desk_runs_open_session (works on active Tx or ReadSnapshot; fails closed with unknown_coverage when desk_runs is absent).,
+    # ]
+    @_query
+    def desk_open_run_for_session(self, session_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Sole open desk_runs row for desk_session via UNIQUE desk_runs_open_session (0..1)."""
+        sid = _non_empty_str(session_id, "session_id")
+        rows = self._sql_read(
+            "SELECT * FROM desk_runs INDEXED BY desk_runs_open_session "
+            "WHERE desk_session = ? AND state = 'open' LIMIT 1",
+            (sid,),
+            tx=tx,
+        )
+        return self._answer(data=dict(rows[0]) if rows else None)
 
     @_query
     def desk_run_items(

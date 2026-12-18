@@ -194,27 +194,6 @@ def _iso_to_ms(text: str) -> int:
 # --------------------------------------------------------------------------------------------- store & Room helpers
 
 
-class _ReadOnlyCursor:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def fetchone(self) -> Any:
-        return self._rows[0] if self._rows else None
-
-    def fetchall(self) -> list[Any]:
-        return list(self._rows)
-
-
-class _ReadOnlyTx:
-    """Thin read-only execute adapter over a Store read snapshot for I-3 caller/hold checks."""
-
-    def __init__(self, snapshot: Any) -> None:
-        self._snapshot = snapshot
-
-    def execute(self, sql: str, args: Any = ()) -> _ReadOnlyCursor:
-        return _ReadOnlyCursor(list(self._snapshot.read(sql, args)))
-
-
 def _open_store_and_room(*, store: Any = None, room: Any = None, read_only: bool = False) -> tuple[Any, Any, bool]:
     from engine.room import Room
     from engine.store import Store
@@ -255,22 +234,17 @@ def _require_holder(
     caller: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """I-3 authority check: caller must hold `program:<P>` or `role:primary` (read-only snapshot)."""
-    from engine.state import StateRefused, sessions
+    """I-3 read-snapshot preflight: delegate to core sessions.check_program_authority_snapshot (admitting program:<P>, role:primary, or active open desk-run; standing role:desk excluded)."""
+    from engine.state import sessions
 
-    with store.read_snapshot() as snap:
-        tx = _ReadOnlyTx(snap)
-        caller_row = sessions.check_caller(tx, caller, env)
-        caller_id = caller_row["id"]
-        if not (
-            sessions.holds(tx, caller_id, f"program:{program}")
-            or sessions.holds(tx, caller_id, "role:primary")
-        ):
-            raise StateRefused(
-                "no_authority",
-                f"caller {caller_id} holds neither program:{program} nor role:primary",
-            )
-        return caller_row
+    return sessions.check_program_authority_snapshot(
+        store,
+        program,
+        caller=caller,
+        env=env,
+        allow_desk_run=True,
+        allow_role_desk=False,
+    )
 
 
 def _read_program(room: Any, program: str) -> dict[str, Any]:
@@ -991,7 +965,7 @@ def write_socket(parent: str, name: str, content: str, tags: tuple[str, ...] = (
 #   id=oc-optimizer@seat_command,
 #   slice_labels=opc-optimizer-clock,opc-program-core,
 #   kind=ast,
-#   comment=Build the U2-P5 oc_seat.sh quick command passing explicit --row (ANALYST.wallclock, ANALYST.tower, or ANALYST.veto) with --no-wait --json and never --keep-open.,
+#   comment=Build the U2-P5 oc_seat.sh quick command passing explicit --row (ANALYST.wallclock, ANALYST.tower, or ANALYST.veto) with --no-wait --json and optional --keep-open strictly for ANALYST.tower and ANALYST.veto (Option 4A; ANALYST.wallclock unconditionally refuses --keep-open).,
 # ]
 def seat_command(
     agent: str,
@@ -999,10 +973,13 @@ def seat_command(
     program: str | None,
     *,
     row: str = ROW,
+    keep_open: bool = False,
     script: Path | None = None,
 ) -> list[str]:
-    """U2-P5 launch command: oc_seat.sh quick … --row ‹row› --no-wait --json (never --keep-open)."""
-    return [
+    """U2-P5 launch command: oc_seat.sh quick … --row ‹row› --no-wait --json (plus --keep-open for tower|veto only)."""
+    if keep_open and row == ROW:
+        raise ValueError("ANALYST.wallclock must never pass --keep-open")
+    cmd = [
         "bash",
         str(script or SEAT_SCRIPT),
         "quick",
@@ -1016,16 +993,30 @@ def seat_command(
         "--no-wait",
         "--json",
     ]
+    if keep_open and row in (TOWER_ROW, VETO_ROW):
+        cmd.append("--keep-open")
+    return cmd
 
 
-def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW) -> tuple[str | None, str, int]:
-    """Run oc_seat.sh quick … --no-wait --json --receipt-file F -> (session id, output, exit code)."""
+def start_seat(
+    agent: str,
+    socket: str,
+    program: str | None,
+    *,
+    row: str = ROW,
+    keep_open: bool = False,
+) -> dict[str, Any]:
+    """Run oc_seat.sh quick … --no-wait --json --receipt-file F -> typed dict with session, message_id, ring_id, ring_to, output, returncode."""
     from oc_receipt import read_receipt_file
 
     with tempfile.TemporaryDirectory() as temporary:
         receipt_path = Path(temporary) / "receipt.json"
         done = subprocess.run(
-            [*seat_command(agent, socket, program, row=row, script=HERE / "oc_seat.sh"), "--receipt-file", str(receipt_path)],
+            [
+                *seat_command(agent, socket, program, row=row, keep_open=keep_open, script=HERE / "oc_seat.sh"),
+                "--receipt-file",
+                str(receipt_path),
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1037,7 +1028,17 @@ def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW) 
         except ValueError:
             receipt = None
     session = receipt.get("session") if isinstance(receipt, dict) else None
-    return (session if isinstance(session, str) and session else None), out, done.returncode
+    message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+    ring_id = receipt.get("ring_id") if isinstance(receipt, dict) else None
+    ring_to = receipt.get("ring_to") if isinstance(receipt, dict) else None
+    return {
+        "session": session if isinstance(session, str) and session else None,
+        "message_id": message_id if type(message_id) is int and message_id >= 1 else None,
+        "ring_id": ring_id if type(ring_id) is int and ring_id >= 1 else None,
+        "ring_to": ring_to if isinstance(ring_to, str) and ring_to.strip() else None,
+        "output": out,
+        "returncode": done.returncode,
+    }
 
 
 def resume_seat(
@@ -1047,40 +1048,114 @@ def resume_seat(
     program: str,
     mode: str,
     store: Any = None,
+    caller: str | None = None,
     env: Mapping[str, str] | None = None,
-) -> tuple[int, str]:
-    """Deliver a warm-resume socket to an existing Tower or veto session via Core Mail.send (I-5)."""
+) -> dict[str, Any]:
+    """Deliver a warm-resume socket and completion ring atomically in ONE Store.write('state') tx after enforcing current core sessions.holds_program_authority(allow_desk_run=True, allow_role_desk=False)."""
     from engine.msg.store import Mail
     from engine.msg.vocab import MailError
-    from engine.state import StateRefused
+    from engine.state import StateRefused, sessions as state_sessions
+    import oc_ring
 
+    program = _handle(program)
     active_store, _room, owned = _open_store_and_room(store=store)
     try:
         mail = Mail(active_store)
-        row, _created = mail.send(
-            kind="steer",
-            to=session,
-            delivery="steer",
-            key=f"optimizer:resume:{program}:{socket}",
-            body=f"Warm resume ({mode}) for {program}: read {socket} and follow it.",
-            record=socket,
-            env=env,
-        )
-        return 0, f"M-{row['id']}"
+        with active_store.write("state") as tx:
+            caller_row = state_sessions.check_caller(tx, caller, env)
+            if not state_sessions.holds_program_authority(
+                tx,
+                caller_row,
+                program,
+                allow_desk_run=True,
+                allow_role_desk=False,
+            ):
+                raise StateRefused(
+                    "no_authority",
+                    f"caller {caller_row['id']} holds neither program:{program} nor role:primary "
+                    "(nor an active open desk-run)",
+                )
+            waiter = state_sessions.waiter_address_for(caller_row)
+            row, _created = mail.send(
+                kind="steer",
+                to=session,
+                delivery="steer",
+                key=f"optimizer:resume:{program}:{socket}",
+                body=f"Warm resume ({mode}) for {program}: read {socket} and follow it.",
+                record=socket,
+                env=env,
+                tx=tx,
+            )
+            mid = int(row["id"])
+            ring_key = f"ring:{waiter}:{mid}"
+            ring_row, ring_created = mail.send(
+                kind="ring",
+                to=waiter,
+                delivery="steer",
+                key=ring_key,
+                wake=f"covered:{mid}",
+                body=f"session {session} finished M-{mid}",
+                record=socket,
+                env=env,
+                tx=tx,
+            )
+            if not ring_created:
+                oc_ring._verify_ring_parity(
+                    ring_row,
+                    key=ring_key,
+                    expected_to=waiter,
+                    expected_wake=f"covered:{mid}",
+                    expected_delivery="steer",
+                    expected_kind="ring",
+                )
+        return {
+            "ok": True,
+            "returncode": 0,
+            "message_id": mid,
+            "ring_id": int(ring_row["id"]),
+            "ring_to": waiter,
+            "error": None,
+        }
     except StateRefused as exc:
-        return 1, f"{exc.code}: {exc.message}"
+        return {
+            "ok": False,
+            "returncode": 1,
+            "message_id": None,
+            "ring_id": None,
+            "ring_to": None,
+            "error": f"{exc.code}: {exc.message}",
+        }
     except MailError as exc:
-        return 1, f"{type(exc).__name__}: {exc}"
+        return {
+            "ok": False,
+            "returncode": 1,
+            "message_id": None,
+            "ring_id": None,
+            "ring_to": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     finally:
         _close_if_owned(active_store, owned)
 
 
-def completion_hint(sid: str) -> str:
-    """Describe the ring contract without inventing the unavailable first-input message id."""
+def format_completion_wake(
+    sid: str,
+    *,
+    message_id: int | None,
+    ring_id: int | None,
+    ring_to: str | None,
+) -> str:
+    """Format exact armed completion-ring output or runnable oc.sh ring --on command from typed receipt/tx facts."""
+    if message_id is not None and ring_id is not None and ring_to:
+        return (
+            f"🛎️ Completion wake armed for {sid}: ring M-{ring_id} -> {ring_to} "
+            f"(covers M-{message_id}; idempotent: oc.sh ring --on M-{message_id})"
+        )
+    if message_id is not None:
+        return f"🛎️ Completion wake for {sid}: oc.sh ring --on M-{message_id}"
     return (
-        f"🛎️ Completion wake for {sid}. Template only (not runnable): "
-        "oc.sh ring --on M-‹first-input›. The seat's actual first-input M-number is required; "
-        "this producer does not supply it."
+        f"🛎️ Completion wake for {sid}: first-input message_id unavailable in receipt; "
+        f"inspect oc.sh room mail --to {sid} --newest before arming oc.sh ring --on M-<id>."
     )
 
 
@@ -1091,7 +1166,7 @@ def completion_hint(sid: str) -> str:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): selects seat strictly through oc_seat_posture.choose_seat, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row; completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
+#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (Option 4A: --keep-open on tower|veto only; ANALYST.wallclock stays close_on_done=1): selects seat strictly through oc_seat_posture.choose_seat, runs snapshot preflight via core sessions.check_program_authority_snapshot(allow_desk_run=True, allow_role_desk=False), checks the clock-pass slot via Room.open_sessions minus released_open_sessions (omitting ring hint on blocking-pass refusal and dry-run), records skip_clear over an active skip through unified record_pass_event, resolves socket parent from --socket or Room.program(P).notes_ap, reads typed Contract C (message_id, ring_id, ring_to) from start_seat with zero stdout scraping, and prints exact armed completion wake output.,
 # ]
 def cmd_start(
     program: str,
@@ -1171,7 +1246,9 @@ def cmd_start(
             if blocking:
                 print(
                     f"⛔ a wall-clock optimizer pass already runs in {program}: {', '.join(blocking)}. "
-                    f"Nothing started; no input was created by this attempt.\n{completion_hint(blocking[0])}"
+                    f"Nothing started; no input was created by this attempt. "
+                    f"Inspect with oc.sh optimizer status {program} or release a stale session with "
+                    f"oc.sh optimizer release {program} --session {blocking[0]}."
                 )
                 return 2
 
@@ -1285,12 +1362,15 @@ def cmd_start(
                 mode="clock",
             )
 
+        keep_open = tower or veto
         if dry_run:
             print(f"   socket (not written): {title} #prog-recon beneath {parent}")
             print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
-            print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row_name)))
+            print(
+                "   would run: "
+                + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row_name, keep_open=keep_open))
+            )
             print("🧪 dry run: nothing written, nothing started; no input was created.")
-            print(completion_hint("a future seat"))
             return 0
 
         if mode == "clock":
@@ -1317,28 +1397,44 @@ def cmd_start(
         print(f"   socket: {socket}")
 
         try:
-            sid, out, code = start_seat(seat["agent"], socket, program, row=row_name)
+            started = start_seat(seat["agent"], socket, program, row=row_name, keep_open=keep_open)
         except (OSError, subprocess.SubprocessError) as exc:
-            sid, out, code = None, f"{type(exc).__name__}: {exc}", 1
+            started = {
+                "session": None,
+                "message_id": None,
+                "ring_id": None,
+                "ring_to": None,
+                "output": f"{type(exc).__name__}: {exc}",
+                "returncode": 1,
+            }
+        sid = started.get("session") if isinstance(started, Mapping) else None
+        out = str(started.get("output") or "") if isinstance(started, Mapping) else ""
+        code = int(started.get("returncode", 1)) if isinstance(started, Mapping) else 1
         if not sid:
             tail = "\n".join(out.strip().splitlines()[-6:])
             print(
                 f"❌ the seat did not start (exit {code}); the socket {socket} is written. Start it by hand:\n   "
-                + " ".join(seat_command(seat["agent"], socket, program, row=row_name))
+                + " ".join(seat_command(seat["agent"], socket, program, row=row_name, keep_open=keep_open))
                 + f"\n{tail}"
             )
             return 1
 
+        wake_line = format_completion_wake(
+            sid,
+            message_id=started.get("message_id"),
+            ring_id=started.get("ring_id"),
+            ring_to=started.get("ring_to"),
+        )
         if veto:
             print(f"🚀 Veto seat started: {sid} · {seat['agent']} · socket {socket}")
-            print(completion_hint(sid))
+            print(wake_line)
             return 0
         if tower:
             print(f"🚀 Tower started: {sid} · {seat['agent']} · socket {socket}")
-            print(completion_hint(sid))
+            print(wake_line)
             return 0
         print(f"🚀 pass started: {sid} · {seat['agent']} · socket {socket}")
-        print(completion_hint(sid))
+        print(wake_line)
         return 0
     finally:
         _close_if_owned(active_store, owned)
@@ -1348,7 +1444,7 @@ def cmd_start(
 #   id=oc-optimizer@cmd_resume,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: enforces I-3 caller hold, verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; historical pre-fix NULL rows stay honestly refused) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and delivers via Core Mail.send (zero timeout); completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
+#   comment=Resume an open Tower or side-channel veto seat on a newly captured socket: preflights via core sessions.check_program_authority_snapshot(allow_desk_run=True, allow_role_desk=False), verifies Room.session(S) matches program and mode row (ANALYST.tower or ANALYST.veto; historical pre-fix NULL rows stay honestly refused) and is unclosed (clock passes refused), resolves socket parent from --socket or Room.program(P).notes_ap, and calls resume_seat which enforces current core sessions.holds_program_authority inside ONE Store.write('state') tx before committing steer + completion ring via sessions.waiter_address_for and printing exact armed wake output.,
 # ]
 def cmd_resume(
     program: str,
@@ -1456,12 +1552,28 @@ def cmd_resume(
             return 1
         print(f"   socket: {socket}")
 
-        code, out = resume_seat(session, socket, program=program, mode=mode, store=active_store, env=env)
-        if code != 0:
-            print(f"❌ the resume did not send (exit {code}); the socket {socket} is written: {out}")
+        res = resume_seat(
+            session,
+            socket,
+            program=program,
+            mode=mode,
+            store=active_store,
+            caller=caller,
+            env=env,
+        )
+        if not res["ok"]:
+            code = int(res.get("returncode") or 1)
+            print(f"❌ the resume did not send (exit {code}); the socket {socket} is written: {res.get('error')}")
             return code
-        print(f"🚀 {who[0].upper() + who[1:]} resumed warm: {session} · socket {socket} · {out}")
-        print(completion_hint(session))
+        print(f"🚀 {who[0].upper() + who[1:]} resumed warm: {session} · socket {socket} · M-{res['message_id']}")
+        print(
+            format_completion_wake(
+                session,
+                message_id=res["message_id"],
+                ring_id=res["ring_id"],
+                ring_to=res["ring_to"],
+            )
+        )
         return 0
     finally:
         _close_if_owned(active_store, owned)

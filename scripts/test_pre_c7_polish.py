@@ -284,12 +284,31 @@ def test_gap1_manager_fork_auto_wake_targets_role_primary_across_all_engines_and
         assert cc_ring["key"] == f"ring:role:primary:{res_cc['message_id']}"
         assert cc_ring["wake"] == f"covered:{res_cc['message_id']}"
 
-        # 2. Neon primary -> manager_fork: ring targets role:primary.
+        # 1b. Superseded primary (seat='role:primary', holds_seat=0) routes its fork ring back to caller_id, never hijacking role:primary.
         agy_env = {
             "AGY_CONTEXT_EXECUTION_ID": "agy-00000000-0000-4000-8000-000000000431",
             "AGY_CONTEXT_GENERATION": "1",
             "AGY_CONTEXT_BINDING": "bind-secret",
         }
+        res_agy_sup = oc_seat.start_manager_fork(
+            title="superseded neon primary fork",
+            no_wait=True,
+            environ=agy_env,
+            store=store,
+            room=room,
+            host=host,
+            config_path=cfg,
+            catalog=_CATALOG,
+        )
+        agy_sup_ring = room.message(res_agy_sup["ring_id"])["data"]
+        assert agy_sup_ring["to"] == "agy-00000000-0000-4000-8000-000000000431"
+        assert agy_sup_ring["key"] == f"ring:agy-00000000-0000-4000-8000-000000000431:{res_agy_sup['message_id']}"
+        assert res_agy_sup["ring_to"] == "agy-00000000-0000-4000-8000-000000000431"
+
+        # 2. Active Neon primary (holds_seat=1) -> manager_fork: ring targets role:primary.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'cc-00000000-0000-4000-8000-000000000430'")
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'agy-00000000-0000-4000-8000-000000000431'")
         res_agy = oc_seat.start_manager_fork(
             title="neon primary fork",
             no_wait=True,
@@ -305,8 +324,12 @@ def test_gap1_manager_fork_auto_wake_targets_role_primary_across_all_engines_and
         assert agy_ring["to"] == "role:primary"
         assert agy_ring["key"] == f"ring:role:primary:{res_agy['message_id']}"
         assert agy_ring["wake"] == f"covered:{res_agy['message_id']}"
+        assert res_agy["ring_to"] == "role:primary"
 
-        # 3. OpenCode primary -> manager_fork: ring targets role:primary.
+        # 3. Active OpenCode primary (holds_seat=1) -> manager_fork: ring targets role:primary.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'agy-00000000-0000-4000-8000-000000000431'")
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'ses_oc_prim_432'")
         monkeypatch.setattr(
             oc_client,
             "oc_recent_messages",
@@ -347,6 +370,12 @@ def test_gap1_manager_fork_auto_wake_targets_role_primary_across_all_engines_and
         assert oc_ring["to"] == "role:primary"
         assert oc_ring["key"] == f"ring:role:primary:{res_oc['message_id']}"
         assert oc_ring["wake"] == f"covered:{res_oc['message_id']}"
+        assert res_oc["ring_to"] == "role:primary"
+
+        # Restore primary #430 for step 5's hand-over test.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'ses_oc_prim_432'")
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'cc-00000000-0000-4000-8000-000000000430'")
 
         # 4. Non-primary manager_sub keeps routing its ring to caller_id (never role:primary).
         res_sub_cc = oc_seat.start_manager_fork(

@@ -765,3 +765,212 @@ def test_allocator_standing_powers_pause_resume_stop_halt_queue_and_ended_seat_b
             assert state_sessions.holds(tx, "ses_cond_1", f"program:{PROG1}") is False
     finally:
         store.close()
+
+
+def test_commit_directive_and_notify_admits_active_desk_run_and_preserves_sender_and_cas(tmp_path: Path, capsys):
+    """Test #20 ([ap:5PS34L] Piece 6 · Option 5A): active open non-legacy desk-run commits directive via store, allocator_actuation, and oc.sh room with honest sender and strict CAS."""
+    import oc_room
+    from engine.desk import schema as desk_schema
+
+    db_path = tmp_path / "alloc-dir-dr.sqlite3"
+    store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(store)
+        desk_schema.ensure(store)
+        alloc = Allocator(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) VALUES (?, 'full', 'Dir Prog', 'open', '[]')",
+                (PROG1,),
+            )
+            for sid, role, seat, holds in (
+                ("ses_primary", "manager", "role:primary", 1),
+                ("ses_desk_disp", "desk", "role:desk", 1),
+                ("ses_dr_open", "desk-run", None, 0),
+            ):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                    "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0)",
+                    (sid, role, seat, 1 if holds else None, holds),
+                )
+        with store.write("desk") as dtx:
+            dtx.execute(
+                "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                "VALUES ('DK-A20-1', 'Desk-1', 'ses_dr_open', 'ses_desk_disp', 'open', 1, 100.0, 0)"
+            )
+
+        prim_env = {"OPENCODE_SESSION_ID": "ses_primary"}
+        dr_env = {"OPENCODE_SESSION_ID": "ses_dr_open"}
+
+        # Seed directive v1 (lines_cap=1, closed_families=['claude', 'openrouter']).
+        p1, _, _ = alloc.commit_directive_and_notify(
+            program=PROG1,
+            expected_version=0,
+            directive=DirectiveRecord(verb="run", why="Initial line"),
+            lines=1,
+            closed_families=["claude", "openrouter"],
+            env=prim_env,
+            now=1000.0,
+        )
+        assert p1["version"] == 1 and p1["lines_cap"] == 1 and p1["closed_families"] == ["claude", "openrouter"]
+
+        # 1. Direct Allocator.commit_directive_and_notify by active desk-run commits v2 with honest sender.
+        p2, d2, m2 = alloc.commit_directive_and_notify(
+            program=PROG1,
+            expected_version=1,
+            directive=DirectiveRecord(verb="run", why="Desk raises cap to 2"),
+            lines=2,
+            env=dr_env,
+            now=1100.0,
+        )
+        assert p2["version"] == 2 and p2["lines_cap"] == 2
+        assert p2["closed_families"] == ["claude", "openrouter"]
+        assert p2["updated_by"] == "ses_dr_open"
+        assert d2["created_by"] == "ses_dr_open"
+        assert m2["sender"] == "ses_dr_open"
+
+        # 2. Stale expected_version=1 still refuses stale_directive.
+        with pytest.raises(ConflictError, match="stale_directive"):
+            alloc.commit_directive_and_notify(
+                program=PROG1,
+                expected_version=1,
+                directive=DirectiveRecord(verb="run", why="stale"),
+                lines=3,
+                env=dr_env,
+                now=1150.0,
+            )
+
+        # 3. allocator_actuation.send_steer by active desk-run commits v3.
+        res3 = allocator_actuation.send_steer(
+            PROG1,
+            {"action": "run", "lines": 3, "why": "Actuation steer by Desk"},
+            expected_version=2,
+            store=store,
+            env=dr_env,
+        )
+        assert res3["directive_version"] == 3 and res3["policy"]["lines_cap"] == 3
+
+        # 4. oc.sh room allocator directive commit by active desk-run commits v4.
+        rc4 = oc_room.main(
+            [
+                "allocator", "directive", "commit", PROG1,
+                "--verb", "run", "--lines-cap", "4", "--expect-version", "3",
+                "--why", "CLI commit by Desk", "--db", str(db_path), "--json",
+            ],
+            env=dr_env,
+        )
+        out4 = json.loads(capsys.readouterr().out)
+        assert rc4 == 0 and out4["data"]["directive_version"] == 4
+        pol4 = Room.over(store).allocator(PROG1)["data"]
+        assert pol4["lines_cap"] == 4 and pol4["updated_by"] == "ses_dr_open"
+    finally:
+        store.close()
+
+
+def test_commit_directive_and_notify_enforces_dan_limits_and_desk_run_fault_matrix():
+    """Test #21 ([ap:5PS34L] Piece 6): lines_fixed, lines_held_by_dan, standing role:desk, program:P, non-open/legacy/closed desk-run, and missing desk_runs fail-closed."""
+    from engine.desk import schema as desk_schema
+
+    # (g) State+alloc-only store missing desk_runs: role:allocator & role:primary fast-path green; desk-run fails closed unknown_coverage.
+    store_no_desk = _setup_store()
+    try:
+        alloc_nd = Allocator(store_no_desk)
+        with store_no_desk.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_dr_notbl', 'opencode', 'desk-run', 0, 0, 0)"
+            )
+        p_ok, _, _ = alloc_nd.commit_directive_and_notify(
+            program=PROG1, expected_version=0, directive=DirectiveRecord(verb="run", why="alloc ok"),
+            lines=1, env={"OPENCODE_SESSION_ID": "ses_alloc"}, now=1000.0,
+        )
+        assert p_ok["version"] == 1
+        with pytest.raises(StateRefused) as err:
+            alloc_nd.commit_directive_and_notify(
+                program=PROG1, expected_version=1, directive=DirectiveRecord(verb="run", why="no desk tbl"),
+                lines=2, env={"OPENCODE_SESSION_ID": "ses_dr_notbl"}, now=1001.0,
+            )
+        assert err.value.code == "unknown_coverage"
+    finally:
+        store_no_desk.close()
+
+    # Full matrix with desk_runs present.
+    store = _setup_store()
+    try:
+        desk_schema.ensure(store)
+        alloc = Allocator(store)
+        with store.write("state") as tx:
+            for sid, role, seat, holds, close_at in (
+                ("ses_desk_disp", "desk", "role:desk", 1, None),
+                ("ses_dr_open", "desk-run", None, 0, None),
+                ("ses_dr_norow", "desk-run", None, 0, None),
+                ("ses_dr_fin", "desk-run", None, 0, None),
+                ("ses_dr_sup", "desk-run", None, 0, None),
+                ("ses_dr_leg", "desk-run", None, 0, None),
+                ("ses_dr_closed", "desk-run", None, 0, 50.0),
+            ):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, close_requested_at) "
+                    "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0, ?)",
+                    (sid, role, seat, 1 if holds else None, holds, close_at),
+                )
+        with store.write("desk") as dtx:
+            for rid, dsid, st_val, leg in (
+                ("DK-A21-OPEN", "ses_dr_open", "open", 0),
+                ("DK-A21-FIN", "ses_dr_fin", "finished", 0),
+                ("DK-A21-SUP", "ses_dr_sup", "superseded", 0),
+                ("DK-A21-LEG", "ses_dr_leg", "open", 1),
+                ("DK-A21-CLD", "ses_dr_closed", "open", 0),
+            ):
+                dtx.execute(
+                    "INSERT INTO desk_runs (run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported) "
+                    "VALUES (?, ?, ?, 'ses_desk_disp', ?, 1, 100.0, ?)",
+                    (rid, rid, dsid, st_val, leg),
+                )
+
+        # Seed queue entry with lines_fixed=1 on PROG1 and directive v1 on PROG1.
+        alloc.create_queue_entry(
+            row={"queue_key": PROG1, "program": PROG1, "class": "important", "care": "strict", "lines_fixed": 1},
+            env={"OPENCODE_SESSION_ID": "ses_primary"},
+        )
+        alloc.commit_directive_and_notify(
+            program=PROG1, expected_version=0, directive=DirectiveRecord(verb="run", why="fixed 1"),
+            lines=1, env={"OPENCODE_SESSION_ID": "ses_primary"}, now=1000.0,
+        )
+
+        # (a) lines_fixed=1 + active desk-run requesting lines=2 -> StateRefused("lines_fixed").
+        with pytest.raises(StateRefused) as err:
+            alloc.commit_directive_and_notify(
+                program=PROG1, expected_version=1, directive=DirectiveRecord(verb="run", why="override fixed"),
+                lines=2, env={"OPENCODE_SESSION_ID": "ses_dr_open"}, now=1010.0,
+            )
+        assert err.value.code == "lines_fixed"
+
+        # (b) active desk-run setting lines_held_by_dan=1 -> StateRefused("no_authority").
+        with pytest.raises(StateRefused) as err:
+            alloc.commit_directive_and_notify(
+                program=PROG2, expected_version=0,
+                directive=DirectiveRecord(verb="run", why="pretend dan", lines_held_by_dan=1),
+                lines=2, env={"OPENCODE_SESSION_ID": "ses_dr_open"}, now=1011.0,
+            )
+        assert err.value.code == "no_authority"
+
+        # (c)-(f) role:desk, program:P, non-open/legacy/no-row desk-run -> not_holder; closed -> close_requested.
+        for bad_sid, expect_code in (
+            ("ses_desk_disp", "not_holder"),
+            ("ses_cond_1", "not_holder"),
+            ("ses_dr_norow", "not_holder"),
+            ("ses_dr_fin", "not_holder"),
+            ("ses_dr_sup", "not_holder"),
+            ("ses_dr_leg", "not_holder"),
+            ("ses_dr_closed", "close_requested"),
+        ):
+            with pytest.raises(StateRefused) as err:
+                alloc.commit_directive_and_notify(
+                    program=PROG2, expected_version=0, directive=DirectiveRecord(verb="run", why="nope"),
+                    lines=2, env={"OPENCODE_SESSION_ID": bad_sid}, now=1012.0,
+                )
+            assert err.value.code == expect_code, (bad_sid, err.value.code)
+        assert store.read("SELECT * FROM alloc_directives WHERE program=?", (PROG2,)) == []
+    finally:
+        store.close()

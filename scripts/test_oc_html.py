@@ -145,8 +145,13 @@ def world(tmp_path, monkeypatch):
                 "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
                 (sid,),
             )
-    CardsStore(store).upsert_card('[ap:PROGAA]', card_ap='[ap:CARD01]', purpose_text='A scratch program.')
-    CardsStore(store).upsert_card('[ap:OTHER1]', card_ap='[ap:CARD02]', purpose_text='Another.')
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_primary', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+        )
+    prim_env = {'OPENCODE_SESSION_ID': 'ses_primary'}
+    CardsStore(store).upsert_card('[ap:PROGAA]', caller='ses_primary', env=prim_env, card_ap='[ap:CARD01]', purpose_text='A scratch program.')
+    CardsStore(store).upsert_card('[ap:OTHER1]', caller='ses_primary', env=prim_env, card_ap='[ap:CARD02]', purpose_text='Another.')
 
     pages = Pages()
     pages.notes['[ap:HUMAN1]'] = 'What changed, in plain words.\n\nFull record → [ap:SUBJ01]'

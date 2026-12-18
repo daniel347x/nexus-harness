@@ -3940,3 +3940,320 @@ def test_due_waiting_messages_and_owed_index_plans(tmp_path):
         store.close()
 
 
+def _seed_desk_run_row(
+    store: Store,
+    *,
+    run_id: str,
+    desk_session: str,
+    state: str = "open",
+    legacy_imported: int = 0,
+    dispatcher: str = "ses_desk_disp",
+) -> None:
+    with store.write("desk") as dtx:
+        dtx.execute(
+            """INSERT INTO desk_runs (
+                run_id, desk_label, desk_session, dispatcher, state, m1_message_id, started_at, legacy_imported
+            ) VALUES (?, ?, ?, ?, ?, 1, 100.0, ?)""",
+            (run_id, f"Desk-{run_id}", desk_session, dispatcher, state, legacy_imported),
+        )
+
+
+def test_room_desk_open_run_for_session_uses_open_index_and_fails_closed():
+    """Test #4 ([ap:5PS34L] Piece 2): Room.desk_open_run_for_session uses desk_runs_open_session and fails closed."""
+    from engine.desk import schema as desk_schema
+    from engine.room import Room
+
+    # State-only store without desk_runs fails closed with unknown_coverage.
+    state_only = _open_store()
+    try:
+        ans_missing = Room.over(state_only).desk_open_run_for_session("ses_dr_missing_tbl")
+        assert ans_missing["ok"] is False
+        assert ans_missing["code"] == "unknown_coverage"
+    finally:
+        state_only.close()
+
+    store = _open_store()
+    try:
+        desk_schema.ensure(store)
+        room = Room.over(store)
+        _seed_desk_run_row(store, run_id="DK-OPEN-1", desk_session="ses_dr_open", state="open", legacy_imported=0)
+        _seed_desk_run_row(store, run_id="DK-FIN-1", desk_session="ses_dr_fin", state="finished", legacy_imported=0)
+        _seed_desk_run_row(store, run_id="DK-SUP-1", desk_session="ses_dr_sup", state="superseded", legacy_imported=0)
+
+        # Query plan must use desk_runs_open_session.
+        eqp = " ".join(
+            r[3]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT * FROM desk_runs INDEXED BY desk_runs_open_session "
+                "WHERE desk_session = ? AND state = 'open' LIMIT 1",
+                ("ses_dr_open",),
+            )
+        )
+        assert "desk_runs_open_session" in eqp
+
+        with store.write("state") as tx:
+            ans_open = room.desk_open_run_for_session("ses_dr_open", tx=tx)
+            assert ans_open["ok"] is True
+            assert ans_open["data"]["run_id"] == "DK-OPEN-1"
+            assert ans_open["data"]["desk_session"] == "ses_dr_open"
+
+            ans_fin = room.desk_open_run_for_session("ses_dr_fin", tx=tx)
+            assert ans_fin["ok"] is True and ans_fin["data"] is None
+            ans_sup = room.desk_open_run_for_session("ses_dr_sup", tx=tx)
+            assert ans_sup["ok"] is True and ans_sup["data"] is None
+            ans_unk = room.desk_open_run_for_session("ses_unknown", tx=tx)
+            assert ans_unk["ok"] is True and ans_unk["data"] is None
+    finally:
+        store.close()
+
+
+def test_seat_program_case2_admits_attested_active_desk_run_and_handoff_close():
+    """Test #5 ([ap:5PS34L] Piece 2): active open non-legacy desk-run seats program:[ap:P] with and without handoff_close_outgoing."""
+    from engine.desk import schema as desk_schema
+
+    store = _open_store()
+    try:
+        desk_schema.ensure(store)
+        prog = "[ap:DSK001]"
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) VALUES (?, 'full', 'Desk Resume', 'open', '[]')",
+                (prog,),
+            )
+            for sid, role, seat, snum, holds, p_id in (
+                ("ses_cond_1", "conductor", f"program:{prog}", 1, 1, prog),
+                ("ses_cond_2", "conductor", None, None, 0, prog),
+                ("ses_cond_3", "conductor", None, None, 0, prog),
+                ("ses_dr_live", "desk-run", None, None, 0, None),
+            ):
+                tx.execute(
+                    """INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done)
+                       VALUES (?, 'opencode', ?, ?, ?, ?, ?, 0, 0)""",
+                    (sid, p_id, role, seat, snum, holds),
+                )
+            # Seed one uncovered seat-addressed message on ses_cond_1 to verify carry.
+            carry_m, _ = messages.insert_message(
+                tx,
+                key="carry:dsk:1",
+                kind="steer",
+                sender="ses_dr_live",
+                to=f"program:{prog}",
+                body="carry me",
+                delivery="steer",
+                now=100.0,
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'ses_cond_1', passed_at = 101.0, passed_seq = 1 WHERE id = ?",
+                (carry_m["id"],),
+            )
+        _seed_desk_run_row(store, run_id="DK-LIVE-5", desk_session="ses_dr_live", state="open", legacy_imported=0)
+        dr_env = {"OPENCODE_SESSION_ID": "ses_dr_live"}
+
+        # 1. handoff_close_outgoing=False
+        with store.write(seat_write_modules()) as tx:
+            res1 = sessions.seat(
+                tx,
+                seat=f"program:{prog}",
+                session="ses_cond_2",
+                expect_holder="ses_cond_1",
+                first_input={
+                    "key": f"resume:{prog}:ses_cond_2",
+                    "kind": "steer",
+                    "sender": "ses_dr_live",
+                    "body": "Resume 2",
+                    "delivery": "steer",
+                },
+                caller="ses_dr_live",
+                env=dr_env,
+                handoff_close_outgoing=False,
+                now=200.0,
+            )
+            assert res1["seat_number"] == 2
+            assert len(res1["carries"]) == 1
+            m1 = tx.execute("SELECT sender FROM messages WHERE id = ?", (res1["seat_input"],)).fetchone()
+            assert m1["sender"] == "ses_dr_live"
+            old1 = tx.execute("SELECT close_requested_at, holds_seat FROM sessions WHERE id = 'ses_cond_1'").fetchone()
+            assert old1["close_requested_at"] is None and old1["holds_seat"] == 0
+
+        # 2. handoff_close_outgoing=True closes outgoing holder with honest actor.
+        with store.write(seat_write_modules()) as tx:
+            res2 = sessions.seat(
+                tx,
+                seat=f"program:{prog}",
+                session="ses_cond_3",
+                expect_holder="ses_cond_2",
+                first_input={
+                    "key": f"resume:{prog}:ses_cond_3",
+                    "kind": "steer",
+                    "sender": "ses_dr_live",
+                    "body": "Resume 3",
+                    "delivery": "steer",
+                },
+                caller="ses_dr_live",
+                env=dr_env,
+                handoff_close_outgoing=True,
+                now=210.0,
+            )
+            assert res2["seat_number"] == 3
+            old2 = tx.execute("SELECT close_requested_at, close_requested_by FROM sessions WHERE id = 'ses_cond_2'").fetchone()
+            assert old2["close_requested_at"] is not None and old2["close_requested_by"] == "ses_dr_live"
+    finally:
+        store.close()
+
+
+def test_seat_program_case2_refuses_non_open_or_unattested_desk_run():
+    """Test #6 ([ap:5PS34L] Piece 2): fault matrix refusing unattested/finished/superseded/legacy/closed/absent-table desk-run."""
+    from engine.desk import schema as desk_schema
+
+    prog = "[ap:DSK002]"
+
+    def _try_seat(store: Store, caller_id: str) -> str:
+        with pytest.raises(StateRefused) as exc:
+            with store.write(seat_write_modules()) as tx:
+                sessions.seat(
+                    tx,
+                    seat=f"program:{prog}",
+                    session="ses_cond_new",
+                    expect_holder="ses_cond_cur",
+                    first_input={
+                        "key": f"resume:{prog}:{caller_id}",
+                        "kind": "steer",
+                        "sender": caller_id,
+                        "body": "nope",
+                        "delivery": "steer",
+                    },
+                    caller=caller_id,
+                    env={"OPENCODE_SESSION_ID": caller_id},
+                    now=200.0,
+                )
+        return exc.value.code
+
+    store = _open_store()
+    try:
+        desk_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) VALUES (?, 'full', 'Matrix', 'open', '[]')",
+                (prog,),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_cond_cur', 'opencode', ?, 'conductor', ?, 1, 1, 0, 0)",
+                (prog, f"program:{prog}"),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_cond_new', 'opencode', ?, 'conductor', 0, 0, 0)",
+                (prog,),
+            )
+            for sid, close_at in (
+                ("ses_dr_norow", None),
+                ("ses_dr_fin", None),
+                ("ses_dr_sup", None),
+                ("ses_dr_legacy", None),
+                ("ses_dr_closed", 150.0),
+            ):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, close_requested_at) "
+                    "VALUES (?, 'opencode', 'desk-run', 0, 0, 0, ?)",
+                    (sid, close_at),
+                )
+        _seed_desk_run_row(store, run_id="DK-M-FIN", desk_session="ses_dr_fin", state="finished", legacy_imported=0)
+        _seed_desk_run_row(store, run_id="DK-M-SUP", desk_session="ses_dr_sup", state="superseded", legacy_imported=0)
+        _seed_desk_run_row(store, run_id="DK-M-LEG", desk_session="ses_dr_legacy", state="open", legacy_imported=1)
+        _seed_desk_run_row(store, run_id="DK-M-CLD", desk_session="ses_dr_closed", state="open", legacy_imported=0)
+
+        assert _try_seat(store, "ses_dr_norow") == "no_authority"
+        assert _try_seat(store, "ses_dr_fin") == "no_authority"
+        assert _try_seat(store, "ses_dr_sup") == "no_authority"
+        assert _try_seat(store, "ses_dr_legacy") == "no_authority"
+        assert _try_seat(store, "ses_dr_closed") == "close_requested"
+        # Holder remained untouched.
+        assert store.read("SELECT id FROM sessions WHERE seat = ? AND holds_seat = 1", (f"program:{prog}",))[0]["id"] == "ses_cond_cur"
+    finally:
+        store.close()
+
+    # (f) State-only store missing desk_runs fails closed with unknown_coverage.
+    store_no_desk = _open_store()
+    try:
+        with store_no_desk.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, excluded_families) VALUES (?, 'full', 'NoDesk', 'open', '[]')",
+                (prog,),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, program, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_cond_cur', 'opencode', ?, 'conductor', ?, 1, 1, 0, 0)",
+                (prog, f"program:{prog}"),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, program, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_cond_new', 'opencode', ?, 'conductor', 0, 0, 0)",
+                (prog,),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('ses_dr_notbl', 'opencode', 'desk-run', 0, 0, 0)"
+            )
+        assert _try_seat(store_no_desk, "ses_dr_notbl") == "unknown_coverage"
+    finally:
+        store_no_desk.close()
+
+
+def test_seat_standing_roles_still_refuse_active_desk_run_and_role_desk():
+    """Test #7 ([ap:5PS34L] Piece 2 / R-1): active desk-run and standing role:desk remain refused on all 4 standing seats."""
+    from engine.desk import schema as desk_schema
+
+    store = _open_store()
+    try:
+        desk_schema.ensure(store)
+        with store.write("state") as tx:
+            for sid, role, seat, snum, holds in (
+                ("ses_prim_cur", "manager", "role:primary", 1, 1),
+                ("ses_inbox_cur", "inbox", "role:inbox", 1, 1),
+                ("ses_desk_cur", "desk", "role:desk", 1, 1),
+                ("ses_alloc_cur", "allocator", "role:allocator", 1, 1),
+                ("ses_dr_active", "desk-run", None, None, 0),
+                ("ses_candidate", "inbox", None, None, 0),
+            ):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done) "
+                    "VALUES (?, 'opencode', ?, ?, ?, ?, 0, 0)",
+                    (sid, role, seat, snum, holds),
+                )
+        _seed_desk_run_row(store, run_id="DK-ST-1", desk_session="ses_dr_active", state="open", legacy_imported=0)
+
+        for target_seat, holder_id in (
+            ("role:primary", "ses_prim_cur"),
+            ("role:inbox", "ses_inbox_cur"),
+            ("role:desk", "ses_desk_cur"),
+            ("role:allocator", "ses_alloc_cur"),
+        ):
+            for caller_id in ("ses_dr_active", "ses_desk_cur"):
+                if caller_id == holder_id:
+                    continue  # Case 1 self-handoff on role:desk is not Case 2
+                for close_out in (False, True):
+                    with pytest.raises(StateRefused) as exc:
+                        with store.write(seat_write_modules()) as tx:
+                            sessions.seat(
+                                tx,
+                                seat=target_seat,
+                                session="ses_candidate",
+                                expect_holder=holder_id,
+                                first_input={
+                                    "key": f"stand:{target_seat}:{caller_id}:{close_out}",
+                                    "kind": "steer",
+                                    "sender": caller_id,
+                                    "body": "nope",
+                                    "delivery": "steer",
+                                },
+                                caller=caller_id,
+                                env={"OPENCODE_SESSION_ID": caller_id},
+                                handoff_close_outgoing=close_out,
+                                now=200.0,
+                            )
+                    assert exc.value.code == "no_authority"
+    finally:
+        store.close()
+
+
