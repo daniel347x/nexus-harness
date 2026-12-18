@@ -91,7 +91,7 @@ def _load_extensions_for_operations(interface: str) -> CoreExtensions:
 #   id=engine.state.programs@birth,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Writes a new open programs row at program birth with caller attestation and unexpanded excluded_families; refuses duplicate PK.,
+#   comment=Writes a new open programs row at program birth with caller attestation, optional title and display pointers, and unexpanded excluded_families; refuses duplicate PK.,
 # ]
 def birth(
     tx: Any,
@@ -196,7 +196,7 @@ def declare_kind(
 #   id=engine.state.programs@promote,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Program-lead-only promotion from quick to full: checks program:id hold in tx, CAS WHERE kind = 'quick', idempotent on full, refuses not_recorded on NULL.,
+#   comment=Program-lead-only promotion from quick to full: checks program:id hold in tx, CAS WHERE kind = 'quick', optionally updates programs.title when title is supplied, idempotent on full, refuses not_recorded on NULL.,
 # ]
 def promote(
     tx: Any,
@@ -315,6 +315,12 @@ def set_pause(
     return {"id": prog_id, "paused_until": paused_until}
 
 
+# @beacon[
+#   id=engine.state.programs@declare_notes_ap,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Writes programs.notes_ap once via CAS WHERE notes_ap IS NULL after attesting caller holds program:<id> or role:primary inside tx; returns True if written else False.,
+# ]
 def declare_notes_ap(
     tx: Any,
     *,

@@ -673,6 +673,12 @@ def _seat_cli(room: Room, a: dict, *, env=None) -> dict:
     return room._answer(data={"seat": seat_name, "session": sid, **res})
 
 
+# @beacon[
+#   id=oc-room@_program_meta_set,
+#   slice_labels=opc-room-api,opc-program-core,opc-data-map,
+#   kind=ast,
+#   comment=Single-act CLI dispatcher for oc.sh room program-meta set: routes mutually exclusive --kind (declare_kind), --exclusions (set_exclusions), or --export-opt-out (set_export_opt_out) inside one Store.write('state') transaction; no --title or --notes-ap flag yet.,
+# ]
 def _program_meta_set(room: Room, a: dict, *, env=None) -> dict:
     """Single-act program metadata setters: --kind, --exclusions, or --export-opt-out (mutually exclusive)."""
     from engine.state import programs as state_programs
