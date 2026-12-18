@@ -37,6 +37,7 @@ import claude_records  # noqa: E402
 from . import marks_bridge  # noqa: E402
 import opencode_records  # noqa: E402
 from engine.room import Room  # noqa: E402
+import seat_roles  # noqa: E402
 from .marks_bridge import MarkBridgeError  # noqa: E402
 
 PAGE_SIZE = 500
@@ -239,7 +240,7 @@ def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> di
             "manager_session": entry.get("manager_session"),
             "tags": list(entry.get("tags") or []),
         },
-        "is_manager": (role == "manager") if isinstance(role, str) and role else None,
+        "is_manager": (role in seat_roles.manager_conversation_roles()) if isinstance(role, str) and role else None,
         "display_name": name or label or sid,
     }
 
@@ -733,7 +734,7 @@ def history_meta(sid: str, record: dict[str, Any], marks: dict[str, Any] | None 
         "run_dir": None,
         "manager_session": _record_text(record, "managerSession"),
         "marks": dict(entry) if entry is not None else None,
-        "is_manager": (role == "manager") if role is not None else None,
+        "is_manager": (role in seat_roles.manager_conversation_roles()) if role is not None else None,
         "display_name": name or title or recorded_id,
         "copy": "historical",
         "archived": True,
@@ -994,7 +995,7 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
 #   id=opc-v2@managers_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-manager,
 #   kind=ast,
-#   comment=GET /api/v2/managers reads the primary holder and open Managers from Room; primary_seat_number is the held primary's recorded seat_number or, only with no holder, Room.seat_latest_number for closed-primary sub-session starts. Display names never choose parent identity.,
+#   comment=GET /api/v2/managers reads the primary holder and open Managers (every seat_roles manager_conversations role: primary and sub-session) from Room; primary_seat_number is the held primary's recorded seat_number or, only with no holder, Room.seat_latest_number for closed-primary sub-session starts. Display names never choose parent identity.,
 # ]
 def managers_payload(room: Room) -> dict[str, Any]:
     """Open Managers and Room's exact primary seat number, retaining closed-primary sub-session starts."""
@@ -1004,7 +1005,8 @@ def managers_payload(room: Room) -> dict[str, Any]:
     if seat.get("status") == "no_holder":
         latest = answer_data(room.seat_latest_number("role:primary"), "Room.seat_latest_number")
         primary_seat_number = latest["seat_number"]
-    sessions = answer_items(room.open_sessions(role="manager"), "Room.open_sessions")
+    sessions = [row for role in seat_roles.manager_conversation_roles()
+                for row in answer_items(room.open_sessions(role=role), "Room.open_sessions")]
     names = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room).get("sessions") or {}
     managers: list[dict[str, Any]] = []
     for row in sessions:

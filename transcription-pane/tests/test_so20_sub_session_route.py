@@ -233,6 +233,9 @@ def test_launch_manager_sub_session_route_end_to_end(
         assert m1["body"] == "Hello 220-a" and m1["key"] == "app:new-manager:op-sub-cc"
         # Live primary 220 stays seated.
         assert Room.over(store).seat("role:primary")["data"]["holder"] == "cc-prim-220"
+        # The App's Manager list shows the new sub-session (438-a was missing: V2 read role='manager' only).
+        st, listed = srv.call("GET", "/api/v2/managers")
+        assert st == 200 and "cc-sub-1" in [row["id"] for row in listed["managers"]], listed
 
         # Dedupe retry returns deduped=True without spawning a new session.
         st, r1_dup = srv.call("POST", "/api/launch-manager", {

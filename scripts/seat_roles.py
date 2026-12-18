@@ -117,6 +117,11 @@ def load_seat_roles(*, path: Path | str | None = None) -> dict[str, Any]:
     if not set(manager_only) <= known:
         raise InvalidSeatRolesConfig(
             f"[roles].manager_only is not a subset of [roles].all: {sorted(set(manager_only) - known)}")
+    conversations = _strings(roles.get("manager_conversations"), "[roles].manager_conversations",
+                             InvalidSeatRolesConfig, allow_empty=False)
+    if not set(conversations) <= known:
+        raise InvalidSeatRolesConfig(
+            f"[roles].manager_conversations is not a subset of [roles].all: {sorted(set(conversations) - known)}")
     if set(manager_only) & set(launchable):
         raise InvalidSeatRolesConfig(
             f"[roles].manager_only and [roles].launchable_by_script overlap: "
@@ -170,6 +175,11 @@ def concurrency_capped_roles(*, path: Path | str | None = None) -> tuple[str, ..
 def launchable_roles(*, path: Path | str | None = None) -> tuple[str, ...]:
     """The roles a script may launch, in registry order."""
     return tuple(load_seat_roles(path=path)["roles"]["launchable_by_script"])
+
+
+def manager_conversation_roles(*, path: Path | str | None = None) -> tuple[str, ...]:
+    """The roles whose sessions are Manager conversations (primary and sub-session), in registry order."""
+    return tuple(load_seat_roles(path=path)["roles"]["manager_conversations"])
 
 
 def all_seat_roles(*, path: Path | str | None = None) -> tuple[str, ...]:

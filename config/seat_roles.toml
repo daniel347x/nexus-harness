@@ -5,6 +5,8 @@ all = ["manager", "manager_sub", "conductor", "worker", "helper", "base", "stand
 launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
 concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
 manager_only = ["manager"]
+# The roles whose sessions are Manager conversations (the App lists, targets and labels them as Managers).
+manager_conversations = ["manager", "manager_sub"]
 
 [seat_cutoff]
 cutoff_s = 3600
