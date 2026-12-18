@@ -409,7 +409,7 @@ def test_conductor_ignition_examples_match_current_pure_composers() -> None:
         assert current in text
 
 
-def test_brief_and_promotion_help_preserves_unresolved_managed_writers() -> None:
+def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> None:
     brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
     for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
         assert current in brief
@@ -888,3 +888,24 @@ def test_allocator_status_and_page_comparisons_are_explicitly_dated_history():
     assert "not current implementation" in pages
     for current in ("commit_directive_and_notify", "display_pace", "Room"):
         assert current in pages
+
+
+def test_promotion_help_names_the_existing_lead_only_managed_act():
+    import oc_promote
+
+    strings = _load_help_strings(entry_id="cd-m-promote")
+    text = "\n".join(strings)
+    for obsolete in ("managed promotion act remains unresolved", "missing managed transition",
+                     "transition remains unresolved", "until its managed transition has an actual owner"):
+        assert obsolete not in text
+    for current in ("program lead", "programs.promote", "compare-and-set", "idempotent",
+                    "null kind", "zero Workflowy writes", "authored records", "unresolved"):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh promote ")]
+    assert len(commands) == 1
+    args = oc_promote.parser().parse_args(shlex.split(commands[0].removeprefix("oc.sh promote ")))
+    assert args.program == "[ap:ROOT]"
+    assert args.json
+    modes = "\n".join(_load_help_strings(entry_id="cd-modes"))
+    assert "missing transition writer remains unresolved" not in modes
+    assert "oc.sh promote" in modes

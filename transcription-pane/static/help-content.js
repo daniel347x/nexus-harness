@@ -4526,7 +4526,7 @@ window.opcHelpContent = {
         {section: 'cd-modes', kind: '1 · Quick or full?', sub: 'two modes, and promotion', cells: [
           '**One bounded job**, one worker at a time, light records. You judge the result.',
           '**The whole procedure**, with the pieces the work needs: parallel workers, a spec, audits.',
-          'Room owns the recorded quick/full kind. A root-note profile is authored procedure, not a managed kind change; the promotion writer remains unresolved.',
+          'Room owns the recorded quick/full kind. The current program lead uses `oc.sh promote` for quick-to-full promotion; a root-note profile alone changes no managed kind.',
         ]},
         {section: 'cd-start', kind: '2 · How does it start?', sub: 'one short message, then its reads', cells: [
           '*Follow the quick page; here is the program and its job.* Three reads, and it is ready.',
@@ -4643,7 +4643,7 @@ window.opcHelpContent = {
             'Work that needs the full procedure: several workers side by side, a specification to agree before code, independent audits, or roles that must not see each other\'s work. It keeps a state record of its own, and the Manager speaks to it through Briefs.',
           ]},
           {cat: 'cd-both', title: '⬆ Promotion', lines: [
-            'When the work needs the full procedure, preserve the job, authority and results and record that need. A note-only switch does not promote managed kind; the missing transition writer remains unresolved. A second worker alone does not establish a promotion.',
+            'When the work needs the full procedure, preserve the job, authority and results and record that need. The current program lead uses `oc.sh promote` for managed kind, then maintains the authored procedure records separately. A note-only switch or a second worker alone does not establish promotion.',
           ]},
         ],
         items: [
@@ -4698,8 +4698,8 @@ window.opcHelpContent = {
           {
             id: 'cd-m-promote', cat: 'cd-quick', name: 'Promotion to the full procedure', toc: 'Promotion',
             in: 'The job has outgrown one worker at a time: its Conductor turns the program into a full one, where it stands.',
-            lives: 'Preserve the job, authority, results and needed full-procedure records. A root-note edit is not a managed kind change: `declare_kind` refuses conflict with an already recorded quick kind. The managed promotion act remains unresolved; no replacement command or new program is inferred.',
-            back: '**The Conductor** records the work need; the missing managed transition needs its own owner.',
+            lives: 'The current program lead calls `oc.sh promote "[ap:ROOT]" --json`. `programs.promote` checks that lead\'s program-seat authority and performs a quick-to-full compare-and-set; it is idempotent on full and refuses null kind. A root-note edit is not a managed kind change; `declare_kind` still refuses conflict and is not the promotion act.',
+            back: '**The current program lead** promotes managed kind; **the Conductor** maintains the authored records separately.',
             brief: [
               {title: 'When', lines: [
                 'When the same job, its contract and writes unchanged, would be served better by workers in parallel, or by the full procedure\'s stricter record: several pieces to track, a contract worth writing down and locking, an audit. A worker\'s Result says whether the rest of the work splits, and the Conductor weighs that at every return.',
@@ -4712,16 +4712,17 @@ window.opcHelpContent = {
                 'A DECISION under the root, with a short For the human page saying why. The root is renamed from `⚡ QUICK PROGRAM · …` to `PROGRAM · …`, and its first line says that INIT now governs.',
               ]},
             ],
-            runLabel: 'Work records to preserve · not an executable kind transition',
+            runLabel: 'Managed promotion, then separate authored records',
             run: [
+              'oc.sh promote "[ap:ROOT]" --json',
               '# 1 · the DECISION, beneath the root, with its For the human child',
               '⚖️ DECISION · promote to the full procedure · on [ap:‹what showed it›] · conductor · ‹why, in a line›',
               '# 2 · a ConductorState beneath the root: what is in flight, the last decision, the next step',
               '# 3 · preserve the authored policy and quick history; neither changes Room kind',
-              '# the current declaring act cannot change recorded quick to full; that transition remains unresolved',
+              '# the promote command changes managed kind; declare_kind is not a quick-to-full transition',
               '# queue updates, if authorized separately, require the actual class, care and words',
               '# 4 · the root is retitled:   ⚡ QUICK PROGRAM · ‹title›   becomes   PROGRAM · ‹title›',
-              '# 5 · do not claim full-kind launch admission until its managed transition has an actual owner',
+              '# 5 · read Room kind after the actual promotion receipt; authored records are separate',
             ],
             fields: [
               ['What carries over', 'The job, as contract and Brief. Every landed Result, in order. Your decisions: scope, writes, the worker, no audit you did not allow, and your or the Manager\'s judgment of the result.'],
@@ -4731,6 +4732,7 @@ window.opcHelpContent = {
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*; INIT [ap:QE4RXD], its opening lines; the catalogue of settings [ap:QZHOPS] for `profile: minimal`.'],
             ],
             fine: [
+              '- `oc_promote.main` performs zero Workflowy writes. Automatic fixture, registry and Brief projection remain unresolved; the managed kind act does not prove those separate features.',
               '- Parallel pieces after a promotion are Result sockets at the root, never units: a unit would add its own closure, and your acceptance before dependent work.',
               '- A doorbell that waits on the promoting Conductor rings when it stops, which can be before the work is done. {{edges|Edge cases}}',
             ],
