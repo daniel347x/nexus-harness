@@ -86,10 +86,11 @@ from .health import (
     _mb,
     _tool_commit,
     evaluate_health,
+    is_retired_group,
     latch_domain_alarms,
     load_alarms,
-    migrate_legacy_alarm,
     publish_health,
+    reconcile_alarms,
     record_run,
 )
 from .vault import (
@@ -1898,7 +1899,7 @@ def previous_by_group(snaps: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=backup@shrink_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits scoped missing_required alarms (including source, which health.latch_domain_alarms currently drops when persisting alarms.json) BEFORE any status gate, compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with incremental high-water shrink-credits.json deltas.,
+#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits scoped missing_required alarms (including structured source, preserved by health.latch_domain_alarms in alarms.json) BEFORE any status gate, compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with incremental high-water shrink-credits.json deltas.,
 # ]
 def shrink_alarms(
     current: dict[str, Any],
@@ -2415,7 +2416,7 @@ def _probable_owner(name: str) -> str:
 #   id=backup@scan_unaccounted,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Shallow-scans watched_roots excluding Asset sources, known_unbacked, known_ephemeral, and active ignore/allowlist decisions; persists unaccounted-seen.json for transient active-process suppression; emits persistent consecutive >=2 DegradedItem notices with source_kind='degraded_capture' without filtering retired tiers: [] groups (so a carried SQLite failure whose path is $HOME is walked every run).,
+#   comment=Shallow-scans watched_roots excluding Asset sources, known_unbacked, known_ephemeral, and active ignore/allowlist decisions; persists unaccounted-seen.json for transient active-process suppression; emits persistent consecutive >=2 DegradedItem notices with source_kind='degraded_capture' while skipping retired (tiers=[]) groups.,
 # ]
 def scan_unaccounted(
     cat: Catalog,
@@ -2536,6 +2537,8 @@ def scan_unaccounted(
     # 2. Persistent cataloged DegradedItem notices reaching consecutive >= 2 (§5.6 #6, D2).
     for raw_notice in degraded_items:
         notice = raw_notice.to_dict() if isinstance(raw_notice, ItemNotice) else dict(raw_notice)
+        if is_retired_group(cat, notice.get("group")):
+            continue
         code = str(notice.get("code") or "")
         consecutive = int(notice.get("consecutive", 1))
         if code not in ESCALATING_DEGRADED_CODES or consecutive < 2:
@@ -2823,8 +2826,9 @@ def _merge_notices(
     last_good_by_group: dict[str, str],
     active: _decisions.ActiveDecisions,
     now_iso: str,
+    cat: Catalog,
 ) -> list[dict[str, Any]]:
-    """Update degraded notice streaks, attach Last-Good Pins, reset clean groups, preserve other tiers."""
+    """Update degraded notice streaks, attach Last-Good Pins, reset clean groups, preserve active other tiers."""
     prev_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     retained: list[dict[str, Any]] = []
     for raw in prev_notices:
@@ -2837,8 +2841,8 @@ def _merge_notices(
             if code in DEGRADED_NOTICE_CODES:
                 prev_by_key[(code, grp, path)] = raw
         else:
-            # Keep active degraded notices from other tiers untouched (never wiped by unrelated tier).
-            if code in DEGRADED_NOTICE_CODES:
+            # Keep active degraded notices from other tiers untouched; drop retired (tiers=[]) groups.
+            if code in DEGRADED_NOTICE_CODES and not is_retired_group(cat, grp):
                 retained.append(dict(raw))
 
     ign_paths = [Path(p) for p in active.ignore_paths]
@@ -2871,7 +2875,7 @@ def _merge_notices(
 #   id=backup@run_tier,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes one backup tier (15m|1h|6h|daily) under kernel flock run.lock (15m non-blocking busy-skip; 1h/6h/daily blocking): migrates legacy ALARM.json without reconciling retired-group alarms against the Catalog, reconciles shell-admitted decisions, syncs delete receipts, captures assets (writing health._tool_commit() into receipts and path=resolved_root on SQLite failures), carries uncaptured groups' degraded notices via _merge_notices (including retired tiers: [] groups), commits shrink credits, runs per-domain thinning (paused on any latched domain in alarms.json), scans unaccounted, publishes health.json atomically, renews backup-due rings after fsync, and delegates --library/--library-catch-up to run_library after releasing the tier lock.,
+#   comment=Executes one backup tier (15m|1h|6h|daily) under kernel flock run.lock (15m non-blocking busy-skip; 1h/6h/daily blocking): reconciles legacy ALARM.json and Catalog-superseded alarms via reconcile_alarms, reconciles shell-admitted decisions, syncs delete receipts, captures assets (writing health._tool_commit() into receipts and the SQLite source path on SQLite degraded notices), drops carried notices for retired (tiers=[]) groups while preserving active cross-tier notices via _merge_notices, commits shrink credits, runs per-domain thinning with Last-Good Pin, scans unaccounted, publishes health.json atomically, renews backup-due rings after fsync, and delegates --library/--library-catch-up to run_library after releasing the tier lock.,
 # ]
 def run_tier(
     cat: Catalog,
@@ -2948,7 +2952,7 @@ def _run_tier_locked(
     ports: BackupPorts,
 ) -> tuple[int, dict[str, Any]]:
     now_iso = iso(started)
-    migrate_legacy_alarm(root, cat, started)
+    reconcile_alarms(root, cat, started)
     # Strictly under run.lock -> decisions.lock BEFORE shrink checks (C14, C15).
     reconciled = reconcile_admitted(cat, cat.decisions_dir)
     _sync_unmirrored_delete_receipts(cat, root)
@@ -3056,7 +3060,9 @@ def _run_tier_locked(
             if n.get("code") == "git_repo_missed_once" and n.get("path") in held_git:
                 n["pinned_snapshot"] = held_git[n["path"]]["name"]
 
-    merged_notices = _merge_notices(prev_notices, unit_notices, captured_groups, last_good_by_group, active_dec, now_iso)
+    merged_notices = _merge_notices(
+        prev_notices, unit_notices, captured_groups, last_good_by_group, active_dec, now_iso, cat
+    )
 
     # UNCONDITIONAL per-domain thinning (A3: ONLY alarmed domains pause; sibling domains always thin!).
     latched_map = load_alarms(root, cat)
@@ -3293,11 +3299,16 @@ def _pack_unit(
             if asset.criticality == "critical":
                 critical_failures.append(f"{gname}: {result['error']}")
             else:
+                notice_path = (
+                    str(asset.resolved_root / asset.sources[0])
+                    if asset.kind == "sqlite" and asset.resolved_root is not None and asset.sources
+                    else str(asset.resolved_root or gname)
+                )
                 notices.append(
                     ItemNotice(
                         code="degraded_capture",
                         group=gname,
-                        path=str(asset.resolved_root or gname),
+                        path=notice_path,
                         detail=result["error"],
                         first_seen=now_iso,
                     ).to_dict()
@@ -3307,11 +3318,16 @@ def _pack_unit(
                 if asset.criticality == "critical" or result.get("no_room"):
                     critical_failures.append(f"{gname}: {result.get('error') or result.get('status')}")
                 else:
+                    notice_path = (
+                        str(asset.resolved_root / asset.sources[0])
+                        if asset.kind == "sqlite" and asset.resolved_root is not None and asset.sources
+                        else str(asset.resolved_root or gname)
+                    )
                     notices.append(
                         ItemNotice(
                             code="degraded_capture",
                             group=gname,
-                            path=str(asset.resolved_root or gname),
+                            path=notice_path,
                             detail=str(result.get("error") or result.get("status")),
                             first_seen=now_iso,
                         ).to_dict()
@@ -3360,7 +3376,7 @@ def _pack_unit(
 #   id=backup@prune_now,
 #   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
-#   comment=CLI entry behind oc.sh backup prune (--dry-run | --apply): loads latched domain alarms via load_alarms (--dry-run) or migrate_legacy_alarm (--apply) without Catalog retirement reconciliation and pins degraded snapshots from health.json notices (including carried retired-group notices), plans per-domain thinning via plan_thinning, and when --apply holds run.lock removes only unlatched expired snapshots via guarded_delete.,
+#   comment=CLI entry behind oc.sh backup prune (--dry-run | --apply): loads Catalog-filtered latched domain alarms via load_alarms (--dry-run) or reconciles legacy/superseded alarms via reconcile_alarms (--apply) and pins degraded snapshots from active (non-retired) health.json notices, plans per-domain thinning via plan_thinning, and when --apply holds run.lock removes only unlatched expired snapshots via guarded_delete.,
 # ]
 def prune_now(
     cat: Catalog,
@@ -3378,7 +3394,12 @@ def prune_now(
         ph = (read_json(health_path) or {}) if health_path.exists() else {}
         pins: dict[str, list[str]] = {}
         for n in (ph.get("notices") or []) if isinstance(ph, dict) else []:
-            if isinstance(n, dict) and n.get("code") in DEGRADED_NOTICE_CODES and n.get("pinned_snapshot"):
+            if (
+                isinstance(n, dict)
+                and not is_retired_group(cat, n.get("group"))
+                and n.get("code") in DEGRADED_NOTICE_CODES
+                and n.get("pinned_snapshot")
+            ):
                 pins.setdefault(str(n["pinned_snapshot"]), []).append(f"{n.get('group')}:{n.get('code')}")
         return pins
 
@@ -3397,7 +3418,7 @@ def prune_now(
         if lock["busy"]:
             raise GuardError("a backup run is in progress; try again in a minute")
         now_dt = ports.clock.utc_now()
-        alarms = migrate_legacy_alarm(root, cat, now_dt)
+        alarms = reconcile_alarms(root, cat, now_dt)
         latched = set(alarms.keys())
         plan = plan_thinning(
             list_snapshots(root),
@@ -4547,7 +4568,7 @@ def _library_guarded(
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Library job under kernel flock run.lock (tier="library"; standalone blocking, 1h catch-up fast-path/non-blocking): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window (recording health._tool_commit() in receipts), reads migrate_legacy_alarm without Catalog retirement reconciliation to pause alarmed upstream domains in plan_library_thinning, renews backup-due rings for clean built sets after durable receipts, and republishes health.json atomically.,
+#   comment=Library job under kernel flock run.lock (tier="library"; standalone blocking, 1h catch-up fast-path/non-blocking): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window (recording health._tool_commit() in receipts), reconciles legacy ALARM.json and Catalog-superseded alarms via reconcile_alarms before pausing alarmed upstream domains in plan_library_thinning, renews backup-due rings for clean built sets after durable receipts, and republishes health.json atomically.,
 # ]
 def run_library(
     cat: Catalog,
@@ -4709,7 +4730,7 @@ def _library_locked(
 
     # Unconditional per-domain Library thinning (only alarmed upstream domains pause; SyncBack refusal skips write).
     entry["thinning"] = {"removed": [], "skipped": None}
-    latched_map = migrate_legacy_alarm(root, cat, ports.clock.utc_now())
+    latched_map = reconcile_alarms(root, cat, ports.clock.utc_now())
     if dry_run:
         entry["thinning"]["skipped"] = "a dry run"
     elif refused:
@@ -5097,7 +5118,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
                 if g not in newest and is_clean_group_receipt(r):
                     newest[g] = snap
         chosen = [(g, newest[g]) for g in cat.groups if g in newest]
-        absent = [g for g in cat.groups if g not in newest and cat.groups[g].criticality == "critical"]
+        absent = [g for g in cat.groups if g not in newest and cat.groups[g].tiers and cat.groups[g].criticality == "critical"]
     for g, snap in chosen:
         schema_error = _snapshot_receipt_schema_error(snap["receipt"])
         if schema_error is not None:
@@ -5130,7 +5151,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
 #   id=backup@run_verify,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Full or single-snapshot verification under blocking kernel flock run.lock: picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass; _verify_plan_local checks absent critical groups across cat.groups without gating on asset.tiers), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the verify due ring after durable receipts on full verify success.,
+#   comment=Full or single-snapshot verification under blocking kernel flock run.lock: picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass; _verify_plan_local checks absent critical groups across active asset.tiers groups only while still verifying retained retired-group snapshots), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the verify due ring after durable receipts on full verify success.,
 # ]
 def run_verify(
     cat: Catalog,
