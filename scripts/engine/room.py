@@ -7,7 +7,6 @@ never probes table presence, never synthesizes defaults, and never table-scans s
 from __future__ import annotations
 
 import base64
-from collections import defaultdict
 from collections.abc import Iterable
 import ctypes
 from datetime import datetime, timezone
@@ -26,7 +25,7 @@ from typing import Any, Mapping, Sequence
 import anchor_ids
 from actors_vocab import normalize_owed_owners
 
-from .desk.store import ruling_to_dict
+from .desk.store import hydrate_rulings
 from .mark.addresses import MarkNotFoundError, subject_for_note, to_wire
 from .mark.store import _ATTEMPT_KEYS, _NOTE_PAYLOAD_KEYS, note_version_id
 from .prog.boom import Boom, BoomAnswerError, TERMINAL_STATES as _BOOM_TERMINAL_STATES
@@ -3438,46 +3437,13 @@ class Room:
         return lim
 
     def _hydrate_desk_rulings(self, reader: Any, rows: Sequence[sqlite3.Row]) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        for start in range(0, len(rows), 200):
-            chunk = rows[start : start + 200]
-            ids = [r["ruling_id"] for r in chunk]
-            marks = ",".join("?" for _ in ids)
-            children: dict[str, dict[str, list[dict[str, Any]]]] = {}
-            for table, order in (
-                ("desk_ruling_bodies", "ruling_id"),
-                ("desk_ruling_notes", "ruling_id, note_n"),
-                ("desk_ruling_evidence", "ruling_id, seq"),
-                ("desk_ruling_fates", "ruling_id, fate_seq"),
-            ):
-                grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-                for crow in self._sql_read(
-                    f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}",
-                    ids,
-                    tx=reader,
-                ):
-                    grouped[crow["ruling_id"]].append(dict(crow))
-                children[table] = grouped
-            for rrow in chunk:
-                rid = rrow["ruling_id"]
-                bodies = children["desk_ruling_bodies"][rid]
-                items.append(
-                    ruling_to_dict(
-                        rrow,
-                        bodies[0] if bodies else None,
-                        children["desk_ruling_notes"][rid],
-                        children["desk_ruling_evidence"][rid],
-                        children["desk_ruling_fates"][rid],
-                        None,
-                    )
-                )
-        return items
+        return hydrate_rulings(reader, rows)
 
     # @beacon[
     #   id=engine-room@Room.rulings,
     #   slice_labels=opc-room-api,opc-desk-rulings,
     #   kind=ast,
-    #   comment=Read desk_rulings and its four child tables directly inside one read-only snapshot and hydrate via pure ruling_to_dict without instantiating Desk or reading retired mailbox tables; absent Desk tables refuse unknown_coverage.,
+    #   comment=Read desk_rulings and its four child tables directly inside one read-only snapshot and hydrate via shared engine.desk.store.hydrate_rulings (batched answer_message_id/ruling_message_id lookup, honest not known on missing rows, real SQL errors refuse unknown_coverage) without instantiating Desk or reading retired mailbox tables.,
     # ]
     @_query
     def rulings(
@@ -3490,7 +3456,7 @@ class Room:
         limit: int = 20,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Cursor-paged Desk rulings hydrated directly from desk_rulings and its four child tables."""
+        """Cursor-paged Desk rulings hydrated via shared engine.desk.store.hydrate_rulings."""
         limit = _limit(limit)
         after = _uncursor("rulings", cursor)
         if after is not None and not (

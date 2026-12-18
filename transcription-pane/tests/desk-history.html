@@ -203,6 +203,43 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     chip2('to-manager').click();await sleep(10);
     check('both off again: every ruling back',DA2('.desk-card').length===8);
     desk2.hide();
+    // ---- Destination 2 hydrated sent states and deliver='recorded' on real mounted cards
+    const host2b=pd.createElement('div');host2b.style.height='640px';pd.body.append(host2b);
+    const d2Passed=mk(F.rulings.find(r=>r.id==='DR-20270115-004'),{id:'DR-20270116-101',deliver:'answer',
+      sent:{message_id:16354,key:'answer:16296',kind:'answer',to:'ses_abc',state:'passed',at:'2027-01-15T07:31:00Z'}});
+    const d2Waiting=mk(F.rulings.find(r=>r.id==='DR-20270115-004'),{id:'DR-20270116-102',deliver:'answer',
+      sent:{message_id:16355,key:'answer:16297',kind:'answer',to:'ses_abc',state:'waiting'}});
+    const d2Returned=mk(F.rulings.find(r=>r.id==='DR-20270115-004'),{id:'DR-20270116-103',deliver:'answer',
+      sent:{message_id:16356,key:'answer:16298',kind:'answer',to:'ses_abc',state:'returned',returned_why:'session_closed'}});
+    const d2Unknown=mk(F.rulings.find(r=>r.id==='DR-20270115-004'),{id:'DR-20270116-104',deliver:'answer',
+      sent:{message_id:99991,key:null,kind:null,to:null,state:'not known'}});
+    const d2RecFound=mk(F.rulings.find(r=>r.id==='DR-20270115-003'),{id:'DR-20270116-105',outcome:'settled',deliver:'recorded',found_answer_id:16296});
+    delete d2RecFound.sent;
+    const d2RecNone=mk(F.rulings.find(r=>r.id==='DR-20270115-003'),{id:'DR-20270116-106',outcome:'decided',deliver:'recorded',found_answer_id:null});
+    delete d2RecNone.sent;
+    const d2ToDan=mk(F.rulings.find(r=>r.id==='DR-20270115-002'),{id:'DR-20270116-107',outcome:'to-dan',deliver:'recorded',found_answer_id:null});
+    d2ToDan.written.at='2027-01-15T07:50:00Z';
+    delete d2ToDan.sent;
+    const pend2b=[],desk2b=pw.opcDeskHistory.mount(host2b,{transport:body=>new Promise(resolve=>pend2b.push({body,resolve})),open:()=>{},close:()=>{},clock:()=>NOW});
+    desk2b.show().catch(e=>fx.errors.push('d2 sent times: '+(e&&e.stack||e)));await sleep(0);
+    pend2b[0].resolve({status:200,data:{...JSON.parse(JSON.stringify(F)),since:'6h',servedAt:NOW,
+      rulings:[d2Passed,d2Waiting,d2Returned,d2Unknown,d2RecFound,d2RecNone,d2ToDan]}});await sleep(20);
+    const tOf=id=>[...host2b.querySelectorAll('.desk-card')].find(c=>c.dataset.id===id)?.querySelector('.desk-times')?.textContent||'';
+    check('D2 passed card shows clock, (passed), M-id and recipient ['+tOf('DR-20270116-101')+']',
+      /sent .+ \(passed\) M-16354 → ses_abc$/.test(tOf('DR-20270116-101')));
+    check('D2 waiting card shows (waiting) M-id without fabricated clock ['+tOf('DR-20270116-102')+']',
+      /· sent \(waiting\) M-16355 → ses_abc$/.test(tOf('DR-20270116-102')));
+    check('D2 returned card shows returned_why and M-id ['+tOf('DR-20270116-103')+']',
+      /· sent \(returned \(session_closed\)\) M-16356 → ses_abc$/.test(tOf('DR-20270116-103')));
+    check('D2 dangling card shows honest (not known) M-id without recipient ['+tOf('DR-20270116-104')+']',
+      /· sent \(not known\) M-99991$/.test(tOf('DR-20270116-104')));
+    check('D2 recorded ruling with found_answer_id renders recorded disposition ['+tOf('DR-20270116-105')+']',
+      /· recorded \(existing answer M-16296\)$/.test(tOf('DR-20270116-105')));
+    check('D2 recorded ruling without found_answer_id renders recorded (no message sent) ['+tOf('DR-20270116-106')+']',
+      /· recorded \(no message sent\)$/.test(tOf('DR-20270116-106')));
+    check('D2 to-dan card with deliver=recorded preserves card wording ['+tOf('DR-20270116-107')+']',
+      /· not sent: a card for Dan$/.test(tOf('DR-20270116-107')));
+    desk2b.hide();
     // ---- a direct ruling link: incompatible filters are cleared, one id is read, and the exact card is
     // scrolled into the host's list and stays marked through repaints
     const host3=pd.createElement('div');host3.style.height='360px';pd.body.append(host3);

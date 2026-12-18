@@ -209,3 +209,44 @@ test('the history only reads; the one write is the fixed report action',async()=
   assert.match(source,/\/api\/desk\/history\?since=/);
   assert.doesNotMatch(source,/desk (close|confirm|wipe|rule)\b/,'it only shows the overrule command, for Dan to run');
 });
+
+test('sentText renders real D2 message states, M-id, returned_why, not known, recorded disposition, and preserves legacy/to-dan',()=>{
+  const d=load();
+  assert.equal(typeof d.sentText,'function','sentText pure formatter is exported');
+  const legacyDelivered=d.sentText(byId('DR-20270115-004'),NOW);
+  assert.match(legacyDelivered,/^sent .+ \(delivered\) → \[ap:ABC123\]$/,'legacy delivered without message_id preserved');
+  assert.equal(d.sentText(byId('DR-20270115-002'),NOW),'not sent: a card for Dan');
+  assert.equal(d.sentText(byId('DR-20270115-001'),NOW),'not sent');
+  assert.equal(
+    d.sentText({outcome:'settled',sent:{message_id:16354,state:'passed',at:'2027-01-15T07:31:00Z',to:'ses_abc'}},NOW),
+    'sent '+d.clockText(Date.parse('2027-01-15T07:31:00Z'),NOW)+' (passed) M-16354 → ses_abc',
+  );
+  assert.equal(
+    d.sentText({outcome:'settled',sent:{message_id:16355,state:'waiting',to:'ses_abc'}},NOW),
+    'sent (waiting) M-16355 → ses_abc',
+  );
+  assert.equal(
+    d.sentText({outcome:'settled',sent:{message_id:16356,state:'returned',returned_why:'session_closed',to:'ses_abc'}},NOW),
+    'sent (returned (session_closed)) M-16356 → ses_abc',
+  );
+  assert.equal(
+    d.sentText({outcome:'settled',sent:{message_id:16357,state:'returned',to:'ses_abc'}},NOW),
+    'sent (returned) M-16357 → ses_abc',
+  );
+  assert.equal(
+    d.sentText({outcome:'settled',sent:{message_id:99991,key:null,kind:null,to:null,state:'not known'}},NOW),
+    'sent (not known) M-99991',
+  );
+  assert.equal(
+    d.sentText({outcome:'settled',deliver:'recorded',found_answer_id:16296},NOW),
+    'recorded (existing answer M-16296)',
+  );
+  assert.equal(
+    d.sentText({outcome:'decided',deliver:'recorded',found_answer_id:null},NOW),
+    'recorded (no message sent)',
+  );
+  assert.equal(
+    d.sentText({outcome:'to-dan',deliver:'recorded',found_answer_id:null},NOW),
+    'not sent: a card for Dan',
+  );
+});
