@@ -117,9 +117,11 @@ def test_at_ap08_install_files_and_probe_cleanup_predicate_preserves_foreign_md(
 
     home_cfg = tmp_path / "home_cfg"
     user_home = tmp_path / "user_home"
+    quick_dir = tmp_path / "quick_worker"
     (home_cfg / "agents").mkdir(parents=True)
     (home_cfg / "plugins").mkdir(parents=True)
     user_home.mkdir()
+    quick_dir.mkdir()
     (home_cfg / "opencode.json").write_text('{"old": true}', encoding="utf-8")
 
     # Seed pre-existing files in ~/.config/opencode/agents/
@@ -139,7 +141,9 @@ def test_at_ap08_install_files_and_probe_cleanup_predicate_preserves_foreign_md(
     foreign_bytes = b"---\ndescription: 'User custom agent'\nmode: subagent\n---\nDo not delete me.\n"
     foreign.write_bytes(foreign_bytes)
 
-    with patch.object(s, "CONFIG_HOME", home_cfg), patch.object(s, "HOME", user_home):
+    with patch.object(s, "CONFIG_HOME", home_cfg), patch.object(s, "HOME", user_home), patch.object(
+        ac, "QUICK_WORKER_DIR", quick_dir
+    ):
         changed1 = s.install_files()
         assert changed1 is True
         changed2 = s.install_files()

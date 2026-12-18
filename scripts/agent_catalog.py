@@ -34,6 +34,9 @@ _DEFAULT_MODELS_RAW = model_catalog.DEFAULT_PATH
 _DEFAULT_MODELS_RESOLVED = model_catalog.DEFAULT_PATH.resolve()
 
 MANAGED_AGENT_HEADER = "---\n# managed-by: opencode-companion/agent-catalog\n"
+QUICK_WORKER_DIR = Path("/var/lib/opencode-companion/quick-worker")
+# Phase A keeps MANAGED_QUICK_WORKER_DOCTRINE on the legacy path until Manager Act 1
+# stages and verifies QUICK_WORKER_DIR / "AGENTS.md" and Phase B switches launchers.
 MANAGED_QUICK_WORKER_DOCTRINE = str(
     Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md")
 

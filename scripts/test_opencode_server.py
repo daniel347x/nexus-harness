@@ -187,8 +187,9 @@ class InstallTests(unittest.TestCase):
 
     def test_installs_directory_package_deletes_legacy_plugins_keeps_foreign_and_writes_no_sidecar(self):
         with tempfile.TemporaryDirectory() as temp:
-            repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
+            repo, home, user, quick_dir = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user'), Path(temp, 'quick-worker')
             user.mkdir()
+            quick_dir.mkdir()
             for d in ('config', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{"new": true}')
@@ -201,6 +202,7 @@ class InstallTests(unittest.TestCase):
             worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text']
             quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
+                 patch.object(agent_catalog, 'QUICK_WORKER_DIR', quick_dir), \
                  patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
                 self.assertTrue(s.install_files())          # the opencode.json changed
                 self.assertFalse(s.install_files())         # a second run changes nothing
@@ -210,8 +212,10 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(installed_cfg['new'])
             self.assertEqual(installed_cfg['plugins'], [str((repo / 'plugins').resolve())])
             self.assertEqual((home / 'opencode.json.bak-prev-sync').read_text(), '{"old": true}')
+            staged_quick = quick_dir / 'AGENTS.md'
             managed = user / '.local/share/opencode-companion/quick-worker/AGENTS.md'
             self.assertEqual((user / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)   # the home folder, not the config
+            self.assertEqual(staged_quick.read_text(encoding='utf-8'), quick_doctrine)
             self.assertEqual(managed.read_text(encoding='utf-8'), quick_doctrine)
             for doctrine in (worker_doctrine, quick_doctrine):
                 self.assertNotIn('<!-- @slot:', doctrine)
@@ -227,8 +231,36 @@ class InstallTests(unittest.TestCase):
             self.assertFalse((home / 'companion-install.json').exists())                    # zero sidecar manifest
             self.assertEqual([p.name for p in (home / 'agents').iterdir() if p.name.startswith('.')], [],
                              'atomic writes must leave no temporary file behind')
+            self.assertEqual([p.name for p in staged_quick.parent.iterdir() if p.name.startswith('.')], [],
+                             'atomic writes must leave no temporary file behind')
             self.assertEqual([p.name for p in managed.parent.iterdir() if p.name.startswith('.')], [],
                              'atomic writes must leave no temporary file behind')
+
+    def test_install_files_preflights_quick_worker_dir_before_mutating_any_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
+            missing_quick = Path(temp, 'absent-quick-worker')
+            user.mkdir()
+            for d in ('config', 'plugins'):
+                (repo / d).mkdir(parents=True)
+            (repo / 'config/opencode.json').write_text('{"new": true}')
+            (repo / 'plugins/index.ts').write_text('export default {}')
+            home.mkdir(parents=True)
+            (home / 'opencode.json').write_text('{"old": true}')
+            (user / 'AGENTS.md').write_text('untouched home agents')
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
+                 patch.object(agent_catalog, 'QUICK_WORKER_DIR', missing_quick), \
+                 patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r'sudo install -d -o daniel347x -g daniel347x -m 0755 /var/lib/opencode-companion/quick-worker',
+                ):
+                    s.install_files()
+            self.assertFalse(missing_quick.exists())
+            self.assertEqual((home / 'opencode.json').read_text(), '{"old": true}')
+            self.assertFalse((home / 'opencode.json.bak-prev-sync').exists())
+            self.assertEqual((user / 'AGENTS.md').read_text(), 'untouched home agents')
+            self.assertFalse((user / '.local/share/opencode-companion/quick-worker/AGENTS.md').exists())
 
     def test_d6_excluded_agents_are_never_installed_and_a_stale_copy_is_removed(self):
         """D6: an agent registered for Claude Code or Antigravity exists only in its native runtime, so OpenCode can
@@ -237,8 +269,9 @@ class InstallTests(unittest.TestCase):
         claude_name = agent_catalog.claude_only_agents()[0].name
         agy_name = agent_catalog.antigravity_agents()[0].name
         with tempfile.TemporaryDirectory() as temp:
-            repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
+            repo, home, user, quick_dir = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user'), Path(temp, 'quick-worker')
             user.mkdir()
+            quick_dir.mkdir()
             for d in ('config', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{}')
@@ -252,6 +285,7 @@ class InstallTests(unittest.TestCase):
             foreign_bytes = b"---\ndescription: 'User custom agent'\nmode: subagent\n---\nDo not delete me.\n"
             (home / 'agents/my-personal-agent.md').write_bytes(foreign_bytes)
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
+                 patch.object(agent_catalog, 'QUICK_WORKER_DIR', quick_dir), \
                  patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
                 self.assertTrue(s.install_files())
                 self.assertFalse(s.install_files())
@@ -512,10 +546,12 @@ class LifecycleTests(unittest.TestCase):
         self.stack.enter_context(patch.object(service_env_module, '_is_wsl', lambda: False))
         temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.repo, self.config, self.home = temp / 'repo', temp / 'config', temp / 'home'
+        self.quick_worker = temp / 'quick-worker'
         for directory in ('config', 'plugins', 'agents'):
             (self.repo / directory).mkdir(parents=True)
         self.config.mkdir()
         self.home.mkdir()
+        self.quick_worker.mkdir()
         self.old_config = json.dumps(
             {'model': 'p/old', 'plugins': [str((self.repo / 'plugins').resolve())]},
             indent=2,
@@ -527,6 +563,7 @@ class LifecycleTests(unittest.TestCase):
         binary.touch()
         for name, value in [('REPO', self.repo), ('CONFIG_HOME', self.config), ('HOME', self.home), ('BINARY', binary)]:
             self.stack.enter_context(patch.object(s, name, value))
+        self.stack.enter_context(patch.object(agent_catalog, 'QUICK_WORKER_DIR', self.quick_worker))
         self.stack.enter_context(patch.object(s, 'rendered_agent_bytes',
                                               return_value={'test.md': fixture_agent('test', 'new agent')}))
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))  # unit logic never takes the real lifecycle lock
@@ -564,6 +601,7 @@ class LifecycleTests(unittest.TestCase):
         worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text']
         quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
         self.assertEqual((self.home / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)
+        self.assertEqual((self.quick_worker / 'AGENTS.md').read_text(encoding='utf-8'), quick_doctrine)
         self.assertEqual((self.home / '.local/share/opencode-companion/quick-worker/AGENTS.md').read_text(encoding='utf-8'),
                          quick_doctrine)
         for doctrine in (worker_doctrine, quick_doctrine):
