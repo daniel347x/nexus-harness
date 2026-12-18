@@ -2436,7 +2436,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, coupled Neon messages pinned by passed_to+generation and error notices, forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
+#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation (when committed close_requested_at IS NOT NULL and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero neon-reply-error: notices while keeping open-session errors and closed normal replies unchanged), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -2453,7 +2453,7 @@ def record_output(
     wire_refusal: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit spool progress, usage and Neon replies under R32-1, forwarding the exact offset to X13."""
+    """Commit spool progress, usage and Neon replies under R32-1 (fencing closed-session error replies on passed rows), forwarding the exact offset to X13."""
     from . import messages
 
     set_clauses = ["read_offset = ?"]
@@ -2488,17 +2488,31 @@ def record_output(
 
     ts = time.time() if now is None else float(now)
     exts = identity.load_extension_fillers()
+    sess_row = tx.execute(
+        "SELECT role, close_requested_at FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    close_requested = sess_row["close_requested_at"] is not None
 
     neon_replies_updated = 0
     for native_id, replied_at, reply_error in neon_replies:
-        rcur = tx.execute(
-            """UPDATE messages
-               SET replied_at = ?, reply_error = ?
-               WHERE native_id = ? AND generation = ? AND passed_to = ?""",
-            (replied_at, reply_error, native_id, spool_generation, session),
-        )
+        if close_requested and reply_error is not None:
+            rcur = tx.execute(
+                """UPDATE messages
+                   SET replied_at = ?, reply_error = ?
+                   WHERE native_id = ? AND generation = ? AND passed_to = ?
+                     AND state != 'passed'""",
+                (replied_at, reply_error, native_id, spool_generation, session),
+            )
+        else:
+            rcur = tx.execute(
+                """UPDATE messages
+                   SET replied_at = ?, reply_error = ?
+                   WHERE native_id = ? AND generation = ? AND passed_to = ?""",
+                (replied_at, reply_error, native_id, spool_generation, session),
+            )
         neon_replies_updated += rcur.rowcount
-        if rcur.rowcount > 0 and reply_error is not None:
+        if rcur.rowcount > 0 and reply_error is not None and not close_requested:
             matched_msgs = tx.execute(
                 """SELECT id, sender FROM messages
                    WHERE native_id = ? AND generation = ? AND passed_to = ?
@@ -2544,7 +2558,6 @@ def record_output(
                         exts=exts,
                     )
 
-    sess_row = tx.execute("SELECT role FROM sessions WHERE id = ?", (session,)).fetchone()
     owes = owes_work(tx, session)
     for _piece, hook in exts.hooks_for("X13"):
         hook(

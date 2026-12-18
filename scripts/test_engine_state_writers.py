@@ -2959,6 +2959,366 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
         store.close()
 
 
+def test_record_output_closed_passed_error_suppressed_while_progress_advances(tmp_path, monkeypatch):
+    """Item 2: closed-session error reply leaves passed rows clean & emits no notice while advancing spool/context and X13."""
+    mod_name = "_test_item2_closed_passed_x13"
+    x13_calls: list[dict[str, Any]] = []
+    _reg_mod(monkeypatch, mod_name, {"make_f5": lambda ctx: {"X13": lambda tx, **kw: x13_calls.append(kw)}})
+    cfg = _write_ownership_toml(
+        tmp_path,
+        fillers_toml=f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X13"]\n',
+    )
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store(tmp_path / "engine.sqlite3")
+    try:
+        with store.write(resume_write_modules()) as tx:
+            _seed_session(tx, "ses_sender", role="worker")
+            _seed_session(tx, "ses_ring", role="conductor")
+            _seed_session(tx, "agy_cp", engine="antigravity", role="worker", boot_id="boot-A", binding_secret="bind-cp")
+            _seed_session(tx, "agy_other", engine="antigravity", role="worker", boot_id="boot-A")
+            _seed_session(tx, "agy_pre", engine="antigravity", role="worker", boot_id="boot-A")
+
+            sessions.record_process(
+                tx, session="agy_cp", generation=1, pid=5101, pid_start=901,
+                spool="/tmp/s-cp-g1.jsonl", engine_session_id="eng-cp", run_scope="scope-cp-1",
+            )
+            sessions.record_process(
+                tx, session="agy_other", generation=1, pid=5102, pid_start=902,
+                spool="/tmp/s-other-g1.jsonl", engine_session_id="eng-other", run_scope="scope-other-1",
+            )
+
+            m_prior_err, _ = messages.insert_message(
+                tx, key="cp-prior", kind="steer", sender="ses_sender", to="agy_cp", body="prior", delivery="steer",
+            )
+            _mark_passed(tx, m_prior_err["id"], passed_to="agy_cp", passed_seq=1, generation=1, native_id="rpc-prior")
+            tx.execute(
+                "UPDATE messages SET replied_at = ?, reply_error = ? WHERE id = ?",
+                (150.0, "earlier_real_error", m_prior_err["id"]),
+            )
+
+            m_passed, _ = messages.insert_message(
+                tx, key="cp-passed", kind="steer", sender="ses_sender", to="agy_cp", body="work", delivery="steer",
+            )
+            _mark_passed(tx, m_passed["id"], passed_to="agy_cp", passed_seq=2, generation=1, native_id="rpc-cp")
+            # Arm a waiting covered ring on m_passed to prove closed error suppression notifies neither ring nor sender.
+            messages.insert_message(
+                tx,
+                key="cp-ring",
+                kind="ring",
+                sender="ses_ring",
+                to="ses_ring",
+                body="watch",
+                delivery="steer",
+                wake=f"covered:{m_passed['id']}",
+            )
+
+            # Generation-fence and passed_to-fence controls (non-passed rows matching native_id in another gen / session).
+            m_gen2, _ = messages.insert_message(
+                tx, key="cp-gen2", kind="steer", sender="ses_sender", to="agy_cp", body="g2", delivery="steer",
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'not known', passed_to = 'agy_cp', generation = 2, native_id = 'rpc-cp' WHERE id = ?",
+                (m_gen2["id"],),
+            )
+            m_other, _ = messages.insert_message(
+                tx, key="cp-other", kind="steer", sender="ses_sender", to="agy_other", body="other", delivery="steer",
+            )
+            tx.execute(
+                "UPDATE messages SET state = 'passing', passed_to = 'agy_other', generation = 1, native_id = 'rpc-cp' WHERE id = ?",
+                (m_other["id"],),
+            )
+
+        # Clean self-close via real sessions.stop(..., close=True) sets covered_seq=2 and commits close_requested_at.
+        stop_res = sessions.stop(
+            store,
+            caller="agy_cp",
+            kind="done",
+            covers=m_passed["id"],
+            close=True,
+            env={"AGY_CONTEXT_GENERATION": "1", "AGY_CONTEXT_BINDING": "bind-cp"},
+            now=290.0,
+        )
+        assert stop_res["changed"] is True
+        assert stop_res["closes"] == [("agy_cp", 1)]
+
+        late_replies = [
+            ("rpc-cp", 301.0, '{"code":-32603,"message":"The Antigravity process exited unexpectedly"}'),
+            ("rpc-prior", 302.0, "late_close_error_must_not_overwrite"),
+        ]
+        with store.write(resume_write_modules()) as tx:
+            ro = sessions.record_output(
+                tx,
+                session="agy_cp",
+                spool_generation=1,
+                spool_path="/tmp/s-cp-g1.jsonl",
+                read_offset=256,
+                context_tokens=4200,
+                context_window=200000,
+                context_at=300.0,
+                neon_replies=late_replies,
+                now=303.0,
+            )
+            assert ro == {"updated": True, "neon_replies_updated": 0, "owes_work": False}
+
+            srow = dict(tx.execute("SELECT * FROM sessions WHERE id = 'agy_cp'").fetchone())
+            assert srow["close_requested_at"] == 290.0
+            assert srow["read_offset"] == 256
+            assert srow["context_tokens"] == 4200
+            assert srow["context_window"] == 200000
+            assert srow["context_at"] == 300.0
+
+            row_passed = tx.execute("SELECT state, replied_at, reply_error FROM messages WHERE id = ?", (m_passed["id"],)).fetchone()
+            assert row_passed["state"] == "passed"
+            assert row_passed["replied_at"] is None
+            assert row_passed["reply_error"] is None
+
+            # Earlier genuine error recorded before close must remain intact (neither erased nor overwritten).
+            row_prior = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_prior_err["id"],)).fetchone()
+            assert row_prior["replied_at"] == 150.0
+            assert row_prior["reply_error"] == "earlier_real_error"
+
+            # Generation and passed_to fences remain intact.
+            row_gen2 = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_gen2["id"],)).fetchone()
+            assert row_gen2["replied_at"] is None and row_gen2["reply_error"] is None
+            row_other = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_other["id"],)).fetchone()
+            assert row_other["replied_at"] is None and row_other["reply_error"] is None
+
+            # Zero neon-reply-error: notices emitted to any target.
+            err_notices = tx.execute("SELECT key, \"to\" FROM messages WHERE key LIKE 'neon-reply-error:%'").fetchall()
+            assert err_notices == []
+
+            # X13 receives exact preserved inputs.
+            assert len(x13_calls) == 1
+            assert x13_calls[0]["session"] == "agy_cp"
+            assert x13_calls[0]["role"] == "worker"
+            assert x13_calls[0]["generation"] == 1
+            assert x13_calls[0]["read_offset"] == 256
+            assert x13_calls[0]["context_tokens"] == 4200
+            assert x13_calls[0]["context_window"] == 200000
+            assert x13_calls[0]["context_at"] == 300.0
+            assert x13_calls[0]["neon_replies"] == tuple(late_replies)
+            assert x13_calls[0]["owes_work"] is False
+
+            # Wrong spool_path and post-drain stale callback controls still write nothing and skip X13.
+            ro_wrong_spool = sessions.record_output(
+                tx, session="agy_cp", spool_generation=1, spool_path="/tmp/wrong.jsonl",
+                read_offset=512, neon_replies=[("rpc-cp", 304.0, "stale")], now=305.0,
+            )
+            assert ro_wrong_spool == {"updated": False, "neon_replies_updated": 0}
+            assert len(x13_calls) == 1
+
+            assert sessions.record_drained(tx, session="agy_cp", generation=1) is True
+            ro_post_drain = sessions.record_output(
+                tx, session="agy_cp", spool_generation=1, spool_path="/tmp/s-cp-g1.jsonl",
+                read_offset=640, neon_replies=[("rpc-cp", 306.0, "stale")], now=307.0,
+            )
+            assert ro_post_drain == {"updated": False, "neon_replies_updated": 0}
+            assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_cp'").fetchone()["read_offset"] == 256
+            assert len(x13_calls) == 1
+
+            # R32-1 Case (b) pre-spawn drain (generation=2, pid=NULL, spool=g1) with close_requested_at IS NOT NULL.
+            sessions.record_process(
+                tx, session="agy_pre", generation=1, pid=5109, pid_start=909,
+                spool="/tmp/s-pre-g1.jsonl", run_scope="scope-pre-1",
+            )
+            sessions.confirm_model(tx, session="agy_pre", generation=1, model="google/gemini-4-neon")
+            m_pre, _ = messages.insert_message(
+                tx, key="cp-pre", kind="steer", sender="ses_sender", to="agy_pre", body="pre", delivery="steer",
+            )
+            _mark_passed(tx, m_pre["id"], passed_to="agy_pre", passed_seq=1, generation=1, native_id="rpc-pre")
+            sessions.next_generation(
+                tx, session="agy_pre", expected_generation=1, boot_id="boot-A",
+                binding_sha256=_sha256("pre-b2"), live_replacement=True, now=310.0,
+            )
+            sessions.request_close(tx, session="agy_pre", by="ses_sender", env={}, now=315.0)
+            ro_pre = sessions.record_output(
+                tx, session="agy_pre", spool_generation=1, spool_path="/tmp/s-pre-g1.jsonl",
+                read_offset=320, neon_replies=[("rpc-pre", 316.0, "late-pre-drain-err")], now=317.0,
+            )
+            assert ro_pre["updated"] is True
+            assert ro_pre["neon_replies_updated"] == 0
+            assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_pre'").fetchone()["read_offset"] == 320
+            row_pre = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_pre["id"],)).fetchone()
+            assert row_pre["replied_at"] is None and row_pre["reply_error"] is None
+            assert tx.execute("SELECT key FROM messages WHERE key LIKE 'neon-reply-error:%'").fetchall() == []
+    finally:
+        store.close()
+
+
+def test_record_output_closed_passing_and_not_known_keep_reply_without_notice_and_settle(tmp_path, monkeypatch):
+    """Item 2: closed-session error reply preserves passing (§5.2:36 settlement) & not-known display with zero error notices."""
+    from engine.msg.store import Mail
+
+    cfg = _write_ownership_toml(tmp_path)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store(tmp_path / "engine.sqlite3")
+    try:
+        with store.write(close_write_modules()) as tx:
+            _seed_session(tx, "ses_sender", role="worker")
+            _seed_session(tx, "agy_settle", engine="antigravity", role="worker", boot_id="boot-A")
+            sessions.record_process(
+                tx, session="agy_settle", generation=1, pid=5103, pid_start=903,
+                spool="/tmp/s-settle-g1.jsonl", run_scope="scope-settle-1",
+            )
+
+            m_passing, _ = messages.insert_message(
+                tx, key="cs-passing", kind="steer", sender="ses_sender", to="agy_settle", body="p", delivery="steer",
+            )
+            tx.execute(
+                """UPDATE messages
+                   SET state = 'passing', passed_to = 'agy_settle', generation = 1, native_id = 'rpc-pass',
+                       marked_at = 200.0, claim_pid = 999991, claim_start = 777, claim_boot = 'boot-dead', claims = 1
+                   WHERE id = ?""",
+                (m_passing["id"],),
+            )
+            m_nk, _ = messages.insert_message(
+                tx, key="cs-nk", kind="steer", sender="ses_sender", to="agy_settle", body="nk", delivery="steer",
+            )
+            tx.execute(
+                """UPDATE messages
+                   SET state = 'not known', passed_to = 'agy_settle', generation = 1, native_id = 'rpc-nk'
+                   WHERE id = ?""",
+                (m_nk["id"],),
+            )
+
+            sessions.request_close(tx, session="agy_settle", by="ses_sender", env={}, now=250.0)
+            ro = sessions.record_output(
+                tx,
+                session="agy_settle",
+                spool_generation=1,
+                spool_path="/tmp/s-settle-g1.jsonl",
+                read_offset=384,
+                context_tokens=900,
+                context_window=200000,
+                context_at=259.0,
+                neon_replies=[
+                    ("rpc-pass", 260.0, "terminated during close"),
+                    ("rpc-nk", 261.0, "late not-known error"),
+                ],
+                now=262.0,
+            )
+            assert ro["updated"] is True
+            assert ro["neon_replies_updated"] == 2
+            assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_settle'").fetchone()["read_offset"] == 384
+
+            # record_output preserves reply data without reclassifying states or emitting neon-reply-error: notices.
+            row_pass = tx.execute("SELECT state, replied_at, reply_error FROM messages WHERE id = ?", (m_passing["id"],)).fetchone()
+            assert row_pass["state"] == "passing"
+            assert row_pass["replied_at"] == 260.0
+            assert row_pass["reply_error"] == "terminated during close"
+
+            row_nk = tx.execute("SELECT state, replied_at, reply_error FROM messages WHERE id = ?", (m_nk["id"],)).fetchone()
+            assert row_nk["state"] == "not known"
+            assert row_nk["replied_at"] == 261.0
+            assert row_nk["reply_error"] == "late not-known error"
+
+            assert tx.execute("SELECT key FROM messages WHERE key LIKE 'neon-reply-error:%'").fetchall() == []
+
+        # Mail.step remains the settlement owner and settles dead-claimer passing -> passed because replied_at was kept.
+        step_res = Mail(store).step(
+            now=270.0,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            read_proc=lambda pid, start, boot: "gone",
+            catalog=_CATALOG,
+            launch_unit=lambda cmd: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        assert step_res["errors"] == []
+        settled_pass = store.read("SELECT state, passed_seq, replied_at, reply_error FROM messages WHERE id = ?", (m_passing["id"],))[0]
+        assert settled_pass["state"] == "passed"
+        assert settled_pass["passed_seq"] == 1
+        assert settled_pass["replied_at"] == 260.0
+        assert settled_pass["reply_error"] == "terminated during close"
+
+        still_nk = store.read("SELECT state, replied_at, reply_error FROM messages WHERE id = ?", (m_nk["id"],))[0]
+        assert still_nk["state"] == "not known"
+        assert still_nk["replied_at"] == 261.0
+        assert still_nk["reply_error"] == "late not-known error"
+    finally:
+        store.close()
+
+
+def test_record_output_open_error_and_closed_normal_reply_unchanged(tmp_path, monkeypatch):
+    """Item 2 controls: open-session error (even -32603 text) still notifies; closed normal reply still stamps passed."""
+    cfg = _write_ownership_toml(tmp_path)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+
+    store = _open_store(tmp_path / "engine.sqlite3")
+    try:
+        with store.write(close_write_modules()) as tx:
+            _seed_session(tx, "ses_sender", role="worker")
+            _seed_session(tx, "agy_open", engine="antigravity", role="worker", boot_id="boot-A")
+            _seed_session(tx, "agy_closed_ok", engine="antigravity", role="worker", boot_id="boot-A")
+
+            sessions.record_process(
+                tx, session="agy_open", generation=1, pid=5104, pid_start=904,
+                spool="/tmp/s-open-g1.jsonl", run_scope="scope-open-1",
+            )
+            sessions.record_process(
+                tx, session="agy_closed_ok", generation=1, pid=5105, pid_start=905,
+                spool="/tmp/s-closed-ok-g1.jsonl", run_scope="scope-closed-ok-1",
+            )
+
+            m_open, _ = messages.insert_message(
+                tx, key="ctrl-open", kind="steer", sender="ses_sender", to="agy_open", body="o", delivery="steer",
+            )
+            _mark_passed(tx, m_open["id"], passed_to="agy_open", passed_seq=1, generation=1, native_id="rpc-open")
+
+            # Open session (close_requested_at IS NULL): genuine error with -32603 prose MUST still record & notify.
+            err_payload = '{"code":-32603,"message":"The Antigravity process exited unexpectedly"}'
+            ro_open = sessions.record_output(
+                tx,
+                session="agy_open",
+                spool_generation=1,
+                spool_path="/tmp/s-open-g1.jsonl",
+                read_offset=128,
+                neon_replies=[("rpc-open", 301.0, err_payload)],
+                now=302.0,
+            )
+            assert ro_open == {"updated": True, "neon_replies_updated": 1, "owes_work": True}
+            row_open = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_open["id"],)).fetchone()
+            assert row_open["replied_at"] == 301.0
+            assert row_open["reply_error"] == err_payload
+            open_notice = tx.execute(
+                "SELECT key, sender, \"to\", body FROM messages WHERE key = ?",
+                (f"neon-reply-error:{m_open['id']}:ses_sender",),
+            ).fetchone()
+            assert open_notice is not None
+            assert open_notice["sender"] == "claude-host"
+            assert open_notice["to"] == "ses_sender"
+
+            # Closed session (close_requested_at IS NOT NULL) + normal non-error reply (reply_error=None): unchanged.
+            m_ok, _ = messages.insert_message(
+                tx, key="ctrl-closed-ok", kind="steer", sender="ses_sender", to="agy_closed_ok", body="ok", delivery="steer",
+            )
+            _mark_passed(tx, m_ok["id"], passed_to="agy_closed_ok", passed_seq=1, generation=1, native_id="rpc-ok")
+            sessions.request_close(tx, session="agy_closed_ok", by="ses_sender", env={}, now=340.0)
+            ro_ok = sessions.record_output(
+                tx,
+                session="agy_closed_ok",
+                spool_generation=1,
+                spool_path="/tmp/s-closed-ok-g1.jsonl",
+                read_offset=512,
+                neon_replies=[("rpc-ok", 350.0, None)],
+                now=351.0,
+            )
+            assert ro_ok == {"updated": True, "neon_replies_updated": 1, "owes_work": True}
+            assert tx.execute("SELECT read_offset FROM sessions WHERE id = 'agy_closed_ok'").fetchone()["read_offset"] == 512
+            row_ok = tx.execute("SELECT replied_at, reply_error FROM messages WHERE id = ?", (m_ok["id"],)).fetchone()
+            assert row_ok["replied_at"] == 350.0
+            assert row_ok["reply_error"] is None
+            assert (
+                tx.execute(
+                    "SELECT key FROM messages WHERE key LIKE ?",
+                    (f"neon-reply-error:{m_ok['id']}:%",),
+                ).fetchall()
+                == []
+            )
+    finally:
+        store.close()
+
+
 def test_one_answer_rule_idempotent_on_root_key(tmp_path, monkeypatch):
     mod_name = "_test_2c_w_one_answer_f6"
     _reg_mod(
