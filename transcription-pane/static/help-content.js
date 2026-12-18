@@ -4529,17 +4529,17 @@ window.opcHelpContent = {
         {section: 'cd-modes', kind: '1 · Quick or full?', sub: 'two modes, and promotion', cells: [
           '**One bounded job**, one worker at a time, light records. You judge the result.',
           '**The whole procedure**, with the pieces the work needs: parallel workers, a spec, audits.',
-          'One field on the [[program root|root]] decides, and a script reads it. A quick program can be **promoted** in place.',
+          'Room owns the recorded quick/full kind. A root-note profile is authored procedure, not a managed kind change; the promotion writer remains unresolved.',
         ]},
         {section: 'cd-start', kind: '2 · How does it start?', sub: 'one short message, then its reads', cells: [
           '*Follow the quick page; here is the program and its job.* Three reads, and it is ready.',
-          '*Follow INIT; here is the program*, its Briefs and its model. The core pages, then the records.',
+          '*Follow INIT; here is the program*, with the Briefs explicitly supplied for this invocation. Read actual model and seat facts through Room.',
           'A **script** writes the message, never an agent. It only points: rules on pages, state in the program.',
         ]},
         {section: 'cd-continue', kind: '3 · How does it continue?', sub: 'itself, or the Manager', cells: [
           'Its state is one block on the root. A successor reads it and asks: where does the program stand?',
           'At its target it writes a **baton**, publishes its report, and seats its own successor.',
-          'The Conductor seats its successor, or the Manager starts one. **The same start message either way.**',
+          'A planned handoff and Manager resume use their own seating acts and explicit inputs; neither reconstructs missing facts from an old message.',
         ]},
         {section: 'cd-reach', kind: '4 · How do you reach it?', sub: 'and how it asks back', cells: [
           'The **job** is its assignment. Your next request is a **follow-up**: a new leg, even when it is done.',
@@ -4557,7 +4557,7 @@ window.opcHelpContent = {
           'A full worker is never pushed: a clean stop says `continues`; an interrupted piece keeps `PARTIAL`.',
         ]},
         {section: 'cd-context', kind: '7 · How full is it?', sub: 'context, targets, the handoff', cells: [
-          'Its load is small. Told to hand off, it saves its state, closes its row and stops.',
+          'It saves the continuation and follows its current handoff and covering-stop instructions; Room owns seat and stop facts.',
           'It checks after every worker and before every start. At its target, it hands off.',
           'One tool, `context_status`: how full, and its own target. **A target, not a wall.**',
         ]},
@@ -4607,7 +4607,7 @@ window.opcHelpContent = {
             '# 4 · it arms a completion ring on the actual worker input, then ends its turn',
             'oc.sh ring --on M-<n>',
             '# 5 · the worker writes its Result into the job note; the Conductor reads it and decides',
-            '#     done: it writes the program\'s state and its card, closes its row and stops',
+            '#     done: it records its result and card, then follows the current covering-stop and close instructions',
             '#     continues: a new note for the next piece, and the next worker (the same one, if it has room)',
             '#     it needs you: it asks the Manager first; with no answer, it halts on one question',
           ]},
@@ -4635,8 +4635,8 @@ window.opcHelpContent = {
         title: 'Two modes',
         sub: 'quick, full, and promotion',
         lead: [
-          '**A Conductor runs a program in one of two modes: quick or full.** A quick program is one bounded job with light records. A full program is the whole procedure, with whichever pieces the work needs. One field on the program\'s root says which, and a script reads it: the Conductor never has to work out which mode it is in.',
-          'A quick program that turns out to need more is **promoted** in place by its own Conductor: the same root, the same job, the same results. Only the procedure and its records change.',
+          '**A Conductor runs a recorded quick or full program.** Room owns `programs.kind`; the root note holds authored procedure and work evidence. A missing kind is not recorded, not full by default.',
+          'Promotion describes continuing the same work under the full procedure. Changing a note does not change managed kind, and the current declaring act cannot change an already recorded kind. That transition remains an unresolved feature, not permission to bypass Room.',
         ],
         cards: [
           {cat: 'cd-quick', title: '⚡ A quick program', lines: [
@@ -4646,52 +4646,41 @@ window.opcHelpContent = {
             'Work that needs the full procedure: several workers side by side, a specification to agree before code, independent audits, or roles that must not see each other\'s work. It keeps a state record of its own, and the Manager speaks to it through Briefs.',
           ]},
           {cat: 'cd-both', title: '⬆ Promotion', lines: [
-            'When a quick job would be served better by workers in parallel or a locked contract, its Conductor switches the root to the full procedure itself, without asking. A second worker alone never promotes a program.',
+            'When the work needs the full procedure, preserve the job, authority and results and record that need. A note-only switch does not promote managed kind; the missing transition writer remains unresolved. A second worker alone does not establish a promotion.',
           ]},
         ],
         items: [
           {group: 'What decides the mode', cat: 'cd-both'},
           {
             id: 'cd-m-field', cat: 'cd-both', name: 'The one deciding field', toc: 'The deciding field',
-            in: 'One setting in the root\'s note says "this is a quick program". Everything else follows from it.',
-            lives: '`profile: quick`, the first line of the root\'s [[policy|`policy:`]] block. Exactly that word: any other value, or none, is a full program.',
-            back: '**A script** reads it at every launch, before it writes the start message.',
+            in: 'The program\'s actual recorded kind, quick or full.',
+            lives: '`Room.program_kind` reads `programs.kind`. Birth chooses `--quick` or `--full`; seeded launch requires an explicit matching choice; resume reads the existing kind. Null is not recorded, never full by default.',
+            back: '**Core and Room** own managed kind; the launch owner supplies the actual mode inputs.',
             brief: [
               {title: 'Why one field', lines: [
-                'The launch script reads the root\'s note first and looks at this one field. `quick`: it sends the quick start message. Anything else: the full one. So the Conductor is told which page to follow before it has read a word, and who started it (the Manager, a fork, or the outgoing Conductor) changes nothing.',
+                'Birth records its explicit kind. Seeded launch compares the requested kind with Room and refuses a mismatch; resume reads Room before composing its input. None reads `profile: quick` from a Workflowy note to decide managed kind.',
               ]},
               {title: 'What it is not', lines: [
-                'Not the root\'s title, not the ⚡ in it, and not a flag in the Conductor\'s state record: [[ConductorState]] has no such field. While a program is quick it has no ConductorState at all. Its state is the [[quick_state|`quick_state`]] block beside the policy.',
+                'A title, emoji, policy block or quick_state is authored evidence, not a managed program/session binding. Preserve the work records without using them to synthesize an absent Room fact.',
               ]},
             ],
-            runLabel: 'How it is written (a quick program\'s root note, shortened)',
+            runLabel: 'Complete launch modes · choose actual values',
             run: [
-              'policy:',
-              '  profile: quick',
-              '  job: "[ap:JOB]"',
-              '  route: scouted',
-              '  maps: ["[ap:MAP]"]',
-              '  worker: quick-opus55-xhigh',
-              '  row: "IMPL.primary"',
-              '  authority: "Dan, Manager-Session-NNN, ‹date› — \'‹your words›\'"',
-              '# and beside it, where the program stands',
-              'quick_state:',
-              '  state: running',
-              '  active_socket: "[ap:JOB]"',
-              '  worker_sessions: ["cc-…"]',
-              '  result: null',
-              '  question: null',
-              '  record: "‹one short paragraph: what ran, and what came of it›"',
+              'oc.sh launch "[ap:ROOT]" --birth --full --exclusions EXCLUSIONS --model MODEL --variant LEVEL --brief "[ap:BRIEF]"',
+              'oc.sh launch "[ap:ROOT]" --seeded --quick --model MODEL --variant LEVEL --job "[ap:JOB]"',
+              'oc.sh launch "[ap:ROOT]" --resume --model MODEL --variant LEVEL',
+              '# birth and seeded calls choose exactly one of --quick or --full',
+              '# EXCLUSIONS, MODEL, LEVEL, job and Brief are actual authorized inputs, not defaults',
             ],
             fields: [
-              ['A root that is not quick', 'Gets the full start message, and its Conductor reads INIT. That is also what a promoted program is.'],
-              ['A root that cannot be read', 'No launch at all: the script stops before it reserves a number or creates a session.'],
-              ['Started by hand', 'A Conductor that is handed INIT and lands on a quick root is sent to the quick page by INIT\'s opening lines. {{cd-start/cd-s-hand|Started by hand}}'],
-              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Its StageConfiguration*; the catalogue of settings [ap:QZHOPS], *Quick programs*. Code: `quick_policy` in `scripts/oc_common.py`, read by `run` in `scripts/oc_launch.py`.'],
+              ['A full program', 'Its recorded kind selects the full-program composer. An absent kind or program is a named refusal, not a full-program fallback.'],
+              ['Declared exclusions', 'Birth requires explicit exclusions; seeded launch and resume require the recorded exclusions. Neither guesses them from the root note.'],
+              ['Started by hand', 'A sentence alone does not bind a program seat or session. Human-start binding remains unresolved. {{cd-start/cd-s-hand|Started by hand}}'],
+              ['Where it is written', '`oc_launch.birth_program`, `launch_seeded`, `resume_program`; `Room.program_kind`; `engine.state.programs.declare_kind`.'],
             ],
             fine: [
-              '- The comparison is exact: `quick`, in lower case, after trimming spaces. `Quick` or `quik` is not a quick program.',
-              '- `oc.sh launch --quick` only asserts that the root is one: it refuses a root whose policy does not say so.',
+              '- The primary holder may declare an absent kind on an existing program row. `declare_kind` is idempotent for the same kind and refuses a conflicting recorded kind; it creates no program row.',
+              '- Birth, seeded launch and resume are distinct acts. Root-note session and archive fields remain authored evidence, not managed bindings.',
             ],
           },
           {group: 'The two, side by side', cat: 'cd-both'},
@@ -4705,15 +4694,15 @@ window.opcHelpContent = {
               ['**Its state**', '[[quick_state|`quick_state`]], a block in the root\'s note.', '[[ConductorState]], an Anchor Point of its own under the root.'],
               ['**Checking the work**', 'No independent audit. You or the Manager judge it.', 'An audit only if you allowed one, at the bar you set.'],
               ['**Its start**', 'Three reads, then each Project Map\'s standing rules.', 'About fifteen core pages, then the program\'s records. {{cd-start|How it starts}}'],
-              ['**When its Conductor is full**', 'It saves its state, closes its row and stops.', 'It writes a baton and seats its own successor. {{cd-continue|How it continues}}'],
+              ['**When its Conductor is full**', 'It saves its continuation and follows the current handoff and covering-stop instructions.', 'It writes a baton and seats its own successor. {{cd-continue|How it continues}}'],
             ],
           }},
           {group: 'Promotion', sub: 'a quick program becomes a full one, in place', cat: 'cd-quick'},
           {
             id: 'cd-m-promote', cat: 'cd-quick', name: 'Promotion to the full procedure', toc: 'Promotion',
             in: 'The job has outgrown one worker at a time: its Conductor turns the program into a full one, where it stands.',
-            lives: 'One edit of the root\'s note: `profile: quick` becomes an ordinary profile (normally `profile: minimal`), and [[quick_state|`quick_state`]] becomes `quick_history`. From that edit on, every start of this root is a full start.',
-            back: '**The Conductor**, without asking you or the Manager.',
+            lives: 'Preserve the job, authority, results and needed full-procedure records. A root-note edit is not a managed kind change: `declare_kind` refuses conflict with an already recorded quick kind. The managed promotion act remains unresolved; no replacement command or new program is inferred.',
+            back: '**The Conductor** records the work need; the missing managed transition needs its own owner.',
             brief: [
               {title: 'When', lines: [
                 'When the same job, its contract and writes unchanged, would be served better by workers in parallel, or by the full procedure\'s stricter record: several pieces to track, a contract worth writing down and locking, an audit. A worker\'s Result says whether the rest of the work splits, and the Conductor weighs that at every return.',
@@ -4726,17 +4715,16 @@ window.opcHelpContent = {
                 'A DECISION under the root, with a short For the human page saying why. The root is renamed from `⚡ QUICK PROGRAM · …` to `PROGRAM · …`, and its first line says that INIT now governs.',
               ]},
             ],
-            runLabel: 'The five steps, in order',
+            runLabel: 'Work records to preserve · not an executable kind transition',
             run: [
               '# 1 · the DECISION, beneath the root, with its For the human child',
               '⚖️ DECISION · promote to the full procedure · on [ap:‹what showed it›] · conductor · ‹why, in a line›',
               '# 2 · a ConductorState beneath the root: what is in flight, the last decision, the next step',
-              '# 3 · the switch: one edit of the root note',
-              'policy:        profile: quick   becomes   profile: minimal, unless the work needs more     (job, maps and authority carried over)',
-              'quick_state:   becomes   quick_history:   with   state: promoted',
-              'oc.sh allocator_queue add "[ap:ROOT]"     # right after the switch: a full program\'s status-page entry (--note-file for your words; --note for a short note)',
+              '# 3 · preserve the authored policy and quick history; neither changes Room kind',
+              '# the current declaring act cannot change recorded quick to full; that transition remains unresolved',
+              '# queue updates, if authorized separately, require the actual class, care and words',
               '# 4 · the root is retitled:   ⚡ QUICK PROGRAM · ‹title›   becomes   PROGRAM · ‹title›',
-              '# 5 · continue here if there is room for the full start-up reads; otherwise hand over to a successor, which starts under INIT',
+              '# 5 · do not claim full-kind launch admission until its managed transition has an actual owner',
             ],
             fields: [
               ['What carries over', 'The job, as contract and Brief. Every landed Result, in order. Your decisions: scope, writes, the worker, no audit you did not allow, and your or the Manager\'s judgment of the result.'],
@@ -4768,7 +4756,7 @@ window.opcHelpContent = {
             'Three reads, then each Project Map\'s standing rules. Nothing else until a piece of the work calls for it.',
           ]},
           {cat: 'cd-full', title: 'A full program\'s start', lines: [
-            '*Follow INIT. Seeded program at ‹root›* (later: *Resuming from ‹root›*), then its Briefs and its model.',
+            '*Follow INIT. Seeded program at ‹root›* (later: *Resuming from ‹root›*), with any explicitly supplied Briefs. Read actual model and seat facts through Room.',
             'About fifteen core pages in one batch, then the root, its state record, the SkyView and its Briefs.',
           ]},
         ],
@@ -4776,9 +4764,9 @@ window.opcHelpContent = {
           {group: 'The start message', sub: 'the scripts and the Toolkit call it the ignition', cat: 'cd-both'},
           {code: [
             '# a full program, its first session',
-            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Seeded program at [ap:ROOT]. Registry session number 001. human_present: false. Brief: [ap:BRIEF]. Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code.',
+            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Seeded program at [ap:ROOT]. Registry session number 001. human_present: false. Brief: [ap:BRIEF].',
             '# a full program, a later session',
-            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:ROOT]. Registry session number 004. human_present: false. Brief: [ap:BRIEF]. Your model: Claude (anthropic/claude-opus-5-5, xhigh); harness: Claude Code.',
+            'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:ROOT]. Registry session number 004. human_present: false. Brief: [ap:BRIEF].',
             '# a quick program, its first session',
             'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number 001. human_present: false.',
             '# a quick program, a later session',
@@ -4787,27 +4775,27 @@ window.opcHelpContent = {
           {
             id: 'cd-s-message', cat: 'cd-both', name: 'The start message',
             in: 'A signpost, not a prompt: who you are, which page to follow, which program.',
-            lives: 'Fixed words with four slots: the page, the program, the session\'s number, and whether a person is present. A full program\'s adds its Briefs and its model; a quick program\'s adds the job.',
+            lives: 'The pure launch composers name the page, program, seat number and human_present value. Full-program launch adds only the Briefs supplied for that explicit invocation; quick-program launch adds the supplied job when present. No model stamp is appended.',
             back: '**A script** composes and sends it. No agent, and no model.',
             brief: [
               {title: 'Why so short', lines: [
                 'Everything a Conductor needs is already written down: how to conduct, on the Toolkit\'s pages; what this program is and where it stands, in the program. So the message only has to point. A longer one would be a second copy of the instructions, and the two would drift apart.',
               ]},
               {title: 'The same words, whoever starts it', lines: [
-                'The Manager launching a program, a fork launching one, or a Conductor seating its own successor: all go through the same script, which writes the same message for the same root. Only the session\'s number and, for a full program, the Briefs and the model line can differ. {{cd-continue|How it continues}}',
+                'Birth, seeded launch, resume and planned handoff have distinct acts. The two launch composers below use only their explicit arguments; they do not read note YAML, infer old Briefs or append model facts. {{cd-continue|How it continues}}',
               ]},
             ],
             fields: [
-              ['The page', 'INIT [ap:QE4RXD] for a full program; ⚡ QUICK PROGRAM [ap:XUWU84] for a quick one. The script picks it from the root\'s one deciding field. {{cd-modes/cd-m-field|The one deciding field}}'],
+              ['The page', 'INIT [ap:QE4RXD] or ⚡ QUICK PROGRAM [ap:XUWU84], selected from the actual recorded kind by the launch act. {{cd-modes/cd-m-field|The deciding field}}'],
               ['The verb', '*Seeded program at* for a full program\'s first session, *Resuming from* for every later one; *Quick program at* and *Resuming quick program at* for a quick one.'],
-              ['The number', 'The session\'s number in the program\'s [[registry]], three digits: 001, 002 and so on. It is in the session\'s title too, `[ap:ROOT]-002`. A number is never used twice.'],
+              ['The number', 'The actual Room program-seat number. A root-note registry is authored evidence, not the number allocator or session binding. Read actual Room seat/session facts.'],
               ['`human_present`', 'Whether a person is in the conversation. A script start says `false`: the Conductor asks no start-up questions, publishes its status and proceeds on the authority it already has. It is never extra permission: a real question for you still stops the piece that needs it.'],
-              ['Briefs and the model', 'Full programs only. `Brief: [ap:X].` names what this session reads first (`Briefs:` for several). `Your model: … harness: …` tells the Conductor which model it runs on, because one core page has a different version for some models (a DeepSeek or Grok Conductor reads its own block in place of the usual page on its authority).'],
-              ['A quick program gets neither', 'Its job note stands in for the Brief, so a Brief passed at launch is not sent, and the script says so.'],
-              ['Where it is written', 'Code: `compose_ignition`, `compose_quick_ignition` and `_ignition_stamp` in `scripts/oc_launch.py`. The pages: INIT [ap:QE4RXD], *Your model* and §3; ⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*.'],
+              ['Briefs and the model', 'Repeatable `--brief "[ap:BRIEF]"` supplies full-program launch readings explicitly. Model and seat facts come from Room; an absent value stays not known. A current tenure reader returns `briefs_known: false`, not a reconstructed invocation reading set.'],
+              ['A quick program\'s job', '`compose_quick_ignition` uses its explicit job argument when supplied. It reads neither a policy block nor full-program Briefs.'],
+              ['Where it is written', '`oc_launch.compose_ignition`, `compose_quick_ignition`, `launch_seeded` and `resume_program`; current Brief projection: `oc_view_story._room_brief_tenures`.'],
             ],
             fine: [
-              '- The model line is left out when the script cannot tell the model\'s family; the Conductor then reads the ordinary core.',
+              '- Authored registry/session/archive fields do not declare managed identity or prove an automatic registry or split-archive projection. Those projection features remain unresolved.',
               '- Read the actual program seat and session through Room. A scripted start already binds the seat number; the Conductor does not allocate or activate a separate registry row.',
               '- A Conductor\'s standing instructions (its system prompt) are the same in both modes: they say only that the start message names the page to follow.',
             ],
@@ -4836,7 +4824,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- A start message that names no job: the Conductor reads the root, then the job its policy names.',
-              '- The root keeps only the live rows of the registry. Closed rows are in an archive that a Conductor never loads at start.',
+              '- Root-note registry and archive fields are authored evidence. Automatic registry/split-archive projection and per-invocation Brief projection remain unresolved; read actual managed facts through Room.',
             ],
           },
           {
@@ -4847,7 +4835,7 @@ window.opcHelpContent = {
             brief: [
               {title: 'The three batches', lines: [
                 '- **The core, with the root.** About fifteen pages every Conductor reads at every start: its role, the universal rules, the shape of its state record, the context rules, its authority, how to start workers and what to do when one returns, the contract with the Manager, how to report to you. With them: the program\'s root, its children by title, and every Brief the start message names.',
-                '- **The program.** Its state record ([[ConductorState]]), its settings, its [[SkyView]], and any Brief on its own row not yet read.',
+                '- **The program.** Its state record ([[ConductorState]]), authored settings, SkyView and the current explicit invocation\'s reading set. A historical registry row does not silently add a current Brief.',
                 '- **Only what applies.** The scopes still open, the pages the outgoing Conductor listed for it, the contract the next step needs.',
               ]},
               {title: 'Every other page waits for its act', lines: [
@@ -4867,12 +4855,12 @@ window.opcHelpContent = {
           },
           {
             id: 'cd-s-hand', cat: 'cd-both', small: true, name: 'Started by hand',
-            in: 'You can still start a Conductor yourself, with one sentence. It is the fallback, not the usual way.',
-            lives: '`You are the CONDUCTOR. Read [ap:QE4RXD] and follow it.` With `Resuming from [ap:ROOT].` added, it resumes that program.',
-            back: '**You**, in a new conversation, and only when a script could not.',
+            in: 'A human-authored opening instruction is not managed seating.',
+            lives: '`You are the CONDUCTOR. Read [ap:QE4RXD] and follow it.` can assign reading, but adding a program handle does not bind its session or seat. Human-start binding remains unresolved; do not infer it from the text or implement a bridge.',
+            back: '**You** supply the words; managed identity needs its actual core act.',
             fields: [
-              ['On a quick root', 'INIT\'s opening lines send it to the quick page: before the full reads, it checks whether the root\'s policy says `profile: quick`.'],
-              ['Naming itself', 'A hand-started Conductor registers and titles its own session, unasked.'],
+              ['On a quick program', 'Read its actual Room kind and current instructions. A note profile alone does not establish managed kind or launch admission.'],
+              ['Identity', 'A title or authored registry row is evidence, not a session binding. Missing program/seat facts stay not known.'],
               ['Where it is written', 'INIT [ap:QE4RXD], its opening lines and §3; the Handoff module [ap:Q7LJJB] §6, *The one sentence*.'],
             ],
           },
@@ -5033,7 +5021,7 @@ window.opcHelpContent = {
             back: '**The Conductor** forks itself at a return; the fork does that return\'s work, then ends.',
             fields: [
               ['In the App', 'The fork shows for a few minutes beneath its Conductor, with the badge *🍴 Conductor fork*, titled `[ap:PROG]-NNN ▸ 🍴 Conductor fork · ‹what returned›` (`· note` when it was started for a message rather than a return). It never takes its Conductor\'s place in the tree, and never names the program.'],
-              ['Steering', 'Steer and ask the program as before: `oc.sh steer "[ap:ROOT]"` reaches the Conductor itself, which relays what bears on the return in hand. Do not steer a fork yourself.'],
+              ['Steering', 'Send the actual file and caller-chosen kind, for example `oc.sh steer "[ap:ROOT]" --writes --file F`. A question uses `--asks`, a ruling `--rules`; the program recipient resolves through the current holder rather than a guessed fork.'],
               ['On the gauge', 'A fork\'s tokens are the *Conductor fork* slice, right beside *Conductor*. Add the two together when you compare with earlier days: before the forks, *Conductor* held both.'],
               ['Where it is written', '🍴 CONDUCTOR FORK [ap:KBE3LV] in the Toolkit; the specification [ap:CCKOJZ] §9.4 and §9.9. Code: `fork --self` in `scripts/oc_seat.py`; the badge in `transcription-pane/claude_live.py` (`_display_role`, `_lineage`), `opencode_programs.py` (`opencode_row`) and `static/sessions.js` (`nodeRole`); the slice in `scripts/usage_db_sources.py` (`role`).'],
             ],
@@ -5070,7 +5058,7 @@ window.opcHelpContent = {
           {
             id: 'cd-r-brief', cat: 'cd-full', name: '📨 A Brief',
             in: 'What the Manager tells the Conductor at the start of a session, on your behalf: what matters now, what to do first, what has changed.',
-            lives: 'An ordinary Anchor Point at the program\'s root, `📨 Brief · ‹program› · ‹for -NNN | standing› · rev N`. The session\'s row in the [[registry]] lists the Briefs it reads, and the start message names them.',
+            lives: 'An authored Anchor Point containing the current assignment. Full-program launch takes repeatable `--brief "[ap:BRIEF]"` for the explicit invocation. A root-note registry may record readings as evidence, but it is not an automatic per-invocation Brief writer or managed binding.',
             back: '**The Manager** writes it, normally in your words; the Conductor reads it before its first worker.',
             brief: [
               {title: 'What it is', lines: [
@@ -5080,7 +5068,7 @@ window.opcHelpContent = {
                 'As much as you speaking. The Conductor follows its instructions and takes the freedom it grants. Where it overrides a default of the Toolkit, the override wins. A change it makes to the program\'s settings is still recorded as a DECISION. No Brief can invent a consent you did not give.',
               ]},
               {title: 'Named per session, never inherited', lines: [
-                'Each Conductor follows the current contract and reading set named in its continuation and input. A Brief on an earlier row is history, not automatically a current instruction. A Manager resume lists its Briefs explicitly; a handoff points the successor to the saved continuation and may append an explicit note file.',
+                'Each Conductor follows the current contract and reading set named in its continuation and input. A Brief on an earlier row is history, not automatically a current instruction. A Manager resume lists its Briefs explicitly; a handoff points the successor to the saved continuation and may append an explicit note file. The current Room-backed tenure reader returns `briefs_known: false`: the invocation set remains not known unless its actual input supplies it.',
               ]},
             ],
             fields: [

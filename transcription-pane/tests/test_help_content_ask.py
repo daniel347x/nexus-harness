@@ -374,6 +374,51 @@ def test_allocator_glossary_names_current_readers_and_keeps_missing_features_exp
         assert current in text
 
 
+def test_conductor_kind_help_uses_recorded_kind_and_complete_launch_modes() -> None:
+    import oc_launch
+
+    strings = _load_help_strings(entry_id="cd-m-field")
+    text = "\n".join(strings)
+    for current in ("Room.program_kind", "not recorded", "--birth", "--seeded",
+                    "--exclusions EXCLUSIONS", "--model MODEL --variant LEVEL"):
+        assert current in text
+    for retired in ("any other value, or none, is a full program", "`quick_policy`"):
+        assert retired not in text
+    commands = [line for line in strings if line.startswith("oc.sh launch ")]
+    assert len(commands) == 3
+    for command in commands:
+        argv = shlex.split(command.removeprefix("oc.sh launch ").replace("LEVEL", "xhigh"))
+        args = oc_launch.build_parser().parse_args(argv)
+        assert args.model == "MODEL"
+
+
+def test_conductor_ignition_examples_match_current_pure_composers() -> None:
+    import oc_launch
+
+    strings = _load_help_strings(entry_id="cd-start")
+    for resume, number in ((False, 1), (True, 4)):
+        assert oc_launch.compose_ignition("[ap:ROOT]", resume, number, False, ["[ap:BRIEF]"]) in strings
+    for resume, number in ((False, 1), (True, 2)):
+        assert oc_launch.compose_quick_ignition("[ap:ROOT]", "[ap:JOB]", resume, number, False) in strings
+    text = "\n".join(strings)
+    for retired in ("Your model:", "_ignition_stamp", "registers and titles its own session",
+                    "Closed rows are in an archive"):
+        assert retired not in text
+    for current in ("actual Room", "explicit invocation", "not known",
+                    "Human-start binding", "briefs_known", "authored evidence"):
+        assert current in text
+
+
+def test_brief_and_promotion_help_preserves_unresolved_managed_writers() -> None:
+    brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
+    for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
+        assert current in brief
+    promotion = "\n".join(_load_help_strings(entry_id="cd-m-promote"))
+    for current in ("declare_kind", "conflict", "unresolved", "not a managed kind change"):
+        assert current in promotion
+    assert 'oc.sh allocator_queue add "[ap:ROOT]"     #' not in promotion
+
+
 def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
     text = "\n".join(_load_help_strings(entry_id="allocator"))
     for retired in (
