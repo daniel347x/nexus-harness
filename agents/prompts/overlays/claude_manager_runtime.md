@@ -59,7 +59,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   (`quick-sol61-…`, a `ses_…` id). Record `oc.sh ring --on M-‹n›` when you want a wake upon
   completion, end your turn with your covering stop, and read its socket's `## Result` when the
   ring wakes you; a finished session is not task acceptance.
-  Authorized helpers use `oc.sh seat quick --helper --no-wait`: helpers use the four DeepSeek
+  Authorized helpers use `oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait`, with the actual
+  complete helper socket: helpers use the four DeepSeek
   pools by room left, chosen at start: `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go),
   `quick-ds41ollama-flash` (Ollama Cloud Max), `quick-ds41cmdcode-flash` (Command Code GOAT),
   `quick-ds41opendesign-flash` (Open Design Go Max). At a pooled start, `choose_seat` reads each

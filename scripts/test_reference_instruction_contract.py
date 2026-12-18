@@ -127,3 +127,19 @@ def test_find_reference_describes_fresh_search_without_a_reuse_cache():
 def test_host_manager_fork_reference_names_the_required_inline_title():
     text = (ROOT / "docs" / "claude-headless-host.md").read_text(encoding="utf-8")
     assert "Manager forks use `oc.sh seat quick --fork-self --title 'Short title'`" in text
+
+
+def test_manager_guide_separates_operator_doors_from_attested_standing_jobs():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    assert "holder|hand-over|recover|stop|wait-on|check-in" not in text
+    assert "job:oc-standing-recover" in text
+    assert "not caller-run" in text
+    assert "oc.sh seat quick --fork-self --title 'Short title'" in text
+
+
+def test_manager_prompt_helper_examples_include_the_actual_socket():
+    root = ROOT / "agents" / "prompts" / "overlays"
+    claude = (root / "claude_manager_runtime.md").read_text(encoding="utf-8")
+    agy = (root / "agy_manager_runtime.md").read_text(encoding="utf-8")
+    assert 'oc.sh seat quick --socket "[ap:JOB]" --helper --no-wait' in claude
+    assert 'oc.sh seat quick --agent AGENT --socket "[ap:JOB]"' in agy

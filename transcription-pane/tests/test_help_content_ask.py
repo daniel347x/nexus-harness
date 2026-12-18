@@ -619,3 +619,37 @@ def test_readme_inbox_maintainer_note_names_mail_custody_and_unresolved_automati
     for current in ("Room", "Desk.record_inbox_relay", "correlated answers", "unresolved"):
         assert current in text
     assert "its routing in" not in text
+
+
+def test_steer_help_uses_current_kinds_receipts_and_explicit_recording():
+    import oc_steer
+
+    strings = _load_help_strings(entry_id="steer")
+    text = "\n".join(strings)
+    for obsolete in ("unless `--force`", "start a wait on it", "Every one of them means the steer worked",
+                     "even without `--record`", "One of two flags", "Exit 0 delivered"):
+        assert obsolete not in text
+    for current in ("--rules", "--writes", "--asks", "caller-chosen kind", "next supported native pause",
+                    "reply_to", "read-only delivery observation", "--record", "notes_ap",
+                    "M number", "waiting", "passing", "passed", "not known", "returned"):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh steer ")]
+    assert commands
+    for command in commands:
+        args = oc_steer.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh steer ")))
+        assert args.file
+        assert sum(bool(getattr(args, kind)) for kind in ("rules", "writes", "asks")) == 1
+
+
+def test_manager_question_help_supports_asks_and_original_message_answers():
+    text = "\n".join(_load_help_strings(entry_id="steer-manager"))
+    for obsolete in ("refuses a Manager", "oc.sh timer", "run_manager", "unless `--force`",
+                     "while the [[inbox agent]] covers"):
+        assert obsolete not in text
+    for current in ("oc.sh ask --manager inbox --file F --key KEY", "role:inbox", "role:primary",
+                    "oc.sh room answer M-<n> --file A", "--wait", "--wait-on",
+                    "original ask", "not proof of handling"):
+        assert current in text
+    edges = "\n".join(_load_help_strings(entry_id="edges"))
+    assert "Managers can't be asked" not in edges
+    assert "which sends a fixed text" not in edges

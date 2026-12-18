@@ -428,8 +428,9 @@ The on-demand Manager procedure [ap:XLM018] covers Claude and ChatGPT under [ap:
 `oc.sh managers` (`scripts/oc_managers.py`, strictly read-only over `Room` plus live systemd and
 auth status — every failed or unavailable read renders visibly as `not known (<reason>)`). Standing
 roles (`role:inbox`, `role:desk`, `role:allocator`) are inspected and managed through
-`oc.sh standing holder|hand-over|recover|stop|wait-on|check-in`, and the scheduled check-in timer
-(`oc-check-in.timer` → `oc.sh standing check-in`) notifies `role:inbox` on cadence. Never revive
+the holder, hand-over, stop and wait-on doors. Recovery belongs to attested job:oc-standing-recover;
+scheduled check-in belongs to its attested timer job. These job acts are not caller-run.
+The scheduled check-in timer notifies `role:inbox` on cadence. Never revive
 `quota50.py`; when a reminder is needed, arm a first-class Mail ring with `oc.sh ring --at <time>`.
 See [Reference](REFERENCE.md#standing-agent-seats-and-recovery).
 
@@ -518,7 +519,7 @@ fast|standard`, `--conductor-speed fast|standard`). After starting a seat, arm a
 message with `oc.sh ring --on M-<n>` and read state through `oc.sh room` / `oc.sh seat info <SID>`
 (zero background shell wait loops).
 
-**A job that rests on this conversation: fork it (`oc.sh seat quick --fork-self`).** For work that
+**A job that rests on this conversation: fork it (`oc.sh seat quick --fork-self --title 'Short title'`).** For work that
 must carry the Manager's whole conversation so far — its reading this turn included — the Manager
 forks itself with one top-level seat call:
 
@@ -850,9 +851,11 @@ delete a lock file to manufacture ownership.
 
 **Standing agents are separate from Manager resume.** `scripts/start_after_reboot.sh` starts
 `oc-engine.service`, `oc-manager-app.service`, `oc-payload-proxy.service`, OpenCode, the Claude
-host, the Windows Workflowy daemon, and **`oc-standing-recover.service`** (`oc.sh standing recover`).
+host, the Windows Workflowy daemon, and **`oc-standing-recover.service`**, whose recovery act is attested as
+job:oc-standing-recover and is not caller-run.
 Check or manage standing roles (`role:inbox`, `role:desk`, `role:allocator`) with
-`oc.sh standing holder|hand-over|recover|stop|wait-on|check-in`. See
+`oc.sh standing holder ROLE --json`, `hand-over ROLE`, `stop ROLE` and `wait-on "[ap:PROG]"`;
+read each act's actual required inputs. Scheduled check-in is a job act, not an operator recovery workaround. See
 [standing agent recovery](REFERENCE.md#standing-agent-seats-and-recovery).
 
 **Retention:** collection reclaims only the settled OS process, not host DB/raw generations or native
