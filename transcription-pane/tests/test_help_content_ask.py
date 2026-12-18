@@ -490,3 +490,21 @@ def test_conductor_continuation_help_has_no_retired_resume_or_registry_calls() -
     assert "not known" in text
     assert "NO input" in text
     assert "oc.sh steer --sid SID --writes --file F" in text
+
+
+def test_all_complete_quick_help_examples_have_current_required_inputs() -> None:
+    strings = _load_help_strings()
+    commands = [line for line in strings if line.startswith("oc.sh quick ")]
+    assert len(commands) >= 4
+    for command in commands:
+        for required in ("--parent ", "--title ", "--job ", "--route ",
+                         "--exclusions EXCLUSIONS", "--authority-file A"):
+            assert required in command
+        assert "--purpose-file" not in command
+        assert "--queue-" not in command
+    text = "\n".join(strings)
+    assert 'oc.sh card "[ap:ROOT]" --purpose-file P' in text
+    fork = "\n".join(_load_help_strings(entry_id="fork"))
+    assert "OpenCode requires" in fork
+    assert "--before MESSAGE_ID" in fork
+    assert "actual native message boundary" in fork
