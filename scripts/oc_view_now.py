@@ -611,7 +611,7 @@ def program_kind(card=None, held=None) -> str | None:
 #   id=oc-view-now@fill_kinds,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Populate program_kind on every program row strictly from Room.program_kind.,
+#   comment=Populate program_kind on every program row via Room.program_kind (currently ignores only None or not_found error codes so Room.program_kind's actual no_program and not_recorded refusals raise RuntimeError).,
 # ]
 def fill_kinds(rows, *, room=None) -> None:
     """Set `program_kind` on every program row strictly from Room.program_kind."""
@@ -751,7 +751,7 @@ def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Classify NOW rows strictly from Room.programs, Room.seat_holders, ProgramCards.load (open Owed only), Room.marks, and Room session rows with visible error propagation.,
+#   comment=Classify NOW rows strictly from Room.programs, Room.program, Room.seat_holders, Room.open_sessions, Room.session, and ProgramCards.load (open Owed only) with visible error propagation.,
 # ]
 def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
     """Classify logical entries strictly from Room facts; Room/MarkStore errors propagate visibly."""
