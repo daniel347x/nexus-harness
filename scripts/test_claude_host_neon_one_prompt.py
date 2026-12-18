@@ -18,7 +18,7 @@ if _SCRIPTS not in sys.path:
 
 import _test_u3_host_fixture
 from claude_headless import antigravity, census, channels, host as host_mod
-from engine.state import messages, sessions as session_writers
+from engine.state import close_write_modules, messages, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
@@ -249,6 +249,100 @@ def test_error_reply_sends_one_notice(tmp_path):
 
             await h.antigravity.close(execution_id=exec_id, generation=1, stop_grace_s=1.0, kill_grace_s=1.0)
             await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_committed_close_error_reply_leaves_passed_row_clean_and_emits_no_notice(tmp_path):
+    """Representative Host/Runtime production path: committed close + SIGTERM error reply suppresses false crash/notice."""
+    eng = _open_engine(tmp_path)
+    prompt_open_marker = tmp_path / "prompt_open.txt"
+    script = tmp_path / "agy_close_err.py"
+    script.write_text(
+        "import json, pathlib, signal, sys, time\n"
+        f"marker = pathlib.Path({str(prompt_open_marker)!r})\n"
+        "open_id = None\n"
+        "def _on_term(_signum, _frame):\n"
+        "    if open_id is not None:\n"
+        "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'update':{'sessionUpdate':'usage_update','used':3210,'size':200000}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':open_id,'error':{'code':-32603,'message':'The Antigravity process exited unexpectedly'}}), flush=True)\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'session/prompt':\n"
+        "        open_id = msg['id']\n"
+        "        marker.write_text(str(open_id), encoding='utf-8')\n"
+        "        while True:\n"
+        "            time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        agy_launch_builder=lambda **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ), "mcp_servers": []},
+        agy_scope_spawner=_plain_spawner,
+    )
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            uid = str(uuid.uuid4())
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
+            exec_id = res["execution_id"]
+            sess = h.antigravity.sessions[uid]
+            sess.engine_session_id = "conv-close-err"
+            sess.setup_complete = True
+            sess.ready.set()
+
+            w = {"pid": os.getpid(), "pid_start": 1, "boot_id": "boot-ce1"}
+            m1 = _seed_passing(eng, session_id=exec_id, generation=1, native_id="rpc-close-err-1", witness=w, key="k-ce1")
+            ans = await sess.send(generation=1, message_id=m1, native_id="rpc-close-err-1", witness=w, text="work", delivery="steer")
+            assert ans["status"] == "written"
+            await _wait_until(lambda: prompt_open_marker.exists())
+
+            # Transition m1 to passed and commit close_requested_at before I-8 Runtime.close sends SIGTERM.
+            with eng.write(close_write_modules()) as tx:
+                tx.execute("UPDATE messages SET state = 'passed', passed_seq = 1 WHERE id = ?", (m1,))
+                session_writers.request_close(tx, session=exec_id, by="ses_sender", env={}, now=time.time())
+
+            offset_before = int(eng.read("SELECT read_offset FROM sessions WHERE id = ?", (exec_id,))[0]["read_offset"] or 0)
+
+            await h.antigravity.close(execution_id=exec_id, generation=1, stop_grace_s=2.0, kill_grace_s=1.0)
+            await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+
+            s_after = eng.read(
+                "SELECT close_requested_at, drained_generation, read_offset, context_tokens, context_window "
+                "FROM sessions WHERE id = ?",
+                (exec_id,),
+            )[0]
+            assert s_after["close_requested_at"] is not None
+            assert s_after["drained_generation"] == 1
+            assert s_after["read_offset"] > offset_before
+            assert s_after["context_tokens"] == 3210
+            assert s_after["context_window"] == 200000
+
+            row1 = eng.read("SELECT state, replied_at, reply_error FROM messages WHERE id = ?", (m1,))[0]
+            assert row1["state"] == "passed"
+            assert row1["replied_at"] is None
+            assert row1["reply_error"] is None
+
+            notices = eng.read("SELECT key, kind, sender, \"to\", body FROM messages WHERE key LIKE 'neon-reply-error:%'")
+            assert notices == []
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
