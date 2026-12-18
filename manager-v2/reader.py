@@ -58,6 +58,7 @@ _TOOL_STATUS = {
     "pending-or-missing": "unknown",
 }
 EMPTY_SESSION_MARKS = {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
+SENDER_MESSAGE_STATES = ("passed", "not known", "returned")
 
 
 # --------------------------------------------------------------------------- small shared readers
@@ -279,7 +280,50 @@ def _claude_reading(row: dict[str, Any], position: str | None) -> tuple[list[tup
     return [(index, items[index]) for index in selected], position_out, total
 
 
-def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int) -> dict[str, Any] | None:
+def _message_senders(room: Room, sid: str) -> dict[str, dict[str, Any]]:
+    """Map delivered message native_id -> {sender, author_kind, sender_label} from Room.messages."""
+    by_native: dict[str, dict[str, Any]] = {}
+    session_cache: dict[str, dict[str, Any] | None] = {}
+
+    def label_for(sender: str | None) -> str | None:
+        if not isinstance(sender, str) or not sender.strip():
+            return None
+        clean = sender.strip()
+        if clean == "app:oc-manager-app":
+            return None
+        if clean.startswith(("cc-", "agy-", "ses_")):
+            if clean not in session_cache:
+                session_cache[clean] = session_row(room, clean)
+            srow = session_cache[clean]
+            if isinstance(srow, dict):
+                lbl = srow.get("label")
+                if isinstance(lbl, str) and lbl.strip():
+                    return lbl.strip()
+                role = srow.get("role")
+                if role == "desk":
+                    return "the Desk"
+                if isinstance(role, str) and role.strip():
+                    return f"{role.strip()} ({clean})"
+            return clean
+        return clean
+
+    for state in SENDER_MESSAGE_STATES:
+        for msg in drain(room, "messages", passed_to=sid, state=state):
+            nat = msg.get("native_id")
+            if not isinstance(nat, str) or not nat:
+                continue
+            raw_sender = msg.get("sender")
+            sender_val = raw_sender.strip() if isinstance(raw_sender, str) and raw_sender.strip() else "not recorded"
+            by_native[nat] = {
+                "sender": sender_val,
+                "author_kind": msg.get("author_kind"),
+                "sender_label": label_for(raw_sender),
+            }
+    return by_native
+
+
+def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int,
+                 senders: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
     sid = str(row.get("id") or "")
     kind = item.get("kind")
     if kind == "assistant":
@@ -320,9 +364,20 @@ def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int) -> dict[st
             "cache_read_tokens": None,
             "partial": False,
         }
+        info = senders.get(native) if (isinstance(senders, dict) and isinstance(native, str)) else None
+        if info is not None:
+            entry["sender"] = info["sender"]
+            if info.get("author_kind") is not None:
+                entry["author_kind"] = info["author_kind"]
+            if info.get("sender_label"):
+                entry["sender_label"] = info["sender_label"]
+        else:
+            entry["sender"] = "not recorded"
+            if item.get("origin") == "task-notification":
+                entry["sender_label"] = "task notification"
         if queued:
             entry.update({"queued": True, "delivery_id": item.get("delivery_id"),
-                          "origin": item.get("origin"), "sender": "not recorded"})
+                          "origin": item.get("origin")})
         return entry
     # A tool result that matched no call is that call's record; it is never a message of its own.
     return None
@@ -452,7 +507,8 @@ def _opencode_tools(message: dict[str, Any]) -> list[dict[str, Any]]:
     return tools
 
 
-def _opencode_turn(message: dict[str, Any], seq: int) -> dict[str, Any] | None:
+def _opencode_turn(message: dict[str, Any], seq: int,
+                   senders: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
     kind = str(message.get("type") or message.get("role") or "")
     message_id = str(message.get("id") or "")
     clock = message.get("time") if isinstance(message.get("time"), dict) else {}
@@ -467,7 +523,7 @@ def _opencode_turn(message: dict[str, Any], seq: int) -> dict[str, Any] | None:
         joined = "\n\n".join([text, *extra]) if (text or extra) else ""
         if not joined.strip():
             return None
-        return {
+        entry = {
             "seq": seq,
             "native_turn_id": message_id,
             "role": "system" if kind == "system" else "user",
@@ -481,6 +537,17 @@ def _opencode_turn(message: dict[str, Any], seq: int) -> dict[str, Any] | None:
             "cache_read_tokens": None,
             "partial": False,
         }
+        if entry["role"] == "user":
+            info = senders.get(message_id) if (isinstance(senders, dict) and message_id) else None
+            if info is not None:
+                entry["sender"] = info["sender"]
+                if info.get("author_kind") is not None:
+                    entry["author_kind"] = info["author_kind"]
+                if info.get("sender_label"):
+                    entry["sender_label"] = info["sender_label"]
+            else:
+                entry["sender"] = "not recorded"
+        return entry
     if kind != "assistant":
         return None
     parts = message.get("content") if isinstance(message.get("content"), list) else []
@@ -545,13 +612,14 @@ def engine_reading(row: dict[str, Any], position: Any) -> tuple[list[tuple[int, 
     raise MarkBridgeError(503, "unknown_engine", f"session engine {engine!r} is not recorded")
 
 
-def _turn_for(row: dict[str, Any], item: dict[str, Any], seq: int) -> dict[str, Any] | None:
+def _turn_for(row: dict[str, Any], item: dict[str, Any], seq: int,
+              senders: dict[str, dict[str, Any]] | None = None) -> dict[str, Any] | None:
     engine = row.get("engine")
     if engine == "claude":
-        return _claude_turn(row, item, seq)
+        return _claude_turn(row, item, seq, senders=senders)
     if engine == "antigravity":
         return _neon_turn(row, item, seq)
-    turn = _opencode_turn(item, seq)
+    turn = _opencode_turn(item, seq, senders=senders)
     if turn is not None:
         turn["subject"] = marks_bridge.turn_subject(
             str(row.get("id") or ""), "opencode", row.get("engine_session_id"), turn["native_turn_id"])
@@ -561,7 +629,7 @@ def _turn_for(row: dict[str, Any], item: dict[str, Any], seq: int) -> dict[str, 
 _TURN_KEYS = (
     "seq", "native_turn_id", "subject", "role", "ts", "text", "thinking", "tools", "model",
     "input_tokens", "output_tokens", "cache_read_tokens", "partial", "queued", "delivery_id",
-    "origin", "sender", "native_status",
+    "origin", "sender", "author_kind", "sender_label", "native_status", "reply_source",
 )
 
 
@@ -581,11 +649,14 @@ def _read_session_marks(room: Room, sid: str) -> dict[str, Any]:
 def live_turns(room: Room, row: dict[str, Any], position: Any) -> tuple[list[dict[str, Any]], Any, int]:
     """One live engine read: turns keyed by their global seq, the new position, and the count."""
     pairs, position_out, total = engine_reading(row, position)
+    engine = row.get("engine")
+    sid = str(row.get("id") or "")
+    senders = _message_senders(room, sid) if (sid and engine in ("claude", "opencode")) else None
     turns: list[dict[str, Any]] = []
     for seq, item in pairs:
-        turn = _turn_for(row, item, seq)
+        turn = _turn_for(row, item, seq, senders=senders)
         if turn is not None:
-            turns.append(_public_turn(turn, engine=row.get("engine")))
+            turns.append(_public_turn(turn, engine=engine))
     return turns, position_out, total
 
 
@@ -816,6 +887,17 @@ def history_turns(sid: str, position: Any, *, key: str, backend: str | None) -> 
     return turns, total, total
 
 
+def _attach_reply_source(turns: list[dict[str, Any]], *, sid: str, meta: dict[str, Any], copy: str) -> None:
+    """Attach the Reply provenance block onto every projected turn from its own session meta and copy."""
+    source = {
+        "session_id": sid,
+        "title": meta.get("display_name") or sid,
+        "archived": copy == "historical",
+    }
+    for turn in turns:
+        turn["reply_source"] = dict(source)
+
+
 def session_turns(
     room: Room, sid: str, row: dict[str, Any] | None, position: Any,
 ) -> tuple[list[dict[str, Any]], Any, int, dict[str, Any], str, str, dict[str, Any]]:
@@ -828,6 +910,7 @@ def session_turns(
         backend = _record_text(record, "backend")
         turns, position_out, total = history_turns(sid, position, key=_record_key(record, sid), backend=backend)
         meta = history_meta(sid, record, marks.get("session"))
+        _attach_reply_source(turns, sid=sid, meta=meta, copy="historical")
         return turns, position_out, total, meta, "history", "historical", marks
     decision = copy_decision(room, sid, row)
     marks = _read_session_marks(room, sid)
@@ -840,9 +923,11 @@ def session_turns(
         backend = _record_text(record, "backend")
         turns, position_out, total = history_turns(sid, position, key=_record_key(record, sid), backend=backend)
         meta = {**session_meta(row, marks.get("session")), "copy": "historical", "archived": True}
+        _attach_reply_source(turns, sid=sid, meta=meta, copy="historical")
         return turns, position_out, total, meta, "history", "historical", marks
     turns, position_out, total = live_turns(room, row, position)
     meta = session_meta(row, marks.get("session"))
+    _attach_reply_source(turns, sid=sid, meta=meta, copy="live")
     return turns, position_out, total, meta, "engine", "live", marks
 
 
@@ -1285,7 +1370,7 @@ def session_payload(room: Room, sid: str) -> dict[str, Any]:
 #   id=opc-v2@turns_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
 #   kind=ast,
-#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) or the archive's labelled historical copy; unchanged incremental positioned reads and unchanged rev-matched whole reads (rev fingerprinted over the complete projected turns list) answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
+#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) joined by native_id against Room.messages for sender/author_kind/sender_label or the archive's labelled historical copy, with reply_source attached to every turn; unchanged incremental positioned reads and unchanged rev-matched whole reads (rev fingerprinted over the complete projected turns list) answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
 # ]
 def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int | None = None,
                   after_seq: int | None = None) -> dict[str, Any]:
@@ -1417,7 +1502,7 @@ def probe_room(room: Room) -> dict[str, Any]:
 #   id=opc-v2@turn_capture,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=The V1 capture (fields and body) for one turn: subject, read from that turn's own engine record through the same conversation projection every V2 view uses, so marks_bridge stores what this returns and no second parser exists.,
+#   comment=The V1 capture (fields and body, including Room.messages sender/sender_label when present) for one turn: subject, read from that turn's own engine record through the same conversation projection every V2 view uses, so marks_bridge stores what this returns and no second parser exists.,
 # ]
 def turn_capture(room: Room, subject: str) -> dict[str, Any] | None:
     """The V1 capture (`fields`, `body`) for one `turn:` subject, read from that turn's own engine record.
@@ -1477,6 +1562,8 @@ def turn_capture(room: Room, subject: str) -> dict[str, Any] | None:
             "seq": seq,
             "label": label,
             "completeness": "full",
+            **({"sender": turn["sender"]} if isinstance(turn.get("sender"), str) else {}),
+            **({"sender_label": turn["sender_label"]} if isinstance(turn.get("sender_label"), str) else {}),
         }
         body = {
             "schemaVersion": 1,

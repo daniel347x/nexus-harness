@@ -1355,7 +1355,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneV2Reply,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Opens Reply only with the clicked response's core item_key and known archive/title projection. Absent or unknown source metadata cannot open an unarchived Reply; no shell fallback, prefix parsing, or browser-made reference.,
+  //   comment=Opens Reply only with the clicked response's core item_key, known archive/title projection, and recorded message sender/sender_label from V2 turns. Absent or unknown source metadata cannot open an unarchived Reply; no shell fallback, prefix parsing, or browser-made reference.,
   // ]
   function phoneV2Reply(turn) {
     const rv=globalThis.opcReply;
@@ -1368,6 +1368,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       archived:turn.reply_source.archived,
       who:turn.role === 'user' ? 'user' : 'assistant',
       speaker:turn.role === 'user' ? 'You' : 'Assistant',
+      ...(typeof turn.sender === 'string' ? {sender:turn.sender} : {}),
+      ...(typeof turn.sender_label === 'string' ? {senderLabel:turn.sender_label} : {}),
       time:turn.ts ? new Date(turn.ts).toISOString() : null,
       title:turn.reply_source.title,
       text:turn.text || turn.excerpt || '',
@@ -1960,6 +1962,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (previousName !== next.name || !box.value.trim()) {
       try {
         const opening=order.opening((await loadFirstMessages()).subSession,next.name);
+        form.dataset.defaultOpening=opening;
         if (box.value === before) box.value=opening;
       }
       catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
@@ -1983,7 +1986,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId, explicit engine/model/effort (omitting model/effort for OpenCode), non-empty name, and non-empty rendered opening delivered once as M1 with zero follow-up POST /api/send; ↳ carries only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession. Live Room reads follow; refusals reopen the form with words kept and no launch journal, watch timer or automatic retry.,
+  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId, explicit engine/model/effort (omitting model/effort for OpenCode), non-empty name, and non-empty rendered opening delivered once as M1 with zero follow-up POST /api/send, forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession. Live Room reads follow; refusals reopen the form with words kept and no launch journal, watch timer or automatic retry.,
   // ]
   async function phoneLaunchManager(given={}) {
     const isSub=!!given.sub;
@@ -2002,23 +2005,27 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (runtime !== 'opencode' && !effort) { sayStatus('Nothing started: no thinking level is chosen and the model catalog gave no default.',true); throw new Error('no effort'); }
     const operationId=typeof given.sendId === 'string' && given.sendId ? given.sendId : crypto.randomUUID();
     const added=typeof given.added === 'string' ? given.added : '';
-    let opening=null;
+    let parts={text:'',original:null,replySegments:null};
     if (isSub) {
-      opening=firstOpening(typeof given.opening === 'string' ? given.opening : ($('sub-text')?.value || ''), added, true);
-      if (!opening.trim()) { sayStatus('The first message is empty; nothing was started.',true); throw new Error('empty opening'); }
+      const tpl=typeof given.opening === 'string' ? given.opening : ($('sub-text')?.value || '');
+      const defTpl=typeof given.defaultOpening === 'string' ? given.defaultOpening : ($('sub-form')?.dataset?.defaultOpening || null);
+      parts=firstOpeningParts(tpl, added, true, defTpl);
+      if (!parts.text.trim()) { sayStatus('The first message is empty; nothing was started.',true); throw new Error('empty opening'); }
     } else if (given.defaultOpening === false) {
-      opening=firstOpening('', added);
+      parts=firstOpeningParts('', added);
     } else {
       try {
         const order=globalThis.opcManagerOrder; if (!order?.opening) throw new Error('manager-order.js is not loaded');
         const template=order.opening((await loadFirstMessages()).manager, name);
-        opening=firstOpening(template, added);
+        parts=firstOpeningParts(template, added);
       } catch (e) {
         newStatus('First message unavailable ('+e.message+'); '+(name || 'the new Manager')+' starts '+(added.trim() ? 'with your paragraphs alone.' : 'without one.'),true);
-        opening=firstOpening('', added);
+        parts=firstOpeningParts('', added);
       }
     }
-    if (opening && !opening.trim()) opening=null;
+    let opening=parts.text && parts.text.trim() ? parts.text : null;
+    const original=opening && typeof parts.original === 'string' && parts.original.trim() ? parts.original : null;
+    const replySegments=original && Array.isArray(parts.replySegments) ? parts.replySegments : null;
     setForm(false);
     if (!isSub) $('new-name').blur();
     state.launch={phase:'launching',runtime,engine:runtime,name,operationId,started:Date.now()};
@@ -2032,6 +2039,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         ...(runtime === 'opencode' ? {} : {model,effort}),
         ...(name ? {name} : {}),
         ...(opening ? {opening} : {}),
+        ...(original ? {original} : {}),
+        ...(replySegments ? {reply_segments:replySegments} : {}),
         ...(subSessionOf !== null ? {subSessionOf} : {}),
       };
       data=await apiJson('/api/launch-manager', body);
@@ -2048,7 +2057,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     if (isSub && $('sub-form')) {
       if ($('sub-text')) $('sub-text').value='';
-      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf='';
+      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf=''; $('sub-form').dataset.defaultOpening='';
     }
     state.launch={...state.launch,sid,phase:'waiting'}; renderNewManager();
     // Select the returned session and read live Room state fresh; no timer or retry.
@@ -2070,11 +2079,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (order?.firstMessage) return order.firstMessage(text,added,sub);
     return added.trim() ? (text.trim() ? text.replace(/\s+$/,'')+'\n\n' : '')+added.trim() : text;
   }
+  function firstOpeningParts(text, added, sub=false, defaultOpening=null) {
+    const order=globalThis.opcManagerOrder;
+    if (order?.firstMessageParts) return order.firstMessageParts(text,added,sub,defaultOpening);
+    const combined=firstOpening(text,added,sub), words=String(added ?? '').trim(), quote=String(text ?? '').trim();
+    if (!words) return {text:combined,original:null,replySegments:null};
+    return {text:combined,original:combined,replySegments:quote ? [{kind:'quote',text:quote},{kind:'dan',text:words}] : null};
+  }
   function captureLaunch(which) {
     const sub=which === 'sub', form=$(sub ? 'sub-form' : 'new-form'), name=String((sub ? form?.dataset?.name : $('new-name').value) || '').trim(), runtime=newRuntime();
     const managerSession=String(form?.dataset?.managerSession || '').trim() || undefined;
     const template=sub ? ($('sub-text')?.value || '') : null, defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
-    return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
+    return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:sub ? (form?.dataset?.defaultOpening || null) : $('new-opening')?.checked !== false,
       ...(managerSession ? {managerSession} : {}), ...(sub ? {subSessionOf:Number(form?.dataset?.subSessionOf)} : {}),
       manager:capturedManager(),
       ...(runtime === 'opencode' ? {} : {model:$('new-model').value.trim() || defaults?.model || '',effort:$('new-effort').value || defaults?.effort || ''})};

@@ -404,6 +404,12 @@ def _read_fork_report_for_ring(
     return {"receipt_ap": receipt_ap, "human_page_ap": human_page_ap}
 
 
+# @beacon[
+#   id=msg@compose_delivered_text,
+#   slice_labels=opc-mail,
+#   kind=ast,
+#   comment=Sole writer of the delivered `[M-<id>]` prefix: places a blank line between `[M-<id>]` and non-empty body across every delivered message so line-1 Markdown headings and blocks render cleanly, then appends claim-time deadline evidence, held rang_on, manager_fork report APs, and the ask answer command.,
+# ]
 def compose_delivered_text(
     row: Mapping[str, Any],
     root: Mapping[str, Any],
@@ -414,7 +420,7 @@ def compose_delivered_text(
     fork_report: Mapping[str, Any] | None = None,
     tx: Any = None,
 ) -> str:
-    """Compose delivered input text with `[M-<id>]`, claim-time deadline evidence, held `rang_on`, manager_fork report APs, and ask answer command."""
+    """Compose delivered input text with `[M-<id>]` + blank line, claim-time deadline evidence, held `rang_on`, manager_fork report APs, and ask answer command."""
     prefix = f"[M-{row['id']}]"
     if deadline_claim is not None:
         uncovered_items = list(deadline_claim.get("uncovered") or ())
@@ -435,7 +441,7 @@ def compose_delivered_text(
         )
     else:
         body = row["body"] or ""
-    text = f"{prefix} {body}" if body else prefix
+    text = f"{prefix}\n\n{body}" if body else prefix
     eff_rang_on = rang_on if rang_on is not None else row.get("rang_on")
     if (row["kind"] == "ring" or root["kind"] == "ring") and eff_rang_on:
         if eff_rang_on == "gone" and gone_detail:

@@ -45,8 +45,19 @@
       get pills() { return pills(box).filter(p => p.role !== 'instruction').map(p => Object.freeze({ ...p, ...p.meta })); },
       get active() { return state().shown[box]; } };
   }
+  function resolveTurnSpeaker(who, speaker, sender, senderLabel) {
+    if (who !== 'user' || typeof sender !== 'string') return { who, speaker };
+    if (sender === 'app:oc-manager-app') return { who: 'user', speaker: speaker || 'You' };
+    const label = typeof senderLabel === 'string' && senderLabel.trim() ? senderLabel.trim()
+      : (sender.trim() && sender.trim() !== 'not recorded' ? sender.trim() : '');
+    return { who: 'sender', speaker: label };
+  }
   function turnName(r) {
-    const t = r.turn, when = clock(t.time), who = t.who === 'user' ? 'your message' : t.who === 'call' ? 'the ' + (toolOf(t) ? toolOf(t) + ' ' : '') + 'tool call' : (t.speaker || 'the assistant') + '’s reply';
+    const t = r.turn, when = clock(t.time);
+    const who = t.who === 'user' ? 'your message'
+      : t.who === 'sender' ? (t.speaker ? t.speaker + '’s message' : 'an earlier message')
+      : t.who === 'call' ? 'the ' + (toolOf(t) ? toolOf(t) + ' ' : '') + 'tool call'
+      : (t.speaker || 'the assistant') + '’s reply';
     return who + (when ? ' · ' + when : '');
   }
   const said = (r, text, error = false) => {
@@ -209,13 +220,16 @@
   //   id=opc-pane@replySection,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One Reply section with the existing earlier-turn provenance and quoted summary. Words-only blocks send only Dan's text. The core joins these sections after contributing jobs settle; there is no nested main-draft handoff or second Send slot.,
+  //   comment=One Reply section with the existing earlier-turn provenance and quoted summary, attributing user-role turns from recorded message sender (only app:oc-manager-app is 'my message'; Desk, watches, jobs, agents and unrecorded senders render as non-Dan messages). Words-only blocks send only Dan's text. The core joins these sections after contributing jobs settle and records quote/dan replySegments; there is no nested main-draft handoff or second Send slot.,
   // ]
   function section(r, pill, target) {
     if (pill.kind === 'words') return pill.text.trim();
-    const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time), call = t.who === 'call', mine = t.who === 'user';
+    const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time), call = t.who === 'call', mine = t.who === 'user', otherSender = t.who === 'sender';
     const tool = toolOf(t) ? '`' + toolOf(t) + '` ' : '', from = t.speaker || 'the assistant';
-    const who = mine ? 'my message' : call ? (own ? 'your ' + tool + 'tool call' : 'the ' + tool + 'tool call from ' + from) : own ? 'your reply' : 'the reply from ' + from;
+    const who = mine ? 'my message'
+      : otherSender ? (t.speaker ? 'the message from ' + t.speaker : 'an earlier message (sender not recorded)')
+      : call ? (own ? 'your ' + tool + 'tool call' : 'the ' + tool + 'tool call from ' + from)
+      : own ? 'your reply' : 'the reply from ' + from;
     const where = own ? 'in this conversation' : 'in another conversation' + (t.title ? ', “' + t.title + '”' : '') + ' (session `' + t.session.replace(/^(claude|opencode):/, '') + '`)';
     const lines = ['**↩ REPLY TO AN EARLIER ' + (call ? 'TOOL CALL' : 'MESSAGE') + '.** This ' + (mine ? 'follows up on ' : 'answers ') + who + (when ? ' of ' + when : '') + ' ' + where + ', not your latest message.'];
     if (t.excerpt) lines.push((call ? 'Its input began: “' : 'It began: “') + t.excerpt + '”');
@@ -633,14 +647,15 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons, viewport-clamped RA&B/RA&S popup menus, and phone strip .opc-reply-tick-words hiding. Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
+  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons, viewport-clamped RA&B/RA&S popup menus, and phone strip .opc-reply-tick-words hiding. Resolves speaker identity from recorded message sender/senderLabel when supplied (so non-Dan user-role turns from Desk, watches, jobs or agents never open as 'my message'). Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
   // ]
-  function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
+  function open({ star, archived, who = 'assistant', speaker = '', sender, senderLabel = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
     if (view) close();
+    const resolved = resolveTurnSpeaker(who, speaker, sender, senderLabel);
     const c = composer(), key = star.key, box = boxOf(key), old = state().boxes[box]?.meta;
     c.openBox(box, 'reply', null, 'Reply', old || { key, ref: star.ref || null,
-      turn: { who, speaker, time, title, session: key.slice(5, key.lastIndexOf('@')), excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT), ...(tool ? { tool } : {}), ...(archived ? { archived: true } : {}) } });
+      turn: { who: resolved.who, speaker: resolved.speaker, ...(typeof sender === 'string' ? { sender } : {}), time, title, session: key.slice(5, key.lastIndexOf('@')), excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT), ...(tool ? { tool } : {}), ...(archived ? { archived: true } : {}) } });
     if (old && (archived !== undefined || text) && !!old.turn.archived !== !!archived)
       c.boxMeta(box, {turn: {...old.turn, archived: !!archived}});
     if (text) texts.set(key, text);

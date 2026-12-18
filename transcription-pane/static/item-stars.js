@@ -1145,11 +1145,17 @@
     if (!ok) { if (had) opened.gone.set(key, previous); else opened.gone.delete(key); }
     paintList(false, [key], true);
   }
-  // ↩ Reply from an item's record (reply.js, the page's or the page around it): star {key[, ref]}; text, when the caller
-  // holds the message whole, else reply.js reads it.
+  // @beacon[
+  //   id=opc-pane@opcItemStars.replyTo,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Opens the shared Reply view from a Starred or item-menu record, forwarding recorded message sender and sender_label beside transcript role so Desk, watch, job and agent turns are never attributed to Dan.,
+  // ]
   function replyTo(star, entry, text = '') {
     const replies = replyView(), label = entry.label || {}, index = managerIndex(entry), call = entry.kind === 'call';
     return !!replies?.open({star, archived: entry.backend === 'history', who: call ? 'call' : entry.role === 'user' ? 'user' : 'assistant', speaker: index ? 'Manager-Session-' + index : label.title || label.role || '',
+      ...(typeof entry.sender === 'string' ? { sender: entry.sender } : {}),
+      ...(typeof entry.sender_label === 'string' ? { senderLabel: entry.sender_label } : {}),
       time: entry.time ?? null, title: label.title || '', text, excerpt: entry.excerpt || '', ...(call ? {tool: entry.tool || ''} : {})});
   }
   // @beacon[

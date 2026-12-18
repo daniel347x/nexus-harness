@@ -45,6 +45,9 @@
   function setText(p, text) {
     if (p.text === text) return;
     p.text = text; p.sendId = null; p.note = ''; p.version = (p.version || 0) + 1;
+    if (p.meta?.submitted && Array.isArray(p.meta?.replySegments)) {
+      p.meta = { ...p.meta, replySegments: p.meta.replySegments.some(seg => seg?.kind === 'quote') ? [] : null };
+    }
     if (p.phase === 'failed') { p.phase = 'writing'; p.note = ''; p.to = null; }
   }
   function newPill(ctx, box) {
@@ -120,7 +123,7 @@
   //   id=opc-pane@composerPump,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Advances one pill's ordered work list: lands a ready chunk at the end and starts its Refine, joins and starts a Send, or starts a Refine/structure/writer job, taking each job's base as it starts. When the list drains in a box whose surface opts in (ctx.backgroundStructure, the /m main box), a pill with chunk words landed since its last structure pass queues one background structure pass; chunks cut meanwhile wait behind it. No timer.,
+  //   comment=Advances one pill's ordered work list: lands a ready chunk at the end and starts its Refine, joins Reply contributor pills into one Send while recording structured quote/dan replySegments from each pill's prefix and Dan words (never text parsing; post-join edits invalidate quoted segments to []), or starts a Refine/structure/writer job, taking each job's base as it starts. When the list drains in a box whose surface opts in (ctx.backgroundStructure, the /m main box), a pill with chunk words landed since its last structure pass queues one background structure pass; chunks cut meanwhile wait behind it. No timer.,
   // ]
   function pump(ctx, id) {
     const s = ctx.s;
@@ -167,9 +170,29 @@
           if (job.parts.some(x => s.pills[x]?.work.length)) return;
           const contributors = [p, ...job.parts.map(id => s.pills[id]).filter(Boolean)];
           const sources = contributors.flatMap(x => x.meta?.sources || []);
+          const segments = [];
+          let hasQuote = false, invalidated = false;
+          for (const x of contributors) {
+            if (x.meta?.submitted) {
+              if (Array.isArray(x.meta.replySegments)) {
+                if (!x.meta.replySegments.length) invalidated = true;
+                for (const seg of x.meta.replySegments) {
+                  if (seg?.kind === 'quote') hasQuote = true;
+                  segments.push(clone(seg));
+                }
+              } else if (x.text.trim()) {
+                segments.push({ kind: 'dan', text: x.text.trim() });
+              }
+            } else {
+              const pre = String(x.meta?.prefix || '').trim();
+              const words = x.text.trim();
+              if (pre) { hasQuote = true; segments.push({ kind: 'quote', text: pre }); }
+              if (words) segments.push({ kind: 'dan', text: words });
+            }
+          }
           const sections = contributors.map(x => x.meta?.submitted ? x.text : (x.meta?.prefix || '') + x.text.trim());
           setText(p, sections.filter(Boolean).join('\n\n---\n\n'));
-          p.meta = { kind: 'words', submitted: true, sources };
+          p.meta = { kind: 'words', submitted: true, sources, ...(invalidated ? { replySegments: [] } : hasQuote ? { replySegments: segments } : {}) };
           for (const part of job.parts) {
              const x = s.pills[part]; if (!x) continue;
             s.order[x.box] = s.order[x.box].filter(y => y !== x.id); delete s.pills[x.id];

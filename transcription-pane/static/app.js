@@ -2155,7 +2155,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort, non-empty name, and non-empty rendered opening (for both primary and ↳ launches, delivered once as M1 with zero follow-up POST /api/send); ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
+//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort, non-empty name, and non-empty rendered opening (for both primary and ↳ launches, delivered once as M1 with zero follow-up POST /api/send), forwarding original and quote/dan reply_segments whenever Dan supplied his own words so L1 records only Dan's words; ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
 // ]
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
@@ -2182,8 +2182,14 @@ async function launchNewManager(given={}) {
   if (state.claudeLaunch?.opening) openingNotSent(state.claudeLaunch.opening, 'another launch took its place');
   const launch = { operationId, name, model, effort, engine: runtime, phase: 'launching' };
   state.claudeLaunch = launch; renderNewManager();
-  const rawOpening = given.opening ?? await newManagerOpening(name);
+  const openingParts = 'opening' in given
+    ? { text: given.opening, original: typeof given.original === 'string' && given.original.trim() ? given.original : null,
+        replySegments: Array.isArray(given.replySegments) ? given.replySegments : null }
+    : await newManagerOpeningParts(name);
+  const rawOpening = openingParts.text;
   const opening = typeof rawOpening === 'string' && rawOpening.trim() ? rawOpening : null;
+  const original = opening && typeof openingParts.original === 'string' && openingParts.original.trim() ? openingParts.original : null;
+  const replySegments = original && Array.isArray(openingParts.replySegments) ? openingParts.replySegments : null;
   if (opening) launch.opening = opening;
   const previous = state.claudeTarget?.title || null;
   newManagerStatus('Launching ' + name + ' …' + (subSessionOf !== null
@@ -2197,6 +2203,8 @@ async function launchNewManager(given={}) {
       ...(effort ? { effort } : {}),
       ...(name ? { name } : {}),
       ...(opening ? { opening } : {}),
+      ...(original ? { original } : {}),
+      ...(replySegments ? { reply_segments: replySegments } : {}),
       ...(subSessionOf !== null ? { subSessionOf } : {}),
     };
     const data = await apiJson('/api/launch-manager', body);
@@ -2249,7 +2257,7 @@ async function saveFirstMessages(restore) {
 // A ＋ New Manager launch's first message: the saved default with its number filled in, unless the form's
 // checkbox is off, then Dan's own paragraphs from the box under it (firstOpening; empty: the default alone, as
 // before; unticked or unavailable: the paragraphs alone). Unavailable: the launch goes ahead without one, and says so.
-async function newManagerOpening(name) {
+async function newManagerOpeningParts(name) {
   const added = nm('claude-new-manager-added')?.value || '';
   let text = '';
   if (nm('claude-new-opening')?.checked !== false) {
@@ -2258,14 +2266,24 @@ async function newManagerOpening(name) {
       text = order.opening((await loadFirstMessages()).manager, name);
     } catch (e) { newManagerStatus('First message unavailable ('+e.message+'); '+name+' starts '+(added.trim() ? 'with your paragraphs alone.' : 'without one.'), true); }
   }
-  const opening = firstOpening(text, added);
-  return opening.trim() ? opening : null;
+  const parts = firstOpeningParts(text, added);
+  return parts.text.trim() ? parts : { text: null, original: null, replySegments: null };
+}
+async function newManagerOpening(name) {
+  return (await newManagerOpeningParts(name)).text;
 }
 // The first message with the words Dan added in the form's own box (manager-order.js firstMessage, one rule for both pages).
 function firstOpening(text, added, sub = false) {
   const order = managerOrder();
   if (order?.firstMessage) return order.firstMessage(text, added, sub);
   return added.trim() ? (text.trim() ? text.replace(/\s+$/, '') + '\n\n' : '') + added.trim() : text;
+}
+function firstOpeningParts(text, added, sub = false, defaultOpening = null) {
+  const order = managerOrder();
+  if (order?.firstMessageParts) return order.firstMessageParts(text, added, sub, defaultOpening);
+  const combined = firstOpening(text, added, sub), words = String(added ?? '').trim(), quote = String(text ?? '').trim();
+  if (!words) return { text: combined, original: null, replySegments: null };
+  return { text: combined, original: combined, replySegments: quote ? [{ kind: 'quote', text: quote }, { kind: 'dan', text: words }] : null };
 }
 // @beacon[
 //   id=opc-pane@openNewSub,
@@ -2301,6 +2319,7 @@ async function openNewSub(here = false) {
   if (fillOpening) {
     try {
       const opening = managerOrder().opening((await loadFirstMessages()).subSession, next.name);
+      if (form.dataset) form.dataset.defaultOpening = opening;
       if (box.value === before) box.value = opening; else keptNewerOpening = true;
     }
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
@@ -2319,16 +2338,17 @@ async function openNewSub(here = false) {
 //   id=opc-pane@launchNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Launches the named sub-session with the form's captured Room primary seat number through New Manager's selected runtime; the editable opening and reason travel together. Acceptance clears both boxes and captured metadata; refusal reopens them without replacing Dan's other draft.,
+//   comment=Launches the named sub-session with the form's captured Room primary seat number through New Manager's selected runtime; the editable opening and reason travel together with their recorded quote/dan split for L1. Acceptance clears both boxes and captured metadata; refusal reopens them without replacing Dan's other draft.,
 // ]
 async function launchNewSub() {
   const form = nm('claude-new-sub-form'), name = form?.dataset?.name, managerSession = form?.dataset?.managerSession || undefined, reason = nm('claude-new-sub-added');
-  const text = firstOpening(nm('claude-new-sub-text')?.value || '', reason?.value || '', true);
+  const parts = firstOpeningParts(nm('claude-new-sub-text')?.value || '', reason?.value || '', true, form?.dataset?.defaultOpening || null);
+  const text = parts.text;
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
   const subSessionOf = Number(form.dataset.subSessionOf);
-  if (await launchNewManager({name, opening:text, form, managerSession, subSessionOf}) && form.hidden) {
-    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = ''; form.dataset.subSessionOf = '';
+  if (await launchNewManager({name, opening:text, original:parts.original, replySegments:parts.replySegments, form, managerSession, subSessionOf}) && form.hidden) {
+    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = ''; form.dataset.subSessionOf = ''; form.dataset.defaultOpening = '';
     if (reason) { reason.value = ''; addedAlt.delete('sub'); paintAdded('sub'); }
   }
 }

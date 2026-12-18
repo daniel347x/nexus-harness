@@ -3247,7 +3247,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@launch_manager_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-manager,
     #   kind=ast,
-    #   comment=POST /api/launch-manager (both New Manager forms) delegates to F4's oc_seat.launch_manager_session (I-6 case 4) or, when optional positive integer subSessionOf is given, oc_seat.launch_manager_sub_session (birth role='manager_sub' under primary N, M1 from body/opening/subSession default) across claude, opencode, and antigravity with operationId dedupe key app:new-manager:<id>, returning sid and session_id beside session for 9h wire parity. A primary launch then writes the form's name as the returned session's name mark through claude_launch.SessionNames.set (the sidebar Rename's writer; a typed number only when the request carried one); a failed name write is reported in the reply's warnings, never swallowed. The ↳ sub-session branch writes no name mark.,
+    #   comment=POST /api/launch-manager (both New Manager forms) delegates to F4's oc_seat.launch_manager_session (I-6 case 6) or, when optional positive integer subSessionOf is given, oc_seat.launch_manager_sub_session (birth role='manager_sub' under primary N, M1 from body/opening/subSession default) across claude, opencode, and antigravity with operationId dedupe key app:new-manager:<id>, forwarding verified Dan-door opener provenance (original, reply_segments -> dan_app, else app_notice for template-only launches) and returning sid and session_id beside session for 9h wire parity. A primary launch then writes the form's name as the returned session's name mark through claude_launch.SessionNames.set (the sidebar Rename's writer; a typed number only when the request carried one); a failed name write is reported in the reply's warnings, never swallowed. The ↳ sub-session branch writes no name mark.,
     # ]
     def _launch_manager_route(self, query):
         door = self._admit_write("/api/launch-manager")
@@ -3259,6 +3259,19 @@ class Handler(BaseHTTPRequestHandler):
         if engine not in ("claude", "opencode", "antigravity"):
             raise ReaderError(400, "schema", "engine must be claude, opencode, or antigravity")
         variant = args.get("effort") if "effort" in args else args.get("variant")
+        is_dan = pairings.is_dan_door(door)
+        raw_original = args.get("original") if is_dan else None
+        if raw_original is not None and not isinstance(raw_original, str):
+            raise ReaderError(400, "schema", "original must be a string")
+        original_text = raw_original if isinstance(raw_original, str) and raw_original.strip() else None
+        raw_segments = args.get("reply_segments") if is_dan else None
+        if raw_segments is not None:
+            if not isinstance(raw_segments, list):
+                raise ReaderError(400, "schema", "reply_segments must be a JSON array")
+            if original_text is None:
+                raise ReaderError(400, "schema", "reply_segments requires original")
+        reply_segments_json = json.dumps(raw_segments, ensure_ascii=False) if raw_segments is not None else None
+        author_kind = "dan_app" if original_text is not None else "app_notice"
         raw_sub_of = args.get("subSessionOf")
         sub_session_of = None
         if raw_sub_of is not None:
@@ -3301,6 +3314,9 @@ class Handler(BaseHTTPRequestHandler):
                             delivery=args.get("delivery") or "steer",
                             no_wait=True,
                             door=door,
+                            original_text=original_text,
+                            reply_segments_json=reply_segments_json,
+                            author_kind=author_kind,
                             env=getattr(self.server, "attestation_env", None),
                             catalog=getattr(self.server, "catalog", None),
                             host=getattr(self.server, "host", None),
@@ -3356,6 +3372,9 @@ class Handler(BaseHTTPRequestHandler):
                         no_wait=True,
                         attested_app_start=True,
                         door=door,
+                        original_text=original_text,
+                        reply_segments_json=reply_segments_json,
+                        author_kind=author_kind,
                         env=getattr(self.server, "attestation_env", None),
                         catalog=getattr(self.server, "catalog", None),
                         host=getattr(self.server, "host", None),

@@ -739,6 +739,10 @@ class ClaudeReader:
                 if facts["sender"] is not None and isinstance(item.get("source_uuid"), str):
                     sender = facts["sender"](item["source_uuid"])
                 row["sender"] = sender if isinstance(sender, str) and sender.strip() else "not recorded"
+            elif kind == "user":
+                if facts["sender"] is not None and isinstance(uid, str):
+                    sender = facts["sender"](uid)
+                    row["sender"] = sender if isinstance(sender, str) and sender.strip() else "not recorded"
             elif kind not in ("user", "assistant"):
                 row["originKind"] = item.get("origin") if isinstance(item.get("origin"), str) else kind
         message_id = None

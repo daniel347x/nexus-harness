@@ -79,11 +79,16 @@ test('New Manager launches through one POST /api/launch-manager carrying name an
   assert.equal(server.launches.length, 1);
   const post = server.launches[0];
   const opening = 'Greetings · this is going to be Manager-Session-183.\n\nStart with the audit follow-up.';
-  assert.deepEqual(Object.keys(post).sort(), ['effort','engine','model','name','opening','operationId']);
+  assert.deepEqual(Object.keys(post).sort(), ['effort','engine','model','name','opening','operationId','original','reply_segments']);
   assert.match(post.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.equal(post.engine, 'claude'); assert.equal(post.model, 'claude-opus-5-5'); assert.equal(post.effort, 'xhigh');
   assert.equal(post.name, 'Manager-Session-183');
   assert.equal(post.opening, opening);
+  assert.equal(post.original, opening);
+  assert.deepEqual(post.reply_segments, [
+    {kind:'quote', text:'Greetings · this is going to be Manager-Session-183.'},
+    {kind:'dan', text:'Start with the audit follow-up.'},
+  ]);
   assert.doesNotMatch(post.opening, /\{N\}/);
   assert.equal(server.sends.length, 0, 'primary + New Manager opening travels once as M1 in POST /api/launch-manager, never via POST /api/send');
   assert.equal(f.api.state.claudeLaunch, null);
@@ -353,12 +358,17 @@ test('the launch form closes before the request settles and an OpenCode launch o
   agy.f.el('claude-new-name').value = 'Manager-Session-191';
   agy.f.el('claude-new-manager-added').value = 'Neon primary note';
   assert.equal(await agy.f.api.launchNewManagerBox(), true);
-  assert.deepEqual(Object.keys(agy.server.launches[0]).sort(), ['effort','engine','model','name','opening','operationId']);
+  assert.deepEqual(Object.keys(agy.server.launches[0]).sort(), ['effort','engine','model','name','opening','operationId','original','reply_segments']);
   assert.equal(agy.server.launches[0].engine, 'antigravity');
   assert.equal(agy.server.launches[0].model, 'gemini-4-neon');
   assert.equal(agy.server.launches[0].effort, 'high');
   assert.equal(agy.server.launches[0].name, 'Manager-Session-191');
   assert.equal(agy.server.launches[0].opening, 'Greetings · this is going to be Manager-Session-191.\n\nNeon primary note');
+  assert.equal(agy.server.launches[0].original, agy.server.launches[0].opening);
+  assert.deepEqual(agy.server.launches[0].reply_segments, [
+    {kind:'quote', text:'Greetings · this is going to be Manager-Session-191.'},
+    {kind:'dan', text:'Neon primary note'},
+  ]);
   assert.equal(agy.server.sends.length, 0);
 });
 

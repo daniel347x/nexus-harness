@@ -1078,7 +1078,7 @@ def test_delivered_ask_and_carried_ask_include_exact_room_answer_command(tmp_pat
         )
         assert r1["outcome"] == "passed"
         expected_cmd = f"Answer this ask by running: {ROOM_ANSWER_CMD} M-{m_ask} --file <path>"
-        assert texts[0].startswith(f"[M-{m_ask}] ")
+        assert texts[0].startswith(f"[M-{m_ask}]\n\n")
         assert expected_cmd in texts[0]
 
         # Carry of that ask must also carry the exact root ask answer command.
@@ -1097,7 +1097,7 @@ def test_delivered_ask_and_carried_ask_include_exact_room_answer_command(tmp_pat
             exts=_empty_exts(),
         )
         assert r2["outcome"] == "passed"
-        assert texts[1].startswith(f"[M-{carry_id}] ")
+        assert texts[1].startswith(f"[M-{carry_id}]\n\n")
         assert expected_cmd in texts[1]
     finally:
         store.close()

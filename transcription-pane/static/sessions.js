@@ -1203,7 +1203,7 @@
     //   id=opc-pane@desktopV2Reply,
     //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
     //   kind=ast,
-    //   comment=Opens Reply only with the clicked response's core item_key and known archive/title projection. Absent or unknown source metadata cannot open an unarchived Reply; no shell fallback, prefix parsing, or browser-made reference.,
+    //   comment=Opens Reply only with the clicked response's core item_key, known archive/title projection, and recorded message sender/sender_label from V2 turns. Absent or unknown source metadata cannot open an unarchived Reply; no shell fallback, prefix parsing, or browser-made reference.,
     // ]
     function desktopV2Reply(turn) {
       const rv = replyView();
@@ -1216,6 +1216,8 @@
         archived: turn.reply_source.archived,
         who: turn.role === 'user' ? 'user' : 'assistant',
         speaker: turn.role === 'user' ? 'You' : 'Assistant',
+        ...(typeof turn.sender === 'string' ? { sender: turn.sender } : {}),
+        ...(typeof turn.sender_label === 'string' ? { senderLabel: turn.sender_label } : {}),
         time: turn.ts ? new Date(turn.ts).toISOString() : null,
         title: turn.reply_source.title,
         text: turn.text || turn.excerpt || '',

@@ -2037,6 +2037,9 @@ def dispatch_two_tx(
     output_tokens: int | None = None,
     until: float | None = None,
     check_in_s: int | None = None,
+    original_text: str | None = None,
+    reply_segments_json: str | None = None,
+    author_kind: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch with historical bind numbering and all-caller I-8 cleanup, or run a sealed Claude writer."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
@@ -2576,6 +2579,16 @@ def dispatch_two_tx(
                 m1_id = int(seat_res["seat_input"])
             else:
                 if attested_app_start:
+                    has_dan_provenance = (
+                        original_text is not None
+                        or reply_segments_json is not None
+                        or author_kind == "dan_app"
+                    )
+                    eff_author_kind = (
+                        author_kind
+                        if author_kind is not None
+                        else ("dan_app" if has_dan_provenance else "app_notice")
+                    )
                     msg_row, _created = state_messages.send_message(
                         tx,
                         kind="steer",
@@ -2585,7 +2598,9 @@ def dispatch_two_tx(
                         delivery=delivery,
                         record=socket,
                         door=door,
-                        author_kind="app_notice",
+                        original_text=original_text if has_dan_provenance else None,
+                        reply_segments_json=reply_segments_json if has_dan_provenance else None,
+                        author_kind=eff_author_kind,
                         act=eff_app_act,
                         env=env,
                         attested_actor=True,
@@ -2763,7 +2778,7 @@ def _manager_launch_inputs(
 #   id=oc-seat@launch_manager_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), reads Room.seat('role:primary') before any engine launch (Dan's App press names any holder in the CAS and seats by Core I-6 case 6, the hand-over, leaving the outgoing Manager open; a terminal launch refuses primary_already_seated on a live holder and seats by case 4), validates model/effort, starts role='manager' via _start_engine_session, with clean rollback close on refusal, and optionally awaits M1 delivery.,
+#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), records Dan-door opener provenance (dan_app with original_text and optional reply_segments_json when supplied, else app_notice for template-only launches), reads Room.seat('role:primary') before any engine launch (Dan's App press names any holder in the CAS and seats by Core I-6 case 6, the hand-over, leaving the outgoing Manager open; a terminal launch refuses primary_already_seated on a live holder and seats by case 4), validates model/effort, starts role='manager' via _start_engine_session, with clean rollback close on refusal, and optionally awaits M1 delivery.,
 # ]
 def launch_manager_session(
     *,
@@ -2786,6 +2801,9 @@ def launch_manager_session(
     no_wait: bool = False,
     attested_app_start: bool = False,
     door: str | None = None,
+    original_text: str | None = None,
+    reply_segments_json: str | None = None,
+    author_kind: str | None = None,
     env: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
     host: Any = None,
@@ -2836,10 +2854,21 @@ def launch_manager_session(
             )
             raise
         first_input_door: str | None = door
-        first_input_author_kind: str | None = "app_notice"
+        has_dan_provenance = (
+            original_text is not None
+            or reply_segments_json is not None
+            or author_kind == "dan_app"
+        )
+        first_input_original: str | None = original_text if has_dan_provenance else None
+        first_input_segments: str | None = reply_segments_json if has_dan_provenance else None
+        first_input_author_kind: str | None = (
+            author_kind if author_kind is not None else ("dan_app" if has_dan_provenance else "app_notice")
+        )
     else:
         sender_actor = "engine"
         first_input_door = None
+        first_input_original = None
+        first_input_segments = None
         first_input_author_kind = None
 
     # Pre-start Room.seat("role:primary") check BEFORE any engine launch.
@@ -2951,6 +2980,8 @@ def launch_manager_session(
                     "delivery": delivery,
                     "record": socket,
                     "door": first_input_door,
+                    "original_text": first_input_original,
+                    "reply_segments_json": first_input_segments,
                     "author_kind": first_input_author_kind,
                 },
                 caller=None,
@@ -3028,7 +3059,7 @@ def launch_manager_session(
 #   id=oc-seat@launch_manager_sub_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key (requiring Room.session strictly with zero fabricated defaults), attests app:oc-manager-app act 'new_manager' under Dan door 1/2, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
+#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key (requiring Room.session strictly with zero fabricated defaults), attests app:oc-manager-app act 'new_manager' under Dan door 1/2, forwards optional Dan-door opener provenance (original_text, reply_segments_json, author_kind) onto M1, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
 # ]
 def launch_manager_sub_session(
     *,
@@ -3049,6 +3080,9 @@ def launch_manager_sub_session(
     delivery: str = "steer",
     no_wait: bool = False,
     door: str | None = None,
+    original_text: str | None = None,
+    reply_segments_json: str | None = None,
+    author_kind: str | None = None,
     env: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
     host: Any = None,
@@ -3170,6 +3204,9 @@ def launch_manager_sub_session(
         attested_app_start=True,
         app_act="new_manager",
         door=door,
+        original_text=original_text,
+        reply_segments_json=reply_segments_json,
+        author_kind=author_kind,
         env=env,
         catalog=catalog,
         host=host,

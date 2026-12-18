@@ -1,0 +1,312 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { page, settle } = require('./dictation-scopes-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
+const source = require('./fixtures/reply-brain-dump.cjs');
+
+const STATIC = path.join(__dirname, '../static');
+const V2_STATIC = path.join(__dirname, '../../manager-v2/static');
+const readStatic = name => fs.readFileSync(path.join(STATIC, name), 'utf8');
+const key = 'item:claude:sess1@seg-reply';
+const input = (f, text) => { const box = f.q('textarea'); box.value = text; box.fire('input'); };
+const plain = value => JSON.parse(JSON.stringify(value));
+const acceptBlocks = f => {
+  const list = f.q('.opc-note-picker-list');
+  if (list) {
+    for (const row of list.children) row.querySelector('input').checked = true;
+    f.q('.opc-note-picker-ok').click();
+  }
+};
+
+// --------------------------------------------------------------------------- Item A1: Reply segments
+
+test('A1: Reply records quote/dan replySegments through composer-core and composer into delivery adapters', async () => {
+  const seen = [];
+  const f = page({
+    writerText: source.output,
+    beforeSend: context => { seen.push(context); return { acknowledged: true }; },
+  });
+  assert.equal(f.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
+  const c = f.ctx.opcComposer.get();
+  input(f, source.source);
+  f.q('.opc-note-write-full').click();
+  await c.settled();
+  acceptBlocks(f);
+  f.q('.opc-note-save').click();
+  await c.settled();
+
+  assert.equal(seen.length, 1);
+  const segs = seen[0].replySegments;
+  assert.ok(Array.isArray(segs), 'Reply Send context must carry replySegments array');
+  // source.output produces 1 quoted summary block (source.related) + 1 words-only block (source.words).
+  const quotes = segs.filter(s => s.kind === 'quote');
+  const dans = segs.filter(s => s.kind === 'dan');
+  assert.equal(quotes.length, 1);
+  assert.equal(dans.length, 2);
+  assert.ok(quotes[0].text.includes('**↩ REPLY TO AN EARLIER MESSAGE.**'));
+  assert.ok(quotes[0].text.includes('**Summary of what I am replying to:**'));
+  assert.ok(quotes[0].text.includes('**User says:**'));
+  assert.equal(dans[0].text, source.related);
+  assert.equal(dans[1].text, source.words);
+  for (const d of dans) {
+    assert.ok(!d.text.includes('**↩ REPLY'), 'wrapper header must never enter dan segment');
+    assert.ok(!d.text.includes('**User says:**'), 'User says label must never enter dan segment');
+    assert.ok(!d.text.includes('---'), 'section separator must never enter dan segment');
+  }
+
+  // Verify composer-delivery.js sendBody forwards replySegments as reply_segments.
+  const deliveryCtx = { console };
+  deliveryCtx.globalThis = deliveryCtx;
+  vm.createContext(deliveryCtx);
+  vm.runInContext(readStatic('composer-delivery.js'), deliveryCtx);
+  const wireBody = deliveryCtx.opcComposerDelivery.sendBody({
+    to: { backend: 'claude', id: 'cc-1' },
+    sendId: 'send-1',
+    text: seen[0].text,
+    replySegments: segs,
+  });
+  assert.deepEqual(wireBody.reply_segments, segs);
+});
+
+test('A1: Reply failed Send retains exact replySegments across reload and retry; post-join edit invalidates quote segments', async () => {
+  const store = new Map();
+  let fail = true;
+  const seen = [];
+  const f1 = page({
+    storage: store,
+    writerText: source.output,
+    beforeSend: context => {
+      seen.push(context);
+      return fail ? { acknowledged: false, reason: 'network down' } : { acknowledged: true };
+    },
+  });
+  assert.equal(f1.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
+  const c1 = f1.ctx.opcComposer.get();
+  input(f1, source.source);
+  f1.q('.opc-note-write-full').click();
+  await c1.settled();
+  acceptBlocks(f1);
+  f1.q('.opc-note-save').click();
+  await c1.settled();
+  assert.equal(seen.length, 1);
+  const firstSegs = seen[0].replySegments;
+  assert.ok(Array.isArray(firstSegs) && firstSegs.length === 3);
+  await c1.destroy();
+
+  // Reload from snapshot and retry -> exact same replySegments & sendId.
+  fail = false;
+  const retrySeen = [];
+  const f2 = page({
+    storage: store,
+    beforeSend: context => { retrySeen.push(context); return { acknowledged: true }; },
+  });
+  assert.equal(f2.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
+  const c2 = f2.ctx.opcComposer.get();
+  const failed = Object.values(c2.state().pills).find(p => p.phase === 'failed');
+  assert.ok(failed);
+  c2.tapPill(failed.id);
+  f2.q('.opc-note-save').click();
+  await c2.settled();
+  assert.equal(retrySeen.length, 1);
+  assert.deepEqual(plain(retrySeen[0].replySegments), plain(firstSegs));
+
+  // Post-join edit on a failed quoted Reply pill invalidates segments to [] (never leaks quotes as null).
+  const editedSeen = [];
+  let failOnce = true;
+  const f3 = page({
+    writerText: source.output,
+    beforeSend: context => {
+      editedSeen.push(context);
+      if (failOnce) { failOnce = false; return { acknowledged: false, reason: 'retry later' }; }
+      return { acknowledged: true };
+    },
+  });
+  assert.equal(f3.ctx.opcReply.open({ star: { key }, who: 'assistant', text: 'Ship the fix.' }), true);
+  const c3 = f3.ctx.opcComposer.get();
+  input(f3, source.source);
+  f3.q('.opc-note-write-full').click();
+  await c3.settled();
+  acceptBlocks(f3);
+  f3.q('.opc-note-save').click();
+  await c3.settled();
+  const failed3 = Object.values(c3.state().pills).find(p => p.phase === 'failed');
+  c3.type(failed3.id, failed3.text + '\n\nAdded after failure.');
+  c3.send(failed3.id);
+  await c3.settled();
+  assert.equal(editedSeen.length, 2);
+  assert.deepEqual(plain(editedSeen[1].replySegments), []);
+});
+
+// --------------------------------------------------------------------------- Item A2: Reply speaker from sender
+
+test('A2: Reply names the real sender on non-Dan user turns instead of "my message"', async () => {
+  const cases = [
+    {
+      name: 'Dan App turn',
+      openArgs: { who: 'user', sender: 'app:oc-manager-app', speaker: 'You' },
+      expectTitle: /your message/,
+      expectBody: /This follows up on my message/,
+      forbidBody: /the message from/,
+    },
+    {
+      name: 'Desk message (user role, Desk sender)',
+      openArgs: { who: 'user', sender: 'cc-desk-1', senderLabel: 'Desk-12', speaker: 'You' },
+      expectTitle: /Desk-12’s message/,
+      expectBody: /This answers the message from Desk-12/,
+      forbidBody: /my message|your message|following up on/,
+    },
+    {
+      name: 'Watch/job message (user role, job sender)',
+      openArgs: { who: 'user', sender: 'job:oc-check-in', speaker: 'You' },
+      expectTitle: /job:oc-check-in’s message/,
+      expectBody: /This answers the message from job:oc-check-in/,
+      forbidBody: /my message|your message|following up on/,
+    },
+    {
+      name: 'Unrecorded sender on user turn',
+      openArgs: { who: 'user', sender: 'not recorded', speaker: 'You' },
+      expectTitle: /an earlier message/,
+      expectBody: /This answers an earlier message \(sender not recorded\)/,
+      forbidBody: /my message|your message|following up on/,
+    },
+  ];
+
+  for (const tc of cases) {
+    const sent = [];
+    const f = page({
+      writerText: `${source.M}\n### Topic\nSummary of the item.\n${source.D}\n["Check this."]`,
+      beforeSend: context => { sent.push(context); return { acknowledged: true }; },
+    });
+    const turnKey = 'item:claude:sess1@' + tc.name.replace(/\W+/g, '-');
+    assert.equal(f.ctx.opcReply.open({ star: { key: turnKey }, text: 'Original body', ...tc.openArgs }), true, tc.name);
+    const titleText = f.q('.opc-note-title').textContent;
+    assert.match(titleText, tc.expectTitle, `${tc.name}: title was ${titleText}`);
+    const c = f.ctx.opcComposer.get();
+    input(f, 'Check this.');
+    f.q('.opc-note-write-full').click();
+    await c.settled();
+    f.q('.opc-note-save').click();
+    await c.settled();
+    assert.equal(sent.length, 1, tc.name);
+    assert.match(sent[0].text, tc.expectBody, `${tc.name}: text was ${sent[0].text}`);
+    assert.doesNotMatch(sent[0].text, tc.forbidBody, `${tc.name}: text was ${sent[0].text}`);
+  }
+});
+
+// --------------------------------------------------------------------------- Item B: New Manager opener split
+
+test('B: manager-order firstMessageParts and desktop launchNewManager split template from Dan words', async () => {
+  const orderCtx = {};
+  orderCtx.globalThis = orderCtx;
+  vm.createContext(orderCtx);
+  vm.runInContext(readStatic('manager-order.js'), orderCtx);
+  const { firstMessageParts } = orderCtx.opcManagerOrder;
+  assert.equal(typeof firstMessageParts, 'function', 'opcManagerOrder.firstMessageParts must exist');
+
+  // 1. Template + Dan words
+  const both = firstMessageParts('Greetings! Manager-Session-442.', 'Focus on memory first.');
+  assert.equal(both.text, 'Greetings! Manager-Session-442.\n\nFocus on memory first.');
+  assert.equal(both.original, both.text);
+  assert.deepEqual(plain(both.replySegments), [
+    { kind: 'quote', text: 'Greetings! Manager-Session-442.' },
+    { kind: 'dan', text: 'Focus on memory first.' },
+  ]);
+
+  // 2. Template only -> no original, no segments (stays app_notice)
+  const tplOnly = firstMessageParts('Greetings! Manager-Session-442.', '');
+  assert.equal(tplOnly.text, 'Greetings! Manager-Session-442.');
+  assert.equal(tplOnly.original, null);
+  assert.equal(tplOnly.replySegments, null);
+
+  // 3. Dan words only (checkbox off) -> original set, replySegments null
+  const danOnly = firstMessageParts('', 'Only my own words.');
+  assert.equal(danOnly.text, 'Only my own words.');
+  assert.equal(danOnly.original, 'Only my own words.');
+  assert.equal(danOnly.replySegments, null);
+
+  // 4. Desktop app.js launchNewManagerBox sends original + reply_segments when added words exist
+  const f = pane();
+  vm.runInContext(readStatic('manager-order.js'), f.ctx);
+  vm.runInContext('Object.assign(this.api,{openNewManager,launchNewManagerBox,openNewSub,launchNewSub})', f.ctx);
+  f.api.state.backend = 'claude';
+  const launches = [];
+  const resp = data => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+  f.el('claude-sessions-frame').contentWindow = {
+    postMessage() {},
+    opcManagerOrder: f.ctx.opcManagerOrder,
+    opcSidebar: { managerNames: () => [['Manager-Session-442', 'Manager-Session-442']] },
+  };
+  f.ctx.fetch = async (url, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    if (url === '/api/claude/launch-defaults') {
+      return resp({
+        schemaVersion: 1, backend: 'claude', name: 'Manager-Session-443',
+        model: 'claude-opus-5-5', effort: 'xhigh',
+        models: ['claude-opus-5-5'], efforts: ['high', 'xhigh'],
+      });
+    }
+    if (url === '/api/claude/first-messages') {
+      return resp({
+        schemaVersion: 1, backend: 'claude',
+        manager: 'Greetings · Manager-Session-{N}.',
+        subSession: 'Sub {N}-{letter}.\n\nReason: ',
+      });
+    }
+    if (url === '/api/launch-manager') {
+      launches.push(body);
+      return resp({ schemaVersion: 1, ok: true, sid: 'cc-new-443' });
+    }
+    if (url.startsWith('/api/v2/sessions/')) return resp({ schemaVersion: 1, session: { id: 'cc-new-443' } });
+    if (url === '/api/v2/managers') {
+      return resp({ schemaVersion: 1, primary_seat_number: 443, managers: [{ manager_session: '443', title: 'Manager-Session-443' }] });
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  await f.api.openNewManager();
+  f.el('claude-new-manager-added').value = 'My dictated opening priorities.';
+  assert.equal(await f.api.launchNewManagerBox(), true);
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].opening, 'Greetings · Manager-Session-443.\n\nMy dictated opening priorities.');
+  assert.equal(launches[0].original, launches[0].opening);
+  assert.deepEqual(plain(launches[0].reply_segments), [
+    { kind: 'quote', text: 'Greetings · Manager-Session-443.' },
+    { kind: 'dan', text: 'My dictated opening priorities.' },
+  ]);
+
+  // Sub-session launch with added reason also sends quote/dan split
+  await f.api.openNewSub();
+  f.el('claude-new-sub-added').value = 'Check backup timer.';
+  await f.api.launchNewSub();
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].subSessionOf, 443);
+  assert.equal(launches[1].original, launches[1].opening);
+  assert.deepEqual(plain(launches[1].reply_segments), [
+    { kind: 'quote', text: 'Sub 443-a.\n\nReason:' },
+    { kind: 'dan', text: 'Check backup timer.' },
+  ]);
+
+  // Template-only launch sends no original and no reply_segments
+  await f.api.openNewManager();
+  f.el('claude-new-manager-added').value = '';
+  assert.equal(await f.api.launchNewManagerBox(), true);
+  assert.equal(launches.length, 3);
+  assert.equal('original' in launches[2], false);
+  assert.equal('reply_segments' in launches[2], false);
+});
+
+// --------------------------------------------------------------------------- Item C: Markdown rendering
+
+test('C: V2 markdown renders H1 heading cleanly after [M-<id>] + blank line', () => {
+  const mdCtx = {};
+  mdCtx.globalThis = mdCtx;
+  vm.createContext(mdCtx);
+  vm.runInContext(fs.readFileSync(path.join(V2_STATIC, 'markdown.js'), 'utf8'), mdCtx);
+  const broken = mdCtx.v2RenderMarkdown('[M-11677] # Important Heading\n\nBody');
+  assert.ok(!broken.includes('<h1>'), 'inline [M-n] # Heading failed to render as h1');
+  const fixed = mdCtx.v2RenderMarkdown('[M-11677]\n\n# Important Heading\n\nBody');
+  assert.equal(fixed, '<p>[M-11677]</p><h1>Important Heading</h1><p>Body</p>');
+});

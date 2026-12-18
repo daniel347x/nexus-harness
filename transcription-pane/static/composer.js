@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities and, for each finished chunk Refine structure pass, its outcome (changed, unchanged, dropped or failed) with character counts, never words. A box's registered adapter declaring backgroundStructure: true opts that box into the core's background structure pass. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
+  //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage events read the current claim; explicit take-back loads current words even before a foreign event and retains only the still-known open views. Reload itself still opens only main. A failed view callback reports through the existing notice without stopping other views or admitted effects. Reply metadata (including recorded quote/dan replySegments forwarded onto jobContext), writer destination and desktop admission keep their owners. Failure never gates words. Trace records whitelisted identities and, for each finished chunk Refine structure pass, its outcome (changed, unchanged, dropped or failed) with character counts, never words. A box's registered adapter declaring backgroundStructure: true opts that box into the core's background structure pass. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -112,6 +112,7 @@
       const p = state.pills[effect.pill], job = p?.work[0], box = p && state.boxes[p.box];
       if (!job || job.id !== effect.jobId) return null;
       return Object.freeze({ ...freeze({ pill: p.id, box: copy(box), text: p.text, job: copy(job), to: copy(p.to), sendId: p.sendId,
+        ...(Array.isArray(p.meta?.replySegments) ? { replySegments: copy(p.meta.replySegments) } : {}),
         doubted: job.kind === 'chunk' ? copy(state.chunks[job.n]?.doubted || null) : null }), signal });
     }
     function runJob(effect) {

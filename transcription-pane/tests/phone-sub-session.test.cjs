@@ -346,12 +346,17 @@ test('WO-2: phone primary ＋ New Manager sends name and rendered opening once i
   const rClaude = await env.api.launchManager();
   assert.equal(rClaude.acknowledged, true);
   assert.equal(env.launches.length, 1);
-  assert.deepEqual(Object.keys(env.launches[0]).sort(), ['effort', 'engine', 'model', 'name', 'opening', 'operationId']);
+  assert.deepEqual(Object.keys(env.launches[0]).sort(), ['effort', 'engine', 'model', 'name', 'opening', 'operationId', 'original', 'reply_segments']);
   assert.equal(env.launches[0].engine, 'claude');
   assert.equal(env.launches[0].model, 'claude-opus-5-5');
   assert.equal(env.launches[0].effort, 'xhigh');
   assert.equal(env.launches[0].name, 'Manager-Session-319');
   assert.equal(env.launches[0].opening, 'Greetings · Manager-Session-319.\n\nFocus on the phone launch fix.');
+  assert.equal(env.launches[0].original, env.launches[0].opening);
+  assert.deepEqual(env.launches[0].reply_segments, [
+    { kind: 'quote', text: 'Greetings · Manager-Session-319.' },
+    { kind: 'dan', text: 'Focus on the phone launch fix.' },
+  ]);
   assert.doesNotMatch(env.launches[0].opening, /\{N\}/);
   assert.equal('subSessionOf' in env.launches[0], false);
   assert.equal(env.sends.length, 0, 'phone primary + New Manager must never fire a duplicate POST /api/send');
@@ -368,12 +373,17 @@ test('WO-2: phone primary ＋ New Manager sends name and rendered opening once i
   const rAgy = await env.api.launchManager();
   assert.equal(rAgy.acknowledged, true);
   assert.equal(env.launches.length, 2);
-  assert.deepEqual(Object.keys(env.launches[1]).sort(), ['effort', 'engine', 'model', 'name', 'opening', 'operationId']);
+  assert.deepEqual(Object.keys(env.launches[1]).sort(), ['effort', 'engine', 'model', 'name', 'opening', 'operationId', 'original', 'reply_segments']);
   assert.equal(env.launches[1].engine, 'antigravity');
   assert.equal(env.launches[1].model, 'gemini-4-neon');
   assert.equal(env.launches[1].effort, 'high');
   assert.equal(env.launches[1].name, 'Manager-Session-320');
   assert.equal(env.launches[1].opening, 'Greetings · Manager-Session-320.\n\nNeon primary check.');
+  assert.equal(env.launches[1].original, env.launches[1].opening);
+  assert.deepEqual(env.launches[1].reply_segments, [
+    { kind: 'quote', text: 'Greetings · Manager-Session-320.' },
+    { kind: 'dan', text: 'Neon primary check.' },
+  ]);
   assert.equal(env.sends.length, 0);
 
   // 3. OpenCode primary launch omits model/effort and still carries name + rendered opening with zero POST /api/send.
@@ -386,10 +396,15 @@ test('WO-2: phone primary ＋ New Manager sends name and rendered opening once i
   const rOc = await env.api.launchManager();
   assert.equal(rOc.acknowledged, true);
   assert.equal(env.launches.length, 3);
-  assert.deepEqual(Object.keys(env.launches[2]).sort(), ['engine', 'name', 'opening', 'operationId']);
+  assert.deepEqual(Object.keys(env.launches[2]).sort(), ['engine', 'name', 'opening', 'operationId', 'original', 'reply_segments']);
   assert.equal(env.launches[2].engine, 'opencode');
   assert.equal(env.launches[2].name, 'Manager-Session-321');
   assert.equal(env.launches[2].opening, 'Greetings · Manager-Session-321.\n\nOpenCode primary check.');
+  assert.equal(env.launches[2].original, env.launches[2].opening);
+  assert.deepEqual(env.launches[2].reply_segments, [
+    { kind: 'quote', text: 'Greetings · Manager-Session-321.' },
+    { kind: 'dan', text: 'OpenCode primary check.' },
+  ]);
   assert.equal(env.sends.length, 0);
 });
 
