@@ -74,7 +74,8 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-18 · fork launch, reporting, ring and Room wording checked against scripts/oc_seat.py, scripts/oc_ring.py, scripts/oc_room.py, scripts/oc_fork_packet.py and scripts/engine/seats/forks.py; '
+  checked: '2026-12-18 · Conductor handoff and Manager resume entries checked against scripts/oc_handoff.py and scripts/oc_launch.py; '
+    + '2026-12-18 · fork launch, reporting, ring and Room wording checked against scripts/oc_seat.py, scripts/oc_ring.py, scripts/oc_room.py, scripts/oc_fork_packet.py and scripts/engine/seats/forks.py; '
     + '2026-12-15 · Destination 2 help-content cleanup: retired internal symbols removed, affected entries updated for the Room-recorded `engine` field, the daily archive in `scripts/oc_archive_daily.py`, and the stateless native-onset backup warning against `docs/backup.md` and `static/backup-warning.js`; 2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
     + '2026-12-04 · Desk routing icons, Sent to you, the explanation/report slot, Generate report, the attention ring and three-line titles against `desk-history.js`, `desk-history.css`, `message-markdown.js`, `desk_history.py` and `server.py`; 2026-12-03 · compact Desk conversation messages and direct ruling links against `desk_records.py`, `message-markdown.js`, `handle-links.js`, `desk-history.js` and `glimpse.js`; shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
     + '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
@@ -574,7 +575,7 @@ window.opcHelpContent = {
                 'When the next step is large, needs a different role, or needs independence (an auditor must never be the agent that did the work). And when the agent\'s context is too full: the call then refuses.',
               ]},
               {title: 'A program, rather than one agent', lines: [
-                'More work for a running program goes to its Conductor. While a Conductor is live, the Manager steers it (see Messages). When none can continue, `oc.sh launch "[ap:PROG]" --resume --authority-file A --model …` seats the next Conductor, which takes the next number in the program\'s [[registry]] and carries on from its records.',
+                'More work for a running program goes to its Conductor. While a Conductor is live, the Manager steers it (see Messages). When none can continue and the program is open, `oc.sh launch "[ap:PROG]" --resume --model MODEL --variant LEVEL` seats the next Conductor, which takes the next recorded seat number and carries on from the program\'s records. Supply the actual model and thinking level.',
               ]},
             ],
             run: [
@@ -4760,7 +4761,7 @@ window.opcHelpContent = {
             fields: [
               ['What carries over', 'The job, as contract and Brief. Every landed Result, in order. Your decisions: scope, writes, the worker, no audit you did not allow, and your or the Manager\'s judgment of the result.'],
               ['What a promoted program is', 'Usually still small. `profile: minimal` is the full procedure in its smallest shape: one worker, one report, your acceptance. It grows only if the work needs more.'],
-              ['Continue or hand over', 'If the Conductor has room for a full Conductor\'s start-up reads (about 200K tokens, the quick page\'s own estimate) and for the work ahead, it does those reads and carries on. Otherwise it runs the self-resume script, and its successor starts as a full program\'s Conductor.'],
+              ['Continue or hand over', 'If the Conductor has room for a full Conductor\'s start-up reads (about 200K tokens, the quick page\'s own estimate) and for the work ahead, it does those reads and carries on. Otherwise it saves the continuation and uses `oc.sh handoff` with the actual handled input, successor model and thinking level.'],
               ['Half done', 'A promotion found half done is finished first, by whichever Conductor finds it.'],
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*; INIT [ap:QE4RXD], its opening lines; the catalogue of settings [ap:QZHOPS] for `profile: minimal`.'],
             ],
@@ -4881,7 +4882,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- A full Conductor never loads the role manuals: it cites them by handle in a worker\'s assignment.',
-              '- No handoff block on a resume means the outgoing Conductor died: the new one rebuilds from the records, and says so in its report.',
+              '- A missing handoff block does not establish why the outgoing Conductor stopped. The successor reads the available records and Room facts, and reports the missing continuation without guessing.',
             ],
           },
           {
@@ -4895,7 +4896,7 @@ window.opcHelpContent = {
               ['Where it is written', 'INIT [ap:QE4RXD], its opening lines and §3; the Handoff module [ap:Q7LJJB] §6, *The one sentence*.'],
             ],
           },
-          {note: '**The start message is the same for a Manager launch and for a self-resume.** What differs between them is what the new Conductor has to pick up: {{cd-continue|How it continues}}.'},
+          {note: '**The successor starts from the program\'s continuation record.** A planned handoff and a Manager resume have distinct seating acts: {{cd-continue|How it continues}}.'},
         ],
       },
       {
@@ -4903,18 +4904,18 @@ window.opcHelpContent = {
         title: 'How it continues',
         sub: 'itself, or the Manager',
         lead: [
-          '**A Conductor\'s conversation ends; the program goes on.** The next Conductor gets the next number and the same kind of start message. There are two ways to start it, and both are built in: the outgoing Conductor seats its own successor, or the Manager starts one.',
-          '**The start message is the same either way. What differs is what the new Conductor has to pick up.** In a planned handoff the outgoing one writes down where it stopped. If it died first, the new one rebuilds from the records. That gap, not a worse opening message, is the real weakness.',
+          '**A Conductor\'s conversation ends; the program goes on.** The outgoing holder can hand off through `oc.sh handoff`, or the Manager can resume an open program through `oc.sh launch --resume`. Both require an explicit successor model and thinking level.',
+          '**The continuation lives in the program\'s record; managed state lives in Room.** In a planned handoff the outgoing Conductor writes down where it stopped. If that record is incomplete, the successor reads the available records and reports the gap without guessing.',
         ],
         cards: [
           {cat: 'cd-full', title: 'It seats its own successor', lines: [
-            'At its [[context target]], a full program\'s Conductor saves a [[baton]], publishes its report and runs one script: a [[self-resume]]. The [[successor]] gets the same model, and the Briefs and authority of the outgoing row.',
+            'At its [[context target]], a Conductor saves a [[baton]], publishes its report and uses [[handoff]]. It supplies the actual handled input, successor model and thinking level; the program\'s existing authority and exclusions still apply.',
           ]},
           {cat: 'cd-you', title: 'The Manager starts one', lines: [
             'Whenever there is a reason to continue and no live Conductor: your follow-up to a program that stopped, a Conductor that died, a handoff that failed. The Manager chooses the model and the Briefs; nothing is copied by default.',
           ]},
           {cat: 'cd-both', title: 'Either way', lines: [
-            'One Conductor at a time. The next number in the registry. The same start message for the same root. What the new one knows comes from the records, not from the old conversation.',
+            'One recorded program-seat holder at a time, with the next seat number. What the successor knows comes from the continuation record and Room, not from a copy of the old conversation.',
           ]},
         ],
         items: [
@@ -4923,45 +4924,47 @@ window.opcHelpContent = {
             columns: ['', 'The Conductor seats its successor', 'The Manager starts a successor'],
             rows: [
               ['**When**', 'At its context target, or when you say "hand off".', 'A reason to continue and no live Conductor: a follow-up, a death, a failed handoff.'],
-              ['**The command**', '`oc_self_resume.sh "[ap:ROOT]"`', '`oc.sh launch "[ap:ROOT]" --resume --authority-file A --model … --variant …`'],
-              ['**The start message**', 'The script\'s, for this root.', 'The same.'],
-              ['**The model**', 'The outgoing Conductor\'s own, read from its row.', 'Chosen by the Manager: the launch has no default model.'],
-              ['**Briefs and authority**', 'Carried forward from the outgoing row, and nothing more.', 'Whatever the Manager lists for the new row: the old Brief, a fresh one, both, or none.'],
+              ['**The command**', '`oc.sh handoff "[ap:ROOT]" --covers M-<n> --model MODEL --variant LEVEL`', '`oc.sh launch "[ap:ROOT]" --resume --model MODEL --variant LEVEL`'],
+              ['**The start message**', 'Names the continuation record first, then Room for what is in flight and what reached the program.', 'The launch owner composes the resume input from the program and supplied Briefs.'],
+              ['**The model**', 'Explicit MODEL and LEVEL; there is no model-copy default.', 'Chosen by the Manager: model and thinking level are required.'],
+              ['**Briefs and authority**', 'The continuation record names the readings and existing authority; an optional --note-file appends the caller\'s words to the new input.', 'The Manager lists the Briefs needed for this resume; launch does not take an authority-file flag.'],
               ['**What it picks up**', 'A baton written a moment ago.', 'Whatever the last Conductor saved. Nothing, if it died: the new one rebuilds from the records, and says so.'],
-              ['**The old row**', 'Closed and moved to the registry\'s archive once the successor is bound.', 'The launch refuses while another Conductor of the program may still be running.'],
+              ['**The old row**', 'The seating transaction closes the outgoing row and transfers the seat; the outgoing engine is stopped after the successor input delivery watch.', 'Core seating checks the actual program-seat facts; a resume is not a way around an existing holder.'],
             ],
           }},
           {group: 'A full program', cat: 'cd-full'},
           {
-            id: 'cd-c-self', cat: 'cd-full', name: 'It seats its own successor', toc: 'Self-resume', cmd: 'oc_self_resume.sh "[ap:ROOT]"',
-            in: 'At its context target the Conductor hands the program to a fresh conversation of itself.',
-            lives: 'It overwrites its state record with a [[baton|handoff block]], publishes its [[Conductor Report]], then runs one script, which starts session NNN+1 and sends it the start message.',
-            back: '**The Conductor**; a script does the launch.',
+            id: 'cd-c-self', cat: 'cd-full', name: 'It seats its own successor', toc: 'Handoff', cmd: 'oc.sh handoff "[ap:ROOT]" --covers M-<n> --model MODEL --variant LEVEL',
+            in: 'At its context target the current program-seat holder hands the open program to a fresh Conductor.',
+            lives: 'It saves its [[baton|continuation record]] and publishes its [[Conductor Report]]. The handoff act covers the outgoing input, starts a successor without input, transfers the seat with its first input in one transaction, observes delivery and stops the outgoing engine.',
+            back: '**The outgoing Conductor**, holding the program seat.',
             brief: [
               {title: 'In order', lines: [
                 '- **The baton.** It overwrites its state record with a handoff block: why it stopped, where, what is still running, any question you have not answered, anything said only in chat, and the next step.',
-                '- **Its report.** It publishes this session\'s Conductor Report, with a short For the human page, and links it in the registry.',
-                '- **The script.** It runs `oc_self_resume.sh`. The script writes the next row, creates the session on the same model and thinking level, sends the start message, binds the new id, and closes the old row.',
-                '- **Its last words.** *"State saved … Successor seated … nothing to paste."* Then it stops.',
+                '- **Its report.** It publishes this session\'s Conductor Report, with a short For the human page, and links it from the continuation.',
+                '- **The actual handled input.** `--covers M-<n>` is the delivered Mail input being covered by this handoff, not a session id or a guessed number.',
+                '- **The successor.** Supply its actual provider/model and thinking level. The handoff checks the open lifecycle, recorded exclusions, caller seat and model admission before its effects.',
+                '- **The transfer.** The successor starts without input; Core seating checks the expected holder, commits the successor input and carries uncovered seat-addressed messages. The act then observes delivery and stops the outgoing engine.',
               ]},
               {title: 'What the successor inherits, and what it does not', lines: [
-                'The outgoing row\'s authority and Briefs, and nothing more. A self-resume grants no new permission, changes no setting and lifts no halt: a question you have not answered travels with the baton.',
+                'The successor reads the program\'s ConductorState or quick_state continuation first and Room for managed facts. It does not inherit the old conversation or acquire new permission. Pending human questions remain in the continuation; `--note-file F` may append explicit handoff words.',
               ]},
             ],
             run: [
               '# the outgoing Conductor, from its own turn',
-              'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_self_resume.sh "[ap:ROOT]"',
-              '# it is oc.sh launch --self-resume;  add  --brief "[ap:X]"  only when the Manager left a fresh Brief for the next round',
+              'oc.sh handoff "[ap:ROOT]" --covers M-<n> --model MODEL --variant LEVEL',
+              '# use the actual handled input and selected provider/model; LEVEL is low, medium, high, xhigh or max',
+              '# optional --note-file F appends the explicit handoff note to the successor input',
             ],
             fields: [
-              ['If the script fails', 'A failure does not prove that nothing was launched. The Conductor looks at what the script did before anything else, and reconciles a successor that exists instead of replacing it. Only once it has established that none was created does it print the one sentence for you to paste.'],
-              ['One at a time', 'The script treats the newest bound row as the caller, which may be busy. Any other busy row of the program refuses the launch.'],
-              ['Where it is written', 'The Handoff module [ap:Q7LJJB], §1 to §5; the Program Interface [ap:O2QNOF] §1. Code: `scripts/oc_self_resume.sh`, which runs `scripts/oc_launch.py` with `--self-resume`.'],
+              ['If the script fails', 'A refusal or lost reply is not permission to repeat the act blindly. Read the actual Room program seat, session rows and returned receipts, and report any unresolved fact. A failure alone does not prove that no successor was created or seated.'],
+              ['One at a time', 'The attested caller must hold the program seat. Core compares that holder when seating the successor; a losing concurrent transfer closes its unseated successor and reports the refusal.'],
+              ['Where it is written', 'The Handoff module [ap:Q7LJJB] and Program Interface [ap:O2QNOF]. Code: `scripts/oc_handoff.py`, `execute_handoff` and Core `sessions.seat`.'],
             ],
             fine: [
               '- A halt that ends the session, or the final stop, is not a context handoff: the Conductor closes its own row and seats nobody.',
               '- A doorbell on the outgoing Conductor rings at this stop, while the program goes on. {{edges|Edge cases}}',
-              '- A wait of the old Conductor\'s that rings afterwards wakes it once: it says that its successor owns that worker, and stops.',
+              '- Record in-flight workers and their actual input numbers in the continuation so the successor can read their Room facts without recreating work.',
             ],
           },
           {
@@ -4990,9 +4993,9 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'cd-c-manager', cat: 'cd-both', name: 'The Manager starts a successor', toc: 'A Manager-started successor', cmd: 'oc.sh launch "[ap:ROOT]" --resume',
-            in: 'A built-in path, not a workaround: whenever a program should continue and no Conductor of it is live.',
-            lives: 'The Manager reserves the next row, names the Briefs that row reads and chooses the model. The script sends the same start message: *Resuming from ‹root›*.',
+            id: 'cd-c-manager', cat: 'cd-both', name: 'The Manager starts a successor', toc: 'A Manager-started successor', cmd: 'oc.sh launch "[ap:ROOT]" --resume --model MODEL --variant LEVEL',
+            in: 'A built-in path for an open program that should continue when no current Conductor can do so.',
+            lives: 'The Manager supplies the program, explicit successor model and thinking level, and any Briefs for this resume. The launch owner checks Room facts and seats the successor through Core.',
             back: '**The Manager**, on your word or under what you already authorized.',
             brief: [
               {title: 'When it happens', lines: [
@@ -5001,33 +5004,33 @@ window.opcHelpContent = {
                 '- **A halted program\'s Conductor cannot continue,** and your answer needs someone to act on it.',
               ]},
               {title: 'What is not automatic', lines: [
-                'A self-resume copies the outgoing row\'s Briefs and model. A Manager launch copies nothing: the Manager lists the Briefs for the new row (the old one, a fresh one, both or none) and names the model. That is a choice each time, and it is where your newest words get in.',
+                'Both handoff and Manager resume require an explicit model and thinking level. The Manager lists the Briefs for this resume (the old one, a fresh one, both or none). The continuation record and Room, not a copied conversation, carry the ongoing work.',
               ]},
             ],
             run: [
               '# a full program',
-              'oc.sh launch "[ap:ROOT]" --resume --authority-file A --model anthropic/claude-opus-5-5 --variant xhigh --brief "[ap:BRIEF]"',
+              'oc.sh launch "[ap:ROOT]" --resume --model MODEL --variant LEVEL --brief "[ap:BRIEF]"',
               '# a quick program: the same command; the script sees that the root is quick and sends the quick start message',
-              'oc.sh launch "[ap:ROOT]" --resume --authority-file A --model anthropic/claude-opus-5-5 --variant xhigh',
-              '# either one may add [--queue-note-file Q] (or --queue-note for a short note) [--keep-hold]',
+              'oc.sh launch "[ap:ROOT]" --resume --model MODEL --variant LEVEL',
+              '# supply the actual provider/model and thinking level under the current resource authority',
             ],
             fields: [
-              ['The status page', 'The resume lifts a hold whose release is `resume`; `--keep-hold` keeps it through this resume. `--queue-note-file` (or `--queue-note`), `--queue-class`, `--queue-care-file` (or `--queue-care`) and `--queue-hold-file` (or `--queue-hold`) carry your words onto the program\'s entry; none is required.'],
+              ['The allocator queue', 'Queue notes, care, class and holds have their own `oc.sh allocator_queue` commands. They are not flags on a launch or resume. Read the recorded queue and choose any separate update from its actual authority.'],
               ['What the new one picks up', 'Whatever the last Conductor saved: its baton, or a quick program\'s `quick_state`. If the old one died before writing it, the new one rebuilds from the records (every worker start is a socket, every ruling a DECISION) and says so in its report.'],
               ['One at a time', 'The launch refuses while another Conductor of the program may still be running, on either backend.'],
-              ['Where it is written', 'MANAGING PROGRAMS FROM HERE [ap:8Z49BK], its status table and its section on Briefs; the Program Interface [ap:O2QNOF] §6 and §6b; ⚡ QUICK PROGRAM [ap:XUWU84], *Later, from any session*. Code: `run` in `scripts/oc_launch.py`.'],
+              ['Where it is written', 'MANAGING PROGRAMS FROM HERE [ap:8Z49BK], the Program Interface [ap:O2QNOF] and ⚡ QUICK PROGRAM [ap:XUWU84], *Later, from any session*. Code: `scripts/oc_launch.py`.'],
             ],
             fine: [
-              '- `--model` is required on every launch except a self-resume: the script has no default model.',
-              '- The model shown is the quick page\'s own example for the default Claude Conductor. CAST [ap:DDXU5A] holds the current choices.',
+              '- `--model` and `--variant` are required on every launch and handoff; neither is copied by default.',
+              '- MODEL and LEVEL are placeholders for the actual authorized provider/model and thinking level. CAST [ap:DDXU5A] holds the current choices.',
             ],
           },
           {group: 'A quick program', cat: 'cd-quick'},
           {
             id: 'cd-c-quick', cat: 'cd-quick', name: 'A quick program\'s successor', toc: 'Quick: state, then a successor',
             in: 'Its baton is small: one block on the root. A successor reads it and begins by asking where the program stands.',
-            lives: 'The outgoing Conductor writes [[quick_state|`quick_state`]], closes its row and stops. The successor gets *Resuming quick program at ‹root›; its job is ‹job›* and starts at step 1 of the quick page.',
-            back: '**The Conductor** saves its state; the successor is launched with `--resume`.',
+            lives: 'For a context handoff, the outgoing holder saves [[quick_state|`quick_state`]] and uses the same `oc.sh handoff` act as a full program. A Manager resume uses `oc.sh launch "[ap:ROOT]" --resume --model MODEL --variant LEVEL` when no current Conductor can continue. The successor reads the continuation and the quick page, with managed facts from Room.',
+            back: '**The Conductor** saves the continuation and hands off while still holding the seat; **the Manager** owns a later resume.',
             brief: [
               {title: 'What the block holds', lines: [
                 'Whether the program is running, done or halted; the note of the piece now in hand; every worker session it started, ids copied; the support it ran (a reading pass, its author forks); the newest Result; the one question for you, when halted; and a short record of what ran.',
@@ -5058,9 +5061,9 @@ window.opcHelpContent = {
               '- Not the Manager\'s fork: a [[fork]] is a copy of the Manager\'s conversation, for a job of yours. A Conductor fork is a copy of its Conductor\'s, for one return of its program.',
             ],
           },
-          {mark: 'Not settled', note: '**Who starts a quick Conductor\'s successor when its context is full.** The quick page says: save `quick_state`, close your row and stop; *"a successor is launched with `oc_launch --resume`"*. It does not say by whom. A Claude Conductor\'s own standing instructions, the same in both modes, tell it to seat its successor itself with the self-resume script. The launch script accepts either on a quick root and sends the same quick start message. Which is meant is yours to rule: this Help states the page\'s rule and does not choose.'},
+          {note: '**A quick program uses the same handoff act.** Its current Conductor saves the quick_state continuation and calls `oc.sh handoff` with the actual handled input, model and thinking level. The act reads the open lifecycle and recorded exclusions, not a separate quick/full handoff mode. A Manager resume remains a distinct route when no current Conductor can continue.'},
           {group: 'When the old one left nothing', cat: 'cd-limit'},
-          {note: '**A Conductor that died wrote no baton.** The next one finds no handoff block. It rebuilds where the program stands from the records themselves (every worker start is a socket, every ruling a DECISION, every Result is in its note), and says so in its report. Nothing that was written down is lost; what lived only in the dead conversation is. That is why a Conductor records before it acts: a worker is entered in its state before it is started.'},
+          {note: '**When the continuation is missing, say so.** The successor reads the durable work records and Room for the actual sessions, seat, messages and in-flight work. A missing baton is not proof that the old Conductor died, and an absent fact stays not known. Record before acting so a later successor can distinguish completed work from an unresolved obligation.'},
         ],
       },
       {
@@ -5097,7 +5100,7 @@ window.opcHelpContent = {
                 'As much as you speaking. The Conductor follows its instructions and takes the freedom it grants. Where it overrides a default of the Toolkit, the override wins. A change it makes to the program\'s settings is still recorded as a DECISION. No Brief can invent a consent you did not give.',
               ]},
               {title: 'Named per session, never inherited', lines: [
-                'Each Conductor reads the Briefs its own row lists. A Brief on an earlier row is history it may look at, not an instruction it owes. So when the Manager starts a successor, it decides again what that one reads. A self-resume carries the outgoing row\'s list forward.',
+                'Each Conductor follows the current contract and reading set named in its continuation and input. A Brief on an earlier row is history, not automatically a current instruction. A Manager resume lists its Briefs explicitly; a handoff points the successor to the saved continuation and may append an explicit note file.',
               ]},
             ],
             fields: [
@@ -5572,7 +5575,7 @@ window.opcHelpContent = {
           {
             id: 'cd-x-full', cat: 'cd-full', name: 'A full program\'s Conductor', toc: 'Full: the handoff',
             in: 'At its target it stops opening new work, records where it is, and hands the program to a successor.',
-            lives: 'It finishes recording the current step (going a little over for that is fine), starts no new worker, then follows the Handoff module: the baton, its report, the self-resume script.',
+            lives: 'It finishes recording the current step (going a little over for that is fine), starts no new worker, then follows the Handoff module: the baton, its report and `oc.sh handoff` with the actual handled input, model and thinking level.',
             back: '**The Conductor**, on its own reading. You can also say "hand off" at any time.',
             fields: [
               ['What it records', 'In its state record: the share used, the target it resolved, and where that target came from (the model\'s row, a stamp at launch, the program\'s settings, or you).'],
@@ -5641,7 +5644,7 @@ window.opcHelpContent = {
             '# 8 · the last piece lands:  Leg 3 · done.  An audit runs only if you allowed one',
             '# 9 · the Conductor writes its report and the program\'s card, closes its row and stops',
             '# and whenever a Conductor reaches its context target along the way:',
-            'baton  →  Conductor Report  →  oc_self_resume.sh "[ap:ROOT]"  →  Conductor -002:  Resuming from [ap:ROOT]',
+            'baton  →  Conductor Report  →  oc.sh handoff "[ap:ROOT]" --covers M-<n> --model MODEL --variant LEVEL  →  successor reads the continuation and Room',
           ]},
           {group: 'Who is who', sub: 'the spine is yours; the support is the Conductor\'s', cat: 'cd-full'},
           {table: {
@@ -5688,7 +5691,7 @@ window.opcHelpContent = {
             rows: [
               ['`oc.sh quick …`', 'Makes a quick program (its root, card and job) and starts its Conductor; on the fresh and fork routes, its first worker too. With a `--queue-*` flag, it also writes the program\'s status-page entry.', 'The Manager, usually through a fork'],
               ['`oc.sh launch "[ap:ROOT]" --seeded | --resume …`', 'Starts a Conductor on an existing root: reserves the row, creates the session, sends the start message, binds its id. A full program\'s launch writes its status-page entry; a resume lifts a `release: resume` hold unless `--keep-hold`.', 'The Manager'],
-              ['`oc_self_resume.sh "[ap:ROOT]"`', 'The same launch, by the outgoing Conductor, for its own successor.', 'The Conductor'],
+              ['`oc.sh handoff "[ap:ROOT]" --covers M-<n> --model MODEL --variant LEVEL`', 'The outgoing holder covers its actual input and transfers the program seat to the explicitly selected successor.', 'The Conductor'],
               ['`oc.sh registry activate | close | read "[ap:ROOT]" --number N`', 'A Conductor acknowledges its row, closes it at a stop, or reads one row.', 'The Conductor'],
               ['`oc_seat.sh quick | dispatch | fork | resume | wait | info`', 'Start a quick worker, a program worker or a pre-pass; fork a pre-pass; resume an idle worker; wait on a session; look at one.', 'The Conductor'],
               ['`oc.sh steer "[ap:ROOT]" --rules | --asks --file F`', 'A message into the Conductor\'s conversation.', 'The Manager'],
@@ -5725,10 +5728,10 @@ window.opcHelpContent = {
           }},
           {group: 'Code', cat: 'cd-code'},
           {list: [
-            ['`scripts/oc_launch.py`', '`run` (a launch, a resume, a self-resume); `compose_ignition`, `compose_quick_ignition` and `_ignition_stamp` (the start message).'],
+            ['`scripts/oc_launch.py`', 'Program birth, seeded launch and Manager resume with explicit model and thinking level.'],
             ['`scripts/oc_common.py`', '`quick_policy` (the one deciding field); `context_profiles`, `context_profile`, `profile_target` and `context_role` (the targets, read from the plugin\'s table).'],
             ['`scripts/oc_quick.py`', 'A quick program\'s birth: its root note (`root_note_text`), its job and its launch.'],
-            ['`scripts/oc_self_resume.sh`', 'The wrapper a Conductor runs to seat its successor.'],
+            ['`scripts/oc_handoff.py`', 'The outgoing holder\'s covering stop, successor start, atomic seating and first input, delivery watch and outgoing engine stop.'],
             ['`scripts/oc_seat.py`', '`dispatch_prompt` (a fresh seat, and a pre-pass), `fork_claude_prompt` (a fork of a pre-pass), `quick_prompt` (a quick worker), `follow_up_prompt`, `cmd_resume` and `cmd_resume_claude` (the resume, and its check of the room).'],
             ['`scripts/oc_steer.py`', '`compose` and `voice` (the labels); `run_manager` (a question to the Manager).'],
             ['`plugins/context-status.ts` · `scripts/claude_context_mcp.py`', 'The `context_status` tool on OpenCode and on Claude Code, and the one table of targets.'],
@@ -7481,9 +7484,8 @@ window.opcHelpContent = {
         {term: 'INIT', also: ['Conductor initialization'], text: 'The page a full program\'s Conductor reads first, at every start: [ap:QE4RXD]. It lists the required reads, works out what kind of start this is, and gives the steps of a resume.'},
         {term: 'Quick page', also: ['the quick page'], text: '⚡ QUICK PROGRAM [ap:XUWU84]: the one page that is a quick program\'s whole procedure, read by the Manager before it launches one and by its Conductor at every start, in place of INIT.'},
         {term: 'Profile', also: ['profile: quick', 'profile: minimal'], text: 'The first setting of a program\'s policy, which fixes its mode. `profile: quick` is a quick program. A promoted program is usually `profile: minimal`: the full procedure in its smallest shape, one worker and one report.'},
-        {term: 'Handoff', also: ['hand off', 'hands off', 'handing off', 'Handoff module'], text: 'A Conductor ending its conversation so that a successor can carry on: it saves the baton, publishes its report and, in a full program, seats its successor. Its procedure is the Handoff module [ap:Q7LJJB].'},
+        {term: 'Handoff', also: ['hand off', 'hands off', 'handing off', 'Handoff module'], text: 'The current program-seat holder saves the continuation and report, then uses `oc.sh handoff "[ap:ROOT]" --covers M-<n> --model MODEL --variant LEVEL` to transfer the open program. The input number, provider/model and thinking level are explicit; quick and full programs use the same act. Procedure: the Handoff module [ap:Q7LJJB].'},
         {term: 'Baton', also: ['the baton', 'handoff block'], text: 'What a stopping Conductor leaves for the next: in a full program, the `handoff:` block of its ConductorState (why it stopped, where, what is still running, any question you have not answered, what was said only in chat, the next step); in a quick program, its `quick_state`.'},
-        {term: 'Self-resume', also: ['self-resumes', 'oc_self_resume.sh'], text: 'A Conductor starting its own successor with one script, `oc_self_resume.sh`: the next number in the registry, its own model, and its row\'s Briefs and authority carried forward.'},
         {term: 'Successor', also: ['successors', 'predecessor'], text: 'The next Conductor conversation of the same program, under the next number in its registry. One Conductor runs a program at a time.'},
         {term: 'Context target', also: ['context targets', 'target', 'targets', 'land_by', 'landing target'], text: 'The share of its real window at which an agent takes on nothing new: a Conductor hands off at its `conductor` target, a Manager at `handoff`, a worker lands at `land_by`. Set per model in `CONTEXT_PROFILES` (`plugins/context-status.ts`) and mirrored on CAST. A target, not a wall.'},
         {term: '`context_status`', text: 'The tool every agent calls, with no arguments, to learn how full its conversation is and where its own target lies. It measures the agent\'s last completed model call, and knows the caller\'s model and role.'},

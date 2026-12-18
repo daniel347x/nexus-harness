@@ -156,3 +156,34 @@ def test_every_help_content_ask_command_parses_against_oc_ask_parser() -> None:
             assert parsed.wait is True, f"--wait did not parse true for {cmd!r}"
         if "--wait-on" in argv:
             assert parsed.wait_on == "M-42", f"--wait-on did not parse for {cmd!r}"
+
+
+def test_conductor_handoff_help_names_actual_input_and_explicit_model() -> None:
+    import oc_handoff
+
+    strings = _load_help_strings(entry_id="cd-c-self")
+    text = "\n".join(strings)
+    assert "oc_self_resume.sh" not in text
+    assert "--self-resume" not in text
+    assert "--covers M-<n>" in text
+    assert "actual handled input" in text
+    assert "--model MODEL --variant LEVEL" in text
+    assert "Room" in text
+    commands = [line for line in strings if line.startswith("oc.sh handoff ")]
+    assert commands
+    for command in commands:
+        argv = shlex.split(command.removeprefix("oc.sh handoff ").replace("LEVEL", "xhigh"))
+        args = oc_handoff.parser().parse_args(argv)
+        assert args.covers == "M-<n>"
+
+
+def test_manager_successor_help_has_current_required_launch_fields() -> None:
+    strings = _load_help_strings(entry_id="cd-c-manager")
+    text = "\n".join(strings)
+    assert "--authority-file" not in text
+    assert "--queue-note" not in text
+    assert "--keep-hold" not in text
+    commands = [line for line in strings if line.startswith('oc.sh launch "[ap:ROOT]" --resume')]
+    assert commands
+    for command in commands:
+        assert "--model MODEL --variant LEVEL" in command

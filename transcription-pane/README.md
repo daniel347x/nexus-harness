@@ -145,12 +145,12 @@ Glossary terms and `checked` too. The Conductors tab describes how a Conductor i
 handed off as built: a change to ⚡ QUICK PROGRAM [ap:XUWU84], INIT [ap:QE4RXD], the Handoff module [ap:Q7LJJB], the
 Program Interface [ap:O2QNOF] (the registry, Briefs), CONTEXT REGIME [ap:EZ6JGQ], SEATS §4c, the prompt-author guidance
 [ap:24DKOF] or BOOM-FED AUTHOR [ap:A1WY8J], or to the code behind them (`oc_launch.py`'s start messages, `oc_seat.py`'s
-dispatch, fork, quick and follow-up messages and its resume check, `oc_self_resume.sh`, `plugins/context-status.ts`),
+dispatch, fork, quick and follow-up messages, `oc_handoff.py` and `plugins/context-status.ts`),
 updates that tab, its Glossary terms and `checked` too; the test pins its start messages to the launcher's own words.
 The Archiving and backups tab describes the backups, the delete guard, the tripwire, History and the Workflowy archive
 as built and installed: a change to `oc_backup.py` or `config/backup.json`, `oc_tripwire.py`, the delete guard, `oc_history.py`
 or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `oc_archive_cut.py`, `oc_archive_sealed.py`,
-`oc_archive_schedule.py`, `oc_carry_forward.py`), a unit file in `scripts/systemd/`, or to 🛡️ THE SAFETY NET [ap:SDSOWU]
+`oc_carry_forward.py`), a unit file in `scripts/systemd/`, or to 🛡️ THE SAFETY NET [ap:SDSOWU]
 and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
 the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
