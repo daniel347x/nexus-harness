@@ -990,3 +990,44 @@ def test_archive_glossary_names_current_owners_without_retired_commands():
     for current in ("archive_daily --status", "work-day selection remains unresolved",
                     "explicit carry handles", "accepting owner"):
         assert current in text
+
+
+def test_archive_timer_summaries_use_combined_installation_and_fact_only_status():
+    text = "\n".join(_load_help_strings(entry_id="ab-timers"))
+    for obsolete in ("archive_schedule", "--sweep-apply", "oc-strands",
+                     "installs that pair alone", "next run reports the missed day"):
+        assert obsolete not in text
+    for current in ("job:oc-archive-daily", "history install-capture", "combined",
+                    "census", "systemd facts", "missed-slot diagnosis remains unresolved"):
+        assert current in text
+
+
+def test_archive_summary_distinguishes_explicit_acts_and_no_automatic_quick_seal():
+    text = "\n".join(_load_help_strings(entry_id="ab-how"))
+    for obsolete in ("archive_schedule", "A done quick program seals itself", "All of it runs by itself"):
+        assert obsolete not in text
+    for current in ("explicit cut", "attested daily", "does not seal open quick programs",
+                    "unresolved", "actual receipt"):
+        assert current in text
+    pages = "\n".join(_load_help_strings(entry_id="ab-pages"))
+    assert "No: a dry run without `--apply`, and it contests nothing" not in pages
+    assert "writes a receipt" in pages
+
+
+def test_program_survival_help_separates_authored_records_from_managed_bindings():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-survive"))
+    assert "its state, its [[Brief|Briefs]], every worker's prompt" not in text
+    for current in ("Room", "authored", "not a managed binding",
+                    "per-invocation Brief", "unresolved", "not a recovery receipt"):
+        assert current in text
+
+
+def test_release_and_pause_ui_help_do_not_claim_unverified_enforcement():
+    text = "\n".join(_load_help_strings(entry_id="ab-y-release"))
+    for obsolete in ("choose **📤 Release**", "Work ends it.", "its record is kept",
+                     "never archived with an old Manager Session", "It is off, and this build"):
+        assert obsolete not in text
+    for current in ("program_handle", "program", "by", "reason", "display-only",
+                    "programs.set_pause", "automatic cancellation", "unresolved",
+                    "not a verified release", "not an automatic age-based release"):
+        assert current in text
