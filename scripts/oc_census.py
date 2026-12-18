@@ -28,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 
 
 class SourceError(RuntimeError):
@@ -87,35 +86,28 @@ def _json(path):
 
 
 def _workflowy_daemon_dir(spec, *, pointers_path=None) -> Path:
-    """Resolve the declared [nexus] state_dir path whole from config/workflowy_pointers.toml; never glob."""
+    """Resolve the declared [nexus] state_dir path whole via workflowy_endpoint.state_dir; never glob."""
+    import workflowy_endpoint
+
     if pointers_path is not None:
         path = Path(pointers_path)
     else:
         raw_ptr = spec.get("pointers", "config/workflowy_pointers.toml")
         cand = Path(raw_ptr)
         path = cand if cand.is_absolute() else (HERE.parent / cand)
-    try:
-        with open(path, "rb") as stream:
-            data = tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError, ValueError) as error:
-        raise SourceError(f"pointers_unreadable: {path}: {error}") from None
-    if not isinstance(data, dict):
-        raise SourceError(f"pointers_unreadable: {path}: expected TOML table")
     section_name = spec.get("section", "nexus")
     key_name = spec.get("key", "state_dir")
-    section = data.get(section_name)
-    if not isinstance(section, dict) or key_name not in section:
-        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} missing [{section_name}].{key_name}")
-    raw_dir = section.get(key_name)
-    if not isinstance(raw_dir, str) or not raw_dir.strip():
-        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} [{section_name}].{key_name} must be a non-empty string")
-    text = raw_dir.strip()
-    if "*" in text or glob.has_magic(text):
-        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} [{section_name}].{key_name} must not contain glob wildcards: {text!r}")
-    resolved = Path(text)
-    if not resolved.is_absolute():
-        raise SourceError(f"workflowy_daemon_dir_unconfigured: {path} [{section_name}].{key_name} must be absolute: {text!r}")
-    return resolved
+    if section_name != "nexus" or key_name != "state_dir":
+        raise SourceError(
+            f"workflowy_daemon_dir_unconfigured: {path} unsupported pointer [{section_name}].{key_name} "
+            "(only [nexus].state_dir is owned by workflowy_endpoint.state_dir)"
+        )
+    try:
+        return workflowy_endpoint.state_dir(path)
+    except workflowy_endpoint.WorkflowyEndpointError as error:
+        if error.code == "workflowy_pointers_unreadable":
+            raise SourceError(f"pointers_unreadable: {error}") from None
+        raise SourceError(f"workflowy_daemon_dir_unconfigured: {error}") from None
 
 
 def _path(value, home):

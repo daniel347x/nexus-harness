@@ -18,7 +18,7 @@ flowchart TB
 
     subgraph AUTH["First-Class Read Authorities (Zero Side Caches)"]
         ROOM["Room (I-4, scripts/engine/room.py · 135 public methods)<br/>Room.program · Room.program_kind · Room.programs<br/>Room.seat · Room.reports · Room.open_sessions<br/>Room.sessions_born · Room.session · Room.session_by_prefix<br/>Room.fork_reports · Room.boom / boom_run / await_boom_runs"]
-        WFEP["scripts/workflowy_endpoint.py (U9-P1 / U9-P8)<br/>single declared Workflowy endpoint reader<br/>mcp_url · token · endpoint · broker_url<br/>reads ~/.config/opencode/opencode.json (fail-closed WorkflowyEndpointError)"]
+        WFEP["scripts/workflowy_endpoint.py (U9-P1 / U9-P8)<br/>single declared Workflowy endpoint &amp; pointer reader<br/>mcp_url · token · endpoint · broker_url · state_dir<br/>reads ~/.config/opencode/opencode.json &amp; config/workflowy_pointers.toml (fail-closed WorkflowyEndpointError)"]
         DEC["Pure Engine Decoders (read-only, zero state)<br/>scripts/opencode_records.py · scripts/claude_records.py (+ read_tail_records, B1 L1)<br/>scripts/agy_records.py -> transcription-pane/claude_glance.py"]
         HIST["archive.sqlite3 (read-only reduced History)<br/>history_programs / read_history for --find"]
     end
@@ -42,7 +42,7 @@ flowchart TB
 
 ## 2. Verified invariants (`2a578068a`)
 
-- **Single Workflowy endpoint (`scripts/workflowy_endpoint.py`):** sole source of `mcp_url`, `token`, `endpoint`, and `broker_url`; raises `WorkflowyEndpointError` fail-closed when unconfigured (`oc_view._mcp_url` fallback removed — 0 occurrences in `scripts/oc_view.py`).
+- **Single Workflowy endpoint & pointer reader (`scripts/workflowy_endpoint.py`):** sole source of `mcp_url`, `token`, `endpoint`, `broker_url`, and `state_dir`; raises `WorkflowyEndpointError` fail-closed when unconfigured (`oc_view._mcp_url` fallback removed — 0 occurrences in `scripts/oc_view.py`).
 - **Room-only state across all 3 engines:** `oc_view.py`, `oc_view_find.py`, and `oc_running_accounts.py` (`A6`) never read retired `meta_*` tables, `host.sqlite3`, or Workflowy `#prog-root` tag scrapes to resolve live programs or sessions.
 - **Byte-bounded Claude glance tail (`B1 L1`):** `scripts/claude_records.py:read_tail_records` serves `transcription-pane/claude_glance.py` without full-transcript scans.
 - **Kept `oc.sh view --wait` (`O3` & `9h` landed):** retained per Dan's ruling (`[ap:J0UN2I]`), awaiting `prog.boom` v3 terminal states over post-COMMIT `boom.wake` via `Room.await_boom_runs`.

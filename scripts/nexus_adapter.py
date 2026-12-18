@@ -91,11 +91,21 @@ def windows_to_wsl(value: str | Path) -> Path:
     return Path(os.path.normpath(str(path)))
 
 
-def runtime_path(*, candidates: Sequence[Path | str] | None = None) -> Path | None:
-    """The daemon runtime folder: the folder of the first existing token candidate; never read its contents."""
+# @beacon[
+#   id=nexus-adapter@runtime_path,
+#   slice_labels=opc-archive,opc-workflowy-size,
+#   kind=ast,
+#   comment=Resolves the NEXUS daemon runtime folder strictly from workflowy_endpoint.state_dir (config/workflowy_pointers.toml [nexus] state_dir), failing closed when undeclared; zero oc_view or token-file reads.,
+# ]
+def runtime_path(
+    *,
+    pointers_path: Path | str | None = None,
+    candidates: Sequence[Path | str] | None = None,
+) -> Path | None:
+    """The daemon runtime folder from workflowy_endpoint.state_dir (declared [nexus] state_dir); never reads tokens."""
     if candidates is None:
-        from oc_view import _token_candidates
-        candidates = _token_candidates()
+        import workflowy_endpoint
+        return workflowy_endpoint.state_dir(pointers_path)
     for candidate in candidates:
         try:
             if Path(candidate).exists():

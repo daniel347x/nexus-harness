@@ -159,3 +159,82 @@ def test_systemd_oc_wfsize_units_follow_hung_run_rule():
         assert bad not in svc
     assert "OnCalendar=" in tmr
     assert "WantedBy=timers.target" in tmr
+
+
+def test_default_runtime_resolution_uses_workflowy_endpoint_state_dir_without_token_reads(tmp_path, monkeypatch):
+    """Default oc_wfsize.measure() resolves daemon runtime via workflowy_endpoint.state_dir, never oc_view or tokens."""
+    import json
+    import nexus_adapter
+    import oc_archive
+    import workflowy_endpoint
+
+    runtime = tmp_path / "wf-daemon-runtime"
+    account = runtime / "cartographer_jobs" / ".coherence" / ("a" * 32)
+    account.mkdir(parents=True)
+    snap_path = runtime / "nodes_export_cache" / "20261217-190000-000000_pid1_nodes_export_snapshot.json"
+    snap_path.parent.mkdir(parents=True)
+    snap_path.write_text(
+        json.dumps(
+            {
+                "snapshot_schema_version": 1,
+                "epoch_number": 42,
+                "snapshot_timestamp": "2026-12-17T19:00:00Z",
+                "nodes_export": {"nodes": _nodes()},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (account / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "base_snapshot_path": str(snap_path),
+                "epoch_number": 42,
+                "updated_at": "2026-12-17T19:00:01Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    token_file = runtime / "broker_token"
+    token_file.write_text("must-never-be-read", encoding="utf-8")
+
+    pointers = tmp_path / "workflowy_pointers.toml"
+    pointers.write_text(f'[nexus]\nstate_dir = "{runtime}"\n', encoding="utf-8")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_POINTERS_PATH", pointers)
+
+    orig_read_text = Path.read_text
+    orig_read_bytes = Path.read_bytes
+
+    def guard_read_text(self, *args, **kwargs):
+        assert self != token_file, "runtime resolution must never read broker_token"
+        return orig_read_text(self, *args, **kwargs)
+
+    def guard_read_bytes(self, *args, **kwargs):
+        assert self != token_file, "runtime resolution must never read broker_token"
+        return orig_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guard_read_text)
+    monkeypatch.setattr(Path, "read_bytes", guard_read_bytes)
+
+    assert nexus_adapter.runtime_path() == runtime
+    assert oc_archive.runtime_path() == runtime
+
+    room = FakeRoom(
+        [
+            {"id": "[ap:PROGA1]", "kind": "full", "lifecycle": "open", "paused_until": None, "shows": "running"},
+            {"id": "[ap:PROGB2]", "kind": "quick", "lifecycle": "sealed", "paused_until": None, "shows": "sealed"},
+        ]
+    )
+    measured = size.measure(room=room)
+    assert measured["epoch_number"] == 42
+    assert measured["snapshot_path"] == str(snap_path)
+    assert measured["node_count"] == len(_nodes())
+    assert set(measured["programs"].keys()) == {"prog-a", "prog-b"}
+
+    # Undeclared [nexus] state_dir fails closed instead of falling back to any heuristic.
+    bad_pointers = tmp_path / "empty_pointers.toml"
+    bad_pointers.write_text("[standing_agents]\n", encoding="utf-8")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_POINTERS_PATH", bad_pointers)
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError) as exc:
+        size.measure(room=room)
+    assert exc.value.code == "workflowy_state_dir_not_declared"

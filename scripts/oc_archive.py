@@ -151,7 +151,7 @@ def local_path(value):
 
 
 def runtime_path():
-    """The daemon runtime folder; nexus_adapter owns the one candidate lookup."""
+    """The daemon runtime folder; nexus_adapter delegates to workflowy_endpoint.state_dir."""
     import nexus_adapter
     return nexus_adapter.runtime_path()
 
@@ -284,7 +284,7 @@ def _room_program_cores(room=None):
 #   id=oc-archive@measure_cache,
 #   slice_labels=opc-workflowy-size,opc-archive,
 #   kind=ast,
-#   comment=Read the coherence manifest's base snapshot and classify compact record bytes using locked Room.programs(include_sealed=True, live=False) matched by oc_archive_inventory.leading_ap (zero Workflowy tag scraping). Room errors degrade visibly to partial with unknown program/session/static totals while include_nodes=True still returns epoch-checked node_records for oc_map_refresh and oc_wfsize.,
+#   comment=Read the coherence manifest's base snapshot and classify compact record bytes using locked Room.programs(include_sealed=True, live=False) matched by oc_archive_inventory.leading_ap (zero Workflowy tag scraping). Room errors degrade visibly to partial with unknown program/session/static totals while include_nodes=True still returns epoch-checked node_records for oc_wfsize.,
 # ]
 def measure_cache(runtime, *, include_nodes=False, room=None):
     """Measure the manifest-named snapshot; include_nodes lends its parsed records to local text-size readers.
@@ -304,7 +304,7 @@ def measure_cache(runtime, *, include_nodes=False, room=None):
         largest={'programs': [], 'top_level': [], 'manager_sessions': []})
     try:
         if root is None:
-            raise SourceError('missing', 'Daemon runtime not found from token candidate existence')
+            raise SourceError('missing', 'Daemon runtime not provided')
         try:
             manifest, snap = read_manifest_snapshot(runtime, require_single_account=True)
         except NexusAdapterError as error:

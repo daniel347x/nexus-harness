@@ -2,14 +2,15 @@
 """Single declared Workflowy endpoint reader (Destination 2, Unit 9 U9-P1 / U9-P8).
 
 Reads OpenCode's declared ``mcp.servers.workflowy`` entry (URL taken whole; bearer token from the
-``{file:...}`` path in ``headers.Authorization``) and the Glimpse broker URL from
-``config/workflowy_pointers.toml`` ``[nexus] broker_url`` taken whole.
+``{file:...}`` path in ``headers.Authorization``) and the declared ``[nexus]`` pointers from
+``config/workflowy_pointers.toml`` (``broker_url`` and ``state_dir``) taken whole.
 
 Fails closed by named ``WorkflowyEndpointError`` code when absent or unreadable; performs zero
 environment-variable lookups, zero directory globs, and zero default host/port/path synthesis.
 """
 from __future__ import annotations
 
+import glob
 import json
 from pathlib import Path
 import re
@@ -152,6 +153,34 @@ def endpoint(config_path: str | Path | None = None) -> tuple[str, str]:
     return _extract_mcp_url(cfg_path, wf), _extract_token(cfg_path, wf)
 
 
+def _read_pointers_toml(pointers_path: str | Path | None, *, unreadable_code: str) -> tuple[Path, dict]:
+    """Read and parse config/workflowy_pointers.toml whole; fail closed with ``unreadable_code``."""
+    p = Path(pointers_path) if pointers_path is not None else DEFAULT_POINTERS_PATH
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise WorkflowyEndpointError(
+            unreadable_code,
+            f"Workflowy pointers config {p} is unreadable: {exc}",
+            path=p,
+        ) from exc
+    try:
+        data = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise WorkflowyEndpointError(
+            unreadable_code,
+            f"Workflowy pointers config {p} is invalid TOML: {exc}",
+            path=p,
+        ) from exc
+    if not isinstance(data, dict):
+        raise WorkflowyEndpointError(
+            unreadable_code,
+            f"Workflowy pointers config {p} must be a TOML table",
+            path=p,
+        )
+    return p, data
+
+
 # @beacon[
 #   id=workflowy_endpoint@broker_url,
 #   slice_labels=opc-addressing,
@@ -160,23 +189,7 @@ def endpoint(config_path: str | Path | None = None) -> tuple[str, str]:
 # ]
 def broker_url(pointers_path: str | Path | None = None) -> str:
     """Return [nexus] broker_url taken whole from config/workflowy_pointers.toml."""
-    p = Path(pointers_path) if pointers_path is not None else DEFAULT_POINTERS_PATH
-    try:
-        raw_text = p.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise WorkflowyEndpointError(
-            "workflowy_broker_not_declared",
-            f"Workflowy pointers config {p} is unreadable: {exc}",
-            path=p,
-        ) from exc
-    try:
-        data = tomllib.loads(raw_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise WorkflowyEndpointError(
-            "workflowy_broker_not_declared",
-            f"Workflowy pointers config {p} is invalid TOML: {exc}",
-            path=p,
-        ) from exc
+    p, data = _read_pointers_toml(pointers_path, unreadable_code="workflowy_broker_not_declared")
     nexus = data.get("nexus")
     if not isinstance(nexus, dict):
         raise WorkflowyEndpointError(
@@ -190,3 +203,43 @@ def broker_url(pointers_path: str | Path | None = None) -> str:
         label="[nexus] broker_url",
         path=p,
     )
+
+
+# @beacon[
+#   id=workflowy_endpoint@state_dir,
+#   slice_labels=opc-addressing,opc-workflowy-size,opc-archive,
+#   kind=ast,
+#   comment=the Windows Workflowy daemon runtime/state folder read whole from config/workflowy_pointers.toml [nexus] state_dir; rejects missing, globbed or relative paths with a named error, zero env or token-file lookup,
+# ]
+def state_dir(pointers_path: str | Path | None = None) -> Path:
+    """Return [nexus] state_dir taken whole as an absolute Path from config/workflowy_pointers.toml."""
+    p, data = _read_pointers_toml(pointers_path, unreadable_code="workflowy_pointers_unreadable")
+    nexus = data.get("nexus")
+    if not isinstance(nexus, dict) or "state_dir" not in nexus:
+        raise WorkflowyEndpointError(
+            "workflowy_state_dir_not_declared",
+            f"[nexus] state_dir is absent in {p}",
+            path=p,
+        )
+    raw_dir = nexus.get("state_dir")
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise WorkflowyEndpointError(
+            "workflowy_state_dir_not_declared",
+            f"[nexus] state_dir must be a non-empty string in {p}",
+            path=p,
+        )
+    text = raw_dir.strip()
+    if "*" in text or glob.has_magic(text):
+        raise WorkflowyEndpointError(
+            "workflowy_state_dir_not_declared",
+            f"[nexus] state_dir must not contain glob wildcards in {p}: {text!r}",
+            path=p,
+        )
+    resolved = Path(text)
+    if not resolved.is_absolute():
+        raise WorkflowyEndpointError(
+            "workflowy_state_dir_not_declared",
+            f"[nexus] state_dir must be an absolute path in {p}: {text!r}",
+            path=p,
+        )
+    return resolved

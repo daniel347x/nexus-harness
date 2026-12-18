@@ -121,3 +121,52 @@ def test_broker_url_reads_pointers_toml_whole_and_fails_closed(tmp_path):
     with pytest.raises(we.WorkflowyEndpointError) as exc:
         we.broker_url(missing)
     assert exc.value.code == "workflowy_broker_not_declared"
+
+
+def test_state_dir_reads_pointers_toml_whole_and_fails_closed(tmp_path, monkeypatch):
+    # Repo static config declares [nexus] state_dir as an absolute non-globbed Path.
+    repo_dir = we.state_dir()
+    assert isinstance(repo_dir, Path)
+    assert repo_dir.is_absolute() and "*" not in str(repo_dir)
+
+    wf_dir = tmp_path / "wf-runtime"
+    wf_dir.mkdir()
+    custom = tmp_path / "pointers.toml"
+    custom.write_text(f'[nexus]\nstate_dir = "{wf_dir}"\n', encoding="utf-8")
+    # Environment variables must never override or leak into workflowy_endpoint.state_dir.
+    monkeypatch.setenv("WORKFLOWY_MCP_TEST_RUNTIME_DIR", str(tmp_path / "wrong-env"))
+    monkeypatch.setenv("WORKFLOWY_BROKER_TOKEN_FILE", str(tmp_path / "wrong-tok" / "broker_token"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "wrong-localappdata"))
+    assert we.state_dir(custom) == wf_dir
+
+    # Missing or corrupt pointers TOML fails closed as workflowy_pointers_unreadable.
+    missing = tmp_path / "missing.toml"
+    with pytest.raises(we.WorkflowyEndpointError) as exc:
+        we.state_dir(missing)
+    assert exc.value.code == "workflowy_pointers_unreadable"
+    assert exc.value.path == str(missing)
+
+    corrupt = tmp_path / "corrupt.toml"
+    corrupt.write_text("not = [toml\n", encoding="utf-8")
+    with pytest.raises(we.WorkflowyEndpointError) as exc:
+        we.state_dir(corrupt)
+    assert exc.value.code == "workflowy_pointers_unreadable"
+    assert exc.value.path == str(corrupt)
+
+    # Missing [nexus], missing/empty/non-string/globbed/relative state_dir fail as workflowy_state_dir_not_declared.
+    for bad_toml in (
+        "[standing_agents]\n",
+        '[nexus]\nbroker_url = "http://127.0.0.1:8765/_nexus/refresh-activity"\n',
+        '[nexus]\nstate_dir = ""\n',
+        '[nexus]\nstate_dir = "   "\n',
+        "[nexus]\nstate_dir = 42\n",
+        '[nexus]\nstate_dir = "relative/workflowy-mcp"\n',
+        '[nexus]\nstate_dir = "/mnt/c/Users/*/AppData/Local/workflowy-mcp"\n',
+        '[nexus]\nstate_dir = "/mnt/c/Users/userx/AppData/Local/workflowy-[m]cp"\n',
+    ):
+        bad = tmp_path / "bad_pointers.toml"
+        bad.write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(we.WorkflowyEndpointError) as exc:
+            we.state_dir(bad)
+        assert exc.value.code == "workflowy_state_dir_not_declared"
+        assert exc.value.path == str(bad)
