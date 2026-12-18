@@ -1,22 +1,30 @@
 """Unit 9 9a-2 tests for oc_optimizer.py on optimizer_passes and Room (F4 §3.14.5)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import oc_optimizer as O
+import oc_room
 from engine import identity
+from engine.alloc import Allocator
 from engine.alloc.schema import ensure as ensure_alloc
+from engine.desk.schema import ensure as ensure_desk
 from engine.login.schema import ensure as ensure_login
+from engine.neon_gate import require_open as real_require_open, set_gate as set_neon_gate
 from engine.neon_gate.schema import ensure as ensure_neon_gate
 from engine.operations.schema import ensure as ensure_operations
 from engine.optimizer.schema import ensure as ensure_optimizer
+from engine.prog import cards as prog_cards
 from engine.purge.schema import ensure as ensure_purge
+from engine.refusals.schema import ensure as ensure_refusals
 from engine.room import Room
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
@@ -66,23 +74,36 @@ def _seed_session(tx: Any, sid: str, **cols: Any) -> None:
     )
 
 
-def _seed_ladders(tx: Any) -> None:
-    tx.execute(
-        """INSERT INTO alloc_ladders
-           (ladder_id, scope_kind, scope_key, ladder_name, roles_json, enabled, pinned, version, updated_at, updated_by)
-           VALUES
-           ('global:*:wallclock_optimizers', 'global', '*', 'wallclock_optimizers', '["wallclock_optimizers"]', 1, 0, 1, 100.0, 'test'),
-           ('global:*:side_channel_veto', 'global', '*', 'side_channel_veto', '["side_channel_veto"]', 1, 0, 1, 100.0, 'test')"""
+def _commission_ladders_via_allocator(st: Store, *, mgr_env: dict[str, str]) -> None:
+    alloc = Allocator(st)
+    alloc.create_ladder(
+        ladder_id="global:*:wallclock_optimizers",
+        scope_kind="global",
+        scope_key="*",
+        ladder_name="wallclock_optimizers",
+        roles_json=[],
+        enabled=1,
+        rungs=[
+            {"tier": "preferred", "ordinal": 0, "agent": "sol61-xhigh"},
+            {"tier": "preferred", "ordinal": 1, "agent": "opus55-xhigh"},
+            {"tier": "acceptable", "ordinal": 0, "agent": "sol61-max"},
+            {"tier": "acceptable", "ordinal": 1, "agent": "opus55-max"},
+            {"tier": "last_resort", "ordinal": 0, "agent": "neon-xhigh"},
+        ],
+        env=mgr_env,
     )
-    tx.execute(
-        """INSERT INTO alloc_ladder_rungs
-           (ladder_id, tier, ordinal, agent, model, effort, account, route_pool, banned)
-           VALUES
-           ('global:*:wallclock_optimizers', 'preferred', 0, 'quick-sol61-xhigh', 'openai/gpt-6.1', 'xhigh', '', 'chatgpt', 0),
-           ('global:*:wallclock_optimizers', 'preferred', 1, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0),
-           ('global:*:wallclock_optimizers', 'last_resort', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
-           ('global:*:side_channel_veto', 'preferred', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
-           ('global:*:side_channel_veto', 'acceptable', 0, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0)"""
+    alloc.create_ladder(
+        ladder_id="global:*:side_channel_veto",
+        scope_kind="global",
+        scope_key="*",
+        ladder_name="side_channel_veto",
+        roles_json=[],
+        enabled=1,
+        rungs=[
+            {"tier": "preferred", "ordinal": 0, "agent": "neon-xhigh"},
+            {"tier": "acceptable", "ordinal": 0, "agent": "opus55-xhigh"},
+        ],
+        env=mgr_env,
     )
 
 
@@ -92,13 +113,13 @@ def store(tmp_path: Path):
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)
+        ensure_desk(st)
+        prog_cards.ensure(st)
         ensure_purge(st)
         ensure_supervision(st)
         ensure_operations(st)
         ensure_login(st)
         ensure_neon_gate(st)
-        with st.write("alloc") as tx:
-            _seed_ladders(tx)
         with st.write("state") as tx:
             tx.execute(
                 """INSERT INTO programs (id, kind, title, lifecycle, notes_ap, skyview, brief, project_map, excluded_families)
@@ -115,6 +136,7 @@ def store(tmp_path: Path):
             _seed_session(tx, "ses_veto1111111111", row=O.VETO_ROW)
             _seed_session(tx, "ses_retired1111111", role="conductor", seat=f"program:{P}", holds_seat=0, row=None)
             _seed_session(tx, "ses_foreign1111111", program=OTHER, row=O.ROW)
+        _commission_ladders_via_allocator(st, mgr_env={"OPENCODE_SESSION_ID": "ses_mgr11111111111"})
         yield st
 
 
@@ -130,8 +152,8 @@ def start_seams(tmp_path: Path, monkeypatch):
         seen.update(parent=parent, name=name, content=content, tags=tags)
         return SOCK_AP
 
-    def fake_start_seat(agent, socket, program, *, row=O.ROW):
-        seen.update(agent=agent, socket=socket, program=program, row=row)
+    def fake_start_seat(agent, socket, program, *, row=O.ROW, ladder=None):
+        seen.update(agent=agent, socket=socket, program=program, row=row, ladder=ladder)
         return "ses_newpass1111111", "ok", 0
 
     monkeypatch.setattr(O, "digest", fake_digest)
@@ -586,9 +608,9 @@ def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, capsys
 def test_once_over_starts_in_process_via_attested_cmd_quick(
     store: Store, tmp_path: Path, monkeypatch, capsys
 ):
-    """Branch 3 start: captures socket beneath role:primary's socket and launches in-process via attested cmd_quick."""
+    """Branch 3 start: captures socket beneath role:primary's socket and launches in-process via real attested cmd_quick."""
     import oc_client
-    import oc_seat_posture
+    import oc_seat
 
     _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
 
@@ -598,31 +620,9 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
         captured.update(parent=parent, title=title, content=content, tags=tags)
         return SOCK_AP
 
-    # Exercise the real in-process oc_seat.cmd_quick(..., attested_job_start=True) path.
-    monkeypatch.setattr(
-        oc_seat_posture,
-        "choose_seat",
-        lambda role, program, agent, model, variant, neon_allowed, *args, **kw: oc_seat_posture.SeatChoice(
-            agent=agent or "quick-sol61-xhigh",
-            model=model or "openai/gpt-6.1",
-            variant=variant or "xhigh",
-            pool="chatgpt",
-            pool_read=None,
-            passed_over=(),
-            ladder=kw.get("ladder"),
-            rung="preferred:0" if kw.get("ladder") else None,
-        ),
-    )
-    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_newonceover111"})
-    catalog = {
-        "models": {
-            "openai/gpt-6.1": {"family": "chatgpt"},
-            "anthropic/claude-opus-5-5": {"family": "claude"},
-            "antigravity/gemini-4-neon": {"family": "neon"},
-        },
-        "ladders": {},
-        "rules": {},
-    }
+    # Exercise the real in-process oc_seat.cmd_quick(..., attested_job_start=True) path with real choose_seat.
+    monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_newonceover111"}))
+    catalog = oc_seat.load_provider_catalog()
 
     rc = O.cmd_once_over(
         store=store,
@@ -638,12 +638,16 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
     assert "oc.sh card --done --covers M-‹n› --close" in captured["content"]
     assert "once-over started" in capsys.readouterr().out
 
+    assert captured["title"].endswith(" · quick-sol61-xhigh")
     room = Room.over(store)
     created = room.session("ses_newonceover111", live=False)["data"]
     assert created["started_by_job"] == O.ONCE_OVER_JOB
     assert created["parent"] is None
     assert created["close_on_done"] == 1
     assert created["socket"] == SOCK_AP
+    assert created["engine"] == "opencode"
+    assert created["requested_ladder"] == "global:*:wallclock_optimizers"
+    assert created["requested_rung"] == "preferred:0"
     m1s = room.messages(to="ses_newonceover111", state="waiting")["items"]
     assert len(m1s) == 1
     assert m1s[0]["sender"] == O.ONCE_OVER_JOB
@@ -805,3 +809,459 @@ def test_production_birth_opencode_and_neon_optimizer_rows_satisfy_status_resume
 
     recorded = room.optimizer_passes(p_prod)["items"]
     assert [r["session"] for r in recorded] == [ne_clock, oc_clock]
+
+
+# ------------------------------------------------------------------------------ Stage 2 real-owner ladder repair (T1-T5, T7)
+
+
+def _open_real_veto_env(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    seed_veto_ladder: bool = True,
+    neon_gate_state: str | None = "open",
+    extra_programs: tuple[tuple[str, str, str], ...] = (),
+):
+    """Build a fresh private Store/Room/Allocator/neon_gate + real oc_seat.cmd_quick harness (only transport leaves stubbed)."""
+    import oc_backend
+    import oc_client
+    import oc_receipt
+    import oc_seat
+    from engine import state as state_pkg
+    from engine.state import StateRefused, sessions as state_sessions
+
+    db_path = tmp_path / "veto-real.sqlite3"
+    mgr_sid = "ses_mgr_real_00001"
+    lead_sid = "ses_lead_real_0001"
+    mgr_env = {"OPENCODE_SESSION_ID": mgr_sid}
+    lead_env = {"OPENCODE_SESSION_ID": lead_sid}
+    run_dir = tmp_path / "runs"
+    cwd = tmp_path / "cwd"
+    run_dir.mkdir(exist_ok=True)
+    cwd.mkdir(exist_ok=True)
+
+    st = Store.open(db_path, create=True)
+    ensure_state(st)
+    ensure_optimizer(st)
+    ensure_alloc(st)
+    ensure_desk(st)
+    prog_cards.ensure(st)
+    ensure_purge(st)
+    ensure_refusals(st)
+    ensure_supervision(st)
+    ensure_operations(st)
+    ensure_login(st)
+    ensure_neon_gate(st)
+
+    cfg_path = tmp_path / "oc_config.json"
+    cfg_path.write_text(
+        json.dumps({"claude_max_seats": 10, "claude_quota_seven_day": 0.90}),
+        encoding="utf-8",
+    )
+    claude_cfg_dir = tmp_path / "claude-cfg"
+    claude_cfg_dir.mkdir(exist_ok=True)
+    claude_preflight = {
+        "label": "test-claude",
+        "login": "test@example.com",
+        "login_dir": str(claude_cfg_dir),
+        "login_scope": "acct-test/org-test",
+        "observed_scope": "acct-test/org-test",
+        "profile_ok": True,
+        "usage": {
+            "five_hour": {"utilization": 10.0, "resets_at": "2027-01-16T00:00:00Z"},
+            "seven_day": {"utilization": 20.0, "resets_at": "2027-01-22T00:00:00Z"},
+        },
+        "config_path": str(cfg_path),
+    }
+
+    with st.write("state") as tx:
+        tx.execute(
+            """INSERT INTO programs (id, kind, title, lifecycle, notes_ap, skyview, brief, project_map, excluded_families)
+               VALUES (?, 'full', '[ap:OPT001] PROGRAM · Alpha', 'open', ?, '[ap:SKY001]', '[ap:BRF001]', '[ap:MAP001]', '[]')""",
+            (P, NOTES_AP),
+        )
+        _seed_session(tx, lead_sid, program=P, role="conductor", seat=f"program:{P}", holds_seat=1)
+        _seed_session(tx, mgr_sid, program=None, role="manager", seat="role:primary", holds_seat=1, socket="[ap:MGRDK1]")
+        for prog_id, excl_json, p_lead_sid in extra_programs:
+            tx.execute(
+                """INSERT INTO programs (id, kind, title, lifecycle, notes_ap, skyview, brief, project_map, excluded_families)
+                   VALUES (?, 'full', 'Extra', 'open', '[ap:NOTEEX]', '[ap:SKYEX1]', '[ap:BRFEX1]', '[ap:MAPEX1]', ?)""",
+                (prog_id, excl_json),
+            )
+            _seed_session(tx, p_lead_sid, program=prog_id, role="conductor", seat=f"program:{prog_id}", holds_seat=1)
+
+    if seed_veto_ladder:
+        rc_seed = oc_room.main(
+            [
+                "allocator", "ladders", "set", "side_channel_veto",
+                "--scope", "global",
+                "--preferred", "neon-xhigh",
+                "--acceptable", "opus55-xhigh",
+                "--db", str(db_path), "--json",
+            ],
+            env=mgr_env,
+        )
+        assert rc_seed == 0
+
+    if neon_gate_state is not None:
+        set_neon_gate(st, state=neon_gate_state, expected_version=0, caller=mgr_sid, env=mgr_env, now=NOW - 10.0)
+
+    room = Room.over(st)
+    catalog = oc_seat.load_provider_catalog()
+    host_events: list[tuple[str, str, str]] = []
+
+    class _RealLaunchHost:
+        def __init__(self) -> None:
+            self.n = 0
+            self.agents: dict[str, str | None] = {}
+
+        def call(self, method: str, **params: Any) -> dict[str, Any]:
+            self.n += 1
+            is_neon = method == "antigravity"
+            assert (is_neon and params.get("operation") == "launch") or method == "launch"
+            engine = "antigravity" if is_neon else "claude"
+            sid = f"{'agy' if is_neon else 'cc'}-22222222-2222-4222-8222-2222222222{self.n:02d}"
+            self.agents[sid] = (params.get("start_args") or {}).get("agent")
+            core_row = {
+                "id": sid,
+                "engine": engine,
+                "program": params.get("program"),
+                "program_kind": params.get("program_kind") or "program",
+                "socket": params.get("socket_handle"),
+                "parent": params.get("parent"),
+                "role": params.get("role") or "worker",
+                "requested_model": params.get("model"),
+                "requested_ladder": params.get("requested_ladder"),
+                "requested_rung": params.get("requested_rung"),
+                "generation": 1,
+                "boot_id": "boot-real",
+                "binding_sha256": hashlib.sha256(f"bind-{sid}".encode()).hexdigest(),
+                "run_dir": str(run_dir),
+                "cwd": str(params.get("cwd") or cwd),
+                "effort": params.get("effort") or "xhigh",
+                "close_on_done": params.get("close_on_done", 1),
+            }
+            try:
+                with st.write(state_pkg.start_write_modules()) as tx:
+                    if is_neon:
+                        real_require_open(st, tx=tx)
+                    state_sessions.start(
+                        tx,
+                        core_row=core_row,
+                        caller_check=params.get("caller_check"),
+                        preflight=None if is_neon else claude_preflight,
+                        start_args=params.get("start_args"),
+                        catalog=catalog,
+                        now=NOW + self.n,
+                    )
+            except StateRefused as exc:
+                host_events.append((engine, "refused", exc.code))
+                raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+            host_events.append((engine, "started", sid))
+            return {"session": sid}
+
+    birth_host = _RealLaunchHost()
+    oc_n = [0]
+
+    def _fake_oc_create(**_kw):
+        oc_n[0] += 1
+        return (200, {"id": f"ses_real_oc_{oc_n[0]:06d}"})
+
+    monkeypatch.setattr(oc_client, "oc_create_session", _fake_oc_create)
+
+    socket_writes: list[dict[str, Any]] = []
+    on_write_hook: list[Any] = [None]
+
+    def _fake_write_socket(parent, title, content, tags=("prog-recon",)):
+        ap = SOCK_AP if not socket_writes else f"[ap:SOCK{len(socket_writes) + 1:02d}]"
+        socket_writes.append({"parent": parent, "title": title, "content": content, "tags": tags, "ap": ap})
+        if on_write_hook[0] is not None:
+            on_write_hook[0]()
+        return ap
+
+    monkeypatch.setattr(O, "write_socket", _fake_write_socket)
+
+    subproc_cmds: list[list[str]] = []
+    launched_receipts: list[dict[str, Any]] = []
+    active_env_ref: list[dict[str, str]] = [lead_env]
+
+    def _real_cmd_quick_run(cmd, **_kw):
+        subproc_cmds.append(list(cmd))
+        r_idx = cmd.index("--receipt-file")
+        receipt_file = cmd[r_idx + 1]
+        argv = list(cmd[2:r_idx])
+        parsed = oc_seat.build_parser().parse_args(argv)
+        rec: dict[str, Any] = {}
+        try:
+            rc = oc_seat.cmd_quick(
+                parsed,
+                store=st,
+                room=room,
+                host=birth_host,
+                config_path=cfg_path,
+                catalog=catalog,
+                env=active_env_ref[0],
+                receipt=rec,
+            )
+        except oc_backend.SeatError as exc:
+            return SimpleNamespace(returncode=int(exc.exit_code or 1), stdout="", stderr=str(exc))
+        if rc == 0:
+            launched_receipts.append(dict(rec))
+            oc_receipt.write_receipt_file(receipt_file, oc_receipt.build_receipt("ok", **rec))
+        return SimpleNamespace(returncode=rc, stdout=f"{rec.get('session', '')} M-1\n", stderr="")
+
+    monkeypatch.setattr(O.subprocess, "run", _real_cmd_quick_run)
+    return {
+        "store": st,
+        "room": room,
+        "db_path": db_path,
+        "mgr_sid": mgr_sid,
+        "mgr_env": mgr_env,
+        "lead_env": lead_env,
+        "active_env_ref": active_env_ref,
+        "socket_writes": socket_writes,
+        "on_write_hook": on_write_hook,
+        "subproc_cmds": subproc_cmds,
+        "launched_receipts": launched_receipts,
+        "host_events": host_events,
+        "host_agents": birth_host.agents,
+    }
+
+
+def test_veto_start_commissioned_via_room_cli_bare_rungs_and_ladder_flag(tmp_path: Path, monkeypatch, capsys):
+    """T1: Room-CLI commissioned bare global:*:side_channel_veto -> cmd_start emits --ladder (no --agent) -> cmd_quick stamps requested_ladder & requested_rung."""
+    ctx = _open_real_veto_env(tmp_path, monkeypatch, seed_veto_ladder=True, neon_gate_state="open")
+    try:
+        capsys.readouterr()
+        rc = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 2", store=ctx["store"], env=ctx["lead_env"], now=NOW)
+        assert rc == 0
+        assert len(ctx["subproc_cmds"]) == 1
+        cmd = ctx["subproc_cmds"][0]
+        assert "--ladder" in cmd and cmd[cmd.index("--ladder") + 1] == "side_channel_veto"
+        assert "--agent" not in cmd
+        assert cmd[cmd.index("--row") + 1] == O.VETO_ROW
+
+        rec = ctx["launched_receipts"][0]
+        sid = rec["session"]
+        sess = ctx["room"].session(sid, live=False)["data"]
+        assert rec["agent"] == "quick-neon-xhigh"
+        assert ctx["host_agents"][sid] == "quick-neon-xhigh"
+        assert sess["requested_ladder"] == "global:*:side_channel_veto"
+        assert sess["requested_rung"] == "preferred:0"
+        assert sess["row"] == O.VETO_ROW
+        assert sess["engine"] == "antigravity"
+
+        # Explicit on-ladder --agent opus55-xhigh normalizes to quick-opus55-xhigh and keeps --ladder provenance.
+        rc_explicit = O.cmd_start(
+            P, mode="veto", agent="opus55-xhigh", note="draft [ap:SPEC01] rev 2",
+            store=ctx["store"], env=ctx["lead_env"], now=NOW + 1,
+        )
+        assert rc_explicit == 0
+        assert len(ctx["subproc_cmds"]) == 2
+        cmd2 = ctx["subproc_cmds"][1]
+        assert "--ladder" in cmd2 and cmd2[cmd2.index("--ladder") + 1] == "side_channel_veto"
+        assert "--agent" in cmd2 and cmd2[cmd2.index("--agent") + 1] == "quick-opus55-xhigh"
+        rec2 = ctx["launched_receipts"][1]
+        sid2 = rec2["session"]
+        sess2 = ctx["room"].session(sid2, live=False)["data"]
+        assert rec2["agent"] == "quick-opus55-xhigh"
+        assert ctx["host_agents"][sid2] == "quick-opus55-xhigh"
+        assert sess2["requested_ladder"] == "global:*:side_channel_veto"
+        assert sess2["requested_rung"] == "acceptable:0"
+        assert sess2["engine"] == "claude"
+    finally:
+        ctx["store"].close()
+
+
+def test_veto_start_steps_down_to_quick_opus55_when_neon_gate_closed(tmp_path: Path, monkeypatch, capsys):
+    """T2: closed neon_gate steps veto dry-run, socket title, and real cmd_quick down to quick-opus55-xhigh (acceptable:0)."""
+    ctx = _open_real_veto_env(tmp_path, monkeypatch, seed_veto_ladder=True, neon_gate_state="closed")
+    try:
+        capsys.readouterr()
+        rc_dry = O.cmd_start(
+            P, mode="veto", note="draft [ap:SPEC01] rev 2", dry_run=True, store=ctx["store"], env=ctx["lead_env"], now=NOW
+        )
+        dry_out = capsys.readouterr().out
+        assert rc_dry == 0
+        assert ctx["socket_writes"] == []
+        assert "quick-opus55-xhigh" in dry_out
+        assert "neon_gate_closed" in dry_out
+        assert "--ladder side_channel_veto" in dry_out
+        assert "--agent " not in dry_out
+
+        rc_live = O.cmd_start(
+            P, mode="veto", note="draft [ap:SPEC01] rev 2", dry_run=False, store=ctx["store"], env=ctx["lead_env"], now=NOW
+        )
+        assert rc_live == 0
+        assert len(ctx["socket_writes"]) == 1
+        assert ctx["socket_writes"][0]["title"].endswith(" · quick-opus55-xhigh")
+        rec = ctx["launched_receipts"][0]
+        sid = rec["session"]
+        sess = ctx["room"].session(sid, live=False)["data"]
+        assert rec["agent"] == "quick-opus55-xhigh"
+        assert ctx["host_agents"][sid] == "quick-opus55-xhigh"
+        assert sess["engine"] == "claude"
+        assert sess["requested_ladder"] == "global:*:side_channel_veto"
+        assert sess["requested_rung"] == "acceptable:0"
+        assert sess["row"] == O.VETO_ROW
+    finally:
+        ctx["store"].close()
+
+
+def test_veto_start_exits_3_with_zero_socket_when_neon_gate_closed_and_claude_closed(tmp_path: Path, monkeypatch, capsys):
+    """T3: closed neon_gate + closed or excluded claude exits 3 before write_socket or launch, with zero orphaned socket."""
+    p_excl = "[ap:OPTEXC]"
+    lead_excl = "ses_lead_excl_0001"
+    ctx = _open_real_veto_env(
+        tmp_path,
+        monkeypatch,
+        seed_veto_ladder=True,
+        neon_gate_state="closed",
+        extra_programs=((p_excl, '["claude"]', lead_excl),),
+    )
+    try:
+        # Case A: alloc_program_policy.closed_families = ["claude"] written through real Allocator.
+        Allocator(ctx["store"]).commit_directive_and_notify(
+            program=P,
+            expected_version=0,
+            verb="run",
+            closed_families=["claude"],
+            message_body="close claude",
+            env=ctx["mgr_env"],
+        )
+        capsys.readouterr()
+        rc_a = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 2", store=ctx["store"], env=ctx["lead_env"], now=NOW)
+        out_a = capsys.readouterr().out
+        assert rc_a == 3
+        assert ctx["socket_writes"] == []
+        assert ctx["subproc_cmds"] == []
+        assert "ladder_exhausted" in out_a
+        assert "neon_gate_closed" in out_a
+        assert "pool_closed" in out_a
+
+        # Case B: program excluded_families = ["claude"] + closed neon_gate.
+        rc_b = O.cmd_start(
+            p_excl, mode="veto", note="draft [ap:SPEC01] rev 2",
+            store=ctx["store"], env={"OPENCODE_SESSION_ID": lead_excl}, now=NOW,
+        )
+        out_b = capsys.readouterr().out
+        assert rc_b == 3
+        assert ctx["socket_writes"] == []
+        assert ctx["subproc_cmds"] == []
+        assert "ladder_exhausted" in out_b
+        assert "neon_gate_closed" in out_b
+        assert "excluded_family" in out_b
+    finally:
+        ctx["store"].close()
+
+
+def test_veto_start_toctou_gate_close_still_walks_in_cmd_quick(tmp_path: Path, monkeypatch, capsys):
+    """T4: neon_gate open at pre-check, closed during write_socket -> forwarded --ladder lets cmd_quick walk F3 X1 to quick-opus55-xhigh."""
+    ctx = _open_real_veto_env(tmp_path, monkeypatch, seed_veto_ladder=True, neon_gate_state="open")
+    try:
+        def _close_gate_during_capture():
+            set_neon_gate(
+                ctx["store"],
+                state="closed",
+                expected_version=1,
+                caller=ctx["mgr_sid"],
+                env=ctx["mgr_env"],
+                now=NOW + 1.0,
+            )
+
+        ctx["on_write_hook"][0] = _close_gate_during_capture
+        capsys.readouterr()
+        rc = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 2", store=ctx["store"], env=ctx["lead_env"], now=NOW)
+        assert rc == 0
+        # Real F3 X1 inside host refused Neon, and _walk_choose_seat_and_start walked to quick-opus55-xhigh.
+        assert ("antigravity", "refused", "neon_gate_closed") in ctx["host_events"]
+        rec = ctx["launched_receipts"][0]
+        sid = rec["session"]
+        assert ("claude", "started", sid) in ctx["host_events"]
+        sess = ctx["room"].session(sid, live=False)["data"]
+        assert rec["agent"] == "quick-opus55-xhigh"
+        assert ctx["host_agents"][sid] == "quick-opus55-xhigh"
+        assert sess["engine"] == "claude"
+        assert sess["requested_ladder"] == "global:*:side_channel_veto"
+        assert sess["requested_rung"] == "acceptable:0"
+    finally:
+        ctx["store"].close()
+
+
+def test_veto_start_refuses_unmapped_role_when_ladder_absent_and_respects_exclusions_on_explicit_agent(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """T5: absent side_channel_veto refuses unmapped_role (exit 3), respects closed_families on explicit --agent, and permits off-ladder explicit --agent without --ladder."""
+    ctx = _open_real_veto_env(tmp_path, monkeypatch, seed_veto_ladder=False, neon_gate_state="open")
+    try:
+        # (a) Absent side_channel_veto + default veto -> exit 3 unmapped_role, zero socket.
+        capsys.readouterr()
+        rc_a = O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 2", store=ctx["store"], env=ctx["lead_env"], now=NOW)
+        out_a = capsys.readouterr().out
+        assert rc_a == 3
+        assert "unmapped_role" in out_a
+        assert ctx["socket_writes"] == []
+        assert ctx["subproc_cmds"] == []
+
+        # (b) Explicit --agent quick-opus55-xhigh with closed_families=["claude"] -> exit 3 pool_closed, zero socket.
+        Allocator(ctx["store"]).commit_directive_and_notify(
+            program=P,
+            expected_version=0,
+            verb="run",
+            closed_families=["claude"],
+            message_body="close claude",
+            env=ctx["mgr_env"],
+        )
+        capsys.readouterr()
+        rc_b = O.cmd_start(
+            P, mode="veto", agent="quick-opus55-xhigh", note="draft [ap:SPEC01] rev 2",
+            store=ctx["store"], env=ctx["lead_env"], now=NOW,
+        )
+        out_b = capsys.readouterr().out
+        assert rc_b == 3
+        assert "pool_closed" in out_b
+        assert ctx["socket_writes"] == []
+        assert ctx["subproc_cmds"] == []
+
+        # (c) Explicit off-ladder --agent quick-sol61-xhigh with chatgpt open -> exit 0, --agent without --ladder, requested_ladder NULL.
+        rc_c = O.cmd_start(
+            P, mode="veto", agent="quick-sol61-xhigh", note="draft [ap:SPEC01] rev 2",
+            store=ctx["store"], env=ctx["lead_env"], now=NOW,
+        )
+        assert rc_c == 0
+        assert len(ctx["subproc_cmds"]) == 1
+        cmd = ctx["subproc_cmds"][0]
+        assert "--ladder" not in cmd
+        assert "--agent" in cmd and cmd[cmd.index("--agent") + 1] == "quick-sol61-xhigh"
+        rec = ctx["launched_receipts"][0]
+        sid = rec["session"]
+        sess = ctx["room"].session(sid, live=False)["data"]
+        assert rec["agent"] == "quick-sol61-xhigh"
+        assert sess["engine"] == "opencode"
+        assert sess["requested_ladder"] is None
+        assert sess["requested_rung"] is None
+    finally:
+        ctx["store"].close()
+
+
+def test_veto_warm_resume_preserved_after_ladder_start(tmp_path: Path, monkeypatch, capsys):
+    """T7: warm cmd_resume stays intact on a real ladder-started ANALYST.veto session."""
+    ctx = _open_real_veto_env(tmp_path, monkeypatch, seed_veto_ladder=True, neon_gate_state="open")
+    try:
+        capsys.readouterr()
+        assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC01] rev 1", store=ctx["store"], env=ctx["lead_env"], now=NOW) == 0
+        sid = ctx["launched_receipts"][0]["session"]
+        sess = ctx["room"].session(sid, live=False)["data"]
+        assert sess["requested_ladder"] == "global:*:side_channel_veto"
+        assert sess["row"] == O.VETO_ROW
+
+        capsys.readouterr()
+        rc_res = O.cmd_resume(P, sid, mode="veto", note="rev 2", store=ctx["store"], env=ctx["lead_env"], now=NOW + 60)
+        assert rc_res == 0
+        assert f"resumed warm: {sid}" in capsys.readouterr().out
+        resume_sock = ctx["socket_writes"][-1]["ap"]
+        msgs = ctx["room"].messages(to=sid, state="waiting")["items"]
+        steer_msgs = [m for m in msgs if m["kind"] == "steer" and m["record"] == resume_sock]
+        assert len(steer_msgs) == 1
+    finally:
+        ctx["store"].close()

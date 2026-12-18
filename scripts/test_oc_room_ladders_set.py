@@ -15,6 +15,7 @@ from engine.state import schema as state_schema
 from engine.store import Store
 
 MGR_ENV = {"OPENCODE_SESSION_ID": "ses_mgr_1"}
+ALLOC_ENV = {"OPENCODE_SESSION_ID": "ses_alloc_1"}
 
 
 def _make_store(tmp_path: Path) -> Path:
@@ -33,6 +34,9 @@ def _make_store(tmp_path: Path) -> Path:
                 ") VALUES ("
                 "'ses_mgr_1', 'opencode', 'manager', 'openai/gpt-6-sol', 1, 'b', NULL, "
                 "NULL, NULL, NULL, NULL, 'role:primary', 1, 1, 0, 'freestanding', 0, 100.0"
+                "), ("
+                "'ses_alloc_1', 'opencode', 'allocator', 'openai/gpt-6-sol', 1, 'b', NULL, "
+                "NULL, NULL, NULL, NULL, 'role:allocator', 1, 1, 0, 'freestanding', 0, 100.0"
                 ")"
             )
     return db_path
@@ -152,3 +156,109 @@ def test_ladders_rung_validation_and_remove_dry_run(tmp_path: Path, capsys):
         env=MGR_ENV,
     )
     assert rc_real == 0 and json.loads(capsys.readouterr().out)["data"]["removed"] == 1
+
+
+def test_global_ladder_commissioning_requires_primary_and_refuses_allocator_and_updates_cas(
+    tmp_path: Path, capsys
+):
+    """T8: global:*:side_channel_veto commissioning admits role:primary only, refuses role:allocator, checks CAS, and renders mirror."""
+    db_path = _make_store(tmp_path)
+
+    # (a) role:allocator holder is refused no_authority (exit 3) with zero row created.
+    rc_alloc = oc_room.main(
+        [
+            "allocator", "ladders", "set", "side_channel_veto",
+            "--scope", "global",
+            "--preferred", "neon-xhigh",
+            "--acceptable", "opus55-xhigh",
+            "--db", str(db_path), "--json",
+        ],
+        env=ALLOC_ENV,
+    )
+    assert rc_alloc == 3
+    alloc_out = json.loads(capsys.readouterr().out)
+    assert alloc_out["ok"] is False and alloc_out["code"] == "no_authority"
+    assert Room.open(db_path).allocator_ladders()["items"] == []
+
+    # (b) role:primary holder commits version=1, roles=[], bare rungs, zero last_resort.
+    rc_mgr = oc_room.main(
+        [
+            "allocator", "ladders", "set", "side_channel_veto",
+            "--scope", "global",
+            "--preferred", "neon-xhigh",
+            "--acceptable", "opus55-xhigh",
+            "--db", str(db_path), "--json",
+        ],
+        env=MGR_ENV,
+    )
+    assert rc_mgr == 0
+    mgr_out = json.loads(capsys.readouterr().out)
+    assert mgr_out["ok"] is True
+    row = next(item for item in mgr_out["items"] if item["ladder_id"] == "global:*:side_channel_veto")
+    assert row["version"] == 1
+    assert row["enabled"] == 1
+    assert row["pinned"] == 0
+    assert row["roles"] == []
+    assert [(r["tier"], r["ordinal"], r["agent"]) for r in row["rungs"]] == [
+        ("acceptable", 0, "opus55-xhigh"),
+        ("preferred", 0, "neon-xhigh"),
+    ] or sorted((r["tier"], r["ordinal"], r["agent"]) for r in row["rungs"]) == [
+        ("acceptable", 0, "opus55-xhigh"),
+        ("preferred", 0, "neon-xhigh"),
+    ]
+    assert not any(r["tier"] == "last_resort" for r in row["rungs"])
+    assert all(r["model"] == "" and r["effort"] == "" and r["route_pool"] == "" for r in row["rungs"])
+
+    # (c) Stale --expect-version 99 rung update is refused conflict (exit 4).
+    rc_stale = oc_room.main(
+        [
+            "allocator", "ladders", "set", "side_channel_veto",
+            "--scope", "global",
+            "--preferred", "neon-xhigh",
+            "--acceptable", "opus55-xhigh",
+            "--expect-version", "99",
+            "--db", str(db_path), "--json",
+        ],
+        env=MGR_ENV,
+    )
+    assert rc_stale == 4
+    stale_out = json.loads(capsys.readouterr().out)
+    assert stale_out["ok"] is False and stale_out["code"] == "conflict"
+
+    # (d) Matching --expect-version 1 rung update succeeds and advances version to 2.
+    rc_cas = oc_room.main(
+        [
+            "allocator", "ladders", "set", "side_channel_veto",
+            "--scope", "global",
+            "--preferred", "neon-xhigh",
+            "--acceptable", "opus55-xhigh",
+            "--expect-version", "1",
+            "--db", str(db_path), "--json",
+        ],
+        env=MGR_ENV,
+    )
+    assert rc_cas == 0
+    cas_out = json.loads(capsys.readouterr().out)
+    row2 = next(item for item in cas_out["items"] if item["ladder_id"] == "global:*:side_channel_veto")
+    assert row2["version"] == 2
+    assert not any(r["tier"] == "last_resort" for r in row2["rungs"])
+
+    # (e) export-mirrors --page ladders --dry-run renders side_channel_veto with zero last_resort.
+    rc_mirror = oc_room.main(
+        [
+            "allocator", "export-mirrors", "--page", "ladders",
+            "--dry-run", "--db", str(db_path), "--json",
+        ],
+        env=MGR_ENV,
+    )
+    assert rc_mirror == 0
+    mirror_out = json.loads(capsys.readouterr().out)
+    assert mirror_out["ok"] is True
+    assert mirror_out["data"]["dry_run"] is True
+    ladders_text = mirror_out["data"]["texts"]["ladders"]
+    assert "side_channel_veto" in ladders_text
+    assert "neon-xhigh" in ladders_text
+    assert "opus55-xhigh" in ladders_text
+    # Ensure the side_channel_veto section declares no last_resort rung.
+    veto_block = ladders_text.split("side_channel_veto", 1)[1]
+    assert "last_resort" not in veto_block or "last_resort: []" in veto_block or "last_resort: (none)" in veto_block

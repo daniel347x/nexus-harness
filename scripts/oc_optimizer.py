@@ -987,27 +987,55 @@ def write_socket(parent: str, name: str, content: str, tags: tuple[str, ...] = (
     return asyncio.run(_capture(parent, name, content, tags))
 
 
+def _precheck_neon_policy(
+    active_room: Any,
+    *,
+    row: str,
+    launcher: str,
+) -> tuple[bool, list[dict[str, str]]]:
+    """Read sole background_seat_policy.neon_allowed and conditionally check sole engine.neon_gate.require_open."""
+    import background_seat_policy
+    from engine import neon_gate as engine_neon_gate
+    from engine.state import StateRefused
+
+    allowed = background_seat_policy.neon_allowed(
+        own=background_seat_policy.Classification(row=row, launcher=launcher),
+    )
+    if not allowed:
+        return False, []
+    try:
+        engine_neon_gate.require_open(active_room)
+    except StateRefused as exc:
+        return True, [{"pool": "neon", "reason": exc.code, "detail": exc.message}]
+    return True, []
+
+
 # @beacon[
 #   id=oc-optimizer@seat_command,
 #   slice_labels=opc-optimizer-clock,opc-program-core,
 #   kind=ast,
-#   comment=Build the U2-P5 oc_seat.sh quick command passing explicit --row (ANALYST.wallclock, ANALYST.tower, or ANALYST.veto) with --no-wait --json and never --keep-open.,
+#   comment=Build the U2-P5 oc_seat.sh quick command forwarding optional --ladder (omitting --agent on default ladder starts while preserving optional explicit --agent) with explicit --row (ANALYST.wallclock, ANALYST.tower, or ANALYST.veto), --no-wait, --json, and never --keep-open.,
 # ]
 def seat_command(
-    agent: str,
+    agent: str | None,
     socket: str,
     program: str | None,
     *,
     row: str = ROW,
+    ladder: str | None = None,
     script: Path | None = None,
 ) -> list[str]:
-    """U2-P5 launch command: oc_seat.sh quick … --row ‹row› --no-wait --json (never --keep-open)."""
+    """U2-P5 launch command: oc_seat.sh quick [--ladder L] [--agent A] … --row ‹row› --no-wait --json (never --keep-open)."""
+    has_agent = isinstance(agent, str) and bool(agent.strip())
+    has_ladder = isinstance(ladder, str) and bool(ladder.strip())
+    if not has_agent and not has_ladder:
+        raise ValueError("seat_command requires a non-empty agent or ladder")
     return [
         "bash",
         str(script or SEAT_SCRIPT),
         "quick",
-        "--agent",
-        agent,
+        *(["--ladder", ladder] if has_ladder else []),
+        *(["--agent", agent] if has_agent else []),
         "--socket",
         socket,
         *(["--program", program] if program else []),
@@ -1018,14 +1046,25 @@ def seat_command(
     ]
 
 
-def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW) -> tuple[str | None, str, int]:
-    """Run oc_seat.sh quick … --no-wait --json --receipt-file F -> (session id, output, exit code)."""
+def start_seat(
+    agent: str | None,
+    socket: str,
+    program: str | None,
+    *,
+    row: str = ROW,
+    ladder: str | None = None,
+) -> tuple[str | None, str, int]:
+    """Run oc_seat.sh quick [--ladder L] [--agent A] … --no-wait --json --receipt-file F -> (session id, output, exit code)."""
     from oc_receipt import read_receipt_file
 
     with tempfile.TemporaryDirectory() as temporary:
         receipt_path = Path(temporary) / "receipt.json"
         done = subprocess.run(
-            [*seat_command(agent, socket, program, row=row, script=HERE / "oc_seat.sh"), "--receipt-file", str(receipt_path)],
+            [
+                *seat_command(agent, socket, program, row=row, ladder=ladder, script=HERE / "oc_seat.sh"),
+                "--receipt-file",
+                str(receipt_path),
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1091,7 +1130,7 @@ def completion_hint(sid: str) -> str:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): selects seat strictly through oc_seat_posture.choose_seat, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row; completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
+#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (never --keep-open): reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, selects seat through oc_seat_posture.choose_seat(..., prefer_quick=True), forwards --ladder without --agent on default ladder starts, enforces I-3 caller hold (program:[ap:P] or role:primary), checks the clock-pass slot via Room.open_sessions minus released_open_sessions, records skip_clear over an active skip, resolves socket parent from --socket or Room.program(P).notes_ap, and writes no start row; completion guidance is a non-runnable ring template stating that the required first-input M-number is unavailable here.,
 # ]
 def cmd_start(
     program: str,
@@ -1181,7 +1220,18 @@ def cmd_start(
             print(f"❌ {program}'s allocator authority could not be read ({exc}); nothing started")
             return 1
 
+        from background_seat_policy import BackgroundSeatError
         from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
+
+        try:
+            neon_allowed, pre_refused = _precheck_neon_policy(
+                active_room,
+                row=row_name,
+                launcher="oc_optimizer",
+            )
+        except BackgroundSeatError as exc:
+            print(f"❌ {exc.code}: {exc}")
+            return 2
 
         explicit = (agent if agent.startswith("quick-") else f"quick-{agent}") if agent else None
         seat: dict[str, Any] | None = None
@@ -1194,9 +1244,11 @@ def cmd_start(
                 explicit,
                 None,
                 None,
-                True,
+                neon_allowed,
+                refused=pre_refused,
                 room=active_room,
                 catalog=catalog,
+                prefer_quick=True,
             )
         except SeatChoiceError as exc:
             choice_error = f"{exc.code}: {exc}"
@@ -1285,10 +1337,13 @@ def cmd_start(
                 mode="clock",
             )
 
+        launch_ladder = ladder_name if seat.get("ladder") else None
+        launch_agent = explicit if explicit else (None if launch_ladder else seat["agent"])
+
         if dry_run:
             print(f"   socket (not written): {title} #prog-recon beneath {parent}")
             print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
-            print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row_name)))
+            print("   would run: " + " ".join(seat_command(launch_agent, "[ap:‹socket›]", program, row=row_name, ladder=launch_ladder)))
             print("🧪 dry run: nothing written, nothing started; no input was created.")
             print(completion_hint("a future seat"))
             return 0
@@ -1317,14 +1372,14 @@ def cmd_start(
         print(f"   socket: {socket}")
 
         try:
-            sid, out, code = start_seat(seat["agent"], socket, program, row=row_name)
+            sid, out, code = start_seat(launch_agent, socket, program, row=row_name, ladder=launch_ladder)
         except (OSError, subprocess.SubprocessError) as exc:
             sid, out, code = None, f"{type(exc).__name__}: {exc}", 1
         if not sid:
             tail = "\n".join(out.strip().splitlines()[-6:])
             print(
                 f"❌ the seat did not start (exit {code}); the socket {socket} is written. Start it by hand:\n   "
-                + " ".join(seat_command(seat["agent"], socket, program, row=row_name))
+                + " ".join(seat_command(launch_agent, socket, program, row=row_name, ladder=launch_ladder))
                 + f"\n{tail}"
             )
             return 1
@@ -1921,9 +1976,18 @@ def _once_over_seat(
     *,
     room: Any,
     catalog: Mapping[str, Any] | None = None,
-    neon_allowed: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str], str | None]:
+    from background_seat_policy import BackgroundSeatError
     from oc_seat_posture import SeatChoiceError, choose_seat as posture_choose_seat
+
+    try:
+        neon_allowed, pre_refused = _precheck_neon_policy(
+            room,
+            row=ROW,
+            launcher="oc_optimizer.fleet",
+        )
+    except BackgroundSeatError as exc:
+        return None, [], f"{exc.code}: {exc}"
 
     try:
         choice = posture_choose_seat(
@@ -1933,8 +1997,10 @@ def _once_over_seat(
             None,
             None,
             neon_allowed,
+            refused=pre_refused,
             room=room,
             catalog=catalog,
+            prefer_quick=True,
         )
     except SeatChoiceError as exc:
         return None, _format_passed_over(exc.passed_over), f"{exc.code}: {exc}"
@@ -2035,7 +2101,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, chooses seat through oc_seat_posture.choose_seat, and launches in-process via attested oc_seat.cmd_quick.,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=LADDER.,
 # ]
 def cmd_once_over(
     *,
@@ -2044,7 +2110,6 @@ def cmd_once_over(
     room: Any = None,
     env: Mapping[str, str] | None = None,
     now: float | None = None,
-    neon_allowed: bool = False,
     write: Any = None,
     quick_start: Any = None,
     close_engine: Any = None,
@@ -2152,7 +2217,7 @@ def cmd_once_over(
             print(f"❌ primary_socket_not_recorded: {dock_err}; nothing started.")
             return 1
 
-        seat, passed, seat_err = _once_over_seat(room=active_room, catalog=catalog, neon_allowed=neon_allowed)
+        seat, passed, seat_err = _once_over_seat(room=active_room, catalog=catalog)
         if not seat:
             detail = seat_err or "; ".join(passed) or "ladder empty"
             print(f"⏳ once-over waiting: no rung of {LADDER} is open ({detail}). Nothing started.")
@@ -2184,7 +2249,7 @@ def cmd_once_over(
             return 1
 
         ns = argparse.Namespace(
-            agent=seat["agent"],
+            agent=None,
             socket=socket_ap,
             program=None,
             parent_seat=None,
@@ -2192,7 +2257,7 @@ def cmd_once_over(
             standing_role=None,
             model=None,
             variant=None,
-            ladder=None,
+            ladder=LADDER,
             title=title,
             row=ROW,
             target=None,
