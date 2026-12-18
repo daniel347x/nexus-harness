@@ -363,7 +363,8 @@ def test_room_recipient_disposition_delivery_aware_and_closed_absent_holders(
 
         # Avoid live OpenCode HTTP probes while simulating idle display
         monkeypatch.setattr("engine.room._read_opencode_active", lambda: set())
-        monkeypatch.setattr("engine.room._read_opencode_recent_messages", lambda _sid: [])
+        monkeypatch.setattr("oc_client.oc_recent_messages", lambda _sid, *, n=20, type=None: [])
+        monkeypatch.setattr("oc_client.oc_models", lambda: [])
 
         room = Room.over(store)
 
@@ -490,7 +491,32 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
     and emit advisory-only program-holder context warning without refusing."""
     _setup_fake_proc(tmp_path, monkeypatch)
     monkeypatch.setattr("engine.room._read_opencode_active", lambda: set())
-    monkeypatch.setattr("engine.room._read_opencode_recent_messages", lambda _sid: [])
+    monkeypatch.setattr(
+        "oc_client.oc_recent_messages",
+        lambda sid, *, n=20, type=None: (
+            [
+                {
+                    "id": "msg_r22_ctx",
+                    "type": "assistant",
+                    "time": {"created": 1_797_353_999_000, "completed": 1_797_354_000_000},
+                    "finish": "stop",
+                    "model": {"providerID": "openai", "id": "gpt-6.1-sol"},
+                    "tokens": {
+                        "input": 700_000,
+                        "output": 0,
+                        "reasoning": 0,
+                        "cache": {"read": 0, "write": 0},
+                    },
+                }
+            ]
+            if sid == "ses_cond_ctx" and type == "assistant"
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        "oc_client.oc_models",
+        lambda: [{"providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 872_000}}],
+    )
     store = _open_store(tmp_path, "r22.sqlite3")
     try:
         mgr_env = _seed_session(
@@ -623,7 +649,8 @@ def test_engage_closed_opencode_conductor_is_not_live_and_opens_resume(
     open busy Neon Conductor stays mid-turn/live with next-pause ask note & eb3bf2071 templates."""
     boot_id = _setup_fake_proc(tmp_path, monkeypatch, alive_pids=((7701, 8801),))
     monkeypatch.setattr("engine.room._read_opencode_active", lambda: set())
-    monkeypatch.setattr("engine.room._read_opencode_recent_messages", lambda _sid: [])
+    monkeypatch.setattr("oc_client.oc_recent_messages", lambda _sid, *, n=20, type=None: [])
+    monkeypatch.setattr("oc_client.oc_models", lambda: [])
     store = _open_store(tmp_path, "r23.sqlite3")
     try:
         # Closed OpenCode Conductor whose live display shows 'idle'
