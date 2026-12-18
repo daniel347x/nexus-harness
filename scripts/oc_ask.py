@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """oc_ask.py — send one question through Mail.send and observe its answer in Room (U4-P1 + U4-P7).
 
-Every ask is one keyed Mail.send(kind='ask', delivery='queue') row in the one store (defaulting
-to delivery='queue' and accepting --queue on every engine). --wait and --wait-on run a bounded
+Every ask is one keyed Mail.send(kind='ask') row in the one store, using the same next-pause
+delivery default as steering; --queue explicitly requests turn-boundary delivery. --wait and --wait-on run a bounded
 read-only observer over Room.message(root_id), Room.message_by_key('answer:<root_id>'), and
 Room.messages(supersedes=...) without polling turns, reading transcripts, or calling any host.
 """
@@ -225,7 +225,7 @@ def context_guard(
 def build_parser() -> argparse.ArgumentParser:
     """Build the 4a oc.sh ask CLI parser (polling wake flags removed)."""
     ap = argparse.ArgumentParser(
-        description="Put one question through Mail.send (delivery='queue' on every engine) and observe its answer.",
+        description="Put one correlated question through Mail.send with steering delivery and observe its answer.",
         allow_abbrev=False,
     )
     ap.add_argument(
@@ -254,7 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--queue",
         action="store_true",
-        help="explicit queued-delivery opt-in (kind='ask' already defaults to delivery='queue' on every engine)",
+        help="explicitly wait for the current turn to end instead of using the steering delivery default",
     )
     ap.add_argument(
         "--wait",
@@ -512,7 +512,7 @@ def _resolve_target(
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Send one kind='ask' message through Mail.send with delivery='queue' and wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
+#   comment=Send one correlated kind='ask' message through Mail.send using its steer default unless --queue is explicit, with wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
 # ]
 def ask(
     a: argparse.Namespace,
@@ -524,7 +524,7 @@ def ask(
     sleep: Callable[[float], Any] = time.sleep,
     out: Callable[[str], Any] = print,
 ) -> int:
-    """Send one ask through Mail.send (always delivery='queue') or observe an existing ask with --wait-on."""
+    """Send one correlated ask using Mail's steering default, or observe it with --wait-on."""
     wait_on_id: int | None = None
     if a.wait_on is not None:
         if not isinstance(a.wait_on, str) or not a.wait_on.strip():
@@ -643,7 +643,7 @@ def ask(
                 body=question,
                 key=full_key,
                 to=to,
-                delivery="queue",
+                delivery="queue" if a.queue else None,
                 record=record_ap,
                 wake=None,
                 env=env,

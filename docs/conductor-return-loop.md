@@ -62,7 +62,7 @@ Routine program replies and bare `--manager` messages arrive at `role:inbox` and
 
 ## Reconciled operational clients (`O1`, `O5`, and `steer`)
 
-- **Non-interrupting steers (`oc.sh steer`):** Dan cut `steer` quiet-note flags under `[ap:CDRNX9]` (Cut 7); non-interrupting delivery uses kept `oc.sh steer … --asks --queue` (`--queue` sets `delivery='queue'` on every engine; `--asks` defaults to `delivery='queue'`). Active Unit 4 Chain 1 cleanup on `oc_ask.py`, `oc_steer.py`, `oc_ring.py` and `oc_engine.py` stays marked for the final changed-dependency check.
+- **Message timing (`oc.sh ask` and `oc.sh steer`):** a question stays a correlated ask and uses the same next-pause delivery as a steer. Explicit `--queue` requests delivery after the current turn ends. Wake conditions, standing-seat batching and answer tracking remain independent of native delivery timing.
 - **Standing seats (`O1`, `scripts/oc_standing.py`):** `oc.sh standing holder|hand-over|recover|stop|wait-on|check-in` owns standing-role tenures, `oc-standing-recover.{service,timer}` recovers eligible dead recoverable roles, and `oc-check-in.{service,timer}` runs `oc.sh standing check-in` for `role:inbox`.
 - **Relay series (`O5`, `scripts/oc_relay.py`):** `oc.sh relay start|step|status` drives format-3 series through `RelayStore` and `Room.dev_roots` with explicit Conductor-owned `oc.sh relay step` acts and single-ring stage arming (zero daemon or polling loop; see [relay.md](relay.md)).
 

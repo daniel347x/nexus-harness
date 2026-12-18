@@ -3341,11 +3341,11 @@ def test_one_answer_rule_idempotent_on_root_key(tmp_path, monkeypatch):
             _seed_session(tx, "ses_asker", role="worker")
             _seed_session(tx, "ses_helper", role="worker")
 
-            # Verb-boundary delivery default: ask -> 'queue'; steer -> 'steer'; job:oc-base-warm -> 'queue'.
+            # Every omitted delivery uses steer; cache warming requests queue explicitly at its producer.
             ask_row, c_ask = messages.send_message(
                 tx, kind="ask", key="ask-1", to="ses_helper", body="what is 2+2?", sender="ses_asker", env={}, now=100.0
             )
-            assert c_ask is True and ask_row["delivery"] == "queue"
+            assert c_ask is True and ask_row["delivery"] == "steer"
             _mark_passed(tx, ask_row["id"], passed_to="ses_helper", passed_seq=1)
             carry_res = messages.carry(tx, ask_row["id"], now=105.0)
             assert carry_res is not None
@@ -3378,7 +3378,7 @@ def test_one_answer_rule_idempotent_on_root_key(tmp_path, monkeypatch):
                 messages.send_message(tx, kind="answer", body="nope", reply_to=steer_row["id"], sender="ses_helper", env={})
             assert exc.value.code == "invalid_argument"
 
-            # Attested non-session actor send_message enforces explicit act= and listed acts + warm-prompt queue default.
+            # Attested non-session actors retain explicit act admission and use the same steer default.
             _setup_cgroup(tmp_path, monkeypatch, "oc-base-warm")
             with pytest.raises(StateRefused) as exc:
                 messages.send_message(tx, kind="steer", key="warm-no-act", to="ses_helper", body="hi", attested_actor=True, env={})
@@ -3397,7 +3397,7 @@ def test_one_answer_rule_idempotent_on_root_key(tmp_path, monkeypatch):
             )
             assert created_w is True
             assert warm_msg["sender"] == "job:oc-base-warm"
-            assert warm_msg["delivery"] == "queue"
+            assert warm_msg["delivery"] == "steer"
     finally:
         store.close()
 

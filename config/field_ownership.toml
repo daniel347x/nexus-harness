@@ -1390,7 +1390,7 @@ plane = "managed"
 table = "messages"
 column = "delivery"
 owner_script = "Mail.send (sending script)"
-moment = "at message insert (immutable): 'steer' for steer, answer, ring, ordinary notice; 'queue' for ask and warm prompt (job:oc-base-warm); 'queue' with --queue on steer/ask; copied from root on carry rows"
+moment = "at message insert (immutable): 'steer' by default for every kind; explicit 'queue' for cache-warming prompts and caller-selected queued delivery, including --queue on steer/ask; copied from root on carry rows"
 
 [[fields]]
 block = "engine.state.messages"

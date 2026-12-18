@@ -144,13 +144,23 @@ def test_start_follow_up_and_wait_use_real_integrated_owners(world, tmp_path):
     assert sent["resumed"] is True
     assert host.calls[-1] == ("resume", {"execution_id": sid, "expect_generation": 1})
     assert room.message(sent["message"]["id"])["data"]["body"] == "Continue the task."
+    assert sent["message"]["delivery"] == "steer"
     gone = oc_claude.wait(sid, store=store, env=ENV, out=lambda line: None)
     assert gone["ring"]["wake"] == f"gone:{sid}"
     assert gone["ring"]["to"] == CALLER
+    assert gone["ring"]["delivery"] == "steer"
     for target in (first["id"], str(first["id"]), f"M-{first['id']}"):
         covered = oc_claude.wait(target, store=store, env=ENV, out=lambda line: None)
         assert covered["ring"]["wake"] == f"covered:{first['id']}"
         assert covered["message_id"] == first["id"]
+
+
+def test_follow_up_cli_defaults_to_steer_and_preserves_explicit_queue():
+    parser = oc_claude.build_parser()
+    ordinary = parser.parse_args(["follow-up", "cc-target", "--prompt", "Continue."])
+    queued = parser.parse_args(["follow-up", "cc-target", "--prompt", "Continue.", "--delivery", "queue"])
+    assert ordinary.delivery == "steer"
+    assert queued.delivery == "queue"
 
 
 def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world, monkeypatch):

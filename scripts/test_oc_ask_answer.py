@@ -144,7 +144,7 @@ def test_ask_is_one_mail_send(tmp_path: Path) -> None:
         assert row["kind"] == "ask"
         assert row["sender"] == "ses_asker_one"
         assert row["to"] == "cc-target-one"
-        assert row["delivery"] == "queue"
+        assert row["delivery"] == "steer"
         assert row["state"] == "waiting"
         assert row["body"] == "What is the current status?"
         assert any(f"M-{row['id']}" in line for line in lines)
@@ -152,7 +152,7 @@ def test_ask_is_one_mail_send(tmp_path: Path) -> None:
         store.close()
 
 
-def test_ask_defaults_to_delivery_queue_and_accepts_queue_flag_on_every_engine_without_midturn_steer(
+def test_ask_defaults_to_steer_and_preserves_explicit_queue_on_every_engine(
     tmp_path: Path,
 ) -> None:
     store = _open_store(tmp_path)
@@ -162,7 +162,7 @@ def test_ask_defaults_to_delivery_queue_and_accepts_queue_flag_on_every_engine_w
         _seed_session(store, "ses_busy_1", engine="opencode")
         _seed_session(store, "agy-busy-1", engine="antigravity")
         _seed_program(store, "[ap:PRGA01]")
-        qf = _write_q(tmp_path, "q.md", "Wait for turn end.")
+        qf = _write_q(tmp_path, "q.md", "Answer at the next supported pause.")
 
         targets = [
             ("cc-def", ["cc-busy-1", "--file", str(qf), "--no-record", "--key", "cc-def"], "cc-busy-1"),
@@ -183,7 +183,7 @@ def test_ask_defaults_to_delivery_queue_and_accepts_queue_flag_on_every_engine_w
             row = Room.over(store).message_by_key(f"ask:ses_asker_all:{key}")["data"]
             assert row["kind"] == "ask"
             assert row["to"] == expected_to
-            assert row["delivery"] == "queue"
+            assert row["delivery"] == ("queue" if "--queue" in cli else "steer")
     finally:
         store.close()
 
@@ -348,7 +348,7 @@ def test_ask_resolves_no_seat_at_send(tmp_path: Path) -> None:
             assert oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None) == 0
             row = Room.over(store).message_by_key(f"ask:ses_empty_seat_asker:{key}")["data"]
             assert row["to"] == expected_to
-            assert row["delivery"] == "queue"
+            assert row["delivery"] == "steer"
             assert row["state"] == "waiting"
     finally:
         store.close()

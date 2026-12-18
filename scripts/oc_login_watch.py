@@ -134,7 +134,7 @@ def _default_u2p5_resume(
     host: Any = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resume through real U2-P5 as the attested login job, then enqueue its recovery text through Mail."""
+    """Resume through real U2-P5 as the attested login job, then steer its recovery text through Mail."""
     import oc_seat
 
     owned = Store.open() if store is None and room is None else None
@@ -154,7 +154,7 @@ def _default_u2p5_resume(
         Mail(active_store).send(
             kind="notice", to=session, body=first_input,
             key=f"login-recover:{session}:{expect_generation}:input",
-            wake="now", delivery="queue", attested_actor=True, act="notice", env=env,
+            wake="now", attested_actor=True, act="notice", env=env,
         )
         return result
     finally:

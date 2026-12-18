@@ -100,6 +100,22 @@ def test_help_content_has_zero_retired_ask_or_checker_mentions() -> None:
     assert hits == [], "retired ask/checker mentions remain:\n" + "\n".join(hits)
 
 
+def test_help_teaches_next_pause_delivery_and_correlated_answers() -> None:
+    strings = _load_help_strings()
+    text = "\n".join(strings)
+    for obsolete in (
+        "Queued through Mail, never into a running turn",
+        "ask` always writes one keyed queued Mail row",
+        "Every `oc.sh ask` queues",
+        "always queues the question through Mail",
+        "every message of the turn the question opened",
+    ):
+        assert obsolete not in text
+    assert "next native pause" in text
+    assert "correlated answer" in text
+    assert "oc.sh room answer M-" in text
+
+
 def test_every_help_content_ask_command_parses_against_oc_ask_parser() -> None:
     strings = _load_help_strings()
     invocations = _extract_ask_invocations(strings)

@@ -424,14 +424,14 @@ def info(
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Enforce G7 on Room facts then send via real Mail; a gone session resumes through oc_seat.resume_session(sid, expect_generation) with the same Store/Room/host/env before the queued follow-up.,
+#   comment=Enforce G7 on Room facts then send via real Mail with steering delivery by default and explicit queue preserved; a gone session resumes through oc_seat.resume_session(sid, expect_generation) with the same Store/Room/host/env before the follow-up.,
 # ]
 def follow_up(
     execution_id: str,
     prompt: str,
     *,
     force: bool = False,
-    delivery: str = "queue",
+    delivery: str = "steer",
     key: str | None = None,
     room: Any = None,
     store: Any = None,
@@ -512,7 +512,7 @@ def follow_up(
 #   id=oc-claude@wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Record an I-10 ring through real Mail for the I-3 caller: gone:<sid> for a Claude execution id or covered:<mid> for a numeric message id (also accepting M-<mid>); no polling.,
+#   comment=Record an I-10 ring through real Mail with its steering delivery default for the I-3 caller: gone:<sid> for a Claude execution id or covered:<mid> for a numeric message id (also accepting M-<mid>); no polling.,
 # ]
 def wait(
     execution_id: str | int,
@@ -548,7 +548,6 @@ def wait(
             to=caller_sid,
             body=f"wait:{target}",
             wake=wake,
-            delivery="queue",
             key=ring_key,
             env=env,
         )
@@ -696,7 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
     fu.add_argument("id")
     _add_prose_flag(fu, "--prompt", help_text="follow-up text")
     fu.add_argument("--force", action="store_true", help="override G7 context-target guard")
-    fu.add_argument("--delivery", choices=("queue", "steer"), default="queue")
+    fu.add_argument("--delivery", choices=("queue", "steer"), default="steer")
 
     w = sub.add_parser("wait", help="record an I-10 ring on the session")
     w.add_argument("id")

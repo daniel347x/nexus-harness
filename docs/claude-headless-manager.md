@@ -576,7 +576,7 @@ An engage fork already at work on a very similar topic may take a follow-up requ
 `oc.sh ask ‹its id›` (or `oc.sh steer --sid ‹its id›`) while open and within its context budget;
 otherwise start a new fork. Note that Dan's cuts (`[ap:U2PV19]`, `[ap:CDRNX9]`) retired steer
 offers, fallback-program routing, and inline steer notes (keep `oc.sh ask` offers and
-`oc.sh steer --asks --queue`), and core-closed Manager sessions (`close_requested_at IS NOT NULL`)
+`oc.sh steer --asks`, with next-pause delivery by default and `--queue` only when explicit), and core-closed Manager sessions (`close_requested_at IS NOT NULL`)
 refuse `target_closed` rather than continuing (Cut 3 `[ap:CDRNX9]`; open/page-closed `NNN-x`
 sub-sessions and reopening `🔚` pages stay).
 

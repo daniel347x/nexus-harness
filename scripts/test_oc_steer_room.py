@@ -433,15 +433,15 @@ def test_mail_send_closed_kinds_wakes_and_delivery_defaults(
         assert created is True
         assert r_at["wake"] == "at:2026-12-15T06:00:00Z"
 
-        # Delivery defaults: steer -> 'steer', ask -> 'queue', job:oc-base-warm -> 'queue'
+        # Every omitted delivery uses steer; cache warming requests queue explicitly at its producer.
         assert parse_delivery(None, kind="steer") == "steer"
-        assert parse_delivery(None, kind="ask") == "queue"
-        assert parse_delivery(None, kind="steer", sender="job:oc-base-warm") == "queue"
+        assert parse_delivery(None, kind="ask") == "steer"
+        assert parse_delivery(None, kind="steer", sender="job:oc-base-warm") == "steer"
         with pytest.raises(InvalidEnvelope):
             parse_delivery("later", kind="steer")
 
         ask_row, _ = mail.send(kind="ask", body="q?", key="k-ask-def", to="program:[ap:prg100]", env=caller_env)
-        assert ask_row["delivery"] == "queue"
+        assert ask_row["delivery"] == "steer"
         assert ask_row["to"] == "program:[ap:PRG100]"
 
         _patch_attested_unit(monkeypatch, tmp_path, unit="oc-base-warm.service", acts=["own_failure", "warm_prompt"])
@@ -455,7 +455,7 @@ def test_mail_send_closed_kinds_wakes_and_delivery_defaults(
             env={},
         )
         assert warm_row["sender"] == "job:oc-base-warm"
-        assert warm_row["delivery"] == "queue"
+        assert warm_row["delivery"] == "steer"
 
         with pytest.raises(InvalidEnvelope):
             mail.send(kind="steer", body="x", key="k-bad-del", to="role:inbox", delivery="later", env=caller_env)
@@ -684,16 +684,18 @@ def test_manager_primary_goes_to_role_primary(tmp_path: Path) -> None:
         store.close()
 
 
-def test_manager_asks_writes_kind_ask(tmp_path: Path) -> None:
+@pytest.mark.parametrize("queue", [False, True])
+def test_manager_asks_writes_kind_ask(tmp_path: Path, queue: bool) -> None:
     store = _open_store(tmp_path)
     try:
         caller_env = _seed_session(store, "ses_asker_steer")
         f = _write_text(tmp_path, "ask.md", "Should we proceed?")
-        args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--key", "ask1", "--file", str(f)])
+        cli = ["--manager", "--asks", "--key", "ask1", "--file", str(f)]
+        args = oc_steer.build_parser().parse_args(cli + (["--queue"] if queue else []))
         assert oc_steer.run(args, store=store, env=caller_env) == 0
         row = Room.over(store).message_by_key("steer:ses_asker_steer:ask1")["data"]
         assert row["kind"] == "ask"
-        assert row["delivery"] == "queue"
+        assert row["delivery"] == ("queue" if queue else "steer")
         assert row["to"] == "role:inbox"
     finally:
         store.close()
@@ -2557,7 +2559,7 @@ def test_tripwire_enforces_job_identity_primary_target_asks_only_and_cap_uncondi
             assert row["sender"] == "job:oc-tripwire"
             assert row["to"] == expected_to
             assert row["kind"] == "ask"
-            assert row["delivery"] == "queue"
+            assert row["delivery"] == "steer"
             assert row["body"].startswith("Sentinel tripwire writes: ")
     finally:
         store.close()
