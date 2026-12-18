@@ -187,3 +187,24 @@ def test_manager_successor_help_has_current_required_launch_fields() -> None:
     assert commands
     for command in commands:
         assert "--model MODEL --variant LEVEL" in command
+
+
+def test_delete_guard_help_teaches_desk_decisions_not_private_review_windows() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-g-reviewer"))
+    for retired in ("delete_guard wait", "delete_guard_review.py", "15 minutes", "24 hours", "no tools"):
+        assert retired not in text
+    for current in (
+        'oc.sh ask "role:desk" --file Q --key K',
+        "--by-role ROLE --by-ref REF --reason-file R --apply PATH",
+        "oc.sh room answer M-<n> --file A",
+        "actual ask number",
+        "History",
+    ):
+        assert current in text
+
+
+def test_delete_guard_mode_help_names_room_as_the_live_owner() -> None:
+    text = "\n".join(_load_help_strings(entry_id="ab-g-switch"))
+    assert "Room.delete_guard_mode" in text
+    assert "not known" in text
+    assert "repository default or the switch" not in text

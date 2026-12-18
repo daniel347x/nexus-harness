@@ -74,7 +74,8 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-18 · Conductor handoff and Manager resume entries checked against scripts/oc_handoff.py and scripts/oc_launch.py; '
+  checked: '2026-12-18 · delete-guard Desk review, approved decisions and live mode checked against scripts/claude_headless/delete_guard.py, scripts/oc_delete_guard.py and docs/delete-guard.md; '
+    + '2026-12-18 · Conductor handoff and Manager resume entries checked against scripts/oc_handoff.py and scripts/oc_launch.py; '
     + '2026-12-18 · fork launch, reporting, ring and Room wording checked against scripts/oc_seat.py, scripts/oc_ring.py, scripts/oc_room.py, scripts/oc_fork_packet.py and scripts/engine/seats/forks.py; '
     + '2026-12-15 · Destination 2 help-content cleanup: retired internal symbols removed, affected entries updated for the Room-recorded `engine` field, the daily archive in `scripts/oc_archive_daily.py`, and the stateless native-onset backup warning against `docs/backup.md` and `static/backup-warning.js`; 2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
     + '2026-12-04 · Desk routing icons, Sent to you, the explanation/report slot, Generate report, the attention ring and three-line titles against `desk-history.js`, `desk-history.css`, `message-markdown.js`, `desk_history.py` and `server.py`; 2026-12-03 · compact Desk conversation messages and direct ruling links against `desk_records.py`, `message-markdown.js`, `handle-links.js`, `desk-history.js` and `glimpse.js`; shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
@@ -6271,14 +6272,14 @@ window.opcHelpContent = {
         sub: 'a bad delete, refused',
         lead: [
           '**Before any agent\'s shell command runs, a guard reads it. If the command holds a recursive delete that might reach something precious, the guard refuses that one command. It kills nothing.**',
-          'The agent gets an answer in place of the command\'s output: *we did not run it, here is why, here is what to do*. It reads that, and works around it. Nothing else in its conversation changes, and nobody else is disturbed.',
+          'The agent gets a refusal in place of the command\'s output: *we did not run it, here is why, here is what to do*. It follows that reason and the owning cleanup or Desk route, never rephrasing a refused delete to evade the guard.',
         ],
         cards: [
           {cat: 'ab-guard', title: 'What it refuses', lines: [
-            'A recursive delete (`rm -r`, `rmtree`, `find -delete`, `git clean` and their cousins), unless it can prove that every target sits in a scratch, temp, worktree, build or cache folder.',
+            'It checks recursive-delete targets against protected roots, History-managed stores, disposable folders and exact recorded backup decisions. A target it cannot resolve is refused rather than guessed.',
           ]},
           {cat: 'ab-guard', title: 'What happens next', lines: [
-            'Nothing in the command runs. A reviewing agent judges the refusal in the background. If it says ALLOW, the agent may run the same command once more, and it goes through.',
+            'Nothing in the command runs. History-managed stores use History cleanup, not a backup approval. Other denials go to the Desk; an approved backup decision admits only its verified target and never overrides protected roots.',
           ]},
           {cat: 'ab-guard', title: 'Its blind spot', lines: [
             'A delete hidden inside a script that the command runs. The guard reads the command\'s text, not the script. That is what the tripwire is for.',
@@ -6287,12 +6288,13 @@ window.opcHelpContent = {
         items: [
           {group: 'What the agent reads', sub: 'in place of the command\'s output', cat: 'ab-guard'},
           {list: [
-            ['The refusal, for a delete of the home folder', 'Refused by the delete guard: `rm -r ${HOME}`: /home/daniel347x (your home folder) is not inside a scratch, temp or worktree folder. Nothing in this command ran. Deletes are allowed inside: … A reviewing agent is checking this exact command now (review R0123456789, usually within two minutes): run `oc.sh delete_guard wait R0123456789` to get its verdict. If it says ALLOW, run exactly the same command again from the same folder within 15 minutes and it will run once. If it says DENY, do not delete it: work inside your own scratch or worktree, or report it to whoever started you. Never rephrase a refused delete to get past the guard.'],
+            ['A protected-root refusal', 'Nothing in this command ran. A protected root cannot be approved through `oc.sh backup decide`. Read the actual refusal and ask the Desk if review is needed; do not rephrase the command to evade the guard.'],
+            ['A History-managed refusal', 'Use `oc.sh history purge --key K [--apply]` with the actual History key, or leave session-local files to History lifecycle cleanup. A backup decision cannot approve this store, and this refusal does not send a Desk notice.'],
           ]},
           {group: 'What it catches', cat: 'ab-guard'},
           {
             id: 'ab-g-refuses', cat: 'ab-guard', name: 'A recursive delete, outside the allowed folders', toc: 'What it refuses',
-            in: 'Any command that deletes a whole folder tree, unless every target is provably somewhere disposable.',
+            in: 'A command that recursively deletes a target outside its actual disposable-folder or recorded-decision allowance.',
             lives: 'It reads the command as the shell would, works out each target, and compares it with the allowed folders. A target it cannot work out without running the command is refused.',
             back: '**On every agent shell command**, before it runs, by the guard.',
             brief: [
@@ -6309,7 +6311,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['When it cannot tell', 'It refuses. A target built from another command\'s output, from input or from an unknown variable is never let through on a guess.'],
-              ['How often', 'Replayed over every past shell call: about one refusal for every 8 or 9 hours that a program is active. Most are false alarms, which is the reviewer\'s work.'],
+              ['Review scope', 'A default refusal may be reviewed for a verified backup decision. Protected roots and History-managed stores are not made deletable by such a decision.'],
               ['Its cost', 'A command with no delete word in it, about 97 % of them, is passed by one quick pattern check.'],
               ['Where it is written', '`docs/delete-guard.md`, *What it refuses* and *How often it fires*. Code: `scripts/claude_headless/delete_guard.py` and `delete_guard_shell.py`.'],
             ],
@@ -6327,54 +6329,55 @@ window.opcHelpContent = {
           },
           {group: 'After a refusal', cat: 'ab-guard'},
           {
-            id: 'ab-g-reviewer', cat: 'ab-guard', name: 'The reviewer',
-            in: 'A second opinion on every refusal, so that a false alarm costs the agent a minute or two, not its job.',
-            lives: 'A Claude model, never GPT, judges the exact command in the background: ALLOW or DENY, with a reason. ALLOW lets that same command run **once**, within 15 minutes. DENY keeps it refused for 24 hours.',
-            back: '**At each refusal**, by a reviewing agent that the guard starts.',
+            id: 'ab-g-reviewer', cat: 'ab-guard', name: 'Desk review and recorded decisions',
+            in: 'The Desk reviews a non-managed denial through the existing Mail and backup-decision owners.',
+            lives: 'The hook sends one call-keyed notice for non-managed denials. The asking session may send a correlated question to the Desk. A justified default-path delete uses a recorded backup decision with current disk witnesses and live-holder checks; no private reviewer verdict or approval window is consulted.',
+            back: '**The Desk** under its standing authority; **the primary Manager** for an explicit escalation.',
             brief: [
               {title: 'What the agent does', lines: [
-                'It runs `oc.sh delete_guard wait ‹review id›` to learn the verdict. On ALLOW, it runs exactly the same command again from the same folder. On DENY, it does not delete, and finds another way. It is told never to rephrase a refused delete to get past the guard.',
+                'It reads the refusal code. For a non-managed review, `oc.sh ask "role:desk" --file Q --key K` uses the actual question file and caller key. An urgent primary question uses the explicit Manager route. Managed stores instead use History cleanup.',
               ]},
-              {title: 'Why in the background', lines: [
-                'The refusal has to be instant, and the same on both backends. A check that waited for a model would hold the agent\'s turn open, and a restart could lose the verdict.',
+              {title: 'The approved delete', lines: [
+                '`oc.sh backup decide --action delete --by-role ROLE --by-ref REF --reason-file R --apply PATH` records and executes an approved delete. ROLE, REF, R and PATH are the actual authority, reference, reason file and canonical target. A recorded decision can also be executed through `oc.sh backup apply-decisions DECISION_ID`.',
+              ]},
+              {title: 'The answer', lines: [
+                'The recipient answers with `oc.sh room answer M-<n> --file A`, using the actual ask number and answer file. The asker reads Room and may arm `oc.sh ring --on M-<n>` on that actual input for a later wake; it does not poll a private review record.',
               ]},
             ],
             fields: [
-              ['No answer', 'A reviewer that fails, times out or answers unclearly leaves the command refused.'],
-              ['Which model', 'Claude Opus 5.5 at max, then at xhigh. It sees the command, its folder, the guard\'s reason and who is asking. It has no tools.'],
-              ['Where it is written', '`docs/delete-guard.md`, *The reviewer*. `config/delete-guard.json` owns the 15 minutes, the 24 hours and the model. Code: `scripts/claude_headless/delete_guard_review.py`.'],
+              ['No approval', 'No decision is inferred from silence or a chat line. A changed witness, live holder or unreadable decision store is reported, not treated as approval.'],
+              ['Protected and managed paths', 'A backup decision does not override a protected root or a History-managed store. A managed refusal points to History and suppresses the Desk notice.'],
+              ['Where it is written', '`docs/delete-guard.md`, *An approved delete* and *When the guard says no*. Code: `scripts/claude_headless/delete_guard.py`, `scripts/oc_delete_guard.py` and `scripts/backup/decisions.py`.'],
             ],
           },
           {group: 'Where it lives', cat: 'ab-check'},
           {
             id: 'ab-g-hooks', cat: 'ab-clock', name: 'Where it hooks in',
-            in: 'In both places where an agent can run a shell command, and for every role: workers, Conductors and Managers alike.',
-            lives: '**Claude Code:** the Claude host\'s hook on every Bash call. **OpenCode:** a plugin on every shell call. Both apply the same rules.',
+            in: 'At the three native shell-hook routes, for workers, Conductors and Managers.',
+            lives: '**Claude Code:** the host\'s pre-tool hook. **OpenCode:** the Effect-native execute.before plugin and its bridge. **Neon:** its pre-tool hook. All use the shared path policy, live mode and backup-decision owner.',
             back: '**On every call**, by code. No agent can skip it.',
             fields: [
               ['Claude Code', 'The host\'s hook that runs before each tool call. A refusal is answered as a denied permission, with the message.'],
               ['OpenCode', '`plugins/delete-guard.ts`. If its check cannot run, the delete is refused, never passed unread.'],
-              ['Where it is written', '`docs/delete-guard.md`, *The two hooks*.'],
+              ['Neon', 'The host verifies the bound hook identity and delegates the shell check to the shared guard.'],
+              ['Where it is written', '`docs/delete-guard.md`, *Hooks and failures*.'],
             ],
           },
           {
             id: 'ab-g-switch', cat: 'ab-check', name: 'The switch', cmd: 'oc.sh delete_guard mode off|shadow|enforce',
-            in: 'One switch for both backends, read at every command, so a change needs no restart.',
-            lives: '`off`: nothing is read or refused. `shadow`: it logs what it would refuse, and refuses nothing. `enforce`: it refuses, and is the shipped default. The live switch outranks that default.',
+            in: 'One live mode for all three hook routes, read through Room.delete_guard_mode at each check.',
+            lives: '`off` bypasses checking; `shadow` records what it would refuse without denying; `enforce` denies a refused check. An absent or unreadable mode is reported as not known and enforces fail-closed. A mode change is read at the next check and needs no code restart.',
             back: '**You**, or the Manager on your word.',
             fields: [
-              ['On a brand-new system', 'Nothing to install or activate: the guard comes with the Claude host\'s hook and the OpenCode plugin, and enforces from the first command.'],
-              ['Is it working?', '`oc.sh delete_guard status`: the mode and whether it came from the repository default or the switch, then the last day\'s refusals and verdicts.'],
-              ['Where it is written', '`docs/delete-guard.md`, *The switch*. `config/delete-guard.json` holds the default, `enforce`; the live switch is a small file in the companion\'s state folder.'],
+              ['Mode and code are distinct', 'A mode update is a Room-backed state act. Activating changed guard code still follows its host or OpenCode plugin load seam; changing the mode does not reload code.'],
+              ['Is it working?', '`oc.sh delete_guard status` reads the live mode, static path policy and active backup decisions. A corrupt or unreadable source is named rather than reported as a healthy empty result.'],
+              ['Where it is written', '`docs/delete-guard.md`, *Identity and mode*. N-3 operations.delete_guard_mode in engine.sqlite3 is the live fact; `config/delete-guard.json` owns static path policy, not a second mode switch.'],
             ],
           },
           {code: [
-            '# oc.sh delete_guard status   (a real reading of 2026-11-24, shortened)',
-            'delete guard: enforce (switch)',
-            'last 24 h: refused 3 · would refuse (shadow) 0 · allowed after review 0 · refused after a DENY 0 · verdicts ALLOW 0 / DENY 3 / failed 0 · pending 0',
-            '  2026-11-24 06:11 refused … rm -rf /mnt/e/__delete_guard_probe_zz',
-            '      why: /mnt/e/__delete_guard_probe_zz is not inside a scratch, temp or worktree folder',
-            '  2026-11-24 06:11 verdict DENY (claude-opus-5-5 max) …',
+            '# read current facts; this does not run a delete',
+            'oc.sh delete_guard mode',
+            'oc.sh delete_guard status',
           ]},
         ],
       },
@@ -7257,7 +7260,7 @@ window.opcHelpContent = {
             ['`scripts/oc_backup.py` · `config/backup.json`', 'The backup: its groups, `plan_thinning`, `guarded_delete`, `shrink_alarms`, `run_library` and `_move_in` (the Library set), `verify_backup`, `restore_in_place`, `status_report`.'],
             ['`scripts/systemd/` · `scripts/windows/` · `scripts/sudoers/`', 'The unit files as shipped; the backup\'s watchdog and the tripwire\'s E: watcher; the one narrow sudo rule that group I needs.'],
             ['`scripts/oc_tripwire.py` · `scripts/windows/oc_tripwire_watch.ps1`', 'The tripwire: `Watcher.run` and `Watcher.trip`, `plan_freeze`, `pause_timers`, `interrupt_turns`, `compose_messages`; the drill is `scripts/oc_tripwire_drill.py`.'],
-            ['`scripts/claude_headless/delete_guard.py` · `delete_guard_shell.py` · `delete_guard_review.py`', 'The delete guard: the rules, the shell reader, the reviewer. `plugins/delete-guard.ts` is its OpenCode side; `scripts/oc_delete_guard.py` is `oc.sh delete_guard`.'],
+            ['`scripts/claude_headless/delete_guard.py` · `delete_guard_shell.py` · `scripts/backup/decisions.py`', 'The shared guard, shell reader and recorded approval owner. `plugins/delete-guard.ts` is its OpenCode side; `scripts/oc_delete_guard.py` is the bridge and CLI.'],
             ['`scripts/oc_history.py` · `config/session-history.json`', 'History: `capture` (the 15-minute copy), `sweep` (the daily run), `trim_plan`, `write_originals` and `prune` (trimming), `export_archive` (the monthly image).'],
             ['`scripts/oc_uncaptured.py` · `scripts/oc_usage_db.py`', 'What History lacks; the usage database, its timers and its own copy.'],
             ['`scripts/oc_archive_daily.py`', 'The daily archive: `run_daily`, `format_receipt_body`, `systemd_status`, `write_daily_report` and `prune_daily_reports`; its timer (`scripts/systemd/oc-archive-daily.{timer,service}`) and its Mail receipt.'],
