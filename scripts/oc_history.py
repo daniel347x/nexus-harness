@@ -628,6 +628,35 @@ class NeonCaptureError(RuntimeError):
         super().__init__(f'{code}: {message}')
 
 
+class ArchiveWriteRefused(RuntimeError):
+    """Typed refusal when an archive.sqlite3 session write is rejected without DB failure."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(f'{code}: {message}')
+
+
+def _canonical_purge_refusal(reading, session_id):
+    """Check canonical engine.sqlite3:purges via Room.purge outside archive.sqlite3 write transactions."""
+    ans = reading.purge(session_id)
+    if isinstance(ans, dict) and ans.get('ok') is True and isinstance(ans.get('data'), dict):
+        state = ans['data'].get('state')
+        if state in ('purged', 'deleting'):
+            return state, f'canonical purge state is {state}'
+        if state in ('pending', 'planned', 'withdrawn', 'plan_returned', 'restored'):
+            return None
+        raise RuntimeError(f'unexpected canonical purge state for {session_id}: {state!r}')
+    if (
+        isinstance(ans, dict)
+        and ans.get('ok') is False
+        and isinstance(ans.get('error'), dict)
+        and ans['error'].get('code') == 'not_found'
+    ):
+        return None
+    raise RuntimeError(f'Room.purge({session_id}) unreadable: {compact(ans)}')
+
+
 def _utc_iso(now=None):
     if now is None:
         return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
@@ -848,7 +877,7 @@ def attest_history_caller(
 #   id=opc-history@capture_neon,
 #   slice_labels=opc-history,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records, commits archive.sqlite3 and verifies readback first, then commits history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
+#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records, enforces canonical Room.purge state (refusing purged/deleting as archive_write_refused and Room errors fail-closed) before write_session, maps ArchiveWriteRefused directly to NeonCaptureError('archive_write_refused', ...) without misleading readback checksum mismatch, verifies stored_turns checksum on written or exact-witness unchanged writes before committing history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
 # ]
 def capture_neon(
     session_id,
@@ -936,18 +965,19 @@ def capture_neon(
         managed = session_row
         reading = room
         owned_room = None
-        if managed is None and not is_foreign:
+        if not is_foreign:
             if reading is None and store is not None:
                 from engine.room import Room
                 reading = Room.over(store)
-            elif reading is None:
-                from engine.room import Room
-                owned_room = Room.open()
-                stack.callback(owned_room.store.close)
-                reading = owned_room
-            managed = _room_data(reading.session(session_id, live=False), missing=True)
-            if managed is not None and recorded_esid is None:
-                recorded_esid = managed.get('engine_session_id')
+            if managed is None:
+                if reading is None:
+                    from engine.room import Room
+                    owned_room = Room.open()
+                    stack.callback(owned_room.store.close)
+                    reading = owned_room
+                managed = _room_data(reading.session(session_id, live=False), missing=True)
+                if managed is not None and recorded_esid is None:
+                    recorded_esid = managed.get('engine_session_id')
 
         engine_store = store if _writable_store(store) else None
         if engine_store is None and reading is not None:
@@ -985,9 +1015,20 @@ def capture_neon(
         )
         expected_body_sha256 = hashlib.sha256(compact(reduced.turns).encode('utf-8')).hexdigest()
 
+        if not is_foreign and reading is not None:
+            try:
+                refusal = _canonical_purge_refusal(reading, session_id)
+            except Exception as error:
+                raise NeonCaptureError('archive_write_failed', f'{key}: {error}') from None
+            if refusal is not None:
+                _, msg = refusal
+                raise NeonCaptureError('archive_write_refused', f'{key}: {msg}') from None
+
         try:
             written = write_session(
                 con, archive_row, reduced, settings=settings, _session_locked=_session_locked)
+        except ArchiveWriteRefused as error:
+            raise NeonCaptureError('archive_write_refused', f'{key}: {error}') from None
         except (HistoryBusy, sqlite3.Error, OSError, ValueError) as error:
             raise NeonCaptureError('archive_write_failed', f'{key}: {error}') from None
 
@@ -1322,7 +1363,7 @@ def _older_capture(new, old):
 #   id=opc-history@write_session,
 #   slice_labels=opc-history,opc-data-map,
 #   kind=ast,
-#   comment=Publish classifier-free native turns and optional facts with their offline aggregate in one transaction under the key lock; trimmed, older and unchanged legacy captures remain untouched, no new turn-author rows or live seal copies are written.,
+#   comment=Publish classifier-free native turns and optional facts with their offline aggregate in one archive.sqlite3 transaction (taking per-key history_session_locks when _session_locked=False): returns False strictly on exact witness match, raises ArchiveWriteRefused on older_capture, ignores retired legacy pruned_at, clears pruned_at to NULL, and advances archived_at past both old archived_at and legacy pruned_at.,
 # ]
 def write_session(con, row, reduced, *, ledger=None, unit_telemetry=None, settings=None, _session_locked=False):
     settings = oc_history_settings.load() if settings is None else settings
@@ -1344,11 +1385,20 @@ def write_session(con, row, reduced, *, ledger=None, unit_telemetry=None, settin
         con.execute('BEGIN IMMEDIATE')
         try:
             old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
-            if old is not None and (old['pruned_at'] is not None or old['witness'] == row['witness']
-                                    or _older_capture(row['witness'], old['witness'])):
+            if old is not None and old['witness'] == row['witness']:
                 con.rollback()
                 return False
-            row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old is not None else 0)
+            if old is not None and _older_capture(row['witness'], old['witness']):
+                con.rollback()
+                raise ArchiveWriteRefused(
+                    'older_capture',
+                    f"{row['key']}: incoming capture is older than archived witness",
+                )
+            row['archived_at'] = max(
+                now_ms(),
+                (old['archived_at'] + 1) if old is not None else 0,
+                ((old['pruned_at'] or 0) + 1) if old is not None else 0,
+            )
             row['pruned_at'] = None
             row['restored_at'] = old['restored_at'] if old is not None else None
             if old is not None and period_for(old['created_at']) != period_for(row['created_at']):
@@ -1368,7 +1418,8 @@ def write_session(con, row, reduced, *, ledger=None, unit_telemetry=None, settin
             con.commit()
             return True
         except BaseException:
-            con.rollback()
+            if con.in_transaction:
+                con.rollback()
             raise
 
 
@@ -1450,7 +1501,7 @@ def _archive_row(key, backend, ident, core, reduced, **fields):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and reporting post-C7 missing/blank transcript_path rows in neon_without_transcript_path.,
+#   comment=Copy native conversation bytes with Room-only attribution and exact name marks under the unified history_lock when mutating; guards Claude/OpenCode writes against canonical Room.purge state (purged/deleting skipped on unscoped scan, refused on explicit --session; Room errors and ArchiveWriteRefused older_capture fail loudly); enumerates post-C7 Neon via ordered Room.open_sessions(engine='antigravity', live=False) union paginated Room.purges_active + PK Room.session, capturing non-null transcript_path into archive.sqlite3 and history_captures with zero F_OFD_SETLK on ordinary live capture and reporting post-C7 missing/blank transcript_path rows in neon_without_transcript_path.,
 # ]
 def archive(con, selection, *, sources=None, room=None, settings=None, engine_store=None,
             recorded_by=None, require_caller=False, env=None, _lock_held=False):
@@ -1488,6 +1539,8 @@ def _archive_body(con, selection, *, sources, room, settings, engine_store, reco
             return
         if isinstance(error, NeonCaptureError):
             code = error.code
+        elif isinstance(error, ArchiveWriteRefused):
+            code = 'archive_write_refused'
         elif isinstance(error, oc_client.OpenCodeError):
             code = 'opencode_http_' + str(error.status)
         elif isinstance(error, FileNotFoundError):
@@ -1497,28 +1550,44 @@ def _archive_body(con, selection, *, sources, room, settings, engine_store, reco
         report['failed'] += 1
         report['failures'].append({'key': key, 'code': code, 'reason': str(error)})
 
-    def save(row, reduced):
-        if selection.program is not None and row['program_core'] != selection.program:
-            return
-        previous = old.get(row['key'])
-        if previous is not None and previous['witness'] == reduced.witness:
-            report['unchanged'] += 1
-            return
-        if selection.dry_run:
-            report['written'].append(row['key'])
-            report['archived'] += 1
-            return
-        try:
-            written = write_session(con, row, reduced, settings=settings)
-        except HistoryBusy:
-            report['deferred'].append(row['key'])
-            report['skipped'] += 1
-            return
-        report['archived' if written else 'unchanged'] += 1
-        if written:
-            report['written'].append(row['key'])
-
     with _opened_room(room if room is not None else sources.room) as reading:
+        def save(row, reduced):
+            if selection.program is not None and row['program_core'] != selection.program:
+                return
+            previous = old.get(row['key'])
+            if previous is not None and previous['witness'] == reduced.witness:
+                report['unchanged'] += 1
+                return
+            purge_sid = (
+                row['parent_key'].split(':', 1)[1]
+                if (row['backend'] == 'claude' and row.get('parent_key'))
+                else row['id']
+            )
+            refusal = _canonical_purge_refusal(reading, purge_sid)
+            if refusal is not None:
+                pstate, pmsg = refusal
+                if wanted is not None:
+                    failure(row['key'], ArchiveWriteRefused(pstate, f"{row['key']}: {pmsg}"))
+                else:
+                    report['skipped'] += 1
+                return
+            if selection.dry_run:
+                report['written'].append(row['key'])
+                report['archived'] += 1
+                return
+            try:
+                written = write_session(con, row, reduced, settings=settings)
+            except HistoryBusy:
+                report['deferred'].append(row['key'])
+                report['skipped'] += 1
+                return
+            except ArchiveWriteRefused as error:
+                failure(row['key'], error)
+                return
+            report['archived' if written else 'unchanged'] += 1
+            if written:
+                report['written'].append(row['key'])
+
         names = _room_names(reading)
         try:
             transcripts = sources.transcripts()
