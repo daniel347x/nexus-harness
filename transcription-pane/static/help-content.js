@@ -2420,18 +2420,17 @@ window.opcHelpContent = {
         sub: 'several windows, several logins, several plans: literally',
         lead: [
           '*"How does it work when you have a five-hour window, a one-week window, a one-month window, when you have multiple subscriptions that each have their one-week and one-month window … and GLM drains out of the same subscriptions?"*',
-          '**Four rules, all of them code (`oc.sh posture`):**',
-          '- **1 · Every window of every login is measured on its own:** its own percent used, its own reset, its own burn, measured only since its own last reset. Nothing is averaged across windows or across time.',
-          '- **2 · Logins are added, window kind by window kind.** The weekly windows of Claude\'s three logins make one row: their lines are summed, their burns are summed, and that one ratio is banded. Not the selected login, not the best one: the sum.',
-          '- **3 · A subscription reads as its worst window,** and names it: *decided by monthly*. A tie goes to its primary window.',
-          '- **4 · A call drains the plan it was sent through, never the model\'s maker.** GLM sent through z.ai counts against GLM; GLM sent through a DeepSeek plan counts against that plan.',
+          '**Keep the window evidence separate from the intended policy.** `oc.sh posture` reads provider windows, selected logins and recorded spend. Its `read_provider_meters` preserves the adapter\'s window and balance facts; it does not combine them into burns, ratios or bands.',
+          '- **The policy concepts remain:** measure each login and window separately, sum comparable window lines and burns across logins, then choose the worst window, with the primary window breaking a tie. Current posture does not implement that automatic window aggregation or reset-segmented burn.',
+          '- **Recorded spend follows the call\'s provider route**, not the model\'s maker. A dollar total is not a measured change in the plan\'s quota.',
+          '- **The examples below are historical, not current output.** Missing calculation and selection remain unresolved features; a formula is not another state reader.',
         ],
         cards: [
-          {cat: 'al-ask', title: 'Why different lengths need no rule of their own', lines: [
-            'The line already spreads each window\'s room over the hours left in *that* window. A five-hour window has a big line (Kimi\'s: 32.7 points an hour) and a month a tiny one (0.16), and each burn is compared only with its own line.',
+          {cat: 'al-ask', title: 'What the current pace display can show', lines: [
+            '`oc.sh usage_db pace --aim 95` uses `display_pace`: latest stored percent and reset for each provider, account and window, with display-only room per hour to that explicit aim. Missing percent or reset is not known. It does not compute reset-segmented burn, a family band or a directive.',
           ]},
           {cat: 'al-correct', title: 'What it does not do', lines: [
-            'Project one window onto another: spending a five-hour window also spends the week only as each meter moves. And see Go and Command Code directly: they have no meter, so their bands come from an estimate of our own calls. (Open Design has had a real weekly meter since the evening of 18 November.)',
+            'Do not project one window onto another or turn a call estimate into a provider meter. An adapter\'s reported windows, balances, status and notes are evidence; automatic burns, refill recognition, bands and login selection from them remain unresolved.',
           ]},
         ],
         items: [
@@ -2439,14 +2438,14 @@ window.opcHelpContent = {
           {
             id: 'al-w-logins', cat: 'al-ask', name: 'Several logins, one window kind', toc: 'Several logins',
             in: 'Three Claude logins, each with its own weekly reset.',
-            lives: 'One row, Claude weekly: Σ lines, Σ burns, one ratio. A login at 95% or more adds no line but still counts toward a wall.',
-            back: '**Code**.',
+            lives: 'The policy would sum comparable lines and burns across logins, not select the best login. Current posture reports the provider evidence and selected login; it does not compute that sum, a refill or a wall.',
+            back: '**Provider and Room facts** are read; automatic aggregation remains unresolved.',
             brief: [
               {title: 'What that means', lines: [
-                'The three logins are one pool of *points an hour that still land every login at 95% by its own reset*. A login near its reset counts as refilled, so its last few points are not mistaken for room. One spent login is not a wall while another has room: new work moves to the login with room instead.',
+                'The historical policy example targets each login at 95% by its own reset. Its near-reset refill and room-based switch are intended calculations, not current output or proof that a switch occurred.',
               ]},
             ],
-            runLabel: 'Example: 18 November, 20:23 UTC',
+            runLabel: 'Historical arithmetic · 18 November, 20:23 UTC · not current output',
             run: [
               'personal  (95 − 58) ÷  96.609 h = 0.383',
               'third     (95 − 88) ÷  82.609 h = 0.085',
@@ -2455,18 +2454,18 @@ window.opcHelpContent = {
               'Claude weekly burn = 0.0 + 0.0 + 0.836 = 0.836 an hour',
             ],
             fields: [
-              ['ChatGPT', 'The same, over its two accounts: 0.049 + 0.555 = 0.604.'],
+              ['ChatGPT', 'The historical example likewise sums two accounts: 0.049 + 0.555 = 0.604. It is not a current account count or selection.'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`: `line = sum(…)`, `burn_h6 = sum(…)`).',
+              '- Current source: `oc_posture.build_posture` and `render`; per-window display-only pace: `usage_db_quota.display_pace`.',
             ],
           },
           {
             id: 'al-w-windows', cat: 'al-ask', name: 'Several windows on one login', toc: 'Several windows',
             in: 'Kimi\'s five-hour and monthly windows; GLM\'s five-hour and weekly.',
-            lives: 'Each window kind is banded on its own; the subscription takes the worst, a tie going to its primary window.',
-            back: '**Code**.',
-            runLabel: 'Example: Kimi, 18 November, 20:23 UTC',
+            lives: 'The policy compares each window with its own line, then chooses the worst band with a primary-window tie break. Current posture does not compute those bands or that selection.',
+            back: '**Provider windows** are read; automatic comparison remains unresolved.',
+            runLabel: 'Historical Kimi example · 18 November, 20:23 UTC · not current output',
             run: [
               '5h            line 32.66   burn 4.54   ratio 0.14   cold',
               'monthly       line  0.16   burn 0.25   ratio 1.58   hot',
@@ -2474,32 +2473,32 @@ window.opcHelpContent = {
               '→ kimi hot (decided by monthly): the worst band; a tie; the primary window',
             ],
             fields: [
-              ['GLM', 'Five hours and a week, in credits (28,000 and 140,000), scaled to points by 100 ÷ limit. That evening both cold; the tie went to the primary: *glm cold (decided by weekly)*.'],
+              ['GLM', 'The historical five-hour and weekly example used limits of 28,000 and 140,000 credits, scaled by 100 ÷ limit. Both were cold; the tie went to weekly. These are not current limits or output.'],
               ['A whole worked trace', '{{al-example|A worked example}}.'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`) and `config/allocator-providers.json` (`allocator_providers.primary_windows()`).',
+              '- Read the actual provider window identities and resets. A configured primary window does not establish an implemented band selector.',
             ],
           },
           {
             id: 'al-w-lengths', cat: 'al-ask', name: 'Windows of different lengths', toc: 'Different lengths',
             in: 'Five hours, a week, a month: how are they compared?',
-            lives: 'They never are. Each burn is compared only with its own window\'s line, and that line already spreads the window\'s room over its own hours left.',
-            back: '**Code**.',
+            lives: 'The policy compares each burn only with its own window\'s line. Current posture does not compute those burns or comparisons; the separate pace display uses each window\'s own latest percent and reset.',
+            back: '**Display-only pace** is available; automatic burn comparison remains unresolved.',
             brief: [
-              {title: 'Kimi, the same evening', lines: [
-                'Five-hour window: 84 points of room over 2.6 hours, a line of 32.66 an hour, so a burn of 4.54 is cold. Month: 77 points of room over 484 hours, a line of 0.16, so a burn of 0.25 is hot. At that rate the month reaches 95% in about 306 hours, near 1 December, before its 9 December reset.',
+              {title: 'Historical Kimi arithmetic · not current output', lines: [
+                'In the 18 November example, five-hour room was about 84 points over 2.6 hours: line 32.66, burn 4.54, cold. Monthly room was about 77 points over 484 hours: line 0.16, burn 0.25, hot. The projected 95% crossing in about 306 hours belongs to that historical example, not a current forecast.',
               ]},
             ],
           },
           {
             id: 'al-w-route', cat: 'al-ask', name: 'One model, several plans', toc: 'GLM on several plans',
             in: 'GLM sent through z.ai, through Go, through Command Code, through Ollama.',
-            lives: 'Counted by the call\'s route, never by the model: z.ai → GLM; Go → Go; Command Code → Command Code; Ollama → Ollama.',
+            lives: 'Recorded dollars and calls are grouped by the recorded provider route: z.ai → GLM; Go → Go; Command Code → Command Code; Ollama → Ollama. That attribution is not a quota burn or a login-selection decision.',
             back: '**Code**.',
             brief: [
               {title: 'Why the route', lines: [
-                'The same model sold by several plans drains whichever plan carried the call. The reading knows the plan by the call\'s OpenCode provider: the route it went out on.',
+                '`oc_posture.aggregate_spend` groups recorded calls by provider family, program and Room session role. It does not infer which login spent quota from a model name or reconstruct an unrecorded route.',
               ]},
             ],
             runLabel: 'Exactly: a call\'s provider → the subscription it drains',
@@ -2516,48 +2515,46 @@ window.opcHelpContent = {
           {
             id: 'al-w-models', cat: 'al-ask', name: 'Several models on one plan', toc: 'Several models',
             in: 'DeepSeek, GLM and Kimi drawing on Go; GLM and DeepSeek on Ollama.',
-            lives: 'A plan with a meter (Kimi, z.ai, Ollama): the meter moves with every model, so its burn holds them all. A plan without one (Go, Command Code): its estimate adds the models up, each against its own allowance, and that estimate is banded. A model the plan\'s settings give no allowance is not counted at all.',
-            back: '**Code**.',
+            lives: 'Read the adapter\'s actual window scope and the recorded spend on that provider. Account-wide quota evidence and model-scoped limits are different facts. Current posture does not convert either into a combined burn, program share or band.',
+            back: '**Provider and recorded-call evidence**; automatic allocation arithmetic remains unresolved.',
             fine: [
-              '- The programs\' shares of a metered plan are then set by the API dollars on that route.',
-              '- A call on a model with no allowance in the plan\'s settings counts for nothing in the estimate; `oc.sh usage` adds a note saying how many such calls there were. Command Code\'s settings list four models. A call with no price row counts as zero, with a note too.',
-              '- Code: `scripts/oc_usage_ledger.py` (`_share_used`).',
+              '- A missing allowance or price is not zero capacity and is not permission to infer one. Keep any adapter estimate and its notes separate from a provider meter.',
+              '- Current source: `oc_posture.read_provider_meters`, `aggregate_spend` and `build_posture`; provider declarations: `config/allocator-providers.json`.',
             ],
           },
           {
             id: 'al-w-deepseek', cat: 'al-ask', name: 'The DeepSeek plans', toc: 'DeepSeek plans',
-            in: 'Go and Command Code: each with its own five-hour, weekly and monthly allowance, estimated. Open Design: a real weekly meter.',
-            lives: '**Banded from an estimate.** Go and Command Code have no real meter: every 5 minutes each window\'s percent is worked out from our own calls at list prices and stored; the reading bands each window that has a reset like a meter, labelled *estimated*, the month breaking a tie. Open Design is banded from its own meter, its week deciding.',
-            back: '**Code**.',
+            in: 'Provider windows and estimates must retain their actual source and scope.',
+            lives: '`oc.sh posture` reads the registered provider adapters and preserves their windows, balances, status and notes. It supplies no automatic bands, estimate-based tie break or peak-band bump. Missing automatic calculations remain unresolved, not replaced by a private estimate.',
+            back: '**Provider adapters** supply evidence; the historical estimate below is not current output.',
             brief: [
-              {title: 'The estimate, exactly', lines: [
-                'For each window: the sum, over the models used, of the dollars spent on that model in the window divided by that model\'s allowance in dollars; divided by the window\'s share; capped at 100%. Our own calls at list prices only: work on the same account from anywhere else is not seen.',
+              {title: 'The historical estimate, exactly', lines: [
+                'The historical estimate summed each model\'s dollars divided by its allowance, divided by the window share and capped at 100%. It counted our own calls at list prices only; other work on the account was not seen. These limits and shares are not current provider evidence.',
               ]},
-              {title: 'Ollama and Open Design are different', lines: [
-                'Ollama Cloud Max has a real monthly meter, in dollars. Open Design has had a real meter since the evening of 18 November (commit `d538f79a`): one weekly Coding Plan window in credits, with the provider\'s own reset, read through the saved Open Design login. It reports no five-hour or monthly window. Both are banded like any other subscription; Open Design\'s two wallets (subscription and recharge) show as balances, never as room.',
+              {title: 'Windows and balances are different', lines: [
+                'Use the actual adapter reply for the plan\'s window identities, units and resets. A wallet balance is not expiring window room. The historical Open Design weekly-meter arrival at commit `d538f79a` does not prove a current band, limit or account selection.',
               ]},
             ],
-            runLabel: 'Exactly',
+            runLabel: 'Historical estimate and settings · not current output',
             run: [
               'window % = Σ_models (USD on the model ÷ its allowance in USD) ÷ window share × 100    (at most 100)',
               'Go Plus:      deepseek-v4.1-flash 200 · deepseek-v4-pro 60 · glm-5.3-flash 180 · glm-5.3 120 · kimi-k3.1-pro 60 …',
               '              window shares: five hours 0.2 · a week 0.5 · a month 1',
               'Command Code: deepseek flash 100 · flash-fast 60 · glm-5.3-flash 100 · ling-3.1-flash 100',
-              'Open Design:  its month is still estimated (deepseek-v4.1-flash 600), shown in oc.sh usage, never banded',
+              'Open Design:  historical monthly estimate allowance deepseek-v4.1-flash 600; not a weekly provider meter',
               '# 18 November, 20:23 UTC: Go five hours 0.64% · week 22.2% · month 13.39%',
             ],
             fine: [
-              '- An estimate\'s age is the age of the last call load. The reading calls it stale 15 minutes after that load, and calls load every 15 minutes, so the estimates read *STALE* for a few minutes of most quarter-hours: normal, not a fault. The ledger wakes a load itself only after 45 minutes.',
-              '- A window with no reset has no line and no band. Go\'s five hours and Command Code\'s five hours and week are first-use windows: each opens on the first call that spends allowance after the last one ended, and has no band until then.',
-              '- Until the evening of 18 November (commit `776b38dc`) these plans had no band: spend in API dollars only. Open Design was banded from an estimate too, until its meter arrived (`d538f79a`); while that meter is configured, the reading never uses its estimate.',
-              '- Code: `scripts/oc_usage_ledger.py` (`_share_used`, `window_bounds`, `ledger_usage`); Open Design\'s meter, `scripts/oc_usage_opendesign.py`; the reading skips its estimate in `read_logins` (`scripts/oc_posture.py`).',
+              '- Read actual observed timestamps, status and notes. Current posture does not provide the old 15-minute staleness rule or 45-minute automatic load wake.',
+              '- `display_pace` reports pace not known when the latest stored percent or reset is absent. It does not synthesize a first-use reset, refill or burn series.',
+              '- Historical band implementations at commits `776b38dc` and `d538f79a` are not current runtime witnesses. Current source: `oc_posture.read_provider_meters`, `build_posture` and `render`.',
             ],
           },
           {
             id: 'al-w-not', cat: 'al-correct', name: 'What it does not handle', toc: 'Not handled',
             in: 'The cases the reading leaves out.',
-            lives: 'No projection from one window to another; no meter for Claude\'s five-hour limit; the Fable weekly sub-cap skipped; banked resets kept out of the bands.',
-            back: '**Nobody**, today.',
+            lives: 'Current posture does not compute window burns, aggregation, refill, bands, reserve/share adjustments or login proposals. Do not infer absent provider windows or treat a supplemental model cap or banked reset as account-wide room.',
+            back: '**Unresolved calculations** stay distinct from adapter evidence and policy intent.',
             fine: [
               '- Every case, covered or not: {{al-covered|Covered and not covered}}.',
             ],

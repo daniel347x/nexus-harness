@@ -803,3 +803,43 @@ def test_manager_question_help_supports_asks_and_original_message_answers():
     edges = "\n".join(_load_help_strings(entry_id="edges"))
     assert "Managers can't be asked" not in edges
     assert "which sends a fixed text" not in edges
+
+
+def test_allocator_window_overview_distinguishes_evidence_from_missing_policy():
+    text = "\n".join(_load_help_strings(entry_id="al-windows"))
+    for obsolete in ("Four rules, all of them code", "family_table", "read_logins",
+                     "The reading calls it stale 15 minutes", "The ledger wakes a load itself"):
+        assert obsolete not in text
+    for current in ("read_provider_meters", "display_pace", "display-only",
+                    "automatic window aggregation", "reset-segmented burn",
+                    "not current output", "unresolved"):
+        assert current in text
+
+
+def test_allocator_window_examples_keep_numbers_as_history_not_live_calculation():
+    for entry in ("al-w-logins", "al-w-windows", "al-w-lengths"):
+        text = "\n".join(_load_help_strings(entry_id=entry))
+        assert "historical" in text.lower()
+        assert "not current output" in text
+        assert "not compute" in text
+    logins = "\n".join(_load_help_strings(entry_id="al-w-logins"))
+    assert "0.383 + 0.085 + 0.441 = 0.909" in logins
+    assert "0.836" in logins
+    windows = "\n".join(_load_help_strings(entry_id="al-w-windows"))
+    assert "monthly:code" in windows
+    assert "ratio 1.58" in windows
+
+
+def test_allocator_plan_help_does_not_turn_estimates_into_bands_or_zero_defaults():
+    route = "\n".join(_load_help_strings(entry_id="al-w-route"))
+    models = "\n".join(_load_help_strings(entry_id="al-w-models"))
+    deepseek = "\n".join(_load_help_strings(entry_id="al-w-deepseek"))
+    for current in ("aggregate_spend", "recorded provider", "not a quota burn"):
+        assert current in route
+    assert "missing allowance or price is not zero capacity" in models
+    for obsolete in ("estimate is banded", "Banded from an estimate", "Both are banded",
+                     "Code`", "not counted at all"):
+        assert obsolete not in models + deepseek
+    for current in ("own calls", "historical estimate", "not current output",
+                    "no automatic bands", "unresolved"):
+        assert current in deepseek
