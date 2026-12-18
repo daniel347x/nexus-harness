@@ -196,3 +196,167 @@ def test_card_page_flag_records_a_named_page_before_sync(world):
     asyncio.run(cards.sync(wf, P, caller=S))
     assert [v for _, v, _ in wf.calls] == ["edit"]
     assert wf.calls[0][2]["node_handle"] == C
+
+
+def test_orphan_card_load_all_and_hydration_over_real_room(world):
+    """Historical card with no programs row loads via shared loader with full Owed, 10+earlier reports and briefs."""
+    orphan = "[ap:ORPH01]"
+    CardsStore(world).upsert_card(
+        P,
+        purpose_text="Current program purpose.",
+        purpose_at=NOW - 100,
+        purpose_by=S,
+        purpose_rev=1,
+        purpose_why="initial",
+    )
+    CardsStore(world).upsert_card(
+        orphan,
+        purpose_text="Historical card purpose.",
+        purpose_at=NOW - 500,
+        purpose_by="Manager-Session-400",
+        purpose_rev=1,
+        purpose_why="initial",
+        result_state="done",
+        result_text="Historical work finished.",
+        result_at=NOW - 400,
+        result_by="Conductor -001",
+    )
+    with world.write("prog") as tx:
+        for idx in range(102):
+            state = "open" if idx < 101 else "done"
+            tx.execute(
+                "INSERT INTO prog_owed VALUES (?, ?, 'action', ?, ?, 'batch', NULL, 1, ?, ?)",
+                (orphan, f"migrated-{idx}", f"Owed item {idx}", state, NOW - 400, NOW - 400),
+            )
+            tx.execute("INSERT INTO prog_owed_owners VALUES (?, ?, 'dan')", (orphan, f"migrated-{idx}"))
+        for idx in range(11):
+            rap = f"[ap:ORP{idx:03d}]"
+            rstate = "writing" if idx == 10 else "landed"
+            tx.execute(
+                "INSERT INTO prog_reports(report_ap, title, home_program, trigger_kind, state, created_at, "
+                "landed_at, landed_by, version) VALUES (?, ?, ?, 'stop', ?, ?, ?, ?, 1)",
+                (
+                    rap,
+                    f"Orphan report {idx}",
+                    orphan,
+                    rstate,
+                    NOW - 300 + idx,
+                    None if rstate == "writing" else NOW - 200 + idx,
+                    None if rstate == "writing" else "oc.sh html",
+                ),
+            )
+            if rstate == "writing":
+                tx.execute(
+                    "INSERT INTO prog_report_briefs(report_ap, seq, opened_at, opened_by) VALUES (?, 1, ?, ?)",
+                    (rap, NOW - 150, "ses_orphan_brief"),
+                )
+
+    room = Room.over(world, clock=lambda: NOW)
+    cards = pc.ProgramCards(store=world, clock=lambda: NOW)
+
+    loaded_orphan = cards.load(orphan, room=room)
+    assert loaded_orphan is not None
+    assert loaded_orphan["program_row_present"] is False
+    assert loaded_orphan["shows"] is None
+    assert loaded_orphan["title"] is None
+    assert loaded_orphan["pause_line"] is None
+    assert loaded_orphan["kind"] is None
+    assert len(loaded_orphan["owed"]["items"]) == 102
+    assert len(loaded_orphan["reports"]["items"]) == 11
+    assert loaded_orphan["reports"]["items"][-1] == {"earlier": 1}
+    assert loaded_orphan["reports"]["items"][0]["id"] == "ORP010"
+    assert loaded_orphan["reports"]["items"][0]["by"] == "ses_orphan_brief"
+    assert loaded_orphan["reports"]["by"] == "ses_orphan_brief"
+
+    orphan_note = pc.render_note(loaded_orphan)
+    assert "Historical card purpose." in orphan_note
+    assert "Paused ·" not in orphan_note
+    assert "+1 earlier, tagged #prog-html under this program" in orphan_note
+
+    loaded_live = cards.load(P, room=room)
+    assert loaded_live is not None
+    assert loaded_live["program_row_present"] is True
+    assert loaded_live["title"] == "Card target"
+    assert loaded_live["shows"] == "paused"
+    assert loaded_live["pause_line"].startswith("Paused · until forever")
+    assert "Paused · until forever" in pc.render_note(loaded_live)
+
+    assert cards.load("[ap:NOPE01]", room=room) is None
+
+    every = cards.all(room=room)
+    assert set(every) == {"CARD01", "ORPH01"}
+    assert every["CARD01"]["program_row_present"] is True
+    assert every["ORPH01"]["program_row_present"] is False
+
+    assert "strict" not in inspect.signature(pc.ProgramCards.load).parameters
+
+
+def test_three_way_distinction_real_floor_errors_malformed_envelopes_and_mirror_refusal(world):
+    """Absence, real reader-floor errors, malformed envelopes, and _mirror missing-both refusal stay strictly distinct."""
+    orphan = "[ap:ORPH02]"
+    CardsStore(world).upsert_card(orphan, purpose_text="Retained prose.")
+    cards = pc.ProgramCards(store=world, clock=lambda: NOW)
+
+    # 1. Preserved _mirror refusal when neither card nor programs row exists.
+    wf = PageWriter()
+    with pytest.raises(StateRefused) as missing_exc:
+        asyncio.run(cards.sync(wf, "[ap:NOPE02]", caller=S))
+    assert missing_exc.value.code == "not_found"
+    assert wf.calls == []
+
+    # 2. Strict malformed-envelope boundaries directly at room_data / room_items / display_card.
+    for bad in (
+        None,
+        "not-a-dict",
+        [],
+        {},
+        {"ok": 1, "data": {}},
+        {"ok": "true", "data": {}},
+        {"ok": True, "data": None},
+        {"ok": True, "data": []},
+        {"ok": True},
+        {"ok": True, "data": {}, "error": {"code": "bad"}},
+        {"ok": False},
+        {"ok": False, "code": None, "message": "x"},
+        {"ok": False, "code": 123, "message": "x"},
+        {"ok": False, "code": "", "message": "x"},
+    ):
+        with pytest.raises(ValueError):
+            pc.room_data(bad, missing=True)
+        with pytest.raises(ValueError):
+            pc.room_data(bad, missing=False)
+
+    for bad_items in (
+        None,
+        "bad",
+        {},
+        {"ok": 1, "items": []},
+        {"ok": True, "items": None},
+        {"ok": True, "items": {}},
+        {"ok": True},
+        {"ok": True, "items": [], "error": {"code": "bad"}},
+        {"ok": False},
+        {"ok": False, "code": None},
+    ):
+        with pytest.raises(ValueError):
+            pc.room_items(bad_items)
+
+    with pytest.raises(StateRefused) as err_exc:
+        pc.room_data({"ok": False, "code": "unknown_coverage", "message": "stale"}, missing=True)
+    assert err_exc.value.code == "unknown_coverage"
+
+    for bad_program in ("bad", 42, ["not", "mapping"]):
+        with pytest.raises(ValueError):
+            pc.display_card({"program": orphan}, bad_program, now=NOW)
+
+    # 3. Real Store reader-floor failure triggers StateRefused("unknown_coverage"), never None or partial card.
+    import sqlite3
+
+    with sqlite3.connect(world.path) as raw_conn:
+        raw_conn.execute("UPDATE engine_schema SET min_reader_version = 999 WHERE name = 'state'")
+        raw_conn.commit()
+    stale_room = Room.over(world, clock=lambda: NOW)
+    with pytest.raises(StateRefused) as floor_exc:
+        cards.load(orphan, room=stale_room)
+    assert floor_exc.value.code == "unknown_coverage"
+

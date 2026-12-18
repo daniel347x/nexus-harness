@@ -611,7 +611,7 @@ def program_kind(card=None, held=None) -> str | None:
 #   id=oc-view-now@fill_kinds,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Populate program_kind on every program row via Room.program_kind (currently ignores only None or not_found error codes so Room.program_kind's actual no_program and not_recorded refusals raise RuntimeError).,
+#   comment=Populate program_kind on every program row strictly from Room.program_kind, accepting only no_program and not_recorded absence codes and raising RuntimeError on any other error or malformed envelope.,
 # ]
 def fill_kinds(rows, *, room=None) -> None:
     """Set `program_kind` on every program row strictly from Room.program_kind."""
@@ -625,11 +625,17 @@ def fill_kinds(rows, *, room=None) -> None:
     try:
         for r in missing:
             ans = opened.program_kind(r.handle)
-            if isinstance(ans, dict) and ans.get("ok") is not False and not ans.get("error"):
-                data = ans.get("data")
-                val = data.get("kind") if isinstance(data, dict) else data
-                r.program_kind = program_kind(r.card, held=val)
-            elif _room_error_code(ans) not in (None, "not_found"):
+            if (
+                isinstance(ans, dict)
+                and ans.get("ok") is True
+                and ans.get("error") is None
+                and isinstance(ans.get("data"), dict)
+                and ans["data"].get("kind") in ("full", "quick")
+            ):
+                r.program_kind = program_kind(r.card, held=ans["data"]["kind"])
+            elif isinstance(ans, dict) and ans.get("ok") is False and _room_error_code(ans) in ("no_program", "not_recorded"):
+                continue
+            else:
                 raise RuntimeError(f"Room.program_kind({r.handle}): {_room_error(ans)}")
     finally:
         if owned:
@@ -744,6 +750,8 @@ def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s
         return "needs_you", res_state
     if shows == "attention":
         return "needs_you", "attention"
+    if info is None:
+        return "finished", res_state or "no program row"
     return "finished", res_state or lifecycle or shows or "idle"
 
 
@@ -786,7 +794,7 @@ def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
         for handle in prog_handles:
             members = prog_groups[handle]
             info = execution.get(handle)
-            card = ProgramCards().load(handle, room=shared)
+            card = ProgramCards().load(handle, room=shared, program=None if info is None else info["program"])
             holder = (info or {}).get("holder") or {}
             cid = holder.get("holder") or holder.get("session_id") or holder.get("session")
             conductors = [s for s in members if str(s.get("role") or _meta(s).get("role") or "").lower() == "conductor"]
@@ -1029,13 +1037,18 @@ def starred_beyond(rows: list[Row], *, room=None) -> list[str]:
                 continue
             handle = f"[ap:{core}]"
             ans = opened.program(handle, live=False)
-            if isinstance(ans, dict) and ans.get("ok") is not False and not ans.get("error"):
-                info = ans.get("data") if isinstance(ans.get("data"), dict) else None
-            elif _room_error_code(ans) == "not_found":
+            if (
+                isinstance(ans, dict)
+                and ans.get("ok") is True
+                and ans.get("error") is None
+                and isinstance(ans.get("data"), dict)
+            ):
+                info = ans["data"]
+            elif isinstance(ans, dict) and ans.get("ok") is False and _room_error_code(ans) == "not_found":
                 info = None
             else:
                 raise RuntimeError(f"Room.program({handle}): {_room_error(ans)}")
-            card = ProgramCards().load(handle, room=opened)
+            card = ProgramCards().load(handle, room=opened, program=info)
             group_kind, _ = _classify_program(info, card, busy=[], now_s=now_s)
             if group_kind == "needs_you":
                 out.append(handle)
@@ -1370,13 +1383,18 @@ def _named_row(handle: str, *, room=None) -> Row:
     opened = Room.open() if owned else room
     try:
         ans = opened.program(handle, live=False)
-        if isinstance(ans, dict) and ans.get("ok") is not False and not ans.get("error"):
-            info = ans.get("data") if isinstance(ans.get("data"), dict) else None
-        elif _room_error_code(ans) == "not_found":
+        if (
+            isinstance(ans, dict)
+            and ans.get("ok") is True
+            and ans.get("error") is None
+            and isinstance(ans.get("data"), dict)
+        ):
+            info = ans["data"]
+        elif isinstance(ans, dict) and ans.get("ok") is False and _room_error_code(ans) == "not_found":
             info = None
         else:
             raise RuntimeError(f"Room.program({handle}): {_room_error(ans)}")
-        card = ProgramCards().load(handle, room=opened)
+        card = ProgramCards().load(handle, room=opened, program=info)
         group_kind, reason = _classify_program(info, card, busy=[], now_s=time.time())
         title = (info or {}).get("title") or (card or {}).get("title") or "name unavailable"
         sealed = str((info or {}).get("lifecycle") or "").lower() == "sealed"
@@ -1454,16 +1472,16 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, room=
         for core in added:
             handle = f"[ap:{core}]"
             h = history[core]
-            info = roots.get(core) or {}
+            info = roots.get(core)
             card = ProgramCards().load(handle, room=opened)
             group_kind, reason = _classify_program(info, card, busy=[], now_s=time.time())
-            title = info.get("title") or (card or {}).get("title") or h.get("title") or "(untitled)"
-            sealed = str(info.get("lifecycle") or "").lower() == "sealed"
+            title = (info or {}).get("title") or (card or {}).get("title") or h.get("title") or "(untitled)"
+            sealed = str((info or {}).get("lifecycle") or "").lower() == "sealed"
             extra_rows.append(Row(
                 ("program", handle), "program", handle, title, group_kind, reason,
                 h.get("last") or 0, [], None, None, None, card,
                 open_owed(card), sealed,
-                trimmed=True, program_kind=program_kind(card, held=info.get("kind")),
+                trimmed=True, program_kind=program_kind(card, held=(info or {}).get("kind")),
             ))
     finally:
         if owned:

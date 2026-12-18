@@ -517,11 +517,21 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _card_show_header(card: Any, prog_id: str) -> str:
+    """Format the --show header honestly without inventing a title or program lifecycle."""
+    title = card.get("title") if isinstance(card, Mapping) else None
+    if title:
+        return f"📇 Card · {title} · {prog_id}"
+    if isinstance(card, Mapping) and card.get("program_row_present") is False:
+        return f"📇 Card · {prog_id} (no current program row)"
+    return f"📇 Card · {prog_id}"
+
+
 # @beacon[
 #   id=oc-card@run,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, unifies --show and post---sync/--card-page --show onto ProgramCards(store=active_store).load, checks I-3 caller and hold, forwards selected store into ProgramCards(store=active_store), loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
+#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, unifies --show and post---sync/--card-page --show onto ProgramCards(store=active_store).load (rendering historical cards cleanly with '(no current program row)' when program_row_present is False without inventing a title or lifecycle), checks I-3 caller and hold, forwards selected store into ProgramCards(store=active_store), loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
 # ]
 async def run(
     args: argparse.Namespace,
@@ -598,8 +608,7 @@ async def run(
         if args.json:
             print(json.dumps(card, ensure_ascii=False, indent=2))
         else:
-            label = card.get("title") or card.get("program") or prog_id
-            print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
+            print(f"{_card_show_header(card, prog_id)}\n\n{render_note(card)}")
         return 0
 
     caller = identity.session_identity(env)
@@ -700,8 +709,7 @@ async def run(
                 else:
                     from program_cards import render_note
 
-                    label = display.get("title") or display.get("program") or prog_id
-                    print(f"📇 Card · {label} · {prog_id}\n\n{render_note(display)}")
+                    print(f"{_card_show_header(display, prog_id)}\n\n{render_note(display)}")
             elif args.json:
                 print(json.dumps({"program": prog_id, "card_ap": page_handle}, ensure_ascii=False, indent=2))
             else:
@@ -714,8 +722,7 @@ async def run(
         elif args.show:
             from program_cards import render_note
 
-            label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
-            print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
+            print(f"{_card_show_header(card, prog_id)}\n\n{render_note(card)}")
         else:
             label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
             print(f"📇 Card updated · {prog_id} · {label}")

@@ -879,3 +879,250 @@ def test_card_owner_other_view_sites_and_deletion_contract(monkeypatch) -> None:
         assert "stale_result" not in now_src
     finally:
         store.close()
+
+
+def test_historical_cards_without_program_rows_across_view_routes_over_real_room(monkeypatch, tmp_path: Path) -> None:
+    """Real Store/Room regressions for bare view (starred_beyond), named view + fill_kinds, program_rows, and history_rows."""
+    import inspect
+    import oc_view_find
+    import oc_view_now
+    import program_cards
+    from engine.mark.schema import ensure as ensure_mark_schema
+    from engine.mark.store import MarkStore
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ensure as ensure_reports_schema
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    now = 1_800_000_000.0
+    store = Store.open(tmp_path / "view_orphans.sqlite3", create=True)
+    state_schema.ensure(store)
+    ensure_mark_schema(store)
+    cards = CardsStore(store, clock=lambda: now)
+    ensure_reports_schema(store)
+    marks = MarkStore(store, clock=lambda: now)
+
+    live_p = "[ap:LIVE01]"
+    nokind_p = "[ap:NOKIND]"
+    done_orph = "[ap:H2RING]"
+    halt_orph = "[ap:ORPHLT]"
+    null_orph = "[ap:2PBCVN]"
+
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, lifecycle, paused_until, pause_why, pause_ref, started_at) "
+                "VALUES (?, 'full', 'Live Paused Program', 'open', 'forever', 'Dan asked', '[ap:WORD01]', ?)",
+                (live_p, now - 5000),
+            )
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, lifecycle, started_at) "
+                "VALUES (?, NULL, 'Unrecorded Kind Program', NULL, ?)",
+                (nokind_p, now - 4000),
+            )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, program, role, seat, seat_number, holds_seat, covered_seq, "
+                "started_at, close_on_done, label) "
+                "VALUES ('ses_live01', 'opencode', ?, 'conductor', ?, 1, 1, 0, ?, 0, 'Conductor -001')",
+                (live_p, f"program:{live_p}", now - 4500),
+            )
+
+        cards.upsert_card(
+            live_p,
+            purpose_text="Current live program.",
+            purpose_at=now - 4500,
+            purpose_by="Manager-Session-442",
+            purpose_rev=1,
+            purpose_why="initial",
+            progress_text="50% · running",
+            progress_at=now - 1000,
+            progress_by="Conductor -001",
+            updated_at=now - 1000,
+        )
+        cards.upsert_card(
+            nokind_p,
+            purpose_text="Program with kind not recorded.",
+            purpose_at=now - 3500,
+            purpose_by="Manager-Session-442",
+            purpose_rev=1,
+            purpose_why="initial",
+            result_state="done",
+            result_text="Done without kind.",
+            result_at=now - 3000,
+            result_by="Conductor -001",
+            updated_at=now - 3000,
+        )
+        cards.upsert_card(
+            done_orph,
+            purpose_text="Historical done card.",
+            purpose_at=now - 200_000,
+            purpose_by="Manager-Session-300",
+            purpose_rev=1,
+            purpose_why="initial",
+            result_state="done",
+            result_text="Historical done result.",
+            result_at=now - 190_000,
+            result_by="Conductor -001",
+            updated_at=now - 190_000,
+        )
+        cards.upsert_card(
+            halt_orph,
+            purpose_text="Historical halted card.",
+            purpose_at=now - 200_000,
+            purpose_by="Manager-Session-301",
+            purpose_rev=1,
+            purpose_why="initial",
+            result_state="halted",
+            result_text="Historical halt needs Dan.",
+            result_at=now - 180_000,
+            result_by="Conductor -002",
+            updated_at=now - 180_000,
+        )
+        cards.upsert_card(
+            null_orph,
+            purpose_text="Historical null-result card.",
+            purpose_at=now - 210_000,
+            purpose_by="Manager-Session-302",
+            purpose_rev=1,
+            purpose_why="initial",
+            result_state=None,
+            updated_at=now - 210_000,
+        )
+        with store.write("prog") as tx:
+            tx.execute(
+                "INSERT INTO prog_owed VALUES (?, 'migrated-h2', 'action', 'Check historical result', 'open', 'batch', NULL, 1, ?, ?)",
+                (done_orph, now - 190_000, now - 190_000),
+            )
+            tx.execute("INSERT INTO prog_owed_owners VALUES (?, 'migrated-h2', 'dan')", (done_orph,))
+            tx.execute(
+                "INSERT INTO prog_owed VALUES (?, 'migrated-hl', 'decision', 'Answer historical halt', 'open', 'immediate', NULL, 1, ?, ?)",
+                (halt_orph, now - 180_000, now - 180_000),
+            )
+            tx.execute("INSERT INTO prog_owed_owners VALUES (?, 'migrated-hl', 'dan')", (halt_orph,))
+
+        marks.set_mark(f"program:{done_orph}", "star", value="1")
+        marks.set_mark(f"program:{halt_orph}", "star", value="1")
+        marks.set_mark(f"program:{null_orph}", "star", value="1")
+
+        room = Room.over(store, clock=lambda: now)
+
+        # 1. Bare view starred_beyond succeeds over all orphan stars; includes only halted orphan.
+        beyond = oc_view_now.starred_beyond([], room=room)
+        assert beyond == [halt_orph]
+
+        # 2. Named view + fill_kinds over orphan done, orphan null-result, and unrecorded-kind live program.
+        row_done = oc_view_now._named_row(done_orph, room=room)
+        oc_view_now.fill_kinds([row_done], room=room)
+        assert row_done.program_kind is None
+        assert row_done.group == "finished"
+        assert row_done.reason == "done · no session observed"
+        assert row_done.sealed is False
+        assert row_done.card is not None
+        assert row_done.card["program_row_present"] is False
+        assert row_done.card["shows"] is None
+        assert row_done.card["title"] is None
+        assert row_done.card["pause_line"] is None
+        assert [i["owed_id"] for i in row_done.owed] == ["migrated-h2"]
+
+        row_null = oc_view_now._named_row(null_orph, room=room)
+        oc_view_now.fill_kinds([row_null], room=room)
+        assert row_null.program_kind is None
+        assert row_null.group == "finished"
+        assert row_null.reason == "no program row · no session observed"
+        assert "idle" not in row_null.reason
+        assert row_null.sealed is False
+        assert row_null.card is not None and row_null.card["program_row_present"] is False
+
+        row_nokind = oc_view_now._named_row(nokind_p, room=room)
+        oc_view_now.fill_kinds([row_nokind], room=room)
+        assert row_nokind.program_kind is None
+        assert row_nokind.card is not None and row_nokind.card["program_row_present"] is True
+
+        # 3. program_rows reuses verified program row and handles an orphan session handle cleanly.
+        win = _window_for_real_room(room, now, [(live_p, "ses_live01"), (null_orph, "ses_orph01")])
+        prog_rows = oc_view_now.program_rows(win, now_ms=now * 1000, room=room)
+        by_h = {r.handle: r for r in prog_rows if r.kind == "program"}
+        assert by_h[live_p].card["program_row_present"] is True
+        assert by_h[live_p].card["shows"] == "paused"
+        assert by_h[live_p].card["pause_line"].startswith("Paused · until forever")
+        assert by_h[null_orph].card["program_row_present"] is False
+        assert by_h[null_orph].group == "finished"
+        assert by_h[null_orph].reason == "no program row"
+
+        # 4. history_rows uses roots.get(core) (None when absent) and leaves load's program=_UNSET.
+        fake_history = {
+            "H2RING": {"title": "Historical H2", "first": (now - 200_000) * 1000, "last": (now - 100) * 1000, "conversations": 1, "trimmed": 1},
+            "2PBCVN": {"title": "Historical Null", "first": (now - 210_000) * 1000, "last": (now - 90) * 1000, "conversations": 1, "trimmed": 1},
+            "LIVE01": {"title": "Live Paused", "first": (now - 5000) * 1000, "last": (now - 80) * 1000, "conversations": 1, "trimmed": 1},
+        }
+        monkeypatch.setattr(oc_view_find, "read_history", lambda: (fake_history, None))
+        empty_win = oc_view_now.Window(sessions=[], status={}, status_ok=True, room={"room": room, "active": set()})
+        hist_rows = oc_view_now.history_rows([], (now - 500) * 1000, empty_win, room=room)
+        h_by_handle = {r.handle: r for r in hist_rows}
+        assert h_by_handle[done_orph].card["program_row_present"] is False
+        assert h_by_handle[done_orph].group == "finished" and h_by_handle[done_orph].reason == "done"
+        assert [i["owed_id"] for i in h_by_handle[done_orph].owed] == ["migrated-h2"]
+        assert h_by_handle[null_orph].card["program_row_present"] is False
+        assert h_by_handle[null_orph].group == "finished" and h_by_handle[null_orph].reason == "no program row"
+        assert h_by_handle[live_p].card["program_row_present"] is True
+        assert h_by_handle[live_p].card["shows"] == "paused"
+        assert h_by_handle[live_p].card["pause_line"].startswith("Paused · until forever")
+
+        # 5. Strict malformed-envelope boundaries on fill_kinds, starred_beyond, and _named_row.
+        class _MalformedBoundaryRoom:
+            def __init__(self, real_room, *, program_ans=None, kind_ans=None):
+                self._real = real_room
+                self._program_ans = program_ans
+                self._kind_ans = kind_ans
+                self.store = real_room.store
+
+            def marks(self, **kwargs):
+                return self._real.marks(**kwargs)
+
+            def program(self, handle, **kwargs):
+                return self._program_ans
+
+            def program_kind(self, handle):
+                return self._kind_ans
+
+        bad_data_room = _MalformedBoundaryRoom(room, program_ans={"ok": True, "data": None})
+        with pytest.raises(RuntimeError, match="Room.program"):
+            oc_view_now.starred_beyond([], room=bad_data_room)
+        with pytest.raises(RuntimeError, match="Room.program"):
+            oc_view_now._named_row(done_orph, room=bad_data_room)
+
+        for stale_kind_ans in (
+            {"ok": False, "code": "not_found", "error": {"code": "not_found", "message": "old code"}},
+            {"ok": False, "error": {}},
+            {"ok": True, "data": None},
+        ):
+            bad_kind_room = _MalformedBoundaryRoom(room, kind_ans=stale_kind_ans)
+            fresh_row = oc_view_now.Row(
+                ("program", done_orph), "program", done_orph, "T", "finished", "done", 0, [],
+                None, None, None, None, [], False, program_kind=None,
+            )
+            with pytest.raises(RuntimeError, match="Room.program_kind"):
+                oc_view_now.fill_kinds([fresh_row], room=bad_kind_room)
+
+        # 6. Real reader-floor error on fill_kinds / starred_beyond / _named_row propagates visibly.
+        import sqlite3
+
+        with sqlite3.connect(store.path) as raw_conn:
+            raw_conn.execute("UPDATE engine_schema SET min_reader_version = 999 WHERE name = 'state'")
+            raw_conn.commit()
+        stale_room = Room.over(store, clock=lambda: now)
+        fresh_row2 = oc_view_now.Row(
+            ("program", done_orph), "program", done_orph, "T", "finished", "done", 0, [],
+            None, None, None, None, [], False, program_kind=None,
+        )
+        with pytest.raises(RuntimeError, match="unknown_coverage"):
+            oc_view_now.fill_kinds([fresh_row2], room=stale_room)
+        with pytest.raises(RuntimeError, match="unknown_coverage"):
+            oc_view_now._named_row(done_orph, room=stale_room)
+
+        # Deletion check: dead strict=False parameter removed from ProgramCards.load.
+        assert "strict" not in inspect.signature(program_cards.ProgramCards.load).parameters
+    finally:
+        store.close()
+

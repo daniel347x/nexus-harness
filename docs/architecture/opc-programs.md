@@ -44,7 +44,7 @@ flowchart TB
     REQ["Manager App (:9911) HTTP request<br/>(no follower thread · no RAM snapshot · no SealQueue)"]
     HUB["transcription-pane/app_room_hub.py<br/>open_room(): short Store.reader(raise_on_stale=True) under pane_room.SQLITE_READ_LOCK<br/>engine_status(): live systemctl show oc-engine (never stored)<br/>failure -> RoomUnavailableError / StaleBuildError / EngineStatusError"]
     PR["transcription-pane/pane_room.py<br/>SerializedConnection · SerializedCursor<br/>bounded keyset drains: drain_programs · drain_socket · drain_marks · drain_program_sessions<br/>(raises RoomDrainError on failed page or repeated cursor)"]
-    PC["transcription-pane/pane_program_cards.py<br/>seal_block(room) · snapshot(room) · program_card(room, core) · progress(room, cores)<br/>reads Room directly per request; unrecorded facts -> None (CardReadError on fail)"]
+    PC["transcription-pane/pane_program_cards.py<br/>seal_block(room) · snapshot(room) · program_card(room, core) · progress(room, cores)<br/>delegates card reads/projection to ProgramCards.load on caller's borrowed request_room Room<br/>(snapshot/program_card pass verified row|None; progress omits program -> _UNSET PK lookup;<br/>full Owed + 10 visible Reports with earlier count &amp; briefs; StateRefused/ValueError -> CardReadError)"]
     UNI["transcription-pane/universe.py<br/>project(room, view, now_ms, claude_rows, opencode_rows)<br/>membership(room) & sealed_cores(room) per request (zero backend/Workflowy reads)"]
     OCP["transcription-pane/opencode_programs.py<br/>OpenCodePrograms: membership from Room open OpenCode IDs,<br/>display facts from live GET /api/session, glances from opencode_records.read_conversation<br/>(zero cache; raises Unavailable on error)"]
 

@@ -118,13 +118,16 @@ APP_ROOM_CALLS = [
     ("open_sessions", (), {"role": "manager", "live": False}),                         # claude_live.py
     ("open_sessions", (), {"socket": "[ap:ABC123]"}),                                  # pane_room / view_writer
     ("open_sessions", (), {"program": "[ap:ABC123]"}),                                 # pane_room.py
+    ("owed", (), {"program": "[ap:ABC123]", "limit": 20}),                             # pane_program_cards -> ProgramCards.load
     ("program", ("[ap:ABC123]",), {}),                                                 # pane_room / cards
-    ("program", ("[ap:ABC123]",), {"live": False}),                                    # pane_tokens / view_writer
+    ("program", ("[ap:ABC123]",), {"live": False}),                                    # pane_tokens / view_writer / ProgramCards.load
     ("program_kind", ("[ap:ABC123]",), {}),                                            # pane_tokens.py
     ("programs", (), {"limit": 200, "cursor": None}),                                  # pane_room.drain_programs
     ("programs", (), {"include_sealed": True}),                                        # server.py
     ("programs", (), {"limit": 200, "cursor": None, "include_sealed": True}),          # cards / universe
     ("purge", (SID_X,), {}),                                                           # server.py
+    ("reports", (), {"program": "[ap:ABC123]", "include_also": True,
+                     "include_briefs": True, "limit": 20}),                            # pane_program_cards -> ProgramCards.load
     ("seat", ("role:primary",), {}),                                                   # standing / view_writer
     ("seat", ("program:[ap:ABC123]",), {}),                                            # view_writer.py
     ("seat_latest_number", ("role:primary",), {}),                                     # claude_launch.py

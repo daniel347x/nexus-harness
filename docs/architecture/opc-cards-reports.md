@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-cards-reports`, `opc-html-report`.
 **Related diagrams:** [program core](opc-program-core.md) (`opc-program-core`), [programs](opc-programs.md) (`opc-programs`), [boom](opc-boom.md) (`opc-boom`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [nexus-data export](opc-export.md) (`opc-export`), [seat allocator](opc-allocator.md) (`opc-allocator`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Writer and one-way sync coverage (§1–§2) replaced whole against merged `2a578068a` source (`scripts/oc_{card,pause,seal,promote,html,records_check,ledger}.py`, `scripts/program_cards.py`, `scripts/engine/prog/{store,cards,reports}.py`, `scripts/engine/app/pairings.py` `is_dan_door`, `scripts/engine/operations/fillers.py` `X5`/`X7`, `scripts/engine/alloc/fillers.py` `X7`, `transcription-pane/static/*`; `9h` App UI, Wave 26 `oc_seal.py` `_stop_session_engine` routing, `[ap:95BZJ7]`, and `[ap:ERM79I]` applied). Current card read and projection seam (§3) grounded against `019f4860e` source (`scripts/program_cards.py`, `scripts/oc_card.py`, `scripts/oc_view_now.py`, `transcription-pane/pane_program_cards.py`, `transcription-pane/server.py`, `scripts/engine/room.py`, `scripts/engine/prog/cards.py`).
+**Status:** Writer and one-way sync coverage (§1–§2) replaced whole against merged `2a578068a` source (`scripts/oc_{card,pause,seal,promote,html,records_check,ledger}.py`, `scripts/program_cards.py`, `scripts/engine/prog/{store,cards,reports}.py`, `scripts/engine/app/pairings.py` `is_dan_door`, `scripts/engine/operations/fillers.py` `X5`/`X7`, `scripts/engine/alloc/fillers.py` `X7`, `transcription-pane/static/*`; `9h` App UI, Wave 26 `oc_seal.py` `_stop_session_engine` routing, `[ap:95BZJ7]`, and `[ap:ERM79I]` applied). Shared card read and projection seam (§3) replaced in place for Track A (`[ap:V7FB2T]` rev 2, cleared by `[ap:9GN55S]` and `[ap:DZEMBX]`) across `scripts/program_cards.py`, `scripts/oc_card.py`, `scripts/oc_view_now.py`, and `transcription-pane/pane_program_cards.py`.
 
 Unit 5 owns the stop verb (`oc_card.py`), program pause (`oc_pause.py`), single-act seal (`oc_seal.py`), promotion (`oc_promote.py`), one-way card rendering (`ProgramCards.sync`), pure HTML report store (`oc_html.py` / `ReportsStore`), and syntax-only `oc_records_check.py`. Manager App Seal and Pause presses (`9h` frontend) are admitted strictly through F4's Dan-door predicate (`engine/app/pairings.py:is_dan_door`). Non-OpenCode engine stops during `oc_seal.finish` route through `oc_seat._stop_session_engine`. Workflowy is strictly a one-way display surface for cards and reports — zero state is read back from Workflowy.
 
@@ -50,63 +50,37 @@ flowchart LR
 - **Door admission (`[ap:95BZJ7]` + `9h` UI):** `is_dan_door` (`cloudflare_access:<email>` | `paired:<credential_id>`) gates App Seal presses and passes `door` into `oc_seal.seal` / `oc_seal.finish` (display-only `close_door`/`sealed_door` columns stay removed).
 - **Deleted whole:** legacy bookkeeping/rows/migration modules, `scripts/oc_seal_ledger.py`, `scripts/oc_policy.py`, `prog_cards.kind` / `CardsNotMigrated`, `prog_meta`, `last_rendered_sha256`, pause root-note mirrors, seal quiescence/archive spawns, HTML Workflowy tag/ancestor scrapes, and retired Workflowy type-label metadata (`[ap:ERM79I]`).
 
-## 3. Current card read and projection seam (Before · `019f4860e`)
+## 3. Shared card read and projection seam (Track A · `[ap:V7FB2T]` rev 2)
 
-`prog_cards`, `prog_owed` (`ON DELETE CASCADE` to `prog_cards`), and `prog_reports*` carry **zero foreign key** to `programs(id)` (`scripts/engine/prog/cards.py:30-58`), so retained historical cards can exist without a current `programs` row. On current `019f4860e` source, card reads split across **two divergent paths** over `Room` (`scripts/engine/room.py`):
-
-1. **Shared loader (`scripts/program_cards.py` `ProgramCards.load` / `.all`):** reads untruncated Owed and Reports (with `briefs`), then calls `room_data(room.program(handle, live=False))` **without `missing=True`** (`program_cards.py:358`), raising `StateRefused("not_found")` whenever no `programs` row exists — crashing `oc.sh card --show`, `ProgramCards.all()`, and `oc.sh view` (`program_rows`, `starred_beyond`, `_named_row`, `history_rows`).
-2. **Second direct App reader (`transcription-pane/pane_program_cards.py` `_card`):** bypasses `ProgramCards.load()` and calls `Room.card()` + `typed_card()` directly (`pane_program_cards.py:62-65`), inheriting `Room.card()`'s hardcoded `owed` cap (`limit=100`) and `reports` cap (`limit=10`, no `prog_report_briefs`, so writing-report `by` is always `None`); `_entry()` skips `display_card()` when `row is None` (`:70-73`), and `progress()` (`:146-159`) performs **no `Room.program` read and no `display_card()` call**.
+`prog_cards`, `prog_owed` (`ON DELETE CASCADE` to `prog_cards`), and `prog_reports*` carry **zero foreign key** to `programs(id)` (`scripts/engine/prog/cards.py`), so retained historical cards can exist without a current `programs` row. Every CLI, view, and V1 Manager App card reader delegates to **one shared loader and projection contract** in `scripts/program_cards.py` over `Room` (`scripts/engine/room.py`), forwarding any already-open borrowed request `Room` (opening no second reader or lock and never closing a borrowed `Store`; production `server.py:request_room` opens `Room.open()` and closes it in `finally`, with per-query snapshots allowing bounded display staleness rather than cross-call atomicity; borrowed stores may be writable while the loader is read-only by its invoked Room methods):
 
 ```mermaid
 flowchart LR
-    subgraph CLI_VIEW["CLI & View Readers (via ProgramCards.load · CRASH on absent programs row)"]
-        OCC["oc.sh card [ap:P] --show [--json]<br/>scripts/oc_card.py:run (:560-578, :668-679)<br/>calls ProgramCards(store=active_store).load(prog_id)<br/>main() catches StateRefused -> exit 1"]
-        VIEW["oc.sh view (bare / -v / named / History)<br/>scripts/oc_view_now.py<br/>program_rows (:789) · starred_beyond (:1038)<br/>_named_row (:1379) · history_rows (:1458 -> roots or {})<br/>+ fill_kinds (:632 rejects no_program & not_recorded)<br/>+ _classify_program (:747 emits 'idle' when info=None & result empty)"]
-        FIND["oc.sh view --find<br/>scripts/oc_view_find.py:room_programs (:228-265)<br/>iterates Room.programs(include_sealed=True) -> ProgramCards.load (existing programs rows only)"]
+    subgraph CALLERS["Shared Card Read Callers (One Contract · Zero Second Loader)"]
+        CLI["oc.sh card [ap:P] --show [--json]<br/>scripts/oc_card.py (program=_UNSET)<br/>honest header '(no current program row)' when absent"]
+        VIEW["oc.sh view (bare / -v / named / History)<br/>scripts/oc_view_now.py<br/>starred_beyond · _named_row · program_rows (verified row|None)<br/>history_rows (roots.get(core), program=_UNSET)<br/>fill_kinds accepts no_program|not_recorded · _classify_program honest absent reason"]
+        APP["Manager App V1 (/api/program-cards, ?core=, /progress)<br/>transcription-pane/pane_program_cards.py (forwards request_room Room)<br/>snapshot · program_card (verified row|None)<br/>progress (omits program -> _UNSET; StateRefused/ValueError -> CardReadError)"]
     end
 
-    subgraph LOADER["Path A · Shared Card Loader · scripts/program_cards.py"]
-        LOAD["ProgramCards.load(root, strict=False, store=None, room=None) (:347-362)<br/>& ProgramCards.all() (:364-373 loops Room.program_cards -> self.load)<br/>& ProgramCards._mirror() (:388-401 calls self.load; requires Room.program if card=None)<br/>room_data / room_items (:113-124, no envelope-shape guard)<br/>1) Room.card(H) missing=True -> None if absent<br/>2) Room.owed(limit=_ALL_ROWS) + Room.reports(include_also=True, include_briefs=True)<br/>3) Room.program(H, live=False) WITHOUT missing=True -> CRASH StateRefused('not_found')"]
-        TYPED["typed_card(row, owed, reports) (:143-188)<br/>projects prose, Owed, Reports (briefs -> writing 'by')"]
-        DISP["display_card(card, program=None) (:278-287)<br/>attaches pause_line, shows, title only if program is not None<br/>(no program_row_present field)"]
-    end
-
-    subgraph APP["Path B · Second Direct Card Reader · transcription-pane/pane_program_cards.py"]
-        SRV["server.py:_program_cards_route (:3029-3039)<br/>opens request-scoped serialized Room via request_room(self)"]
-        SNAP["snapshot(room) (:110-128 · GET /api/program-cards)<br/>drain_programs(include_sealed=True) + _starred -> _card -> _entry"]
-        PCARD["program_card(room, core) (:131-137 · ?core=)<br/>_optional_data(Room.program) + _card + _starred -> _entry"]
-        PROG["progress(room, cores) (:146-159 · /progress)<br/>calls _card(room, core) ONLY (ZERO Room.program read · ZERO display_card)"]
-        ACARD["_card(room, core) (:62-65) · BYPASSES ProgramCards.load<br/>_optional_data(Room.card) -> typed_card(data) directly<br/>inherits Room.card caps (100 owed · 10 reports · no briefs -> writing by=None)"]
-        AENTRY["_entry(core, row, card) (:68-82)<br/>row is None -> raw card (SKIPS display_card)<br/>row is not None -> display_card(card, row)"]
+    subgraph OWNER["One Card Read & Projection Owner · scripts/program_cards.py"]
+        LOAD["ProgramCards.load(root, store=None, room=None, program=_UNSET) &amp; .all()<br/>strict envelope checks (room_data / room_items)<br/>not_found -> None · Room error -> StateRefused · malformed -> ValueError<br/>program=_UNSET reads Room.program(H, live=False) by PK (missing=True)<br/>_mirror keeps missing-card + missing-program refusal"]
+        PROJ["typed_card(raw, owed, reports) -> display_card(card, program)<br/>full Owed + 10 visible Reports with earlier count &amp; brief 'by'<br/>program dict -> program_row_present=True, pause_line, shows, title<br/>verified program None -> program_row_present=False, pause_line=None, shows=None, title=None"]
     end
 
     subgraph ROOM["Single Read Authority · Room (I-4 · scripts/engine/room.py)"]
-        RC["Room.card(H) (:5103-5116)<br/>prog_cards PK + _attach_program_kind (no_program/not_recorded -> kind=None)<br/>+ TRUNCATED owed (limit=100) + TRUNCATED reports (limit=10, NO briefs)"]
-        RCALL["Room.program_cards / .cards (:5125-5194)<br/>Room.owed(limit=_ALL_ROWS) (:5197-5216)<br/>Room.reports(include_also=True, include_briefs=True) (:5251-5296)"]
-        RP["Room.program(H, live=...) (:1212-1236) -> dict | not_found<br/>Room.programs(include_sealed=True) (:1270-1368)<br/>Room.program_kind(H) (:1245-1261) -> kind | no_program | not_recorded"]
+        RC["Room.card(H) + Room.owed(H, _ALL_ROWS) + Room.reports(H, include_also=True, include_briefs=True, _ALL_ROWS)<br/>(prog_cards / prog_owed / prog_reports — independent of programs)"]
+        RP["Room.program(H, live=False) -> dict | not_found (PK lookup when _UNSET)<br/>Room.programs(include_sealed=True) · Room.program_kind(H) -> kind | no_program | not_recorded"]
     end
 
-    OCC & VIEW & FIND --> LOAD
-    LOAD -->|"missing=True"| RC
-    LOAD -->|"full Owed & Reports+briefs"| RCALL
-    LOAD -->|"NO missing=True -> StateRefused if absent"| RP
-    LOAD --> TYPED --> DISP
-    VIEW -. "program_rows / starred_beyond / _named_row / fill_kinds" .-> RP
-
-    SRV --> SNAP & PCARD & PROG
-    SNAP -->|"drain_programs"| RP
-    PCARD -->|"Room.program (not_found -> None)"| RP
-    SNAP & PCARD --> ACARD --> AENTRY
-    PROG -->|"no Room.program read"| ACARD
-    ACARD -->|"truncated direct read"| RC
-    ACARD --> TYPED
-    AENTRY -. "only when row is not None" .-> DISP
+    CLI & VIEW & APP --> LOAD --> PROJ
+    LOAD --> RC
+    LOAD -. "PK lookup whenever program=_UNSET" .-> RP
 ```
 
-| Current seam / caller (`019f4860e`) | Actual `Room` reads | Current behavior when `programs` row is absent | Other current divergence / defect |
+| Reader seam | `Room` reads & `program` contract | Behavior when `programs` row is absent | Failure / boundary semantics |
 |---|---|---|---|
-| `scripts/program_cards.py` `ProgramCards.load` (`:347-362`), `.all` (`:364-373`) | `Room.card` (`missing=True`), `Room.owed(_ALL_ROWS)`, `Room.reports(include_also=True, include_briefs=True, _ALL_ROWS)`, `Room.program(live=False)` (no `missing=True`) | **Crashes** (`StateRefused: not_found`) at `:358` | Unused `strict=False`; `room_data`/`room_items` (`:113-124`) do not guard malformed `{"ok": True, "data": None}` envelopes; `display_card` (`:278-287`) has no `program_row_present` field |
-| `scripts/oc_card.py` `run` (`:560-578`, `:668-679`) | Via `ProgramCards(store=active_store).load` | **Crashes** (`card: not_found: program not found`, exit 1) | Label fallback (`:576, 678, 692`) duplicates `[ap:P]` (`📇 Card · [ap:P] · [ap:P]`) when `title` is absent |
-| `scripts/oc_view_now.py` `program_rows` (`:789`), `starred_beyond` (`:1038`), `_named_row` (`:1379`), `history_rows` (`:1458`), `fill_kinds` (`:632`), `_classify_program` (`:747`) | `Room.programs` / `Room.program` / `Room.marks` / `Room.program_kind` + `ProgramCards().load` | **Crashes** bare `oc.sh view` (`starred_beyond`) and named `oc.sh view "[ap:P]"` (`_named_row` then `fill_kinds`); `history_rows` passes `info={}` | Duplicate `Room.program` reads; `fill_kinds:632` rejects `no_program` and `not_recorded`; `_classify_program:747` emits `"idle"` when `info is None` and `result_state` is empty |
-| `transcription-pane/pane_program_cards.py` `_card` (`:62-65`), `_entry` (`:68-82`), `snapshot` (`:110-128`), `program_card` (`:131-137`), `progress` (`:146-159`) | Direct `Room.card()` + `typed_card()` (`_card`); `drain_programs(include_sealed=True)` (`snapshot`); `Room.program` (`program_card`); **none** (`progress`) | Does **not** crash (`snapshot`/`program_card` pass `row=None`; `progress` reads no program row) | Bypasses `ProgramCards.load()` — inherits `Room.card()` 100-owed / 10-report cap and missing `briefs` (writing-report `by=None`); `_entry` skips `display_card` when `row is None`; `_optional_data` (`:39-45`) coerces `{"ok": True, "data": None}` to `None` |
-| Other direct `Room.card` callers (context only) | `manager-v2/reader.py:program_card` (`:1048-1075`), `oc_engage.py:_read_card_and_owed` (`:159-171`), `oc_export.py:449`, `oc_room.py:1112` | V2 returns `404 not_found` and `oc_engage.read_program` (`:183-186`) returns `not_found` (`Room.program` checked first); `oc_room` / `oc_export` read `Room.card` directly | Outside the shared `ProgramCards.load` / V1 card-projection seam |
+| `scripts/program_cards.py` `ProgramCards.load` / `.all` / `display_card` | `Room.card` (`missing=True`), full `Room.owed(_ALL_ROWS)`, full `Room.reports(include_also=True, include_briefs=True, _ALL_ROWS)` (projected as 10 visible + `earlier` count); `Room.program(live=False)` (`missing=True`) when `program is _UNSET` | Returns canonical `display_card` with `program_row_present=False`, `pause_line=None`, `shows=None`, `title=None`, `kind=None` (missing card returns `None`) | Room errors raise `StateRefused`; malformed envelopes / non-mapping `program` raise `ValueError`; `_mirror` still refuses missing card + missing program (`StateRefused("not_found")`) |
+| `scripts/oc_card.py` `run` | `ProgramCards(store=active_store).load(prog_id)` (`program=_UNSET`) | Exits `0`; prints `📇 Card · [ap:P] (no current program row)` (or JSON with `program_row_present: false`); missing card exits `1` (`not_found`) | Write/sync/stop paths and `waiting_mail_pending` lifecycle diagnostics unchanged |
+| `scripts/oc_view_now.py` `program_rows`, `starred_beyond`, `_named_row`, `history_rows`, `fill_kinds`, `_classify_program` | `program_rows`/`starred_beyond`/`_named_row` pass verified `program` row or `None`; `history_rows` passes `roots.get(core)` to classification and leaves `load`'s `program=_UNSET`; `fill_kinds` accepts strictly `("no_program", "not_recorded")` | Bare/named/History views succeed over historical cards; halted orphan stars surface in `needs_you`; done and null-result orphans stay in existing `finished` bucket (`"done"` / `"no program row"`, zero invented `"idle"` or lifecycle) | Malformed `{"ok": True, "data": None}`, stale `"not_found"` on `program_kind`, and Room errors raise `RuntimeError` |
+| `transcription-pane/pane_program_cards.py` `_card`, `_entry`, `snapshot`, `program_card`, `progress` | `_card` delegates to `ProgramCards().load(..., room=room, program=program)` on the caller's borrowed `request_room` `Room`; `snapshot` and `program_card` pass verified row/`None`; `progress` omits `program` (`_UNSET`, never synthetic `program=None`) | Identical `display_card` projection for `row is None` and `row is not None`; full Owed (>100) and 10 visible Reports + `earlier` count + writing-report brief `by`; missing card adds no progress line | `StateRefused` → `CardReadError` preserving `error_code`; `ValueError` → `CardReadError(..., code='malformed_room_answer')`; malformed `_optional_data` raises `CardReadError`; borrowed `Store` never closed |
+| Other direct `Room.card` callers (context only) | `manager-v2/reader.py:program_card`, `oc_engage.py:_read_card_and_owed`, `oc_export.py`, `oc_room.py` | V2 returns `404 not_found` and `oc_engage.read_program` returns `not_found` (`Room.program` checked first); `oc_room` / `oc_export` read `Room.card` directly | Unchanged; outside the shared `ProgramCards.load` / V1 card-projection seam |
