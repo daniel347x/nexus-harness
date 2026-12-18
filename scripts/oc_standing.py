@@ -1355,7 +1355,7 @@ def _list_all_program_waits(room: Room) -> list[dict[str, Any]]:
 #   id=oc-standing@wait_on,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Primary-only Dan-waits-on client over O0 operations.set_program_wait / clear_program_wait and keyset-paged Room.program_waits (F8 N-2); X5 done-stop and X7 seal clear the row automatically while at-once delivery stays deferred.,
+#   comment=Primary-only Dan-waits-on client over O0 operations.set_program_wait / clear_program_wait and keyset-paged Room.program_waits (F8 N-2); preserved across lead done-stop (X5) and non-primary auto/lead seals so role:inbox sees it at the 5-min X14 boundary, cleared only by role:primary --clear or role:primary/app:* X7 seal while at-once delivery stays deferred.,
 # ]
 def wait_on(
     program: str | None = None,

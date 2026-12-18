@@ -885,7 +885,7 @@ def test_stop_guarded_close_records_stand_down(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_wait_on_primary_only_cleared_by_clear_or_done() -> None:
-    """wait-on admits role:primary only; cleared by --clear, lead done stop (X5), or seal (X7); halted/failed preserves it."""
+    """wait-on admits role:primary only; lead halted/failed/done stops preserve it; primary --clear or primary/app seal (X7) clears it."""
     store = _make_store()
     room = Room(store)
     primary_env = _seed_primary(store)
@@ -918,7 +918,7 @@ def test_wait_on_primary_only_cleared_by_clear_or_done() -> None:
     assert cleared["action"]["cleared"] is True
     assert [w["program"] for w in cleared["waits"]] == ["[ap:PROG2]", "[ap:PROG3]"]
 
-    # Program lead halted/failed stop preserves [ap:PROG2]; done stop clears it via F8 X5.
+    # Program lead halted/failed/done stops all preserve [ap:PROG2] (F8 X5 never deletes program_waits).
     _seed_session_row(
         store,
         "cc-lead-2",
@@ -951,12 +951,19 @@ def test_wait_on_primary_only_cleared_by_clear_or_done() -> None:
     assert room.program_wait("[ap:PROG2]")["ok"] is True
 
     sessions.stop(store, caller="cc-lead-2", covers=mids[2], kind="done", env=lead_env, now=_NOW + 12.0)
-    assert room.program_wait("[ap:PROG2]")["error"]["code"] == "not_found"
+    assert room.program_wait("[ap:PROG2]")["ok"] is True
 
-    # Seal clears [ap:PROG3] via F8 X7.
+    # Primary seal clears [ap:PROG3] via F8 X7.
     with store.write(seal_write_modules()) as tx:
         programs.seal(tx, id="[ap:PROG3]", caller="mgr-primary-1", env=primary_env, now=_NOW + 15.0)
     assert room.program_wait("[ap:PROG3]")["error"]["code"] == "not_found"
+
+    # [ap:PROG2] stays visible until role:primary explicitly clears it.
+    still_waiting = oc_standing.wait_on(None, store=store, room=room)
+    assert [w["program"] for w in still_waiting["waits"]] == ["[ap:PROG2]"]
+
+    cleared2 = oc_standing.wait_on("[ap:PROG2]", clear=True, store=store, room=room, env=primary_env, now=_NOW + 16.0)
+    assert cleared2["action"]["cleared"] is True
 
     final_list = oc_standing.wait_on(None, store=store, room=room)
     assert final_list["waits"] == []
