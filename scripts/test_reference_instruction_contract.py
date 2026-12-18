@@ -306,3 +306,58 @@ def test_boom_readme_preserves_browser_progress_gap_and_question_answer_shape():
                     "top-level", "integration gaps",
                     "start.sh restart FIRST", "actual resident ancestry"):
         assert current in text
+
+
+def _account_readme() -> str:
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    return " ".join(text.split("### Claude accounts:", 1)[1].split("\n## Teams ", 1)[0].split())
+
+
+def test_account_readme_uses_recorded_warning_thresholds_not_fixed_token_dates():
+    text = _account_readme()
+    for obsolete in ("three days before", "unchanged earliest cutoff", "early cutoff and final date"):
+        assert obsolete not in text
+    for current in ("claude_login_warn_lead_s", "claude_signin_reminder_days",
+                    "not an annual-token expiry estimate", "fresh account-status read"):
+        assert current in text
+
+
+def test_account_readme_distinguishes_app_selector_act_and_room_counts_from_cli():
+    text = _account_readme()
+    for obsolete in ("actual process-account counts", "runs `oc.sh claude_accounts use LABEL --json` once",
+                     "restarts the host once genuine Claude work is quiet",
+                     "are listed durably and ended"):
+        assert obsolete not in text
+    for current in ("commit_selection", "expected_version", "Room.open_sessions",
+                    "not a host-process census", "no automatic fleet migration",
+                    "restart_operations"):
+        assert current in text
+
+
+def test_account_readme_usage_route_does_not_teach_removed_cache_or_renewal():
+    text = _account_readme()
+    for obsolete in ("within five minutes of expiry", "one bounded background cache",
+                     "A banked-only 429", "no poll — `refresh=1` included",
+                     "Claude Code `-p /context`"):
+        assert obsolete not in text
+    for current in ("refresh=1", "renew=1", "not forwarded",
+                    "claude_accounts", "chatgpt_accounts", "neon_accounts",
+                    "providers", "banked-reset", "browser integration remains unresolved"):
+        assert current in text
+
+
+def test_account_readme_neon_does_not_invent_manual_or_hourly_reading_routes():
+    text = _account_readme()
+    for obsolete in ("--mode record", "next hourly native read", "One shared batch serves every view"):
+        assert obsolete not in text
+    for current in ("live signed-in login", "not_known", "no pooled estimate",
+                    "no manual attribution writer", "providers.neon"):
+        assert current in text
+
+
+def test_manager_guide_distinguishes_cli_status_from_app_running_account_projection():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    assert "Status retains `active` as an alias" not in text
+    for current in ("`selection` and `default_for_new_work`", "`signin` and `watch`",
+                    "App-only", "not a process census"):
+        assert current in " ".join(text.split())
