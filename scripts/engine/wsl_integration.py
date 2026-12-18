@@ -122,8 +122,9 @@ def _witness(pid: int) -> dict[str, Any]:
 
 
 def _mounts() -> dict[str, Any]:
+    started = _utc()
     result: dict[str, Any] = {
-        "fresh_c": _read_file(C_FILE), "fresh_e": _read_file(E_FILE), "started_utc": _utc(),
+        "fresh_c": _read_file(C_FILE), "fresh_e": _read_file(E_FILE), "started_utc": started,
     }
     unit = _command(["systemctl", "show", "oc-engine.service", "-p", "MainPID", "-p", "ExecMainStartTimestamp"])
     result["keeper_unit"] = unit

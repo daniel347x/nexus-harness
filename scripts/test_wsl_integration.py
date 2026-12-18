@@ -216,6 +216,21 @@ def test_keeper_replacement_is_unavailable_not_recovery(monkeypatch):
     assert probe._mounts()["keeper_c"]["outcome"] == "unavailable"
 
 
+def test_mount_collection_clock_precedes_the_first_read(monkeypatch):
+    events = []
+    def utc():
+        events.append("clock")
+        return "2026-12-18T15:00:00Z"
+    def read(path):
+        events.append("read")
+        return {"outcome": "success"}
+    monkeypatch.setattr(probe, "_utc", utc)
+    monkeypatch.setattr(probe, "_read_file", read)
+    monkeypatch.setattr(probe, "_command", lambda *args: {"ok": True, "stdout": "MainPID=0\n"})
+    probe._mounts()
+    assert events[:2] == ["clock", "read"]
+
+
 def test_native_probe_uses_current_script_and_retains_launch_error(monkeypatch):
     commands = []
     def unavailable(argv, seconds):
