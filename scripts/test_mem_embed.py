@@ -262,6 +262,24 @@ def test_token_limit_error_is_classified_without_exposing_provider_body():
     assert not plain.value.request_too_large and not plain.value.input_rejected
 
 
+def test_perplexity_openrouter_document_limit_body_is_split_without_exposing_it():
+    # Captured from the live route on 2026-12-18. OpenRouter truncates the nested
+    # provider JSON, so decoding a second error envelope cannot classify it.
+    body = (
+        '{"error":{"message":"HTTP 400: failed to get embeddings: POST /v1/embeddings: '
+        '400 Bad Request: {\\"error\\":{\\"message\\":\\"Document 0 has too many tokens: '
+        'got 45300, maximum is 32768.\\",\\"type\\":\\"invalid_request\\",'
+        '\\"code\\":\\"400\\",\\"model\\":\\"pplx-…","code":400}}'
+    ).encode()
+    def fail(req):
+        raise HTTPError(embed.URL, 400, SENTINEL, {}, io.BytesIO(body))
+    with pytest.raises(embed.EmbeddingError) as caught:
+        http_client(fail).embed([["a"]])
+    assert caught.value.request_too_large
+    assert not caught.value.input_rejected
+    assert str(caught.value) == "400"
+
+
 def test_token_limit_repacking_keeps_context_order_targets_and_usage(db, cfg, monkeypatch):
     first = add(db, key="h:first")
     second = add(db, key="h:second", ts=2)

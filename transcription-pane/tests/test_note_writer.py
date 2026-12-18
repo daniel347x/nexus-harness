@@ -514,6 +514,22 @@ class GrammarTests(unittest.TestCase):
             self.assertFalse(hasattr(note_writer, gone), f'note_writer.{gone} must not exist')
 
 
+def test_memory_sealed_call_uses_real_background_policy_signature(monkeypatch):
+    from memory import note_parts
+    import oc_client
+    calls = []
+    def generated(method, path, payload):
+        calls.append((method, path, payload))
+        return 200, {"text": '{"notes": []}'}
+    monkeypatch.setattr(oc_client, "oc_request", generated)
+    result = note_parts.sealed_call("Classify these notes.", '{"notes": []}')
+    assert result["text"] == '{"notes": []}'
+    assert len(calls) == 1
+    assert calls[0][1] == "/api/experimental/generate/text"
+    assert calls[0][2]["model"]["id"] == "gpt-6.1-sol"
+    assert calls[0][2]["model"]["variant"] == "high"
+
+
 def _start_route_server(*, writer_fn, access_verifier=None):
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
     httpd.note_writer = writer_fn

@@ -401,11 +401,11 @@ def write(
 #   id=note-writer@_write_opencode,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Use public stateless generation on the exact model and effort through RB-3 backend_for and background_seat_policy; one request, no replay, no catalog poll, no deadline and no configuration-directory guess. Every refusal carries a closed detail_code while a typed WriterResult reply keeps its note_parts beside the unchanged text.,
+#   comment=Use public stateless generation on the exact model and effort through backend_for and the real background policy with an explicit Classification; one request with no replay or polling. Typed WriterResult replies retain note_parts beside unchanged text.,
 # ]
 def _write_opencode(system, user, model, effort, *, gone, clock):
-    """One stateless call; no session, no agent turn, no retry."""
-    from background_seat_policy import check_launch
+    """One explicitly classified stateless call; no session, agent turn or retry."""
+    from background_seat_policy import Classification, check_launch
     from oc_backend import backend_for
     from oc_client import oc_request, parse_model_ref
     import gpt62_launch_guard
@@ -415,7 +415,7 @@ def _write_opencode(system, user, model, effort, *, gone, clock):
     if route != 'opencode':
         raise WriterError(400, 'schema', f'the stateless text stopgap runs only on OpenCode; {model} resolves to {route}',
                           detail_code='writer_invalid_request')
-    check_launch(model=ref, launcher='oc_view.sealed')
+    check_launch(backend=route, own=Classification(launcher='oc_view.sealed'))
     gpt62_launch_guard.check_launch(ref)
     started = clock()
     prompt = system + '\n\n--- User material ---\n\n' + user

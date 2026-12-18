@@ -91,6 +91,30 @@ def test_ingest_success_declares_and_logs_its_code(ingest_env):
     assert set(record["levels"]) == {"1", "2"}
 
 
+def test_paid_embedding_failure_is_an_ingest_failure_after_keyword_progress(ingest_env, monkeypatch):
+    args, cfg = ingest_env
+    args.no_embed = False
+    from test_mem_embed import FakeClient, add
+    add(args.store)
+    class Unavailable(FakeClient):
+        def embed(self, pages, **kwargs):
+            if pages[0][0].startswith("A synthetic"):
+                return super().embed(pages, **kwargs)
+            raise embed.EmbeddingError("503", status=503)
+    monkeypatch.setattr(embed, "make_client", lambda *args: Unavailable())
+    ordinary_lazy = oc_mem.lazy
+    monkeypatch.setattr(oc_mem, "lazy", lambda module, name:
+        embed.embed_pending if (module, name) == ("embed", "embed_pending")
+        else ordinary_lazy(module, name))
+    assert oc_mem.cmd_ingest(args, cfg) == oc_mem.INGEST_FAILED
+    record = last_log(cfg)
+    assert record["levels"]["1"]["documents"] == 1
+    assert record["levels"]["2"]["documents"] == 1
+    assert record["embed"]["exit_code"] == 1
+    assert record["embed"]["remaining_selected"] == 2
+    assert record["exit_code"] == oc_mem.INGEST_FAILED
+
+
 def test_ingest_default_levels_do_not_require_unbuilt_levels(ingest_env, monkeypatch):
     args, cfg = ingest_env
     args.levels = None

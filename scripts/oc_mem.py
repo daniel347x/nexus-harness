@@ -206,10 +206,10 @@ INGEST_UNBUILT_ONLY = 3
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Owns the INGEST_SUCCESS / INGEST_LOCK_HELD / INGEST_FAILED / INGEST_UNBUILT_ONLY exit contract and logs the same code; a held ingest.lock refuses without waiting and failures take precedence over explicitly requested unbuilt levels. Isolates levels 1..6 plus app_notes / embed / observe_documents / retention.prune so one failure never skips another level; retains heap trim and incremental_vacuum after a non-empty prune.,
+#   comment=Owns and logs the ingest exit contract including a nonzero embed result as INGEST_FAILED after keyword progress; lock skips remain non-faults. Isolates source and maintenance failures so one failure never skips another level and retains heap trim and incremental vacuum.,
 # ]
 def cmd_ingest(args, cfg):
-    """Index isolated sources and declare the outcome by code, not diagnostic wording."""
+    """Finish keyword progress and propagate source or embedding failure by code."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -296,6 +296,7 @@ def cmd_ingest(args, cfg):
                         embedded = fn(embed_args, cfg)
                         record["embed"] = embedded
                         if isinstance(embedded, dict):
+                            failed |= bool(embedded.get("exit_code", 0))
                             record["tokens"] = embedded.get("tokens", 0)
                             record["dollars"] = embedded.get("dollars", 0)
                     except Exception as error:

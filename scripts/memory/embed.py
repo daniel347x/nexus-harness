@@ -146,7 +146,7 @@ class HostedClient:
 
     @classmethod
     def _classify_http_error(cls, status: int, body: bytes) -> tuple[bool, bool]:
-        """Decide input_rejected and request_too_large from HTTP status and structured error.code/param only."""
+        """Classify structured errors and Perplexity's wrapped document token limit."""
         if status == 413:
             return False, True
         if status != 400:
@@ -161,7 +161,13 @@ class HostedClient:
         err_code = str(err.get("code") or "").strip().lower()
         err_type = str(err.get("type") or "").strip().lower()
         err_param = str(err.get("param") or "").strip().lower()
-        too_large = err_code in cls._TOO_LARGE_CODES or err_type in cls._TOO_LARGE_CODES
+        # OpenRouter truncates the nested provider JSON inside error.message.
+        # Match the provider's observed limit sentence, not arbitrary error prose.
+        message = err.get("message")
+        document_limit = isinstance(message, str) and re.search(
+            r"Document \d+ has too many tokens: got \d+, maximum is \d+\.", message)
+        too_large = bool(err_code in cls._TOO_LARGE_CODES
+                         or err_type in cls._TOO_LARGE_CODES or document_limit)
         rejected = (not too_large) and (
             err_param == "input"
             or err_code in cls._INPUT_REJECTED_CODES
