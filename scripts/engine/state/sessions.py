@@ -1253,7 +1253,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 5 authority cases in tx (case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2 receiving caller=caller_actor.,
+#   comment=Core seating CAS: checks all 6 authority cases in tx (case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6; and bound X2 receiving caller=caller_actor.,
 # ]
 def seat(
     tx: Any,
@@ -1265,6 +1265,7 @@ def seat(
     caller: str | None = None,
     env: Mapping[str, Any] | None = None,
     attested_recovery: bool = False,
+    attested_actor: bool = False,
     expect_holder_generation: int | None = None,
     number: int | None = None,
     birth_program: str | None = None,
@@ -1277,6 +1278,11 @@ def seat(
     from . import messages
 
     _validate_seat_syntax(seat)
+    if attested_actor and (attested_recovery or birth_program is not None or caller is not None):
+        raise StateRefused(
+            "invalid_argument",
+            "attested_actor is the App's own act: no caller, birth_program or attested_recovery beside it",
+        )
     if not isinstance(first_input, Mapping):
         raise StateRefused("first_input_required", "every seating requires first_input")
     for req_field in ("key", "kind", "sender", "body", "delivery"):
@@ -1314,7 +1320,7 @@ def seat(
             details={"seat": seat, "holder": current_holder_id},
         )
 
-    # Evaluate the 5 exact authority cases inside tx (Design §3.5:8-12).
+    # Evaluate the 6 exact authority cases inside tx (Design §3.5).
     case_num: int | None = None
     caller_actor: str | None = None
 
@@ -1332,6 +1338,14 @@ def seat(
                 )
             caller_actor = check_caller(tx, caller, env)["id"]
             case_num = 3
+    elif attested_actor:
+        # Case 6: Dan's New Manager press, the attested App act `new_manager`, hands role:primary to the
+        # session its launch just made, from whatever holder the compare-and-set names (live or not).
+        if seat == "role:primary":
+            from .programs import _attested_app
+
+            caller_actor = _attested_app(env, required_act="new_manager")
+            case_num = 6
     elif attested_recovery:
         if seat in _RECOVERABLE_STANDING_SEATS:
             try:

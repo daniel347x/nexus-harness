@@ -424,19 +424,15 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
             "operationId": "op-claude-1", "engine": "claude", "number": 1}, headers=dan_door())
         assert st == 200 and r1_dup["deduped"] is True and r1_dup["sid"] == "cc-mgr-1"
 
-        # Live seated holder refuses 409 primary_already_seated.
-        st, r_busy = srv.call("POST", "/api/launch-manager", {
-            "operationId": "op-busy-2", "engine": "opencode"}, headers=dan_door())
-        assert (st, r_busy["status"]) == (409, "primary_already_seated")
-
-        # Close seated Claude Manager via F4 close press, then seat OpenCode Manager (seat_number=2).
-        st, _ = srv.call("POST", "/api/session/close", {"targetRef": "cc-mgr-1"}, headers=dan_door())
-        assert st == 200
+        # New Manager while a live Manager holds role:primary is Dan's hand-over (§3.5 case 6): the new
+        # OpenCode Manager takes the seat (seat_number=2) and the outgoing Claude Manager stays open.
         st, r2 = srv.call("POST", "/api/launch-manager", {
             "operationId": "op-oc-2", "engine": "opencode", "model": "openai/gpt-6.2-sol",
             "body": "OpenCode Manager"}, headers=dan_door())
         assert st == 200 and r2["engine"] == "opencode" and r2["sid"] == r2["session"] == "ses_mgr_00001"
         assert r2["seat_number"] == 2
+        outgoing = Room.over(store).session("cc-mgr-1", live=False)["data"]
+        assert outgoing["close_requested_at"] is None
 
         # Close OpenCode Manager, then seat Antigravity Manager (seat_number=3).
         st, _ = srv.call("POST", "/api/session/close", {"targetRef": "ses_mgr_00001"}, headers=dan_door())

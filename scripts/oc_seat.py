@@ -2759,7 +2759,7 @@ def _manager_launch_inputs(
 #   id=oc-seat@launch_manager_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), checks Room.seat('role:primary') before any engine launch (refusing primary_already_seated on live holder), validates model/effort, starts role='manager' via _start_engine_session, seats via Core I-6 case 4 sessions.seat with clean rollback close on refusal, and optionally awaits M1 delivery.,
+#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), reads Room.seat('role:primary') before any engine launch (Dan's App press names any holder in the CAS and seats by Core I-6 case 6, the hand-over, leaving the outgoing Manager open; a terminal launch refuses primary_already_seated on a live holder and seats by case 4), validates model/effort, starts role='manager' via _start_engine_session, with clean rollback close on refusal, and optionally awaits M1 delivery.,
 # ]
 def launch_manager_session(
     *,
@@ -2787,7 +2787,7 @@ def launch_manager_session(
     host: Any = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Start and seat `role:primary` across Claude, OpenCode, or Antigravity via Core I-6 case 4."""
+    """Start and seat `role:primary` across Claude, OpenCode, or Antigravity: Core I-6 case 6 (Dan's App press, a hand-over) or case 4 (terminal bootstrap)."""
     from engine.state import close_write_modules, seat_write_modules
 
     if delivery not in ("steer", "queue"):
@@ -2851,7 +2851,9 @@ def launch_manager_session(
     if seat_data.get("status") == "held":
         holder_id = seat_data["holder"]
         holder_data = _require_room_session(room, holder_id, live=True)
-        can_replace = (
+        # Dan's attested press is the hand-over itself (§3.5 case 6): the holder it read is named in the CAS.
+        # A terminal launch carries no identity, so it only bootstraps a seat no holder can act on (case 4).
+        can_replace = attested_app_start or (
             holder_data.get("close_requested_at") is not None
             or (
                 holder_data.get("engine") in ("claude", "antigravity")
@@ -2927,7 +2929,7 @@ def launch_manager_session(
         prompt_source=prompt_source,
     )
 
-    # Tx 2: Core I-6 case 4 seating with M1 first_input.
+    # Tx 2: Core I-6 seating with M1 first_input: case 6 for Dan's attested App press, case 4 from a terminal.
     eff_body = body(sid) if callable(body) else body
     try:
         with store.write(tx2_modules) as tx:
@@ -2948,7 +2950,8 @@ def launch_manager_session(
                     "author_kind": first_input_author_kind,
                 },
                 caller=None,
-                env={},
+                env=env if attested_app_start else {},
+                attested_actor=attested_app_start,
                 number=number,
                 catalog=catalog,
                 now=now,

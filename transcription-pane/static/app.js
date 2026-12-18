@@ -2070,8 +2070,8 @@ async function openNewManager(here = false) {
   form.hidden = false;
   const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
-  newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; close the live primary Manager first before launching a new primary (or use ↳ Sub-session).' :
-    'A fresh primary Manager conversation with today’s Manager prompt; its first message goes out when it is ready. Close any live primary Manager first (or use ↳ Sub-session to run alongside it).');
+  newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager takes over as primary and the current primary stays open as a former primary (or use ↳ Sub-session).' :
+    'A fresh primary Manager conversation with today’s Manager prompt; its first message goes out when it is ready. It takes over as primary; the current primary stays open as a former primary (or use ↳ Sub-session to run alongside it).');
   void loadFirstMessages(true).catch(e => newManagerStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.', true));
   try {
     const d = await claudeRequest('/api/claude/launch-defaults');
@@ -2188,7 +2188,7 @@ async function launchNewManager(given={}) {
   const previous = state.claudeTarget?.title || null;
   newManagerStatus('Launching ' + name + ' …' + (subSessionOf !== null
     ? (previous ? ' ' + previous + ' keeps running untouched.' : '')
-    : ' Close any live primary Manager first — launching a new primary is refused (409 primary_already_seated) while a live primary holds role:primary.'));
+    : ' It takes over as primary; the current primary stays open as a former primary.'));
   try {
     const body = {
       operationId,

@@ -1137,7 +1137,7 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """oc_seat.launch_manager_session across Claude, OpenCode, and Neon: case 4 seating, live-holder guard, replacement, dedupe, rollback."""
+    """oc_seat.launch_manager_session across Claude, OpenCode, and Neon: case 4 seating, the App's case-6 hand-over over a live holder, the terminal's live-holder guard, replacement, dedupe, rollback."""
     cfg = _write_test_ownership(tmp_path)
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
     _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
@@ -1232,28 +1232,56 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
         )
         assert r1_dup["deduped"] is True and r1_dup["session"] == r1["session"] and len(host_calls) == calls_before
 
-        # Live holder refuses primary_already_seated BEFORE any engine call!
+        # A terminal launch (no attested identity) is the case-4 bootstrap only: a live holder refuses it
+        # BEFORE any engine call.
         with pytest.raises(oc_backend.SeatError) as exc_live:
             oc_seat.launch_manager_session(
                 store=store, room=room, engine="antigravity", body="manager 2", m1_key="mgr-k2-blocked",
-                no_wait=True, attested_app_start=True, door="cloudflare_access:dan@example.com",
-                env={}, host=host, now=3012.0,
+                no_wait=True, attested_app_start=False, env={}, host=host, now=3012.0,
             )
         assert exc_live.value.code == "primary_already_seated"
         assert len(host_calls) == calls_before
 
-        # 2. Simulate holder process gone (remove /proc/<pid>/stat) -> Neon replacement succeeds (seat_number=2).
+        # Dan's attested New Manager press over a live holder is the hand-over (§3.5 case 6): the new session
+        # takes role:primary from the holder it names; the outgoing Manager keeps its number and stays open.
+        r_ho = oc_seat.launch_manager_session(
+            store=store, room=room, engine="claude", body="manager 2 claude", m1_key="mgr-k2-handover",
+            model="anthropic/claude-opus-5-5", variant="xhigh", cwd="/tmp/w",
+            no_wait=True, attested_app_start=True, door="cloudflare_access:dan@example.com",
+            env={}, host=host, now=3015.0,
+        )
+        assert r_ho["seat"] == "role:primary" and r_ho["seat_number"] == 2 and r_ho["engine"] == "claude"
+        assert room.seat("role:primary")["data"]["holder"] == r_ho["session"]
+        outgoing = room.session(r1["session"], live=False)["data"]
+        assert outgoing["close_requested_at"] is None
+        assert room.seat_by_number("role:primary", 1)["data"]["id"] == r1["session"]
+        assert ("close_session", {"session_id": r1["session"], "generation": 1}) not in host_calls
+
+        # The App's attested act binds role:primary only: any other seat refuses by name.
+        from engine.state import seat_write_modules
+        _seed_session(store, "ses-inbox-try", engine="opencode", role="inbox")
+        with pytest.raises(StateRefused) as exc_seat:
+            with store.write(seat_write_modules()) as tx:
+                state_sessions.seat(
+                    tx, seat="role:inbox", session="ses-inbox-try", expect_holder=None,
+                    first_input={"key": "k-inbox-try", "kind": "steer", "sender": "app:oc-manager-app",
+                                 "body": "x", "delivery": "steer"},
+                    attested_actor=True, env={}, number=1, now=3016.0,
+                )
+        assert exc_seat.value.code == "no_authority"
+
+        # 2. Simulate holder process gone (remove /proc/<pid>/stat) -> Neon replacement succeeds (seat_number=3).
         (proc / str(5000 + host.n) / "stat").unlink()
         r2 = oc_seat.launch_manager_session(
-            store=store, room=room, engine="antigravity", body="manager 2 neon", m1_key="mgr-k2",
+            store=store, room=room, engine="antigravity", body="manager 3 neon", m1_key="mgr-k2",
             model="antigravity/gemini-4-neon", variant="xhigh", cwd="/tmp/w",
             no_wait=True, attested_app_start=False, host=host, now=3020.0,
         )
-        assert r2["seat"] == "role:primary" and r2["seat_number"] == 2 and r2["engine"] == "antigravity"
+        assert r2["seat"] == "role:primary" and r2["seat_number"] == 3 and r2["engine"] == "antigravity"
         m2 = room.message(r2["message_id"])["data"]
         assert m2["sender"] == "engine" and m2["author_kind"] == "job" and m2["door"] is None
 
-        # 3. Close Neon holder via close_session -> OpenCode replacement succeeds (seat_number=3).
+        # 3. Close Neon holder via close_session -> OpenCode replacement succeeds (seat_number=4).
         oc_seat.close_session(r2["session"], store=store, room=room, host=host, env={}, attested_actor=True, door="paired:cred-1")
         r3 = oc_seat.launch_manager_session(
             store=store, room=room, engine="opencode", body="manager 3 oc", m1_key="mgr-k3",
@@ -1261,9 +1289,9 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
             no_wait=True, attested_app_start=True, door="paired:cred-1",
             env={}, host=host, now=3030.0,
         )
-        assert r3["seat"] == "role:primary" and r3["seat_number"] == 3 and r3["engine"] == "opencode"
+        assert r3["seat"] == "role:primary" and r3["seat_number"] == 4 and r3["engine"] == "opencode"
         assert room.seat("role:primary")["data"]["holder"] == r3["session"]
-        assert room.seat_by_number("role:primary", 3)["data"]["id"] == r3["session"]
+        assert room.seat_by_number("role:primary", 4)["data"]["id"] == r3["session"]
     finally:
         store.close()
 

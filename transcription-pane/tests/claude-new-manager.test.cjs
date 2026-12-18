@@ -314,8 +314,8 @@ test('the launch form closes before the request settles and an OpenCode launch o
   const pending = f.api.launchNewManager();
   await settle();
   assert.equal(f.el('claude-new-manager-form').hidden, true);
-  assert.match(f.el('claude-new-status').textContent, /Close any live primary Manager first/);
-  assert.match(f.el('claude-new-status').textContent, /409 primary_already_seated/);
+  assert.match(f.el('claude-new-status').textContent, /It takes over as primary; the current primary stays open as a former primary/);
+  assert.doesNotMatch(f.el('claude-new-status').textContent, /Close any live primary Manager first/);
   assert.doesNotMatch(f.el('claude-new-status').textContent, /keeps running untouched/);
   assert.equal(f.api.state.claudeTarget.uuid, OLD);
   assert.equal(server.sends.length, 0);
