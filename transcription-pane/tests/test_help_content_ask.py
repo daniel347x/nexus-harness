@@ -36,9 +36,9 @@ sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
 vm.runInNewContext(fs.readFileSync({json.dumps(str(HELP_CONTENT))}, 'utf8'), sandbox);
 const entryId = {json.dumps(entry_id)};
-const scope = entryId === null ? sandbox.opcHelpContent : sandbox.opcHelpContent.tabs
+const scope = entryId === null ? sandbox.opcHelpContent : sandbox.opcHelpContent.tabs.find(tab => tab.id === entryId) || sandbox.opcHelpContent.tabs
   .flatMap(tab => tab.sections || [])
-  .flatMap(section => section.items || [])
+  .flatMap(section => [section, ...(section.items || [])])
   .find(item => item.id === entryId);
 if (!scope) throw new Error('Help entry not found: ' + entryId);
 const out = [];
@@ -208,3 +208,73 @@ def test_delete_guard_mode_help_names_room_as_the_live_owner() -> None:
     assert "Room.delete_guard_mode" in text
     assert "not known" in text
     assert "repository default or the switch" not in text
+
+
+def test_allocator_duty_help_uses_standing_holder_facts() -> None:
+    import oc_standing
+
+    strings = _load_help_strings(entry_id="al-duty")
+    text = "\n".join(strings)
+    for retired in ("allocator_agent", "starting", "overdue", "65 minutes", "state.json"):
+        assert retired not in text
+    for current in ("held", "no_holder", "not known", "stand-down", "job:oc-standing-recover"):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh standing ")]
+    assert commands
+    for command in commands:
+        oc_standing.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh standing ")))
+
+
+def test_allocator_record_help_uses_checkin_and_a_real_scheduled_ring() -> None:
+    text = "\n".join(_load_help_strings(entry_id="al-record"))
+    for retired in ("allocator_agent", "oc.sh timer", "after `beat`", "300K tokens"):
+        assert retired not in text
+    for current in ("oc.sh checkin", "oc.sh ring --at +50m", "config/standing_roles.toml", "Room"):
+        assert current in text
+
+
+def test_allocator_hold_help_names_complete_inputs_and_the_unwired_resume_gap(tmp_path) -> None:
+    import oc_allocator_queue
+
+    strings = _load_help_strings(entry_id="al-hold")
+    text = "\n".join(strings)
+    for retired in ("--queue-hold", "--keep-hold", "--self-resume", "released_holds"):
+        assert retired not in text
+    assert "automatic release on a launch or steer is not established" in text
+    for current in ("--why-file F --release RELEASE", "Allocator.release_on_resume", "reconcile_step", "on_program_sealed"):
+        assert current in text
+    commands = [line for line in strings if line.startswith("oc.sh allocator_queue ")]
+    assert commands
+    reason = tmp_path / "reason.txt"
+    reason.write_text("The caller's actual hold or lift reason.", encoding="utf-8")
+    for command in commands:
+        argv = shlex.split(command.removeprefix("oc.sh allocator_queue "))
+        if "--why-file" in argv:
+            argv[argv.index("--why-file") + 1] = str(reason)
+        oc_allocator_queue.parser().parse_args(argv)
+
+
+def test_allocator_command_help_lists_current_writers_and_posture_options() -> None:
+    text = "\n".join(_load_help_strings(entry_id="al-commands"))
+    for retired in (
+        "allocator_agent", "oc.sh timer", "--wake", "--aim", "--buffer", "--no-view",
+        "allocator_queue show` · `check", "search and replace", "retries once",
+        'steer "[ap:ROOT]" --allocator', "commit_look_checkpoint", "next_open", "read_bands",
+    ):
+        assert retired not in text
+    for current in (
+        "--queue-file FILE", "--no-queue", "oc.sh standing holder allocator",
+        "oc.sh standing hand-over allocator", "oc.sh standing stop allocator",
+        "oc.sh allocator actuate steer", "--decision D --expected-version V",
+        "oc.sh ring --at +50m", "apply_queue_edit", "Room", "one-way",
+    ):
+        assert current in text
+
+
+def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
+    text = "\n".join(_load_help_strings(entry_id="allocator"))
+    for retired in (
+        "allocator_agent", "oc.sh timer", "--queue-note", "--queue-hold", "--queue-class",
+        "--queue-care", "--keep-hold", "--self-resume", "--aim", "--buffer", "--next-wake", "--no-view",
+    ):
+        assert retired not in text
