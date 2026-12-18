@@ -244,3 +244,17 @@ def test_history_guide_installation_names_all_four_timer_pairs():
     for current in ("capture, sweep, daily archive and census", "combined installer",
                     "field_ownership.toml"):
         assert current in text
+
+
+def test_manager_collection_guide_does_not_teach_removed_host_flags_or_predicates():
+    text = (ROOT / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    for obsolete in ("--collection-threshold", "--collection-cadence",
+                     "collection.collection_refusal", "collection_native_proof",
+                     "close_input", "Settled automatic collection",
+                     "launch.collector_envelope", "make settled seats collectable",
+                     "failure warns and uses pipes"):
+        assert obsolete not in text
+    for current in ("Automatic process collection remains unresolved", "Host.serve",
+                    "channels.tail_tick", "F2 purge is not an idle-process collector",
+                    "does not replace native processes", "no three-hour collection certificate"):
+        assert current in " ".join(text.split())

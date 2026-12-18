@@ -161,7 +161,7 @@ primary persona, open a fresh Manager. No manual setup or home-directory copy is
 | Customization | Why / repository authority | Switch back for a future fresh launch |
 |---|---|---|
 | Manager `system_prompt_mode:"replace"` → `--system-prompt-file` | `config/claude-headless-roles.json`, read by `launch.role_policy/build_launch`. The composed Manager is the persona, not an appendix after Claude's coding/automatic-compaction instructions. Billing tag + SDK identity remain. | Set **Manager** mode to `"append"`; no other role changes. |
-| Seat roles: `conductor` replace; `worker`/`helper`/`base` append; all carry `[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]` and `disable_skills:true` | Same role file. Explicit lists make settled seats collectable (a `"default"` tool set is never collected); no Agent (no native grandchildren), no Monitor. Editing and web tools are available to every role without changing Conductor doctrine. Started through `scripts/oc_claude.py`. | Edit a role's entry for future fresh launches; resume retains its original list. `"default"` makes that role's processes ineligible for automatic collection. |
+| Seat roles: `conductor` replace; `worker`/`helper`/`base` append; all carry `[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]` and `disable_skills:true` | Same role file. Explicit tool policy is a launch input, not proof of automatic process collection. Editing and web tools are available to every role without changing Conductor doctrine. Started through `scripts/oc_claude.py`. | Edit a role's entry for future fresh launches; resume retains its original list. No tool-list spelling establishes a current collector. |
 | Manager `tools:[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]` → `--tools` | Same role file (`config/claude-headless-roles.json`). Explicitly restores WSL Grep/Glob, retains background Bash/TaskStop and all strict MCP tools. Native subagent tools (`Agent`, `SendMessage`) are excluded (retired by Dan's four cuts `[ap:U2PV19]`; Manager quick work runs through top-level `oc.sh seat quick --agent` or whole-conversation `oc.sh seat quick --fork-self`). Also excludes AskUserQuestion, plan/cron/wakeup/worktree/Workflow/NotebookEdit/Skill. Controls availability, **not** permission preapproval; no `--allowedTools`. | Edit that list; `"default"` restores the native set but WSL can omit Grep/Glob. Do not substitute an allow-list. |
 | Manager `disable_skills:true` → `--disable-slash-commands` | Same role file. Drops Skill and the skills catalog cleanly; does not disable background completion notifications or file expansion globally. | Set false and add Skill to the tools list if intentionally restoring calls. |
 | `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH="16384"` | `config/claude-headless-settings.json.env`; all eight Workflowy descriptions are sent whole instead of four being cut at 4096. | Remove to restore native default truncation (not recommended). |
@@ -176,7 +176,7 @@ primary persona, open a fresh Manager. No manual setup or home-directory copy is
 | Pinned Linux CLI; stream-json/verbose/replay/partial; host/manual stdio permissions; explicit model/effort/UUID | `launch.py`, host/controls. Logged allow-by-default original input, no persisted permissions; verified applied settings gate Send; exact same-UUID ownership on resume. | Review code + restart; never replace with bypass/dontAsk/bare or silent model/provider fallback. |
 | Independent Max-only environment sanitization; removes the launching Claude's parent-session identity/messaging context, API/provider/helper/simple/bare/alternate-config/turn/budget overrides and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `launch.sanitize_environment`; each child owns its runtime context, subscription auth remains native, background Bash tasks stay enabled. No new host execution deadline. | Review sanitization code + restart; API fallback and background-disable are not supported rollbacks. |
 | `autoCompactEnabled:false`, `idleCompaction:false`, `DISABLE_AUTO_COMPACT:"1"`; `autoMemoryEnabled:false`, `fastMode:false` | Settings profile + `_load_profile` invariants. No automatic/idle summary, hidden memory or fast-mode billing. | Enabling any invariant requires **both** code validation and profile/runtime review + restart; not a JSON-only supported toggle. |
-| `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS:"1"`, `DISABLE_CRON:"1"`; collector execution envelope | Maintained profile and `launch.py`: native state pushes include native-only completion/peer turns; native scheduler is disabled independently of offered tools. Monitor/hooks/auxiliary inference are not enabled. `launch.collector_envelope` and native effective settings/readback gate collection. | Enabling any excluded feature makes that process ineligible for automatic collection; review the native settlement contract first. |
+| Native state/cron environment and launch policy | Read the current `launch.py`, settings profile and actual native settings for the chosen generation. Historical collector-envelope fields do not establish current behavior. | Automatic native-settlement collection remains unresolved; a profile value alone is not a collection receipt. |
 | `bashOutputMaxChars:128000`, `MAX_MCP_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS:"128000"` | Settings profile, larger useful deliveries. Native 500K-character/transport/model ceilings remain; NEXUS's catalog metadata is a separate server prerequisite. | Remove/change values in profile for future fresh launches; use windows/artifacts, never pretend limits disappear. |
 | `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `MCP_TIMEOUT`, `MCP_CONNECT_TIMEOUT_MS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`, `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` all `"3600000"`; `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS:"3600"` | Profile env hour clocks. Native Bash background commands **do have their own timeout** (default 1 h / max 2 h on 2.1.299); seat wakes use first-class Mail rings (`oc.sh ring`) rather than long shell wait loops. Host silence never kills, interrupts or resends. | Remove or change individual profile values for fresh launches; do not confuse native limits with host execution policy. |
 | `API_FORCE_IDLE_TIMEOUT:"0"`, `CLAUDE_ENABLE_BYTE_WATCHDOG:"0"`, `CLAUDE_ENABLE_STREAM_WATCHDOG:"1"`, `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS:"0"` | Profile: separate body-idle/byte clocks off, parsed-event clock on, MCP auto-background off. **Bash** background stays on. | Remove/change individual profile values, retaining truthful deadline/output documentation. |
@@ -608,8 +608,8 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   keeps the launcher's version, any version a running process locks, and the two newest others,
   and deletes the rest. `claude install <version>` re-downloads any published version.
 * **`status`:** current version, versions on disk (current · known-good · running), the
-  known-good record, who governs updates and the channel. (The host's idle-process collection pins
-  no version: it checks each process's own native readback, see *Automatic collection*.)
+  known-good record, who governs updates and the channel. This version inventory is not an
+  automatic native-process collection receipt.
 * **`mark-good [VERSION] [--note …]`:** records the version (default: current) in
   `~/.local/state/opencode-companion/claude-code-known-good.json` with its sha256, and keeps a hard
   link of the binary in `claude-code-known-good/` beside it (the newest two good versions keep one),
@@ -696,93 +696,33 @@ facts in one Room snapshot, with no host wait or context cache. Missing fields s
 An already-running helper keeps its loaded code and binding until its own lifecycle changes;
 neither host availability nor a saved draft supplies a missing native fact.
 
-### Automatic collection: three hours of verified settlement, not silence
+### Process retention and explicit close
 
-Every collection pass (default every **180 s**) checks every live process, each in its own task; a
-process still being checked is skipped, so an eligible one closes within one cadence of reaching the
-threshold however many are running. Default
-settled threshold is **10,800 s / 3 h**, configurable before host start/serve with
-`--collection-threshold SECONDS` and `--collection-cadence SECONDS`; health/state expose the
-threshold, observed settled age and whether a check is in progress. The age uses a **monotonic**
-clock and is never restored from a wall-clock timestamp after host/process restart. Native idle
-with an explicitly known empty task level and all companion holds clear starts the span; native
-non-idle/task work, any Send/control or native-only turn resets it. Suspend/silence is not work proof.
-The first native initialize can omit the task level (2.1.299, 2.1.300): a repeat readback seeds an otherwise
-idle generation's unknown level, starts its age only then, and never closes on that first observation.
+Automatic process collection remains unresolved as a current feature. The host CLI exposes
+`start`, `serve` and allowlisted `call` operations, not collector cadence or threshold controls.
+`Host.__init__` establishes the stores, runtime and adoption; `Host.serve` starts adopted I/O,
+the IPC listener and `channels.tail_tick`. These owners supply no three-hour collection certificate,
+native-settlement receipt stream or automatic idle-close policy.
 
-At the boundary the host holds the same per-process Send gate, issues a journaled native
-`initialize` on its owned stdin, and requires its correlated current-generation/PID response,
-carrying a well-formed `claude_code_version`, to say **idle**, followed by its **fresh
-`background_tasks_changed tasks:[]`** snapshot.
-Cached emptiness, an old run's task notification or an earlier user result is insufficient.
-It rechecks native activity and every shared close/restart hold immediately before EOF, and the
-writer revokes an authorized close if observed work changes before actual EOF. The ordinary
-stdout/stderr drains, PID witness and inherited lock prove exit; collection never signals/kills.
-The durable close reason is **collected**, with settled age and both native proof cursors.
+Use actual Room session and process facts for lifecycle judgment. Explicit session close belongs
+to I-8; `oc.sh claude_restart --close-covered` is the separate covered-session close act. A warm
+host restart adopts eligible live channel generations and does not replace native processes
+merely because they were idle. Native generation resume is not a new assignment or permission
+to repeat an uncertain input.
 
-Holds include accepted inputs; native running/requires_action/queued turns; Bash/Agent/background
-tasks; permission/dialog requests awaiting delivery; any native control reply; settings pending or
-mismatched; native retry; recovery; infrastructure/protocol attention; and ownership uncertainty.
-**Pending escalations are review requests, not native work:** they do not reset the settled age or
-block collection, including incidents retained from an earlier generation. Their full evidence and
-pending status survive collection in the durable incident feed; collection never resolves them.
-One predicate serves direct `close_input`, collection and guarded restart: the automatic collector
-keeps the other marker holds above; a deliberate operator close or guarded restart holds only on
-work a close could lose and reports settings, escalation, protocol, financial and
-pending-control markers instead (`settlement_advisories`, `reported_not_blocking` in the restart
-report), and may close a `launch_blocked` process. Legacy
-pre-state-push generations retain explicit operator-close compatibility only and are **never**
-automatically collected. Missing, malformed, unsupported, wrong-PID, lost, changed or late
-readback means **leave running**. A readback certificate is usable only within a 30 s observation
-window; expiry abandons collection, never cancels the native request or adds a tool/reply deadline.
+F2 purge is not an idle-process collector. It handles native material after actual session close,
+plan delivery and per-engine execution checks. Missing automatic settlement/retention behavior
+must have its own current owner and evidence; do not substitute a title, silence, elapsed time,
+transcript scan or manual process kill for it.
 
-**No version pin; per-process capability proof** (`collection.collection_refusal`, the list is
-`collection.NATIVE_PROOF`, also in host health as `collection_native_proof` with
-`collection_gate: native_capabilities`). A process is collected on any Claude Code version once its
-own generation shows: the qualified launch envelope; its effective-settings readback with
-compaction/memory/fast mode `false`, no hooks, no auxiliary feature on, and an `env` block
-reporting `DISABLE_CRON=1` and the session-state variable `1` (absent is a refusal, never a
-default); at least one native `session_state_changed` push once it has run a turn
-(`native_state_push_cursor`; initialize readbacks never set it); no unrecognised native system
-subtype (`unknown_system_subtypes`; recorded for the collector only, never a Send/close/restart
-hold); and the boundary readback above. Anything missing or malformed refuses **that process**,
-leaves it running and says why: a `collection_refused` event once per change (state shows
-`collection_refusal`), or a `collection_skipped` event naming the boundary failure. The
-launch-time `claude --version` (`auth.cli_version`) and the readback's version
-(`native_cli_version`) are recorded for diagnosis and gate nothing. Verified on 2.1.300
-(scratch host, real Haiku processes) before the pin was removed.
+Launch environment, settings, hooks and tool policy have their own current source owners
+(`launch.py`, `controls.py` and the role/settings files). A configured envelope is not proof that
+a collector observed native settlement. Stored birth snapshots and actual native settings are
+distinct from publication of a new guide.
 
-**Execution envelope:** native cron is off (`DISABLE_CRON=1`), Monitor is not offered, setting
-sources are empty and no hooks are configured, prompt suggestions/progress summaries/side questions
-are not requested, automatic/idle compaction and automatic memory are off. Actual launch facts and
-native effective settings are checked; any enabled/unverified excluded feature means do not collect.
-Default/unknown tool policies are ineligible. Native state catches a **synthetic task-completion
-reply after the task set has become empty**, not only replies to companion-accepted human UUIDs.
-Native task terminals match **task_id + run_id** so an old notification cannot remove a newer run.
-
-A host started inside a Claude tool call can inherit that caller's session context for its entire
-lifetime. Every fresh launch, resume and fork strips `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`,
-`CLAUDE_CODE_CHILD_NOTES_DIR`,
-`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_EXECPATH`, `CLAUDE_CODE_MESSAGING_SOCKET`,
-`CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_SESSION_ID`,
-`CLAUDE_EFFORT` and `CLAUDE_PID` before computing its envelope. These belong to the parent, not the
-independently owned child; native Claude generates its own tool context. Only removed **names**
-are recorded, never their values. They are not newly allowed feature gates: unknown feature
-enablement still refuses collection, and all native settlement/readback requirements stay intact.
-This strip applies to inheritance, not deliberate profile configuration: explicit profile values
-remain as configured and collector-ineligible, without a new launch/resume refusal.
-Existing processes retain their original launch envelope; a code update does not retroactively
-qualify them. To close covered idle sessions through I-8 `oc_seat.cmd_close`, use
-`oc.sh claude_restart --close-covered`, then launch or resume clean generations on deliberate
-`oc.sh seat resume` / Send.
-
-**Tooling rule:** use registered `run_in_background` Bash for background commands (wakes between
-seats use `oc.sh ring`, never long shell wait loops). **Never detach with `cmd &` or daemonize work
-in a foreground Bash call.** Such children/external services are invisible to Claude's task registry
-and may outlive native idle plus empty tasks. The native two-frame query has no atomic
-settlement/close lease; companion admission and observed native events are gated/rechecked, but this
-is deliberately the qualified execution-envelope contract, not a universal certificate for every
-native feature or arbitrary detached/external work. Do not widen it without qualification.
+**Tooling rule:** use registered `run_in_background` Bash for genuine background commands and
+`oc.sh ring` for wakes between seats. Never detach with `cmd &` or daemonize work in a foreground
+Bash call. The existing rule keeps work owned and observable; it is not a process-collection proof.
 
 ### Event matrix and recovery playbook
 
@@ -792,9 +732,9 @@ native feature or arbitrary detached/external work. Do not widen it without qual
 | Pane server restart | Reader refs/indexes/mailbox are rebuilt, host untouched. | Same conversation/process; exact scoped receipts survive opaque-handle reconstruction. Inspector needs another deliberate selection. |
 | Fresh Manager launch | New native UUID/g1, today's prompt/profile/role/MCP snapshots, no user turn. | Select ready row; fresh instructions, separate conversation. |
 | Same-UUID resume (`oc.sh seat resume` / App Send) | Old owner gone/free lock; new generation, same prompt/settings/role/history, URL-only endpoint migration, rotated context binding. | Resuming then normal; previous completed-call context starts unknown until a new call. No original Send replay. |
-| Settled automatic collection | Fresh native idle/empty tasks + envelope + all holds clear, three-hour monotonic span; `end_session` on channels or EOF on pipes, then normal drain. | Sleeping, resumes on next Send; transcripts/raw receipts are not deleted. |
+| Automatic idle-process collection | No current collector owner or native-settlement certificate is established by this host. | Remains unresolved; explicit close, generation resume and F2 purge are separate acts, not substitutes. |
 | Explicit `oc.sh seat close` / `close_session` | Core I-8 close via `oc_seat.cmd_close` and host `close_session`. | Closed (`close_requested_at` set); core-closed Managers refuse continuation (`target_closed`, Cut 3 `[ap:CDRNX9]`). |
-| Warm host restart (`oc.sh claude_restart`) | Synchronous pidfd SIGTERM, writer drain, replacement, ready-pipe wait, and adoption from committed offsets. Channel generations keep native PID/UUID/generation/account/binding; pipes are interrupted, never adopted. | Adopted work carries on; required callers wait. No Manager end-turn requirement, continue or notice turn. Pipe recovery waits for proved exit (`oc-session-recover.timer`). |
+| Warm host restart (`oc.sh claude_restart`) | Synchronous pidfd SIGTERM, writer drain, replacement, ready-pipe wait, and adoption from committed offsets. | Adoption is not fleet replacement or automatic input replay. The one-attempt client reports a connection gap; it does not wait through it. |
 | Usage-limit lockout (weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no session continuation, and closes the process (old login) once it is provably idle. | Manual Send/account switching and `oc.sh seat resume` remain available. Nothing resumes by itself. Generic Manager crash, interrupt and restart continuation stays banned. |
 | Proved stored sign-in expiry | Exact failed generation and grant; ordinary idle close or proved exit, then same UUID on one verified peer. No selector change. | Labelled reconciliation without replay; no peer or failed resume stays in the recovery journal. No healthy session is stopped. |
 | Host loss while a channel owner lives | Every new host attempts adoption, whether departure was planned or a crash. | Same process and turn if adoptable; otherwise uncertain, no second writer. An undecodable row stays untouched and omitted, named in health/escalation; exact lookup raises. A good host can adopt once the row is repaired, or `kill <exact pid>` ends the child; readable records take the orphan recheck's ended path. |
@@ -802,9 +742,9 @@ native feature or arbitrary detached/external work. Do not widen it without qual
 | Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Open idle conversations resume on Send. Eligible crashed-session recovery runs through `oc-session-recover.timer`. |
 | Native crash/OOM or descendant-held pipes | PID exit may precede stdout/stderr EOF; retain exited_draining/lock until drains settle. Unfinished effects/receipts uncertain. | Inspect incident/recovery. Once exit is proved, open conversations resume on Send; uncertain inputs stay uncertain and are never replayed. |
 | WSL shutdown / Windows reboot | Old boot witnesses vanish; durable host/native files remain, interrupted effects are not rolled back. | `start_after_reboot.sh` starts services, the Claude host, and `oc-standing-recover.service`; it never resumes every conversation at boot. First Send resumes the selected open conversation and re-resolves a dynamic gateway URL. |
-| Sleep / suspend | No silence action; retained processes resume if WSL survived, otherwise shutdown path. | Observe native/network retry/error evidence. Monotonic settled age never replaces fresh boundary proof. |
+| Sleep / suspend | No silence action; retained processes resume if WSL survived, otherwise shutdown path. | Observe actual native/network and Room facts. A time span is not a collection or completion certificate. |
 | Workflowy daemon restart | Native MCP can disconnect/retry; active remote mutations can have unknown effects. | Reconnection/tool availability is not proof a prior write did not happen; inspect before repeating. |
-| Native binary change | Existing processes keep their binary; the next generation triggers a credential-free identity-based stdio check, with no version pin or human step. | Pass selects channels; failure warns and uses pipes, never refuses launch. Existing channel generations remain adoptable. Collection still uses each process's separate capability proof. |
+| Native binary change | Existing processes keep their binary; this is not a process-collection event. | Fresh-generation transport and launch admission follow their current owners. A binary update or host replacement is not proof that existing native processes changed. |
 | Two programs / alternate state roots | Canonical host root + inherited UUID flock protect supported entry points. | Manual native resume/another state root is outside that namespace: never use it to bypass ownership guards. |
 
 **After reboot/host loss:** save the draft; try normal pane observation. Inspect recorded restart
