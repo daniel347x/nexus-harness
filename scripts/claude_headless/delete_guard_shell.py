@@ -679,17 +679,16 @@ class Shell:
         return Unk('$(' + (name or '?') + ' …)')
 
     def mktemp(self, args):
+        """Resolve a mktemp call's directory and template via `expand_word`, preserving quote semantics."""
         directory = None
         template = None
         k = 0
         while k < len(args):
             a = args[k]
-            v = a.lit()
-            if v is None:
-                ex = self.expand_word(a)
-                if isinstance(ex, Unk):
-                    return Unk('mktemp template ' + ex.why)
-                v = ex[0].text
+            ex = self.expand_word(a)
+            if isinstance(ex, Unk):
+                return Unk('mktemp template ' + ex.why)
+            v = ex[0].text
             if v in ('-p', '--tmpdir') and k + 1 < len(args):
                 ex = self.expand_word(args[k + 1])
                 if isinstance(ex, Unk):
@@ -941,7 +940,7 @@ PY_RMTREE = re.compile(r'(?:shutil\.)?rmtree\(\s*')
 #   id=opc-delete-guard@analyze,
 #   slice_labels=opc-delete-guard,
 #   kind=ast,
-#   comment=The guard's shell reader: tokenizes one command's text and walks it with real shell semantics (prefix against standalone assignments and cd and mktemp and for lists and bash -c and eval and trap and heredocs fed to a shell or to Python) and returns a Shell whose findings list every recursive delete form with its expanded targets and folder. Reads text only and never runs anything; a recursion budget bounds nested commands.,
+#   comment=The guard's shell reader: tokenizes one command's text and walks it with real shell semantics (prefix against standalone assignments, cd, mktemp via expand_word preserving quoted literals, for lists, bash -c, eval, trap, and heredocs fed to a shell or Python) and returns a Shell whose findings list every recursive delete form with its expanded targets and folder. Reads text only and never runs anything; a recursion budget bounds nested commands.,
 # ]
 def analyze(cmd_text, cwd, shell=None, origin='top', budget=None, home=H):
     """Walk the command; returns the Shell with .findings: list of dicts."""

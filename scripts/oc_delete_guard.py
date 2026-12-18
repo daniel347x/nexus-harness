@@ -271,7 +271,7 @@ def cmd_status(
 #   id=opc@oc_delete_guard.send_denial_notice,
 #   slice_labels=opc-claude-seats,opc-delete-guard,opc-mail,
 #   kind=ast,
-#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and currently appends an unconditional 'Review with oc.sh backup decide' line for every refusal code including danger and unchecked managed_home_rel paths.,
+#   comment=Sends one call-ID-keyed blocked-delete notice (delete-guard:<session>:<call_id>) to role:desk via Mail.send strictly under I-3 session_identity attestation: refuses missing/blank session or call_id with invalid_argument (zero command hash), refuses missing/invalid I-3 identity loudly (zero invented sender), and emits refusal-code-truthful action guidance (danger and managed do not invite oc.sh backup decide).,
 # ]
 def send_denial_notice(
     store: Store,
@@ -296,12 +296,25 @@ def send_denial_notice(
     masked_cmd = guard.mask(str(command_summary or ""))[:400]
     why = _format_refusal_summary(refusal)
     folder = cwd if isinstance(cwd, str) and cwd else "not recorded"
+    refusal_code = refusal.get("code") if isinstance(refusal, dict) else None
+    if refusal_code == "managed":
+        action_line = (
+            "History-managed store — cannot be approved via `oc.sh backup decide`; "
+            "explicit cleanup uses `oc.sh history purge --key K [--apply]`."
+        )
+    elif refusal_code == "danger":
+        action_line = (
+            "Protected root — cannot be approved via `oc.sh backup decide`; "
+            "inspect the blocked delete and answer any follow-up via `oc.sh room answer`."
+        )
+    else:
+        action_line = "Review with `oc.sh backup decide` if justified and answer via `oc.sh room answer`."
     body = (
         f"Delete guard denied a shell delete in session {norm_session} (call {norm_call_id}).\n"
         f"cwd: {folder}\n"
         f"command: {masked_cmd}\n"
         f"refusal: {why}\n"
-        f"Review with `oc.sh backup decide` if justified and answer via `oc.sh room answer`."
+        f"{action_line}"
     )
     msg, created = Mail(store).send(
         kind="notice",
@@ -402,7 +415,7 @@ def _emit_bridge_denial_notice(
 #   id=opc@oc_delete_guard.cmd_bridge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The OpenCode plugin's single bridge call (plugins/delete-guard.ts): reads JSON {command, cwd, session, chain, backend, context, call_id, environment, judge_only, approved} on stdin, reads N-3 delete_guard_mode and I-15 Room.session_chain once through one Store.reader(), runs delete_guard.check without notice_sender and emits an external I-3 call-ID denial notice via _emit_bridge_denial_notice on any decision.deny (split from Claude/Neon in-check notice_sender), and fails closed emitting named denial JSON with exit 1 on any parse/judge/check crash.,
+#   comment=The OpenCode plugin's single bridge call (plugins/delete-guard.ts): reads JSON {command, cwd, session, chain, backend, context, call_id, environment, judge_only, approved} on stdin, reads N-3 delete_guard_mode and I-15 Room.session_chain once through one Store.reader(), runs delete_guard.check passing _emit_bridge_denial_notice as notice_sender (one cross-engine Desk-notice gate inside check(), omitting notices on code='managed'), and fails closed emitting named denial JSON with exit 1 on any parse/judge/check crash.,
 # ]
 def cmd_bridge(
     args: argparse.Namespace,
@@ -554,22 +567,16 @@ def cmd_bridge(
             session_chain_reader=session_chain_reader,
             mode_reader=lambda: raw_mode_answer,
             call_id=request.get("call_id"),
-        )
-
-        notice: dict[str, Any] | None = None
-        if decision is not None and decision.deny:
-            notice = _emit_bridge_denial_notice(
+            notice_sender=lambda **kw: _emit_bridge_denial_notice(
                 store=store,
                 db_path=db_path,
-                session=request.get("session"),
-                call_id=request.get("call_id"),
-                command=request.get("command"),
-                cwd=request.get("cwd"),
-                decision=decision,
                 env=env,
-            )
+                **kw,
+            ),
+        )
 
         record = decision.record if decision else {}
+        notice: dict[str, Any] | None = record.get("notice")
         answer: dict[str, Any] = {
             "deny": bool(decision and decision.deny),
             "mode": record.get("mode", eff_mode),

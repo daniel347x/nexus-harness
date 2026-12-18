@@ -10,7 +10,7 @@ Architecture: [opc-delete-guard](architecture/opc-delete-guard.md). Related: [ba
 
 The shell reader analyzes actual shell semantics: command-scoped prefix assignments, standalone assignments, cwd, expansion and recognized recursive-delete forms, including nested shell text and heredocs. `HOME=… command` does not change a later command's HOME. Unresolved targets or parser failure on delete-bearing text are not allowed as though they were safe.
 
-The fixed policy in `config/delete-guard.json` retains its protected roots, scratch/cache/worktree allowances and default refusal. An approved decision can admit its exact verified target; it does not override protected-root or managed-store rules. Managed conversation cleanup goes through `oc.sh history purge --key`, not a shell deletion.
+The fixed policy in `config/delete-guard.json` retains its protected roots, History-managed `managed_home_rel` stores, scratch/cache/worktree allowances and default refusal. Protected roots (`code='danger'`) take precedence; any path overlapping `managed_home_rel` (exact root, descendant, non-protected ancestor, or matching glob) refuses unconditionally with `code='managed'` ahead of `allowed()` and approved decisions, directing operators to `oc.sh history purge --key K [--apply]` without `oc.sh backup decide` or waking `role:desk`. An approved decision can admit its exact verified target on `code='default'`; it does not override protected-root or managed-store rules.
 
 The guard cannot inspect an arbitrary script's later implementation or every obfuscated command. The sentinel and backups cover different risks; the shell check does not promise to see product-code deletion.
 
@@ -40,11 +40,13 @@ The product-code door is `oc.sh backup decide --action delete --reason-file F --
 
 ## When the guard says no
 
-The denial names the reason and the Desk route, `oc.sh ask "role:desk"`, or `--manager primary` for a direct primary ask. Put the question in a file and give it a key. Routine review follows the next inbox and Desk windows, about ten minutes; a refusal is not a request for Dan to delete it manually.
+For non-managed denials, the refusal names the reason and the Desk route, `oc.sh ask "role:desk"`, or `--manager primary` for a direct primary ask. Put the question in a file and give it a key. Routine review follows the next inbox and Desk windows, about ten minutes; a refusal is not a request for Dan to delete it manually.
 
-The hook's own denial act also sends one keyed notice to `role:desk`, using the engine's tool-call identity: `delete-guard:‹session›:‹call id›`. A retry of the same call is one notice; a later distinct call can request a new review. The command's text hash is not the operation id.
+History-managed refusals (`code='managed'`, `config/delete-guard.json::managed_home_rel`) cannot be approved via `oc.sh backup decide`: the refusal points directly to `oc.sh history purge --key K [--apply]` (or leaving session-local files for History lifecycle cleanup) and emits no `role:desk` notice.
 
-The Desk records its decision through `oc.sh backup decide` and answers the ask through `oc.sh room answer M-‹n› --file F`. The asking session uses `oc.sh ring` for a later wake and Room for the answer. There is no approval-window poll or private review state to inspect.
+For every other denial, the hook's own denial act sends one keyed notice to `role:desk` through `delete_guard.check()`'s single notice gate, using the engine's tool-call identity: `delete-guard:‹session›:‹call id›`. A retry of the same call is one notice; a later distinct call can request a new review. The command's text hash is not the operation id. Notices for protected-root (`code='danger'`) refusals state that `oc.sh backup decide` cannot approve them.
+
+The Desk records approved non-managed decisions through `oc.sh backup decide` and answers asks through `oc.sh room answer M-‹n› --file F`. The asking session uses `oc.sh ring` for a later wake and Room for the answer. There is no approval-window poll or private review state to inspect.
 
 ## Hooks and failures
 

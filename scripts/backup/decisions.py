@@ -758,7 +758,7 @@ def validate_target_safety(
         raise GuardError(f"refused protected danger_hit root: {canonical_path}")
 
     # History-managed stores (config/delete-guard.json::managed_home_rel) — exact bidirectional containment;
-    # error hint below currently cites retired 'oc.sh history prune --key K [--now]'.
+    # unconditionally refused here; explicit cleanup uses 'oc.sh history purge --key K [--apply]'.
     managed_roots = tuple(
         os.path.realpath(home_real if rel == "" else f"{home_real}/{rel.lstrip('/')}")
         for rel in _load_delete_guard_paths()["managed_home_rel"]
@@ -768,7 +768,7 @@ def validate_target_safety(
         if _bidir_contains(p_path, m_path):
             raise GuardError(
                 f"refused P4 MANAGED store {canonical_path} (conflicts with {managed}); "
-                "use: oc.sh history prune --key K [--now]"
+                "use: oc.sh history purge --key K [--apply]"
             )
 
     # Configured Backup Vault / state / decisions roots — exact bidirectional containment.
@@ -1189,7 +1189,7 @@ def _validate_authority_ref(ref: str) -> str:
 #   id=backup.decisions@create_decision,
 #   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Validates a delete/ignore/allowlist DecisionRequest via validate_target_safety against config/delete-guard.json danger_hit, bidirectional managed_home_rel containment (unconditionally refusing History-managed stores; error text currently cites retired 'oc.sh history prune --key K [--now]'), vault/state bidirectional containment, and config/actors.toml authorities; captures -shm-immune disk witnesses outside decisions.lock, records caller session strictly via I-3 engine.identity.session_identity (null + session_refusal on IdentityRefused) and explicit --by-actor or null, defaults expires_at to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 record atomically under <1 ms decisions.lock.,
+#   comment=Validates a delete/ignore/allowlist DecisionRequest via validate_target_safety against config/delete-guard.json danger_hit, bidirectional managed_home_rel containment (unconditionally refusing History-managed stores with 'oc.sh history purge --key K [--apply]'), vault/state bidirectional containment, and config/actors.toml authorities; captures -shm-immune disk witnesses outside decisions.lock, records caller session strictly via I-3 engine.identity.session_identity (null + session_refusal on IdentityRefused) and explicit --by-actor or null, defaults expires_at to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 record atomically under <1 ms decisions.lock.,
 # ]
 def create_decision(
     req: DecisionRequest,

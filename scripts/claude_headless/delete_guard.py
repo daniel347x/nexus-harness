@@ -1,10 +1,12 @@
 """The delete guard (docs/delete-guard.md): a recursive delete whose target is not provably inside a scratch,
-temp or worktree folder is refused before it runs, on every Claude and OpenCode shell call, unless an
-approved delete decision in Unit 8's `backup.decisions` store verifies and admits it.
+temp or worktree folder is refused before it runs, on every Claude, OpenCode, and Antigravity/Neon shell call,
+unless an approved delete decision in Unit 8's `backup.decisions` store verifies and admits it (protected roots
+and History-managed stores are never liftable).
 
-One rule library, two hooks: the Claude host's PreToolUse / permission hook (`NativeSession`) and the
-OpenCode Effect-native plugin `plugins/delete-guard.ts` (via `scripts/oc_delete_guard.py bridge`). Both
-pass the shared vectors (`scripts/fixtures/delete_guard_vectors.json`).
+One rule library, three hooks: the Claude host's PreToolUse / permission hook (`NativeSession`), the
+OpenCode Effect-native plugin `plugins/delete-guard.ts` (via `scripts/oc_delete_guard.py bridge`), and
+Antigravity/Neon's PreToolUse hook (`Runtime._handle_hook`). All pass the shared vectors
+(`scripts/fixtures/delete_guard_vectors.json`) and share one Desk-notice eligibility gate inside `check()`.
 
 The policy is fail-closed: a target the guard cannot resolve without running the command, an unreadable
 `config/delete-guard.json`, a broken `backup.decisions` store, or an `unknown_coverage` / `not_known` I-15
@@ -36,9 +38,10 @@ PREFILTER = re.compile(r'\brm\b|rmdir|-delete|rmtree|rimraf|\bclean\b|worktree\s
 """A delete token: only a command holding one is parsed (about 1 shell call in 125). plugins/delete-guard.ts holds
 the same pattern; test_delete_guard.mjs checks that the two sources are identical."""
 REFUSAL_CODES = ('managed', 'unresolved', 'danger', 'default', 'guard_error')
-"""Every `Refusal.code`, in the 6-step precedence they stand for: step 0 `managed` ([ap:AK9X3T] N1.5 owns it, reserved
-here so `approved` can never lift it), steps 1 `unresolved`, 2 `danger`, 5 `default`, and a parser failure `guard_error`."""
+"""Every `Refusal.code`: step 1 `unresolved`, step 2 `danger`, step 3 `managed` (History-owned `managed_home_rel`,
+never lifted by `allowed` or `approved`), step 5 `default`, and parser failure `guard_error`."""
 RefusalCode = Literal['managed', 'unresolved', 'danger', 'default', 'guard_error']
+HISTORY_PURGE_HINT = 'oc.sh history purge --key K [--apply]'
 DECIDE_HINT = ('A recorded delete decision lets the guard admit this path: '
                '`oc.sh backup decide --action delete --apply <canonical_path>` records and executes it, and '
                '`oc.sh backup unaccounted` lists the leftovers worth approving.')
@@ -248,6 +251,35 @@ def danger_hit(path, env, *, config_path=None):
     return any(q.startswith(p + '/') for q in protected) or bool(declarations['drive_root_re'].fullmatch(p))
 
 
+def managed_roots(env, *, config_path=None):
+    """History-managed store roots declared in `config/delete-guard.json::managed_home_rel`."""
+    declarations = _load_path_declarations(config_path)
+    home = env.home.rstrip('/') or '/'
+    prefix = '' if home == '/' else home
+    return [
+        home if not rel.strip('/') else (prefix + '/' + rel.strip('/'))
+        for rel in declarations['managed_home_rel']
+    ]
+
+
+def managed_hit(path, env, *, config_path=None):
+    """Return the first History-managed root overlapped by `path` (exact, descendant, ancestor, or glob), or None."""
+    if path == '':
+        return None
+    p = path.rstrip('/') or '/'
+    p_parts = [c for c in p.split('/') if c]
+    pattern_mode = is_glob(path) or MK in path
+    for root in managed_roots(env, config_path=config_path):
+        m_parts = [c for c in root.split('/') if c]
+        k = min(len(p_parts), len(m_parts))
+        if pattern_mode:
+            if glob_rx('/'.join(p_parts[:k])).fullmatch('/'.join(m_parts[:k])):
+                return root
+        elif p_parts[:k] == m_parts[:k]:
+            return root
+    return None
+
+
 def literal_dir(path):
     """For a glob, the deepest directory every match is strictly under."""
     k = min([path.find(g) for g in GLOBS if g in path] or [len(path)])
@@ -319,13 +351,14 @@ class Refusal:
 #   id=opc-delete-guard@evaluate,
 #   slice_labels=opc-delete-guard,
 #   kind=ast,
-#   comment=Evaluates one recursive-delete finding in current precedence: unresolved targets refuse (code=unresolved); danger_hit refuses protected/dangerous roots from stat-cached config/delete-guard.json (code=danger); allowed admits temp, oc-scratch project, repo build, same-command mktemp, worktree, and ~/.cache paths; step 4 admits literal paths in the caller's approved set; everything else refuses by default (code=default). REFUSAL_CODES reserves code=managed and _load_path_declarations loads managed_home_rel, but _evaluate does not yet check managed_home_rel so History-owned paths currently fall through to code=default.,
+#   comment=Evaluates one recursive-delete finding in fixed precedence: step 1 unresolved targets refuse (code=unresolved); step 2 danger_hit refuses protected/dangerous roots from stat-cached config/delete-guard.json (code=danger); step 3 bidirectional and glob-aware managed_hit refuses any path overlapping config/delete-guard.json::managed_home_rel (code=managed, never lifted by allowed, mktemp, git worktree remove, or approved); allowed admits temp, oc-scratch project, repo build, same-command mktemp, worktree, and ~/.cache paths; step 4 admits literal paths in the caller's approved set; step 5 everything else refuses by default (code=default).,
 # ]
 def evaluate(finding, env, *, approved=None, config_path=None):
     """The first refused target of one finding, or None when every target is allowed.
 
     `approved` is a pure set of canonical paths (no disk I/O here): step 4 admits a literal path in it, strictly after
-    allowed() and strictly after danger_hit, so it can never lift a protected root or an unresolved target."""
+    allowed(), managed_hit, and danger_hit, so it can never lift a protected root, a History-managed store, or an
+    unresolved target."""
     return _evaluate(finding, env, approved, None, config_path=config_path)
 
 
@@ -351,9 +384,11 @@ def _evaluate(finding, env, approved, matched, *, config_path=None):
             paths.append((path, alt.mk))
         shown = [show(p) for p, _ in paths]
         for path, mk in paths:
-            # Current behavior: _evaluate() does not check managed_home_rel yet; History-owned paths fall through to code='default'.
             if danger_hit(path, env, config_path=config_path) and not (mk and under(path, mk)):
                 return Refusal(form, raw, shown, describe(path, env), code='danger')
+            managed = managed_hit(path, env, config_path=config_path)
+            if managed:
+                return Refusal(form, raw, shown, f'{show(path)} overlaps History-managed store {managed}', code='managed')
             ok, _why = allowed(path, mk, form, env)
             if not ok:
                 canonical = path.rstrip('/') or '/'
@@ -385,7 +420,7 @@ def describe(path, env):
 #   id=opc@delete_guard.judge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=Pure shell-delete verdict on one command's text (never executed): parses shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete that fails evaluate() (unresolved, danger_hit, or outside scratch/temp/worktree/cache unless covered by the caller's pure approved set; managed_home_rel is not yet checked). Mode, I-15 lineage, notice dispatch, and backup.decisions live in check.,
+#   comment=Pure shell-delete verdict on one command's text (never executed): parses shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete that fails evaluate() (unresolved, danger_hit, managed_home_rel before allowed/approved, or outside scratch/temp/worktree/cache unless covered by the caller's pure approved set). Mode, I-15 lineage, notice dispatch, and backup.decisions live in check.,
 # ]
 def judge(command, cwd, env=None, *, approved=None, config_path=None):
     """The first refused recursive delete in this command, or None. Raises on a parser failure (check turns that
@@ -541,6 +576,12 @@ def _refusal_message(refusal):
                 f'allowed unread. Nothing in this command ran. Deletes are allowed inside: {ALLOW_LIST}. '
                 f'If this delete is needed, {DESK_REVIEW_HINT}. Never rephrase a refused delete to get '
                 f'past the guard.')
+    if refusal.code == 'managed':
+        return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
+                f'This store is owned by History and cannot be shell-deleted or approved as a backup delete decision; '
+                f'for explicit cleanup use `{HISTORY_PURGE_HINT}`, or leave session-local files for History lifecycle '
+                f'cleanup. For disposable scratch, deletes are allowed inside: {ALLOW_LIST}. '
+                f'Never rephrase a refused delete to get past the guard.')
     if refusal.code == 'default':
         return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
                 f'Deletes are allowed inside: {ALLOW_LIST}. {DECIDE_HINT} If this delete is genuinely needed, '
@@ -549,6 +590,16 @@ def _refusal_message(refusal):
     return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
             f'Deletes are allowed inside: {ALLOW_LIST}. Do not delete it; work inside your own scratch or worktree, '
             f'or {DESK_REVIEW_HINT}. Never rephrase a refused delete to get past the guard.')
+
+
+def _should_notify_desk(decision):
+    """Return True iff a denying decision should emit a `role:desk` denial notice."""
+    if decision is None or not decision.deny:
+        return False
+    refusal = decision.record.get('refusal')
+    if isinstance(refusal, dict) and refusal.get('code') == 'managed':
+        return False
+    return True
 
 
 def _store_error_message(refusal, error):
@@ -562,7 +613,7 @@ def _store_error_message(refusal, error):
 #   id=opc@delete_guard.check,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=Single entry point for all three hooks (Claude host.py, OpenCode oc_delete_guard.cmd_bridge, and Neon antigravity.py Runtime._handle_hook): runs PREFILTER, reads live N-3 Room.delete_guard_mode() (enforcing fail-closed on not known), resolves optional I-15 Room.session_chain lineage, runs judge() over static config/delete-guard.json (denying unresolved/danger/config/parser errors directly), consults backup.decisions only on code='default' (currently including unchecked managed_home_rel paths), advertises oc.sh backup decide and role:desk review on default refusals, and invokes notice_sender on every decision.deny when supplied (Claude and Neon pass notice_sender; OpenCode cmd_bridge calls check without it and emits externally).,
+#   comment=Single entry point and sole Desk-notice gate for all three hooks (Claude host.py, OpenCode oc_delete_guard.cmd_bridge, and Neon antigravity.py Runtime._handle_hook): runs PREFILTER, reads live N-3 Room.delete_guard_mode() (enforcing fail-closed on not known), resolves optional I-15 Room.session_chain lineage, runs judge() over static config/delete-guard.json (refusing unresolved, danger, managed_home_rel, config, and parser errors directly), skips backup.decisions on initial code='managed' refusals (and refuses mixed default-first+managed commands before witness/stamp/consumption), directs managed refusals to oc.sh history purge --key K [--apply] without backup decide or Desk review, consults backup.decisions on code='default' with zero swallow, and invokes notice_sender strictly through _should_notify_desk (suppressing role:desk notices only on code='managed').,
 # ]
 def check(
     command,
@@ -709,7 +760,7 @@ def check(
                     mode_not_known_reason=mode_not_known_reason,
                 )
 
-        if decision is not None and decision.deny and notice_sender is not None:
+        if notice_sender is not None and _should_notify_desk(decision):
             decision.record['notice'] = notice_sender(
                 session=effective_session,
                 call_id=call_id,
@@ -754,7 +805,7 @@ def _admit_by_decision(
     if not active.delete_paths:
         return None, refusal
     refusal2, matched = _judge_with_matches(command, cwd, env, approved=active.delete_paths, config_path=config_path)
-    if refusal2 is not None:  # mixed approved + unapproved (or danger): consume nothing, refuse the real target
+    if refusal2 is not None:  # mixed approved + unapproved/danger/managed: consume nothing, refuse the real target
         return None, refusal2
     if not matched:
         return None, refusal
