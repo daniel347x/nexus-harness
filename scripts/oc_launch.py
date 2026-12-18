@@ -326,14 +326,8 @@ def _start_conductor_no_input(
                 oc_backend.EXIT_ERROR,
                 code="opencode_create_failed",
             ) from None
-        sid = str((created or {}).get("id") or "")
-        if not sid:
-            raise oc_backend.SeatError(
-                "❌ OpenCode create_session returned no session id",
-                oc_backend.EXIT_ERROR,
-                code="opencode_missing_id",
-            )
-        return sid, None
+        # The one reader of oc_create_session's (status, body) answer: a non-2xx refuses by name.
+        return oc_seat._extract_opencode_session_id(created, op="create"), None
 
     conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
     from claude_headless import seat_prompt

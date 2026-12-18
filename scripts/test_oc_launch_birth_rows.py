@@ -118,7 +118,7 @@ def test_birth_writes_programs_row(monkeypatch):
         def fake_create(**kw):
             nonlocal created_n
             created_n += 1
-            return {"id": f"ses_cond_{created_n}"}
+            return (200, {"id": f"ses_cond_{created_n}"})
 
         monkeypatch.setattr(oc_backend, "backend_for", spy_backend_for)
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
@@ -243,7 +243,7 @@ def test_seeded_needs_the_row(monkeypatch):
         def fake_create(**kw):
             nonlocal created
             created += 1
-            return {"id": f"ses_seed_{created}"}
+            return (200, {"id": f"ses_seed_{created}"})
 
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
         mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr"}
@@ -326,7 +326,7 @@ def test_resume_refuses_sealed_and_not_recorded(monkeypatch):
         def fake_create(**kw):
             nonlocal created
             created += 1
-            return {"id": f"ses_res_{created}"}
+            return (200, {"id": f"ses_res_{created}"})
 
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
         mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr"}
@@ -509,7 +509,7 @@ def test_no_swallowed_failure(tmp_path, monkeypatch):
     store, room = _setup_store()
     try:
         interrupted: list[str] = []
-        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_rollback"})
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_rollback"}))
         monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (interrupted.append(sid), (200, {"ok": True}))[1])
 
         def boom_queue(_tx):
@@ -546,7 +546,7 @@ def test_birth_and_resume_delivery_watch_reports_passed_without_timer(monkeypatc
         def fake_create(**kw):
             nonlocal created
             created += 1
-            return {"id": f"ses_watch_{created}"}
+            return (200, {"id": f"ses_watch_{created}"})
 
         monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
         mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr"}
