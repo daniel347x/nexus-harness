@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 import oc_session as sess
 
 
@@ -49,10 +51,28 @@ def test_watch_holder_reads_room_seat_and_i3_identity():
     msg = asyncio.run(
         sess.watch_tenure("open", "408-a", "uuid-page", room=FakeRoom(watch_holder=None), environ={"CC_CONTEXT_EXECUTION_ID": "cc-sub-1"})
     )
-    assert "cc-sub-1" in msg and "hand-over watch" in msg
+    assert "cc-sub-1" in msg and "managed watch lifecycle remains unresolved" in msg
 
     no_id = asyncio.run(sess.watch_tenure("open", "408-a", "uuid-page", room=FakeRoom(watch_holder=None), environ={}))
     assert "no_identity" in no_id
+
+
+@pytest.mark.parametrize(
+    "action,holder,environ",
+    [
+        ("open", None, {}),
+        ("open", None, {"CC_CONTEXT_EXECUTION_ID": "cc-sub-1"}),
+        ("close", "cc-watch-1", {}),
+    ],
+)
+def test_watch_hints_preserve_missing_lifecycle_without_rejected_commands(action, holder, environ):
+    msg = asyncio.run(
+        sess.watch_tenure(action, "408-a", "uuid-page", room=FakeRoom(watch_holder=holder), environ=environ)
+    )
+    for obsolete in ("oc.sh standing hand-over watch", "oc.sh standing stop watch",
+                     "--title", "--page", "standing recover"):
+        assert obsolete not in msg
+    assert "managed watch lifecycle remains unresolved" in msg
 
 
 def test_kind_topic_and_primary_stamp():
