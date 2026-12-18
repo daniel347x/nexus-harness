@@ -91,7 +91,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   self-contained work that needs little of this conversation, especially on a cheaper model. Only
   three things make a fork cold, and each is said at launch: a different model (`--model`), a
   different login, or a conversation idle for about an hour.
-  **One call, whatever Dan calls it:** "engage …", "fork it", "forklift …", "fork boom", the
+  **One call, whatever Dan calls it:** "engage …", "fork it", "fork boom", the
   Universal Engage tool and the Universal Program tool all mean:
   `oc.sh seat quick --fork-self [--override-context] [--variant V] [--model anthropic/M] --row CODE --title '‹what›'`.
   "Run", "kick off", "launch" or "start" a program means it too; you launch a program yourself only
@@ -119,7 +119,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   in Dan's sidebar; before several calls in one message, say in one line which title does which
   part: what you write after the call is yours, never the fork's job.
   **What comes back.** The call prints the fork's session id, its first-input message id `M-‹n›`,
-  and its result Anchor Point (`🍴 Result · ‹title›` or `🚜 Forklift · ‹title›`). Record
+  and its result Anchor Point (`🍴 Result · ‹title›`). Record
   `oc.sh ring --on M-‹n›` when you want a wake upon completion, then end your turn with your
   covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). Read its result Anchor Point and
   `Programs:` block when woken, report it to Dan, and add every engaged, resumed, created or

@@ -23,7 +23,7 @@ flowchart TB
         H4["4. pause_timers via ONE pinned unit registry (config/field_ownership.toml [[units]])<br/>pauses all 29 pause-class units (incl. 6 wsl-backup-*, oc-archive-daily, oc-session-recover, oc-boom)<br/>SPARES all 6 run-class observers: oc-upgrade-watch · usage-db-sample ·<br/>oc-infra-watch · oc-access-heal · oc-workflowy-tab · oc-windows-watch"]
         H5["5. Interrupt active turns (oc_tripwire.interrupt_turns · Cut 6 [ap:CDRNX9])<br/>OpenCode: GET /api/session/active -> POST /api/session/<id>/interrupt<br/>Claude: claude_interrupt_all -> Host.dispatch('interrupt_all') attested via<br/>SO_PEERPIDFD as job:oc-tripwire inside oc-tripwire.service cgroup<br/>Neon: honest not_available (interrupted: []; X-7 cut by Dan [ap:CDRNX9])"]
         H6["6. freeze_scopes PASS 2 (catches any scope spawned during interrupt)"]
-        H7["7. Direct Mail.send as job:oc-tripwire (key tripwire:<iid> -> role:primary)<br/>compose_messages quotes Dan's ruling verbatim & names Route (a) CLI<br/>(--halt-recovery fork/forklift · backup · seat close · resume --kill-pid/--force · mode off)"]
+        H7["7. Direct Mail.send as job:oc-tripwire (key tripwire:<iid> -> role:primary)<br/>compose_messages quotes Dan's ruling verbatim & names Route (a) CLI<br/>(--halt-recovery fork · backup · seat close · resume --kill-pid/--force · mode off)"]
     end
 
     subgraph REG["ONE Pinned Unit Registry · oc_tripwire.check_timer_registry_for_enable (X-12)"]

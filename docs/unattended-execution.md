@@ -95,7 +95,7 @@ Nightly only test the routes the job will use; the larger matrix below is rollou
 | Program worker / fresh lead seat | `oc_seat.sh dispatch` (never `subagent`) / home | Top-level, no ParentID: agent + model/level + `fresh` metadata; execute payload |
 | Fresh quick worker / quick helper | `oc_seat.sh quick`, helper with real `--parent-seat` / quick-worker | Both fresh top-level routes, connected MCPs before tool turn; execute payload |
 | Lead / ordinary helper seat | Normal manifested `seat create` + `seat fork` / home | Inspect parked base and fork policy; execute new, not inherited, records |
-| Manager-fork quick worker / forklift | One background `seat quick --fork-self [--forklift] --title 'short words'` / inherited Manager Location (`--fork-from` remains the socket route) | Inspect native source/fork policy, current-turn call boundary and Mail ring wake; no assumption of quick-worker folder or Yolo inheritance |
+| Manager-fork quick worker | One background `seat quick --fork-self --title 'short words'` / inherited Manager Location (`--fork-from` remains the socket route) | Inspect native source/fork policy, current-turn call boundary and Mail ring wake; no assumption of quick-worker folder or Yolo inheritance |
 | Seat continuation | Normal `seat resume` on scratch seat / retained Location | Observe a newly executed payload after continuation cutoff |
 
 Record each as EXECUTED / STATIC ONLY / DEFERRED, with session id, Location, timestamps and receipt.

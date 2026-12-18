@@ -1686,9 +1686,9 @@ def fork_commands(cfg: Config, incident_id: str) -> list[str]:
     title = f'Tripwire recovery {incident_id}'
     return [
         f'{oc} seat quick --fork-self --halt-recovery --model anthropic/claude-opus-5-5 --variant max '
-        f'--row RESEARCH.diagnosis --title "{title}"   (past 65% of your window add --allow-high-context)',
-        f'{oc} seat quick --fork-self --forklift --halt-recovery --model anthropic/claude-opus-5-5 --variant max '
-        f'--row FORKLIFT.seed_launch --title "{title} program"   (your own context low: the forklift launches a '
+        f'--row RESEARCH.diagnosis --title "{title}"   (past 65% of your window add --override-context)',
+        f'{oc} seat quick --fork-self --halt-recovery --model anthropic/claude-opus-5-5 --variant max '
+        f'--row FORKLIFT.seed_launch --title "{title} program"   (your own context low: the fork launches a '
         'recovery quick program whose worker is quick-opus55-max)',
     ]
 
@@ -1731,7 +1731,7 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork/forklift, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
     """→ (popup title, popup text, Manager trip notice Markdown)."""
@@ -1778,7 +1778,7 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
     if drill:
         m.append(
             '🧪 DRILL · SENTINEL TRIPWIRE. THIS IS A DRILL: it authorizes nothing. No restore, no resume, no fork, '
-            'no forklift. It is a sample of the real message; read it and do nothing.'
+            'no launch fork. It is a sample of the real message; read it and do nothing.'
         )
     m.append(f'🚨 SENTINEL TRIPWIRE · {mode.upper()} · incident {iid}')
     m.append('Sentinels that went: ' + '; '.join(sentinels))
@@ -1868,17 +1868,17 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
     if not drill:
         m.append(
             f"Dan's standing ruling for a real trip ({FOLLOW_UP}): review this very carefully. Fork a worker, or "
-            'forklift a quick program if your own context is low, on Opus 5.5 at max thinking. That worker is '
+            'launch a recovery quick program via a fork if your own context is low, on Opus 5.5 at max thinking. That worker is '
             'empowered, on Dan\'s standing authority, to do a careful reconnaissance; to restore deleted material '
             'from the 15-minute backups; to cross-check everything; to resume the frozen programs itself when, '
             'in its best judgment, that is reasonably safe; or to keep the halt until Dan returns.'
         )
         m.append('Fork: ' + fork_commands(cfg, iid)[0])
-        m.append('Forklift: ' + fork_commands(cfg, iid)[1])
+        m.append('Program-launch fork: ' + fork_commands(cfg, iid)[1])
         m.append(f"Dan's words ({FOLLOW_UP}):\n" + DAN_WORDS)
     else:
         m.append(
-            f'(The real message adds Dan\'s standing ruling {FOLLOW_UP} verbatim, with the fork and forklift '
+            f'(The real message adds Dan\'s standing ruling {FOLLOW_UP} verbatim, with the recovery fork '
             'commands for an Opus 5.5 max worker; a drill carries none of that authority.)'
         )
     return title, popup_text, '\n\n'.join(m)

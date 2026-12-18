@@ -560,7 +560,8 @@ def main(popup_once: bool = False) -> int:
             tw.FOLLOW_UP in real_message
             and tw.DAN_WORDS in real_message
             and '--fork-self' in real_message
-            and '--forklift' in real_message
+            and '--forklift' not in real_message
+            and '--row FORKLIFT.seed_launch' in real_message
             and 'DRILL' not in real_message
         )
         report['popup'] = phases.get('popup')

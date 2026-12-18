@@ -2023,7 +2023,8 @@ def test_trip_notice_carries_dan_words_and_halted_cli_commands_no_kill_culprits(
     assert tw.DAN_WORDS in body
     for required in (
         "--fork-self --halt-recovery --model anthropic/claude-opus-5-5 --variant max --row RESEARCH.diagnosis",
-        "--fork-self --forklift --halt-recovery --model anthropic/claude-opus-5-5 --variant max --row FORKLIFT.seed_launch",
+        "--fork-self --halt-recovery --model anthropic/claude-opus-5-5 --variant max --row FORKLIFT.seed_launch",
+        "--override-context",
         "oc.sh tripwire status",
         "oc.sh backup status",
         "oc.sh backup list",

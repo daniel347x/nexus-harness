@@ -16,7 +16,7 @@ NEXUS Harness runs knowledge work and agent swarms through [Workflowy](https://w
 
 It is built on [NEXUS](https://github.com/daniel347x/workflowy-nexus), the Workflowy MCP tooling that turns one outline into the shared, visible memory of a person and their agents. This repository adds what runs on top: an advanced skill for managing knowledge work and agent swarms, which lives in Workflowy itself; the command-line tools that launch, watch and steer agents in Claude Code and OpenCode; and the Manager App. One person built it, for others to use too: it runs every day, it still has some raw edges, and it works very well.
 
-**On this page:** [In Workflowy terms](#in-workflowy-terms) · [The Manager Session stream](#the-manager-session-stream) · [Programs](#programs) · [Quick programs and forklifts](#quick-programs-and-forklifts) · [One night](#one-night-from-the-records) · [The Manager App](#the-manager-app) · [Claude Code and OpenCode](#claude-code-and-opencode) · [The skill is a Workflowy subtree](#the-skill-is-a-workflowy-subtree) · [Install (preview)](#install-preview) · [Status](#status-and-honest-limits)
+**On this page:** [In Workflowy terms](#in-workflowy-terms) · [The Manager Session stream](#the-manager-session-stream) · [Programs](#programs) · [Quick programs and forks](#quick-programs-and-forks) · [One night](#one-night-from-the-records) · [The Manager App](#the-manager-app) · [Claude Code and OpenCode](#claude-code-and-opencode) · [The skill is a Workflowy subtree](#the-skill-is-a-workflowy-subtree) · [Install (preview)](#install-preview) · [Status](#status-and-honest-limits)
 
 ## In Workflowy terms
 
@@ -75,11 +75,11 @@ From the outside, it comes down to one command. `oc.sh view` (the boom) lists ev
 
 **The longest program so far is MCI,** the Mutation Coherence Infrastructure for NEXUS: the machinery that keeps NEXUS's view of the outline consistent while many agents write to it at once. In 26 days it has used 1,145 agent sessions: 76 Conductor sessions, one after another, each reading the record, doing its stretch and passing the baton, and 1,069 workers and helpers. It has run four waves and 31 audit rounds, and stopped at least seven times for a decision only a human could make. One wave-end audit fanned out over 14 parallel shards, about 18,000 rows of evidence in 75 categories, and still spoke with one verdict: the shards gathered, one writer decided. Its Ledger holds 180 items, 81 of them deliberately on hold, and none waiting for a decision.
 
-### Quick programs and forklifts
+### Quick programs and forks
 
 Not every job needs the full procedure. A **quick program** is one bounded job, started in a minute or two, owned by a Conductor so that it outlives the conversation that launched it, with one place that says where it stands. It promotes itself to the full procedure if the job turns out bigger than it looked.
 
-A **forklift** is the fastest way to start one. Say "forklift this" (or "engage …", "fork it", "fork boom"), and the Manager forks its own conversation (`oc.sh seat quick --fork-self`) into a copy that already knows everything you discussed. The copy decides as it goes: it answers itself, asks or follows up with the programs the topic belongs to, or checks for running work it would collide with, prepares zero, one or several quick programs and launches them while you keep talking (a fork that launched is a forklift). Its **ring** (`oc.sh ring`) wakes the Manager's conversation once it finishes or its program is running or done, and its report names every program it touched. `oc.sh room` is the sole managed-state read path ([`docs/REFERENCE.md`](docs/REFERENCE.md), *Manager forks and forklifts*).
+A **fork** is the fastest way to start one. Say "engage …" (or "fork it", "fork boom"), and the Manager forks its own conversation (`oc.sh seat quick --fork-self`) into a copy that already knows everything you discussed. The copy decides as it goes: it answers itself, asks or follows up with the programs the topic belongs to, or checks for running work it would collide with, prepares zero, one or several quick programs and launches them while you keep talking. Its **ring** (`oc.sh ring`) wakes the Manager's conversation once it finishes or its program is running or done, and its report names every program it touched. `oc.sh room` is the sole managed-state read path ([`docs/REFERENCE.md`](docs/REFERENCE.md), *Manager forks*).
 
 Why that matters, in its author's words: *"that few minutes is when I've got five things on my mind … I just want to say them, and only have to wait thirty seconds between each thing."*
 
@@ -132,7 +132,7 @@ Both runtimes are supported, and one program can use both.
 
 The Manager's instructions and the Program Conductor Toolkit together are a well-developed skill for agentic swarm management, and it is not a file in this repository. It is a Workflowy subtree:
 
-- **Manager Sessions:** the Manager's own description (about 200 KB) and the standing pages it reaches by handle: curating, seeding and steering programs, quick programs and forklifts, sub-sessions.
+- **Manager Sessions:** the Manager's own description (about 200 KB) and the standing pages it reaches by handle: curating, seeding and steering programs, quick programs and forks, sub-sessions.
 - **The Program Conductor Toolkit:** about 150 pages, 1.7 MB: the Conductor's initialization, the dispatch schema, a recipe for every block a program is made of, the role manuals, a shelf of worker clauses and the audit bars.
 
 Nobody reads all of it. An agent loads one page and follows handles as the work calls for them: progressive disclosure, by design. Every prompt in the system is some form of *"Read [ap:X] and follow it,"* and loading the skill is no different. Add the public subtree to your own Workflowy and start a Manager with one line:
@@ -172,7 +172,7 @@ I'm Daniel Nissenbaum: an ex-principal at Microsoft (five years), an individual 
 
 ## Reference and license
 
-- [`docs/REFERENCE.md`](docs/REFERENCE.md): the operator reference (the previous README): the Manager CLI, seats, forks and forklifts, rings, telemetry.
+- [`docs/REFERENCE.md`](docs/REFERENCE.md): the operator reference (the previous README): the Manager CLI, seats, forks, rings, telemetry.
 - [`docs/claude-headless-host.md`](docs/claude-headless-host.md) and [`docs/claude-headless-manager.md`](docs/claude-headless-manager.md): the Claude Code host and the headless Manager.
 - [`docs/server-lifecycle.md`](docs/server-lifecycle.md): what the OpenCode restart does, step by step.
 - The guards on every agent shell call: [`docs/root-search-guard.md`](docs/root-search-guard.md) (whole-tree searches from a root) and [`docs/delete-guard.md`](docs/delete-guard.md) (recursive deletes outside scratch, reviewed through the Desk with one switch: `oc.sh delete_guard mode`).

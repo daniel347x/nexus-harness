@@ -433,7 +433,7 @@ conversation (`--manager`), labelled with its true sender.
   program's `📁 Working notes` else root (worker steer: under `--socket`, else ConductorState `in_flight`, else root;
   Manager steer: in the target session's Dock; non-Manager to Manager: always recorded — worker, lead seat or helper
   under its own socket, Conductor in Working notes else root). Dan's own words (`Dan rules:` / `Dan writes:`) and
-  Manager steers into a program (primary, sub-session, fork/forklift; own words, delegated rulings and adds below Dan's
+  Manager steers into a program (primary, sub-session, fork; own words, delegated rulings and adds below Dan's
   words) are recorded with or without `--record`; the report door still gathers only Dan's words. For worker steers,
   `--force` sends even if the worker is idle (normally refused because nobody awaits an idle worker), and
   `--no-reminder` omits the one-line `steers_received` reminder appended to the message.
@@ -530,7 +530,7 @@ boomed three ways: `-v` adds the standing account (written by a model, cached), 
 **Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find-file F` reads the question
 from a file, and `--find-file -` or `--find -` from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the
 commands to look closer (`view -v`, `card --show`, and `ask` while its conversations are live), or a fork's result
-page (*Manager forks and forklifts*, *Finding it later*). Quick seats and helpers outside a program never appear. A
+page (*Manager forks*, *Finding it later*). Quick seats and helpers outside a program never appear. A
 deterministic index, one line per program, newest first, is
 built in seconds from History's program units (so programs whose live sessions were trimmed are there), the 📇
 cards, the last week's live sessions and Workflowy's live and archived `#prog-root` titles (one
@@ -1124,10 +1124,10 @@ nothing is written ([program cards](program-cards.md)). When a report is started
 Toolkit's guidance [ap:GHP6FU] §0 and the writer's clause [ap:JMH50D]; the folder and the commit:
 [nexus-data](nexus-data.md). Activation: the pane-server restart and the engine's cutover, as the release requires.
 
-## Manager forks and forklifts
+## Manager forks
 
 A Manager on **any OpenCode model**, or on Claude Code, forks its own conversation in one call. Dan's words for it,
-"engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool and the Universal Program tool, all mean
+"engage …", "fork it", "fork boom", the Universal Engage tool and the Universal Program tool, all mean
 this call: he never picks a tool.
 
 Native Neon Managers use this same public entry and the existing native fork owner. The Host's PreToolUse
@@ -1140,8 +1140,8 @@ context refusal. Use native `run_command` with `IsDaemon: false` and a short `Wa
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row IMPL.repair --title 'fix X'
-# A sub-session's stamp goes before quick; --forklift is a hint that Dan asked for a program:
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat --session 227-a quick --fork-self --forklift --title 'build X'
+# A program-launch fork carries --row FORKLIFT.seed_launch:
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row FORKLIFT.seed_launch --title 'build X'
 ```
 
 Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
@@ -1166,9 +1166,8 @@ worker, or, near 70%, gives it back to the Manager. Then it decides as it goes: 
 (`--title "Boom · ‹what›"`: `oc.sh view … -v --hint-file - --wait 540` in its own foreground, each output appended
 byte-exact to its result AP); asking, telling, following up with or resuming programs (one Dan did not name is
 *offered* the request and may decline, and the fork keeps it); or zero, one or several quick programs launched on its
-own judgment, as the Manager for each (a full program only when Dan's words ask for one). `--forklift` only says Dan
-asked for a program: the fork reads its launch group in its first batch, its row defaults to `FORKLIFT.seed_launch`,
-and it keeps the forklift's title and labels.
+own judgment, as the Manager for each (a full program only when Dan's words ask for one; pass `--row FORKLIFT.seed_launch`
+for a program-launch fork).
 
 **One look at a program: `oc.sh engage "[ap:A]" ["[ap:B]" …] [--all] [--json]`** (`oc_engage.py`; [ap:NO3P6I] §2.8, the
 fork's guide PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Seconds, read by code: no model, no write, nothing sent. Per program:
@@ -1196,17 +1195,15 @@ records, launch lines, a full program's Board row and status entry, the RING lin
 300 forks kept). Inside the fork, `oc.sh seat fork-reads [--group routing|launch|all] [--max 120]` waits for the save
 and prints `‹group› · ‹path› · ‹bytes› · ‹items›` per file; exit 2 names what was not saved and where to read it.
 
-**Its result.** Before the first message the call makes the fork's result AP in the session Dock (`🍴 Result · ‹title›`,
-with the hint `🚜 Forklift · ‹title›`), tagged `sift-programs--expand` so the programs lens sees it, and prints its
-AP-ID at the end of its `🍴 QUICK FORK WORKER` / `🚜 FORKLIFT` line. A `⚠️ … not pre-created` line instead (no certain
+**Its result.** Before the first message the call makes the fork's result AP in the session Dock (`🍴 Result · ‹title›`),
+tagged `sift-programs--expand` so the programs lens sees it, and prints its AP-ID. A `⚠️ … not pre-created` line instead (no certain
 session Dock, a Workflowy error, or no reply within 20 s) means the fork creates its own. The fork finishes with
 `oc.sh seat report --receipt "[ap:R]" --title "‹fork title›" --human-file human.md --report-file report.md`
 (`--no-human` instead of the human file for a boom-only result). The report starts with `ROUTE:`, then
 `Worker: ‹id› · fork of …` (the id the Manager asks it again by), a Purpose per program launched, its `Programs:`
 block (`- engaged|resumed|created|declined [ap:ROOT] · ‹phrase› · …`, or `- none · ‹why›`; refused without it), a
 standalone `For the human →` placeholder, the rest, and last a `RING:` line when the launch doctrine asks for one. The
-command writes the human child, appends the linked report below the stub, renames a `🍴 Result` page `🚜 Forklift`
-once the fork launched, and prints a two-line receipt naming the receipt and human child AP-IDs (not the report body);
+command writes the human child, appends the linked report below the stub, and prints a two-line receipt naming the receipt and human child AP-IDs (not the report body);
 the fork ends with `[ap:R]` on line 1 followed by its `report.md` with `For the human → [ap:H]` filled in.
 **Finding it later.** `oc.sh view --find-file F` indexes every result page, live or archived (title, Manager session,
 dates, ROUTE, `Programs:` lines, its human account's first lines) and may answer with one; `oc.sh view "[ap:R]"` shows
@@ -1234,8 +1231,8 @@ by the Conductors whose `launched_by` is the fork (`launched_conductors`), and p
 | still running at `--max` | the re-arm line | 2 |
 | handed over to a newer claim | — | 9 |
 
-A Manager self-fork runs through `oc.sh seat quick --fork-self [--override-context]` (Claude Code and OpenCode,
-forklifts included; Dan's protections — Claude seat cap 50, D5 quota admission, and Manager fork limit 12 — are read
+A Manager self-fork runs through `oc.sh seat quick --fork-self [--override-context]` (Claude Code and OpenCode;
+Dan's protections — Claude seat cap 50, D5 quota admission, and Manager fork limit 12 — are read
 from `scripts/.oc_config.json` at the start act). Completion wakes travel through Mail rings (`oc.sh ring`) delivered
 by the one engine loop rather than caller-held waiting shells. The older `--fork-from ses_… --socket "[ap:JOB]"` route
 remains for quick programs and manual boundary forks.
@@ -1531,7 +1528,7 @@ ordinary window, pin or live-socket waits), and
 The last two are not faults or repair orders. Unknown facts and mixed faulty evidence remain in Needs a fix;
 the labels change no eligibility and authorize no release or seal. Fixes are hints, labelled *"This is a hint. It
 might not be correct."* unless certain (a parse repair from `records_check` is re-parsed, so certain). The Manager
-fixes under Dan's standing ruling [ap:G5MLJR] (any record, live or dead Conductor, or a forklifted Opus 5.5
+fixes under Dan's standing ruling [ap:G5MLJR] (any record, live or dead Conductor, or a fork-launched Opus 5.5
 program; halt only when a fix is dangerous or ambiguous), for Needs a fix only. `daily/schedule/holds.json`
 keeps exactly the programs held now, with the day each was first held (a large one held a day or more gets a
 "held since" line). `oc.sh archive_daily --program "[ap:X]"` previews one program's reasons and holds. The next

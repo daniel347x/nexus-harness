@@ -49,7 +49,7 @@ The one timer registry is `config/field_ownership.toml`, including each unit's m
 
 The Manager and its recovery worker retain full capped shell access: investigate, use the whole of `oc.sh backup restore`, stop/start the relevant owner, explicitly close a session with `oc.sh seat close ‹S›`, and request `oc.sh tripwire resume`. No uncapped escape or special MCP adapter is needed.
 
-Dan's standing recovery instruction [ap:9P73OJ] calls for an Opus 5.5 max recovery fork, or a forklifted quick program when the Manager's context is low. The primary starts it through the joined `--halt-recovery` door (`oc.sh seat quick --fork-self [--forklift] --halt-recovery [--override-context] --model anthropic/claude-opus-5-5 --variant max`, `scripts/oc_tripwire.py` / `scripts/oc_seat.py`), with the appropriate row and ordinary start protections.
+Dan's standing recovery instruction [ap:9P73OJ] calls for an Opus 5.5 max recovery fork, or a recovery quick program launched by a fork when the Manager's context is low. The primary starts it through the joined `--halt-recovery` door (`oc.sh seat quick --fork-self --halt-recovery [--override-context] --model anthropic/claude-opus-5-5 --variant max`, `scripts/oc_tripwire.py` / `scripts/oc_seat.py`), with the appropriate row and ordinary start protections.
 
 The X-13 registration is `operations.halt_recovery_sessions`: the primary's halt-recovery start records the incident/session pair at X1, and its child starts inherit registration there. It is not inferred from a title, a parent walk or a message key.
 

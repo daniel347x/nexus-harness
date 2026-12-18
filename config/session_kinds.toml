@@ -26,7 +26,7 @@ is_manager = true
 lifetime_class = "job"
 accounting_owner = "manager"
 default_row = "FORKLIFT"
-description = "A Manager's fork worker or forklift."
+description = "A Manager's fork worker."
 is_work = true
 is_fork = true
 
