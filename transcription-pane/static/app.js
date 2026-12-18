@@ -359,7 +359,7 @@ function draftChanged() {
 //   id=opc-pane@freezeRefineTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze the selected Manager target with monotonic target/page/draft revisions (with drafts, also the draft, its own text revision and the persisted version's key and bytes) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation: sameRefineTarget then never asks whether it is still the selection.,
+//   comment=Freeze the selected Manager target with monotonic target/page/draft revisions (with drafts, also the draft, its own text revision and the persisted version's key and bytes) before awaits; context outages never imply deliberate no-context. origin=true (with drafts: a background Refine, RA&S's Send, a session-start box's Refine) marks the witness as bound to this conversation so sameRefineTarget never asks whether it is still the selection; currently captures state.ocManagerTarget/state.claudeTarget only and omits #send-target-select.,
 // ]
 function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = false) {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
@@ -460,6 +460,12 @@ function hostExecutionMatches(t) {
   if (t.source === 'room') return t.targetRef === t.executionId && targetRefValid(t.executionId);
   return typeof t.uuid === 'string' && !!t.uuid && t.executionId.endsWith(t.uuid);
 }
+// @beacon[
+//   id=opc-pane@roomTargetFromSession,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Normalize a live GET /api/v2/sessions/<sid> Room payload into a desktop Claude/Antigravity target object (id, targetRef, executionId, role, generation, lifecycle, state, process, turn, turnLive, model, capabilities); currently reads neither holds_seat nor is_primary.,
+// ]
 function roomTargetFromSession(data, sid) {
   const fail = reason => { throw new Error('Room Manager target validation failed: ' + reason + '; reselect'); };
   if (!data || typeof data !== 'object' || data.ok !== true) fail('response missing ok=true');
@@ -996,7 +1002,7 @@ function columnDivider(divider, container, property, key, initial, minimum, maxi
 //   id=opc-pane@paintDetailsSummary,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied (#claude-effective, or an OpenCode Manager's Room model readback, with Neon labelled confirmed at setup), then Send → the explicit target chosen in #send-target-select. data-state on the details gives the edge its colour (green applied, amber pending or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
+//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied (#claude-effective, or an OpenCode Manager's Room model readback, with Neon labelled confirmed at setup), then Send -> the current raw #send-target-select value (role:primary by default, or raw session:<id> when selected). data-state on the details gives the edge its colour (green applied, amber pending or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
 // ]
 function paintDetailsSummary() {
   const details = $('dictation-details'), line1 = $('dictation-details-model'), line2 = $('dictation-details-target');
@@ -1032,7 +1038,7 @@ function currentManagerFrame() {
 //   id=opc-pane@replyManagerOrigin,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Capture an explicit Reply Manager as the ordinary Send origin. Reuse the same target authority readers and the exact Claude identity envelope; never run a Programs row's selection or change the composer.,
+//   comment=Capture an explicit Reply Manager as the ordinary Send origin without changing the composer or running Programs selection: Claude/Antigravity reads fetchClaudeTarget, while the OpenCode branch currently reads .target from openCodeManagerApi().validate(row.id) (absent on live GET /api/v2/sessions/<sid> responses).,
 // ]
 async function replyManagerOrigin(row) {
   const origin = freezeRefineTarget(null, true);
@@ -1047,12 +1053,6 @@ async function replyManagerOrigin(row) {
   const target = fetched.source === 'room' ? fetched : claudeEnvelope(fetched, row);
   return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
 }
-// @beacon[
-//   id=opc-pane@deliverCoreReply,
-//   slice_labels=opc-pane,opc-composer,
-//   kind=ast,
-//   comment=Desktop Reply's thin direct adapter into the one retained-id delivery: one POST /api/send carrying an explicit session:<id> target, the pill's retained send id as messageUuid, the original and submitted words, the page's recorded reply segments and delivery; a 200 is the acknowledgement, the words stay on any refusal, and live Room state is read once after. No retry, receipt loop, journal or engine guess.,
-// ]
 function replyTargetRef(to) {
   const t = to && typeof to === 'object' ? (to.target && typeof to.target === 'object' ? to.target : to) : null;
   if (t) {
@@ -1065,6 +1065,12 @@ function replyTargetRef(to) {
   }
   return null;
 }
+// @beacon[
+//   id=opc-pane@deliverCoreReply,
+//   slice_labels=opc-pane,opc-composer,
+//   kind=ast,
+//   comment=Desktop Reply's thin direct adapter into retained-id delivery: resolves session:<id> via replyTargetRef and sends one POST /api/send with the pill's retained send id as messageUuid, original and submitted words, recorded reply_segments, and delivery, then reads live Room state once; words stay on refusal (current server _send_route passes session:<id> unstripped to Mail.send, returning 503). No retry, receipt loop, journal, or engine guess.,
+// ]
 async function deliverCoreReply(context) {
   const target = replyTargetRef(context.to);
   if (!target) throw new Error('Reply target names no session; words stay.');
@@ -1139,7 +1145,7 @@ function renderOlderManager() {
 //   id=opc-pane@moveToCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner selects the current Manager through its row's openCurrentManager path, whose own deliberate choice retires the older target for new Sends at once through the frame's bridge; nothing is revoked or awaited here. It says so when that press left no pending choice, then calls ordinary send() only for the unsent draft, which waits for the pending choice; an empty box navigates without sending or staging anything. The existing move lock and draft-change check remain; completion leaves Reply note hosts and newer focused controls alone.,
+//   comment=The older-Manager banner invokes currentManagerFrame().open(info.id) without awaiting the Claude/Antigravity Promise, immediately checks state.pendingTarget, and calls ordinary send(id) for an unsent draft (send() reads sendTargetValue() without waiting on state.pendingTarget); an empty box navigates without sending. Keeps move lock, draft-change check, and focus isolation.,
 // ]
 async function moveToCurrentManager() {
   const view = state.managerMove ? null : olderManagerView();
@@ -1180,6 +1186,12 @@ function generationOf(t) {
   if (ref && state.roomSession && state.roomSession.id === ref && Number.isSafeInteger(state.roomSession.generation)) return state.roomSession.generation;
   return null;
 }
+// @beacon[
+//   id=opc-pane@ensureSendTargetOptions,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Populate desktop #send-target-select with fixed role:primary, role:inbox, role:desk plus raw session:<sid> from state.ocManagerTarget or state.claudeTarget without filtering read-only/closed sessions; currently keeps sel.value stuck on role:primary when selecting a non-primary Manager because role:primary remains in wanted, switching only when a session: value was already selected.,
+// ]
 function ensureSendTargetOptions() {
   const sel = $('send-target-select'); if (!sel) return;
   const fixed = ['role:primary', 'role:inbox', 'role:desk'];
@@ -1778,7 +1790,7 @@ function structureApplied(id, info) {
   structureBar('🧱 ' + info.summary, { undo: true });
 }
 // Send (its button and keys) waits for a pass running on its draft, then sends THAT draft by id (a draft switched to during
-// the wait is not the one sent); its Manager is fixed here at the press with its draft. A second Send meanwhile is Send now.
+// the wait is not the one sent); currently captures only draft id at press time and reads sendTargetValue() late inside send(). A second Send meanwhile is Send now.
 function sendWithStructure() {
   const id = drafts ? drafts.activeId() : null;
   if (!sendGate) return send();
@@ -1886,7 +1898,7 @@ function openCodeManagerApi() {
 //   id=opc-pane@acceptOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness through the shared pure OpenCode helper; retarget revisions and direct-frame action order win. No browser journal, no receipt loop and no shadow key is read or written. The caller's origin ticket supplies the choice fence and expected revision; the default serves direct test calls only. Superseded validations publish nothing, and publishing clears only the choice the call began under.,
+//   comment=Validates a desktop OpenCode Manager via openCodeManagerApi().validate(sid) (GET /api/v2/sessions/<sid>) under choice-fence and targetRevision guards without a browser journal or receipt loop; currently still reads retired data.target, data.title, and witness checks (absent from live /api/v2/sessions/<sid> responses).,
 // ]
 async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null, fence=choiceTicket(expectedRevision)) {
   const {choice, epoch}=fence, mine={backend:'opencode', sessionId:sid};
@@ -2848,7 +2860,7 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Ordinary Send of one draft by id: one POST /api/send with the explicit target chosen in #send-target-select (role:primary default, role:inbox, role:desk or the selected session:<id>), a client-minted messageUuid, the original and submitted words and reply_segments, and delivery queue only when explicitly queued. Surfaces 400 missing_target and 403 dan_door_required visibly, keeps the words on any failure, clears only the unchanged sent draft, refreshes live Room state once after the press and never retries by itself. An origin-bound Send keeps its own session target and waits for an in-flight Send without redirecting lines.,
+//   comment=Ordinary Send of one draft by id: one POST /api/send with a client-minted messageUuid, original/submitted words, reply_segments null, and delivery queue only when explicitly queued; keeps words on failure, clears only an unchanged sent draft, refreshes Room state once, and never retries. Uses replyTargetRef(origin.target) for origin-bound Sends (ignoring #send-target-select) and sendTargetValue() otherwise, currently without guarding against in-flight state.pendingTarget or state.targetValidationAbort.,
 // ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null, pressed = null) {
   const chained = chainFocus !== undefined;
@@ -2914,7 +2926,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft) to the Manager its Refine began on through one explicit POST /api/send, after a 🧱 structure pass running on that draft (sendGate: Send now, ✕ Cancel send). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. The button follows Send's availability (renderTarget). The following Send keeps the focus witness captured when Refine started, so a field chosen while Refine waited is not treated as Send's own unchanged permission.,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): runs refine('send', passage) and, only when applied, calls send() on that draft after any structure pass (sendGate: Send now, ✕ Cancel send) passing chainFocus.origin (which currently resolves session:<id> from origin.target via replyTargetRef rather than #send-target-select). Refine's checks are the only stops, keeping the focus witness captured when Refine started.,
 // ]
 async function refineAndSend(passage) {
   // The draft it began on is the one it sends, even after the box moved to another draft meanwhile, to the conversation it

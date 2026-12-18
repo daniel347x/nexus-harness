@@ -2659,6 +2659,12 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             return self._json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._send_route,
+    #   slice_labels=opc-pane,opc-app-surface,opc-mail,
+    #   kind=ast,
+    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): validates role:primary, role:inbox, role:desk, or session:<sid>, strips session: only for Room.session lookup and gone Claude/Neon oc_seat.resume_session, then currently passes unstripped target to Mail.send (where vocab.parse_recipient rejects session:<sid> colons with InvalidRecipient -> 503 via _route) and does not refuse close_requested_at != None with 409 target_closed.,
+    # ]
     def _send_route(self, query):
         args = self._json_args(query)
         target, key = args.get("target"), args.get("messageUuid")
@@ -3712,7 +3718,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and reports every read or producer failure by name.,
+    #   comment=The single HTTP entry verifies the credential door and exact write class, counts in-flight mutations, records per-request wall/CPU timing to pane_sampler, dispatches V2 in process, and maps ReaderError, ToolError, StateRefused, StaleBuildError, and record errors by name; uncaught exceptions including Mail InvalidRecipient and InvalidEnvelope currently fall through to HTTP 503 request_failed.,
     # ]
     def _route(self):
         started = time.monotonic()

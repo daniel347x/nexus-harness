@@ -202,7 +202,7 @@ def session_context(row: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries role, verbatim sessions.row (or None), seat, label/title, marks.name, and display_name (name or label or sid).,
+#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, state, process, turn, turn_live, context, model, label/title, generation, close_requested_at, marks, is_manager, and display_name; currently omits holds_seat and is_primary.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
     """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
@@ -1094,7 +1094,7 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
 #   id=opc-v2@managers_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-manager,
 #   kind=ast,
-#   comment=GET /api/v2/managers reads the primary holder and open Managers (every seat_roles manager_conversations role: primary and sub-session) from Room; primary_seat_number is the held primary's recorded seat_number or, only with no holder, Room.seat_latest_number for closed-primary sub-session starts. Display names never choose parent identity.,
+#   comment=GET /api/v2/managers reads the primary holder and open Managers (every seat_roles manager_conversations role: primary and sub-session) from Room; sets is_primary by comparing entry id against Room.seat role:primary holder while currently omitting holds_seat and seat on each manager row, and sets primary_seat_number from the held primary or Room.seat_latest_number when no holder exists. Display names never choose parent identity.,
 # ]
 def managers_payload(room: Room) -> dict[str, Any]:
     """Open Managers and Room's exact primary seat number, retaining closed-primary sub-session starts."""
@@ -1359,6 +1359,12 @@ def _docket_decision(decision_id: str, settings_path: Path | str | None = None) 
     raise MarkBridgeError(404, "not_found", f"{decision_id} is not in {path.name}")
 
 
+# @beacon[
+#   id=opc-v2@session_payload,
+#   slice_labels=opc-v2,opc-v2-reader,
+#   kind=ast,
+#   comment=Serve GET /api/v2/sessions/<sid>: returns ok, session, context, source, copy, and rev from Room via session_meta (live or historical copy_decision) or archived history_meta (404 no_session_row when absent); never emits retired target, top-level title, or witness fields.,
+# ]
 def session_payload(room: Room, sid: str) -> dict[str, Any]:
     """`GET /api/v2/sessions/<sid>`: the recorded row with its chosen copy, or the archive's own record."""
     row = session_row(room, sid)
