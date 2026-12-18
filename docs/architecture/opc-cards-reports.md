@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-cards-reports`, `opc-html-report`.
 **Related diagrams:** [program core](opc-program-core.md) (`opc-program-core`), [programs](opc-programs.md) (`opc-programs`), [boom](opc-boom.md) (`opc-boom`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [nexus-data export](opc-export.md) (`opc-export`), [seat allocator](opc-allocator.md) (`opc-allocator`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Writer and one-way sync coverage (§1–§2) replaced whole against merged `2a578068a` source (`scripts/oc_{card,pause,seal,promote,html,records_check,ledger}.py`, `scripts/program_cards.py`, `scripts/engine/prog/{store,cards,reports}.py`, `scripts/engine/app/pairings.py` `is_dan_door`, `scripts/engine/operations/fillers.py` `X5`/`X7`, `scripts/engine/alloc/fillers.py` `X7`, `transcription-pane/static/*`; `9h` App UI, Wave 26 `oc_seal.py` `_stop_session_engine` routing, `[ap:95BZJ7]`, and `[ap:ERM79I]` applied). Shared card read and projection seam (§3) replaced in place for Track A (`[ap:V7FB2T]` rev 2, cleared by `[ap:9GN55S]` and `[ap:DZEMBX]`) across `scripts/program_cards.py`, `scripts/oc_card.py`, `scripts/oc_view_now.py`, and `transcription-pane/pane_program_cards.py`.
+**Status:** Writer and one-way sync coverage (§1–§2) replaced whole against merged `2a578068a` source (`scripts/oc_{card,pause,seal,promote,html,records_check,ledger}.py`, `scripts/program_cards.py`, `scripts/engine/prog/{store,cards,reports}.py`, `scripts/engine/app/pairings.py` `is_dan_door`, `scripts/engine/operations/fillers.py` `X5`/`X7`, `scripts/engine/alloc/fillers.py` `X7`, `transcription-pane/static/*`; `9h` App UI, Wave 26 `oc_seal.py` `_stop_session_engine` routing, `[ap:95BZJ7]`, and `[ap:ERM79I]` applied). Shared card read and projection seam (§3) replaced in place for Track A (`[ap:V7FB2T]` rev 2, cleared by `[ap:9GN55S]` and `[ap:DZEMBX]`) across `scripts/program_cards.py`, `scripts/oc_card.py`, `scripts/oc_view_now.py`, and `transcription-pane/pane_program_cards.py`. Before grounding updated at `26f417e9f` to depict the live `oc.sh room card set` / `owed put|close` unauthenticated `CardsStore` write path in §1–§2 accurately (no proposed authority change drawn as live).
 
 Unit 5 owns the stop verb (`oc_card.py`), program pause (`oc_pause.py`), single-act seal (`oc_seal.py`), promotion (`oc_promote.py`), one-way card rendering (`ProgramCards.sync`), pure HTML report store (`oc_html.py` / `ReportsStore`), and syntax-only `oc_records_check.py`. Manager App Seal and Pause presses (`9h` frontend) are admitted strictly through F4's Dan-door predicate (`engine/app/pairings.py:is_dan_door`). Non-OpenCode engine stops during `oc_seal.finish` route through `oc_seat._stop_session_engine`. Workflowy is strictly a one-way display surface for cards and reports — zero state is read back from Workflowy.
 
@@ -32,9 +32,10 @@ flowchart LR
     S -->|"oc.sh promote [ap:P]"| OPR["oc_promote (U5-P5 · quick -> full)"]
     OPR -->|"I-11 promote"| ST
 
-    S -->|"oc.sh card [ap:P] text / Owed"| PC
+    S -->|"oc.sh card [ap:P] text / Owed<br/>oc_card._check_caller_and_hold (dup snapshot hold check)"| PC
+    RCW["Any live I-3 session<br/>oc.sh room card set | owed put|close<br/>(oc_room.py:1224, 1251 · _require_i3_caller ONLY)"] -->|"BEFORE BYPASS: CardsStore.upsert_card / put_owed / close_owed<br/>(cards.py:222, 262, 279 · ZERO seat-hold check!)"| PR
     S -->|"oc.sh html open | land (--program, --words)"| OH["oc_html / ReportsStore (U5-P11)<br/>I-3 checked inside each write"]
-    PC & OH -->|"Store.write('prog')"| PR[("prog_cards · prog_owed · prog_owed_owners<br/>prog_reports · prog_report_briefs · prog_report_links")]
+    PC & OH -->|"Store.write('prog')<br/>(commit_card & record_card_page require program:P or role:primary; refuses desk-run)"| PR[("prog_cards · prog_owed · prog_owed_owners<br/>prog_reports · prog_report_briefs · prog_report_links")]
     OH -->|"after commit: ProgramCards.sync (report lines from Room.reports)"| PC
     PC -. "card page: whole render, one way" .-> WF
     SEAL & OH -. "read_note + NEXUS search/replace on own region<br/>(report head, human line, board row); never read back" .-> WF
@@ -48,6 +49,7 @@ flowchart LR
 
 - **Kept/rebuilt modules:** `scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_pause.py`, `scripts/oc_seal.py` (routes non-OpenCode `stop_session_engine` through `oc_seat._stop_session_engine`), `scripts/oc_promote.py`, `scripts/oc_html.py`, `scripts/oc_records_check.py`, `scripts/oc_ledger.py`, `scripts/engine/prog/{store,cards,reports}.py`, `scripts/oc_baton_publish.py` (one-time C7 7b publisher, deleted at C7 step 11).
 - **Door admission (`[ap:95BZJ7]` + `9h` UI):** `is_dan_door` (`cloudflare_access:<email>` | `paired:<credential_id>`) gates App Seal presses and passes `door` into `oc_seal.seal` / `oc_seal.finish` (display-only `close_door`/`sealed_door` columns stay removed).
+- **Live Before Card/Owed write-authority split (`26f417e9f`):** `oc.sh card` (`scripts/oc_card.py:142–161` duplicate snapshot check + `CardsStore.commit_card` `:291–301` and `record_card_page(require_hold=True)` `:311–326`) enforces `program:<P>` or `role:primary` (refusing open `desk-run` sessions with `no_authority`), whereas `oc.sh room card set` (`scripts/oc_room.py:1224`) and `oc.sh room owed put|close` (`:1251`) run only snapshot `_require_i3_caller` and call `CardsStore.{upsert_card, put_owed, close_owed}` (`cards.py:222, 262, 279`), which perform zero caller or seat-hold checks.
 - **Deleted whole:** legacy bookkeeping/rows/migration modules, `scripts/oc_seal_ledger.py`, `scripts/oc_policy.py`, `prog_cards.kind` / `CardsNotMigrated`, `prog_meta`, `last_rendered_sha256`, pause root-note mirrors, seal quiescence/archive spawns, HTML Workflowy tag/ancestor scrapes, and retired Workflowy type-label metadata (`[ap:ERM79I]`).
 
 ## 3. Shared card read and projection seam (Track A · `[ap:V7FB2T]` rev 2)
