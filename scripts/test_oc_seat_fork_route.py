@@ -356,6 +356,12 @@ def test_protected_fork_x11_all_three_engines(monkeypatch):
     try:
         host = _FakeHost(store)
         monkeypatch.setattr(oc_client, "oc_fork", lambda base, before=None: {"id": "ses_oc_prot_ok"})
+        oc_switches: list[tuple[str, dict]] = []
+        monkeypatch.setattr(
+            oc_client,
+            "oc_switch_model",
+            lambda sid, model: (oc_switches.append((sid, dict(model))), (204, None))[1],
+        )
         env = {"OPENCODE_SESSION_ID": "ses_mgr_1"}
 
         # All 3 engines (claude, antigravity, opencode) admitted on protected program via Core X11.
@@ -386,6 +392,8 @@ def test_protected_fork_x11_all_three_engines(monkeypatch):
                 catalog=_CATALOG,
                 env=env,
             ) == 0
+
+        assert oc_switches == [("ses_oc_prot_ok", {"providerID": "openai", "id": "gpt-6-sol", "variant": "high"})]
 
         # Excluded family on OpenCode protected base refuses excluded_family (never blanket engine refusal).
         with pytest.raises(oc_backend.SeatError) as exc:

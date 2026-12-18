@@ -2022,7 +2022,7 @@ class Runtime:
     #   id=oc-relay@Runtime.start_stage,
     #   slice_labels=opc-relay-series,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Crash-traced stage start (15-s15:70-72): checks M1 key first for recovery, chooses seat via Unit 6 choose_seat, calls oc_seat.dispatch_two_tx with require_seat, ring_to=program:[ap:P], and explicit role (relay-leg or relay-auditor; passes no cast row so sessions.row stays NULL), reads (M1.to, M1.id) back via Room.message_by_key, closes own idle session via I-8 on race loss without attaching, and CAS-attaches ONLY M1.to in RelayStore.,
+    #   comment=Crash-traced stage start (15-s15:70-72): checks M1 key first for recovery, chooses seat via Unit 6 choose_seat, calls oc_seat.dispatch_two_tx with require_seat, ring_to=program:[ap:P], explicit role (relay-leg or relay-auditor), and deterministic codebook row (IMPL.primary/IMPL.step_up/AUDIT_IMPL.piece_check/AUDIT_IMPL.findings/AUDIT_IMPL.adjudicator), reads (M1.to, M1.id) back via Room.message_by_key, closes own idle session via I-8 on race loss without attaching, and CAS-attaches ONLY M1.to in RelayStore.,
     # ]
     def start_stage(
         self,
@@ -2038,6 +2038,7 @@ class Runtime:
         socket: str,
         body: str,
         agent: str | None = None,
+        row: str | None = None,
     ) -> dict[str, Any]:
         """Start or recover one relay stage by unique M1 key and CAS-attach ONLY M1's stored target."""
         import oc_backend
@@ -2083,6 +2084,24 @@ class Runtime:
         )
         engine = oc_backend.backend_for(choice.model, announce=False)
         chosen_agent = choice.agent or agent
+        stage_row = row
+        if stage_row is None:
+            if stage_kind == "piece_check":
+                stage_row = "AUDIT_IMPL.piece_check"
+            elif stage_kind == "audit":
+                audit_role = stage_name.split(":")[1] if stage_name.startswith("audit:") and len(stage_name.split(":")) >= 2 else str(stage_key)
+                stage_row = "AUDIT_IMPL.adjudicator" if audit_role == "adjudicator" else "AUDIT_IMPL.findings"
+            elif stage_kind == "leg":
+                stage_row = "IMPL.primary"
+                try:
+                    st_data = run.read()
+                    for leg_entry in (st_data.get("legs") or []):
+                        if leg_entry.get("leg") == stage_key:
+                            if (leg_entry.get("header") or {}).get("role") == "step-up implementer":
+                                stage_row = "IMPL.step_up"
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
         dispatched = oc_seat.dispatch_two_tx(
             store=store,
             room=room,
@@ -2099,6 +2118,7 @@ class Runtime:
             requested_rung=choice.rung,
             variant=choice.variant,
             agent=chosen_agent,
+            row=stage_row,
             no_wait=True,
             env=self.env,
             host=self.host,

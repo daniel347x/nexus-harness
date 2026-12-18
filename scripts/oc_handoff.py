@@ -328,12 +328,14 @@ def execute_handoff(
                             "parent": caller_id,
                             "role": oc_launch.CONDUCTOR_AGENT,
                             "requested_model": canonical_model,
+                            "effort": variant_str,
                             "seat": seat_name,
                             "close_on_done": 0,
                         },
                         caller_check={"caller": caller_id, "env": env},
                         start_args={
                             "role": oc_launch.CONDUCTOR_AGENT,
+                            "row": "CONDUCTOR",
                             "program": prog_id,
                             "seat": seat_name,
                             "parent": caller_id,
@@ -510,7 +512,7 @@ def parser() -> argparse.ArgumentParser:
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry point for Design §10.2's cutover Conductor handoff: pre-effect I-3/lifecycle/X11 refusals (reading no program kind), outgoing handoff stop, no-input successor start with per-engine protected confirmation, atomic sessions.seat(case 1, handoff_close_outgoing=True, M1), Desk D-648 point 2 M1 delivery watch, and I-8 outgoing engine stop.,
+#   comment=CLI entry point for Design §10.2's cutover Conductor handoff: pre-effect I-3/lifecycle/X11 refusals (reading no program kind), outgoing handoff stop, no-input successor start recording row='CONDUCTOR' and OpenCode canonical effort=variant with per-engine protected confirmation, atomic sessions.seat(case 1, handoff_close_outgoing=True, M1), Desk D-648 point 2 M1 delivery watch, and I-8 outgoing engine stop.,
 # ]
 def main(
     argv: list[str] | None = None,

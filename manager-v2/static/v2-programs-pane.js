@@ -43,6 +43,132 @@
     }
   }
 
+  function shortModel(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    const slash = trimmed.indexOf('/');
+    return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
+  }
+
+  function formatModelEffort(sess) {
+    if (!sess || typeof sess !== 'object') return { text: '', title: '' };
+    const confirmed = typeof sess.model === 'string' && sess.model.trim() ? sess.model.trim() : null;
+    const requested = typeof sess.requested_model === 'string' && sess.requested_model.trim() ? sess.requested_model.trim() : null;
+    const effort = typeof sess.effort === 'string' && sess.effort.trim() ? sess.effort.trim() : null;
+    const parts = [];
+    const tips = [];
+    if (confirmed) {
+      parts.push(shortModel(confirmed));
+      tips.push('Model (confirmed): ' + confirmed);
+    } else if (requested) {
+      parts.push(shortModel(requested) + ' (req)');
+      tips.push('Requested model (not engine-confirmed): ' + requested);
+    }
+    if (effort) {
+      parts.push(effort);
+      tips.push((sess.runtime === 'opencode' ? 'Requested effort: ' : 'Effort: ') + effort);
+    }
+    return { text: parts.join(' · '), title: tips.join(' · ') };
+  }
+
+  function basisLabel(basis) {
+    const map = {
+      context_at: 'ctx',
+      stopped_at: 'stopped',
+      close_requested_at: 'closed',
+      started_at: 'started',
+      program_birth: 'birth',
+      stance: 'stance',
+      sealed: 'sealed',
+      open_session_start: 'session start',
+      open_session_stop: 'session stop',
+      open_session_context: 'session ctx',
+    };
+    return map[basis] || basis || '';
+  }
+
+  function toMs(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return null;
+    return val < 1e11 ? Math.round(val * 1000) : Math.round(val);
+  }
+
+  function formatSessionTimes(sess, fmtRel) {
+    const startedMs = toMs(sess.started_ms) || toMs(sess.created_at) || toMs(sess.started_at);
+    const lastMs = toMs(sess.last_recorded_ms) || toMs(sess.last_recorded_at);
+    const basis = sess.last_recorded_basis || null;
+    const parts = [];
+    const tips = [];
+    if (startedMs) {
+      const rel = fmtRel(startedMs);
+      if (rel) parts.push('started ' + rel);
+      const ts = fmtTimestamp(startedMs);
+      if (ts) tips.push('Started: ' + ts);
+    }
+    if (lastMs && (!startedMs || Math.abs(lastMs - startedMs) >= 60000)) {
+      const rel = fmtRel(lastMs);
+      const lbl = basisLabel(basis) || 'recorded';
+      if (rel) parts.push(`${lbl} ${rel}`);
+      const ts = fmtTimestamp(lastMs);
+      if (ts) tips.push(`Last recorded (${basis || 'recorded'}): ${ts}`);
+    }
+    return { compact: parts.join(' · '), title: tips.join(' · ') };
+  }
+
+  function computeProgramTimeSpan(prog, closedSessions, fmtRel) {
+    if (Array.isArray(closedSessions)) {
+      const all = [...(prog.sessions || []), ...closedSessions];
+      let firstMs = toMs(prog.started_at);
+      let firstBasis = firstMs ? 'program_birth' : null;
+      let lastMs = null;
+      let lastBasis = null;
+      const considerMax = (ms, basis) => {
+        if (!ms) return;
+        if (lastMs == null || ms > lastMs) { lastMs = ms; lastBasis = basis; }
+      };
+      considerMax(toMs(prog.started_at), 'program_birth');
+      considerMax(toMs(prog.stance_at), 'stance');
+      considerMax(toMs(prog.sealed_at), 'sealed');
+      for (const s of all) {
+        const sMs = toMs(s.started_ms) || toMs(s.started_at);
+        if (sMs && (firstMs == null || sMs < firstMs)) { firstMs = sMs; firstBasis = 'started_at'; }
+        considerMax(toMs(s.last_recorded_ms) || toMs(s.last_recorded_at), s.last_recorded_basis || 'started_at');
+        considerMax(toMs(s.close_requested_at), 'close_requested_at');
+      }
+      if (!firstMs && !lastMs) return { text: '', title: '' };
+      const parts = [];
+      const tips = [];
+      if (firstMs) {
+        parts.push('First session: ' + fmtTimestamp(firstMs));
+        tips.push(`First recorded (${firstBasis}): ${fmtTimestamp(firstMs)}`);
+      }
+      if (lastMs) {
+        const bLbl = basisLabel(lastBasis);
+        parts.push('Last recorded: ' + fmtTimestamp(lastMs) + (bLbl ? ` (${bLbl})` : ''));
+        tips.push(`Last recorded (${lastBasis}): ${fmtTimestamp(lastMs)}`);
+      }
+      return { text: parts.join(' · '), title: tips.join(' · ') };
+    }
+    const firstMs = toMs(prog.first_recorded_ms) || toMs(prog.first_recorded_at);
+    const lastMs = toMs(prog.last_recorded_ms) || toMs(prog.last_recorded_at);
+    if (!firstMs && !lastMs) return { text: '', title: '' };
+    const parts = [];
+    const tips = [];
+    if (firstMs) {
+      const rel = fmtRel(firstMs) || fmtTimestamp(firstMs);
+      parts.push('Started ' + rel);
+      tips.push(`First recorded (${prog.first_recorded_basis || 'recorded'}): ${fmtTimestamp(firstMs)}`);
+    }
+    if (lastMs) {
+      const rel = fmtRel(lastMs) || fmtTimestamp(lastMs);
+      const bLbl = basisLabel(prog.last_recorded_basis);
+      parts.push('Last ' + rel + (bLbl ? ` (${bLbl})` : ''));
+      tips.push(`Last recorded (${prog.last_recorded_basis || 'recorded'}): ${fmtTimestamp(lastMs)}`);
+    }
+    tips.push('open/program rows; tap Closed for full session span');
+    return { text: parts.join(' · '), title: tips.join(' · ') };
+  }
+
   function safeReportHref(raw) {
     if (typeof raw !== 'string') return null;
     const s = raw.trim();
@@ -149,7 +275,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: reads Room programs, cards (/api/v2/programs/<handle>/card), and reports (/api/v2/reports) fresh per request with zero client-side caches, renders verbatim sessions.row beside role (omitting null cleanly) in buildSessionRow and inline/hover seat_cards while preserving displayName and rename controls, wires Pause/Unpause/Seal/Unseal/Reopen (/api/program-seal) and session Close (/api/session/close), and surfaces all mark and action errors visibly.,
+  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: renders unambiguous N open counts (upgrading to M open · N closed once closed sessions load on explicit tap via cursor-paged GET /api/v2/programs/<handle>/sessions?scope=closed), verbatim sessions.row, confirmed vs requested (req) model, effort, truthful recorded times with basis, display_name on inline/hover seat_cards, ephemeral per-view closed state with visible error/retry/pre-C7 notes, zero eager closed polling, and all mark/lifecycle/report controls.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -180,6 +306,8 @@
       hoverCloseTimer: null,
       reportsEl: null,
       reportsAnchor: null,
+      closedLoadSeq: 0,
+      closedLoad: null, // { handle, status: 'idle'|'loading'|'loaded'|'error', sessions: [], pagesLoaded: 0, error: null, token }
     };
 
     const mkOpId = () => (globalThis.crypto?.randomUUID?.() || (`v2op-${Date.now()}-${Math.random().toString(36).slice(2)}`));
@@ -410,10 +538,12 @@
     detailScroll.className = 'v2-programs-scroll';
     const detailSessHead = doc.createElement('div');
     detailSessHead.className = 'v2-section-head';
-    detailSessHead.textContent = 'Sessions';
+    detailSessHead.textContent = 'Open sessions';
     const detailSessList = doc.createElement('div');
     detailSessList.className = 'v2-program-sessions-list';
-    detailScroll.append(detailSessHead, detailSessList);
+    const detailClosedSection = doc.createElement('div');
+    detailClosedSection.className = 'v2-closed-section';
+    detailScroll.append(detailSessHead, detailSessList, detailClosedSection);
 
     detailView.append(detailNav, detailHeader, detailScroll);
 
@@ -448,6 +578,8 @@
           const hit = (p.sessions || []).find(s => s.id === sid);
           if (hit && hit.marks) return hit.marks.tags || [];
         }
+        const closedHit = ((state.closedLoad && state.closedLoad.sessions) || []).find(s => s.id === sid);
+        if (closedHit && closedHit.marks) return closedHit.marks.tags || [];
         const rec = (state.programsData.recent || []).find(s => s.id === sid);
         if (rec && rec.marks) return rec.marks.tags || [];
       }
@@ -583,10 +715,14 @@
           sline.append(M.runtimeBadge(doc, seat.runtime));
           const sname = doc.createElement('span');
           sname.className = 'v2-card-seat-name';
-          sname.textContent = seat.name || seat.id;
+          sname.textContent = seat.display_name || seat.name || seat.id;
           const smeta = doc.createElement('span');
           smeta.className = 'v2-dim';
-          smeta.textContent = [seat.role, seat.row, seat.state, M.fmtRelTime(seat.last_ms)].filter(Boolean).join(' · ');
+          const modelInfo = formatModelEffort(seat);
+          const timeInfo = formatSessionTimes(seat, M.fmtRelTime);
+          smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, timeInfo.compact].filter(Boolean).join(' · ');
+          const tip = [modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
+          if (tip) smeta.title = tip;
           sline.append(sname, smeta);
           seatsBox.append(sline);
         }
@@ -846,7 +982,7 @@
     //   id=opc-v2@buildSessionRow,
     //   slice_labels=opc-v2,opc-v2-programs,
     //   kind=ast,
-    //   comment=Render one program or recent session row in the V2 Programs pane: displays displayName (name or label or id), rename/star/pin/tag/close actions, and a subline showing role, verbatim sessions.row when non-null, state, turn_count and relative time.,
+    //   comment=Render one program (open or lazy-loaded closed) or recent session row in the V2 Programs pane: displays displayName (name or label or id), rename/star/pin/tag/close actions (omitting close on closed rows), and a subline showing role, verbatim sessions.row when non-null, state, confirmed vs requested (req) model, effort, and truthful session age / last_recorded basis.,
     // ]
     function buildSessionRow(sess) {
       const row = doc.createElement('div');
@@ -978,9 +1114,13 @@
 
       const sub = doc.createElement('div');
       sub.className = 'v2-sess-sub';
-      const parts = [sess.role, sess.row, sess.state, sess.turn_count ? `${sess.turn_count}t` : null, M.fmtRelTime(sess.updated_at)].filter(Boolean);
+      const modelInfo = formatModelEffort(sess);
+      const timeInfo = formatSessionTimes(sess, M.fmtRelTime);
+      const parts = [sess.role, sess.row, sess.state, modelInfo.text, timeInfo.compact].filter(Boolean);
       const metaSpan = doc.createElement('span');
       metaSpan.textContent = parts.join(' · ');
+      const subTip = [modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
+      if (subTip) metaSpan.title = subTip;
       sub.append(metaSpan);
       if (sm.tags && sm.tags.length) {
         const pills = doc.createElement('span');
@@ -1016,21 +1156,122 @@
       }
     }
 
-    function openProgramDetail(handle) {
+    function clearClosedLoad() {
+      state.closedLoadSeq += 1;
+      state.closedLoad = null;
+    }
+
+    async function loadClosedSessions(handle) {
+      if (state.destroyed || !handle) return;
+      const caps = capabilities();
+      const token = ++state.closedLoadSeq;
+      if (!caps.program_sessions) {
+        state.closedLoad = {
+          handle,
+          status: 'error',
+          sessions: [],
+          pagesLoaded: 0,
+          error: 'Closed session loading unavailable (running server does not advertise program_sessions).',
+          token,
+        };
+        if (state.activeProgramHandle === handle) renderProgramDetail();
+        return;
+      }
+      state.closedLoad = {
+        handle,
+        status: 'loading',
+        sessions: [],
+        pagesLoaded: 0,
+        error: null,
+        token,
+      };
+      if (state.activeProgramHandle === handle) renderProgramDetail();
+
+      const byId = new Map();
+      const seenCursors = new Set();
+      let cursor = null;
+      let pagesLoaded = 0;
+      try {
+        while (true) {
+          const url = `/api/v2/programs/${encodeURIComponent(handle)}/sessions?scope=closed&limit=500`
+            + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
+          const res = await marksClient.fetchJson(url);
+          if (state.destroyed || !state.closedLoad || state.closedLoad.token !== token || state.activeProgramHandle !== handle) {
+            return;
+          }
+          if (!res || res.ok !== true || !Array.isArray(res.sessions)) {
+            throw new Error((res && res.error) || 'Invalid closed sessions response');
+          }
+          for (const item of res.sessions) {
+            if (item && item.id) byId.set(item.id, item);
+          }
+          pagesLoaded += 1;
+          state.closedLoad = {
+            ...state.closedLoad,
+            sessions: [...byId.values()],
+            pagesLoaded,
+          };
+          if (res.has_more) {
+            const nextCursor = res.next_cursor;
+            if (typeof nextCursor !== 'string' || !nextCursor || seenCursors.has(nextCursor)) {
+              throw new Error('Closed session pagination stopped: missing or repeated cursor');
+            }
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+            renderProgramDetail();
+            continue;
+          }
+          const sorted = [...byId.values()].sort((a, b) => {
+            const tb = Number(b.close_requested_at || b.stopped_at || b.started_at || 0);
+            const ta = Number(a.close_requested_at || a.stopped_at || a.started_at || 0);
+            if (tb !== ta) return tb - ta;
+            return String(b.id || '').localeCompare(String(a.id || ''));
+          });
+          state.closedLoad = {
+            handle,
+            status: 'loaded',
+            sessions: sorted,
+            pagesLoaded,
+            error: null,
+            token,
+          };
+          renderProgramDetail();
+          return;
+        }
+      } catch (err) {
+        if (state.destroyed || !state.closedLoad || state.closedLoad.token !== token || state.activeProgramHandle !== handle) {
+          return;
+        }
+        state.closedLoad = {
+          handle,
+          status: 'error',
+          sessions: [...byId.values()],
+          pagesLoaded,
+          error: err?.message || String(err),
+          token,
+        };
+        renderProgramDetail();
+      }
+    }
+
+    function openProgramDetail(handle, { loadClosed = false } = {}) {
       if (!handle) return;
       closeHoverCard();
       closeReportsPopover();
       marksClient.closeTagPopover();
+      if (state.activeProgramHandle !== handle) clearClosedLoad();
       state.activeProgramHandle = handle;
       listView.hidden = true;
       detailView.hidden = false;
       renderProgramDetail();
+      if (loadClosed) void loadClosedSessions(handle);
     }
 
     function closeProgramDetail() {
       closeHoverCard();
       closeReportsPopover();
       marksClient.closeTagPopover();
+      clearClosedLoad();
       state.activeProgramHandle = null;
       detailView.hidden = true;
       listView.hidden = false;
@@ -1057,7 +1298,9 @@
       const progStatus = String(prog.status || 'UNKNOWN');
       const pm = prog.marks || {};
       const sessions = prog.sessions || [];
-      const activeCount = Array.isArray(prog.active_sessions) ? prog.active_sessions.length : Number(prog.open_count || 0);
+      const openCount = Number.isInteger(prog.open_count) ? prog.open_count : sessions.length;
+      const cl = state.closedLoad && state.closedLoad.handle === handle ? state.closedLoad : null;
+      const closedLoaded = !!(cl && cl.status === 'loaded');
 
       detailHeader.dataset.turnLive = String(turnLive);
       detailHeader.replaceChildren();
@@ -1072,17 +1315,27 @@
       stChip.className = 'v2-prog-status v2-prog-status-' + progStatus.toLowerCase();
       stChip.textContent = progStatus;
       const countsSpan = doc.createElement('span');
-      countsSpan.textContent = `${activeCount ? activeCount + ' active · ' : ''}${Math.max(sessions.length, Number(prog.session_count || 0))} sessions` + (turnLive ? ' · active turn right now' : '');
+      countsSpan.textContent = (closedLoaded ? `${openCount} open · ${cl.sessions.length} closed` : `${openCount} open`)
+        + (turnLive ? ' · active turn right now' : '');
       meta.append(stChip, countsSpan);
+
+      const timeSpanInfo = computeProgramTimeSpan(prog, closedLoaded ? cl.sessions : null, M.fmtRelTime);
+      let timeRowEl = null;
+      if (timeSpanInfo.text) {
+        timeRowEl = doc.createElement('div');
+        timeRowEl.className = 'v2-detail-times v2-dim';
+        timeRowEl.textContent = timeSpanInfo.text;
+        timeRowEl.title = timeSpanInfo.title;
+      }
 
       if (prog.card_summary && typeof prog.card_summary.text === 'string' && prog.card_summary.text.trim()) {
         const sumEl = doc.createElement('div');
         sumEl.className = 'v2-prog-summary';
         sumEl.textContent = prog.card_summary.text;
         sumEl.title = prog.card_summary.source ? `Room card summary (${prog.card_summary.source})` : 'Room card summary';
-        detailHeader.append(title, meta, sumEl);
+        detailHeader.append(title, meta, ...(timeRowEl ? [timeRowEl] : []), sumEl);
       } else {
-        detailHeader.append(title, meta);
+        detailHeader.append(title, meta, ...(timeRowEl ? [timeRowEl] : []));
       }
 
       const sparksRow = doc.createElement('div');
@@ -1188,7 +1441,7 @@
       }
       detailHeader.append(lifecycleBar);
 
-      detailSessHead.textContent = `Sessions (${sessions.length})`;
+      detailSessHead.textContent = `Open sessions (${sessions.length})`;
       const frag = doc.createDocumentFragment();
       for (const s of sessions) frag.append(buildSessionRow(s));
       if (!sessions.length) {
@@ -1196,15 +1449,90 @@
         empty.className = 'v2-dim';
         empty.style.padding = '8px 4px';
         if (prog.conductor_id) {
-          empty.textContent = `No indexed sessions in list yet — click to open Conductor ${prog.conductor_id}`;
+          empty.textContent = `No open sessions — click to open Conductor ${prog.conductor_id}`;
           empty.style.cursor = 'pointer';
           empty.onclick = () => selectSession(prog.conductor_id);
         } else {
-          empty.textContent = 'No sessions recorded for this program.';
+          empty.textContent = 'No open sessions for this program.';
         }
         frag.append(empty);
       }
       detailSessList.replaceChildren(frag);
+
+      // ---- On-demand closed sessions section ----
+      detailClosedSection.replaceChildren();
+      if (!cl || cl.status === 'idle') {
+        const btnWrap = doc.createElement('div');
+        btnWrap.className = 'v2-closed-controls';
+        const loadBtn = doc.createElement('button');
+        loadBtn.type = 'button';
+        loadBtn.className = 'v2-mini v2-load-closed-btn';
+        loadBtn.textContent = 'Load closed sessions';
+        loadBtn.onclick = e => {
+          e.stopPropagation();
+          void loadClosedSessions(handle);
+        };
+        btnWrap.append(loadBtn);
+        detailClosedSection.append(btnWrap);
+      } else if (cl.status === 'loading') {
+        const progEl = doc.createElement('div');
+        progEl.className = 'v2-dim v2-closed-loading';
+        progEl.textContent = cl.sessions.length
+          ? `Loading closed sessions… (${cl.sessions.length} loaded)`
+          : 'Loading closed sessions…';
+        detailClosedSection.append(progEl);
+      } else if (cl.status === 'error') {
+        const errBox = doc.createElement('div');
+        errBox.className = 'v2-closed-error';
+        const errTxt = doc.createElement('span');
+        errTxt.textContent = `Closed sessions failed to load: ${cl.error || 'unknown error'}`;
+        const retryBtn = doc.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'v2-mini v2-closed-retry-btn';
+        retryBtn.textContent = 'Retry';
+        retryBtn.onclick = e => {
+          e.stopPropagation();
+          void loadClosedSessions(handle);
+        };
+        errBox.append(errTxt, retryBtn);
+        detailClosedSection.append(errBox);
+      } else if (cl.status === 'loaded') {
+        const headRow = doc.createElement('div');
+        headRow.className = 'v2-section-head v2-closed-head';
+        const headLbl = doc.createElement('span');
+        headLbl.textContent = `Closed sessions (${cl.sessions.length})`;
+        const reloadBtn = doc.createElement('button');
+        reloadBtn.type = 'button';
+        reloadBtn.className = 'v2-mini v2-reload-closed-btn';
+        reloadBtn.textContent = '⟳ Reload closed';
+        reloadBtn.title = 'Re-read closed sessions from Room';
+        reloadBtn.onclick = e => {
+          e.stopPropagation();
+          void loadClosedSessions(handle);
+        };
+        headRow.append(headLbl, reloadBtn);
+        detailClosedSection.append(headRow);
+        if (prog.lifecycle == null) {
+          const histNote = doc.createElement('div');
+          histNote.className = 'v2-dim v2-closed-note';
+          histNote.textContent = 'Showing Room-recorded sessions (pre-cutover OpenCode sessions live in History only).';
+          detailClosedSection.append(histNote);
+        }
+        const closedList = doc.createElement('div');
+        closedList.className = 'v2-closed-sessions-list';
+        if (!cl.sessions.length) {
+          const none = doc.createElement('div');
+          none.className = 'v2-dim';
+          none.style.padding = '6px 4px';
+          none.textContent = `No closed sessions recorded in Room for ${handle}.`;
+          closedList.append(none);
+        } else {
+          const cFrag = doc.createDocumentFragment();
+          for (const s of cl.sessions) cFrag.append(buildSessionRow(s));
+          closedList.append(cFrag);
+        }
+        detailClosedSection.append(closedList);
+      }
     }
 
     function renderPrograms(data) {
@@ -1238,14 +1566,13 @@
         const turnLive = p.turn_live === true;
         const progStatus = String(p.status || 'UNKNOWN');
         const pm = p.marks || {};
-        const activeCount = Array.isArray(p.active_sessions) ? p.active_sessions.length : Number(p.open_count || 0);
-        const totalSessions = Math.max((p.sessions || []).length, Number(p.session_count || 0));
+        const openCount = Number.isInteger(p.open_count) ? p.open_count : (p.sessions || []).length;
 
         card.dataset.turnLive = String(turnLive);
         card.dataset.status = progStatus;
         card.dataset.handle = p.handle;
 
-        // ---- Row 1: Title + status + counts + universal HTML reports icon + chevron ----
+        // ---- Row 1: Title + status + open count + Closed button + HTML reports icon + chevron ----
         const top = doc.createElement('div');
         top.className = 'v2-prog-card-top';
         const name = doc.createElement('span');
@@ -1258,7 +1585,18 @@
         stChip.className = 'v2-prog-status v2-prog-status-' + progStatus.toLowerCase();
         stChip.textContent = progStatus;
         const cnt = doc.createElement('span');
-        cnt.textContent = `${activeCount ? activeCount + ' active · ' : ''}${totalSessions}s`;
+        cnt.textContent = `${openCount} open`;
+
+        const closedBtn = doc.createElement('button');
+        closedBtn.type = 'button';
+        closedBtn.className = 'v2-mark-btn v2-prog-closed-btn';
+        closedBtn.textContent = '📜';
+        closedBtn.setAttribute('aria-label', `Load closed sessions for ${p.name || p.handle}`);
+        closedBtn.title = 'Load closed sessions on demand';
+        closedBtn.onclick = e => {
+          e.stopPropagation();
+          openProgramDetail(p.handle, { loadClosed: true });
+        };
 
         const reportsBtn = doc.createElement('button');
         reportsBtn.type = 'button';
@@ -1278,9 +1616,18 @@
         const chev = doc.createElement('span');
         chev.className = 'v2-prog-chevron';
         chev.textContent = '›';
-        meta.append(stChip, cnt, reportsBtn, chev);
+        meta.append(stChip, cnt, closedBtn, reportsBtn, chev);
         top.append(name, meta);
         card.append(top);
+
+        const cardTimes = computeProgramTimeSpan(p, null, M.fmtRelTime);
+        if (cardTimes.text) {
+          const timesEl = doc.createElement('div');
+          timesEl.className = 'v2-prog-times v2-dim';
+          timesEl.textContent = cardTimes.text;
+          timesEl.title = cardTimes.title;
+          card.append(timesEl);
+        }
 
         // ---- Middle: Live Room card_summary + 2–3 Seat cards (Room.sessions RAM projection) ----
         const hasSummary = !!(p.card_summary && typeof p.card_summary.text === 'string' && p.card_summary.text.trim());
@@ -1304,7 +1651,10 @@
               srow.className = 'v2-seat-line' + (seat.id === state.activeSessionId ? ' selected' : '');
               srow.dataset.sid = seat.id;
               srow.dataset.turnLive = String(!!seat.turn_live);
-              srow.title = [seat.name || seat.id, seat.role || seat.kind || 'seat', seat.row, seat.state].filter(Boolean).join(' · ');
+              const sDisplayName = seat.display_name || seat.name || seat.id;
+              const modelInfo = formatModelEffort(seat);
+              const timeInfo = formatSessionTimes(seat, M.fmtRelTime);
+              srow.title = [sDisplayName, seat.role || 'seat', seat.row, seat.state, modelInfo.title, timeInfo.title].filter(Boolean).join(' · ');
               if (seat.turn_live || seat.state === 'open') {
                 const dot = doc.createElement('span');
                 dot.className = 'v2-dot-open';
@@ -1313,10 +1663,10 @@
               srow.append(M.runtimeBadge(doc, seat.runtime));
               const sname = doc.createElement('span');
               sname.className = 'v2-seat-name';
-              sname.textContent = seat.name || seat.id;
+              sname.textContent = sDisplayName;
               const smeta = doc.createElement('span');
               smeta.className = 'v2-seat-meta';
-              smeta.textContent = [seat.role || seat.kind, seat.row, seat.phase || seat.state, M.fmtRelTime(seat.last_ms)].filter(Boolean).join(' · ');
+              smeta.textContent = [seat.role, seat.row, seat.state, modelInfo.text, timeInfo.compact].filter(Boolean).join(' · ');
               srow.append(sname, smeta);
               srow.onclick = e => {
                 e.stopPropagation();
@@ -1600,6 +1950,7 @@
       },
       destroy() {
         state.destroyed = true;
+        clearClosedLoad();
         win.clearInterval(timerId);
         closeHoverCard();
         closeReportsPopover();

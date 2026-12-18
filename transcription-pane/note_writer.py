@@ -166,7 +166,7 @@ def _seat_error_to_writer(error) -> WriterError:
 #   id=opc-pane@note_writer.admitted_start,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=The writer's one Claude seam: supplies the explicit note_writer act on the existing Dan-door App start through dispatch_two_tx and peer-verified Host.launch; doorless callers retain ordinary admission. Preserves sealed one-shot output, cancellation, named errors and row-backed account/model replies with no second client or API fallback.,
+#   comment=The writer's one Claude seam: supplies row='MGR_TOOL.note_writer' and the explicit note_writer act on the existing Dan-door App start through dispatch_two_tx and peer-verified Host.launch; doorless callers retain ordinary admission. Preserves sealed one-shot output, cancellation, named errors and row-backed account/model replies with no second client or API fallback.,
 # ]
 def admitted_start(
     *,
@@ -228,6 +228,7 @@ def admitted_start(
             model=canonical_model,
             requested_model=canonical_model,
             variant=effort,
+            row='MGR_TOOL.note_writer',
             close_on_done=1,
             no_auto_resume=True,
             m1_key=f'app:note-writer:{op_id}',

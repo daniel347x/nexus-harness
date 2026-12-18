@@ -235,7 +235,7 @@ def _refresh_check_in_s(seat_roles_path: Path | None = None) -> int:
 #   id=oc-usage-grok@refresh,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=R19 explicit Grok refresh act (oc.sh usage --provider grok --renew): reads check_in_s strictly for oc_usage_grok.refresh from config/seat_roles.toml (fail-closed, zero default), dispatches ONE rowed OpenCode worker session via oc_seat.dispatch_two_tx threading check_in_s into Tx 1 start_args["until"] (close_on_done=0, no_wait=True) without polling or scraping outcome, then reads grok_usage directly at the act.,
+#   comment=R19 explicit Grok refresh act (oc.sh usage --provider grok --renew): reads check_in_s strictly for oc_usage_grok.refresh from config/seat_roles.toml (fail-closed, zero default), dispatches ONE rowed OpenCode worker session (row='MGR_TOOL') via oc_seat.dispatch_two_tx threading check_in_s into Tx 1 start_args["until"] (close_on_done=0, no_wait=True) without polling or scraping outcome, then reads grok_usage directly at the act.,
 # ]
 def refresh(
     *,
@@ -282,6 +282,7 @@ def refresh(
             model=model,
             requested_model=model,
             title="grok-refresh · explicit token refresh",
+            row="MGR_TOOL",
             body=REFRESH_PROMPT,
             m1_key=f"grok-refresh:{uuid4().hex}",
             close_on_done=0,

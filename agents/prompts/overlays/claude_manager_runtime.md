@@ -108,8 +108,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   report --no-human`; with no hint to draw on at all, a plain boom in your own turn is enough, in
   the background like every verbose boom of yours (`oc.sh view … --wait`; never your foreground).
   `--row` is the codebook row of the fork's own work (for a program-launch fork,
-  `FORKLIFT.seed_launch`); every launch you compose carries one (`oc.sh quick` and top-level
-  `oc.sh seat quick` too). Nothing else goes in: no job text, no socket, no Dock. `--variant`
+  `FORKLIFT.seed_launch`; `oc.sh seat rows` lists every declared code); every launch you compose
+  carries one (`oc.sh quick` and top-level `oc.sh seat quick` too). Nothing else goes in: no job
+  text, no socket, no Dock. `--variant`
   changes only the fork's thinking level, cache kept (otherwise it inherits yours); `--model
   anthropic/‹model›` runs the fork on another Claude model (Fable 5.2, say), at the price of a cold
   cache: its first call writes the whole conversation again (about $3–5 at 300K). Caller identity

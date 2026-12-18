@@ -224,6 +224,7 @@ const state = {
   pendingTarget: null, choiceEpoch: 0,
   claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerError: null,
+  ocModels: null, ocModelsLoading: false, ocModelsError: null, ocModelsSeq: 0, ocModelsAbort: null, ocChoicesSyncedFor: null,
   managerMove: null,
   roomSession: null, roomSessionError: null, roomManagers: null, roomManagersError: null,
   modelCatalog: null, modelCatalogError: null,
@@ -729,7 +730,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       }
       invalidateTarget(); state.backend = 'claude';
     }
-    state.ocManagerTarget = null; state.ocManager = null;
+    state.ocManagerTarget = null; state.ocManager = null; cancelOpenCodeModelsLoad();
     if (choice && state.pendingTarget === choice) state.pendingTarget = null;
     state.claudeTarget = target; state.claudeTargetHint = target; state.claudeManager = null;
     state.claudeTargetError = null;
@@ -748,7 +749,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
 // with it. Drafts and recovery originals are untouched.
 function revokeManagerAuthority() {
   if (!state.ocManagerTarget && !state.claudeTarget && !state.claudeTargetHint) return;
-  state.ocManagerTarget = null; state.ocManager = null; state.ocManagerError = null;
+  state.ocManagerTarget = null; state.ocManager = null; state.ocManagerError = null; cancelOpenCodeModelsLoad();
   state.claudeTarget = null; state.claudeTargetHint = null; state.claudeManager = null;
   state.claudeTargetError = null;
   state.nativeTargetStatus = 'Selecting · Send waits until the newly selected Manager is confirmed';
@@ -1041,20 +1042,20 @@ function columnDivider(divider, container, property, key, initial, minimum, maxi
 //   id=opc-pane@paintDetailsSummary,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied (#claude-effective, or an OpenCode Manager's Room session model readback, with Neon labelled confirmed at setup), then Send -> the active #send-target-select display label (role:primary for current primary default, <title> (<short>) for exact session targets, or any manual override). data-state on the details gives the edge its colour (green applied, amber pending or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
+//   comment=The closed details over the box (index.html #dictation-details), two lines kept live: the selected Manager's model and thinking and whether they are applied (#claude-effective, or the selected OpenCode Manager's exact-session Room readback distinguishing engine-confirmed model 'applied' from requested_model + effort 'recorded', with Neon labelled confirmed at setup), then Send -> the active #send-target-select display label (role:primary for current primary default, <title> (<short>) for exact session targets, or any manual override). data-state on the details gives the edge its colour (green applied, amber pending/recorded or unverified). Called at every renderTarget exit and after each Manager panel repaint.,
 // ]
 function paintDetailsSummary() {
   const details = $('dictation-details'), line1 = $('dictation-details-model'), line2 = $('dictation-details-target');
   if (!details || !line1 || !line2) return;
   const native = state.backend === 'claude', oc = native && !!state.ocManagerTarget, panel = $('claude-manager-panel');
   const effective = native && !oc && panel?.hidden === false ? $('claude-effective') : null;
-  const ocModel = state.roomSession?.model || state.ocManager?.session?.model || null;
-  const model = oc ? openCodeEffective(ocModel) : effective ? String(effective.textContent || '') : 'No live Manager selected';
+  const ocInfo = oc ? openCodeEffectiveInfo(selectedOpenCodeRoom()) : null;
+  const model = oc ? ocInfo.text : effective ? String(effective.textContent || '') : 'No live Manager selected';
   const send = 'Send → ' + sendTargetLabel();
   if (line1.textContent !== model) line1.textContent = model;
   if (line2.textContent !== send) line2.textContent = send;
   line1.title = effective?.title || model; line2.title = sendTargetTitle();
-  if (details.dataset) details.dataset.state = oc ? (ocModel ? 'applied' : 'pending') : effective?.dataset?.state || '';
+  if (details.dataset) details.dataset.state = oc ? ocInfo.state : effective?.dataset?.state || '';
 }
 
 // The text box's own Send state (status-toast.js sendCue), made on first use: on while one Send is in flight.
@@ -1998,7 +1999,7 @@ function openCodeManagerApi() {
 //   id=opc-pane@acceptOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validates a desktop OpenCode Manager strictly from live Room GET /api/v2/sessions/<sid> data.session via openCodeManagerApi().validate(sid) and roomOpenCodeTargetFromSession(data, sid) under choice-fence and targetRevision guards (zero data.target/witness); refuses non-Manager sessions and persists Room target without witness.,
+//   comment=Validates a desktop OpenCode Manager strictly from live Room GET /api/v2/sessions/<sid> data.session via openCodeManagerApi().validate(sid) and roomOpenCodeTargetFromSession(data, sid) under choice-fence and targetRevision guards (zero data.target/witness); refuses non-Manager sessions, persists Room target without witness, and triggers non-blocking live GET /api/opencode/models discovery after target adoption.,
 // ]
 async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null, fence=choiceTicket(expectedRevision)) {
   const {choice, epoch}=fence, mine={backend:'opencode', sessionId:sid};
@@ -2028,11 +2029,140 @@ async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision,
       }
     }
     if (choice && state.pendingTarget === choice) state.pendingTarget = null;
+    const prevSid = sessionIdOfTarget(state.ocManagerTarget);
     state.ocManagerTarget=target; state.ocManager=data; state.roomSession=data.session; state.roomSessionError=null; state.ocManagerError=null;
     state.claudeTarget=null; state.claudeTargetHint=null; state.claudeTargetError=null;
     state.nativeTargetStatus='Ready: sending to '+sendTargetLabel()+' (OpenCode Manager: '+target.title+')';
+    if (prevSid !== sid) state.ocChoicesSyncedFor = null;
+    void loadOpenCodeModels();
     return target;
   } finally { if (state.targetValidationAbort === ctrl) state.targetValidationAbort=null; renderTarget(); }
+}
+function cancelOpenCodeModelsLoad() {
+  state.ocModelsSeq++;
+  if (state.ocModelsAbort) {
+    try { state.ocModelsAbort.abort(); } catch (_) {}
+    state.ocModelsAbort = null;
+  }
+  state.ocModelsLoading = false;
+}
+function selectedOpenCodeRoom() {
+  const t = state.ocManagerTarget;
+  if (!t) return null;
+  const sid = sessionIdOfTarget(t), data = state.ocManager;
+  return state.roomSession && state.roomSession.id === sid
+    ? state.roomSession
+    : (data?.session && data.session.id === sid ? data.session : null);
+}
+function openCodeCanonicalEfforts() {
+  const canonical = Array.isArray(state.modelCatalog?.efforts?.canonical) ? state.modelCatalog.efforts.canonical : [];
+  const labels = state.modelCatalog?.efforts?.labels && typeof state.modelCatalog.efforts.labels === 'object'
+    ? state.modelCatalog.efforts.labels : {};
+  return { canonical, labels };
+}
+function selectedOpenCodeModelEntry() {
+  const openSel = $('opencode-model');
+  if (!openSel?.value || !Array.isArray(state.ocModels)) return null;
+  return state.ocModels.find(m => m && m.ref === openSel.value) || null;
+}
+function renderOpenCodeVariantChoices({ initialSync = false } = {}) {
+  const varSel = $('opencode-variant');
+  if (!varSel) return;
+  const prior = varSel.value;
+  const chosen = selectedOpenCodeModelEntry();
+  const { canonical, labels } = openCodeCanonicalEfforts();
+  const nativeVariants = Array.isArray(chosen?.variants) ? chosen.variants : [];
+  const supported = canonical.filter(level => nativeVariants.includes(level));
+  varSel.replaceChildren(
+    new Option('Default', ''),
+    ...supported.map(level => new Option(labels[level] || level, level)),
+  );
+  if (!initialSync && (prior === '' || supported.includes(prior))) {
+    varSel.value = prior;
+    return;
+  }
+  const room = selectedOpenCodeRoom();
+  const roomRef = room?.requested_model || room?.model || null;
+  if (chosen && roomRef === chosen.ref && typeof room?.effort === 'string' && supported.includes(room.effort)) {
+    varSel.value = room.effort;
+  } else {
+    varSel.value = '';
+  }
+}
+function renderOpenCodeModelChoices() {
+  const openSel = $('opencode-model');
+  const applyBtn = $('opencode-model-apply');
+  if (!openSel) {
+    renderOpenCodeVariantChoices();
+    return;
+  }
+  const sid = sessionIdOfTarget(state.ocManagerTarget);
+  const room = selectedOpenCodeRoom();
+  const sameSession = !!(sid && state.ocChoicesSyncedFor === sid);
+  const prior = openSel.value;
+  let initialSync = false;
+  if (state.ocModelsLoading && !Array.isArray(state.ocModels)) {
+    openSel.replaceChildren(new Option('Loading OpenCode models…', ''));
+  } else if (state.ocModelsError) {
+    openSel.replaceChildren(new Option('OpenCode models unavailable', ''));
+  } else if (!Array.isArray(state.ocModels)) {
+    openSel.replaceChildren(new Option('OpenCode models not loaded', ''));
+  } else if (state.ocModels.length === 0) {
+    openSel.replaceChildren(new Option('No OpenCode models available', ''));
+  } else {
+    const opts = state.ocModels.map(m => new Option(m.name && m.name !== m.id ? `${m.name} (${m.ref})` : m.ref, m.ref));
+    openSel.replaceChildren(...opts);
+    if (sameSession && state.ocModels.some(m => m.ref === prior)) {
+      openSel.value = prior;
+    } else {
+      initialSync = true;
+      const roomRef = room?.requested_model || room?.model || null;
+      openSel.value = roomRef && state.ocModels.some(m => m.ref === roomRef) ? roomRef : state.ocModels[0].ref;
+      if (sid) state.ocChoicesSyncedFor = sid;
+    }
+  }
+  renderOpenCodeVariantChoices({ initialSync });
+  if (applyBtn) applyBtn.disabled = state.ocModelsLoading || !openSel.value;
+}
+// @beacon[
+//   id=opc-pane@loadOpenCodeModels,
+//   slice_labels=opc-pane,opc-opencode-sessions,opc-app-surface,
+//   kind=ast,
+//   comment=On-demand stateless desktop OpenCode model discovery via opencode-manager.js::request('models') (GET /api/opencode/models, cache no-store): called solely on OpenCode Manager adoption and #opencode-refresh under monotonic sequence and AbortController guards (aborted on replacement or leaving OpenCode); populates #opencode-model and per-model canonical #opencode-variant with honest loading/unavailable/empty states.,
+// ]
+async function loadOpenCodeModels() {
+  if (!state.ocManagerTarget) return null;
+  if (state.ocModelsAbort) {
+    try { state.ocModelsAbort.abort(); } catch (_) {}
+  }
+  const seq = ++state.ocModelsSeq;
+  const ctrl = new AbortController();
+  state.ocModelsAbort = ctrl;
+  state.ocModelsLoading = true;
+  state.ocModelsError = null;
+  renderOpenCodeModelChoices();
+  if (state.ocManagerTarget) renderOpenCodeManager();
+  try {
+    const data = await openCodeManagerApi().request('models', undefined, ctrl.signal);
+    if (seq !== state.ocModelsSeq || ctrl.signal.aborted || !state.ocManagerTarget) return null;
+    if (!Array.isArray(data?.models)) throw new Error('OpenCode models response missing models list');
+    state.ocModels = data.models;
+    state.ocModelsError = null;
+    state.ocModelsLoading = false;
+    return data.models;
+  } catch (e) {
+    if (seq !== state.ocModelsSeq || ctrl.signal.aborted || !state.ocManagerTarget) return null;
+    state.ocModels = null;
+    state.ocModelsError = apiErrorText(e);
+    state.ocModelsLoading = false;
+    return null;
+  } finally {
+    if (state.ocModelsAbort === ctrl) state.ocModelsAbort = null;
+    if (seq === state.ocModelsSeq && state.ocManagerTarget) {
+      renderOpenCodeModelChoices();
+      renderOpenCodeManager();
+    }
+  }
 }
 function selectedOpenCodeModel(select, variants) {
   const value = select?.value || '';
@@ -2045,22 +2175,54 @@ function openCodeModelId(selected) {
   if (typeof selected.id === 'string' && selected.id) return selected.providerID ? selected.providerID + '/' + selected.id : selected.id;
   return '';
 }
+function openCodeEffectiveInfo(room) {
+  if (room && typeof room.model === 'string' && room.model) {
+    return {
+      text: room.model + (room.effort ? ' · thinking ' + room.effort : '') + ' · confirmed model',
+      state: 'applied',
+    };
+  }
+  if (room && typeof room.requested_model === 'string' && room.requested_model) {
+    return {
+      text: room.requested_model + ' · thinking ' + (room.effort || 'Default') + ' · requested (not engine-confirmed)',
+      state: 'recorded',
+    };
+  }
+  return { text: 'Model readback unknown', state: 'pending' };
+}
 // An OpenCode Manager's model and thinking as its Room / validation readback states them.
 function openCodeEffective(model) {
   if (!model) return 'Model readback unknown';
   if (typeof model === 'string') return model + ' · recorded model';
+  if (typeof model === 'object' && ('requested_model' in model || 'model' in model || 'effort' in model)) {
+    return openCodeEffectiveInfo(model).text;
+  }
   return model.providerID+'/'+model.id+' · thinking '+(model.variant || 'Default')+' · session readback';
 }
 function renderOpenCodeManager() {
   const t=state.ocManagerTarget, panel=$('opencode-manager-panel'); if (!t || !panel) return;
-  const sid=sessionIdOfTarget(t), data=state.ocManager;
-  const room=state.roomSession && state.roomSession.id === sid ? state.roomSession : (data?.session && data.session.id === sid ? data.session : null);
-  const model=room?.model || null;
-  $('opencode-effective').textContent=openCodeEffective(model)+' · affects future calls, not a running call';
+  const data=state.ocManager;
+  const room=selectedOpenCodeRoom();
+  const info=openCodeEffectiveInfo(room);
+  $('opencode-effective').textContent=info.text+' · affects future calls, not a running call';
   $('opencode-context').textContent=data?.context ? opcOpenCodeManager.contextLabel(data.context) : 'OpenCode context not known';
   const busy = room?.turn_live === true ? true : room?.turn_live === false ? false : null;
-  $('opencode-observation').textContent=(busy === true ? 'Working · Send steers at the next step boundary' : busy === false ? 'Idle · Send goes directly to this Manager' : 'Activity unknown · Send remains available')+
-    (state.ocManagerError ? ' · '+state.ocManagerError : '');
+  const notes = [
+    busy === true ? 'Working · Send steers at the next step boundary' : busy === false ? 'Idle · Send goes directly to this Manager' : 'Activity unknown · Send remains available',
+  ];
+  if (state.ocManagerError) notes.push(state.ocManagerError);
+  if (state.ocModelsError) notes.push('OpenCode models unavailable: ' + state.ocModelsError);
+  else if (Array.isArray(state.ocModels) && state.ocModels.length === 0) notes.push('No OpenCode models available');
+  else {
+    const chosen = selectedOpenCodeModelEntry();
+    const { canonical } = openCodeCanonicalEfforts();
+    if (Array.isArray(chosen?.variants) && chosen.variants.length > 0 && canonical.length === 0) {
+      notes.push('Thinking levels unavailable (app metadata missing)');
+    }
+  }
+  $('opencode-observation').textContent = notes.join(' · ');
+  const applyBtn = $('opencode-model-apply');
+  if (applyBtn) applyBtn.disabled = state.ocModelsLoading || !$('opencode-model')?.value;
   const quick=$('claude-interrupt-now'); if (quick) { quick.hidden=false; quick.disabled=false; quick.classList?.toggle('busy',busy === true); quick.title='Interrupt this OpenCode Manager once; your draft stays'; }
   paintDetailsSummary();
 }
@@ -2068,7 +2230,7 @@ function renderOpenCodeManager() {
 //   id=opc-pane@controlOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop OpenCode model switch is one POST /api/opencode/model with the explicit targetRef and model, then a live Room state refresh; interrupts go through POST /api/claude/control. No journal, no readback poll, no repeat, and no browser key or Refine setting is touched.,
+//   comment=Desktop OpenCode model/thinking switch is one POST /api/opencode/model with explicit targetRef, native model ref, and optional selected variant (omitted on Default), then a live Room state refresh; interrupts go through POST /api/claude/control. No journal, no readback poll, no repeat, and no browser key or Refine setting is touched.,
 // ]
 async function controlOpenCodeManager(operation) {
   const target=state.ocManagerTarget;
@@ -2076,13 +2238,17 @@ async function controlOpenCodeManager(operation) {
   if (operation === 'interrupt') return controlClaude('interrupt');
   const ref = sessionIdOfTarget(target);
   if (!ref) return status('OpenCode model switch unavailable: selected Manager names no session','err');
-  let model;
-  try { model = openCodeModelId(selectedOpenCodeModel($('opencode-model'), $('opencode-variant'))); }
+  let selected, model;
+  try {
+    selected = selectedOpenCodeModel($('opencode-model'), $('opencode-variant'));
+    model = openCodeModelId(selected);
+  }
   catch (e) { return status('OpenCode model switch: ' + e.message, 'err'); }
   if (!model) return status('OpenCode model switch: choose a model from the catalog first','err');
   try {
-    const data = await apiJson('/api/opencode/model', { targetRef: ref, model });
-    status('OpenCode model switch requested: ' + model + ' · live Room state refreshed','ok');
+    const payload = { targetRef: ref, model, ...(selected.variant ? { variant: selected.variant } : {}) };
+    const data = await apiJson('/api/opencode/model', payload);
+    status('OpenCode model switch requested: ' + model + ' · thinking ' + (selected.variant || 'Default') + ' · live Room state refreshed','ok');
     await refreshRoomState(ref);
     return data;
   } catch (e) { status('OpenCode model switch failed: ' + apiErrorText(e), 'err'); }
@@ -2841,7 +3007,7 @@ function claudeBusy(s) {
 //   id=opc-pane@renderClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The selected Manager controls dispatch by runtime with Room-backed readback; a Neon (Antigravity) model label always states confirmed at setup. Controls send interrupt, apply_effort or resume_model through controlClaude and the OpenCode model switch through controlOpenCodeManager; Close session is always visible when a session is selected; each repaint repaints the details' closed line (paintDetailsSummary). No journal, release or poll state remains.,
+//   comment=The selected Manager controls dispatch by runtime with Room-backed readback; a Neon (Antigravity) model label always states confirmed at setup, and OpenCode renders on-demand native model/variant choices and truthful requested-vs-confirmed readback. Controls send interrupt, apply_effort or resume_model through controlClaude and the OpenCode model/thinking switch through controlOpenCodeManager; Close session is always visible when a session is selected; each repaint repaints the details' closed line (paintDetailsSummary). No journal, release or poll state remains.,
 // ]
 function renderClaudeManager() {
   if ($('opencode-manager-panel')) $('opencode-manager-panel').hidden = !(state.backend === 'claude' && state.ocManagerTarget);
@@ -3518,6 +3684,7 @@ async function refreshSelectedSession() {
   const res = await refreshRoomState(sid);
   if (state.ocManagerTarget && sessionIdOfTarget(state.ocManagerTarget) === sid &&
       !state.pendingTarget && !state.targetValidationAbort) {
+    void loadOpenCodeModels();
     try {
       const data = await openCodeManagerApi().validate(sid);
       if (state.ocManagerTarget && sessionIdOfTarget(state.ocManagerTarget) === sid &&
@@ -3602,6 +3769,8 @@ function renderModelsFromCatalog() {
     select.replaceChildren(new Option('models not known', ''));
     effortSel.replaceChildren(new Option('models not known', ''));
     if (statusEl) statusEl.textContent = 'models not known (' + why + ')';
+    renderOpenCodeVariantChoices();
+    if (state.ocManagerTarget) renderOpenCodeManager();
     return;
   }
   const entries = claudeModelEntries(models);
@@ -3623,19 +3792,8 @@ function renderModelsFromCatalog() {
     if (efforts.includes(keep)) effortSel.value = keep;
     else { const def = models.claude_max?.launch_default?.effort; if (def && efforts.includes(def)) effortSel.value = def; }
   } else effortSel.replaceChildren(new Option('models not known', ''));
-  const openSel = $('opencode-model');
-  if (openSel) {
-    const raw = models.opencode?.models || models.opencode || null;
-    const list = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? Object.keys(raw) : []);
-    const rows = list.map(e => typeof e === 'string' ? { id: e, label: e } : { id: e?.id, label: e?.label || e?.id }).filter(e => typeof e.id === 'string' && e.id);
-    if (rows.length) {
-      const keep = openSel.value;
-      openSel.replaceChildren(...rows.map(e => new Option(e.label, e.id)));
-      if (rows.some(e => e.id === keep)) openSel.value = keep;
-    } else openSel.replaceChildren(new Option('models not known', ''));
-    const obs = $('opencode-observation');
-    if (!rows.length && obs && !String(obs.textContent).includes('models not known')) obs.textContent = (obs.textContent ? obs.textContent + ' · ' : '') + 'OpenCode models not known in app metadata';
-  }
+  renderOpenCodeVariantChoices();
+  if (state.ocManagerTarget) renderOpenCodeManager();
 }
 async function loadAppModelCatalog() {
   try {
@@ -3837,6 +3995,7 @@ function wire() {
   $('claude-model-apply').onclick = () => controlClaude('resume_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
   if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');
+  if ($('opencode-model')) $('opencode-model').onchange = () => { renderOpenCodeVariantChoices(); renderOpenCodeManager(); };
   if ($('opencode-model-apply')) $('opencode-model-apply').onclick=()=>controlOpenCodeManager('model');
   if ($('opencode-refresh')) $('opencode-refresh').onclick=()=>void refreshSelectedSession();
   globalThis.addEventListener?.('storage',e=>{ if (e.key === K.managerDraft) draftChanged(); });

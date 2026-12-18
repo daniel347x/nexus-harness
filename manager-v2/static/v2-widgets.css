@@ -1655,6 +1655,48 @@
   color: var(--v2-dim);
 }
 
+.v2-programs-mount .v2-prog-times,
+.v2-programs-mount .v2-detail-times {
+  font-size: 10.5px;
+  color: var(--v2-dim);
+}
+
+.v2-programs-mount .v2-closed-section {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--v2-line);
+}
+
+.v2-programs-mount .v2-closed-controls {
+  padding: 4px 2px;
+}
+
+.v2-programs-mount .v2-closed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.v2-programs-mount .v2-closed-loading,
+.v2-programs-mount .v2-closed-note {
+  font-size: 11px;
+  padding: 4px 2px;
+}
+
+.v2-programs-mount .v2-closed-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #9e423c;
+  border-radius: 4px;
+  background: rgba(255, 107, 97, 0.14);
+  color: #ffb3ad;
+  font-size: 11.5px;
+}
+
 .v2-programs-mount .v2-detail-marks {
   display: flex;
   align-items: center;

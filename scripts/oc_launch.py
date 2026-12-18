@@ -335,6 +335,7 @@ def _start_conductor_no_input(
     canonical = oc_backend.canonical_model_id(engine, canonical_model)
     wire_start_args = {
         "role": CONDUCTOR_AGENT,
+        "row": "CONDUCTOR",
         "title": title,
         "follow_up": False,
         "auto_resume_on_mail": oc_seat.auto_resume_default(CONDUCTOR_AGENT, engine=engine),
@@ -676,6 +677,7 @@ def birth_program(
                         "parent": caller_id,
                         "role": CONDUCTOR_AGENT,
                         "requested_model": canonical_model,
+                        "effort": variant_str,
                         "seat": f"program:{prog_id}",
                         "close_on_done": 0,
                     }
@@ -685,6 +687,7 @@ def birth_program(
                         caller_check={"caller": caller_id, "env": env},
                         start_args={
                             "role": CONDUCTOR_AGENT,
+                            "row": "CONDUCTOR",
                             "program": prog_id,
                             "seat": f"program:{prog_id}",
                             "parent": caller_id,
@@ -908,6 +911,7 @@ def launch_seeded(
                         "parent": caller_id,
                         "role": CONDUCTOR_AGENT,
                         "requested_model": canonical_model,
+                        "effort": variant_str,
                         "seat": f"program:{prog_id}",
                         "close_on_done": 0,
                     }
@@ -917,6 +921,7 @@ def launch_seeded(
                         caller_check={"caller": caller_id, "env": env},
                         start_args={
                             "role": CONDUCTOR_AGENT,
+                            "row": "CONDUCTOR",
                             "program": prog_id,
                             "seat": f"program:{prog_id}",
                             "parent": caller_id,
@@ -1142,6 +1147,7 @@ def resume_program(
                         "parent": caller_id,
                         "role": CONDUCTOR_AGENT,
                         "requested_model": canonical_model,
+                        "effort": variant_str,
                         "seat": f"program:{prog_id}",
                         "close_on_done": 0,
                     }
@@ -1151,6 +1157,7 @@ def resume_program(
                         caller_check={"caller": caller_id, "env": env},
                         start_args={
                             "role": CONDUCTOR_AGENT,
+                            "row": "CONDUCTOR",
                             "program": prog_id,
                             "seat": f"program:{prog_id}",
                             "parent": caller_id,
@@ -1294,7 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-launch@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 program birth (single-tx programs.birth + sessions.seat case 3), --seeded launch (strict Room.program_kind equality, writes no kind), and --resume (required --model and --variant, I-6 case 2 seating, Desk D-648 point 2 M1 delivery watch) with zero legacy handover or swallowed failures.,
+#   comment=CLI entry point for Destination 2 program birth (single-tx programs.birth + sessions.seat case 3), --seeded launch (strict Room.program_kind equality, writes no kind), and --resume (required --model and --variant, I-6 case 2 seating, Desk D-648 point 2 M1 delivery watch); every Conductor birth records row='CONDUCTOR' and OpenCode canonical effort=variant with zero legacy handover or swallowed failures.,
 # ]
 def main(
     argv: list[str] | None = None,

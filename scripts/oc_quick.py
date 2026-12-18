@@ -857,6 +857,7 @@ def _run_quick(
                 if w_engine == "opencode":
                     w_model = None
                     w_effort = None
+                    w_base_effort = base_row.get("effort")
                 else:
                     w_model, w_effort = oc_seat._resolve_fork_model_and_effort(
                         w_engine,
@@ -865,6 +866,7 @@ def _run_quick(
                         explicit_variant=None,
                         label=f"fork base {a.fork_from!r}",
                     )
+                    w_base_effort = None
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
@@ -877,6 +879,7 @@ def _run_quick(
                     model=w_model,
                     requested_model=w_model,
                     variant=w_effort,
+                    base_effort=w_base_effort,
                     title=a.title,
                     row=a.row,
                     close_on_done=1,

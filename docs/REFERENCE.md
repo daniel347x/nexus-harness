@@ -282,7 +282,8 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 ## The codebook row of a seat (`--row`)
 
 A start can record the codebook row the session fills (`sessions.row` in `engine.sqlite3`). The closed code list is
-`config/allocator-providers.json` `background_work.rows`. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
+`config/allocator-providers.json` `background_work.rows`; run `oc.sh seat rows` (`--json` for JSON) to print every
+declared code and its foreground/background flag. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
 `quick --fork-self` and `oc_quick` sets it explicitly (e.g. `--row RESEARCH.measure`); an unknown code is refused
 before anything starts. `oc.sh room` (`Room.session`) reads the stored row and role across OpenCode, Claude and
 Antigravity.
