@@ -5749,9 +5749,9 @@ window.opcHelpContent = {
           'Whatever the Manager cannot safely fix on its own.',
         ]},
         {section: 'ab-sessions', kind: '7 · Conversations', sub: 'copied, kept, then trimmed', cells: [
-          'Copied and backed up while they stay live. Removed only from a sealed program.',
-          'Copied every 15 minutes. Removed a week after the seal.',
-          '**The seal.** And a ★ on a program keeps its conversations live.',
+          'Reduced History and live-store backups are separate from F2 native conversation purging.',
+          'Capture has its own timer; purge follows session close, actual eligibility and a passed plan notice, not a seal-date clock.',
+          '**Actual close and lifecycle facts.** Active session and program marks hold automatic purging.',
         ]},
         {section: 'ab-workflowy', kind: '8 · Workflowy', sub: 'cut, export, delete', cells: [
           'The accepting owner freezes finished pages; explicit cut and attested daily archive have separate selection owners.',
@@ -5782,10 +5782,10 @@ window.opcHelpContent = {
             'Three layers, so that one bad command costs minutes. The **delete guard** refuses it before it runs. The **sentinel tripwire** catches what the guard cannot see, and freezes every agent. The **backups** bring back what was lost anyway: most things as they were 15 minutes ago.',
           ]},
           {cat: 'ab-archive', title: 'What happens to old material', lines: [
-            'It moves out of the way, and stays readable. A sealed program\'s conversations are trimmed after a week: History keeps a compact copy for good, and a full copy goes to E: first. Finished Workflowy pages are frozen first, then move into archive files once a day while the archive\'s timer is on, and every handle still opens.',
+            'Conversation purging uses F2 session facts and per-engine copy rules: Claude and OpenCode keep verified originals; new Neon purges keep reduced History, not new raw originals. Workflowy cutting and protected archival deletion are separate from that process.',
           ]},
           {cat: 'ab-yours', title: 'What stays yours', lines: [
-            'Three things. **A copy off this machine:** every copy we make lives on its E: drive. **Files that Git ignores,** repository by repository. And **the seal:** it is your word that a program is over, and only then are its conversations trimmed and its whole record archived.',
+            'Three separate choices. **A copy off this machine:** use your own backup tool. **Files that Git ignores:** account for them repository by repository. **The seal:** your word that a program is over, distinct from session close, conversation purge and Workflowy archive retention.',
           ]},
         ],
         items: [
@@ -5840,7 +5840,7 @@ window.opcHelpContent = {
               ['Copying every conversation into History', '**A timer**', '`oc.sh history capture`, every 15 minutes. {{ab-sessions|Conversations}}'],
               ['Refusing a dangerous delete', '**The delete guard**', 'A check on every agent\'s shell command, before it runs. {{ab-guard|The delete guard}}'],
               ['Freezing everything when a guarded folder starts to go', '**The tripwire**', 'Two watchers, always on. One command undoes it. {{ab-tripwire|The sentinel tripwire}}'],
-              ['Removing a sealed program\'s old conversations', '**History\'s daily system timer**', 'Its sweep, 7 days after the later of the seal and Keep-rule activation; Keep or a program ★ holds it. {{ab-sessions/ab-s-trim|Trimming}}'],
+              ['Removing eligible native conversations', '**History\'s daily system timer**', 'The F2 sweep plans eligible closed sessions, sends the plan through Mail and acts on prior plans only after passed delivery and current per-engine checks. {{ab-sessions/ab-s-trim|Trimming}}'],
               ['Moving finished records out of Workflowy', '**The explicit cut owner or attested daily job**', 'An explicit cut names the actual pages and destination. The attested daily job separately runs its selection and protected export. {{ab-workflowy|Workflowy}}'],
               ['Fixing what stops a program from archiving', '**The Manager**', 'Under your standing ruling. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
               ['Recovering after a trip', '**The Manager**, through a worker', 'Under your standing ruling; or it keeps everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
@@ -6615,8 +6615,8 @@ window.opcHelpContent = {
         title: 'Conversations',
         sub: 'copied, kept, then trimmed',
         lead: [
-          '**Three different things happen to a conversation, on three different clocks. A compact copy is made every 15 minutes. The whole conversation is backed up where it stands. And, much later, the live conversations of a sealed program are removed.**',
-          'Keep them apart: the first two only copy. Nothing is taken out of OpenCode or Claude Code until a program has been [[seal|sealed]] for a week. Even then, a full copy is written to E: and read back first.',
+          '**Capture, backup and purge are different acts.** History keeps reduced conversations; backups copy live stores; F2 can remove an eligible native conversation after session close and its actual checks.',
+          'Claude and OpenCode purges retain verified full originals. A new Neon purge keeps reduced History, not a new raw original. Session closure, program lifecycle, marks and native-use facts come from Room; no seven-day seal-date clock decides this removal.',
         ],
         cards: [
           {cat: 'ab-copy', title: '1 · The compact history: always', lines: [
@@ -6625,8 +6625,8 @@ window.opcHelpContent = {
           {cat: 'ab-copy', title: '2 · The full copy: backed up, never moved', lines: [
             'The live stores themselves, OpenCode\'s database and Claude\'s transcripts, are in the 15-minute backup. The live conversations stay exactly where they are.',
           ]},
-          {cat: 'ab-archive', title: '3 · The removal: only after a seal', lines: [
-            'A week after a program is sealed, its conversations are [[trimmed]]: a full original goes to E:, is read back, and only then is the live copy deleted.',
+          {cat: 'ab-archive', title: '3 · The removal: current F2 eligibility', lines: [
+            'The sweep distinguishes planning from deletion. A passed plan notice permits later per-engine checks; it is not deletion success. The purged fact records the completed native removal.',
           ]},
         ],
         items: [
@@ -6634,11 +6634,11 @@ window.opcHelpContent = {
           {table: {
             columns: ['', '1 · The compact history', '2 · The full copy', '3 · The removal'],
             rows: [
-              ['**What it does**', 'Copies a reduced version into History\'s own database.', 'Copies the live stores, whole, into the backup.', 'Deletes the live conversation from OpenCode or Claude Code.'],
-              ['**Which conversations**', 'Every one that changed, open ones included.', 'All of them.', 'Only a sealed program\'s. Never a Manager\'s, never one outside a program.'],
-              ['**When**', 'Every 15 minutes, at :10 :25 :40 :55.', 'Every 15 minutes. The Claude host\'s database: every 6 hours.', 'Daily, once the seal is 7 days old.'],
-              ['**What the copy holds**', 'Prompts, answers, tool names, short input previews. No thinking, no tool outputs.', 'Everything.', 'Everything, as one [[full original]] on E:, written before the delete.'],
-              ['**Does the live conversation stay?**', 'Yes.', 'Yes.', '**No.** History\'s copy and the full original stay.'],
+              ['**What it does**', 'Copies a reduced version into History\'s own database.', 'Copies the live stores, whole, into the backup.', 'Purges eligible native Claude, OpenCode or Neon material through its F2 owner.'],
+              ['**Which conversations**', 'Every one that changed, open ones included.', 'All of them.', 'Closed eligible sessions, including recorded freestanding work and qualifying done sessions of an open program; actual marks and other holds still apply.'],
+              ['**When**', 'Every 15 minutes, at :10 :25 :40 :55.', 'Every 15 minutes. The Claude host\'s database: every 6 hours.', 'A later F2 sweep after a prior plan notice is passed and current execution checks succeed.'],
+              ['**What the copy holds**', 'Prompts, answers, tool names, short input previews. No thinking, no tool outputs.', 'Everything.', 'Claude and OpenCode: verified originals. New Neon purges: reduced History, not a new raw archive.'],
+              ['**Does the live conversation stay?**', 'Yes.', 'Yes.', 'Not after a confirmed purge. The retained readable copy and restore support are per-engine.'],
               ['**Who runs it**', 'A system timer: `oc.sh history capture`.', 'A system timer: `oc.sh backup`.', 'History\'s daily system timer: `oc.sh history sweep`.'],
             ],
           }},
@@ -6680,38 +6680,42 @@ window.opcHelpContent = {
           {group: 'The removal', sub: 'trimming', cat: 'ab-archive'},
           {
             id: 'ab-s-trim', cat: 'ab-archive', name: 'Trimming',
-            in: 'The old conversations of a finished program are removed from OpenCode and Claude Code, so that the live stores stay small.',
-            lives: 'Once 7 days have passed since the later of a program\'s seal and Keep-rule activation, and it carries no Keep or program ★, the daily sweep writes each eligible conversation to E: as a full original, reads it back, and only then deletes the live copy. New programs are not starred automatically. History keeps its own copy for good, marked *trimmed*.',
+            in: 'F2 removes eligible native conversation material using actual Room facts, with per-engine preservation and deletion checks.',
+            lives: 'Session close records pending purge work. sweep_purges recovers interrupted deleting rows, checks prior planned rows against their plan notice, then plans eligible pending or withdrawn rows and sends one Mail notice to role:inbox. There is no seven-day seal clock.',
             back: '**Every day**, by History\'s system timer, with or without the App.',
             brief: [
-              {title: 'What is never trimmed', lines: [
-                '- A Manager\'s own conversations.',
-                '- A conversation outside any program.',
-                '- Anything of a program that is not sealed, or was reopened.',
-                '- A program with a ★ on it, or tagged `#oc-persist`.',
-                '- Anything still running or waiting.',
-                '- A conversation you brought back by hand.',
+              {title: 'What the current predicate checks', lines: [
+                '- A close request must be recorded, no seat held, no active message and no waiting ring.',
+                '- A recorded freestanding session may qualify. For an open program, the session must be done with no owed work; a sealed lifecycle satisfies that program check. Unknown program facts hold.',
+                '- Active session and program star/Keep marks hold automatic purge; a Workflowy tag or authored note is not that typed mark.',
+                '- Native process/drain, shared-native use and per-engine execution checks are separate from planning. Unknown required facts hold.',
+                '- A restored Claude or OpenCode purge is recorded restored and does not re-enter the automatic pending/planned path.',
+                '- Special protection inferred from a pre-pass, parked base, PARTIAL socket or authored retention list is not supplied by this predicate; that intended authored protection remains unresolved.',
+              ]},
+              {title: 'Delivery is not deletion', lines: [
+                'A planned row waits while its notice is waiting, passing or not known. passed allows the later execution checks; returned becomes plan_returned and is not automatically reissued. A current hold can withdraw the plan. A newly made plan is not executed in the same sweep.',
               ]},
               {title: 'What a trim keeps', lines: [
-                'History\'s compact copy, for good. The full original, in the Library\'s `history\\full-originals\\`. And every mark: stars, notes and names are tied to the conversation\'s own id, so they keep working.',
+                'Reduced History remains readable. Claude and OpenCode have verified originals; new Neon purges have reduced History only. Marks keep their own identities and owners. A preserved copy is not permission to resume an ended session.',
               ]},
               {title: 'If anything fails', lines: [
-                'The conversation stays live. A full original that cannot be written, or cannot be read back, means a skip, never a delete.',
+                'Before deletion, a failed required capture, original verification or current eligibility check holds the act. Once a deletion has begun, its recorded deleting state and exact recovery path remain authoritative; do not infer that every native byte survived an interrupted purge.',
               ]},
             ],
             fields: [
-              ['A ★ on a session', 'It means *find this again*, not *keep this live*: it does not hold a trim. Only a ★ on the program does.'],
-              ['A quick program', 'It seals itself two quiet days after it is done. So its conversations leave nine or ten days after it went quiet. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
-              ['Where it is written', '`docs/session-history.md`, *Trimming: archive first, Dan\'s switch*, its rules R1 to R7; [ap:BZ38US]. Code: `trim_plan`, `write_originals` and `prune` in `scripts/oc_history.py`.'],
+              ['A ★ on a session', 'Active session and program marks are read by Room.trim_facts and hold the automatic purge. Their display role does not cancel that retention fact.'],
+              ['A quick program', 'A done card is not an automatic seal. The purge owner checks actual session/program facts; the daily Workflowy archive does not seal open quick programs. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
+              ['Where it is written', '`docs/session-history.md`, *Purging a live copy*; [ap:BZ38US]. Code: history_trim.sweep_purges, _eval_planning_predicate, _execute_rowed_purge and restore_purged; oc_history.sweep owns capture and period publication.'],
             ],
           },
           {
             id: 'ab-s-restore', cat: 'ab-archive', name: 'Bringing one back', cmd: 'oc.sh history restore KEY',
-            in: 'A trimmed conversation can be made live again, and resumed, from its full original.',
-            lives: 'The key is History\'s own: `opencode:ses_…` or `claude:cc-…`. A conversation that is still live is compared, never overwritten. To only read a trimmed one, nothing needs restoring: History shows it.',
+            in: 'Restore recovers supported original bytes; it does not launch work, reopen a core-closed session or prove a native resume.',
+            lives: 'Use the actual key. restore_purged requires a purged F2 row when one exists. Claude restore is files-only, with no host-row reinstatement; OpenCode imports missing original sessions parent-first without overwriting live data. Successful supported restores record restored.',
             back: '**You**, or a Manager you ask.',
             fields: [
-              ['Afterwards', 'History clears the *trimmed* mark, and the automatic sweep leaves a conversation you restored alone.'],
+              ['Afterwards', 'Claude/OpenCode restoration updates the purge and History restoration facts after verified recovery; the restore itself sends no new assignment. Read its actual outcome before any separate lifecycle act.'],
+              ['Neon', 'New post-cutover purges have no original: restore returns antigravity_not_archived and directs you to reduced History. A kept pre-cutover original can be restored files-only, readable but not resumable, without recreating host rows.'],
               ['Where it is written', '[ap:BZ38US], *The two kinds of reimport*; `docs/session-history.md`, *Full originals*.'],
             ],
           },
@@ -6893,7 +6897,7 @@ window.opcHelpContent = {
               ]},
               {title: 'A seal', lines: [
                 'A starred program also has **✓ Keep** in its **⋯** menu in Programs and Running, or in the selection bar\'s **Actions ▾**; **Remove Keep** undoes that same card mark without removing its star. The daily archive reads active Room keep marks before choosing a sealed program to archive. Keep is not a Workflowy pin, a star or a seal.',
-                'Your word that the program is over. Its conversations are copied into History at once, and trimmed a week later ({{ab-sessions/ab-s-trim|Trimming}}), whatever the daily archive does. Its Workflowy record leaves whole at the next archive run: the daily one, or one run by hand on your word. So a timer that is off does not make a seal harmless.',
+                'Your word that the program is over is recorded as lifecycle. Conversation capture and purge have their own F2 owners and actual session facts, not a seal-triggered one-week clock. Whole-program Workflowy archiving separately checks sealed retention, Keep and open sessions. {{ab-sessions/ab-s-trim|Trimming}}',
                 'And a seal is not a to-do list. It archives the record; it does not do what the program\'s card still asks of you under *Owed*.',
               ]},
               {title: 'A pause', lines: [
@@ -7071,7 +7075,7 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['Then its conversations', 'A week after the seal they are trimmed: {{ab-sessions/ab-s-trim|Trimming}}.'],
+              ['Then its conversations', 'F2 session close, plan delivery and per-engine checks govern purge, not elapsed time after the seal: {{ab-sessions/ab-s-trim|Trimming}}.'],
               ['Explicit manual form', 'oc.sh archive_sealed "[ap:PROG]" previews one actual sealed root; --apply executes its protected export and deletion as the primary holder. This is not a batch seal operation.'],
               ['A seal is not a to-do list', 'It archives the record. It does not do what the program\'s card still asks of you: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}.'],
               ['Where it is written', 'scripts/oc_archive_sealed.py: export_sealed_root and record_sealed_receipt. scripts/oc_archive_daily.py reads the kind retention from config/archive.toml.'],
@@ -7194,7 +7198,7 @@ window.opcHelpContent = {
               ['The sentinels, and the tripwire\'s mode', '`/etc/oc-tripwire/sentinels.toml` on this machine. For a new install: `PROPOSED_FOLDERS` and `PROPOSED_WINDOWS_FOLDERS` in `scripts/oc_tripwire.py`.'],
               ['How fast the tripwire fires', '`docs/tripwire.md`, and each drill\'s own report.'],
               ['The reviewer\'s 15 minutes, its 24 hours and its model; the guard\'s default, `enforce`', '`config/delete-guard.json`.'],
-              ['Trimming\'s 7 days and its switch; the sweep\'s 24 hours', '`config/session-history.json`.'],
+              ['Conversation purge eligibility', 'Room.trim_facts and F2 history_trim predicates, plan notices and per-engine execution checks; not a removed seal-age or enable setting.'],
               ['History\'s copy turning stale at 45 minutes', '`CAPTURE_STALE_MINUTES` in `scripts/oc_history.py`.'],
               ['Sealed-program retention after sealed_at', '`archive_sealed_after_days` by kind in `config/archive.toml`, read at the daily act; no automatic seal is implied.'],
               ['The two work days and their time zone; a release\'s two-day grace', '`window_work_days`, `day_zone` and `release_grace_days` in `config/session-history.json`.'],
@@ -7470,8 +7474,8 @@ window.opcHelpContent = {
         {term: 'Guard reviewer', also: ['reviewer'], text: 'The Claude agent that judges each refused delete in the background: ALLOW lets that same command run once within 15 minutes; DENY keeps it refused.'},
         {term: 'History', also: ['📦 History'], text: 'The App\'s own permanent record of every conversation, in compact form: prompts, answers, tool names and short previews. A database in WSL, with a monthly image in the Manager Library. It is what 📦 History in the Programs pane shows.'},
         {term: 'History capture', also: ['capture'], text: 'The copy of every changed conversation into History, every 15 minutes, by a system timer: `oc.sh history capture`. It needs neither the App nor an agent.'},
-        {term: 'History sweep', also: ['daily sweep'], text: 'History\'s daily system-timer job: it rewrites the month\'s image in the Manager Library, then trims eligible conversations. A sealed program waits 7 days after the later of its seal and Keep-rule activation, and Keep or a program ★ holds it. It runs with or without the App.'},
-        {term: 'Full original', also: ['full originals'], text: 'A whole conversation, thinking and tool outputs included, saved to the Manager Library just before trimming removes its live copy. `oc.sh history restore` brings it back to life from there.'},
+        {term: 'History sweep', also: ['daily sweep'], text: 'History\'s daily owner captures content and publishes period images, then runs F2 recovery, prior-plan execution after a passed plan notice, and new planning with Mail. Session/program facts, marks and per-engine checks govern native purge; a seal date is not its clock.'},
+        {term: 'Full original', also: ['full originals'], text: 'A verified Claude or OpenCode native conversation original kept before purge. Restore recovers supported bytes, not a new session generation or assignment. New Neon purges retain reduced History only; kept pre-cutover Neon originals have files-only historical restoration.'},
         {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'An explicit actual page selection and one destination, validated against Room and NEXUS freeze facts. It moves pages within Workflowy, not the live root or an archive file. Intended work-day selection remains unresolved.'},
         {term: 'Daily archive', also: ['daily archive run'], text: 'The attested job:oc-archive-daily pipeline: open-program cuts, due sealed archives, development cleanup, one Mail receipt to role:inbox and report retention. It freezes and seals nothing. Read systemd facts with oc.sh archive_daily --status; a timer state is not an archive-result receipt.'},
         {term: 'Archive file', also: ['archive files'], text: 'One verified export of a Workflowy subtree, in the Manager Library\'s `workflowy\\` folder. Its nodes still open by handle, read-only.'},

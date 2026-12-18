@@ -1031,3 +1031,38 @@ def test_release_and_pause_ui_help_do_not_claim_unverified_enforcement():
                     "programs.set_pause", "automatic cancellation", "unresolved",
                     "not a verified release", "not an automatic age-based release"):
         assert current in text
+
+
+def test_history_trim_help_uses_current_f2_plan_and_delivery_sequence():
+    text = "\n".join(_load_help_strings(entry_id="ab-s-trim"))
+    for obsolete in ("Once 7 days", "nine or ten days", "It seals itself",
+                     "R1 to R7", "trim_plan", "Only a ★ on the program does"):
+        assert obsolete not in text
+    for current in ("sweep_purges", "Room.trim_facts", "pending", "planned", "passed",
+                    "plan_returned", "no seven-day", "open program", "session and program"):
+        assert current in text
+
+
+def test_history_full_original_help_preserves_per_engine_restore_boundaries():
+    sessions = "\n".join(_load_help_strings(entry_id="ab-sessions"))
+    restore = "\n".join(_load_help_strings(entry_id="ab-s-restore"))
+    for obsolete in ("seal is 7 days old", "sealed]] for a week",
+                     "A week after a program is sealed"):
+        assert obsolete not in sessions
+    for current in ("Claude and OpenCode", "Neon", "reduced History", "not a new raw"):
+        assert current in sessions
+    for current in ("restore_purged", "files-only", "imports", "does not launch",
+                    "antigravity_not_archived", "purged", "restored"):
+        assert current in restore
+
+
+def test_history_seal_timing_counterparts_do_not_teach_a_seven_day_clock():
+    scopes = ("archiving", "ab-how", "ab-y-release", "ab-y-sealed", "ab-pages", "glossary")
+    strings = "\n".join(line for scope in scopes for line in _load_help_strings(entry_id=scope))
+    for obsolete in ("Removed a week after the seal", "conversations are trimmed after a week",
+                     "7 days after the later", "trimmed a week later",
+                     "A week after the seal", "Trimming's 7 days",
+                     "waits 7 days after"):
+        assert obsolete not in strings
+    for current in ("F2", "session close", "passed plan notice", "per-engine"):
+        assert current in strings

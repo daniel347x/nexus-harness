@@ -236,3 +236,11 @@ def test_host_client_guide_does_not_promote_legacy_wait_into_retry():
     assert "`connect_wait=True` waits only here" not in text
     assert "legacy `connect_wait` and `on_reconnect` keywords are unused" in text
     assert "one connect attempt" in text
+
+
+def test_history_guide_installation_names_all_four_timer_pairs():
+    text = (ROOT / "docs" / "session-history.md").read_text(encoding="utf-8")
+    assert "validates both timers" not in text
+    for current in ("capture, sweep, daily archive and census", "combined installer",
+                    "field_ownership.toml"):
+        assert current in text

@@ -50,7 +50,7 @@ oc.sh history rebuild --from-exports EXPORTS --to NEW_ARCHIVE
 
 Use the exact key the command prints. A session's engine comes from its recorded row; these example keys illustrate names, not a routing algorithm. `archive` and `verify` retain their explicit selectors and dry-run forms. A failed source or malformed existing backup is reported by name, not interpreted as an empty archive. A complete-line source boundary is not guessed from file age.
 
-The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. Unit installation (`scripts/history_capture_units.py`) validates both timers against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable` and is the Manager's act, not a side effect of reading History.
+The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. The combined installer (`scripts/history_capture_units.py`) handles capture, sweep, daily archive and census timer pairs, validating their declared managers and paths against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`. Installation and enabling are the authorized operator's act, not a side effect of reading History.
 
 ## Purging a live copy
 
