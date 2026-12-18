@@ -6,15 +6,12 @@
 > while HTML routes and their commit-addressed `/src/companion/<C>/` and `/src/nexus/<N>/` assets
 > follow the **newest locally published `refs/remotes/origin/main` snapshot** whenever server-executing
 > Python is unchanged between `C0` and `C1`.
-> - **Browser-only changes** (`transcription-pane/static/*`, Help content, shared watcher JS, or
->   already-local NEXUS `workflowy-glimpse-cache/*`): push to `origin/main`, then **reload** the
->   desktop App and `/m` — no server restart needed. (A merge made directly on GitHub reaches local
->   `refs/remotes/origin/main` at the next `--refresh` activation fetch.)
-> - **Server-executing Python changes** (`transcription-pane/*.py` or imported `scripts/**/*.py`),
->   and any browser/NEXUS change paired with them: the server holds the startup `(C0, N0)` pair and
->   shows a compact expandable amber title-bar notice (`↻ App restart needed ▾`, or a warning row on
->   `/m`) until `bash transcription-pane/start.sh restart` runs, followed by a desktop
->   and `/m` reload.
+> - **Every Manager App change requires a restart first**, including browser-only static files,
+>   Help content and changes to imported `scripts/**/*.py`. After publication to `origin/main`,
+>   run `bash transcription-pane/start.sh restart`, then reload the desktop App and `/m`.
+> - The server binds its startup `(C0, N0)` pair. A changed server-executing Python source holds
+>   that pair and shows the expandable restart-needed notice until the restart. Static asset
+>   compatibility does not replace the required restart and browser reloads.
 > - **Verification:** never accept a landed change as live until confirming
 >   `git merge-base --is-ancestor <commit> <active_commit>` against `GET /api/pane-quiet`
 >   (`companion_source.commit` / `nexus_source.commit` for server restarts;
@@ -157,7 +154,7 @@ or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `o
 and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
 the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
-Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart` first). The tool inspector lives in
+Activation for Help content: once pushed to `origin/main`, run `bash transcription-pane/start.sh restart` first, then reload the desktop App and `/m`. The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name

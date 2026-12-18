@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
 //   kind=ast,
-//   comment=Phone /m direct-mount shell on Destination 2 routes: one POST /api/send with explicit target from #m-send-target (role:primary sticky default, role:inbox, role:desk, or raw session:<id>; sendDeliveryFor currently infers steer vs queue from turnLive), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1, Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model), Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (sessionTarget currently infers isPrimary from meta.seat === role:primary), dynamic model lists from GET /api/app/metadata (Neon labelled confirmed at setup), and V2 modules loaded from the same published snapshot. No browser delivery journal, engine id guess, timer budget, or automatic retry; failures surface visibly beside live Room state.,
+//   comment=Phone /m direct-mount shell on Destination 2 routes: one POST /api/send with explicit target from #m-send-target (role:primary sticky default, role:inbox, role:desk, or raw session:<id>; delivery defaults to steer with explicit queue only, zero turnLive inference), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1, Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model), Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (sessionTarget currently infers isPrimary from meta.seat === role:primary), dynamic model lists from GET /api/app/metadata (Neon labelled confirmed at setup), and V2 modules loaded from the same published snapshot. No browser delivery journal, engine id guess, timer budget, or automatic retry; failures surface visibly beside live Room state.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -187,32 +187,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sid=mid(to);
     return sid ? 'session:'+sid : null;
   }
-  // A message to a session whose recorded turn is live steers it; every other Send is queued for the target's next turn.
-  function sendDeliveryFor(target, manager) {
-    if (typeof target === 'string' && target.startsWith('session:') && manager && manager.turnLive === true) return 'steer';
-    return 'queue';
-  }
   function sendBodyFor(context) {
     const target=deliveryTargetOf(context.to);
     if (!target) throw new Error('Choose a Send target first; words stay.');
     if (typeof context.sendId !== 'string' || !context.sendId) throw new Error('A Send needs its retained send id; words stay.');
     if (typeof context.text !== 'string') throw new Error('A Send needs the text it carries; words stay.');
-    const manager=context.to && typeof context.to === 'object'
-      ? (context.to.manager || (context.to.target ? null : context.to)) : null;
     return {
       target,
       messageUuid:context.sendId,
       original:context.text,
       submitted:context.text.trim(),
       reply_segments:Array.isArray(context.replySegments) ? context.replySegments : null,
-      delivery:typeof context.delivery === 'string' && context.delivery ? context.delivery : sendDeliveryFor(target, manager),
+      delivery:typeof context.delivery === 'string' && context.delivery ? context.delivery : 'steer',
     };
   }
   // @beacon[
   //   id=opc-pane@phoneSendDelivery,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One phone Send is one POST /api/send with the target from sendBodyFor (role:primary, role:inbox, role:desk, or session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and delivery (explicit context.delivery, else sendDeliveryFor currently infers steer iff target starts with session: and manager.turnLive === true, otherwise queue), then one live Room read for session: targets. A 200 with the message row is the acknowledgement; refusals or transport errors throw visibly and words stay (current server _send_route passes session:<id> unstripped to Mail.send, returning 503). No retry, receipt loop, journal, or engine id guess.,
+  //   comment=One phone Send is one POST /api/send with the explicit target from sendBodyFor (role:primary, role:inbox, role:desk, or exact session:<id>), the pill's retained id as messageUuid, original and submitted words, recorded reply_segments, and explicit delivery (context.delivery when set, else default 'steer'; zero turnLive inference), then one live Room read for session: targets. A 200 with the message row is durable Mail acceptance; refusals or transport errors throw visibly and words stay. No retry, receipt loop, journal, or engine id guess.,
   // ]
   async function phoneSendDelivery(context) {
     const body=sendBodyFor(context);
@@ -222,7 +215,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (body.target.startsWith('session:')) await refreshRoomState(body.target.slice('session:'.length));
     return {acknowledged:true, sendId:context.sendId, reply};
   }
-  // The main box captures the explicit Send target and the selected Manager (for Refine context and delivery mode).
+  // The main box captures the explicit Send target and the selected Manager (for Refine context).
   function capturedSendTarget() {
     return {target:sendTargetValue(), manager:capturedManager()};
   }

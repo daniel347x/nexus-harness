@@ -385,7 +385,7 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
       sheet: true,
       host: {
         target: () => ({ session: SID_444, name: 'Manager-Session-444' }),
-        origin: () => ({ id: SID_444, title: 'Manager-Session-444', turnLive: true }),
+        origin: () => ({ id: SID_444, title: 'Manager-Session-444', turnLive: false }),
         deliver: context => f.ctx.phoneSendDelivery(context),
         focus() {},
       },
@@ -409,7 +409,39 @@ test('phone /m Reply route via real m.js::phoneSendDelivery -> sendBodyFor -> ap
     const msgs = await srv.messages();
     assert.equal(msgs.length, 1);
     assert.equal(msgs[0].to, SID_444);
+    assert.equal(msgs[0].delivery, 'steer', 'Phone Reply uses steering delivery even when turnLive is false.');
     assert.equal(msgs[0].author_kind, 'dan_app');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('phone delivery uses the same default for every target and preserves explicit queue', async () => {
+  const srv = await startRealServer();
+  try {
+    const sendLog = [];
+    const f = page();
+    mountPhoneDelivery(f, srv, sendLog);
+    const expected = [];
+    for (const target of ['role:primary', 'role:inbox', 'role:desk', 'session:' + SID_444]) {
+      for (const turnLive of [false, null, true]) {
+        for (const delivery of [undefined, 'queue']) {
+          const number = expected.length + 1;
+          await f.ctx.phoneSendDelivery({
+            to: { target, manager: { id: SID_444, turnLive } },
+            text: `Phone delivery case ${number}.`,
+            sendId: `phone-delivery-${number}`,
+            ...(delivery ? { delivery } : {}),
+          });
+          expected.push(delivery || 'steer');
+          assert.equal(sendLog.at(-1).status, 200);
+          assert.equal(sendLog.at(-1).request.delivery, delivery || 'steer');
+        }
+      }
+    }
+    const rows = await srv.messages();
+    assert.equal(rows.length, expected.length);
+    assert.deepEqual(rows.map(row => row.delivery), expected);
   } finally {
     await srv.close();
   }
