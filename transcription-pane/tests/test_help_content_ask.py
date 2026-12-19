@@ -130,6 +130,24 @@ def test_launching_fork_help_does_not_claim_automatic_health_or_policy_reads():
         assert current in fine
 
 
+def test_launching_fork_rationale_does_not_claim_its_checks_arrive_prepared():
+    strings = _load_help_strings(entry_id="forklift")
+    rationale = next(text for text in strings if text.startswith("- **It can read the launch guidance.**"))
+    assert "explicit fresh reads" in rationale
+    assert "automatic packet" in rationale
+    assert "unresolved" in rationale
+    assert not any("Its launch reads gather the know-how" in text for text in strings)
+
+
+def test_fork_boom_copy_rule_is_an_authored_duty_not_an_injected_or_validated_payload():
+    strings = _load_help_strings(entry_id="fork-boom")
+    rule = next(text for text in strings if text.startswith("- Byte-for-byte copying"))
+    for current in ("authored duty", "not included", "short self-fork input",
+                    "not a byte-copy validator"):
+        assert current in rule
+    assert "instruction, in its first message" not in rule
+
+
 def test_quick_worker_command_label_supplies_its_required_socket():
     import oc_seat
 

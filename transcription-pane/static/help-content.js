@@ -362,7 +362,7 @@ window.opcHelpContent = {
               {title: 'Why a fork launches a program', lines: [
                 '- **Your words go straight in.** You have to explain a program to the Manager anyway, and that explanation is the best source material there is. A [[fork]] is a copy of that conversation: a straight line from your words to the program, with nothing watered down.',
                 '- **It spares the Manager\'s context.** Once a program exists, the program is the source of truth. Setting it up in a fork costs the same as doing it in the Manager, without filling the Manager\'s own conversation.',
-                '- **It knows how, and its checks are ready.** Its launch reads gather the know-how for starting a program and the usual checks (posture, running programs, ladders, shape library), so it reads only what this program needs.',
+                '- **It can read the launch guidance.** Preparation needs explicit fresh reads of the current posture, overlapping programs, ladders and relevant shape guidance. The short self-fork input does not attach those checks; the automatic packet remains unresolved. Conversation inheritance is not current launch evidence.',
                 '- **A quick worker would water it down.** The Manager would have to write it a prompt: an intermediary between your words and the program. Why not avoid it?',
               ]},
               {title: 'Good to know', lines: [
@@ -422,7 +422,7 @@ window.opcHelpContent = {
               ['Where it is written', '`cmd_report` in `scripts/oc_seat.py`; `scripts/engine/seats/forks.py`; PROGRAM ENGAGEMENT [ap:FWSV8B] §3; THE BOOM [ap:2BZ6DY].'],
             ],
             fine: [
-              '- The byte-for-byte copy is the fork\'s instruction, in its first message; the script checks the report\'s shape, not the copy.',
+              '- Byte-for-byte copying remains the fork\'s authored duty. That instruction is not included in the short self-fork input, which names the title. `seat report` accepts structured metadata and program rows; it is not a byte-copy validator or an automatic full-answer projection.',
               '- When several programs were asked the same thing, the report gives each answer in full, then the fork\'s own short comparison, marked as its own.',
               '- With no question to draw on, the Manager simply runs a plain boom itself.',
             ],

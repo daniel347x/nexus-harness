@@ -127,6 +127,31 @@ def test_manager_fork_reference_names_conditional_boundary_and_title():
     assert "--fork-self --title 'Short title'" in text
 
 
+def test_root_readme_self_fork_names_the_title_and_actual_opencode_boundary():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    forks = text.split("### Quick programs and forks\n", 1)[1].split("\n## ", 1)[0]
+    for current in ("--fork-self --title 'Short title'", "OpenCode", "`oc_self_fork`",
+                    "--before MESSAGE_ID", "actual native boundary"):
+        assert current in forks
+
+
+def test_root_readme_fork_ring_is_not_a_launched_program_completion_receipt():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    forks = text.split("### Quick programs and forks\n", 1)[1].split("\n## ", 1)[0]
+    assert "its program is running or done" not in forks
+    for current in ("first input", "`M-‹n›`", "not a program-completion subscription",
+                    "report validation", "actual Room outcome"):
+        assert current in forks
+
+
+def test_root_readme_fork_report_keeps_page_and_authored_projection_gaps_explicit():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    forks = text.split("### Quick programs and forks\n", 1)[1].split("\n## ", 1)[0]
+    for current in ("existing receipt", "structured", "post-commit", "automatic result-page",
+                    "full authored-report projection", "unresolved"):
+        assert current in forks
+
+
 def test_pane_readme_describes_current_session_readers_and_known_ui_gap():
     text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
     for obsolete in ("oc.sh unbog show --json", "oc_meta.places", "Meta's answers"):
