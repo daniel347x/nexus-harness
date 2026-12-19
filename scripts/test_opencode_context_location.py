@@ -24,7 +24,7 @@ from test_opencode_context_truth import _make_full_store, _seed_session, _valid_
 
 SID = "ses_context_location"
 DIRECTORY_A = "/native/Location A"
-DIRECTORY_B = " /native/Location B & project/ "
+DIRECTORY_B = "/native/Location B & project/ "
 COMPLETED = 1_797_612_000.0
 LC_KEYS = {
     "state", "source", "message_id", "model", "provider_id", "model_id",
