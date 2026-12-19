@@ -206,6 +206,20 @@ def test_implementer_between_legs_requires_assignment_not_generation_resume():
         assert choice in value
 
 
+def test_allocator_seed_ask_names_question_input_and_read_only_wait_budget():
+    strings = _load_help_strings(entry_id="al-answer")
+    command = next(text for text in strings if text.startswith("oc.sh ask "))
+    assert "--file F" in command
+    args = oc_ask.build_parser().parse_args(shlex.split(command)[2:])
+    assert args.file == "F"
+    assert args.wait is True
+    assert args.max == 540
+    text = " ".join(strings)
+    assert "default stdin" in text
+    assert "read-only observation budget" in text
+    assert "actual allocator session id" in text
+
+
 @pytest.mark.parametrize("entry_id", ["ps-f-conductor", "ps-r-conductor"])
 def test_conductor_shapes_use_current_program_cast_and_room_ladder(entry_id):
     strings = _load_help_strings(entry_id=entry_id)

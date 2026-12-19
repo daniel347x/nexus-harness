@@ -2891,9 +2891,11 @@ window.opcHelpContent = {
             in: 'Seed advice for a program a fork is launching, when it asks.',
             lives: 'The same block the launching fork would write itself: a priced recipe, seats, lines, a cost.',
             back: '**The allocator**, when asked; the launching fork never has to ask.',
-            run: ['oc.sh ask ‹allocator id› --wait --max 540'],
+            run: ['oc.sh ask ACTUAL_ALLOCATOR_ID --file F --wait --max 540'],
             fields: [
               ['The block', '{{al-obeys/al-o-seed|A launching fork\'s seed step}}'],
+              ['Question input', 'F contains the actual question. The parser also supports default stdin: provide the nonempty question with a quoted heredoc instead of --file F. This example chooses a file, not a new universally required flag.'],
+              ['Recipient and observation', 'Resolve the actual allocator session id through Room before using ACTUAL_ALLOCATOR_ID. The 540 seconds are a read-only observation budget, not a deadline for the allocator or proof of an answer; retain the actual ask M number and its correlated answer.'],
             ],
             fine: ['- None has been asked yet.'],
           },
