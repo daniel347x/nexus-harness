@@ -540,9 +540,11 @@ forks itself with one top-level seat call:
 bash "$C/scripts/oc.sh" seat quick --fork-self [--variant V] [--model anthropic/M] [--before <msgID>] [--override-context] [--row CODE] --title '‹what›'
 ```
 
-The fork is an ordinary top-level session (`role: manager_fork`) holding the Manager's whole
-conversation (warm on the same model and login; `--variant` changes only the thinking level with
-cache kept, while `--model anthropic/M` starts on another Claude model with a cold cache). The
+The fork is an ordinary top-level session (`role: manager_fork`). Claude and Neon validate inherited or explicit
+model/effort choices through their native catalogs, with no substitute default for missing or unsupported
+inherited values. The OpenCode self-fork keeps the recorded requested model and effort and does not apply
+supplied `--model` or `--variant` overrides; a base-worker fork has a distinct variant-switch path.
+Inherited prompt/history and actual cache usage are separate facts, not a guaranteed warm start. The
 script attests the caller via I-3 (`--before <msgID>` is required on OpenCode self-forks and on
 OpenCode `--fork-from`, per locked R22), enforces `fork_context_limit` unless `--override-context`
 is passed (locked R9), and stays within the configured live-fork cap (`max_live_manager_forks`).

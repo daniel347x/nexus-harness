@@ -1173,19 +1173,20 @@ The shell examples above are native Claude forms. OpenCode self-forks require th
 which supplies `--before MESSAGE_ID` from the actual native message boundary. A bare shell self-fork without
 that boundary is refused; do not infer or invent it. Claude uses Bash `run_in_background: true`,
 `timeout: 3600000`. No socket, job file or copied session id: the fork's job is the conversation up to this call,
-including this turn's reading. It retains the native agent, model, supported thinking level and cache affinity;
-`--variant V` changes only the fork's level. An unsupported inherited native level resolves to the registered
-model default with one explanation line; an unsupported explicit level still refuses.
-A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
-Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
-refuses it. A Claude self-fork also takes `--login parent|default|LABEL`: parent (default) keeps the
-Manager's recorded login (matched by identity) and its credential route, monthly sign-in or annual token (the
-two render different request bytes, so the other route starts cold), for the same model with a recorded weekly
-meter below 90% and at most 2 hours
-old; otherwise it takes the new-work default, printing one reason line. default or an enrolled,
-logged-in label overrides this fork only. Ended Manager forks keep their own login under the same room
-rule; fresh seats, helpers, Conductors, non-fork resumes and programs a fork launches still use the
-default. OpenCode refuses `--login`. [Full account rule](claude-headless-manager.md#the-managers-quick-workers-and-self-forks).
+including this turn's reading. Claude and Neon resolve the inherited or explicit model/effort through their
+native catalog validators; missing or unsupported inherited values have no substitute default.
+A Claude Manager's `--model anthropic/M[#V]` and `--variant V` request explicit native choices.
+The OpenCode self-fork instead keeps the recorded requested model and effort: its branch does not apply
+supplied `--model` or `--variant` overrides. A base-worker fork has a distinct variant-switch path.
+Inherited native prompt/history, requested choices and actual cache usage are separate facts.
+
+For Claude fork affinity, `accounts.prepare_claude_preflight` tries the parent's recorded login identity,
+directory and scope for a matching confirmed model. It checks actual authentication, bound profile/scope
+and quota through `subscription_eligibility`; otherwise it uses the selected new-work login and surfaces
+`parent_login_not_kept` with the reason. This entry has no caller login override or fixed meter-age rule.
+The shared bound quota reader has its own memo; it is not the old two-hour admission rule or credential
+renewal. This is source-backed affinity selection, not a cache-hit guarantee or proof of native activation.
+[Full account rule](claude-headless-manager.md#the-managers-quick-workers-and-self-forks).
 
 **What a fork may turn into** (one text for every fork, `oc_seat.manager_fork_prompt`; contract [ap:NO3P6I] §2). It
 first checks its own context: too full for the job, it does a narrow version, hands the job to a fresh top-level quick

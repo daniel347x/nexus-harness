@@ -31,7 +31,8 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   agent and socket (`oc.sh seat rows` lists every declared codebook row); do not replace it with a
   native subagent or swarm. A job resting on this conversation uses
   `oc.sh seat quick --fork-self [--override-context] [--variant V] --row CODE --title 'short title'`.
-  That call discovers your bound identity (`I-3`), keeps your native model and level, prints its
+  That call discovers your bound identity (`I-3`) and validates the inherited or explicitly supplied native model and level.
+  The request is not an effective-model or cache receipt. A successful start prints its
   session id and first-input `M-‹n›`, and auto-arms its canonical `wake='covered:‹n›'` Room ring.
    Its assigned Mail body is `Manager self-fork: ‹title›`, not an automatically gathered fresh reading packet;
    inherited history is not a fresh policy or health observation. The fork commits with
