@@ -142,10 +142,14 @@ nothing. The selected file may be large; only the requested value is printed.
 
 Every new arming refuses a scratch root inside a Git work tree before saving or
 running anything. It registers `SCRATCH/relay/CORE/` via `oc.sh dev_artifacts add`
-(read back through `Room.dev_roots`) with release at seal. A failed registration
-does not stop arming: the printed exact row is added by hand. The existing seal
-cleanup deletes listed released roots; the relay adds no retention timer or
-deletion service.
+(read back through `Room.dev_roots`) with release at seal. At that point the typed
+series and first leg are already committed. The registration subprocess raises a
+relay error on a nonzero reply; the command does not simply print a failed-write
+row and continue. Reconcile the actual Room series and root registration before
+an authorized continuation: an arming error does not establish that no series
+exists. Complete failed-registration accounting and recoverable arming remain
+required. Artifact removal is a separate owned act; the relay adds no retention
+timer or deletion service.
 
 `relay artifacts` reads `Room.dev_roots` for relay programs (filterable by
 `--program` or `--series`) and reports each retained root with its program
@@ -511,10 +515,17 @@ Git or nexus-data. Keep the worktrees until the applicable verdict is recorded
 (a lumped pair's included): remove released worktrees, not referenced run
 manifests or their artifact entries. Keep manifests and evidence through the
 receiving program's seal, including publication recovery. The existing seal's
-Development-artifacts cleanup deletes the automatically registered root and
-accounts for each row; repeat seals retry failures. Older series need manual
-listing, and `relay artifacts` exposes missed listings or deletions. A series
-record itself never moves out of `engine.sqlite3`.
+account reports development artifacts as listed only, not removed by seal. The
+current seal door returns `already_sealed` on a repeated act rather than retrying
+artifact cleanup. Actual removal and its recorded outcome remain with the
+authorized artifact owner under the root's release condition; `at seal` releases
+retention but is not permission to repeat a refused removal. Complete cleanup
+and accounting remain required. Older series still need their actual retained
+roots listed; `relay artifacts` reports registered roots and lifecycle for the
+selected programs, paging each program's roots. Without a program or series
+filter, it selects programs from at most 500 series rows. This is not a census
+of every unregistered folder or proof of deletion. A series record itself never
+moves out of `engine.sqlite3`.
 
 Workflowy reports, entry points, pins, counts, hashes and the retention statement
 remain after release; raw-file locators then stop resolving. A `/tmp` scratch can

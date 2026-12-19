@@ -40,6 +40,29 @@ def test_relay_guide_command_index_includes_the_immediate_wait_door():
     assert 'bash scripts/oc.sh relay step [--series "[ap:SERIES]"] [--json]' in commands
 
 
+def test_relay_guide_registration_failure_can_follow_committed_arming():
+    text = " ".join((ROOT / "docs" / "relay.md").read_text(encoding="utf-8").split())
+    registration = text.split("Every new arming refuses", 1)[1].split(
+        "`relay artifacts` reads", 1
+    )[0]
+    assert "failed registration does not stop arming" not in registration
+    for required in ("already committed", "raises", "Room", "required"):
+        assert required in registration
+
+
+def test_relay_guide_keeps_artifact_cleanup_separate_from_seal():
+    text = " ".join((ROOT / "docs" / "relay.md").read_text(encoding="utf-8").split())
+    lifetime = text.split("`--scratch` (default", 1)[1].split(
+        "Workflowy reports, entry points", 1
+    )[0]
+    assert "repeat seals retry failures" not in lifetime
+    for required in (
+        "listed only", "not removed by seal", "already_sealed", "artifact owner",
+        "at seal", "required",
+    ):
+        assert required in lifetime
+
+
 def test_server_lifecycle_distinguishes_instruction_updates_from_installed_files():
     text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
     activation = " ".join(text.split("## Activate changes without a restart", 1)[1]
