@@ -74,7 +74,7 @@ flowchart LR
     subgraph RESTORE["In-Place SQLite Publication · scripts/backup/vault.py::restore_in_place"]
         STG["1. Stage clean receipt copy -> pre-restore quick_check<br/>Group N: open Store.open(staged, create=False)<br/>commit engine.state.messages.mark_restored(tx) + wal_checkpoint(TRUNCATE)<br/>+ journal_mode=DELETE + quick_check + chmod + fsync"]
         EXLOCK["2. Take EXCLUSIVE non-blocking flock<br/>&lt;target&gt;.maintenance.lock<br/>(every Store.open / Store.reader holds shared flock;<br/>absent store refuses store_missing, never recreated empty)"]
-        WALR["3. Final fail-closed owner_running check<br/>refuse restore_in_progress if &lt;target&gt;.restore.json exists<br/>else write backup-restore-record/1 (restore_id, group, snapshot, target, staged, moves)<br/>(separate 'restore --finish' subcommand removed)"]
+        WALR["3. Final fail-closed owner_running check<br/>owner_running reads each restore.units name's manager from config/field_ownership.toml [[units]] via oc_tripwire.load_unit_registry; undeclared or unreadable is not known; restore.user_units is not read<br/>refuse restore_in_progress if &lt;target&gt;.restore.json exists<br/>else write backup-restore-record/1 (restore_id, group, snapshot, target, staged, moves)<br/>(separate 'restore --finish' subcommand removed)"]
         PUB["4. Move main + sidecars aside -> os.replace(staged, target)<br/>_fsync_dir -> post-replace quick_check -> unlink &lt;target&gt;.restore.json<br/>(Group N writes NO restore marker; Group P writes its configured restore_marker)"]
     end
 

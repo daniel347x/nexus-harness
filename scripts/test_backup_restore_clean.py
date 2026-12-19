@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -516,6 +517,179 @@ def test_owner_running_refuses_hidden_and_unknown(tmp_path, monkeypatch):
         proc_locks_path=fake_locks,
     )
     assert any("19999" in r and "not known" in r for r in reasons_port), reasons_port
+
+
+def test_catalog_restore_membership_and_hints(tmp_path):
+    """Restore membership stays in the catalog; printed hints name the maintained commands."""
+    config_path = SCRIPTS_DIR.parent / "config" / "backup.json"
+    cat = load_catalog(config_path, tmp_path / "decisions")
+    e = cat.groups["E"].restore
+    assert e["units"] == [
+        "usage-db-sample.timer",
+        "usage-db-build.timer",
+        "usage-db-backup.timer",
+        "usage-db-sample.service",
+        "usage-db-build.service",
+        "usage-db-backup.service",
+    ]
+    assert "user_units" not in config_path.read_text(encoding="utf-8")
+    assert "in_place_enabled" not in e
+    assert e["stop"] == (
+        "the usage database's three timers (sudo -n systemctl stop "
+        "usage-db-sample.timer usage-db-build.timer usage-db-backup.timer)"
+    )
+    assert e["start"] == (
+        "sudo -n systemctl start usage-db-sample.timer usage-db-build.timer usage-db-backup.timer; "
+        "then oc.sh usage_db build --since the gap (plan §6.1)"
+    )
+
+    n = cat.groups["N"].restore
+    assert n["units"] == ["oc-engine.service"]
+    assert n["in_place_enabled"] is True
+    assert "engine stop" not in n["stop"]
+    assert "engine start" not in n["start"]
+    assert n["stop"] == "the Engine Room service (sudo -n systemctl stop oc-engine.service)"
+    assert n["start"] == "sudo -n systemctl start oc-engine.service"
+
+    p = cat.groups["P"].restore
+    assert p["units"] == [
+        "oc-mem-claims.service",
+        "oc-mem-claims.timer",
+        "oc-mem-ingest.service",
+        "oc-mem-ingest.timer",
+    ]
+    assert p["in_place_enabled"] is True
+    assert p["restore_marker"] == ".local/state/opencode-companion/memory/claims-restore-marker.json"
+    assert p["locks"] == [
+        ".local/state/opencode-companion/memory/claims/run.lock",
+        ".local/state/opencode-companion/memory/ingest.lock",
+    ]
+    assert p["stop"] == (
+        "sudo -n systemctl stop oc-mem-claims.timer oc-mem-claims.service "
+        "oc-mem-ingest.timer oc-mem-ingest.service"
+    )
+    assert p["start"] == "sudo -n systemctl start oc-mem-claims.timer oc-mem-ingest.timer"
+    for rules in (e, p):
+        assert "--user" not in rules["stop"]
+        assert "--user" not in rules["start"]
+    assert "sudo systemctl stop oc-history-capture.timer" in cat.groups["D"].restore["stop"]
+    assert cat.groups["B"].restore["stop"] == "OpenCode (opencode service stop)"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "group_e",
+        "user",
+        "system_without_port",
+        "undeclared",
+        "registry_oserror",
+        "registry_valueerror",
+        "deleted_key",
+        "empty_units",
+        "missing_units",
+    ],
+)
+def test_owner_running_resolves_manager_from_the_registry(tmp_path, monkeypatch, case):
+    """The real owner check reads the registry once per call, with no manager guess or stale reuse."""
+    import oc_tripwire
+
+    cat = load_catalog(SCRIPTS_DIR.parent / "config" / "backup.json", tmp_path / "decisions")
+    units = ["example.service", "example.timer"]
+    if case == "group_e":
+        units = [
+            "usage-db-sample.timer",
+            "usage-db-build.timer",
+            "usage-db-backup.timer",
+            "usage-db-sample.service",
+            "usage-db-build.service",
+            "usage-db-backup.service",
+        ]
+    elif case == "deleted_key":
+        cat.groups["E"] = replace(cat.groups["E"], restore={"user_units": ["example.service"]})
+    elif case == "missing_units":
+        cat.groups["E"] = replace(cat.groups["E"], restore={})
+    else:
+        cat.groups["E"] = replace(cat.groups["E"], restore={"units": [] if case == "empty_units" else units})
+
+    monkeypatch.setattr(
+        os_probes,
+        "scan_proc_fds",
+        lambda *_a, **_kw: os_probes.ProcFdScan(pids=frozenset(), holders=(), hidden_count=0),
+    )
+    unit_calls = []
+
+    def inactive(unit, user):
+        unit_calls.append((unit, user))
+        return False
+
+    monkeypatch.setattr(vault, "_unit_active", inactive)
+
+    class RecordingSystemd:
+        last_error = None
+
+        def __init__(self):
+            self.calls = []
+
+        def unit_states(self, names):
+            self.calls.append(list(names))
+            return {
+                unit: UnitState(unit, "loaded", "success", "inactive", None, None, None, None)
+                for unit in names
+            }
+
+    port = RecordingSystemd()
+    real_load = oc_tripwire.load_unit_registry
+    loads = []
+    registry_error = None
+
+    def load_registry():
+        loads.append(None)
+        if registry_error is not None:
+            raise registry_error
+        if case == "group_e":
+            return real_load()
+        if case == "undeclared":
+            return [{"unit": "other.service", "timer": None, "manager": "system"}]
+        return [{
+            "unit": "example.service",
+            "timer": "example.timer",
+            "manager": "user" if case == "user" else "system",
+        }]
+
+    monkeypatch.setattr(oc_tripwire, "load_unit_registry", load_registry)
+    target = tmp_path / "usage.sqlite"
+    if case in ("registry_oserror", "registry_valueerror"):
+        assert vault.owner_running(cat, "E", target, systemd_port=port) == []
+        assert port.calls == [[unit] for unit in units]
+        assert unit_calls == []
+        port.calls.clear()
+        registry_error = OSError("registry unreadable") if case == "registry_oserror" else ValueError("registry malformed")
+
+    reasons = vault.owner_running(
+        cat, "E", target, systemd_port=None if case == "system_without_port" else port,
+    )
+    if case in ("undeclared", "registry_oserror", "registry_valueerror"):
+        assert len(reasons) == len(units)
+        for unit in units:
+            assert any(unit in reason and "not known" in reason for reason in reasons), reasons
+        assert port.calls == []
+        assert unit_calls == []
+    else:
+        assert reasons == []
+        if case == "group_e":
+            assert port.calls == [[unit] for unit in units]
+            assert unit_calls == []
+        elif case in ("user", "system_without_port"):
+            assert port.calls == []
+            assert unit_calls == [(unit, case == "user") for unit in units]
+        else:
+            assert port.calls == []
+            assert unit_calls == []
+    if case in ("deleted_key", "empty_units", "missing_units"):
+        assert loads == []
+    else:
+        assert len(loads) == (2 if registry_error is not None else 1)
 
 
 def test_os_probes_answer_not_known(tmp_path, monkeypatch):

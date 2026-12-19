@@ -367,8 +367,8 @@
         "units": [
           "oc-engine.service"
         ],
-        "stop": "the Engine Room service (bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh engine stop)",
-        "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh engine start"
+        "stop": "the Engine Room service (sudo -n systemctl stop oc-engine.service)",
+        "start": "sudo -n systemctl start oc-engine.service"
       }
     },
     "B": {
@@ -481,7 +481,7 @@
       "level": 1,
       "required": true,
       "restore": {
-        "user_units": [
+        "units": [
           "usage-db-sample.timer",
           "usage-db-build.timer",
           "usage-db-backup.timer",
@@ -489,8 +489,8 @@
           "usage-db-build.service",
           "usage-db-backup.service"
         ],
-        "stop": "the usage database's three timers (systemctl --user stop usage-db-sample.timer usage-db-build.timer usage-db-backup.timer)",
-        "start": "systemctl --user start usage-db-sample.timer usage-db-build.timer usage-db-backup.timer; then oc.sh usage_db build --since the gap (plan §6.1)"
+        "stop": "the usage database's three timers (sudo -n systemctl stop usage-db-sample.timer usage-db-build.timer usage-db-backup.timer)",
+        "start": "sudo -n systemctl start usage-db-sample.timer usage-db-build.timer usage-db-backup.timer; then oc.sh usage_db build --since the gap (plan §6.1)"
       }
     },
     "F": {
@@ -844,8 +844,8 @@
           ".local/state/opencode-companion/memory/claims/run.lock",
           ".local/state/opencode-companion/memory/ingest.lock"
         ],
-        "stop": "systemctl --user stop oc-mem-claims.timer oc-mem-claims.service oc-mem-ingest.timer oc-mem-ingest.service",
-        "start": "systemctl --user start oc-mem-claims.timer oc-mem-ingest.timer"
+        "stop": "sudo -n systemctl stop oc-mem-claims.timer oc-mem-claims.service oc-mem-ingest.timer oc-mem-ingest.service",
+        "start": "sudo -n systemctl start oc-mem-claims.timer oc-mem-ingest.timer"
       }
     }
   },

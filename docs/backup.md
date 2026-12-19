@@ -109,7 +109,7 @@ All headless-browser work uses `scripts/headless_chrome.sh`, with a private prof
 
 For an in-place database restore, `restore GROUP --from SNAPSHOT --in-place` reports the owners that must be stopped; it does not stop them itself. The restore takes the store's exclusive maintenance lock while every ordinary opener takes its shared lock. A missing store is not recreated by a reader.
 
-**Restore hint drift found on 2026-12-19:** the catalog's Group N stop/start hints still name removed `oc.sh engine stop` / `start` verbs, and Groups E and P still name user-manager units although their live registry rows use the system manager. These hints are not safe copy-and-run instructions. Confirm the current owners and manager from `config/field_ownership.toml` and each command's `--help` before an operator-led restore. The daily pass reported the catalog defects without changing configuration or running a restore.
+In-place restore does not stop or start units. It refuses while an owner is running and prints that group's restore.stop hint; the result's start_again is restore.start. restore.units names the units that own that database. Each name's manager, system or user, is that unit's row in config/field_ownership.toml [[units]], read through oc_tripwire.load_unit_registry. An undeclared or unreadable registry is not known, not a guess. This guide does not copy the commands.
 
 For Group N, the restore opens the **staged** store through `Store`, commits `messages.mark_restored` so every restored waiting/passing message is already `not known` with its notice, checkpoints, closes and checks it, then publishes under the exclusive lock. The old main file and sidecars stay aside as the pre-restore copy. No later store opener performs that restore operation.
 
