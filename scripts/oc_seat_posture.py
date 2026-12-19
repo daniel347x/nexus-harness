@@ -11,7 +11,8 @@ Reads only declared inputs from the admitted build and the one engine store thro
   (zero `.md` frontmatter fallbacks);
 - static RB-3 engine routing via `oc_backend.backend_for(..., announce=False)` for `neon_allowed`.
 
-No bands, no posture switch, no environment overrides, no cash routes, no swallowed failures.
+No bands, no posture switch, no environment overrides, no swallowed failures.
+Declared OpenRouter routes retain their pool identity for downstream launch admission.
 """
 from __future__ import annotations
 

@@ -12,6 +12,15 @@ import prompt_composer
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_seat_chooser_module_notes_keep_declared_openrouter_routes():
+    source = (ROOT / "scripts/oc_seat_posture.py").read_text(encoding="utf-8")
+    text = ast.get_docstring(ast.parse(source))
+    assert "no cash routes" not in text
+    assert "Declared OpenRouter routes retain their pool identity" in text
+    assert "downstream launch admission" in text
+    assert "No bands, no posture switch, no environment overrides" in text
+
+
 @pytest.mark.parametrize("expected", [
     "provider cache reuse is a separate observed outcome",
     "The canonical stable seat-script path",
