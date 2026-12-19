@@ -139,6 +139,15 @@ def test_base_fork_effort_reference_keeps_native_routes_distinct():
         assert current in level
 
 
+def test_reference_layout_names_catalog_registration_not_agent_files():
+    text = _section("What lives here")
+    row = next(line for line in text.splitlines() if line.startswith("| `agents/` |"))
+    assert "agents/agent/*.md" not in row
+    for current in ("config/agents.toml", "agent_catalog", "rendered",
+                    "agents/prompts/**", "agents/memory/*.md"):
+        assert current in row
+
+
 def test_manager_fork_reference_names_conditional_boundary_and_title():
     text = _section("Manager forks")
     assert "OpenCode self-forks require" in text
