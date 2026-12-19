@@ -22,23 +22,24 @@ function manager(letter, number = 410, generation = 1) {
   const digit = String((number % 8) + 1);
   const uuid = digit.repeat(8) + '-' + digit.repeat(4) + '-4' + digit.repeat(3) +
     '-8' + digit.repeat(3) + '-' + digit.repeat(12);
-  return {schemaVersion:1, backend:'claude', source:'host', role:'Manager', scope:'main',
-    uuid, executionId:'cc-' + uuid, generation, targetRef:letter.repeat(32),
-    sessionRef:(letter.toLowerCase() + 's').repeat(16), storeRef:'S'.repeat(32),
-    scopeRef:'M'.repeat(32), leafRef:null, fileEpoch:null, leafUuid:null, contextIdentity:null,
-    title:'Manager-Session-' + number, sessionLabel:'Manager-Session-' + number,
-    state:'ready', lifecycle:'live', cwd:'/fixture/manager-sessions',
-    capabilities:{history:true, nativeInput:true, controls:true, reconnect:true},
-    scopes:[{label:'main', scopeRef:'M'.repeat(32)}]};
+  const id = 'cc-' + uuid;
+  return {id, runtime:'claude', backend:'claude', source:'room', role:'manager', is_manager:true,
+    native_id:uuid, executionId:id, generation, targetRef:id,
+    title:'Manager-Session-' + number, display_name:'Manager-Session-' + number,
+    seat:null, holds_seat:false, is_primary:false, state:'open', process:'alive', shows:'alive',
+    turn:'idle', turn_live:false, close_requested_at:null};
 }
 function authority(t) {
-  const clean = {...t, leafRef:null, fileEpoch:null, leafUuid:null, contextIdentity:null, status:'authority'};
-  return {schemaVersion:1, backend:'claude', status:'authority', source:'host',
-    targetRef:t.targetRef, sessionRef:t.sessionRef, scopeRef:t.scopeRef, role:t.role,
-    executionId:t.executionId, generation:t.generation, targetInfo:clean};
+  // Recorded Room facts only. The real roomTargetFromSession owns capabilities.
+  return {ok:true, source:'room', copy:'live', session:{
+    id:t.id, runtime:t.runtime, native_id:t.native_id, role:t.role, is_manager:t.is_manager,
+    title:t.title, display_name:t.display_name, generation:t.generation,
+    seat:t.seat, holds_seat:t.holds_seat, is_primary:t.is_primary,
+    state:t.state, process:t.process, shows:t.shows, turn:t.turn, turn_live:t.turn_live,
+    close_requested_at:t.close_requested_at}};
 }
 const intentOf = t => t.backend === 'opencode' ?
-  {backend:'opencode', sessionId:t.sessionId || t.id} : {backend:'claude', targetRef:t.targetRef};
+  {backend:'opencode', sessionId:t.sessionId || t.id} : {backend:'claude', targetRef:t.id || t.executionId};
 const response = (body, status = 200) => new Response(JSON.stringify(body), {status});
 
 function editor(t, {storage, records = [], older = false} = {}) {
@@ -47,7 +48,7 @@ function editor(t, {storage, records = [], older = false} = {}) {
   const origin = 'http://127.0.0.1:9987';
   let sequence = 0, action = 0;
   const register = record => {
-    recordsByRef.set(record.targetRef || record.sessionId || record.id, record);
+    recordsByRef.set(record.id || record.sessionId || record.executionId, record);
     return record;
   };
   records.forEach(register);
@@ -70,14 +71,19 @@ function editor(t, {storage, records = [], older = false} = {}) {
   const byRequest = request => {
     const q = request.query;
     return recordsByRef.get(q.targetRef) || [...recordsByRef.values()].find(record =>
-      record.sessionRef === q.sessionRef || record.executionId === q.executionId ||
-      (record.sessionId || record.id) === q.id);
+      (q.sessionRef && record.sessionRef === q.sessionRef) ||
+      (q.executionId && record.executionId === q.executionId) ||
+      (q.id && (record.sessionId || record.id) === q.id));
   };
   async function transport(request) {
     const record = byRequest(request);
-    if (request.path === '/api/claude/target') {
-      if (!record) throw Error('FixtureProtocolError: no authority for ' + request.url);
-      return response(authority(record));
+    if (request.path.startsWith('/api/v2/sessions/')) {
+      const sid = decodeURIComponent(request.path.slice('/api/v2/sessions/'.length));
+      const session = recordsByRef.get(sid);
+      if (!session || session.id !== sid || request.method !== 'GET' ||
+          request.url !== '/api/v2/sessions/' + encodeURIComponent(sid))
+        throw Error('FixtureProtocolError: no Room authority for ' + request.url);
+      return response(authority(session));
     }
     if (request.path === '/api/claude/sessions')
       return response({schemaVersion:1, backend:'claude', sessions:[...recordsByRef.values()]
@@ -166,10 +172,13 @@ async function frame(t) {
   const ready = (descriptor, letter, number) => Object.assign(descriptor, {
     schemaVersion:1, backend:'claude', source:'host', role:'Manager', displayRole:'manager',
     roleFacts:{role:'Manager', provenance:'host', isManager:true, isMain:true},
-    executionId:'cc-' + descriptor.uuid, generation:1, targetRef:letter.repeat(32),
+    id:'cc-' + descriptor.uuid, runtime:'claude', native_id:descriptor.uuid, is_manager:true,
+    executionId:'cc-' + descriptor.uuid, generation:1, targetRef:'cc-' + descriptor.uuid,
     storeRef:'S'.repeat(32), scopeRef:descriptor.scopes[0].scopeRef,
     title:'Manager-Session-' + number, sessionLabel:'Manager-Session-' + number,
-    state:'ready', lifecycle:'live', cwd:'/fixture/manager-sessions',
+    display_name:'Manager-Session-' + number, seat:null, holds_seat:false, is_primary:false,
+    state:'open', process:'alive', shows:'alive', close_requested_at:null, turn:'idle', turn_live:false,
+    lifecycle:'live', cwd:'/fixture/manager-sessions',
     capabilities:{history:true, nativeInput:true, controls:true, reconnect:true},
     leafRef:null, leafUuid:null, fileEpoch:null, contextIdentity:null, scope:'main'});
   f.A = ready(f.sample.descriptor, 'A', 410);

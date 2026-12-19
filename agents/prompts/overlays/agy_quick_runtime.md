@@ -31,6 +31,8 @@ call `run_command` with `WaitMsBeforeAsync: 500` and `IsDaemon: false` (never `I
 if needed). A prompt response is not proof that tasks or wakes have finished. There is no host turn
 deadline or silence-triggered action.
 
+For a long background test command expected to finish, also set run_command NotificationTimeoutSeconds to a task-appropriate positive duration. It requests a native notification if the command is still running after WaitMsBeforeAsync and that duration; it is not a cancellation bound or proof of a stall. Give a runner that can otherwise wait forever its own appropriate test timeout, such as Node's --test-timeout, and keep deliberately long work long; use completion or the native notification instead of a polling loop or a separate status timer.
+
 The context_status tool is mcp_context_context_status, called with no arguments; on a lazy MCP
 surface use call_mcp_tool, ServerName context, ToolName context_status, Arguments {}. Its private
 adapter binds this execution, native conversation and frontend generation. It reports input plus
