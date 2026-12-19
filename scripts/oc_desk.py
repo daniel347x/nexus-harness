@@ -60,11 +60,36 @@ def emit(value: Any, args: Any) -> None:
         print(value)
 
 
-def _emit_refusal(code: str, message: str, args: Any) -> int:
+def _emit_refusal(
+    code: str,
+    message: str,
+    args: Any,
+    *,
+    details: Mapping[str, Any] | None = None,
+) -> int:
     if getattr(args, "json", False):
-        print(json.dumps({"ok": False, "error": {"code": code, "message": message}}, ensure_ascii=False))
+        err_obj: dict[str, Any] = {"code": code, "message": message}
+        if details:
+            err_obj["details"] = dict(details)
+        print(json.dumps({"ok": False, "error": err_obj}, ensure_ascii=False))
     else:
         print(f"REFUSED: {code}: {message}", file=sys.stderr)
+        if code == "ask_sender_closed" and details:
+            parts: list[str] = []
+            if details.get("sender"):
+                parts.append(f"sender={details['sender']}")
+            if details.get("sender_program"):
+                parts.append(f"program={details['sender_program']}")
+            if details.get("sender_seat"):
+                parts.append(f"seat={details['sender_seat']}")
+            if parts:
+                print(f"  context: {' · '.join(parts)}", file=sys.stderr)
+            print(
+                "  choices: --deliver to-program (live program seat) | "
+                "--deliver to-manager (role:primary) | "
+                "--deliver recorded (resolved/moot, omit --answer-found)",
+                file=sys.stderr,
+            )
     return 1
 
 
@@ -984,7 +1009,7 @@ def _run_foreground_l5_ingest(
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Commits one Desk v4 ruling atomically via Desk.commit_ruling with explicit --deliver (answer|to-program|to-manager|recorded), --root (or draft root_message_id), --answer-found, and --revises (failing closed with desk_modes_unreadable when default mode is absent), then runs foreground oc.sh mem ingest --levels 5 --no-embed exiting non-zero naming ingest_failed and ruling_id on ingest failure while the committed ruling stands.,
+#   comment=Commits one Desk v4 ruling atomically via Desk.commit_ruling with explicit --deliver (answer|to-program|to-manager|recorded), --root (or draft root_message_id), --answer-found, and --revises (failing closed with desk_modes_unreadable when default mode is absent; surfacing ask_sender_closed details plainly, sender_closed on closed-sender recorded exits, and read-only recipient_disposition on to-program), then runs foreground oc.sh mem ingest --levels 5 --no-embed exiting non-zero naming ingest_failed and ruling_id on ingest failure while the committed ruling stands.,
 # ]
 def cmd_rule(
     args: Any,
@@ -1131,13 +1156,18 @@ def cmd_rule(
     except records.DeskModesUnreadable as err:
         return _emit_refusal("desk_modes_unreadable", str(err), args)
     except (StateRefused, DeskError) as err:
-        return _emit_refusal(getattr(err, "code", "desk_error"), getattr(err, "message", str(err)), args)
+        return _emit_refusal(
+            getattr(err, "code", "desk_error"),
+            getattr(err, "message", str(err)),
+            args,
+            details=getattr(err, "details", None) or None,
+        )
 
     l5_result: Any = None
     if created_new:
         ok, l5_result = _run_foreground_l5_ingest(cfg, ingest=ingest)
         if not ok:
-            payload = {
+            payload: dict[str, Any] = {
                 "ok": False,
                 "error": {
                     "code": "ingest_failed",
@@ -1149,6 +1179,10 @@ def cmd_rule(
                 "committed": True,
                 "message_id": sent_msg["id"] if sent_msg is not None else None,
             }
+            if ruling_dict.get("sender_closed"):
+                payload["sender_closed"] = True
+            if ruling_dict.get("recipient_disposition") is not None:
+                payload["recipient_disposition"] = ruling_dict["recipient_disposition"]
             if getattr(args, "json", False):
                 emit(payload, args)
             else:
@@ -1158,19 +1192,21 @@ def cmd_rule(
                 )
             return 1
 
-    emit(
-        {
-            "ruling": ruling_dict["id"],
-            "root_message_id": root_id,
-            "outcome": ruling_dict["outcome"],
-            "deliver": ruling_dict["deliver"],
-            "bar_met": ruling_dict.get("bar_met"),
-            "message_id": sent_msg["id"] if sent_msg is not None else None,
-            "created": created_new,
-            "level5_ingest": l5_result,
-        },
-        args,
-    )
+    out_payload: dict[str, Any] = {
+        "ruling": ruling_dict["id"],
+        "root_message_id": root_id,
+        "outcome": ruling_dict["outcome"],
+        "deliver": ruling_dict["deliver"],
+        "bar_met": ruling_dict.get("bar_met"),
+        "message_id": sent_msg["id"] if sent_msg is not None else None,
+        "created": created_new,
+        "level5_ingest": l5_result,
+    }
+    if ruling_dict.get("sender_closed"):
+        out_payload["sender_closed"] = True
+    if ruling_dict.get("recipient_disposition") is not None:
+        out_payload["recipient_disposition"] = ruling_dict["recipient_disposition"]
+    emit(out_payload, args)
     return 0
 
 
@@ -2634,8 +2670,17 @@ def build_parser() -> argparse.ArgumentParser:
     rule.add_argument("--run", required=True)
     rule.add_argument("--root", default=None, help="root message id M-<id> (or root_message_id in draft YAML)")
     rule.add_argument("--file", required=True)
-    rule.add_argument("--deliver", choices=sorted(VALID_DELIVERS), required=True)
-    rule.add_argument("--answer-found", default=None, help="active answer M-<id> for --deliver recorded on an ask")
+    rule.add_argument(
+        "--deliver",
+        choices=sorted(VALID_DELIVERS),
+        required=True,
+        help="explicit delivery route (answer refuses ask_sender_closed; recorded admits closed-sender ask with no active answer; to-program reports recipient_disposition)",
+    )
+    rule.add_argument(
+        "--answer-found",
+        default=None,
+        help="active answer M-<id> for --deliver recorded on an ask (omit when no active answer exists and the ask sender is closed)",
+    )
     rule.add_argument("--revises", default=None, help="prior DR-YYYYMMDD-NNN ruling id on the same root")
     rule.add_argument("--dry-run", action="store_true")
 

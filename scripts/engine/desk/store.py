@@ -276,32 +276,19 @@ def _room_over(store: Store) -> Any:
     return Room.over(store)
 
 
-def _active_answer_in_tx(room: Any, root_id: int, *, tx: Any) -> dict[str, Any] | None:
-    """Resolve active answer for root_id via Room.active_answer_for + Room.messages(supersedes=...) (CQ-2)."""
-    ans = room.active_answer_for(root_id, tx=tx)
-    if not ans["ok"]:
-        if ans.get("code") == "not_found":
-            return None
-        raise StateRefused(str(ans["code"]), str(ans["message"]))
-    cur = ans.get("data")
-    if cur is None:
+def _room_data_or_none(res: Mapping[str, Any]) -> dict[str, Any] | None:
+    if res.get("ok"):
+        return res.get("data")
+    if res.get("code") == "not_found":
         return None
-    visited: set[int] = {int(cur["id"])}
-    while True:
-        sup = _room_ok(room.messages(supersedes=int(cur["id"]), tx=tx))
-        items = sup.get("items") or []
-        if not items:
-            break
-        fresh = [item for item in items if int(item["id"]) not in visited]
-        if not fresh:
-            break
-        non_returned = [item for item in fresh if item.get("state") != "returned"]
-        nxt = non_returned[-1] if non_returned else fresh[-1]
-        visited.add(int(nxt["id"]))
-        cur = nxt
-    if cur.get("state") == "returned":
+    raise StateRefused(str(res.get("code") or "room_error"), str(res.get("message") or "Room read failed"))
+
+
+def _sender_session_in_tx(room: Any, sender: Any, *, tx: Any) -> dict[str, Any] | None:
+    """Read an ask sender's session row strictly via Room.session(tx=tx, live=False); None if absent or non-session."""
+    if not isinstance(sender, str) or not sender.strip():
         return None
-    return cur
+    return _room_data_or_none(room.session(sender, tx=tx, live=False))
 
 
 def _root_row_via_room(room: Any, mid: int, *, reader: Any) -> dict[str, Any]:
@@ -1191,7 +1178,7 @@ class Desk:
     #   id=engine-desk@Desk.commit_ruling,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Commits one Desk v4 ruling and its declared delivery atomically in one ('desk','state') transaction: attests caller==desk_session, performs exact-match idempotent retry first, executes answer (X18 + CQ-2 steer revision)/recorded/to-manager/to-program (atomic desk_relays custody transfer on asks, refusing target_program_sealed), writes ruling + child rows + desk_seq_log witness, and marks desk_run_items.exit='ruled'.,
+    #   comment=Commits one Desk v4 ruling and its declared delivery atomically in one ('desk','state') transaction: attests caller==desk_session, performs exact-match idempotent retry first, resolves active answers solely via Room.active_answer_for(tx=tx), refuses deliver='answer' with ask_sender_closed on closed ask senders before allocating a ruling, admits closed-sender deliver='recorded' with NULL answer/found IDs when no active answer exists, attaches read-only Room.recipient_disposition(live=False, tx=tx) on deliver='to-program', executes X18/CQ-2/desk_relays custody transfer, writes ruling + child rows + desk_seq_log witness, and marks desk_run_items.exit='ruled'.,
     # ]
     def commit_ruling(
         self,
@@ -1333,6 +1320,21 @@ class Desk:
                         f"retry payload for ({run_id}, M-{root_id}) differs from committed ruling {ex_rid}",
                     )
                 hydrated = self._hydrate(tx, [existing])[0]
+                if existing["deliver"] == "recorded" and existing["found_answer_id"] is None:
+                    retry_root = _room_ok(room.message(root_id, tx=tx))["data"]
+                    if retry_root["kind"] == "ask":
+                        retry_sender = _sender_session_in_tx(room, retry_root.get("sender"), tx=tx)
+                        if retry_sender is not None and retry_sender.get("close_requested_at") is not None:
+                            hydrated["sender_closed"] = True
+                elif existing["deliver"] == "to-program" and existing["program_ap"] and ex_msg is not None:
+                    hydrated["recipient_disposition"] = _room_ok(
+                        room.recipient_disposition(
+                            f"program:{existing['program_ap']}",
+                            delivery=ex_msg["delivery"],
+                            live=False,
+                            tx=tx,
+                        )
+                    )["data"]
                 return hydrated, ex_msg, False
 
             if run_row["state"] != "open":
@@ -1368,13 +1370,30 @@ class Desk:
 
             # Validate deliver preconditions BEFORE allocating ruling_id / ruling_seq.
             is_cq2_answer_revision = False
+            recorded_sender_closed = False
             if deliver == "answer":
                 if root["kind"] != "ask":
                     raise StateRefused(
                         "not_an_ask",
                         f"deliver='answer' requires an ask root; M-{root_id} has kind {root['kind']!r}",
                     )
-                active_ans = _active_answer_in_tx(room, root_id, tx=tx)
+                sender_data = _sender_session_in_tx(room, root.get("sender"), tx=tx)
+                if sender_data is not None and sender_data.get("close_requested_at") is not None:
+                    raise StateRefused(
+                        "ask_sender_closed",
+                        f"ask M-{root_id} sender {root['sender']} already has close requested; "
+                        "cannot deliver kind='answer' without bouncing session_closed. "
+                        "Use --deliver to-program or --deliver to-manager if a live seat still needs the ruling, "
+                        "or --deliver recorded if resolved/moot.",
+                        details={
+                            "root_message_id": root_id,
+                            "sender": root["sender"],
+                            "sender_close_requested_at": sender_data["close_requested_at"],
+                            "sender_program": sender_data.get("program"),
+                            "sender_seat": sender_data.get("seat"),
+                        },
+                    )
+                active_ans = _room_data_or_none(room.active_answer_for(root_id, tx=tx))
                 if eff_revises is None:
                     if active_ans is not None:
                         raise StateRefused(
@@ -1399,24 +1418,38 @@ class Desk:
                         is_cq2_answer_revision = True
             elif deliver == "recorded":
                 if root["kind"] == "ask":
-                    active_ans = _active_answer_in_tx(room, root_id, tx=tx)
-                    if active_ans is None:
-                        raise StateRefused(
-                            "answer_not_found",
-                            f"deliver='recorded' on ask M-{root_id} requires an active answer in Room",
+                    active_ans = _room_data_or_none(room.active_answer_for(root_id, tx=tx))
+                    if active_ans is not None:
+                        if found_ans_id is None:
+                            raise StateRefused(
+                                "answer_found_required",
+                                f"deliver='recorded' on ask M-{root_id} requires answer_found=M-{active_ans['id']}",
+                                details={"active_answer_id": int(active_ans["id"])},
+                            )
+                        if found_ans_id != int(active_ans["id"]):
+                            raise StateRefused(
+                                "answer_mismatch",
+                                f"answer_found M-{found_ans_id} does not match active answer M-{active_ans['id']}",
+                                details={"active_answer_id": int(active_ans["id"])},
+                            )
+                    else:
+                        sender_data = _sender_session_in_tx(room, root.get("sender"), tx=tx)
+                        sender_closed = (
+                            sender_data is not None and sender_data.get("close_requested_at") is not None
                         )
-                    if found_ans_id is None:
-                        raise StateRefused(
-                            "answer_found_required",
-                            f"deliver='recorded' on ask M-{root_id} requires answer_found=M-{active_ans['id']}",
-                            details={"active_answer_id": int(active_ans["id"])},
-                        )
-                    if found_ans_id != int(active_ans["id"]):
-                        raise StateRefused(
-                            "answer_mismatch",
-                            f"answer_found M-{found_ans_id} does not match active answer M-{active_ans['id']}",
-                            details={"active_answer_id": int(active_ans["id"])},
-                        )
+                        if sender_closed and found_ans_id is None:
+                            recorded_sender_closed = True
+                        elif sender_closed:
+                            raise StateRefused(
+                                "answer_not_found",
+                                f"deliver='recorded' on ask M-{root_id} found no active answer in Room; "
+                                "omit --answer-found to record a closed-sender ask without an answer",
+                            )
+                        else:
+                            raise StateRefused(
+                                "answer_not_found",
+                                f"deliver='recorded' on ask M-{root_id} requires an active answer in Room",
+                            )
             elif deliver == "to-program":
                 prog_ap = norm["program_ap"]
                 if not prog_ap or _AP_RE.fullmatch(prog_ap) is None:
@@ -1447,6 +1480,7 @@ class Desk:
             answer_message_id: int | None = None
             ruling_message_id: int | None = None
             stored_found_answer_id: int | None = found_ans_id if (deliver == "recorded" and root["kind"] == "ask") else None
+            to_program_disposition: dict[str, Any] | None = None
 
             if deliver == "answer":
                 if is_cq2_answer_revision:
@@ -1549,6 +1583,14 @@ class Desk:
                         relayed_at=ts,
                         run_id=run_id,
                     )
+                to_program_disposition = _room_ok(
+                    room.recipient_disposition(
+                        target_seat,
+                        delivery=sent_msg["delivery"],
+                        live=False,
+                        tx=tx,
+                    )
+                )["data"]
 
             provisional_seq = (
                 int(tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0]) + 1
@@ -1617,7 +1659,12 @@ class Desk:
             )
             _advance_ruling_tx(tx, rid, at_ms)
             inserted = tx.execute(BY_ID_SQL, (rid,)).fetchall()
-            return self._hydrate(tx, inserted)[0], sent_msg, True
+            hydrated = self._hydrate(tx, inserted)[0]
+            if recorded_sender_closed:
+                hydrated["sender_closed"] = True
+            if to_program_disposition is not None:
+                hydrated["recipient_disposition"] = to_program_disposition
+            return hydrated, sent_msg, True
 
     # ------------------------------------------------------------------ Run finish & close
 
@@ -2324,7 +2371,7 @@ class Desk:
                 raise StateRefused(str(existing_res["code"]), str(existing_res["message"]))
 
             for root_id, _src_id in resolved:
-                active_ans = _active_answer_in_tx(room, root_id, tx=tx)
+                active_ans = _room_data_or_none(room.active_answer_for(root_id, tx=tx))
                 if active_ans is not None:
                     raise StateRefused(
                         "already_answered",
