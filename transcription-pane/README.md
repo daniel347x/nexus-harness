@@ -5296,12 +5296,14 @@ OpenAI connections using their actual native labels, not assumed Personal/Work i
 name to **view only**. When the status includes an email for that row, its button, viewed heading
 and Switch show it beside the label. A native label that is already the email is shown once;
 a generic label with no email stays usable. Quota windows, model availability, reset times, age/provenance and banked
-resets belong to that viewed login. The green ring and **GPT · active** come from OpenCode's current
+resets must belong to that viewed login; the current quota response/display integration gap is described below.
+The green ring and **GPT · active** come from OpenCode's current
 public integration list. Viewing another account gives its button an **orange outline** and a large
 orange **NOT the active account** heading above its quota. When the active login changes (from the app,
 CLI or Manager), the view follows it on the next status read; ordinary polls preserve a deliberate
-comparison. A reload starts at the active login. Unknown or stale quota is labelled, a passed
-reset becomes **?**, and an unmapped native login never borrows the default Codex login's quota.
+comparison. A reload starts at the active login. When supplied in the expected browser envelope,
+unknown or stale quota is labelled and a passed reset becomes **?**. These renderers do not establish
+that the current route supplies the envelope. A missing quota binding has no default-home fallback.
 **Refresh quota / active** is a deliberate read; it never selects. A missing or broken optional quota
 mapping does **not** disable a valid saved-native Switch.
 
@@ -5380,8 +5382,8 @@ CODEX_HOME="$HOME/.codex-account-b" codex login
 ```
 
 Do not infer identity from the existence of `~/.codex/auth.json`; reuse that home only after identifying
-its login. Never copy OpenCode credentials. Do not race a native Codex login/logout against a reader
-renewing that same home's credentials. Create the secret-free mapping
+its login. Never copy OpenCode credentials. The quota reader makes no token rotation or credential write;
+native sign-in is a separate operator act. Create the secret-free mapping
 `~/.config/opencode-companion/chatgpt-accounts.json`, replacing these example labels/paths/IDs:
 
 ```json
@@ -5393,10 +5395,10 @@ renewing that same home's credentials. Create the secret-free mapping
 
 The binding is operator-supplied, **not an independent cross-client provider-identity check**. Check
 the intended browser approvals once. `bash scripts/oc.sh usage --provider chatgpt --list-accounts --json`
-lists quota enrollments **and** the separate public native inventory; `--account quota-a --json` or
-`--account quota-b --json` reads only that quota binding, without selection. With no mapping, the
-default `/api/usage` retains legacy Codex quota explicitly **UNVERIFIED against OpenCode**; it is not
-shown as a selected native account's quota. Native controls work before any of this optional setup.
+lists quota enrollments **and** the separate public native inventory.
+`bash scripts/oc.sh usage --provider chatgpt --account quota-a --json` reads that explicit quota binding
+without selection. An unlabelled ChatGPT read requires a known active credential with a configured binding;
+missing registry or binding facts are named, with no default-home fallback. Native selection is separate.
 
 #### Reusable GPT route/controller contract
 
@@ -5408,7 +5410,7 @@ fixed IDs, never provider/URL/argv/path overrides:
 
 - `GET /api/chatgpt/accounts` (no query): `{schemaVersion:1, backend:"chatgpt-accounts", available,
   accounts:[{id,label,method,active,quota:{state,label,authPresent}}], active:{known,credential_id,
-  credential_label,detail}, mapping,error,operation}`. `quota.state` is mapped/missing/invalid/unmapped;
+  credential_label,detail}, mapping,error,login_evidence,login_evidence_error}`. `quota.state` is mapped/missing/invalid/unmapped;
   mapping failure never removes a saved-native row. Only `active.known` plus its actual ID determines
   active badges; array order is native order, not alphabetic. The additive `login_evidence` block
   is the current [Room evidence read](../docs/usage-db.md#billing-and-login-evidence), or null with
@@ -5422,13 +5424,15 @@ fixed IDs, never provider/URL/argv/path overrides:
 - `GET /api/chatgpt/account-switch[?operationId=…]` is the same current status as the accounts GET.
   The optional `operationId` is accepted but does not select a historical receipt.
   There is no private journal, receipt lookup or pending recovery.
-- `GET /api/chatgpt/usage?credentialId=ID[&refresh=1]`: `{schemaVersion:1,backend:"chatgpt-usage",
-  credentialId,quotaState,now,observedAt,ageSeconds,refreshing,retryAt,error,chatgpt}`. The existing
-  `ChatGptUsage`/`UsageReadings` owners share default-active and named caches by full native/mapping/home
-  binding, check remaps before/after asynchronous reads and recheck active selection before default
-  publication. Provider age is retained; private paths, account/cache hashes and token metadata are not
-  browser fields. Named GPT reads never touch Claude or another GPT account. Existing Claude
-  `/api/usage?account=‹label›` meanings and independent caches/backoff are unchanged.
+- `GET /api/chatgpt/usage?credentialId=ID[&refresh=1]`: the route requires one enrolled credential
+  and calls `oc_usage.chatgpt_account_usage` for that label. It returns the raw reading, including its
+  account stamp, not a `schemaVersion:1, backend:"chatgpt-usage"` wrapper. `refresh=1` is accepted but
+  not forwarded. The enrolled reader loads the explicit Codex home and makes one direct provider read,
+  with no server cache, backoff, token rotation or credential write. Missing or ambiguous enrollment
+  is named. The browser still requires `credentialId`, `now`, `ageSeconds` and nested `chatgpt`
+  in its versioned envelope, so this remains an integration gap, not working quota parity. The
+  banked-reset, historical and independent failure displays remain requirements. Browser-retained
+  readings, supplied retry times and offline fixtures do not establish a server producer or scheduler.
 
 `static/chatgpt-accounts.js` auto-mounts `[data-chatgpt-accounts]`; `window.OCChatGPTAccounts.mount/get(root)`
 returns `refresh(forceQuota=false)`, `viewAccount(id)`, `readQuota(id,force=false)`, `switchAccount()`,

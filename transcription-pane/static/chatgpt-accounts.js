@@ -28,7 +28,7 @@
       failure.status = response.status;
       throw failure;
     }
-    if (data?.schemaVersion !== 1) throw new Error('Unexpected GPT account reply');
+    if (data?.schemaVersion !== 1) throw new Error('Unexpected GPT account reply: this view requires schemaVersion 1; no response conversion is implemented.');
     return data;
   }
 
@@ -36,7 +36,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone account selection with one synchronous Switch POST and native active badges. The evidence painter expects a different shape from the current Room proxy-exchange producer; dated completed and failed account displays remain required, not implemented here. Quota is separate and neither reading gates Switch. Status refreshes every 60 s while visible; lost Switch replies are not replayed or polled.,
+  //   comment=Desktop and phone account selection with one synchronous Switch POST and native active badges. Evidence and quota painters expect different shapes from the current Room evidence and direct quota producers; dated completed/failed, banked and historical displays remain required, not implemented by these comments. Neither reading gates Switch. Status refreshes every 60 s while visible; lost Switch replies are not replayed or polled.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -147,6 +147,9 @@
         new Date(at * 1000).toLocaleString() + (at > now ? ' · in ' + duration(at - now) : ' · current quota unknown');
     }
     function paintQuota() {
+      // The route returns a direct oc_usage.chatgpt_account_usage reading, not this
+      // schemaVersion=1/backend=chatgpt-usage envelope. This is an integration gap,
+      // not a server cache or renewal. Banked, historical and independent failure displays remain required.
       paintEvidence();
       const data = state.quota, reading = data?.chatgpt;
       const now = data ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
@@ -177,7 +180,7 @@
         for (const note of reading?.notes || []) addNote(note);
       }
       if (reading?.account?.binding) addNote(reading.account.binding);
-      if (data?.error || state.quotaError) addNote('Last refresh: ' + (state.quotaError || data.error));
+      if (data?.error || state.quotaError) addNote('Last quota read: ' + (state.quotaError || data.error));
       const quotas = part('quotas');
       if (quotas) { quotas.setAttribute('data-stale', String(stale)); quotas.replaceChildren(...out); }
       const retry = epoch(data?.retryAt || reading?.retry_at), wait = Number.isFinite(retry) && retry > now;

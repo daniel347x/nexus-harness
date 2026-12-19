@@ -465,3 +465,17 @@ def test_gpt_guide_uses_one_switch_and_live_readback_not_a_probe_or_restoration(
                     "switched_not_verified", "no verification turn, retry or rollback",
                     "old stored prompts", "actual resident ancestry"):
         assert current in text
+
+
+def test_gpt_quota_guide_keeps_direct_read_and_browser_envelope_distinct():
+    text = _gpt_readme()
+    for obsolete in ("ChatGptUsage", "UsageReadings",
+                     "default `/api/usage` retains legacy Codex quota",
+                     "independent caches/backoff are unchanged"):
+        assert obsolete not in text
+    for current in ("oc_usage.chatgpt_account_usage", "raw reading",
+                    "schemaVersion", "integration gap", "not forwarded",
+                    "no token rotation or credential write",
+                    "banked-reset, historical and independent failure displays",
+                    "no default-home fallback"):
+        assert current in text
