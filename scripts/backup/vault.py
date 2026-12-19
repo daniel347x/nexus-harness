@@ -1764,7 +1764,7 @@ def _port_open(port: int) -> bool:
 #   id=backup@owner_running,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Fail-closed read-only checks proving whether a database owner is running before in-place restore: refuses on open /proc fds, scan.hidden_count > 0, OsProbeUnknown from scan_proc_fds/lock_held/_port_open, missing unit_states entries, active_state unknown/empty, or _unit_active returning None.,
+#   comment=Fail-closed read-only owner checks before in-place restore: each restore.units manager comes from oc_tripwire.load_unit_registry; undeclared or unreadable is not known; user_units is not read. Keeps system and user checks and refuses on open /proc fds, hidden_count > 0, OsProbeUnknown from fd/lock/port probes, missing unit_states entries, unknown/empty active_state, or _unit_active returning None.,
 # ]
 def owner_running(
     cat: Catalog,
@@ -1775,7 +1775,7 @@ def owner_running(
     proc_root: Path | None = None,
     proc_locks_path: Path | None = None,
 ) -> list[str]:
-    """Fail-closed checks proving whether a database's owner is running or cannot be verified."""
+    """Check database owners fail-closed, reading unit managers only through load_unit_registry."""
     asset = cat.groups[group]
     rules = asset.restore or {}
     reasons: list[str] = []
@@ -1800,33 +1800,46 @@ def owner_running(
                 reasons.append(f"something answers on 127.0.0.1:{port}")
         except os_probes.OsProbeUnknown as err:
             reasons.append(f"cannot tell whether 127.0.0.1:{port} is open: {err}")
-    for key, user in (("units", False), ("user_units", True)):
-        for unit in rules.get(key) or []:
-            if not user and systemd_port is not None:
-                try:
-                    states = systemd_port.unit_states([unit])
-                except (OSError, RuntimeError, subprocess.SubprocessError) as err:
-                    reasons.append(f"cannot tell whether {unit} runs (not known: {err})")
+    units = rules.get("units") or []
+    if units:
+        import oc_tripwire
+
+        try:
+            registry = oc_tripwire.load_unit_registry()
+        except Exception as err:
+            reasons.extend(f"cannot tell whether {unit} runs (unit registry not known: {err})" for unit in units)
+        else:
+            for unit in units:
+                row = next((r for r in registry if r.get("unit") == unit or r.get("timer") == unit), None)
+                if row is None:
+                    reasons.append(f"cannot tell whether {unit} runs (unit is not declared: not known)")
                     continue
-                port_err = getattr(systemd_port, "last_error", None)
-                if port_err:
-                    reasons.append(f"cannot tell whether {unit} runs (not known: {port_err})")
-                    continue
-                us = states.get(unit) if isinstance(states, dict) else None
-                if us is None:
-                    reasons.append(f"cannot tell whether {unit} runs (missing unit_states entry: not known)")
-                elif not us.active_state or us.active_state == "unknown":
-                    reasons.append(f"cannot tell whether {unit} runs (active_state={us.active_state!r}: not known)")
-                elif us.active_state in ("active", "activating", "reloading", "deactivating"):
-                    reasons.append(f"{unit} is active")
-            else:
-                active = _unit_active(unit, user)
-                if active is None:
-                    reasons.append(
-                        f"cannot tell whether {unit} runs (not known; systemctl{' --user' if user else ''} did not answer or returned unknown)"
-                    )
-                elif active:
-                    reasons.append(f"{unit} is active")
+                user = row["manager"] == "user"
+                if not user and systemd_port is not None:
+                    try:
+                        states = systemd_port.unit_states([unit])
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+                        reasons.append(f"cannot tell whether {unit} runs (not known: {err})")
+                        continue
+                    port_err = getattr(systemd_port, "last_error", None)
+                    if port_err:
+                        reasons.append(f"cannot tell whether {unit} runs (not known: {port_err})")
+                        continue
+                    us = states.get(unit) if isinstance(states, dict) else None
+                    if us is None:
+                        reasons.append(f"cannot tell whether {unit} runs (missing unit_states entry: not known)")
+                    elif not us.active_state or us.active_state == "unknown":
+                        reasons.append(f"cannot tell whether {unit} runs (active_state={us.active_state!r}: not known)")
+                    elif us.active_state in ("active", "activating", "reloading", "deactivating"):
+                        reasons.append(f"{unit} is active")
+                else:
+                    active = _unit_active(unit, user)
+                    if active is None:
+                        reasons.append(
+                            f"cannot tell whether {unit} runs (not known; systemctl{' --user' if user else ''} did not answer or returned unknown)"
+                        )
+                    elif active:
+                        reasons.append(f"{unit} is active")
     for lock in rules.get("locks") or []:
         try:
             if os_probes.lock_held(cat.home / lock, proc_locks_path=proc_locks_path):
