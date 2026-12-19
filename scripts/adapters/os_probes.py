@@ -270,11 +270,12 @@ def lock_held(path: Path, *, proc_locks_path: Path | None = None) -> bool:
 #   id=os-probes@list_processes,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Samples every numeric /proc entry for the daily census: skips only processes that exit mid-read (FileNotFoundError/ProcessLookupError) and raises OsProbeUnknown ("not known", subclass of RuntimeError) on unreadable proc_root, permission-denied PIDs, or malformed statm.,
+#   comment=Samples numeric /proc entries owned by os.geteuid() via os.lstat(entry).st_uid for the daily census: skips other-UID entries before reading exe and processes that exit mid-read (FileNotFoundError/ProcessLookupError), and raises OsProbeUnknown ("not known", subclass of RuntimeError) on unreadable proc_root, unreadable lstat, unreadable own-user entries, or malformed own-user statm.,
 # ]
 def list_processes(*, proc_root: Path | None = None) -> list[ProcessSample]:
-    """Sample every numeric `/proc/<pid>` entry; skip exited processes and raise OsProbeUnknown on unreadable OS state."""
+    """Sample numeric `/proc/<pid>` entries owned by `os.geteuid()`; skip other-UID and exited processes, raising OsProbeUnknown on unreadable own-user or root OS state."""
     page_size = os.sysconf("SC_PAGE_SIZE")
+    uid = os.geteuid()
     root = Path(PROC if proc_root is None else proc_root)
     try:
         entries = list(root.iterdir())
@@ -285,6 +286,8 @@ def list_processes(*, proc_root: Path | None = None) -> list[ProcessSample]:
         if not entry.name.isdigit():
             continue
         try:
+            if os.lstat(entry).st_uid != uid:
+                continue
             exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
             argv = tuple(part.decode("utf-8", "replace") for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
             statm_parts = (entry / "statm").read_text(encoding="utf-8").split()

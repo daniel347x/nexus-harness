@@ -224,6 +224,143 @@ def test_process_memory_matches_executable_path_not_a_similar_name(census, tmp_p
     assert result["value"] == 40 * os.sysconf("SC_PAGE_SIZE") and result["pids"] == [11]
 
 
+def _census_process_config():
+    full = json.loads((ROOT / "config" / "census.json").read_text(encoding="utf-8"))
+    proc_lines = [line for line in full["lines"] if line.get("kind") == "process"]
+    assert {line["id"] for line in proc_lines} == {
+        "memory:host", "memory:opencode", "memory:app", "memory:keeper", "memory:proxy", "pty",
+    }
+    return {"revision": full["revision"], "roots": [], "lines": proc_lines}
+
+
+def _stat_with_other_uid(st: os.stat_result) -> os.stat_result:
+    values = list(st)
+    values[4] = 0 if os.geteuid() != 0 else os.geteuid() + 1
+    return os.stat_result(values)
+
+
+def test_census_process_lines_survive_unrelated_root_permission_denied_and_measure_all_six(
+    census, tmp_path, monkeypatch
+):
+    config = _census_process_config()
+    proc = tmp_path / "proc"
+    other = proc / "1"
+    other.mkdir(parents=True)
+    (other / "exe").symlink_to("/sbin/init")
+    fixtures = [
+        ("memory:host", 101, "/usr/bin/python3", "python3",
+         ["/usr/bin/python3", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.py"], 100),
+        ("memory:opencode", 102, "/usr/local/bin/opencode", "opencode",
+         ["/usr/local/bin/opencode", "serve", "--port", "4096"], 200),
+        ("memory:app", 103, "/usr/bin/python3", "python3",
+         ["/usr/bin/python3", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/server.py"], 300),
+        ("memory:keeper", 104, "/usr/bin/python3", "python3",
+         ["/usr/bin/python3", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_engine.py", "run"], 400),
+        ("memory:proxy", 105, "/usr/bin/python3", "python3",
+         ["/usr/bin/python3", "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.py"], 500),
+        ("pty", 106, "/usr/local/bin/opencode-pty", "opencode-pty",
+         ["/usr/local/bin/opencode-pty", "daemon"], 600),
+    ]
+    for _line_id, pid, exe, comm, argv, pages in fixtures:
+        folder = proc / str(pid)
+        folder.mkdir(parents=True)
+        (folder / "exe").symlink_to(exe)
+        (folder / "cmdline").write_bytes(b"\0".join(arg.encode("utf-8") for arg in argv) + b"\0")
+        (folder / "statm").write_text(f"{pages * 2} {pages} 0 0 0 0 0\n", encoding="utf-8")
+        (folder / "comm").write_text(f"{comm}\n", encoding="utf-8")
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == other:
+            return _stat_with_other_uid(st)
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    other.chmod(0o000)
+    try:
+        if os.geteuid() != 0:
+            with pytest.raises(PermissionError):
+                os.readlink(other / "exe")
+        measured_data = census.measure(config, home=tmp_path, proc=proc, sources={}, now=NOW)
+        report = census.judge(config, measured_data, now=NOW)
+        assert measured_data["source_errors"] == {}
+        by_id = {entry["id"]: entry for entry in report["lines"]}
+        for line_id, pid, _exe, _comm, _argv, pages in fixtures:
+            entry = by_id[line_id]
+            assert entry["value"] == pages * page_size
+            assert entry["pids"] == [pid]
+            assert entry["judgment"] == "clear"
+            assert "missing" not in entry
+        assert report["items"] == []
+
+        over_pages = (2_147_483_648 // page_size) + 1
+        (proc / "101" / "statm").write_text(f"{over_pages * 2} {over_pages} 0 0 0 0 0\n", encoding="utf-8")
+        crossed_data = census.measure(config, home=tmp_path, proc=proc, sources={}, now=NOW)
+        crossed_report = census.judge(config, crossed_data, now=NOW)
+    finally:
+        other.chmod(0o700)
+    crossed_by_id = {entry["id"]: entry for entry in crossed_report["lines"]}
+    assert crossed_by_id["memory:host"]["judgment"] == "crossed"
+    assert reasons(crossed_report) == {"over_line"}
+    assert all(crossed_by_id[line_id]["judgment"] == "clear"
+               for line_id, *_ in fixtures if line_id != "memory:host")
+
+
+def test_census_completed_own_user_scan_with_no_match_remains_unknown_not_zero(
+    census, tmp_path, monkeypatch
+):
+    config = _census_process_config()
+    proc = tmp_path / "proc"
+    other = proc / "1"
+    other.mkdir(parents=True)
+    (other / "exe").symlink_to("/sbin/init")
+    unrelated = proc / "99"
+    unrelated.mkdir(parents=True)
+    (unrelated / "exe").symlink_to("/usr/bin/sleep")
+    (unrelated / "cmdline").write_bytes(b"/usr/bin/sleep\060\0")
+    (unrelated / "statm").write_text("10 5 0 0 0 0 0\n", encoding="utf-8")
+    (unrelated / "comm").write_text("sleep\n", encoding="utf-8")
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == other:
+            return _stat_with_other_uid(st)
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    other.chmod(0o000)
+    try:
+        measured_data = census.measure(config, home=tmp_path, proc=proc, sources={}, now=NOW)
+        report = census.judge(config, measured_data, now=NOW)
+        previous = {
+            "items": [{
+                "key": ["memory:host", config["revision"], "over_line"],
+                "reason": "over_line",
+                "raised_at": NOW - 3600,
+                "detail": {"owner": "[ap:2250HK]"},
+                "disposed": None,
+            }]
+        }
+        retained = census.judge(config, measured_data, previous=previous, now=NOW + 60)
+    finally:
+        other.chmod(0o700)
+    assert measured_data["source_errors"] == {}
+    assert len(report["lines"]) == 6
+    for entry in report["lines"]:
+        assert entry["value"] is None
+        assert entry["pids"] == []
+        assert entry["missing"] == "no process matched the executable path"
+        assert entry["judgment"] == "unknown"
+    assert len(retained["items"]) == 1
+    assert retained["items"][0]["key"] == ["memory:host", config["revision"], "over_line"]
+    assert retained["cleared"] == []
+
+
 def sample(at, *, available=60 * 1024, lag=0, stall=0, busy=0):
     return {"t": at, "at": "", "interval_s": 60, "mem": {"available_mb": available},
             "claude_host": {"loop_lag_max_ms": lag, "worst_step_ms": stall, "busy_pct": busy}}

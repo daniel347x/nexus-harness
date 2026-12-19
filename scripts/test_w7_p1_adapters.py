@@ -399,6 +399,162 @@ def test_inode_locks_and_process_rss_use_supplied_os_fixture(tmp_path):
     assert sample.rss == 7 * os.sysconf("SC_PAGE_SIZE")
 
 
+def _stat_with_uid(st: os.stat_result, uid: int) -> os.stat_result:
+    values = list(st)
+    values[4] = uid
+    return os.stat_result(values)
+
+
+def _write_proc_entry(
+    proc_root: Path,
+    pid: int,
+    *,
+    exe: str = "/usr/bin/python3",
+    cmdline: bytes = b"python3\0fixture.py\0",
+    statm: str = "100 7 0 0 0 0 0\n",
+    comm: str = "fixture worker\n",
+) -> Path:
+    entry = proc_root / str(pid)
+    entry.mkdir(parents=True)
+    (entry / "exe").symlink_to(exe)
+    (entry / "cmdline").write_bytes(cmdline)
+    (entry / "statm").write_text(statm, encoding="utf-8")
+    (entry / "comm").write_text(comm, encoding="utf-8")
+    return entry
+
+
+def test_list_processes_skips_other_uid_permission_denied_and_samples_own_user(tmp_path, monkeypatch):
+    probes = production("adapters.os_probes")
+    proc = tmp_path / "proc"
+    other = proc / "1"
+    other.mkdir(parents=True)
+    (other / "exe").symlink_to("/sbin/init")
+    _write_proc_entry(proc, 42)
+    other_uid = 0 if os.geteuid() != 0 else os.geteuid() + 1
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == other:
+            return _stat_with_uid(st, other_uid)
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    other.chmod(0o000)
+    try:
+        if os.geteuid() != 0:
+            with pytest.raises(PermissionError):
+                os.readlink(other / "exe")
+        [sample] = probes.list_processes(proc_root=proc)
+    finally:
+        other.chmod(0o700)
+    assert (sample.pid, sample.exe, sample.argv, sample.comm) == (
+        42, "/usr/bin/python3", ("python3", "fixture.py"), "fixture worker")
+    assert sample.rss == 7 * os.sysconf("SC_PAGE_SIZE")
+
+
+def test_list_processes_fails_closed_on_unreadable_own_user_entry(tmp_path):
+    probes = production("adapters.os_probes")
+    census = production("oc_census")
+    proc = tmp_path / "proc"
+    unreadable = proc / "2"
+    unreadable.mkdir(parents=True)
+    (unreadable / "exe").symlink_to("/usr/bin/python3")
+    _write_proc_entry(
+        proc,
+        42,
+        exe="/usr/bin/python3",
+        cmdline=(
+            b"/usr/bin/python3\0"
+            b"/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.py\0"
+        ),
+        statm="100 7 0 0 0 0 0\n",
+        comm="python3\n",
+    )
+    full_cfg = json.loads((SCRIPTS.parent / "config" / "census.json").read_text(encoding="utf-8"))
+    proc_lines = [line for line in full_cfg["lines"] if line.get("kind") == "process"]
+    assert len(proc_lines) == 6
+    cfg = {"revision": full_cfg["revision"], "roots": [], "lines": proc_lines}
+    unreadable.chmod(0o000)
+    try:
+        with pytest.raises(probes.OsProbeUnknown, match="not known"):
+            probes.list_processes(proc_root=proc)
+        measured = census.measure(cfg, home=tmp_path, proc=proc, sources={}, now=1_800_000_000.0)
+        judged = census.judge(cfg, measured, now=1_800_000_000.0)
+    finally:
+        unreadable.chmod(0o700)
+    assert measured["source_errors"] == {}
+    assert len(judged["lines"]) == 6
+    for line in judged["lines"]:
+        assert line["value"] is None
+        assert line["judgment"] == "unknown"
+        assert line.get("missing", "").startswith("OsProbeUnknown: not known")
+        assert line.get("missing") != "no process matched the executable path"
+        assert "pids" not in line
+
+
+def test_list_processes_fails_closed_on_malformed_own_user_statm(tmp_path, monkeypatch):
+    probes = production("adapters.os_probes")
+    for label, bad_statm in (("empty", ""), ("nonint", "100 nope 0 0 0 0 0\n")):
+        proc_bad = tmp_path / f"proc_{label}"
+        _write_proc_entry(proc_bad, 3, statm=bad_statm)
+        _write_proc_entry(proc_bad, 42)
+        with pytest.raises(probes.OsProbeUnknown, match="not known"):
+            probes.list_processes(proc_root=proc_bad)
+
+    proc_other = tmp_path / "proc_other"
+    other = _write_proc_entry(proc_other, 4, statm="not-a-number")
+    _write_proc_entry(proc_other, 42, statm="100 9 0 0 0 0 0\n", comm="ok\n")
+    other_uid = 0 if os.geteuid() != 0 else os.geteuid() + 1
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == other:
+            return _stat_with_uid(st, other_uid)
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    [sample] = probes.list_processes(proc_root=proc_other)
+    assert sample.pid == 42 and sample.rss == 9 * os.sysconf("SC_PAGE_SIZE")
+
+
+def test_list_processes_fails_closed_on_unreadable_entry_lstat_and_skips_exited(tmp_path, monkeypatch):
+    probes = production("adapters.os_probes")
+    proc_denied = tmp_path / "proc_denied"
+    denied = _write_proc_entry(proc_denied, 5)
+    _write_proc_entry(proc_denied, 42)
+    real_lstat = os.lstat
+
+    def deny_lstat(path, *args, **kwargs):
+        if Path(path) == denied:
+            raise PermissionError(13, "lstat denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny_lstat)
+    with pytest.raises(probes.OsProbeUnknown, match="not known"):
+        probes.list_processes(proc_root=proc_denied)
+
+    proc_exited = tmp_path / "proc_exited"
+    gone_enoent = _write_proc_entry(proc_exited, 6)
+    gone_esrch = _write_proc_entry(proc_exited, 7)
+    zombie = proc_exited / "8"
+    zombie.mkdir(parents=True)  # own-user directory with no exe symlink -> ENOENT on readlink(exe)
+    _write_proc_entry(proc_exited, 42, statm="100 11 0 0 0 0 0\n", comm="alive\n")
+
+    def race_lstat(path, *args, **kwargs):
+        target = Path(path)
+        if target == gone_enoent:
+            raise FileNotFoundError(2, "gone", str(path))
+        if target == gone_esrch:
+            raise ProcessLookupError(3, "exited", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", race_lstat)
+    [sample] = probes.list_processes(proc_root=proc_exited)
+    assert sample.pid == 42 and sample.rss == 11 * os.sysconf("SC_PAGE_SIZE") and sample.comm == "alive"
+
+
 def test_delete_guard_declarations_preserve_prior_config_and_drive_policy(tmp_path, monkeypatch):
     from claude_headless import delete_guard
     current = json.loads((SCRIPTS.parent / "config" / "delete-guard.json").read_text())
