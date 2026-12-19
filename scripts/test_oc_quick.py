@@ -191,6 +191,8 @@ def test_check_runtimes_takes_single_backend_for_answer(monkeypatch):
         "anthropic/claude-opus-5-5",
         "xhigh",
         conductor_backend="claude",
+        conductor_directory=str(oc_quick.oc_launch.CONDUCTOR_CWD),
+        worker_directory=str(oc_seat.QUICK_DIR),
         dry_run=True,
     )
     assert res_cc["conductor_backend"] == "claude"
@@ -203,6 +205,8 @@ def test_check_runtimes_takes_single_backend_for_answer(monkeypatch):
         "antigravity/gemini-4-neon",
         "xhigh",
         conductor_backend="antigravity",
+        conductor_directory=str(oc_quick.oc_launch.CONDUCTOR_CWD),
+        worker_directory=str(oc_seat.QUICK_DIR),
         dry_run=True,
     )
     assert res_ag["conductor_backend"] == "antigravity"
@@ -212,6 +216,8 @@ def test_check_runtimes_takes_single_backend_for_answer(monkeypatch):
             "antigravity/gemini-4-neon",
             "low",
             conductor_backend="antigravity",
+            conductor_directory=str(oc_quick.oc_launch.CONDUCTOR_CWD),
+            worker_directory=str(oc_seat.QUICK_DIR),
             dry_run=True,
         )
     assert exc_bad.value.code == "unsupported_variant"
@@ -222,6 +228,8 @@ def test_check_runtimes_takes_single_backend_for_answer(monkeypatch):
         "openai/gpt-6.1-sol",
         "high",
         conductor_backend="opencode",
+        conductor_directory=str(oc_quick.oc_launch.CONDUCTOR_CWD),
+        worker_directory=str(oc_seat.QUICK_DIR),
         worker_backend="opencode",
         dry_run=True,
     )

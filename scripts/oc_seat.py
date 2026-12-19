@@ -21,6 +21,7 @@ import re
 import selectors
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -474,14 +475,14 @@ def _check_neon_allowed(**kwargs: Any) -> bool:
 
 # @beacon[
 #   id=oc-seat@agent_installed,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Check OpenCode's live /api/agent directly for a named agent; a failed or malformed read refuses loudly with zero ps or file-mtime fallback.,
+#   comment=Read a named agent from its explicit intended native Location through a URL-encoded directory query; failed or malformed reads refuse loudly with no fallback or default timeout.,
 # ]
-def agent_installed(agent: str) -> bool:
-    """Check OpenCode's live /api/agent directly; failed read refuses loudly (zero ps or mtime fallback)."""
+def agent_installed(agent: str, *, directory: str) -> bool:
+    """Read the intended Location's agents; preserve loud errors and no fallback."""
     try:
-        agents = oc_client.oc_get("/api/agent")
+        agents = oc_client.oc_get("/api/agent?" + urllib.parse.urlencode({"location[directory]": directory}))
     except Exception as exc:  # noqa: BLE001
         raise oc_backend.SeatError(
             f"❌ OpenCode /api/agent read failed while checking {agent!r}: {exc}",
@@ -500,21 +501,23 @@ def agent_installed(agent: str) -> bool:
 
 # @beacon[
 #   id=oc-seat@validate_quick_runtime,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Validate an OpenCode quick model directly against live GET /api/model and optional /api/agent; failed reads or absent entries refuse loudly with zero fallback.,
+#   comment=Check exact provider/model presence and the existing optional agent at one caller-supplied intended native directory; preserve agent-before-model order, absence/error meanings and no default catalog substitution.,
 # ]
-def validate_quick_runtime(model_ref: dict[str, Any] | str, *, agent: str | None = None) -> dict[str, Any]:
-    """Validate an OpenCode model directly against live GET /api/model; failed read refuses loudly."""
+def validate_quick_runtime(
+    model_ref: dict[str, Any] | str, *, directory: str, agent: str | None = None,
+) -> dict[str, Any]:
+    """Check exact model and optional agent at the intended Location, preserving errors and order."""
     parts = oc_backend.model_parts(model_ref)
-    if agent is not None and not agent_installed(agent):
+    if agent is not None and not agent_installed(agent, directory=directory):
         raise oc_backend.SeatError(
             f"❌ OpenCode agent {agent!r} is not installed in /api/agent",
             oc_backend.EXIT_ERROR,
             code="agent_not_installed",
         )
     try:
-        models = oc_client.oc_models()
+        models = oc_client.oc_models(directory=directory)
     except Exception as exc:  # noqa: BLE001
         raise oc_backend.SeatError(
             f"❌ OpenCode /api/model read failed: {exc}",

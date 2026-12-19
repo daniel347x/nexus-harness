@@ -18,10 +18,16 @@ flowchart TD
     CLI["scripts/oc_client.py<br/>config/transport_routes.json origin · Basic auth · cursor paging<br/>oc_create_session(directory=...) · oc_session · oc_fork(before=...)<br/>oc_switch_model · oc_models · oc_put_instruction_entry (raw status, 204 required)<br/>oc_prompt · oc_interrupt · oc_messages · oc_recent_messages (type=assistant|idle)<br/>oc_inbox · oc_status · probe_delete"]
     REC["scripts/opencode_records.py (pure decoder)<br/>read_conversation() · read_usage_delta()<br/>used by App, oc_view, and usage_db"]
     CHG["scripts/oc_chatgpt_accounts.py<br/>use_account() · _status_payload()<br/>activates ChatGPT login route via Room + OpenCode"]
+    CD["oc_launch.CONDUCTOR_CWD<br/>Existing Conductor home choice, named once"]
+    WD["oc_seat.QUICK_DIR<br/>Existing quick-worker destination"]
+    RUN["oc_quick._run_quick<br/>Read owner destinations before existing preflight<br/>Capture worker_directory for fresh OpenCode create"]
+    CHECK["check_runtimes -> validate_quick_runtime<br/>Existing Conductor and optional installed-worker checks only<br/>Required separate directories; optional agent before exact model check"]
+    COND["birth_program -> _start_conductor_no_input<br/>POST session: directory = str(CONDUCTOR_CWD)"]
 
     subgraph OC["OpenCode Background Service (127.0.0.1:4096)"]
         API["POST /api/session: location.directory, no managed parentID<br/>PUT /api/experimental/session/ID/instructions/entries/KEY<br/>Native fork: parent_id=NULL, fork_session_id=source, copied entries<br/>/api/model?location[directory]=… · /api/session/ID · /api/session/ID/{fork,model,prompt,message?type=assistant|idle,inbox,abort}<br/>/api/session/active · /api/info · /api/mcp"]
         DISC["ConfigInstructionPlugin discovers by Location<br/>QUICK_WORKER_DIR outside home -> quick AGENTS.md only<br/>home -> worker AGENTS.md; Manager -> manager-sessions"]
+        CATALOG["Native Location middleware<br/>Model and agent services at the explicit directory<br/>No default catalog substitution"]
         EXEC["RunCoordinator / Execution<br/>native inbox (steer: next step · queue: next turn)<br/>directory plugins C/plugins/*.ts (incl. runon-safeguard.ts)"]
         DB[("OpenCode SQLite store<br/>persistent ses_ records & typed messages")]
     end
@@ -34,12 +40,19 @@ flowchart TD
     CLI --> API --> DISC --> EXEC --> DB
     EXEC --> PRX
     DB --> REC
+    CD & WD --> RUN --> CHECK
+    CHECK -->|"oc_models(directory=...) and encoded agent GET"| CLI
+    API --> CATALOG
+    CD --> COND --> CLI
+    RUN --> COND
+    RUN -->|"fresh worker: captured worker_directory"| SEAT
 ```
 
 - **Base labels & warming (`I-1`, `F7`):** legacy `seatbases` JSON files are gone; open base labels live on `engine.sqlite3:sessions.label` (partial unique index `idx_sessions_open_label WHERE close_requested_at IS NULL`). Note that `oc_base_warm.py` (`warm_bases` v2) retains and warms **Claude** fork bases (`_require_claude_session`); OpenCode bases use `oc_pack.warm` + `sessions.label` without `warm_bases`.
 - **Exact delivery & `I-8`/`I-9`:** OpenCode exposes no per-session OS PID; `Room` records `sessions.engine = 'opencode'` with exact `msg_` prompt IDs matched against native inbox/history, native `delivery = 'queue'` / `'steer'`, and `oc_seat._stop_session_engine` delegating session abort on close.
 - **OpenCode effort, fork overrides, selected-session Location discovery & model switch (`[ap:8N52GQ]` rev 6):** `sessions.start` records validated canonical requested `sessions.effort` when sent in `oc_create_session`'s `model.variant` (honestly `NULL` when model/agent has none); every native `oc_fork` inherits `base_row.get("effort")` (`NULL` if parent had `NULL`); explicit `cmd_fork --base --variant <V>` overrides (when `V != base_row.get("effort")`) require recorded base `requested_model` pre-effect (`model_not_known` otherwise) and execute the existing two-tx `begin_opencode_model_switch` → `oc_client.oc_switch_model` → `complete_opencode_model_switch` act inside `dispatch_two_tx`'s existing `try:` strictly after Tx1 and before Tx2 M1 (writing `effort = V` strictly on 2xx, closing/interrupting with zero M1 and `NULL` provenance on failure); desktop OpenCode model discovery resolves the selected session's actual native `Location` via `oc_client.oc_session(sid)["location"]["directory"]` (`GET /api/session/:id`, URL-quoted, zero default timeout, fail-closed `dict` validation) and reads live `GET /api/model?location[directory]=…` through `oc_client.oc_models(directory=...)` (fail-closed `list[dict]` validation, zero default timeout) via stateless `GET /api/opencode/models?id=<sid>` inside `server.py::_opencode_route` (deleting the obsolete default-Location `directory=None` assumption; zero fallback to `process.cwd()`), intersected in `app.js` with `GET /api/app/metadata`'s `models.efforts` (matching OpenCode's per-Location `ModelResolver.withVariant` and `_opencode_model_route`); App `POST /api/opencode/model` (`transcription-pane/server.py::_opencode_model_route`, invoked by desktop `app.js::controlOpenCodeManager` forwarding `selected.variant`) validates `provider/id[#variant]` + optional canonical `variant` pre-Tx1 via `oc_client.parse_model_ref` & `model_catalog.canonical_efforts()`, clears `requested_*` & `effort = NULL` in Tx1, invokes shared `oc_client.oc_switch_model(sid, Model.Ref)` outside SQLite lock (accepting empty `204 No Content` cleanly via `oc_raw`), writes canonical `requested_model` & `effort` strictly on 2xx in Tx2, and maps non-2xx native rejections to `404`/`400`/`503` `opencode_switch_failed` (`503` on transport failure) with `NULL` provenance; OpenCode `--fork-self` and `seat quick --fork-from` inherit parent `effort` unchanged; `sessions.model` stays `NULL` on OpenCode by design (`[ap:JN7YK8]`).
 - **Launch Phase B After:** Room-managed fresh creates forward the caller's absolute directory and omit native `parentID`, eliminating native subagent wakes and Location override while retaining Room `sessions.parent`. Native `oc_fork` is unchanged, including explicit `before`, full context, copied entries and top-level fork lineage. An explicit memory system prompt uses `oc_put_instruction_entry(..., "memory-doctrine", ...)`, requiring 204 before Tx1 and M1; a failed PUT leaves no managed row or input and only a best-effort-interrupted empty native remnant. UP-20 pins that experimental route. This source view does not prove Manager activation or provider-bound bytes.
+- **Revision 4 private After extension:** each already checked role's decoded model GET directory equals its actual fresh POST `location.directory`; the optional worker agent GET uses the same worker directory. The Conductor uses `CONDUCTOR_CWD`, and the fresh worker reuses `_run_quick`'s captured `worker_directory`. Native forks, previously unchecked routes, allocator attempts, Model.Ref, variant rules and native later errors are unchanged. Catalog observation is not a reservation. No stored OpenCode cwd or Location, fallback catalog, new gate or move is introduced. The selected-session Programs reader and Context extractor remain separate owners. This private source view is neither held main publication nor running adoption proof.
 
 ## 2. Live `(b)` OpenCode context truth & converged Split A callers (`[ap:OTCZEW]` Split A)
 

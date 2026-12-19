@@ -239,9 +239,9 @@ def _map_arguments(values: Sequence[str] | None) -> list[str]:
 
 # @beacon[
 #   id=oc-quick@check_runtimes,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate Conductor and optional quick worker launch choices using the start's single backend_for answer passed by the caller; checks model catalog/launch choice and Dan's GPT-6.2 ruling with zero client-side quota checks or duplicate backend routing.,
+#   comment=Validate Conductor and optional quick worker launch choices using the caller's single backend decision and separate intended role directories; preserve the existing checked-role set, exact model and variant behavior, native branches and GPT-6.2 ruling with no client-side quota checks or duplicate routing.,
 # ]
 def check_runtimes(
     worker: str | None,
@@ -249,12 +249,14 @@ def check_runtimes(
     variant: str,
     *,
     conductor_backend: str,
+    conductor_directory: str,
+    worker_directory: str,
     worker_backend: str | None = None,
     dry_run: bool = False,
     allow_gpt62: bool = False,
     host: Any = None,
 ) -> dict[str, Any]:
-    """Validate Conductor and optional worker launch choices using the start's single `backend_for` answer."""
+    """Preserve existing role checks and backend choices using each role's explicit intended directory."""
     if conductor_backend not in ("claude", "antigravity", "opencode"):
         raise oc_backend.SeatError(
             f"❌ invalid_argument: unsupported conductor_backend {conductor_backend!r}",
@@ -286,7 +288,10 @@ def check_runtimes(
             "effort": variant,
             "model_ref": f"{parts['provider']}/{parts['model']}#{variant}",
         }
-        oc_seat.validate_quick_runtime({"providerID": parts["provider"], "id": parts["model"], "variant": variant})
+        oc_seat.validate_quick_runtime(
+            {"providerID": parts["provider"], "id": parts["model"], "variant": variant},
+            directory=conductor_directory,
+        )
 
     worker_choice: dict[str, Any] | None = None
     if worker:
@@ -329,7 +334,7 @@ def check_runtimes(
                 ref = {"providerID": parts["provider"], "id": parts["model"]}
                 if parts["variant"]:
                     ref["variant"] = parts["variant"]
-                oc_seat.validate_quick_runtime(ref, agent=worker)
+                oc_seat.validate_quick_runtime(ref, directory=worker_directory, agent=worker)
                 worker_choice = {"model": parts["model"], "effort": parts["variant"], "model_ref": fm["model"]}
 
     return {
@@ -590,9 +595,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 # @beacon[
 #   id=oc-quick@_run_quick,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate and admit quick/full launch before Workflowy birth, preserving explicit Neon/background policy, truthful dry runs, one chooser and effect deduplication. Fresh OpenCode quick workers receive QUICK_DIR; both fresh and genuine native-fork worker M1s require the closing covering stop. Preserve Core Conductor seating, typed receipts, F3 pool/preflight forwarding and native fork boundaries.,
+#   comment=Validate quick/full flags and exclusions with one backend decision per start; preserve Neon/background policy strictly above existing preflight and truthful dry-run fork deferral/checks. Read Conductor and worker owner destinations before that preflight and reuse captured worker_directory at fresh OpenCode create. Preserve pre-birth fork admission or one chooser with refusal/meter/stderr effects before Workflowy root/job and Core birth plus Conductor seating, initial_choice consumed once in the allocator walk with shared effect deduplication and F3 pool/preflight forwarding, closing-stop worker M1s, typed receipts and genuine native forks.,
 # ]
 def _run_quick(
     ap: argparse.ArgumentParser,
@@ -608,6 +613,7 @@ def _run_quick(
     provider_data_path: Path | str | None = None,
     openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    """Launch through existing owners, sharing intended destinations between preflight and fresh create."""
     if a.full:
         for flag in ("route", "fork_from", "before", "worker", "worker_speed", "worker_thinking"):
             if getattr(a, flag) is not None:
@@ -677,11 +683,15 @@ def _run_quick(
                 code="concurrent_neon_worker_requires_opt_in",
             )
 
+    conductor_directory = str(oc_launch.CONDUCTOR_CWD)
+    worker_directory = str(oc_seat.QUICK_DIR)
     check_runtimes(
         a.worker if (not a.full and a.route == "fresh") else None,
         a.model,
         a.variant,
         conductor_backend=conductor_backend,
+        conductor_directory=conductor_directory,
+        worker_directory=worker_directory,
         worker_backend=worker_backend,
         dry_run=a.dry_run,
         allow_gpt62=a.allow_gpt62,
@@ -908,7 +918,9 @@ def _run_quick(
                     eff_req_model = validated["canonical_model"]
                     eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
                     eff_agent = validated.get("agent") or choice.agent
-                    eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine in ("claude", "opencode") else None
+                    eff_cwd = worker_directory if chosen_engine == "opencode" else (
+                        str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
+                    )
                     eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
                     return oc_seat.dispatch_two_tx(
                         store=target_store,

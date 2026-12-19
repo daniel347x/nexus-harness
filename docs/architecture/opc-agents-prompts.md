@@ -58,12 +58,23 @@ flowchart TB
 
     subgraph CONSUMERS["Three-Runtime Prompt Consumers"]
         OC_SRV["scripts/opencode_server.py<br/>strict compose -> install_files with up-front directory preflight<br/>writes ~/.config/opencode/{opencode.json,agents/*.md}, ~/AGENTS.md<br/>and QUICK_WORKER_DIR/AGENTS.md outside home; legacy quick file untouched"]
-        SEAT_P["scripts/oc_seat.py<br/>prepare_launch_inputs -> _start_engine_session<br/>Fresh OpenCode: directory=cwd, zero parentID<br/>quick -> QUICK_WORKER_DIR; cast/conductor -> home; Manager -> manager-sessions<br/>Explicit system_prompt -> native InstructionEntry PUT, 204 required before Tx1/M1<br/>Desk OpenCode system_prompt remains None; native prompt_source attestation retained"]
+        SEAT_P["scripts/oc_seat.py<br/>prepare_launch_inputs -> _start_engine_session<br/>Fresh OpenCode: directory=cwd, zero parentID<br/>quick -> captured QUICK_DIR; cast -> home; Manager -> manager-sessions<br/>Explicit system_prompt -> native InstructionEntry PUT, 204 required before Tx1/M1<br/>Desk OpenCode system_prompt remains None; native prompt_source attestation retained"]
         CL_SP["scripts/claude_headless/{seat_prompt,manager,launch,host}.py<br/>compose_{quick,cast_worker,conductor,manager}_prompt() · Host.launch<br/>config/claude-headless-roles.json (incl. desk-run, desk-explain, desk-grill)<br/>writes session prompt.md & records sessions.prompt_source"]
         AGY_P["scripts/claude_headless/{seat_prompt,manager,antigravity}.py<br/>compose_quick_worker_prompt() · compose_conductor_prompt() · compose_agy_{conductor,manager}_prompt()<br/>Runtime.launch writes system-prompt.txt, passes systemPrompt.append & records sessions.prompt_source<br/>keeps cwd=None (private session_dir/workspace + .agents/hooks.json delete-guard hook)"]
         FORK["scripts/oc_fork_packet.py<br/>QUICK_RULES_REL = agents/prompts/quick_worker_doctrine.md<br/>resolved via published_source.latest_published_root()"]
         MEM["scripts/memory/seats.py::start_seat + agents/memory/claim-writer.md<br/>separate claim-writer path (sole production caller: scripts/memory/claims.py)<br/>Desk v4 routes use oc_seat.prepare_launch_inputs() + dispatch_two_tx() directly"]
     end
+
+    CD["oc_launch.CONDUCTOR_CWD<br/>Existing Conductor home choice, named once"]
+    WD["oc_seat.QUICK_DIR<br/>Existing quick-worker destination"]
+    RUN["oc_quick._run_quick<br/>Read both owner destinations before existing preflight<br/>Capture worker_directory for fresh OpenCode create"]
+    CHECK["check_runtimes -> validate_quick_runtime<br/>Existing OpenCode Conductor and optional installed worker only<br/>Separate directories; optional agent before exact model presence"]
+    NATIVE["Existing oc_client.oc_models(directory=...)<br/>oc_get(URL-encoded agent Location query)<br/>Native model/agent services at the explicit directory; no default rescue"]
+    COND["birth_program -> _start_conductor_no_input<br/>POST session: directory = str(CONDUCTOR_CWD)"]
+    CD & WD --> RUN --> CHECK --> NATIVE
+    CD --> COND
+    RUN --> COND
+    RUN -->|"fresh worker: captured worker_directory"| SEAT_P
 
     DOC & SLOTS --> PC
     AGT --> AC
@@ -75,6 +86,8 @@ flowchart TB
     POC -. "read by skill loaders" .-> OC_SRV
     MEM -. "run_dir + wrapped claim-writer doctrine -> native InstructionEntry before birth" .-> SEAT_P
 ```
+
+**Revision 4 private After extension:** the existing quick-program checks and actual fresh creates consume the same role-owned destinations. Conductor and worker catalogs can differ. The optional worker agent and model observations share one directory; exact model and variant carriage, existing errors and checked routes stay unchanged. Native forks inherit their native Location and gain no worker check or move. Allocator attempts gain no per-attempt gate. This aligns Location, not time: no catalog reservation, retry or execution guarantee is added. Independent review, held main publication and actual runtime proof remain separate.
 
 ## 3. Profile inventory (`config/prompt_slots.toml`)
 

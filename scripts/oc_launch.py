@@ -45,6 +45,7 @@ from engine.store import Store, StoreError  # noqa: E402
 IGNITION_ROOT = "[ap:QE4RXD]"
 QUICK_PAGE = "[ap:XUWU84]"
 CONDUCTOR_AGENT = "conductor"
+CONDUCTOR_CWD: Path = Path.home()
 VARIANTS = oc_seat.VARIANTS
 
 
@@ -300,7 +301,7 @@ def _close_unseated_session(
 #   id=oc-launch@_start_conductor_no_input,
 #   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Create the native Conductor without input; OpenCode receives explicit home Location and no native parentID, while managed parent lineage and seating remain with core birth. Native Claude and Neon launch contracts are unchanged.,
+#   comment=Create the native Conductor without input; fresh OpenCode uses the Conductor-owned CONDUCTOR_CWD also supplied to existing quick-program preflight, with no native parentID. Managed lineage, Model.Ref, birth/seating and native Claude/Neon contracts remain unchanged.,
 # ]
 def _start_conductor_no_input(
     *,
@@ -315,7 +316,7 @@ def _start_conductor_no_input(
     excluded_families: list[str],
     host: Any = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Create the native Conductor session with NO input; return `(session_id, host_reply_or_none)`."""
+    """Create without input at the owned destination; return `(session_id, host_reply_or_none)`."""
     if engine == "opencode":
         parts = oc_backend.model_parts(canonical_model)
         model_ref = {"providerID": parts["provider"], "id": parts["model"], "variant": variant}
@@ -324,7 +325,7 @@ def _start_conductor_no_input(
                 title=title,
                 agent=CONDUCTOR_AGENT,
                 model=model_ref,
-                directory=str(Path.home()),
+                directory=str(CONDUCTOR_CWD),
             )
         except Exception as exc:  # noqa: BLE001
             raise oc_backend.SeatError(
