@@ -1663,8 +1663,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
 - `GET /api/pane-quiet` (no query) — `{quiet, busy, companion_source, nexus_source}`: tracks only
   this process's own in-flight mutation requests (`PaneActivity.begin`/`end`). `POST /api/pane-activity`
   and browser leases are deleted.
-- `POST /api/boom` — same-origin JSON, the U56-Boom-v1 body only (below, under *💥 Boom in View*); while one of its
-  `oc.sh view --json` children runs, `/api/pane-quiet` says `/api/boom request in flight`, so `start.sh restart` waits for it.
+- `POST /api/boom` — same-origin JSON, the U56-Boom-v1 body only (below, under *💥 Boom in View*).
+  The in-flight HTTP mutation is counted in `/api/pane-quiet` as `/api/boom request in flight`.
+  If that request is still counted at the one-time precheck, `start.sh restart` refuses that attempt;
+  retry explicitly after it finishes. This is request activity, not all background Boom work.
 - `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
   `cursor`; parent-scoped discovery independent of the main inventory's cursors.
   Eight child summaries/index refreshes and 1000 directory entries per page, up to
@@ -4414,27 +4416,23 @@ These APIs, `/glimpse.html`, `/glimpse.js`, `/glimpse.css`, all `/nexus-md/` fil
 (`/files/…`, `POST /api/files/meta`, `POST /api/files/list`; below, under *View: images, the lightbox and side by
 side*) use the same loopback/opt-in Serve origin policy described below, with no cross-origin preflight.
 
-`/nexus-md/` serves the extension's **actual files**, not copies or the pane chat's marked18:
-`glimpse-md-render.js/.css`, marked15, the KaTeX initializer/overrides and KaTeX JS/CSS/fonts, and beside them the
-image lightbox (`glimpse-lightbox.js/.css` and the vendored `photoswipe/photoswipe.umd.min.js/.css`).
-At startup, `~/.config/opencode-companion/pane-glimpse.json` may select their checkout:
+View loads the extension's renderer through commit-addressed `/src/nexus/<N>/` URLs:
+`glimpse-md-render.js/.css`, marked15, the KaTeX initializer/overrides and KaTeX JS/CSS/fonts,
+plus the image lightbox (`glimpse-lightbox.js/.css` and the vendored
+`photoswipe/photoswipe.umd.min.js/.css`). These files come from `workflowy-glimpse-cache/`
+in the selected published NEXUS snapshot, not a developer checkout or the pane chat's marked18.
+For an unpinned new page, `_page_source_plan` selects the newest locally published companion
+and NEXUS pair when the server-executing Python is compatible; otherwise it retains the
+startup pair. Accepted explicit page pins can select a retained compatible companion snapshot
+and a materialized NEXUS snapshot. Page asset selection does not replace the resident Python
+or establish that a published change is active.
 
-```json
-{"nexus_checkout":"/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools-wt-paneviews"}
-```
-
-That is tonight's B1 worktree setting; merging NEXUS first is unnecessary. **Absent file**
-defaults to `/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools`.
-Invalid configuration lets the pane start, while View's renderer files report the settings file and reason without using another checkout. Missing renderer assets name the checkout/file and say
-“set nexus_checkout in ~/.config/opencode-companion/pane-glimpse.json, then restart pane”.
-There is no local renderer or marked18 fallback. After NEXUS is merged, the setting can
-point to main (or be removed) before another pane restart.
-
-**Activation:** set this local, uncommitted JSON setting, then run
-`bash transcription-pane/start.sh restart` from the companion checkout, **in the background**
-from an active Manager turn so the existing quiet gate can proceed when that turn ends.
-Reload the View page after its browser files are available. This restarts only the pane;
-do not restart the daemon, OpenCode, Claude host or extension for this bridge.
+**Activation:** publish the required companion and NEXUS changes, then run
+`bash transcription-pane/start.sh restart` FIRST, reload desktop and `/m`, including View,
+and verify the required commits in the actual running ancestry. The one-time precheck reads
+the unit and its in-flight mutation requests; it does not wait for a Manager turn to finish.
+An in-flight request refuses that attempt: retry explicitly after it finishes. This operation
+restarts only the App; do not restart the daemon, OpenCode, Claude host or extension for this bridge.
 
 ### View: NEXUS documents on the desktop and the phone
 
