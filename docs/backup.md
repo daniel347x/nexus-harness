@@ -35,6 +35,7 @@ Each asset has a declared kind, criticality, retention domain and shrink policy.
 | K | Declared local Git stores and working changes. | Daily |
 | L | The Engine Room's Library folder, not recursively copied into its own Library set. | Daily |
 | M | Memory's `index.sqlite3`, including paid embeddings. | Daily |
+| P | Durable memory claims, quotes, program links, claim-writer runs and the render ledger in `memory/claims.sqlite3`. | Every 6 hours and daily |
 | S | Declared durable companion state, captured as a delta tree. | Daily |
 
 The catalog, not this overview, names every current member. Group C's one `asset_admits_member` predicate also filters new Library sets made from older full snapshots; out-of-scope files cannot re-enter through a copy shortcut. Existing copies are not rewritten. A changed catalog fingerprint starts a clean delta base and uses the existing baseline-reset behavior.
@@ -107,6 +108,8 @@ All headless-browser work uses `scripts/headless_chrome.sh`, with a private prof
 `oc.sh backup restore GROUP --from SNAPSHOT --to SIDE_FOLDER` restores a checked copy without replacing the live owner. Use the catalog's group and snapshot names; delta restores include their bases.
 
 For an in-place database restore, `restore GROUP --from SNAPSHOT --in-place` reports the owners that must be stopped; it does not stop them itself. The restore takes the store's exclusive maintenance lock while every ordinary opener takes its shared lock. A missing store is not recreated by a reader.
+
+**Restore hint drift found on 2026-12-19:** the catalog's Group N stop/start hints still name removed `oc.sh engine stop` / `start` verbs, and Groups E and P still name user-manager units although their live registry rows use the system manager. These hints are not safe copy-and-run instructions. Confirm the current owners and manager from `config/field_ownership.toml` and each command's `--help` before an operator-led restore. The daily pass reported the catalog defects without changing configuration or running a restore.
 
 For Group N, the restore opens the **staged** store through `Store`, commits `messages.mark_restored` so every restored waiting/passing message is already `not known` with its notice, checkpoints, closes and checks it, then publishes under the exclusive lock. The old main file and sidecars stay aside as the pre-restore copy. No later store opener performs that restore operation.
 
