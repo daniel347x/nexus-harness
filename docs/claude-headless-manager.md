@@ -521,9 +521,16 @@ exception for restricted/company-facing programs (for example, any program carry
 where no Chinese model may run; a job inspecting such a program from outside is not part of
 it). For a quick program that must outlive the Manager conversation, use `oc.sh quick`. **GPT speed
 has no default:** choose Fast or Standard explicitly by the week's program load (`--worker-speed
-fast|standard`, `--conductor-speed fast|standard`). After starting a seat, arm a Mail ring on its M1
-message with `oc.sh ring --on M-<n>` and read state through `oc.sh room` / `oc.sh seat info <SID>`
-(zero background shell wait loops).
+fast|standard`, `--conductor-speed fast|standard`).
+
+For a new ordinary, non-standing `seat quick` start by an attested session caller, the dispatcher
+already arms the canonical `covered:<n>` completion ring on the actual first-input message.
+Its destination is the caller's held seat, or its raw session id when unseated. Use that recorded
+ring rather than adding a duplicate or a custom-key ring. `--no-wait` returns after the commit;
+the normal path observes first-input delivery, not task completion. An existing assignment key
+returns its recorded input without another native start or a new ring. Read the actual Result and
+covering stop, and read state through `oc.sh room` / `oc.sh seat info <SID>`; no background shell
+wait loop is needed.
 
 **A job that rests on this conversation: fork it (`oc.sh seat quick --fork-self --title 'Short title'`).** For work that
 must carry the Manager's whole conversation so far — its reading this turn included — the Manager
