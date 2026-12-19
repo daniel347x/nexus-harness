@@ -795,8 +795,8 @@ Claude and Neon require `process == 'gone'` before retry, while OpenCode require
 Each role has at most two recorded attempts, each with its own output folder and socket. A recorded attempt with
 no session after its launcher exited is marked `launcher_exited_before_writeback`; existing session rows are
 observed rather than duplicated. Two unusable attempts raise `stage_exhausted`; an earlier selection or retry
-refusal can end the stage sooner. The optional trim path constructs an extension socket but calls the currently
-unexported `seat.backend_supports_resume` helper. Its later `seat.cmd_resume` call starts a generation with NO input:
+refusal can end the stage sooner. The optional trim path prepares trim instructions, then attempts the currently
+unexported `seat.backend_supports_resume` helper before extension-socket creation. Its later `seat.cmd_resume` call starts a generation with NO input:
 native resume does not deliver the trim assignment through Mail. Existing ceiling handling records trim failure
 and uses deterministic oldest-first drops if the prompt remains oversized; this is not proof of an assigned trim turn.
 

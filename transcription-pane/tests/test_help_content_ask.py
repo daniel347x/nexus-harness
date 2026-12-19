@@ -573,6 +573,16 @@ def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> 
     assert 'oc.sh allocator_queue add "[ap:ROOT]"     #' not in promotion
 
 
+def test_conductor_mode_lead_names_existing_promotion_without_claiming_projection():
+    text = "\n".join(_load_help_strings(entry_id="cd-modes"))
+    assert "That transition remains an unresolved feature" not in text
+    assert "current program lead uses `oc.sh promote" in text
+    assert "idempotent on full" in text
+    assert "refuses a null kind" in text
+    assert "declare_kind" in text
+    assert "automatic registry, archive and Brief projection remain unresolved" in text
+
+
 def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
     text = "\n".join(_load_help_strings(entry_id="allocator"))
     for retired in (

@@ -4633,7 +4633,7 @@ window.opcHelpContent = {
         sub: 'quick, full, and promotion',
         lead: [
           '**A Conductor runs a recorded quick or full program.** Room owns `programs.kind`; the root note holds authored procedure and work evidence. A missing kind is not recorded, not full by default.',
-          'Promotion describes continuing the same work under the full procedure. Changing a note does not change managed kind, and the current declaring act cannot change an already recorded kind. That transition remains an unresolved feature, not permission to bypass Room.',
+          'Promotion continues the same work under the full procedure. The current program lead uses `oc.sh promote "[ap:ROOT]"` for the managed quick-to-full change: it is idempotent on full and refuses a null kind. Changing a note is not that act, and `declare_kind` cannot overwrite a recorded kind. Authored procedure records are separate; automatic registry, archive and Brief projection remain unresolved.',
         ],
         cards: [
           {cat: 'cd-quick', title: '⚡ A quick program', lines: [

@@ -93,6 +93,7 @@ def test_boom_lifecycle_reference_uses_room_completion_and_recorded_retry_gates(
         "launcher_exited_before_writeback", "stage_exhausted",
         "unexported", "seat.backend_supports_resume", "NO input",
         "does not deliver the trim assignment", "Mail", "oldest-first",
+        "prepares trim instructions", "before extension-socket creation",
     ):
         assert current in lifecycle
 
