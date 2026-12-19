@@ -317,7 +317,7 @@ def stop_parser() -> argparse.ArgumentParser:
         help="delivered input covered (e.g. M-42); coverage alone is not program completion: a continuing lead uses --waiting",
     )
     p.add_argument("--until", help="with --waiting: UTC ISO-8601 instant or finite epoch seconds later than now")
-    prose_flag(p, "--note", help="optional stance note")
+    prose_flag(p, "--note", help="current last-stop explanation on sessions.stop_note for every session; also programs.stance_note for leads")
     p.add_argument("--close", action="store_true", help="request this session's own close in the same transaction")
     p.add_argument("--db", help="explicit engine store path")
     p.add_argument("--json", action="store_true", help="print one JSON object on stdout")

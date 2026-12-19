@@ -542,12 +542,14 @@ def test_wo8_room_open_counted_uses_strictly_seat_roles_and_matches_fillers(
 def test_wo3_callers_omit_explicit_timeout_kwarg(monkeypatch: pytest.MonkeyPatch) -> None:
     """WO-3 caller proof: Room._read_opencode_active and oc_seat.agent_installed pass no numeric timeout= kwarg."""
     calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    directory = "/private/Worker space + & catalog"
+    agent_path = "/api/agent?location%5Bdirectory%5D=%2Fprivate%2FWorker+space+%2B+%26+catalog"
 
     def _spy_oc_get(*args: Any, **kwargs: Any) -> Any:
         calls.append((args, dict(kwargs)))
         if args == ("/api/session/active",):
             return {"ses_active_1": {"busy": True}}
-        if args == ("/api/agent",):
+        if args == (agent_path,):
             return [{"name": "quick-sol61-high"}]
         raise AssertionError(f"unexpected path {args!r}")
 
@@ -556,13 +558,13 @@ def test_wo3_callers_omit_explicit_timeout_kwarg(monkeypatch: pytest.MonkeyPatch
     active = room_mod._read_opencode_active()
     assert active == {"ses_active_1"}
 
-    assert oc_seat.agent_installed("quick-sol61-high") is True
-    assert oc_seat.agent_installed("missing-agent") is False
+    assert oc_seat.agent_installed("quick-sol61-high", directory=directory) is True
+    assert oc_seat.agent_installed("missing-agent", directory=directory) is False
 
     assert calls == [
         (("/api/session/active",), {}),
-        (("/api/agent",), {}),
-        (("/api/agent",), {}),
+        ((agent_path,), {}),
+        ((agent_path,), {}),
     ]
     for _args, kwargs in calls:
         assert "timeout" not in kwargs

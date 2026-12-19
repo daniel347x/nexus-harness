@@ -28,7 +28,7 @@ SESSIONS_47 = frozenset({
     "requested_model", "requested_ladder", "requested_rung",
     "generation", "pid", "pid_start", "boot_id", "spool", "read_offset",
     "seat", "seat_number", "holds_seat", "seat_input",
-    "covered_seq", "stop_kind", "stopped_at",
+    "covered_seq", "stop_kind", "stopped_at", "stop_note",
     "context_tokens", "context_window", "context_at",
     "started_at", "started_by_job", "close_requested_at", "close_requested_by",
     "engine_session_id", "program_kind", "transcript_path", "run_dir", "cwd", "effort", "run_scope",
@@ -526,7 +526,7 @@ def test_session_shows_first_match_projects_40_core_fields_incl_requested_and_st
         assert len(data["waiting_rings"]) == 1
         assert data["oldest_refused"]["key"] == "m-ref-1"
         assert data["refused"]["why"] == "no_login"
-        assert data["last_stop"] == {"stopped_at": 1234.0, "stop_kind": "partial", "covered_seq": 4}
+        assert data["last_stop"] == {"stopped_at": 1234.0, "stop_kind": "partial", "covered_seq": 4, "stop_note": None}
         assert data["close_requested"] is None
 
         oc_res = room.session("s-full-oc")

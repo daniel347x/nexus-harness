@@ -3489,6 +3489,7 @@ def test_neon_stop_guard_blocks_due_waiting_kinds_and_rolls_back_all_effects(tmp
         with pytest.raises(StateRefused) as exc_seal:
             sessions.stop(
                 store, caller="agy_qlead", covers=m_q1["id"], kind="done", close=False,
+                stance_note="This note must roll back with the covering stop.",
                 env=_b2_caller_env("agy_qlead"), now=200.0,
             )
         assert exc_seal.value.code == "waiting_mail_pending"
@@ -3500,10 +3501,11 @@ def test_neon_stop_guard_blocks_due_waiting_kinds_and_rolls_back_all_effects(tmp
         assert f"oc.sh card --waiting --covers M-{m_q1['id']}" in exc_seal.value.message
 
         # Full atomic rollback: zero cover/stop/stance/notice/seal/close/extension writes committed.
-        srow = store.read("SELECT covered_seq, stop_kind, stopped_at, close_requested_at FROM sessions WHERE id = 'agy_qlead'")[0]
+        srow = store.read("SELECT covered_seq, stop_kind, stopped_at, stop_note, close_requested_at FROM sessions WHERE id = 'agy_qlead'")[0]
         assert srow["covered_seq"] == 0
         assert srow["stop_kind"] is None
         assert srow["stopped_at"] is None
+        assert srow["stop_note"] is None
         assert srow["close_requested_at"] is None
         prow = store.read("SELECT lifecycle, stance FROM programs WHERE id = '[ap:B2Q001]'")[0]
         assert prow["lifecycle"] == "open"

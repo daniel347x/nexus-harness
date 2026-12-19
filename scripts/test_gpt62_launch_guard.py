@@ -111,6 +111,8 @@ def test_quick_program_checks_worker_and_conductor_before_runtime_io(worker, mod
             model,
             "high",
             conductor_backend=c_backend,
+            conductor_directory=str(oc_quick.oc_launch.CONDUCTOR_CWD),
+            worker_directory=str(oc_seat.QUICK_DIR),
             worker_backend=w_backend,
             dry_run=True,
         )
@@ -125,6 +127,8 @@ def test_quick_program_override_reaches_both_runtime_choices(refusing, monkeypat
         "openai/gpt-6.2-astra",
         "max",
         conductor_backend="opencode",
+        conductor_directory=str(oc_quick.oc_launch.CONDUCTOR_CWD),
+        worker_directory=str(oc_seat.QUICK_DIR),
         worker_backend="opencode",
         dry_run=True,
         allow_gpt62=True,

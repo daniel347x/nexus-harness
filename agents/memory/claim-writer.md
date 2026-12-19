@@ -20,7 +20,12 @@ The hourly `oc-mem-claims.timer` starts a rowed session through the dispatch act
 
 Capture a helper socket under the named working-pages parent, passing `ap_id: 'auto'` and its filled prompt as content. Start it through the supplied quick launcher with your own id as `--parent-seat`. Use the one `choose_seat` contract for pool selection, never a private ranking.
 
-The dispatch returns the helper's first input message. Record `oc.sh ring --on M-‹helper input›` and end your turn when there is no other work. On return, read the helper's report and `candidates/‹day›.yaml`; inspect `oc.sh room` for session and message facts. No running shell is needed to wake you.
+The dispatch returns the helper's first input message and auto-arms its canonical Room ring.
+When there is no other work, record `oc.sh card --waiting --covers M-‹your input›` without
+`--close` and end your turn. Do not arm a duplicate ring or supply a custom `--key`;
+bare `oc.sh ring --on M-‹helper input›` is an optional idempotent check. On return, read
+the helper's report and `candidates/‹day›.yaml`; inspect `oc.sh room` for session and
+message facts. No running shell is needed to wake you.
 
 ## Check-in and closing stop
 
