@@ -636,6 +636,89 @@ def test_allocator_overview_does_not_assign_removed_arithmetic_to_the_reader() -
         assert retired not in text
 
 
+def test_allocator_glance_names_typed_inputs_and_display_only_pages():
+    text = "\n".join(_load_help_strings(entry_id="allocator"))
+    assert "your words become typed records" in text
+    assert "The **typed queue and ladders**" in text
+    assert "The two Workflowy pages are one-way displays" in text
+    assert "your words, on two pages" not in text
+
+
+def test_allocator_how_card_does_not_teach_editing_the_ladder_mirror():
+    strings = _load_help_strings(entry_id="al-how")
+    card = strings[strings.index("What you do") + 1]
+    assert "Edit your seat ladders" not in card
+    for current in ("Tell the Manager", "authorized typed acts", "one-way mirrors"):
+        assert current in card
+
+
+def test_allocator_how_ownership_table_points_to_committed_records():
+    strings = _load_help_strings(entry_id="al-how")
+    order = strings[strings.index(
+        "Your programs' order, how much each matters, how careful each must be, holds, notes, heavy days ahead"
+    ) + 2]
+    ladder = strings[strings.index("Which models may fill each role, best first") + 2]
+    assert "typed queue, hold and spike records" in order
+    assert "committed ladder records" in ladder
+    assert "written on the status page" not in order
+    assert "Your seat ladders page." != ladder
+
+
+def test_allocator_queue_and_ladder_cards_name_mirrors_not_input_pages():
+    strings = _load_help_strings(entry_id="al-you")
+    queue = strings[strings.index("The queue display") + 1]
+    ladder = strings[strings.index("The ladder display") + 1]
+    for value in (queue, ladder):
+        assert "one-way mirror" in value
+        assert "Room" in value
+    assert "In the committed queue" in strings
+
+
+def test_allocator_glance_distinguishes_requested_cadence_from_automatic_schedule():
+    strings = _load_help_strings(entry_id="allocator")
+    assert "one Opus agent, by default steps" not in strings
+    cadence = next(value for value in strings if value.startswith("The job calls for about 50-minute wakes"))
+    assert "automatic schedule" in cadence
+    assert "unresolved requirement" in cadence
+    assert "holding the seat" in cadence
+
+
+def test_allocator_how_meter_subtitle_does_not_promise_a_background_fresh_read():
+    strings = _load_help_strings(entry_id="al-how")
+    subtitle = strings[strings.index("Step 2 · The meters are read") + 1]
+    assert "every five minutes; a fresh reading at each wake" != subtitle
+    assert "explicit read" in subtitle
+    assert "source time" in subtitle
+
+
+def test_allocator_how_wake_recipe_keeps_missing_band_and_schedule_features_explicit():
+    strings = _load_help_strings(entry_id="al-how")
+    recipe = next(value for value in strings if value.startswith("**One wake, in order:**"))
+    for current in ("committed queue", "actual evidence", "not computed",
+                    "automatic schedule", "unresolved"):
+        assert current in recipe
+    assert "judge each subscription by its band" not in recipe
+    assert "set a timer for the next one, 50 minutes off" not in recipe
+
+
+def test_allocator_ladder_overview_does_not_claim_universal_rung_membership():
+    strings = _load_help_strings(entry_id="al-ladders")
+    value = strings[strings.index("For each kind of role, the models you allow, best first.") + 1]
+    assert "a seat on no rung never runs there" not in value
+    for current in ("three tiers", "explicit model", "explicit agent",
+                    "ladder membership", "policy"):
+        assert current in value
+
+
+def test_allocator_ladder_policy_description_distinguishes_judgment_from_chooser():
+    strings = _load_help_strings(entry_id="al-ladders")
+    value = strings[strings.index("What it is for") + 1]
+    for current in ("allocator's policy", "does not rank by band",
+                    "explicit request", "not a universal launch predicate"):
+        assert current in value
+    assert "It never names a seat that is not on the role's ladder." not in value
+
+
 def test_allocator_glossary_names_current_readers_and_keeps_missing_features_explicit() -> None:
     text = "\n".join(_load_help_strings(entry_id="glossary"))
     for retired in ("`login_line`", "`propose_logins`", "`posture_lines`",

@@ -1731,19 +1731,19 @@ window.opcHelpContent = {
       sub: 'five steps, from your words to a Conductor\'s next worker',
       columns: ['Step', 'Who does it', 'How often', 'What comes out'],
       rows: [
-        {section: 'al-you', kind: '1 · You say it', sub: 'your words, on two pages', cells: [
+        {section: 'al-you', kind: '1 · You say it', sub: 'your words become typed records', cells: [
           '**You**, to the Manager, who writes it down in your words.',
           'Whenever you say it. Nothing waits on you.',
-          'The **status page**: your programs in order, how much each matters, holds and notes. Your **seat ladders**: which models may fill each role, best first.',
+          'The **typed queue and ladders** record your program order, class, care, holds, notes and allowed role choices. Room reads the committed records. The two Workflowy pages are one-way displays, not launch-policy inputs.',
         ]},
         {section: 'al-reading', kind: '2 · The facts are read', sub: 'provider evidence and recorded spend', cells: [
           '**Scripts**, no model: `oc.sh posture`.',
           'At the requested read; provider observations retain their own source and time.',
           'Provider windows and balances, selected logins, recorded six-hour spend, Room program facts and typed queue records. It computes no band or login proposal.',
         ]},
-        {section: 'al-decides', kind: '3 · The allocator decides', sub: 'one Opus agent, by default steps', cells: [
+        {section: 'al-decides', kind: '3 · The allocator decides', sub: 'the current role holder applies the job rules', cells: [
           'The actual **role:allocator** holder, read through Room; its model is not inferred from an old session.',
-          'About every 50 minutes: one *wake*.',
+          'The job calls for about 50-minute wakes, with earlier reads near a reset or wall. Its automatic schedule and completed-wake coverage remain an unresolved requirement; holding the seat does not supply them.',
           'For each program, in your order: how many workers at once, which subscriptions are closed to it, which seats by default. And which Claude and ChatGPT login takes new work.',
         ]},
         {section: 'al-sends', kind: '4 · It tells whoever must act', sub: 'only when something changes', cells: [
@@ -1776,7 +1776,7 @@ window.opcHelpContent = {
         ],
         cards: [
           {cat: 'al-once', title: 'What you do', lines: [
-            'Say what matters to the Manager: the order of your programs, a hold and why, a heavy day ahead. Edit your seat ladders when you want other models in a role. Nothing else: no program waits on you.',
+            'Tell the Manager what matters: program order, a hold and why, a heavy day ahead, or different seats for a role. The authorized typed acts record those choices; editing the one-way mirrors does not change them.',
           ]},
           {cat: 'al-correct', title: 'What the allocator does', lines: [
             'At every wake it reads, judges and records; only when a program\'s posture changes does it send that program\'s Conductor one line. It picks the Claude and ChatGPT login for new work, and tells the Manager what needs you.',
@@ -1786,14 +1786,14 @@ window.opcHelpContent = {
           ]},
         ],
         items: [
-          {group: 'Step 1 · You say it', sub: 'your words land on two pages', cat: 'al-once'},
+          {group: 'Step 1 · You say it', sub: 'your words become committed records', cat: 'al-once'},
           {text: [
             '**You tell the Manager; the queue records your words.** The authority is `alloc_queue`, `alloc_holds` and `alloc_spikes` in `engine.sqlite3`, read through Room. 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) is a one-way display mirror, not YAML that callers edit for code to read. Entries record your order, class, care, note and unlined choice; holds record their reason and release. Use `oc.sh allocator_queue add "[ap:PROG]" --class CLASS --care CARE --note-file F` for a new entry, or `oc.sh allocator_queue set "[ap:PROG]" --note-file F` for an existing one. Supply the actual class, care and words; an absent entry is not a recorded policy. {{al-hold|Holds and release}}',
             '**Your seat ladders are typed records,** changed by authorized allocator acts and read through `Room.allocator_ladders`. 🪜 SEAT LADDERS ([ap:UM3CSW]) is their one-way display mirror: preferred, acceptable and last-resort rungs, with the roles each ladder serves. Editing the display does not change a launch.',
             '**A ruling for the allocator itself** (*go live*, *freeze*, a hold, a pin) goes to it as a message from the Manager: `oc.sh steer --sid ‹allocator id› --rules --file F`. It records the ruling at the top of its page and obeys it until you lift it.',
             'What each field changes, and how to say it: {{al-you|What you say}}.',
           ]},
-          {group: 'Step 2 · The meters are read', sub: 'every five minutes; a fresh reading at each wake', cat: 'al-ask'},
+          {group: 'Step 2 · The meters are read', sub: 'an explicit read, with each observation\'s source time', cat: 'al-ask'},
           {text: [
             '**The usage database records calls and quota observations.** `oc.sh posture` reads recorded calls from `usage.sqlite` for the last six hours and groups their USD and counts by program, family and actual Room session role. A missing role stays not recorded; titles and agent names do not fill it.',
             '**Provider evidence is read through its owners.** Live posture reads F1 Claude meters and the registered provider adapters, preserving windows, balances, status, source and observation time. A failed observation remains not known, not a band or available room. `usage_db pace` is a separate display-only latest-window calculation, not the old burn/ratio/band report.',
@@ -1803,7 +1803,7 @@ window.opcHelpContent = {
           {group: 'Step 3 · The allocator decides', sub: 'the declared role and current holder', cat: 'al-correct'},
           {text: [
             '**The allocator is the current holder of role:allocator.** Read its actual seat and session through Room; `config/standing_roles.toml` declares its `allocator_agent` ladder and instruction pages, not a fixed model in this guide. Its job page is [ap:51IP7G], with records in the 🎛️ ALLOCATOR Dock ([ap:5HJ140]). **Historical 18 November observation:** Allocator-001 went live at about 14:40 UTC; Allocator-002 began coverage at about 14:53, with its first wake at 15:00. Those dated sessions are not the current holder or enablement evidence.',
-            '**One wake, in order:** read the posture first, then the status page, then, for each running program that is neither held nor unlined, listed or not, the cheapest record that places it (its spend, its own latest words, its state record); judge each subscription by its band; settle the logins; decide each program\'s posture by the default steps; act; write a ⏱️ record of the wake; set a timer for the next one, 50 minutes off (sooner near a reset or a wall).',
+            '**One wake, in order:** read posture and the committed queue, then the actual evidence needed to place each program; apply the job\'s authorized judgment rules, commit any changed directive and record the wake. Bands, login proposals and runaways are not computed by posture. The required automatic schedule, completed-wake coverage and policy calculations remain unresolved; a timed ring or an authored record is not that integration.',
             '**The default steps, in one line:** at a wall, close that subscription to the program; when hot, the lowest program in your order steps down first (a cheaper seat, then one worker fewer, then a pause); when cold with room that would go unused, step up in your order; otherwise send nothing.',
             'The rules, with their numbers: {{al-decides|What it decides}}.',
           ]},
@@ -1827,8 +1827,8 @@ window.opcHelpContent = {
           {table: {
             columns: ['What', 'Who decides', 'How'],
             rows: [
-              ['Your programs\' order, how much each matters, how careful each must be, holds, notes, heavy days ahead', '**You**', 'Said to the Manager; written on the status page.'],
-              ['Which models may fill each role, best first', '**You**', 'Your seat ladders page.'],
+              ['Your programs\' order, how much each matters, how careful each must be, holds, notes, heavy days ahead', '**You**', 'Said to the Manager; authorized acts commit the typed queue, hold and spike records, then publish their display.'],
+              ['Which models may fill each role, best first', '**You**', 'Authorized acts change the committed ladder records; Room supplies them and the page displays them.'],
               ['Current provider windows, balances, selected logins and recorded spend', '**Code reads facts**', '`oc.sh posture`; missing evidence stays not known.'],
               ['Pace, burn, ratio, band and which login should take new work', '**Policy judgment; automatic production unresolved**', 'The posture reader does not compute these decisions. A job-page formula is not a current output field.'],
               ['Each program\'s posture: how many workers, closed subscriptions, default seats, its next Conductor', '**The allocator**, by judgment', 'The default steps on its job page; it may depart from them with a stated reason.'],
@@ -1850,15 +1850,15 @@ window.opcHelpContent = {
           '**Tell the Manager what matters, in your words.** Authorized acts record queue, hold, spike and ladder choices in `engine.sqlite3`; Room reads them. The two Workflowy pages display those records in one direction, not as a second input channel.',
         ],
         cards: [
-          {cat: 'al-once', title: 'The status page', lines: [
-            'Your programs in order, the most important first, each with how much it matters (class), how careful it must be (care), a hold with its reason, or a note in your words; and any heavy day you plan (spikes). 🎛️ ALLOCATOR QUEUE, [ap:153CP4].',
+          {cat: 'al-once', title: 'The queue display', lines: [
+            'The one-way mirror of committed queue, hold and spike records: program order, class, care, reasons, notes and planned heavy days. Room reads the authority in `engine.sqlite3`; 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) displays it.',
           ]},
-          {cat: 'al-format', title: 'The seat ladders', lines: [
-            'For each kind of role, the seats you allow, best first, in three rungs; which role uses which ladder; and the rules that are never traded. 🪜 SEAT LADDERS, [ap:UM3CSW].',
+          {cat: 'al-format', title: 'The ladder display', lines: [
+            'The one-way mirror of committed ladders, their role assignments and three tiers of seats. Starts read `Room.allocator_ladders`, not 🪜 SEAT LADDERS ([ap:UM3CSW]) as an input page. Your policy rules still govern the allocator\'s choices.',
           ]},
         ],
         items: [
-          {group: 'On the status page', sub: 'one entry per program, in your order', cat: 'al-once'},
+          {group: 'In the committed queue', sub: 'one entry per program, in your order', cat: 'al-once'},
           {
             id: 'al-order', cat: 'al-once', name: 'Your order', toc: 'Order',
             in: 'Which program matters most. The list\'s order is the only priority.',
@@ -2021,11 +2021,11 @@ window.opcHelpContent = {
           {
             id: 'al-ladders', cat: 'al-format', name: 'Your seat ladders', toc: 'Seat ladders',
             in: 'For each kind of role, the models you allow, best first.',
-            lives: 'Three rungs: `preferred`, `acceptable`, `last_resort`; a seat on no rung never runs there. A hot subscription moves a role down to its next rung on an open one; the `rules:` are never traded.',
+            lives: 'The ladder walk uses three tiers: `preferred`, `acceptable`, `last_resort`. An explicit model request or an admitted explicit agent can return without ladder membership. The allocator\'s policy still requires its proposed cast to stay on your authorized ladders and obey your rules.',
             back: '**You** choose the seats; authorized acts commit them; the allocator and starts read Room.',
             brief: [
               {title: 'What it is for', lines: [
-                'When the allocator moves a role off a hot or closed subscription, it takes the next rung of that role\'s ladder on an open one; when room would go unused, it may move a role up. It never names a seat that is not on the role\'s ladder.',
+                'Moving down when hot and up when room would expire is the allocator\'s policy, not an automatic response from the chooser: `choose_seat` does not rank by band. An admitted explicit request can return separately from the ladder walk, so rung membership is not a universal launch predicate. Complete automatic policy integration remains unresolved.',
               ]},
               {title: 'The rules, never traded', lines: [
                 'No model made in China in a restricted/company-facing program (example: `rule:no_chinese`); deciding roles on Claude unless the ladder lists another model; maker and adjudicator from different families; Grok never above GLM for implementers; OpenRouter only for the named cash seats.',
