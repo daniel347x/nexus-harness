@@ -11,6 +11,18 @@ def _section(heading: str) -> str:
     return text.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
 
 
+def test_boom_source_docs_separate_live_brief_gaps_from_fixture_orientation():
+    import inspect
+    import oc_view_story
+
+    gather_doc = inspect.getdoc(oc_view_story.gather_program)
+    frame_doc = inspect.getdoc(oc_view_story.frame_text)
+    assert "Room-backed Brief assignments remain not known" in gather_doc
+    assert "historical reports, Briefs and Conductor numbers stay whole" not in gather_doc
+    assert "non-Room fixture inputs" in frame_doc
+    assert "does not discover invocation Briefs" in frame_doc
+
+
 def test_reading_seat_examples_separate_assignment_from_generation_resume():
     text = _section("Read once, independent seat jobs")
     for obsolete in ("--pre-pass", "--extend", "--line", "sol-fast",

@@ -746,11 +746,14 @@ def _frame_item(item):
 #   id=oc-view-story@frame_text,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The one frame builder: the orientation every boom reader gets first (the direct and gathered writer through build_prompt, the standing and delta gatherer and the tool gatherer inline in their first message, the answering agent), the 📇 card whole (its Purpose, then its Result and Owed as a dated snapshot, card_frame) and then the SkyView, the current Briefs and a quick program's assignment whole; tool mode appends its other-sources index after it, and fit_frame is its long-frame fallback.,
+#   comment=Join card_frame and the selected orientation items for every boom reader; Room-backed invocation Briefs remain not known rather than discovered here, while explicit non-Room fixture Brief items retain their selected order and fit_frame shaping. Tool mode appends its other-sources index separately.,
 # ]
 def frame_text(card, items) -> str:
-    """The packet's `orientation`: card_frame(card), then each orientation item (select_sources' selected SkyView,
-    current Briefs and quick assignment, in their selected order) whole, or as fit_frame shaped it."""
+    """Join card_frame(card) and the selected orientation items, whole or as fit_frame shaped them.
+
+    Selected SkyView and quick assignment items keep their order. Brief items from
+    non-Room fixture inputs remain supported; this function does not discover invocation Briefs.
+    """
     return "\n\n".join(part for part in (card_frame(card), *(_frame_item(item) for item in items)) if part)
 
 
@@ -1940,7 +1943,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Gather one program's live-only scry, Room.program/Room.program_kind plus Room-backed Conductor tenures reporting Briefs honestly as not known with zero prose parsing or Room.messages sweeps (failing visibly on Room error; optional injectable room for offline Store.memory tests), and earlier-record Docks strictly from Unit 7's cut ledger (oc_archive_cut.ledger_read(), failing closed on ledger_malformed/ledger_torn_tail while surfacing errors and repair receipts visibly; zero YAML/regex/sibling heuristics).,
+#   comment=Gather one program's live-only scry and archive-inclusive omission metadata, Room.program/Room.program_kind pointers and complete Room-backed tenures with Briefs explicitly not known; no root-note registry or message prose becomes an invocation reading set. Earlier-record Docks come strictly from Unit 7's cut ledger, with gaps and ledger errors explicit; an injected Room supports offline tests.,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False,
@@ -1959,8 +1962,10 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     program's own records placed after the root and before its live rows, with
     ``result["earlierRecords"]`` and one source-qualification line naming them.
     The registry is Room's complete tenure history (every cursor page, oldest number
-    first), so historical reports, Briefs and Conductor numbers stay whole even when
-    the root mirror's own `sessions:` list is empty.
+    first), independent of the root mirror's authored `sessions:` list.
+    Room-backed Brief assignments remain not known; no message prose or root-note
+    registry reconstructs them. Report pointers and ordinary selected records remain
+    distinct from a first-class invocation reading set.
     The root's scry is live-only: an archive planted under a live root (a unit
     "archived whole for size") is not read back in full on every gather. One
     metadata-only, archive-inclusive peek finds each such subtree, and the packet

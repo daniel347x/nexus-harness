@@ -463,6 +463,31 @@ def test_ignition_help_names_optional_human_present_input_without_extra_authorit
         )
 
 
+def test_boom_packet_help_uses_live_inventory_and_room_owned_pointers() -> None:
+    text = "\n".join(_load_help_strings(entry_id="boom-stages"))
+    assert "live-only program inventory" in text
+    assert "Room program pointers" in text
+    assert "cut ledger" in text
+    assert "archive-inclusive metadata" in text
+    assert "the Briefs and reports on its registry" not in text
+
+
+def test_boom_frame_help_keeps_missing_live_briefs_distinct_from_fixture_selection() -> None:
+    text = "\n".join(_load_help_strings(entry_id="boom-stages"))
+    assert "`Current Briefs: not known`" in text
+    assert "non-Room fixture inputs" in text
+    assert "per-invocation Brief projection remains unresolved" in text
+    assert "all the Briefs on the newest Conductor" not in text
+
+
+def test_brief_glossary_does_not_promote_authored_registry_rows_to_current_readings() -> None:
+    text = "\n".join(_load_help_strings(entry_id="glossary"))
+    assert "repeatable `--brief`" in text
+    assert "authored registry row is not a managed invocation assignment" in text
+    assert "live invocation Brief projection is not known" in text
+    assert "the current Briefs are the current Conductor's" not in text
+
+
 def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> None:
     brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
     for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
