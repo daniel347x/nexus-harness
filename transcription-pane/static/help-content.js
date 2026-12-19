@@ -3945,7 +3945,7 @@ window.opcHelpContent = {
         ]},
         {section: 'ps-relay', kind: '3 · The relay series', sub: 'cheap legs, DeepSeek first, a script between them', cells: [
           'A Claude pre-pass; its fork, the [[series author]], writes the zero-decision spec and every prompt. GPT tests, one reading on the legs\' own seat, the [[spec audit]], then [[LOCK]].',
-          'Up to sixteen legs a [[relay series|series]], step-up legs included, on one [[standing prompt]]: cheap step-down legs (DeepSeek first), GPT for a step-up or a frontier piece. The relay, a script, starts and checks each leg, with no Conductor between.',
+          'Up to sixteen legs a [[relay series|series]], step-up legs included, on one [[standing prompt]]. The current runtime advances through explicit `relay step` calls by the program-seat holder, including between stages; arming does not run the whole series.',
           'A free scripted [[pre-screen]], then the split series audit: GPT finds blind-first, Claude rules. The series author amends the prompt for the next series.',
         ]},
         {section: 'ps-heavy', kind: '4 · Without pre-passes', sub: 'the older full program · not used now', cells: [
@@ -3958,7 +3958,7 @@ window.opcHelpContent = {
       why: [
         '**A pre-pass reads once.** Every fork inherits its whole reading, so each prompt author, the consolidator and every later planner starts warm instead of reading it all again. {{ps-full|The full program}}',
         '**A cheap implementer builds exactly what it reads.** With DeepSeek the decisions move into the plan, the tests come first, a reader checks each prompt, and the work is checked from outside. {{ps-deepseek|With DeepSeek}}',
-        '**The relay runs many cheap legs on one prompt.** A script makes the checks a Conductor would make by hand, so the Conductor wakes once a series, or at the first real trouble. {{ps-relay|The relay series}}',
+        '**The relay records many legs on one prompt.** The Conductor advances the current runtime with explicit `relay step` calls and uses the existing completion ring while a stage is in flight. Scripted landing checks, the pre-screen and the split audit remain. {{ps-relay|The relay series}}',
         '**Every seat here names its page.** Seats move on CAST and the seat ladders, so each row says where its seat is set: read that page for today\'s seat. {{ps-where|Where each seat is set}}',
       ],
     },
@@ -4296,7 +4296,7 @@ window.opcHelpContent = {
         title: 'The relay series',
         sub: 'cheap legs, DeepSeek first, a script between them',
         lead: [
-          '**For a unit that needs several cheap legs: the Brief Template RELAY SERIES [ap:L3WEGW], cited beside the Universal template.** Cheap legs, DeepSeek first, take the unit\'s [[piece|pieces]] in order, on one frontier-written [[standing prompt]] per [[relay series|series]]. The relay, a script, starts each leg and checks every landing with no Conductor between, then closes the series with a free [[pre-screen]] and a split audit. The Conductor wakes once a series, or at the first real trouble.',
+          '**For a unit that needs several legs: the Brief Template RELAY SERIES [ap:L3WEGW], cited beside the Universal template.** Legs take the unit\'s [[piece|pieces]] on one frontier-written [[standing prompt]] per [[relay series|series]]. In the current runtime, `start` arms the series and the program-seat holder advances it with explicit `relay step` calls. Landing checks, the scripted [[pre-screen]] and the split audit remain; autonomous whole-series progress and the operating guidance\'s no-per-leg Conductor work remain unresolved requirements, not effects of arming.',
           '**Doubt goes up to a frontier model, never down.** Unsure finished work goes to the audit; a piece a leg hands up goes to the GPT step-up seat; a doubted high-risk piece that later pieces build on stops the series for one [[piece check]].',
         ],
         cards: [
@@ -4304,7 +4304,7 @@ window.opcHelpContent = {
             'The step-down and step-up seats have no ladder rows yet (`step_down`, `step_up`), so a series is armed with the template\'s interim lists. `series_authors` and `test_authors` are on the ladders now, each starting at the template\'s interim seat: Claude Opus 5.5 · max for the series author, GPT-6.1 Sol · max for the test author.',
           ]},
           {cat: 'ib-batch', title: 'What the script holds', lines: [
-            'No seat of its own: `oc.sh relay start` runs the lists it is armed with, each tried in order when one fails to start. A used-up step-up list never falls back to the step-down list: the series finishes what does not depend on that piece, then waits.',
+            'No model of its own. `oc.sh relay start` records the supplied cast and prepared first leg; `oc.sh relay step` advances stages through `Runtime.start_stage` and `choose_seat` under the actual program policy. A detached owner or one long background wait does not drive the series.',
           ]},
         ],
         items: [
@@ -4374,10 +4374,22 @@ window.opcHelpContent = {
           },
           {group: 'The legs', sub: 'the relay runs them', cat: 'ib-answer'},
           {
-            id: 'ps-r-relay', cat: 'ib-batch', name: 'The relay', cmd: 'oc.sh relay start', tag: 'a script, no model',
-            in: 'Starts each leg on its seat, runs fixed checks on every landing (each with one action: flag, back, step up or stop), and at the series\' end runs the pre-screen and the audit pair. One background wait is the Conductor\'s only wake. Every fact is committed to the `relay_*` tables in `engine.sqlite3` by one typed verb — `relay land` for a leg\'s hand-up (including `--step-up`, `--doubts` and `--flag-detail`), `relay piece-check submit`, `relay audit finder-complete`, `relay audit verdict` — and the Workflowy sockets, pages and report are one-way copies; before the relay\'s migration every one of those writes exits 75 and nothing is written.',
+            id: 'ps-r-relay', cat: 'ib-batch', name: 'The relay', cmd: 'oc.sh relay start --series "[ap:SERIES]" --program "[ap:ROOT]" --agent AGENT --audit "[ap:AUDIT]" --finder-agent FINDER --adjudicator-agent ADJUDICATOR', tag: 'a script, no model',
+            in: '`start` arms a format-3 series; `step` advances its legs, landing checks, pre-screen and audit stages. Each stage releases only after its passed completion ring and committed typed row. `relay land` commits a held hand-up, not credited progress; `step` evaluates it. Piece checks and audits have their own typed submission verbs. The `relay_*` tables in `engine.sqlite3` own those facts; Workflowy sockets, pages and reports are one-way copies.',
             lives: 'No model: the seats are the lists it is armed with.',
-            back: 'Its code: `scripts/oc_relay.py` (`record_submission`, `cast_from_args`, `start_with_fallback`, `next_seat`) over `scripts/engine/relay/store.py` (`RelayStore`); the relay guidance [ap:24ZVP5].',
+            back: 'Its code: `scripts/oc_relay.py` (`start`, `step_series`, `Runtime.start_stage`, `record_submission`) over `scripts/engine/relay/store.py` (`RelayStore`); `Runtime.start_stage` uses `oc_seat_posture.choose_seat`. Operating requirements: the relay guidance [ap:24ZVP5].',
+            runLabel: 'Arm, then advance with actual prepared inputs',
+            run: [
+              'oc.sh relay start --series "[ap:SERIES]" --program "[ap:ROOT]" --agent AGENT --audit "[ap:AUDIT]" --finder-agent FINDER --adjudicator-agent ADJUDICATOR',
+              'oc.sh relay step --series "[ap:SERIES]" --json',
+              '# on the existing stage completion ring, inspect current status and call step again',
+              '# AGENT, FINDER, ADJUDICATOR and page handles are actual authorized inputs',
+            ],
+            fields: [
+              ['Arming alternatives', 'The example uses an audit Dock and both auditor agents. A repair round instead uses `--round`; choose exactly one of `--audit` and `--round`. P0 or a frontier-routed piece also requires `--implementer-agent`. The first socket, standing prompt and audit slots must already be prepared.'],
+              ['While a stage runs', 'Retain its actual M1 or BACK input and existing completion ring. `oc.sh relay wait --series "[ap:SERIES]"` records that active stage ring and returns immediately; it does not run a waiting daemon or prove series completion. Call `step` first when arming has not started a stage.'],
+              ['Submissions', 'Use the actual recorded series, leg number, check ID or audit ID. An authored Result or page title is not the typed submission, and a ring alone supplies no missing verdict.'],
+            ],
           },
           {
             id: 'ps-r-down', cat: 'ib-answer', name: 'Step-down legs', tag: 'the legs\' default seat',
@@ -4405,30 +4417,33 @@ window.opcHelpContent = {
             back: 'The seat ladders [ap:UM3CSW], `implementers`; armed with `--implementer-agent`.',
           },
           {
-            id: 'ps-r-check', cat: 'ib-answer', name: 'Piece check', cmd: 'oc.sh relay piece-check submit', tag: 'when the relay stops `check_due`',
+            id: 'ps-r-check', cat: 'ib-answer', name: 'Piece check', cmd: 'oc.sh relay piece-check submit --series "[ap:SERIES]" --check-id CHECK_ID --verdict VERDICT', tag: 'when the relay stops `check_due`',
             in: 'A planned or doubted high-risk piece with pieces still to build on it stops the series; one GPT session checks that piece and ends with one line: accept, repair (cheap or frontier), or contract. The checker commits that line itself through `oc.sh relay piece-check submit` — a typed row, never a title the relay reads.',
             lives: 'GPT-6.1 Sol · max, never the series\' finder\'s session.',
             back: 'The seat ladders [ap:UM3CSW], `findings` (role `piece checker`); the relay guidance [ap:24ZVP5], *The piece check*.',
+            fine: ['- CHECK_ID is the actual recorded check. VERDICT is its actual `accept`, `repair: cheap`, `repair: frontier` or `contract` outcome; quote a multiword value.'],
           },
           {group: 'Back end', sub: 'closing each series', cat: 'ib-sort'},
           {
-            id: 'ps-r-prescreen', cat: 'ib-batch', name: 'Pre-screen', cmd: 'oc.sh relay prescreen', tag: 'a script, no model',
+            id: 'ps-r-prescreen', cat: 'ib-batch', name: 'Pre-screen', cmd: 'oc.sh relay prescreen --series "[ap:SERIES]"', tag: 'a script, no model',
             in: 'The facts at the series\' end, before any auditor reads: the done-when trace, the base tests run blind, test integrity, every departure and unsure item, a process scan. Evidence, never a verdict.',
             lives: 'No model, no cost.',
             back: 'Its code: `scripts/oc_relay.py` (`build_prescreen`); the relay template [ap:L3WEGW], *The series audit*.',
           },
           {
-            id: 'ps-r-finder', cat: 'ib-sort', name: 'Finder, blind-first', cmd: 'oc.sh relay audit finder-complete',
+            id: 'ps-r-finder', cat: 'ib-sort', name: 'Finder, blind-first', cmd: 'oc.sh relay audit finder-complete --series "[ap:SERIES]" --audit-id AUDIT_ID',
             in: 'Starts in the blind worktree (the head with the series\' test changes undone), writes and runs its own tests of the contract, and only then reads the legs\' tests and story. It commits its finish through `oc.sh relay audit finder-complete`; only then does the adjudicator start.',
             lives: 'GPT-6.1 Sol · max; the same in a company-facing program.',
             back: 'The seat ladders [ap:UM3CSW], `findings`; FINDINGS AUDITOR [ap:0D68PV] §2a; armed with `--finder-agent`.',
+            fine: ['- AUDIT_ID names the actual recorded finder stage, not a guessed page title. Its committed completion and passed ring precede adjudicator release.'],
           },
           {
-            id: 'ps-r-adj', cat: 'ib-sort', name: 'Adjudicator', cmd: 'oc.sh relay audit verdict',
+            id: 'ps-r-adj', cat: 'ib-sort', name: 'Adjudicator', cmd: 'oc.sh relay audit verdict --series "[ap:SERIES]" --audit-id AUDIT_ID --verdict VERDICT --confidence CONFIDENCE',
             in: 'Rules on every finding and every departure and marks each repair cheap or frontier. GO: the next series. AMEND: a remediation chain, whose rounds may run as short series of their own. Its verdict, confidence and Work Order items are one typed row — `--verdict`, `--confidence` and `--work-order-json` — and its page title is a copy of them.',
             lives: 'Claude Opus 5.5 · max.',
             back: 'The seat ladders [ap:UM3CSW], `deciding`; ADJUDICATOR [ap:7NE7MN] §2a; armed with `--adjudicator-agent`.',
             fields: [
+              ['Required values', 'Use the actual recorded AUDIT_ID, VERDICT (`GO`, `AMEND` or `NO-GO`) and CONFIDENCE (`high`, `med` or `low`). Supply typed Work Order items from their actual JSON file with `--work-order-json F` when present.'],
               ['Placement', 'Every series at first; after two clean series the next two may share one audit; never in a critical program; no series is left out of every audit.'],
               ['Its prompts', 'Written by the series author before the series\' first leg lands (F5); the relay fills in the base, the head and the pre-screen.'],
             ],
@@ -4442,7 +4457,7 @@ window.opcHelpContent = {
           {group: 'Support', sub: 'beside the series', cat: 'ib-record'},
           {
             id: 'ps-r-conductor', cat: 'ib-record', name: 'Conductor',
-            in: 'Arms each series with one command and one background wait, rules on every stop by [[DECISION]], and calibrates each verdict. Nothing per leg.',
+            in: 'Arms the series, calls `relay step` after arming and on each stage wake, and retains the actual stage input and completion ring. It rules on stops by [[DECISION]] and calibrates verdicts. The operating requirement for no per-leg Conductor work remains unresolved in this explicit-step runtime.',
             lives: 'Kimi K3.1 Pro · max first; a critical program keeps it on Claude Opus 5.5 · xhigh.',
             back: 'The seat ladders [ap:UM3CSW], `conductor`; the relay template [ap:L3WEGW], *Care*.',
             fine: [
@@ -4506,7 +4521,7 @@ window.opcHelpContent = {
           {group: 'The code', cat: 'ib-batch'},
           {list: [
             ['`scripts/oc_seat.py`', '`dispatch --lead` starts an ordinary lead seat with the caller\'s agent, program and socket; the socket supplies its reading assignment. `fork --base ID --socket S` gives a fork its own job. `resume` starts a native generation without sending input.'],
-            ['`scripts/oc_relay.py`', 'The relay. `cast_from_args` and `leg_agents` take the armed lists; `start_with_fallback` tries each in order; `defer_step_up` makes the series wait rather than step down; `next_seat` picks each leg\'s pieces; `build_prescreen` and `run_audit_pair` close the series. No seat is written into it.'],
+            ['`scripts/oc_relay.py`', '`start` arms the series; `step_series` advances it under the actual program-seat holder. `Runtime.start_stage` uses `choose_seat`, dispatches the stage and records its actual input. `record_submission` commits typed hand-ups and verdicts; a passed ring plus that row releases the stage. `build_prescreen` and step-driven `run_audit_pair` close the series. `RelayStore` owns the records; Workflowy is a one-way projection.'],
           ]},
           {group: 'The step-up, shape by shape', cat: 'ib-relay'},
           {note: '**Two shapes, two step-ups, each from its own page.** With DeepSeek in the full program: `quick-sol61-high`, from CAST *Fallbacks*. In a relay series: `quick-sol61-xhigh`, then `quick-sol61-max`, the relay template\'s interim list until a `step_up` ladder row exists.'},

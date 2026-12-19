@@ -14,6 +14,8 @@ import shlex
 import subprocess
 import sys
 
+import pytest
+
 PANE_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = PANE_DIR.parent
 HELP_CONTENT = PANE_DIR / "static" / "help-content.js"
@@ -51,6 +53,67 @@ console.log(JSON.stringify(out));
 """
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=15)
     return json.loads(proc.stdout)
+
+
+def test_relay_help_explains_explicit_steps_and_committed_completion():
+    text = "\n".join(_load_help_strings(entry_id="ps-r-relay"))
+    assert "start` arms" in text
+    assert "step` advances" in text
+    assert "passed completion ring" in text
+    assert "committed typed row" in text
+    assert "exit 75" not in text
+    assert "migration" not in text
+    assert "one background wait" not in text.lower()
+    conductor = "\n".join(_load_help_strings(entry_id="ps-r-conductor"))
+    assert "each stage wake" in conductor
+    assert "relay step" in conductor
+    assert "Nothing per leg" not in conductor
+
+
+def test_relay_shape_overview_does_not_promise_detached_series_execution():
+    text = "\n".join(_load_help_strings(entry_id="shapes"))
+    assert "no Conductor between" not in text
+    assert "Conductor wakes once a series" not in text
+    assert "One background wait" not in text
+    assert "explicit `relay step`" in text
+    assert "existing completion ring" in text
+
+
+def test_relay_help_source_index_names_current_stage_owners():
+    for entry in ("ps-r-relay", "ps-where"):
+        text = "\n".join(_load_help_strings(entry_id=entry))
+        assert "step_series" in text
+        assert "Runtime.start_stage" in text
+        assert "start_with_fallback" not in text
+        assert "choose_seat" in text
+
+
+@pytest.mark.parametrize(
+    ("entry", "verb", "required"),
+    [
+        ("ps-r-relay", ["start"], ["--series", "--program", "--agent", "--audit", "--finder-agent", "--adjudicator-agent"]),
+        ("ps-r-check", ["piece-check", "submit"], ["--series", "--check-id", "--verdict"]),
+        ("ps-r-prescreen", ["prescreen"], ["--series"]),
+        ("ps-r-finder", ["audit", "finder-complete"], ["--series", "--audit-id"]),
+        ("ps-r-adj", ["audit", "verdict"], ["--series", "--audit-id", "--verdict", "--confidence"]),
+    ],
+)
+def test_relay_help_commands_supply_required_stage_arguments(entry, verb, required):
+    import oc_relay
+
+    strings = _load_help_strings(entry_id=entry)
+    commands = [text for text in strings if text.startswith("oc.sh relay ")]
+    assert commands
+    argv = shlex.split(commands[0])[2:]
+    assert argv[:len(verb)] == verb
+    for flag in required:
+        assert flag in argv, (entry, flag, commands[0])
+    parsed = oc_relay.parser().parse_args(argv)
+    assert parsed.series == "[ap:SERIES]"
+    if "--check-id" in required:
+        assert parsed.check_id == "CHECK_ID"
+    if "--audit-id" in required:
+        assert parsed.audit_id == "AUDIT_ID"
 
 
 def test_allocator_order_help_separates_rank_facts_from_policy_steps():
