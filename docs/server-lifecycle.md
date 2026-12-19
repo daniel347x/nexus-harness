@@ -18,6 +18,11 @@ mode is refused (exit 2) before anything runs.
 
 ## Activate changes without a restart
 
+On first setup, create the user-owned, writable quick-worker doctrine directory in WSL:
+`sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 /var/lib/opencode-companion/quick-worker`.
+The installer preflights this directory before any installed-file mutation.
+This is the installer's directory preflight, not session admission.
+
 Install this repo's files while sessions keep running, from PowerShell:
 
 ```powershell
@@ -25,8 +30,9 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ```
 
 Edit the repository copies, commit and push, then run `--activate`. It runs the same throwaway-server check as a
-restart **before routine installation**, then uses the same installer for `config/opencode.json`, `prompt_composer`
-outputs (`~/AGENTS.md` and `~/.local/share/opencode-companion/quick-worker/AGENTS.md`) and rendered
+restart **before routine installation**, then uses the same installer for `config/opencode.json`, strict `prompt_composer`
+outputs (`~/AGENTS.md`, `/var/lib/opencode-companion/quick-worker/AGENTS.md` and, during Phase A,
+`~/.local/share/opencode-companion/quick-worker/AGENTS.md`) and rendered
 OpenCode agents from `config/agents.toml` + `agents/prompts/`. Its plugin handling removes legacy copied companion
 files rather than copying `plugins/*.ts`. The candidate handler can move specifically identified
 installed foreign-plugin load failures into a dated backup and probe again before its final judgment.

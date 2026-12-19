@@ -125,14 +125,21 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    **Check:** the configured folders are the intended actual destinations;
    NEXUS `system.archives.list` reads the intended Workflowy archive folder.
 
-8. **WSL · first OpenCode service and payload proxy start.** Install the payload
+8. **WSL · first OpenCode service and payload proxy start.** First create the
+   user-owned, writable quick-worker doctrine directory:
+   `sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 /var/lib/opencode-companion/quick-worker`.
+   The installer preflights this directory before any installed-file mutation.
+   Install the payload
    proxy system unit (`bash proxy/oc_payload_proxy.sh install` →
    `oc-payload-proxy.service`), then from the companion root in a WSL login
    shell run `bash scripts/restart_oc_server.sh` **for the cold first start,
    when OpenCode is not running**. It probes the master config (`prompt_composer`
-   strict validation plus throwaway server), installs `opencode.json`, plugins,
-   rendered OpenCode agents, and `prompt_composer` doctrine files (`~/AGENTS.md`
-   and `~/.local/share/opencode-companion/quick-worker/AGENTS.md`), reloads
+   strict validation plus throwaway server), installs rendered `opencode.json`
+   referencing the bound plugin directory, catalog-rendered OpenCode agents,
+   and strict `prompt_composer` doctrine: worker instructions at `~/AGENTS.md`,
+   quick-worker instructions at `/var/lib/opencode-companion/quick-worker/AGENTS.md`
+   and, during Phase A, `~/.local/share/opencode-companion/quick-worker/AGENTS.md`.
+   It removes legacy copied companion plugins while preserving foreign plugins, reloads
    `oc-payload-proxy.service`, and starts the registered OpenCode service with
    its loopback settings. `--activate` is for updating a running service without
    replacing it, not for installing into an absent service. On an existing
