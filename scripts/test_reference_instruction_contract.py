@@ -119,6 +119,26 @@ def test_seat_follow_up_reference_uses_real_room_and_input_contract():
     assert "not known" in text
 
 
+def test_fresh_seat_effort_reference_uses_catalog_and_selected_requests():
+    text = _section("Seat bases, follow-ups and live model preflight")
+    level = " ".join(text.split("**Thinking level (`--variant`):**", 1)[1]
+                     .split("- **Follow-up input:**", 1)[0].split())
+    assert "agent file" not in level
+    for current in ("config/agents.toml", "agent_catalog", "selected request",
+                    "ladder candidate", "explicit `--variant`", "not generated Markdown"):
+        assert current in level
+
+
+def test_base_fork_effort_reference_keeps_native_routes_distinct():
+    text = _section("Seat bases, follow-ups and live model preflight")
+    level = " ".join(text.split("**Thinking level (`--variant`):**", 1)[1]
+                     .split("- **Follow-up input:**", 1)[0].split())
+    assert "every fork copies it" not in level
+    for current in ("OpenCode `fork --base`", "recorded", "explicit `--model`",
+                    "self-fork", "Generation resume", "effective model", "cache"):
+        assert current in level
+
+
 def test_manager_fork_reference_names_conditional_boundary_and_title():
     text = _section("Manager forks")
     assert "OpenCode self-forks require" in text

@@ -349,10 +349,13 @@ changes need no service restart; installed plugin/config changes still use the e
   Nothing is kept warm and provider retention is not promised; a MISS never blocks a job or removes inherited reading.
   `fork --base ‹id› --socket "[ap:S]"` forks the parked top-level session (keeping the prompt-cache key shared with its
   source) and sends the one worker line (read the Primary Worker Clause, then your socket).
-- **Thinking level (`--variant`):** part of a session's model (`{providerID, id, variant}`). `create` stamps
-  `--variant` (else the agent file's `#variant`) on the base; every fork copies it and `resume` keeps it
-  (`fork --variant` / `resume --variant` switch it on that one session, which may miss the cache). Dispatched workers
-  run at their agent file's level unless `dispatch --variant`.
+- **Thinking level (`--variant`):** fresh `create` and `dispatch` use the selected request from the chooser.
+  Agent model/effort defaults come from `config/agents.toml` through `agent_catalog`, not generated Markdown.
+  A selected ladder candidate can supply its effort; an explicit `--variant` takes precedence there.
+  OpenCode `fork --base` inherits the recorded requested model and effort, with a separate `--variant` request
+  when changing the child's effort; it does not accept an explicit `--model`. This is distinct from the
+  Manager/Conductor self-fork paths. Generation resume is described separately below: it sends no assignment.
+  The requested choice, native effective model and observed cache usage are separate facts.
 - **Follow-up input:** write the authorized instruction in F and send it with
   `oc.sh steer --sid SID --writes --file F` for a work amendment. Choose the actual kind for other messages
   (`--rules`, `--writes` or `--asks`); a question requires its correlated answer, not a scraped turn.
