@@ -206,6 +206,29 @@ def test_relay_conductor_care_setting_is_not_an_enforcement_receipt():
     assert "careful" in text
 
 
+def test_shape_clock_support_is_frontier_whole_program_work():
+    strings = _load_help_strings(entry_id="ps-f-test")
+    assert "Wall-clock optimizer" in strings
+    text = " ".join(strings)
+    for current in ("wallclock_optimizers", "frontier", "every few hours",
+                    "tests and fixtures", "reading", "hand-overs", "audits"):
+        assert current in text
+    assert "test_sidecars" not in text
+    assert "DeepSeek V4.1 Flash · max, on Go, first" not in text
+
+
+def test_clock_glossary_keeps_old_display_names_without_the_cheap_sidecar_policy():
+    strings = _load_help_strings()
+    assert any(text.startswith("A frontier clock-mode seat") for text in strings)
+    value = next(text for text in strings if text.startswith("A frontier clock-mode seat"))
+    assert "tests and fixtures" in value
+    assert "whole program" in value
+    assert "every few hours" in value
+    assert "test analyst" in strings
+    assert "test sidecar" in strings
+    assert "test_sidecars" not in " ".join(strings)
+
+
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
     value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))

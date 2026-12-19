@@ -316,12 +316,14 @@ The script:
    `agents/prompts/` into `~/.config/opencode/agents/` (Claude Code and Antigravity agents are never installed;
    obsolete companion-managed files are removed by their inline header while foreign agent files are preserved), and
    strict `prompt_composer` outputs (`opencode_worker_doctrine` → `~/AGENTS.md` and `opencode_quick_doctrine` →
-   `agent_catalog.QUICK_WORKER_DIR/AGENTS.md`, also staged to the legacy
-   `~/.local/share/opencode-companion/quick-worker/AGENTS.md` during Phase A). It removes legacy copied companion plugins,
+   `agent_catalog.QUICK_WORKER_DIR/AGENTS.md` at `/var/lib/opencode-companion/quick-worker`).
+   The quick directory is checked for existence and writability before installed mutations;
+   the existing legacy quick-worker file is left untouched. It removes legacy copied companion plugins,
    preserves foreign plugins and removes any global `~/.config/opencode/AGENTS.md`.
-   Why home: OpenCode reads `~/AGENTS.md` as a project instruction file for every session located in home (every
-   conductor, seat, helper and worker), and never for a session outside it, such as the Manager's in
-   `manager-sessions` on `/mnt/e`, whose prompt is composed from `agents/prompts/manager.md`.
+   Home worker doctrine and quick doctrine are separate installation targets. Fresh `cmd_quick` supplies
+   the explicit `--cwd` or the managed quick directory to the client as `location.directory`, without
+   serializing managed lineage as native `parentID`. Caller arguments and installed files are
+   not proof of effective native instruction loading; inspect the actual session separately.
 5. Reloads the payload proxy via `systemctl reload oc-payload-proxy.service` when a provider routes through it (first:
    its drain has no deadline, a handoff ticket only 120 s).
 6. Asks the old service, when one runs, for a **PTY handoff**, as `--warm` does. A ticket selects the pidfd and I-9 verified SIGTERM

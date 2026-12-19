@@ -3939,7 +3939,7 @@ window.opcHelpContent = {
         title: 'The full program',
         sub: 'with pre-passes · frontier implementers',
         lead: [
-          '**The full program as it runs today: the Universal Brief Template [ap:CDRDBM].** You give the spine, the work you are thinking about (usually its implementers, sometimes a spec author or an auditor). The [[Conductor]] completes the support from the template\'s defaults without being asked: a [[pre-pass]], [[prompt author|prompt authors]], helpers almost always, a [[consolidator]] once results multiply, the [[test analyst]] above two implementers. An audit runs only when you allowed one.',
+          '**The full program as it runs today: the Universal Brief Template [ap:CDRDBM].** You give the spine, the work you are thinking about (usually its implementers, sometimes a spec author or an auditor). The [[Conductor]] completes the support from the template\'s defaults without being asked: a [[pre-pass]], [[prompt author|prompt authors]], helpers almost always, a [[consolidator]] once results multiply, and a frontier [[wall-clock optimizer]] in clock mode every few hours while the program continues. An audit runs only when you allowed one.',
           '**Read once, fork for each job.** The pre-pass reads the heavy background and stops. Each prompt author, the consolidator and every planner after the first is a new [[pre-pass fork|fork]] of that finished reading, with inherited background rather than a guaranteed warm first call. The workers run light: each is a fresh quick worker on the prompt a fork wrote for it.',
         ],
         cards: [
@@ -3947,7 +3947,7 @@ window.opcHelpContent = {
             'Every prompt author (a new fork for each job; one fork writes both halves of a [[split audit]]), the consolidator, and every planner after the first. A fork keeps its pre-pass\'s model and may change its [[thinking level]]. Auditors\' prompt authors fork a [[clean pre-pass]].',
           ]},
           {cat: 'ib-answer', title: 'Fresh sessions, each on a written prompt', lines: [
-            'The workers: the implementers, a spec author run light, the auditors, a [[readiness reading|readiness reader]], the test analyst and the helpers. Each starts with nothing but its prompt. The Conductor and the [[Navigator]] are seats of their own.',
+            'The workers: the implementers, a spec author run light, the auditors, a [[readiness reading|readiness reader]], the wall-clock optimizer and the helpers. Each starts with nothing but its prompt. The Conductor and the [[Navigator]] are seats of their own.',
           ]},
         ],
         items: [
@@ -4070,10 +4070,10 @@ window.opcHelpContent = {
             back: 'The seat ladders [ap:UM3CSW], `conductor`.',
           },
           {
-            id: 'ps-f-test', cat: 'ib-record', name: 'Test analyst', small: true, tag: 'above two implementers',
-            in: 'Reads where the program\'s test time went and rewrites its hot list for the prompt authors\' test plans; started beside long waits, never holding up the next worker.',
-            lives: 'DeepSeek V4.1 Flash · max, on Go, first.',
-            back: 'The seat ladders [ap:UM3CSW], `test_sidecars`; when: the Universal template [ap:CDRDBM] §7.',
+            id: 'ps-f-test', cat: 'ib-record', name: 'Wall-clock optimizer', small: true, tag: 'clock mode, every few hours',
+            in: 'Looks across the whole program for shorter wall-clock time: primary work, tests and fixtures, reading, hand-overs, audits, seats and the Conductor itself. It rewrites the one hot list and sends its Act-now rulings to the Conductor, beside ongoing work without holding up the next worker.',
+            lives: 'A frontier request from the current Room `wallclock_optimizers` ladder or another frontier seat explicitly authorized for the program; the actual exclusions, closures and background-role rules still apply.',
+            back: 'The Universal template [ap:CDRDBM] §7 and WALL-CLOCK OPTIMIZER [ap:3XGMY1], clock mode; the seat-ladders page [ap:UM3CSW] is a one-way display.',
           },
           {
             id: 'ps-f-planner', cat: 'ib-record', name: 'Planners', small: true, tag: 'only for a planning job',
@@ -4255,7 +4255,7 @@ window.opcHelpContent = {
             lives: 'DeepSeek for `repair: cheap` items; the step-up seat for `repair: frontier`.',
             back: 'The template [ap:64LSA4], item 13; REMEDIATION CHAIN [ap:TRNPMZ].',
           },
-          {note: '**Unchanged from the full program:** the consolidator, the test analyst, the Navigator, the planners and the helpers. The rows ([[RTM]]) stay an option, on by default for a new spec. {{ps-full|The full program}}'},
+          {note: '**Unchanged from the full program:** the consolidator, the wall-clock optimizer, the Navigator, the planners and the helpers. The rows ([[RTM]]) stay an option, on by default for a new spec. {{ps-full|The full program}}'},
           {group: 'Left out, and why', sub: 'relay pieces that do not fit a prompt per leg', cat: 'ib-batch'},
           {list: [
             ['The relay script', 'No script runs between legs: the Conductor is woken at every landing, so the landing checks are its own, by hand.'],
@@ -4438,7 +4438,7 @@ window.opcHelpContent = {
               '- A critical program retains the template\'s Claude-only Conductor requirement and authored `conductor: {only: [opus55-xhigh]}` setting. Setting [[care]] to `careful` is not proof that this authored restriction was enforced; inspect the actual selected request.',
             ],
           },
-          {note: '**As in the full program:** the helpers (CAST [ap:DDXU5A]), the test analyst (by time and test volume, never per leg), the Navigator, and the consolidator: at most one [[PREFIX]] a series, none when every unit runs in series, and the [[FINAL]] at the unit\'s close.'},
+          {note: '**As in the full program:** the helpers (CAST [ap:DDXU5A]), the wall-clock optimizer (clock mode, every few hours, never per leg), the Navigator, and the consolidator: at most one [[PREFIX]] a series, none when every unit runs in series, and the [[FINAL]] at the unit\'s close.'},
         ],
       },
       {
@@ -4484,7 +4484,7 @@ window.opcHelpContent = {
         items: [
           {group: 'The pages', cat: 'ib-you'},
           {list: [
-            ['🪜 SEAT LADDERS [ap:UM3CSW]', 'Your page. Every role\'s seats in three rungs (preferred, acceptable, last resort), and `roles:`, which role uses which ladder. The rows this tab names: `conductor`, `implementers`, `prompt_authors`, `consolidators`, `spec_authors`, `series_authors`, `test_authors`, `planners`, `findings`, `deciding`, `navigators`, `test_sidecars`. The `implementers` note: DeepSeek is on no implementer ladder; it implements through the relay\'s step-down row, and outside a relay only in a program you name, under the DeepSeek template.'],
+            ['🪜 SEAT LADDERS [ap:UM3CSW]', 'Your page. Every role\'s seats in three rungs (preferred, acceptable, last resort), and `roles:`, which role uses which ladder. The rows this tab names: `conductor`, `implementers`, `prompt_authors`, `consolidators`, `spec_authors`, `series_authors`, `test_authors`, `planners`, `findings`, `deciding`, `navigators`, `wallclock_optimizers`. The `implementers` note: DeepSeek is on no implementer ladder; it implements through the relay\'s step-down row, and outside a relay only in a program you name, under the DeepSeek template.'],
             ['✅ CAST [ap:DDXU5A]', 'Every agent and its model; its helper paragraph, the one place that names the helpers and their order; *Fallbacks*: where DeepSeek may implement, its step-up `quick-sol61-high`, and its seats under every guardrail of the DeepSeek template.'],
             ['🧱 UNIVERSAL BRIEF TEMPLATE [ap:CDRDBM]', 'The full program\'s pieces, when each runs, and the line that sends a Conductor to the DeepSeek template.'],
             ['🐋 … DEEPSEEK IMPLEMENTERS [ap:64LSA4]', 'What DeepSeek adds, item by item, and its knobs, its cast by ladder row among them.'],
@@ -4804,7 +4804,7 @@ window.opcHelpContent = {
                 '- **Each Project Map\'s root note:** its standing rules, which bind the prompts the Conductor writes, the models it may start and its test plans.',
               ]},
               {title: 'What it reads later, only when it uses the piece', lines: [
-                'The guidance for a prompt author, a reading pass, a test analyst or a planner, the first time it uses one. A job that needs no support reads nothing more.',
+                'The guidance for a prompt author, a reading pass, a wall-clock optimizer or a planner, the first time it uses one. A job that needs no support reads nothing more.',
               ]},
             ],
             fields: [
@@ -5613,12 +5613,12 @@ window.opcHelpContent = {
               ['**Prompt authors**', 'One fork per leg: the implementer\'s whole prompt.', '**The Conductor**, unasked: recommended before every worker.'],
               ['**Helpers**', 'Legwork for a worker: a sweep, a batch of reads, a test run. Each worker starts its own.', '**The worker.** The model is the current helper choice on CAST.'],
               ['**A consolidator**', 'One running record once results multiply, so that the next author need not read every Result.', '**The Conductor**, only when results reach about three.'],
-              ['**A test analyst**', 'Reads where the test time went, and rewrites the hot list for the next prompts.', '**The Conductor:** by default above two implementers.'],
+              ['**A wall-clock optimizer**', 'Looks across the whole program, including tests and fixtures, and rewrites its one hot list with Act-now rulings.', '**The Conductor:** clock mode every few hours beside ongoing work, under the Universal template §7.'],
               ['**An audit**', 'An independent check of the finished work.', '**You:** none unless you allowed one.'],
             ],
           }},
           {note: '**A spec-first variant** puts one more piece in front: a spec author writes the contract, it is reviewed and locked, and only then does the first implementer start. It is for work where a contract must be agreed before code. Other shapes are outside this tab.'},
-          {note: '**Where it is written:** the Universal Brief Template [ap:CDRDBM]: *The Pieces block* (a spine, the usual), §4 (implementers; partials are expected), §5 and §6 (history between pieces; the consolidator) and §7 (the test analyst). PRE-PASS AND FORKS [ap:EVN89Y]. The spec-first variant: SPEC-FIRST SINGLE UNIT [ap:J5H71G].'},
+          {note: '**Where it is written:** the Universal Brief Template [ap:CDRDBM]: *The Pieces block* (a spine, the usual), §4 (implementers; partials are expected), §5 and §6 (history between pieces; the consolidator) and §7 (the wall-clock optimizer). PRE-PASS AND FORKS [ap:EVN89Y]. The spec-first variant: SPEC-FIRST SINGLE UNIT [ap:J5H71G].'},
         ],
       },
       {
@@ -5675,7 +5675,7 @@ window.opcHelpContent = {
             rows: [
               ['Context targets by model and role, and each model\'s real window', '`CONTEXT_PROFILES` in `plugins/context-status.ts`; mirrored on CAST [ap:DDXU5A].'],
               ['Which model a Conductor, a worker, a prompt author or a helper runs on by default', 'CAST [ap:DDXU5A]. A quick launch\'s own fallbacks: ⚡ QUICK PROGRAM [ap:XUWU84], *For the Manager*, and `scripts/oc_quick.py`.'],
-              ['A consolidator at about three results; a test analyst above two implementers', 'The Universal Brief Template [ap:CDRDBM]: *The Pieces block*, §6 and §7.'],
+              ['A consolidator at about three results; a frontier wall-clock optimizer in clock mode every few hours', 'The Universal Brief Template [ap:CDRDBM]: *The Pieces block*, §6 and §7.'],
               ['A question to a Manager: at most 1,500 characters', 'THE SIDE CHANNEL [ap:RIXJ62], *Who may reach whom*.'],
               ['A quick Conductor\'s 30-minute timer while it waits for an answer', '⚡ QUICK PROGRAM [ap:XUWU84], step 5.'],
               ['A worker\'s question: `--wait --max 540`', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; the Program Interface [ap:O2QNOF] §6c.'],
@@ -7419,7 +7419,7 @@ window.opcHelpContent = {
         {term: 'Series author', text: 'In a relay series, the one Claude seat that holds the unit\'s design from the first draft to the last series: a fork of the pre-pass that writes the spec, the standing prompt and every test and audit prompt, and answers every report.'},
         {term: 'Pre-screen', text: '`oc.sh relay prescreen`: the facts at a series\' end, gathered by script before any auditor reads, with no model. Evidence, never a verdict.'},
         {term: 'Consolidator', also: ['consolidators'], text: 'Once results multiply, the agent that keeps the program\'s running record (a PREFIX), so the next prompt author reads one record instead of every result, and writes the FINAL when a scope closes.'},
-        {term: 'Test analyst', also: ['test sidecar'], text: 'A cheap quick worker that reads where a program\'s test time went and rewrites its hot list for the prompt authors\' test plans. On by default above two implementers.'},
+        {term: 'Wall-clock optimizer', also: ['test analyst', 'test sidecar'], text: 'A frontier clock-mode seat that looks across the whole program for shorter wall-clock time, including tests and fixtures, reading, waits, hand-overs, audits, seats and the Conductor. It runs every few hours beside ongoing work, rewrites the one hot list and sends Act-now rulings to the Conductor. The Universal template [ap:CDRDBM] §7 and manual [ap:3XGMY1] own the role; old display names remain aliases, not a cheap sidecar policy.'},
         {term: 'Planner', also: ['planners', 'spine planner', 'support planner'], text: 'An agent for a planning job: the spine planner proposes or checks the primary pieces, the support planner the assistance around them. Most programs need neither at the start.'},
         {term: 'Heavy path', text: 'A worker dispatched to read its own manual, clauses and material, with no prompt author. Kept as an exception, its reason written down; never for a DeepSeek leg.'},
         {term: 'Brief Template', also: ['Brief Templates', 'Universal Brief Template'], text: 'Reusable Brief wording for a program\'s shape, cited by handle in a Brief and followed by its Conductor: the Universal Brief Template [ap:CDRDBM], its DeepSeek variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW].'},

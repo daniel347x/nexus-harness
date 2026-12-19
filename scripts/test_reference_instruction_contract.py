@@ -8,6 +8,24 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_server_lifecycle_installs_quick_doctrine_only_at_its_managed_destination():
+    text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
+    install = text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0]
+    assert "also staged to the legacy" not in install
+    assert "existing legacy quick-worker file is left untouched" in install
+    assert "/var/lib/opencode-companion/quick-worker" in install
+    assert "before installed mutations" in install
+
+
+def test_server_lifecycle_separates_explicit_quick_location_from_effective_loading():
+    text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
+    install = text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0]
+    assert "every conductor, seat, helper and worker" not in " ".join(install.split())
+    for current in ("cmd_quick", "--cwd", "location.directory",
+                    "not proof of effective native instruction loading"):
+        assert current in install
+
+
 def _section(heading: str) -> str:
     text = REFERENCE.read_text(encoding="utf-8")
     return text.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
