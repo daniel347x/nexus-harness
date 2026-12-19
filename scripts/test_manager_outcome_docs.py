@@ -32,7 +32,9 @@ def test_both_manager_agents_and_native_prompt_teach_outcomes_not_failure_notice
     runtime = (ROOT / "agents/prompts/overlays/claude_manager_runtime.md").read_text(encoding="utf-8")
     assert "STEERED, WAITING or ASK DAN exit-4 ring" not in runtime
     assert "oc.sh ring --on M-‹n›" in runtime
-    assert "Refused with `Nothing started`" in runtime
+    assert "Refused with `Nothing started`" not in runtime
+    assert "not a universal `Nothing started` certificate" in runtime
+    assert "generated self-fork keys are not an idempotent replay" in " ".join(runtime.split())
 
 
 def test_help_data_parses_and_its_code_clauses_distinguish_manager_notifications():

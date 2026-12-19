@@ -147,11 +147,13 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `oc.sh ring --on M-‹ask›`) when it is not near its context limit and, for a Claude fork, has
   been idle under about an hour; otherwise start a new fork. Read `oc.sh room` or `oc.sh seat
   info cc-… --tail 20000` to inspect a fork's status or final reply.
-  Refused with `Nothing started`: past the fork context limit (`--override-context` on the same
-  call overrides `fork_context_limit` / `not known`), a thirteenth live fork (Dan's Manager fork
-  limit of 12 already live), a duplicate key, or any fork trying to fork (a fork never forks). When
-  it is refused, tell Dan in a line and fall back: a fresh top-level quick seat with the context
-  written into its socket, or launch the program yourself.
+  **Start outcomes:** read the actual caller role, configured `fork_context_limit` and open-fork
+  limit, and named engine admission outcome. `--override-context` retains its existing context/not-known
+  override; it changes no other authority. A native creation or post-create transaction failure is
+  not a universal `Nothing started` certificate: reconcile any actual child and input through Room
+  before selecting another attempt. The generated self-fork keys are not an idempotent replay of
+  an earlier shell call. When an actual pre-effect refusal is settled, tell Dan in a line and choose
+  the authorized fresh top-level quick seat with a complete socket, or launch the program yourself.
 - **Steering and asks:** `oc.sh steer` reaches Conductors and seats on either backend (with kept
   `--about`, `--manager`, `--queue`, `--tripwire`, `--allocator`, `--desk NNN`, and
   `--wait`/`--max`/`--deliver-wait`); a steer reaches a busy Claude
