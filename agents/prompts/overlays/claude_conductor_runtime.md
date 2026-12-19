@@ -30,8 +30,11 @@
   - **Next generation:** `bash {{OC_SEAT}} resume ‹id› [--model M] [--variant V] [--follow-up]`
     (starts the next generation only; send follow-up input via `oc.sh steer` / Mail).
 - **Rings and waiting:** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) is the
-  sole wake. After starting workers or a timer, record your rings, end your turn with your covering
-  stop `oc.sh card --waiting --covers M-‹your input›`, and let `Room`/Mail wake you. Only genuinely
+  sole wake. Ordinary session-launched quick, dispatch and base-fork workers already have their
+  canonical `covered:<n>` rings on the actual first inputs: reuse them, with no duplicate ring or
+  custom `--key`. Bare `oc.sh ring --on M-‹n›` remains for external/ask wakes or idempotent checks;
+  timers use `oc.sh ring --at ‹TIME›`. End your turn with your covering stop
+  `oc.sh card --waiting --covers M-‹your input›`, and let `Room`/Mail wake you. Only genuinely
   long local commands (`oc.sh view … --wait`/`--wait-on`, `oc.sh ask … --wait`/`--wait-on`,
   `oc.sh steer --queue`, `oc_map_refresh.sh`, long test runs) use Bash `run_in_background: true`
   (`timeout: 3600000`). Never use `cmd &`, `nohup`, `setsid`, detached processes, or sleep loops.

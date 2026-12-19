@@ -31,8 +31,11 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   folder above them (`__repos`, `$HOME`); its message names the subfolders to search instead. What it
   cannot be sure of passes, so the rule is still yours to keep.
 - **Rings and long commands:** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`)
-  is the sole wake for helpers or timers. After starting a helper, record `oc.sh ring --on M-‹helper
-  input›`, then keep working or record `oc.sh card --waiting --covers M-‹your input›` and end your
+  is the sole wake for helpers or timers. An ordinary session-launched helper already has its
+  canonical `covered:<n>` ring on the actual first input: reuse it, with no duplicate ring or
+  custom `--key`. Bare `oc.sh ring --on M-‹n›` remains for external/ask wakes or idempotent checks;
+  timers use `oc.sh ring --at ‹TIME›`. Keep working or record
+  `oc.sh card --waiting --covers M-‹your input›` and end your
   turn; when the ring wakes you, read the helper's socket `## Result`. Use `oc.sh room` for managed
   state, `oc.sh room answer M-‹n› --file F` to answer delivered asks, `oc.sh checkin [--until T]` to
   refresh your O22 check-in deadline, and `oc.sh card --done --covers M-‹n› --close` when done. For
