@@ -10,6 +10,9 @@ The command paths below are separate: **`--activate` installs without replacing 
 stop-gated warm restart** for `oc-opencode-restart.service`; and the default restart also reloads
 the payload proxy (`systemctl reload oc-payload-proxy.service`). Warm commands apply once the updated
 scripts are installed; they do not require a preliminary cold OpenCode restart.
+The direct warm and default paths have no running-Manager or all-session-idle admission check.
+The primary's `--after-stop --key KEY` operation is a separate stop-gated request, not admission
+performed by either direct path.
 `restart_oc_server.sh --help` prints every flag; it takes at most one mode, and an unknown or second
 mode is refused (exit 2) before anything runs.
 
@@ -22,10 +25,13 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ```
 
 Edit the repository copies, commit and push, then run `--activate`. It runs the same throwaway-server check as a
-restart **before installing anything**, then uses the same installer for `config/opencode.json`, `prompt_composer`
-outputs (`~/AGENTS.md` and `~/.local/share/opencode-companion/quick-worker/AGENTS.md`), `plugins/*.ts`, and rendered
-OpenCode agents from `config/agents.toml` + `agents/prompts/`. A failed probe stops with its diagnostic: nothing is
-installed or reloaded. The previous config is kept as `opencode.json.bak-prev-sync`; the installer reports which files
+restart **before routine installation**, then uses the same installer for `config/opencode.json`, `prompt_composer`
+outputs (`~/AGENTS.md` and `~/.local/share/opencode-companion/quick-worker/AGENTS.md`) and rendered
+OpenCode agents from `config/agents.toml` + `agents/prompts/`. Its plugin handling removes legacy copied companion
+files rather than copying `plugins/*.ts`. The candidate handler can move specifically identified
+installed foreign-plugin load failures into a dated backup and probe again before its final judgment.
+A later refusal is not proof of zero filesystem effects; it means routine installation and live config reload did
+not follow that failed judgment. The previous config is kept as `opencode.json.bak-prev-sync`; the installer reports which files
 changed and verifies the active companion plugin RPC bundle.
 
 OpenCode 2 watches plugins and agent files: copying them activates them automatically, with no reload. Agent
@@ -286,41 +292,44 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ```
 
 The script:
-1. Checks that the Workflowy MCP daemon the config dials (the Windows-hosted daemon) is reachable. If it is not, it
-   warns loudly and restarts anyway (the agents stay reachable); the run then ends `READY WITHOUT WORKFLOWY MCP`
-   instead of `READY`: start the daemon, then restart again.
-2. **Checks the candidate config** on a throwaway `opencode serve` (port 4098, its own config, data and state homes,
+1. Acquires the non-blocking restart lock (`/tmp/opencode-restart-<uid>.lock`) before the reachability and candidate
+   checks. Concurrent direct operations fail to acquire that lock. An operator-chosen idle boundary remains a
+   scheduling choice; a running primary can instead submit the separate `--after-stop --key KEY` request.
+2. Checks the configured remote Workflowy MCP daemon's TCP reachability, when such a remote server is configured.
+   An unreachable daemon produces a warning, not an admission refusal. The post-start MCP read judges the connection
+   separately; TCP reachability is not a connected-tools certificate.
+3. **Checks the candidate config** on a throwaway `opencode serve` (port 4098, its own config, data and state homes,
    its own password): a configuration diagnostic, a plugin of ours that fails to load, or a repo agent missing from
    `/api/agent` refuses the restart. A plugin that is not ours (not in the repo's `plugins/*.ts`), when that is the
    only failure, is moved aside to `~/backups/opencode-foreign-plugins-<date>/` and the check is repeated; the restart
    then continues. OpenCode itself does not reject a bad config: it drops the bad value (or the whole file, if the
    JSON is malformed) and logs a warning, so this check is where a mistake shows before it costs a session. An unknown
    top-level key is ignored silently and no check can see it.
-3. Acquires the non-blocking restart lock (`/tmp/opencode-restart-<uid>.lock`) so concurrent restarts fail fast;
-   schedule a quiet restart at an operator-chosen idle boundary or use `--after-stop --key KEY` when queuing from a
-   running primary seat.
-4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `plugins/*.ts`
-   (copy-only), OpenCode agent files rendered in memory by `agent_catalog` from `config/agents.toml` +
+4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`) and
+   OpenCode agent files rendered in memory by `agent_catalog` from `config/agents.toml` +
    `agents/prompts/` into `~/.config/opencode/agents/` (Claude Code and Antigravity agents are never installed;
    obsolete companion-managed files are removed by their inline header while foreign agent files are preserved), and
    strict `prompt_composer` outputs (`opencode_worker_doctrine` → `~/AGENTS.md` and `opencode_quick_doctrine` →
-   `~/.local/share/opencode-companion/quick-worker/AGENTS.md`), removing any global `~/.config/opencode/AGENTS.md`.
+   `agent_catalog.QUICK_WORKER_DIR/AGENTS.md`, also staged to the legacy
+   `~/.local/share/opencode-companion/quick-worker/AGENTS.md` during Phase A). It removes legacy copied companion plugins,
+   preserves foreign plugins and removes any global `~/.config/opencode/AGENTS.md`.
    Why home: OpenCode reads `~/AGENTS.md` as a project instruction file for every session located in home (every
    conductor, seat, helper and worker), and never for a session outside it, such as the Manager's in
    `manager-sessions` on `/mnt/e`, whose prompt is composed from `agents/prompts/manager.md`.
 5. Reloads the payload proxy via `systemctl reload oc-payload-proxy.service` when a provider routes through it (first:
    its drain has no deadline, a handoff ticket only 120 s).
-6. Asks the old service for a **PTY handoff**, as `--warm` does. With a ticket: pidfd+I-9 verified SIGTERM to the old
-   service and a wait for its exit, then the service settings (port 4096, hostname 127.0.0.1,
-   `UV_PROJECT_ENVIRONMENT=.venv-wsl`), optional offline store maintenance (`--compact-store` / disabled snapshot
-   removal), the ticket published, and `opencode service start`: every running shell (for example, a background test
-   run) passes to the new server and keeps running, and its completion notice arrives as usual. Without a ticket (an
-   older binary, no route, a refusal: the capability is checked, never the version): the settings, then
-   `opencode service restart`, which ends those shells. One line says which ran
-   (`Restart path: PTY handoff.` or `Restart path: no PTY handoff (‹why›)`).
+6. Asks the old service, when one runs, for a **PTY handoff**, as `--warm` does. A ticket selects the pidfd and I-9 verified SIGTERM
+   stop and exact-exit wait. Without a ticket, offline maintenance can also require the verified stop: disabled
+   snapshot cleanup, log rotation or `--compact-store`. After the stop, settings and any offline maintenance,
+   it attempts to publish any prepared ticket and invokes `opencode service start`. When an old service exists but
+   no handoff and no stop is needed, it applies the settings and invokes `opencode service restart`. With no old
+   service, it applies settings, performs applicable maintenance and starts one. The printed handoff path and later background-job
+   listing are not a certificate that every native turn or background task resumed, or that an idle owner was woken.
 7. Confirms the new server PID via one `GET /api/info`, verifies the loaded companion plugin RPC bundle, checks
    `/api/mcp` for a connected Workflowy MCP, and after a handoff reports whether the new server lists every handed
-   background shell job.
+   background shell job. A disconnected Workflowy result returns `degraded` with exit 0 only when the
+   initial remote-daemon check was unreachable; other disconnected cases raise. Successful degraded service startup
+   is not connected-tools proof.
 
 `--check` runs the isolated candidate check (`prompt_composer.check_all_profiles()` plus throwaway server load) without
 installing or restarting the live service. The same foreign-plugin move-aside applies, so a check is not blocked by a

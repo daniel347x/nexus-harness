@@ -15,26 +15,32 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
                           file mutation; Phase A also keeps legacy
                           ~/.local/share/opencode-companion/quick-worker/AGENTS.md synced until Phase B
                           switches launchers).
-  plugins/*.ts         → plugins/ (discovered by OpenCode itself; copy-only, never deletes an installed file)
+  directory plugin     → rendered config references this repo's plugin bundle; the installer
+                          removes legacy copied companion plugins and preserves foreign plugins.
   config/agents.toml   → agents/ (rendered in memory by agent_catalog from agents/prompts/). Claude Code and
                           Antigravity agents are never installed; stale copies are removed by name (D6,
                           [ap:0OP1FK]). Obsolete companion-managed files are removed by their inline header;
                           foreign agent files are preserved.
 
-A Workflowy MCP daemon the config dials but cannot reach is a loud warning, not a refusal: the restart goes ahead (the
-agents stay reachable) and ends "READY WITHOUT WORKFLOWY MCP" (Dan, Manager-Session-185).
+A Workflowy MCP daemon the config dials but cannot reach is a loud warning, not a refusal (Dan, Manager-Session-185).
+Post-start MCP state is separate: a disconnected result returns degraded with exit 0 only when the
+initial remote-daemon check was unreachable; other disconnected cases raise.
 
-Nothing is installed, and the running service is not touched, unless OpenCode accepts the candidate config: a
+Routine installation and live-service changes follow acceptance of the candidate config: a
 throwaway server on PROBE_PORT (or --port), isolated under HOME=tempdir with its own config/data/state homes and
 generated password, prints its listening URL and password on stdout, answers /api/info and /api/agent cleanly, loads
 the companion directory plugin RPC with no configuration diagnostic and no failed plugin of ours, and lists every
-repo agent. A probe whose only failures are plugins that are not in this repo's plugins/*.ts moves those installed
-files aside and checks again; a plugin of ours, a configuration diagnostic, or a missing repo agent still refuses,
-and in that case nothing is moved.
-Then (replace_service): the payload proxy is reloaded via `systemctl reload oc-payload-proxy.service` when a provider
-routes through it; where the service offers a PTY handoff over OpenCode's HTTP API (OpenCode 2.3+), the old server
-is asked for one, stopped with pidfd+I-9 verified SIGTERM, service settings (port, hostname, UV_PROJECT_ENVIRONMENT)
-are ensured, and `opencode service start` runs; otherwise `opencode service restart` runs. Every service command runs
+repo agent. A probe whose only failures identify installed foreign plugins can move those files aside and check
+again before the final candidate judgment. A plugin of ours, a configuration diagnostic, or a missing repo agent
+still refuses; a later refusal does not undo an earlier move.
+The direct warm and default paths have no running-Manager or all-session-idle admission check.
+The primary's --after-stop --key KEY operation is a separate stop-gated request.
+Then (replace_service): the default path reloads the payload proxy via `systemctl reload oc-payload-proxy.service`
+when a provider routes through it; --warm leaves the proxy alone. An old service is asked for a PTY handoff.
+A ticket selects pidfd and I-9 verified SIGTERM and the exact-exit wait; offline maintenance can select the verified stop
+without a ticket too. After a stop, settings and maintenance, it attempts ticket publication and uses
+`opencode service start`. An existing service with no handoff and no required stop uses `opencode service restart`;
+with no old service, it applies settings and applicable maintenance and starts one. Every service command runs
 on an environment built from named sources (service_env.py), so no name of the calling session reaches the new server
 or its shells. After `opencode service start`/`restart` exits, one HTTP GET /api/info confirms the new server PID,
 one plugin RPC read verifies the loaded bundle, and one GET /api/mcp reports MCP status.
