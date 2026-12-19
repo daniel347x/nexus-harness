@@ -438,3 +438,30 @@ def test_quota_source_comments_do_not_claim_a_removed_server_cache():
         assert obsolete not in text
     for current in ("raw CLI object", "schemaVersion=1", "backend=usage", "not a server cache"):
         assert current in text
+
+
+def _gpt_readme() -> str:
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    return " ".join(text.split("### ChatGPT accounts:", 1)[1].split("\n### ", 1)[0].split())
+
+
+def test_gpt_guide_separates_current_room_evidence_from_the_unrepaired_display():
+    text = _gpt_readme()
+    for obsolete in ("qualified billing sample", "marks evidence stale at 24 hours",
+                     "beside the catalog verdict"):
+        assert obsolete not in text
+    for current in ("Room.proxy_exchanges_by_account", "last_completed", "last_failed",
+                    "no age threshold", "different evidence shape",
+                    "dated account display", "independent failure presentation"):
+        assert current in text
+
+
+def test_gpt_guide_uses_one_switch_and_live_readback_not_a_probe_or_restoration():
+    text = _gpt_readme()
+    for obsolete in ("shared switch-and-prove", "waits for the observed catalogs",
+                     "one low-effort exact-model", "read the same caller-ID receipt"):
+        assert obsolete not in text
+    for current in ("observational preflight", "not engine CAS",
+                    "switched_not_verified", "no verification turn, retry or rollback",
+                    "old stored prompts", "actual resident ancestry"):
+        assert current in text

@@ -2,10 +2,11 @@
 
 No private receipt store, no flock, no daemon and no replay live here. The App resolves the saved
 credential against the public inventory, calls Unit 6's own ``oc_chatgpt_accounts use`` (its
-``ChatGptReadiness`` CAS on the expected active login) and relays that answer: a fresh ``conflict``
+observational preflight, not engine CAS, then activation and live readback) and relays that answer: a fresh ``conflict``
 and a lost reply's ``not known`` reach the page word for word. Status is the current public inventory
 plus the R11 login evidence, each read fresh at the request. A lost browser reply is resolved by
 reading the selection again, never by repeating the switch.
+There is no verification turn, retry or rollback.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ def _detail(error):
 #   id=opc-pane@ChatGptSwitch,
 #   slice_labels=opc-pane,opc-provider-billing,
 #   kind=ast,
-#   comment=The App's OpenAI switch, a thin relay over Unit 6's oc_chatgpt_accounts use: resolve the saved credential in the current public inventory, run Unit 6's expected-active CAS and verified switch-back in the request, and answer its phase/detail verbatim (conflict and a lost reply's not known included). Status is the live public inventory plus the R11 login evidence read at the request; there is no receipt store, no file lock, no background thread and no replay.,
+#   comment=The App's OpenAI switch relays Unit 6's observational preflight (not engine CAS), activation and live readback, with no verification turn, retry or rollback. Status forwards current inventory and Room proxy-exchange login evidence unchanged, naming a failed evidence read; the browser's different evidence shape remains an integration gap. No receipt store, file lock, background thread or replay.,
 # ]
 class ChatGptSwitch:
     """Unit 6's switch and evidence, read per request; nothing is journalled here."""
@@ -98,7 +99,7 @@ class ChatGptSwitch:
 
     @staticmethod
     def _use_unit_six(account, expected_active_id):
-        """Unit 6's one switch act, in the request (its own CAS and verified switch-back)."""
+        """Unit 6's one switch act: observational preflight, activation and live readback."""
         from oc_chatgpt_accounts import use_account
         try:
             return use_account(account, expected_active_id=expected_active_id)

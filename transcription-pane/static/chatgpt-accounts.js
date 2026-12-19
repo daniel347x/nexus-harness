@@ -36,7 +36,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone show dated GPT work evidence for the viewed native binding and a separate Codex meter, each read fresh at the request: the display refreshes every 60 s while the page is visible and a Switch is one synchronous POST whose reply is applied by name (a lost reply reads not known, never replayed or polled). Only current native status owns active badges; view comparisons do not select and neither reading gates Switch. Read and switch failures surface visibly.,
+  //   comment=Desktop and phone account selection with one synchronous Switch POST and native active badges. The evidence painter expects a different shape from the current Room proxy-exchange producer; dated completed and failed account displays remain required, not implemented here. Quota is separate and neither reading gates Switch. Status refreshes every 60 s while visible; lost Switch replies are not replayed or polled.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -92,6 +92,9 @@
       window.OCAccounts?.fitAccountSheets?.();
     }
     function paintEvidence() {
+      // login_evidence supplies status, evidence_kind, last_completed and last_failed.
+      // This sample-shaped consumer does not render the current producer. Dated
+      // completed and failed account displays remain required; no shape bridge is here.
       const evidence = state.status?.login_evidence;
       const elapsed = Math.max(0, (Date.now() - state.statusReceivedAt) / 1000);
       const available = evidence?.state === 'available';
@@ -111,19 +114,21 @@
       };
       set('evidence', proof
         ? 'Last observed GPT work: ' + dateText(proof) + ' (' + ageText(proof.age) + '). ' +
-          'Native completion with a billing sample; not proof of current sign-in or of the exact login used by the request.'
-        : !state.status ? 'Reading GPT work evidence…' : !available ? 'GPT work evidence unavailable.' +
+          'A dated sample supplied to this view, not current Room account evidence; not proof of current sign-in.'
+        : !state.status ? 'Reading GPT work evidence…' : !available ? 'GPT work evidence unavailable in this view: it expects a different evidence shape. ' +
+          'The dated account display remains required for completed and failed Room proxy exchanges.' +
           (state.status?.login_evidence_error ? ' ' + state.status.login_evidence_error : '')
           : !viewed ? 'No saved login to verify.' : entry?.state === 'unverified'
-            ? 'Unverified: no qualifying GPT work observed for this saved login.'
-            : 'Unverified: no verified evidence binding for this saved login.');
+            ? 'Unverified sample binding: no dated completion sample for this saved login.'
+            : 'Unverified sample binding: no matching sample for this saved login.');
       const cutoff = available && evidenceClock(evidence.through, elapsed);
-      set('ledger', cutoff ? 'Ledger cutoff: ' + dateText(cutoff) + ' (' + ageText(cutoff.age) +
-        '). Recent work may not be in the ledger yet.' : 'Ledger cutoff unavailable.');
+      set('ledger', cutoff ? 'Sample cutoff: ' + dateText(cutoff) + ' (' + ageText(cutoff.age) +
+        '). This is not a cutoff for the current Room evidence read.' :
+        'No cutoff rendered; the current evidence read has no ledger cutoff.');
 
-      // Only native OpenAI assistant authorization/grant evidence, never a generic HTTP
-      // status, entitlement/quota, or the provider-unknown terminal authorization event.
-      // The newest recorded one is shown with its own timestamp, however old it is.
+      // This separate sample list admits native authorization/grant categories only.
+      // The current producer supplies per-account last_failed instead, so this loop
+      // does not implement its independent dated failure presentation.
       let latest = null;
       if (available && Array.isArray(evidence.unattributed_failures)) {
         for (const item of evidence.unattributed_failures) {

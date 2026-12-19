@@ -83,6 +83,28 @@ function boot({body=status(),storage=new Map(),route,quotaRoute,openInView}={}) 
 }
 const posts = page => page.requests.filter(r=>r.method==='POST');
 
+test('current Room evidence shape names the display gap without declaring the login unusable',async()=>{
+  const body=status();
+  // Shape witness from login_evidence, not a producer or browser integration certificate.
+  body.login_evidence={status:'ok',mapping:'configured',evidence_kind:'sent_and_answered',
+    accounts:[{label:'fixture-a',status:'ok',last_completed:{completed_at:NOW/1000-30},
+      last_failed:{completed_at:NOW/1000-10},inference_usability:'not_known'}]};
+  const p=boot({body});await tick();p.api.viewAccount(B);await tick();
+  assert.match(p.ui.evidence.text,/different evidence shape/);
+  assert.match(p.ui.evidence.text,/completed and failed Room proxy exchanges/);
+  assert.match(p.ui.evidence.text,/dated account display remains required/);
+  assert.doesNotMatch(p.ui.evidence.text,/Unverified|no qualifying GPT work|billing sample/);
+  assert.match(p.ui.ledger.text,/current evidence read has no ledger cutoff/);
+  assert.equal(p.ui.switch.disabled,false);
+  assert.equal(posts(p).length,0);
+});
+
+test('evidence comments distinguish the current producer from the unchanged sample consumer',()=>{
+  assert.match(source,/status, evidence_kind, last_completed and last_failed/);
+  assert.match(source,/does not render the current producer/);
+  assert.doesNotMatch(source,/Desktop and phone show dated GPT work evidence/);
+});
+
 test('renewal guide opens the Anchor Point in View without an account request or Switch state change',async()=>{
   const opens=[],p=boot({openInView:(handle,{node})=>opens.push([handle,node])});await tick();
   p.ui.button(B).listeners.click();await tick();
@@ -212,12 +234,12 @@ test('evidence follows the viewed binding, keeps its own clock and ages even whe
   const p=boot({body});await tick();
   const date=new Date(NOW-86340000).toLocaleString();
   assert.ok(p.ui.evidence.text.includes(date));
-  assert.match(p.ui.evidence.text,/23h 59m ago.*Native completion with a billing sample/);
+  assert.match(p.ui.evidence.text,/23h 59m ago.*A dated sample supplied to this view/);
   assert.doesNotMatch(p.ui.evidence.text,/Stale/);
-  assert.match(p.ui.ledger.text,/Ledger cutoff:.*21m ago/);
+  assert.match(p.ui.ledger.text,/Sample cutoff:.*21m ago/);
   assert.equal(p.ui.current.textContent,'Active unknown');
   p.ui.button(B).listeners.click();await tick();
-  assert.match(p.ui.evidence.text,/Unverified: no qualifying GPT work observed/);
+  assert.match(p.ui.evidence.text,/Unverified sample binding: no dated completion sample/);
   assert.doesNotMatch(p.ui.evidence.text,/Last observed/);
   assert.equal(p.ui.switch.disabled,false);
   p.advance(60);p.ui.button(A).listeners.click();await tick();
@@ -234,12 +256,12 @@ test('absent or remapped evidence stays unavailable or unverified while quota an
   body=withEvidence(status());
   body.accounts[0].quota.label='replacement';
   await p.api.refresh();await tick();
-  assert.match(p.ui.evidence.text,/no verified evidence binding/);
-  assert.match(p.ui.ledger.text,/Ledger cutoff:/);
+  assert.match(p.ui.evidence.text,/no matching sample/);
+  assert.match(p.ui.ledger.text,/Sample cutoff:/);
   assert.match(p.ui.quotas.text,/39% used/);
   body=status();await p.api.refresh();await tick();
   assert.match(p.ui.evidence.text,/GPT work evidence unavailable/);
-  assert.match(p.ui.ledger.text,/Ledger cutoff unavailable/);
+  assert.match(p.ui.ledger.text,/current evidence read has no ledger cutoff/);
   p.api.viewAccount(B);await tick();assert.equal(p.ui.switch.disabled,false);
   assert.equal(posts(p).length,0);
 });

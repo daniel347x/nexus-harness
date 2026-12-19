@@ -125,3 +125,12 @@ def test_the_module_keeps_no_private_store_lock_or_daemon():
     source = Path(chatgpt_switch.__file__).read_text(encoding='utf-8')
     for name in ('chatgpt-switch.sqlite3', 'sqlite3', 'fcntl', 'threading', 'PENDING'):
         assert name not in source, name
+
+
+def test_switch_teaching_matches_observational_preflight_without_verification_or_rollback():
+    source = Path(chatgpt_switch.__file__).read_text(encoding='utf-8')
+    assert 'ChatGptReadiness' not in source
+    assert 'verified switch-back' not in source
+    assert 'observational preflight' in source
+    assert 'not engine CAS' in source
+    assert 'no verification turn, retry or rollback' in source
