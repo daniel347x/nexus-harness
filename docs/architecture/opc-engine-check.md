@@ -1,17 +1,17 @@
-# Engine single-job loop, 41-unit registry, supervision notices, retention, and Windows duties
+# Engine single-job loop, 42-unit registry, supervision notices, retention, and Windows duties
 
 **Beacon tags:** `opc-engine-check`, `opc-engine`, `opc-runtime-code`.
 **Related diagrams:** [return loop](opc-return-loop.md) (`opc-return-loop`), [tripwire](opc-tripwire.md) (`opc-tripwire`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [data map](opc-data-map.md) (`opc-data-map`), [stores](opc-stores.md) (`opc-stores`).
 **Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_engine.py`, `scripts/engine/keeper.py`, `scripts/engine/supervision/{schema,notices,deadlines,hooks}.py`, `scripts/engine/windows_duties.py`, `scripts/oc_engine_retention.py`, `scripts/oc_standing.py`, `scripts/oc_tripwire.py`, `scripts/oc_memory_cap.py`, `config/field_ownership.toml`, `config/windows_watch.toml`, `scripts/systemd/*.{service,timer}`). Seam `pending final changed-dependency check`: `Unit 4 Chain 1 chunk 1 [ap:A8I9P0]` (remaining `oc_engine.py` / `keeper.py` / `windows_duties.py` / `supervision/deadlines.py` edits not yet merged in Wave 30).
 
-The minute-polling check timer, private `engine-check.json` state, and retired sweep/mail/strand units are gone. In Destination 2, **`oc-engine.service`** runs one single-job delivery loop (`Keeper`) under systemd's 1-hour `Type=notify` watchdog; every watched unit is declared once in `config/field_ownership.toml` (**41 `[[units]]`**, **41 `[[non_session_actors]]`**), reports stops through `ExecStopPost=oc.sh engine stopped`, escalates engine failure through `OnFailure=oc-engine-alert.service`, and publishes single-head notices strictly into `engine.sqlite3:unit_notices` + `messages` (`UnitNotices`).
+The minute-polling check timer, private `engine-check.json` state, and retired sweep/mail/strand units are gone. In Destination 2, **`oc-engine.service`** runs one single-job delivery loop (`Keeper`) under systemd's 1-hour `Type=notify` watchdog; every watched unit is declared once in `config/field_ownership.toml` (**42 `[[units]]`**, **42 `[[non_session_actors]]`**), reports stops through `ExecStopPost=oc.sh engine stopped`, escalates engine failure through `OnFailure=oc-engine-alert.service`, and publishes single-head notices strictly into `engine.sqlite3:unit_notices` + `messages` (`UnitNotices`).
 
-## 1. Single-job engine loop, supervision hooks, and 41-unit watch topology
+## 1. Single-job engine loop, supervision hooks, and 42-unit watch topology
 
 ```mermaid
 flowchart TB
     subgraph REG["One Unit & Actor Registry (config/field_ownership.toml)"]
-        U41["41 [[units]] (all manager='system'):<br/>3 watchdog_daemon (oc-engine · oc-tripwire · oc-memory-cap-watch)<br/>3 continuous_service (oc-manager-app · oc-payload-proxy · oc-phone-links)<br/>35 timer_job (29 halt_class='pause' · 6 halt_class='run')<br/>41 [[non_session_actors]] (40 job:* + app:oc-manager-app)"]
+        U42["42 [[units]] (all manager='system'):<br/>3 watchdog_daemon (oc-engine · oc-tripwire · oc-memory-cap-watch)<br/>3 continuous_service (oc-manager-app · oc-payload-proxy · oc-phone-links)<br/>36 timer_job (30 halt_class='pause' · 6 halt_class='run')<br/>42 [[non_session_actors]] (41 job:* + app:oc-manager-app)"]
     end
 
     subgraph LOOP["Single-Job Engine Loop (oc-engine.service -> oc.sh engine run)"]
@@ -33,12 +33,12 @@ flowchart TB
          WSL["engine/wsl_integration.py + windows/wsl_integration_probe.ps1<br/>Parallel Windows/WSL App GETs (20 s) · Windows 4096 control<br/>Fresh and witnessed keeper C:/E: byte reads · no repair"]
          EVID["Engine captures/wsl-integration/<br/>First-fault JSON + SHA-256 · latest successful sample (diagnostics only)<br/>Same duty removes bundles older than 30 days"]
         RET["oc-engine-retention.{service,timer} (daily · oc_engine_retention.py)<br/>3 independent single-module steps: messages.drop_body + incremental_vacuum,<br/>proxy_exchanges prune, refusals_events 30d prune"]
-        STND["oc-standing-recover & oc-check-in (oc_standing.py)<br/>oc-tripwire.service (oc_tripwire.py) · oc-memory-cap-watch.service (oc_memory_cap.py)"]
+        STND["oc-standing-recover, oc-check-in & oc-allocator-check-in (oc_standing.py)<br/>oc-tripwire.service (oc_tripwire.py) · oc-memory-cap-watch.service (oc_memory_cap.py)"]
     end
 
     STORE[("engine.sqlite3 · Store.write(('state','supervision'))<br/>unit_notices (1 head per manager,unit) + messages (to='role:primary')<br/>session_supervision · recovered_generations")]
 
-    U41 --> IW & STND
+    U42 --> IW & STND
     KPR --> PASS
     KPR -- "ExecStopPost" --> STOP
     KPR -- "OnFailure" --> ALERT

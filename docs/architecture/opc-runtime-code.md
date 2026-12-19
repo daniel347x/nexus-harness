@@ -34,7 +34,7 @@ flowchart TB
         CH["Claude host (scripts/claude_host.sh -> claude_host.py)<br/>health & restart receipt attest C"]
         APP["Manager App (oc-manager-app.service · Type=notify · NotifyAccess=main -> start.sh serve)<br/>memory_cap_host.py -> service_env.py (forwards NOTIFY_SOCKET) -> server.py<br/>sends READY=1 after :9911 bind+init; /api/pane-quiet attests C; asset_document() stamps JS/CSS URLs"]
         PRX["Payload proxy (oc-payload-proxy.service)<br/>GET /_proxy/status attests C"]
-        ENG["Engine & 35 system timer units (scripts/systemd/*)<br/>exec stable /bin/bash .../scripts/oc.sh; oc.sh source -> published_source.py"]
+        ENG["Engine & 36 system timer units (scripts/systemd/*)<br/>exec stable /bin/bash .../scripts/oc.sh; oc.sh source -> published_source.py"]
         OCS["OpenCode installer (restart_oc_server.sh -> opencode_server.py)<br/>renders agents in memory; loads directory plugin package C/plugins"]
         ROOT["Root-installed closures under commits/C/<br/>/usr/local/lib/oc-tripwire/commits/C (oc-tripwire.service)<br/>/usr/local/lib/oc-memory-cap/commits/C (oc-memory-cap-watch.service + bash shim)"]
     end

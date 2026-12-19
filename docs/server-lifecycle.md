@@ -31,8 +31,7 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 
 Edit the repository copies, commit and push, then run `--activate`. It runs the same throwaway-server check as a
 restart **before routine installation**, then uses the same installer for `config/opencode.json`, strict `prompt_composer`
-outputs (`~/AGENTS.md`, `/var/lib/opencode-companion/quick-worker/AGENTS.md` and, during Phase A,
-`~/.local/share/opencode-companion/quick-worker/AGENTS.md`) and rendered
+outputs (`~/AGENTS.md` and `/var/lib/opencode-companion/quick-worker/AGENTS.md`, leaving any legacy quick-worker file untouched) and rendered
 OpenCode agents from `config/agents.toml` + `agents/prompts/`. Its plugin handling removes legacy copied companion
 files rather than copying `plugins/*.ts`. The candidate handler can move specifically identified
 installed foreign-plugin load failures into a dated backup and probe again before its final judgment.
@@ -123,7 +122,7 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_o
 
 The request is recorded idempotently in `engine.sqlite3` (`engine.operations.store`, primary-only) and waits for the
 requester's X5 stop. The serial system unit `oc-opencode-restart.service` (driven every minute by
-`oc-opencode-restart.timer`, installed via `restart_oc_server.sh --install-restart-unit`) executes
+`oc-opencode-restart.timer`, whose unit files are written by `restart_oc_server.sh --install-restart-unit` and enabled separately with `sudo -n systemctl daemon-reload && sudo -n systemctl enable --now oc-opencode-restart.timer`) executes
 `restart_oc_server.sh --drain-ready`: it marks any prior still-`started` run `'not known'`, cancels closed or I-9
 preflight-gone waiting requesters without guessing on `'not known'`, atomically claims the visible ready cohort in one
 short SQLite transaction, invokes `--warm` strictly outside SQLite, and records the terminal outcome (`completed`,

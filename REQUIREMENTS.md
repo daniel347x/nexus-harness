@@ -14,7 +14,7 @@ Checks below are for the machine you are setting up, not commands to install or 
 | Chrome, a Workflowy account and the unpacked NEXUS GLIMPSE extension | Broker tab connection, live Workflowy tools, and the Manager App browser | In NEXUS, `system.broker.status` shows the signed-in Workflowy endpoint |
 | Selected NEXUS Workflowy MCP deployment and its Workflowy API key | Windows HTTP daemon on 8766 and its local broker; the WSL clients use the daemon's broker token file | `system.ping` from WSL reports the selected Windows daemon |
 | WezTerm | The attended WSL shell for setup and browser-based provider sign-ins | Open an Ubuntu login shell in WezTerm |
-| Tailscale on Windows and the phone, for phone access | The standard phone route through Tailscale Serve; not needed for the desktop App alone | In Windows, `tailscale serve status` shows the HTTPS mapping to port 9911 |
+| Tailscale on Windows and the phone, for phone access | The standard phone route through Tailscale Serve; not needed for the desktop App alone | In Windows, `tailscale serve status` shows HTTPS mappings to port 9911 (Manager App) and port 8505 (HTML reports) |
 
 The Windows tasks are run under the signed-in user, not as Administrator. The
 first Windows/WSL setup and NEXUS firewall approval are attended steps.
@@ -63,6 +63,7 @@ Windows interop supplies `wslpath`, `powershell.exe` and `schtasks.exe`; check
 |---|---|---|
 | Native [OpenCode](https://opencode.ai/) in `~/.opencode/bin`, on the version verified for the harness | Agent runtime, background service and provider logins | `~/.opencode/bin/opencode --version` |
 | Native [Claude Code](https://code.claude.com/docs/en/setup) in `~/.local/bin`, with a Claude Max login | Claude host and Manager seats | `~/.local/bin/claude --version`; sign-in is checked separately in the install guide |
+| Official Antigravity (`agy`) CLI in `~/.local/bin`, with one native Neon login | Antigravity (Neon) host executions and quota reads (`OC_AGY_BIN` overrides) | `~/.local/bin/agy --version`; `oc.sh neon_switch check` |
 | [Node.js](https://nodejs.org/en/download) Linux tarball, verified against the release checksums, with `node`, `npm` and `npx` on the WSL PATH | Node-based MCPs and the Codex CLI for ChatGPT quota reporting | `node -p 'process.platform'` says `linux`; `command -v node npm npx` must not point into the Windows Node install |
 | WSL [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and `uvx` in `~/.local/bin` | Build the NEXUS WSL environment and run WSL Python tools | `uv --version` |
 | NEXUS's `.venv-wsl` with its SDK dependencies | `oc.sh` on Workflowy-backed commands; not a second WSL daemon or a new companion virtualenv | From the NEXUS clone, `.venv-wsl/bin/python -c 'import mcp, fastmcp'` |

@@ -24,10 +24,15 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    `wsl.exe -d Ubuntu -u root` sudoers procedure in checklist [ap:MESGYS] §10.
    Install `/etc/systemd/system.conf.d/90-oom-continue.conf`, owned by `root:root`,
    mode `0644`, containing `[Manager]` and then `DefaultOOMPolicy=continue` on
-   the next line. Apply both files at the planned first WSL re-entry:
+   the next line. Also add the two WSL system drop-ins that have no CLI
+   installer: `/etc/sysctl.d/60-oc-inotify-instances.conf` containing
+   `fs.inotify.max_user_instances = 1024` (applied with `sudo -n sysctl --system`),
+   and `/etc/systemd/journald.conf.d/50-oc-retention.conf` containing `[Journal]`
+   and `SystemMaxFiles=1000` (keeps earlier boots across WSL clock jumps).
+   Apply the WSL and OOM files at the planned first WSL re-entry:
    from Windows, `wsl.exe --terminate Ubuntu`, then open Ubuntu again. Do
    this before starting the harness. Run `sudo -n loginctl enable-linger "$USER"`
-   so the user's systemd instance stays up without an open WSL terminal (all 41
+   so the user's systemd instance stays up without an open WSL terminal (all 42
    declared Engine Room units in `config/field_ownership.toml` are system units
    under `/etc/systemd/system/`).
    **Check:** `ps -p 1 -o comm=` says `systemd`; `id -un` is the setup user;
@@ -51,10 +56,20 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    oc() { bash "$C/scripts/oc.sh" "$@"; }
    ```
 
-   Clone only the missing checkouts if some are already there. The steps below
+   Clone only the missing checkouts if some are already there. Then prepare
+   the one-time user-owned published-source store under
+   `/var/lib/opencode-companion/runtime` (zero runtime `sudo` afterwards;
+   see [How landed code reaches running processes](architecture/opc-runtime-code.md)):
+
+   ```bash
+   bash "$C/scripts/source_entry.sh" --prepare
+   ```
+
+   The steps below
    assume that layout, the `Ubuntu` distro name and the setup user that owns
    the WSL files. Use the same WSL login shell for the `oc` shorthand.
-   **Check:** `gh auth status --hostname github.com` and the checkout checks in
+   **Check:** `gh auth status --hostname github.com`, `oc source status --json`,
+   and the checkout checks in
    [Requirements](../REQUIREMENTS.md#wsl-runtimes-and-checkouts).
 
 4. **WSL · install the dead-connection setting.** Run
@@ -69,21 +84,34 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
 5. **Windows · install and connect NEXUS.** Follow the NEXUS checkout's
    `docs/DEPLOYMENT.md` (*First adoption* and *Start when no daemon is running*):
    set up the Workflowy API key using that page's supported source. It must be
-   available to the same Windows user at subsequent sign-ins too. In
-   PowerShell 7, run `.\scripts\Update-WorkflowyNexus.ps1 -Revision main`, then
+   available to the same Windows user at subsequent sign-ins too. Set the
+   Windows User-scope broker bind variable so the WSL Manager App can read
+   refresh activity on port 8765:
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('WORKFLOWY_BROKER_HOST','0.0.0.0','User')
+   ```
+
+   In PowerShell 7, run `.\scripts\Update-WorkflowyNexus.ps1 -Revision main`, then
    `.\scripts\Start-WorkflowyNexusDaemon.ps1`. Windows Git must have access to
    the source selected for Update. Approve the first Windows firewall prompt
-   at the desktop. Follow `workflowy-glimpse-cache/DEPLOYMENT.md` to load that
-   directory unpacked into Chrome, then sign into Workflowy in that profile.
+   at the desktop. Follow `workflowy-glimpse-cache/INSTALL.md` (and
+   `workflowy-glimpse-cache/DEPLOYMENT.md` for troubleshooting) to load
+   `workflowy-glimpse-cache/` unpacked into Chrome, open **Extension options →
+   Local broker connection** and paste the token from
+   `%LOCALAPPDATA%\workflowy-mcp\broker_token`, then sign into Workflowy in
+   that profile.
    **Check:** `system.ping` reports the selected daemon commit, and
    `system.broker.status` shows the real Workflowy tab. See [ap:60JURN] and
    [ap:P3M192].
 
 6. **WSL · install the runtimes and the existing SDK environment.** Follow
    [Requirements](../REQUIREMENTS.md#wsl-runtimes-and-checkouts), setup checklist
-   [ap:MESGYS] rows 1 and 5, and Claude setup [ap:O85CA0]. Put
+   [ap:MESGYS] rows 1, 5, 9 and 9c, and Claude setup [ap:O85CA0]. Put
    `~/.local/bin` and `~/.opencode/bin` on the login shell's PATH, ahead of
-   Windows shims. For OpenCode use the release verified for the harness
+   Windows shims. Install official Claude Code at `~/.local/bin/claude` and
+   official Antigravity (`agy`) at `~/.local/bin/agy` (overridable via
+   `OC_AGY_BIN`; updates itself in place, [ap:ABT5BD]). For OpenCode use the release verified for the harness
    ([ap:LDBMXC] §2). The pinned install is
    `curl -fsSL https://opencode.ai/v2/install | bash -s -- --version X.Y.Z --no-modify-path`;
    replace `X.Y.Z` with that version. Unpack the checksum-verified Linux Node
@@ -119,7 +147,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    **Options → Archive folder**, and the user, home and backup roots in
    `config/backup.json`. The sign-in script and the tripwire also assume the
    stock drive and checkout layout; a different layout needs matching
-   layout needs matching component settings, not just a different working
+   component settings, not just a different working
    directory. For a move, restore the Library and `engine.sqlite3` as in
    [ap:83WM6D] (marks live in `engine.sqlite3`, not a separate side store).
    **Check:** the configured folders are the intended actual destinations;
@@ -130,15 +158,26 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    `sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 /var/lib/opencode-companion/quick-worker`.
    The installer preflights this directory before any installed-file mutation.
    Install the payload
-   proxy system unit (`bash proxy/oc_payload_proxy.sh install` →
-   `oc-payload-proxy.service`), then from the companion root in a WSL login
+   proxy system unit (`oc-payload-proxy.service`) as the setup user (staging
+   first because `proxy/oc_payload_proxy.sh install` writes to `--unit-dir`
+   without `sudo` while reading `os.getuid()` for `User=`/`HOME=`):
+
+   ```bash
+   bash "$C/proxy/oc_payload_proxy.sh" install --unit-dir /tmp/oc-proxy-unit --no-systemctl
+   sudo -n install -m 0644 -o root -g root /tmp/oc-proxy-unit/oc-payload-proxy.service /etc/systemd/system/oc-payload-proxy.service
+   rm -rf /tmp/oc-proxy-unit
+   sudo -n systemctl daemon-reload
+   sudo -n systemctl enable oc-payload-proxy.service
+   ```
+
+   Then from the companion root in a WSL login
    shell run `bash scripts/restart_oc_server.sh` **for the cold first start,
    when OpenCode is not running**. It probes the master config (`prompt_composer`
    strict validation plus throwaway server), installs rendered `opencode.json`
    referencing the bound plugin directory, catalog-rendered OpenCode agents,
-   and strict `prompt_composer` doctrine: worker instructions at `~/AGENTS.md`,
-   quick-worker instructions at `/var/lib/opencode-companion/quick-worker/AGENTS.md`
-   and, during Phase A, `~/.local/share/opencode-companion/quick-worker/AGENTS.md`.
+   and strict `prompt_composer` doctrine: worker instructions at `~/AGENTS.md`
+   and quick-worker instructions at `/var/lib/opencode-companion/quick-worker/AGENTS.md`
+   (leaving any legacy quick-worker file untouched).
    It removes legacy copied companion plugins while preserving foreign plugins, reloads
    `oc-payload-proxy.service`, and starts the registered OpenCode service with
    its loopback settings. `--activate` is for updating a running service without
@@ -163,31 +202,52 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
    approvals and annual tokens. For interactive Claude against shared native
    history, retain `"cleanupPeriodDays": 3650` in `~/.claude/settings.json`
    without replacing other settings; the host supplies its own retention.
-   **Check:** `opencode auth list`, `claude auth status`, and
-   `oc usage --provider chatgpt --list-accounts` if using those meters.
+   For Antigravity (Neon), sign in to one native account and check it with
+   `oc neon_switch check` ([ap:MESGYS] row 9c). Save known-good rollback copies
+   for both native binaries before their first update:
+
+   ```bash
+   bash "$C/scripts/claude_version.sh" mark-good
+   bash "$C/scripts/agy_version.sh" mark-good
+   bash "$C/scripts/agy_version.sh" check
+   ```
+
+   **Check:** `opencode auth list`, `claude auth status`, `oc neon_switch check`,
+   `oc native status`, and `oc usage --provider chatgpt --list-accounts` if using those meters.
 
 10. **WSL · Claude host and Manager App.** Run `bash scripts/claude_host.sh start`
     and check `printf '{}' | bash scripts/claude_host.sh call health`.
-    For the phone, set up Tailscale in Windows
-    (`tailscale serve --bg http://127.0.0.1:9911`) and join the phone to the
+    For the phone, set up Tailscale in Windows for both the App and HTML reports
+    (`tailscale serve --bg http://127.0.0.1:9911` and
+    `tailscale serve --bg --https=8505 http://127.0.0.1:8505`) and join the phone to the
     tailnet. Set the actual Serve origin and login in
     `~/.config/opencode-companion/pane-remote.json` before starting the App.
     The optional Cloudflare door has its own setup. See [ap:UPYN76],
-    [ap:JIE6CI] and the [App guide](../transcription-pane/README.md#remote-manager-app-access-through-tailscale-serve-optional-off-by-default).
-    For voice features set the ElevenLabs keys as in checklist row 16. Install
-    `scripts/systemd/oc-manager-app.service` into `/etc/systemd/system/` (the
-    one system `continuous_service` serving both desktop/phone V1 and V2
-    in-process via `source_entry.sh`) and run
-    `bash transcription-pane/start.sh start`. **Check:** the host returns
+    [ap:JIE6CI] and the [App guide](../transcription-pane/README.md#remote-manager-app-access-and-pairing).
+    For voice features set the ElevenLabs keys as in checklist row 16. Render
+    and install `scripts/systemd/oc-manager-app.service` into
+    `/etc/systemd/system/` (the one system `continuous_service` serving both
+    desktop/phone V1 and V2 in-process via `source_entry.sh`; no CLI installer):
+
+    ```bash
+    sed -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" -e "s|@REPO@|$C|g" -e "s|@OC_SH@|$C/scripts/oc.sh|g" \
+      "$C/scripts/systemd/oc-manager-app.service" | sudo -n tee /etc/systemd/system/oc-manager-app.service >/dev/null
+    sudo -n chmod 0644 /etc/systemd/system/oc-manager-app.service
+    sudo -n systemctl daemon-reload
+    sudo -n systemctl enable oc-manager-app.service
+    bash "$C/transcription-pane/start.sh" start
+    ```
+
+    **Check:** the host returns
     health, `systemctl is-active oc-manager-app.service` is `active`, the
     desktop App answers at `http://127.0.0.1:9911`, and `/m` opens on the phone
     if configured.
 
-11. **WSL · system units and timers (41 declared system units in `config/field_ownership.toml`).**
+11. **WSL · system units and timers (42 declared system units in `config/field_ownership.toml`: 36 timers, 3 continuous services, 3 watchdog daemons, plus `oc-engine-alert.service` = 79 unit files).**
     First install the validated `scripts/sudoers/91-wsl-backup` sudoers rule from
-    [Backup → Install](backup.md#install-once-per-machine) for the setup user
+    [Backup → Installation](backup.md#installation) for the setup user
     and applicable local paths. There is no mail-worker sudoers rule (`oc.sh
-    engine install` runs zero sudoers preflight). All 41 declared units in
+    engine install` runs zero sudoers preflight). All 42 declared units in
     `config/field_ownership.toml` are **system** units under
     `/etc/systemd/system/` (zero user timers), and every timer installer validates each timer against
     `config/field_ownership.toml` through `oc_tripwire.check_timer_registry_for_enable`
@@ -206,8 +266,10 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     oc login_watch install
     oc session_recover install
     bash "$C/scripts/restart_oc_server.sh" --install-restart-unit
+    sudo -n systemctl daemon-reload
+    sudo -n systemctl enable --now oc-opencode-restart.timer
     oc engine install
-    sudo systemctl start oc-engine
+    sudo -n systemctl start oc-engine
     oc export run
     oc export timer --install
     oc mem timers --install
@@ -231,11 +293,13 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc login_watch install` installs `oc-login-watch.{service,timer}`;
       `oc session_recover install` installs `oc-session-recover.{service,timer}`
       (act-8 crashed-session continuation); and
-      `restart_oc_server.sh --install-restart-unit` installs
-      `oc-opencode-restart.{service,timer}` (stop-gated OpenCode restarts).
+      `restart_oc_server.sh --install-restart-unit` writes
+      `oc-opencode-restart.{service,timer}` (stop-gated OpenCode restarts) without
+      calling `systemctl`, so run the `daemon-reload` and `enable --now` lines
+      right after it.
     - `oc engine install` writes all 14 declared Unit 4 system unit files:
       `oc-engine.service` (the single-job Mail delivery loop, enabled at boot
-      and started via `sudo systemctl start oc-engine`, with
+      and started via `sudo -n systemctl start oc-engine`, with
       `RestartPreventExitStatus=75`), `oc-engine-alert.service` (the
       `OnFailure=` escalation handler), and the 6 system timer pairs
       `oc-infra-watch` (declared-unit infrastructure watch), `oc-engine-daily`
@@ -251,21 +315,37 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       claims day, from 12:30 UTC) without enabling them. Verify
       `config/memory.json` and `~/.config/opencode-companion/memory.json`, run
       the first `oc mem ingest`, then enable with `oc mem timers --on` (`--off`
-      stops both; see [Manager memory](memory.md#the-two-timers)).
+      stops both; see [Manager memory](memory.md#claims-deadlines-and-closing)).
     - `oc vitals --install` installs `oc-vitals.{service,timer}` ([System vitals](vitals.md)).
     - `oc optimizer install` installs `oc-optimizer.{service,timer}` (scheduled
       act-5 once-over passes).
     - `python3 "$C/scripts/phone_links_server.py" --install-unit` installs and
       starts `oc-phone-links.service` (system `continuous_service` for HTML
-      reports and phone links; [nexus-data](nexus-data.md#report-server-one-time-setup)).
-    - The remaining declared system unit templates in `scripts/systemd/` (no
-      separate CLI installer; installed into `/etc/systemd/system/` at setup /
-      C7 step 8 alongside `oc-manager-app.service` and `oc-payload-proxy.service`)
-      are `oc-allocator-loop.{service,timer}`, `oc-standing-recover.{service,timer}`,
-      `oc-check-in.{service,timer}`, `oc-boom.{service,timer}`,
-      `oc-engine-retention.{service,timer}`, and `oc-wfsize.{service,timer}`
-      (with `oc-memory-cap-watch.service` in step 12 and `oc-tripwire.service`
-      in step 13 completing all 41 declared `[[units]]` rows).
+      reports and phone links; [nexus-data](nexus-data.md#html-reports-and-memory)).
+    - The remaining 7 declared system timer pairs in `scripts/systemd/` have no
+      CLI installer: `oc-allocator-loop`, `oc-standing-recover`, `oc-check-in`,
+      `oc-allocator-check-in`, `oc-boom`, `oc-engine-retention`, and `oc-wfsize`
+      (with `oc-manager-app.service` in step 10, `oc-payload-proxy.service` in
+      step 8, `oc-memory-cap-watch.service` in step 12, and `oc-tripwire.service`
+      in step 13 completing all 42 declared `[[units]]` rows). Render their
+      templates into `/etc/systemd/system/` and enable their timers:
+
+      ```bash
+      UNIT_PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      UNIT_UID="$(id -u)"
+      for stem in oc-allocator-loop oc-standing-recover oc-check-in oc-allocator-check-in oc-boom oc-engine-retention oc-wfsize; do
+        for ext in service timer; do
+          sed -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" -e "s|@UID@|$UNIT_UID|g" \
+              -e "s|@REPO@|$C|g" -e "s|@OC_SH@|$C/scripts/oc.sh|g" -e "s|@PATH@|$UNIT_PATH|g" \
+              "$C/scripts/systemd/${stem}.${ext}" | sudo -n tee "/etc/systemd/system/${stem}.${ext}" >/dev/null
+          sudo -n chmod 0644 "/etc/systemd/system/${stem}.${ext}"
+        done
+      done
+      sudo -n systemctl daemon-reload
+      sudo -n systemctl enable --now oc-allocator-loop.timer oc-standing-recover.timer \
+        oc-check-in.timer oc-allocator-check-in.timer oc-boom.timer \
+        oc-engine-retention.timer oc-wfsize.timer
+      ```
 
     On a release that changes the engine's schema floors
     (`min_writer_version`/`min_reader_version`, both `DEFAULT 0`), activate in
@@ -295,7 +375,8 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     for OpenCode activation and the Claude launch boundary. The system OOM
     setting in step 2 is separate; it is not the per-session cap.
 
-13. **Both · sentinel tripwire.** Follow [Tripwire → First-time setup](tripwire.md#first-time-setup-on-a-fresh-machine).
+13. **Both · sentinel tripwire.** See [Tripwire → What runs where](tripwire.md#what-runs-where)
+    and [Commands](tripwire.md#commands).
     Check that the configured watch folders actually exist. The stock list
     includes extra Claude account homes and `samplemealplan/.git`; do not make
     fake repositories or account homes. If you need a different list on a
@@ -339,5 +420,6 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     Program Conductor Toolkit are Workflowy outlines: use your existing
     authorized copy, not another local install. **Check:** `oc managers`,
      then the manual quick check in [ap:813C0E]. For the optional project-specific
-    local commit hook, see your repository's hook setup. The separate
-    dashboard tunnel is an optional local tunnel.
+    local commit hook, see your repository's hook setup. For the optional
+    private dashboard tunnel on Windows, run
+    `.\scripts\windows\mealplan_tunnel.ps1 -Install` (optional local tunnel).
