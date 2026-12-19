@@ -169,6 +169,58 @@ def test_root_readme_boom_answerer_uses_current_ladder_policy_not_a_fixed_model(
     assert "the sealed writer defaults to `claude-opus-5-5:high`" in text
 
 
+def test_root_readme_no_summary_names_its_now_view_scope():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "without `-v`, `--no-summary` changes nothing" not in text
+    assert "`--no-summary` belongs to the NOW view" in text
+    assert "with a named program, use `-v --no-summary`" in text
+
+
+def test_root_readme_boom_frame_does_not_promise_discovered_invocation_briefs():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "behind one always-read frame (the 📇 card, the SkyView, the current Briefs)" not in text
+    for current in (
+        "selected orientation", "Room-backed invocation Briefs are not known",
+        "root-note registry", "does not reconstruct", "remains required",
+    ):
+        assert current in text
+
+
+def test_root_readme_named_boom_rows_are_room_facts_not_authored_registry_bindings():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "prints active plus the last 3 registry rows" not in text
+    for current in (
+        "Room's program, seat, report and open-session facts",
+        "latest three collected Conductor rows",
+        "not the authored root-note registry",
+        "does not discover an invocation reading set",
+    ):
+        assert current in text
+
+
+def test_root_readme_sealed_writer_setting_is_not_a_generation_certificate():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "the sealed writer defaults to `claude-opus-5-5:high`" in text
+    assert "That default is a setting, not proof of a successful generation" in text
+    assert "current producer/callee integration still requires repair" in text
+
+
+def test_root_readme_verbose_card_is_the_room_projection_not_four_fixed_fields():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "four short fields kept with `oc.sh card`" not in text
+    for current in ("`ProgramCards.load`", "whole card renderer", "retained prose",
+                    "Owed and report facts", "not the program's root note"):
+        assert current in text
+
+
+def test_root_readme_verbose_selection_keeps_rounds_and_minimum_running_context():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "plus the newest running ones up to 10" not in text
+    for current in ("newest observed round", "previous Conductor's closing-turn selection",
+                    "at least three running programs", "every collected program"):
+        assert current in text
+
+
 def test_pane_readme_describes_current_session_readers_and_known_ui_gap():
     text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
     for obsolete in ("oc.sh unbog show --json", "oc_meta.places", "Meta's answers"):
