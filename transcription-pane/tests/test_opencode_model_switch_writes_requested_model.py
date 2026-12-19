@@ -1,15 +1,20 @@
-"""Real-production-path OpenCode model discovery and switch proofs over ONE strict loopback v2.5.1 server.
+"""Real-production-path OpenCode selected-session Location discovery and switch proofs over ONE strict loopback v2.5.1 server.
 
-Tests traverse real `server.Handler` -> real `oc_client.{oc_models,oc_switch_model}` -> real
+Tests traverse real `server.Handler` -> real `oc_client.{oc_session,oc_models,oc_switch_model}` -> real
 `oc_client.{oc_get,oc_request,oc_raw}` -> ONE strict loopback OpenCode v2.5.1 HTTP server serving:
-- `GET /api/model` (Basic auth, Location.response(Model.Info[]) with multi-variant, slash-ID +
-  non-canonical variant, zero-variant, and disabled entries), AND
+- `GET /api/session/:id` (Basic auth, returning `{"data": PublicSessionInfo}` with distinct per-session
+  `location.directory` across default, MANAGER_CWD, custom, fork, moved, empty, missing-dir, and malformed cohorts,
+  plus `404 SessionNotFoundError` and `400 InvalidRequestError`),
+- `GET /api/model` (Basic auth, inspecting exact `location[directory]` query parameter and returning distinct
+  per-Location `Location.response(Model.Info[])` catalogs, `404 LocationNotFoundError` for missing directories,
+  and default-Location models when `location[directory]` is omitted), AND
 - `POST /api/session/:id/model` (Basic auth, strictly requiring `{"model": {"providerID", "id", "variant"?}}`
   Model.Ref object, rejecting bare string `{"model": "..."}` with 400, and answering genuine empty
   `204 No Content` `b""`).
 
-Zero masking `fake_opencode_json` and zero `opencode_models` stub! Also retains the independent
-baseline `server.opencode_json` empty-204 JSONDecodeError diagnostic against that exact same strict server.
+Zero masking `fake_opencode_json`, zero `opencode_session` stub, and zero `opencode_models` stub!
+Also retains the independent baseline `server.opencode_json` empty-204 JSONDecodeError diagnostic against
+that exact same strict server.
 """
 from __future__ import annotations
 
@@ -21,8 +26,10 @@ import socket
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import jwt
 import pytest
@@ -42,15 +49,36 @@ import transport_routes  # noqa: E402
 from engine.app import schema as app_schema  # noqa: E402
 from engine.mark import schema as mark_schema  # noqa: E402
 from engine.purge import schema as purge_schema  # noqa: E402
-from engine.room import Room  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 from engine.store import Store, patience  # noqa: E402
 
 SID = "ses_12345678"
+SID_DEFAULT = SID
+SID_MANAGER = "ses_mgrcwd01"
+SID_CUSTOM = "ses_custom01"
+SID_FORK = "ses_fork0001"
+SID_MOVED = "ses_moved001"
+SID_EMPTY_DIR = "ses_emptydir"
+SID_MISSING_DIR = "ses_missdir1"
+SID_BAD_LOC_NONE = "ses_badloc01"
+SID_BAD_LOC_REL = "ses_badloc02"
+SID_BAD_LOC_EMPTY = "ses_badloc03"
+SID_BAD_ID = "ses_bad_id"
+SID_UNKNOWN = "ses_unknown99"
+
+DIR_DEFAULT = "/srv/default"
+DIR_MANAGER = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
+DIR_CUSTOM = "/tmp/custom-manager-dir"
+DIR_EMPTY = "/tmp/empty-catalog-dir"
+DIR_MISSING = "/nonexistent/deleted-dir"
+
 REQUESTED = "anthropic/claude-sonnet-4"
+DEFAULT_ONLY_REF = "default-only/model-a"
 SOL_REF = "openai/gpt-6.1-sol"
 SLASH_REF = "openrouter/anthropic/claude-opus-5.5"
 GLM_REF = "openrouter/zai-org/glm-5.3"
+CUSTOM_REF = "custom-only/model-z"
+
 TEAM = "fixture-team.cloudflareaccess.com"
 AUD = "fixture-aud-0123456789abcdef"
 EMAIL = "dan@example.test"  # fixture only, never Dan's configuration
@@ -59,7 +87,26 @@ KID = "fixture-kid-1"
 OC_PASSWORD = "strict-loopback-password"
 
 
-SAMPLE_MODELS_DATA = [
+DEFAULT_LOCATION_MODELS = [
+    {
+        "providerID": "default-only",
+        "id": "model-a",
+        "modelID": "model-a",
+        "name": "Default Only Model",
+        "enabled": True,
+        "variants": [{"id": "high"}],
+    },
+    {
+        "providerID": "anthropic",
+        "id": "claude-sonnet-4",
+        "modelID": "claude-sonnet-4",
+        "name": "Claude Sonnet 4",
+        "enabled": True,
+        "variants": [{"id": "medium"}, {"id": "high"}],
+    },
+]
+
+MANAGER_LOCATION_MODELS = [
     {
         "providerID": "openai",
         "id": "gpt-6.1-sol",
@@ -94,6 +141,17 @@ SAMPLE_MODELS_DATA = [
     },
 ]
 
+CUSTOM_LOCATION_MODELS = [
+    {
+        "providerID": "custom-only",
+        "id": "model-z",
+        "modelID": "model-z",
+        "name": "Custom Location Model",
+        "enabled": True,
+        "variants": [{"id": "medium"}, {"id": "max"}],
+    },
+]
+
 
 def access_token():
     now = int(time.time())
@@ -114,12 +172,30 @@ def dan_door():
 
 
 class StrictOpenCodeServer:
-    """Strict loopback OpenCode v2.5.1 HTTP server for GET /api/model and POST /api/session/:id/model."""
+    """Strict loopback OpenCode v2.5.1 HTTP server for /api/session/:id, /api/model, and /api/session/:id/model."""
 
     def __init__(self, *, on_switch=None):
         self.expected_auth = "Basic " + base64.b64encode(f"opencode:{OC_PASSWORD}".encode()).decode()
-        self.models_status = 200
-        self.models_payload: Any = {"data": SAMPLE_MODELS_DATA}
+        self.sessions: dict[str, dict[str, Any]] = {
+            SID_DEFAULT: {"id": SID_DEFAULT, "location": {"directory": DIR_DEFAULT}},
+            SID_MANAGER: {"id": SID_MANAGER, "location": {"directory": DIR_MANAGER}},
+            SID_CUSTOM: {"id": SID_CUSTOM, "location": {"directory": DIR_CUSTOM}},
+            SID_FORK: {"id": SID_FORK, "forkSessionID": SID_MANAGER, "location": {"directory": DIR_MANAGER}},
+            SID_MOVED: {"id": SID_MOVED, "location": {"directory": DIR_DEFAULT}},
+            SID_EMPTY_DIR: {"id": SID_EMPTY_DIR, "location": {"directory": DIR_EMPTY}},
+            SID_MISSING_DIR: {"id": SID_MISSING_DIR, "location": {"directory": DIR_MISSING}},
+            SID_BAD_LOC_NONE: {"id": SID_BAD_LOC_NONE},
+            SID_BAD_LOC_REL: {"id": SID_BAD_LOC_REL, "location": {"directory": "relative/dir"}},
+            SID_BAD_LOC_EMPTY: {"id": SID_BAD_LOC_EMPTY, "location": {"directory": "   "}},
+        }
+        self.catalogs: dict[str, list[dict[str, Any]]] = {
+            DIR_DEFAULT: list(DEFAULT_LOCATION_MODELS),
+            DIR_MANAGER: list(MANAGER_LOCATION_MODELS),
+            DIR_CUSTOM: list(CUSTOM_LOCATION_MODELS),
+            DIR_EMPTY: [],
+        }
+        self.session_override: tuple[int, Any] | None = None
+        self.models_override: tuple[int, Any] | None = None
         self.switch_status = 204
         self.switch_error: Any = None
         self.on_switch = on_switch
@@ -129,6 +205,14 @@ class StrictOpenCodeServer:
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, _fmt, *_args):
                 pass
+
+            def _send_json(self, code: int, payload: Any):
+                raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
 
             def _auth_ok(self) -> bool:
                 if self.headers.get("Authorization") != parent.expected_auth:
@@ -141,17 +225,55 @@ class StrictOpenCodeServer:
                 if not self._auth_ok():
                     return
                 parent.calls.append(("GET", self.path, None))
-                if self.path.startswith("/api/model"):
-                    if isinstance(parent.models_payload, bytes):
-                        raw = parent.models_payload
-                    else:
-                        raw = json.dumps(parent.models_payload).encode("utf-8")
-                    self.send_response(parent.models_status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                parsed = urlsplit(self.path)
+                if parsed.path.startswith("/api/session/"):
+                    raw_id = parsed.path[len("/api/session/"):]
+                    if "/" in raw_id:
+                        self._send_json(404, {"_tag": "NotFoundError", "message": "unexpected subpath"})
+                        return
+                    if parent.session_override is not None:
+                        code, payload = parent.session_override
+                        self._send_json(code, payload)
+                        return
+                    sid = unquote(raw_id)
+                    if sid == SID_BAD_ID:
+                        self._send_json(400, {
+                            "_tag": "InvalidRequestError",
+                            "message": "Invalid session ID",
+                            "field": "sessionID",
+                        })
+                        return
+                    sess = parent.sessions.get(sid)
+                    if sess is None:
+                        self._send_json(404, {
+                            "_tag": "SessionNotFoundError",
+                            "message": f"Session not found: {sid}",
+                        })
+                        return
+                    self._send_json(200, {"data": sess})
                     return
+
+                if parsed.path == "/api/model":
+                    if parent.models_override is not None:
+                        code, payload = parent.models_override
+                        self._send_json(code, payload)
+                        return
+                    qs = parse_qs(parsed.query, keep_blank_values=True)
+                    raw_dirs = qs.get("location[directory]")
+                    directory = raw_dirs[0] if raw_dirs and raw_dirs[0] else DIR_DEFAULT
+                    if directory == DIR_MISSING or directory not in parent.catalogs:
+                        self._send_json(404, {
+                            "_tag": "LocationNotFoundError",
+                            "location": {"directory": directory},
+                            "message": f"Location not found: {directory}",
+                        })
+                        return
+                    self._send_json(200, {
+                        "location": {"directory": directory},
+                        "data": parent.catalogs[directory],
+                    })
+                    return
+
                 self.send_response(404)
                 self.end_headers()
 
@@ -176,27 +298,17 @@ class StrictOpenCodeServer:
                         )
                     )
                     if not valid:
-                        err = json.dumps({
+                        self._send_json(400, {
                             "_tag": "InvalidRequestError",
                             "message": "Expected Model.Ref object {providerID, id, variant?}",
-                        }).encode("utf-8")
-                        self.send_response(400)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(err)))
-                        self.end_headers()
-                        self.wfile.write(err)
+                        })
                         return
                     if parent.switch_status == 204:
                         self.send_response(204)
                         self.end_headers()
                         return
                     body = parent.switch_error or {"_tag": "OpenCodeError", "message": f"status {parent.switch_status}"}
-                    err = json.dumps(body).encode("utf-8")
-                    self.send_response(parent.switch_status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err)))
-                    self.end_headers()
-                    self.wfile.write(err)
+                    self._send_json(parent.switch_status, body)
                     return
                 self.send_response(404)
                 self.end_headers()
@@ -219,8 +331,8 @@ class StrictOpenCodeServer:
 class AppServer:
     """The real Handler over real HTTP on loopback, with only its auth verifier injected."""
 
-    def __init__(self, **owners):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    def __init__(self, *, handler_cls=None, **owners):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls or server.Handler)
         for name, owner in owners.items():
             setattr(self.httpd, name, owner)
         self.thread = threading.Thread(target=self.httpd.serve_forever,
@@ -252,8 +364,8 @@ class AppServer:
 def app():
     started = []
 
-    def start(**owners):
-        instance = AppServer(**owners)
+    def start(*, handler_cls=None, **owners):
+        instance = AppServer(handler_cls=handler_cls, **owners)
         started.append(instance)
         return instance
 
@@ -284,12 +396,13 @@ def store():
     purge_schema.ensure(owner)
     try:
         with owner.write("state") as tx:
-            tx.execute(
-                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
-                "requested_model, effort, started_at) "
-                "VALUES (?, 'opencode', 'manager', 0, 0, 0, 'previous/model', 'low', 1800000000.0)",
-                (SID,),
-            )
+            for sid in (SID_DEFAULT, SID_MANAGER, SID_CUSTOM, SID_FORK, SID_MOVED):
+                tx.execute(
+                    "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, "
+                    "requested_model, effort, started_at) "
+                    "VALUES (?, 'opencode', 'manager', 0, 0, 0, 'previous/model', 'low', 1800000000.0)",
+                    (sid,),
+                )
             tx.execute(
                 "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at) "
                 "VALUES ('cc-01234567-89ab-cdef-0123-456789abcdef', 'claude', 'manager', 0, 0, 0, 1800000000.0)"
@@ -331,14 +444,62 @@ def test_independent_empty_204_diagnostic_proves_old_opencode_json_decoder_fails
     ]
 
 
-def test_get_opencode_models_projects_native_choices_and_enforces_route_boundaries(store, app, strict_opencode, monkeypatch):
+def test_oc_session_url_quoting_timeout_compatibility_and_object_validation(strict_opencode, monkeypatch):
+    """Tightened oc_session URL-quotes exact ID, preserves zero default timeout, forwards explicit timeout, and validates dict."""
+    special_sid = "ses_a/b?x=1#y"
+    strict_opencode.sessions[special_sid] = {"id": special_sid, "location": {"directory": DIR_CUSTOM}}
+
+    seen_open_kwargs: list[dict[str, Any]] = []
+    real_urlopen = urllib.request.urlopen
+
+    def _spy_urlopen(req, *args, **kwargs):
+        seen_open_kwargs.append(dict(kwargs))
+        return real_urlopen(req, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _spy_urlopen)
+
+    sess = oc_client.oc_session(special_sid)
+    assert sess == {"id": special_sid, "location": {"directory": DIR_CUSTOM}}
+    assert strict_opencode.calls[-1] == ("GET", "/api/session/ses_a%2Fb%3Fx%3D1%23y", None)
+    assert "timeout" not in seen_open_kwargs[-1], "oc_session must preserve zero default client timeout"
+
+    sess_timed = oc_client.oc_session(SID_MANAGER, timeout=7.5)
+    assert sess_timed["id"] == SID_MANAGER
+    assert seen_open_kwargs[-1].get("timeout") == 7.5
+
+    for bad_payload in ({"data": ["not-an-object"]}, {"data": None}, {"data": "plain-string"}):
+        strict_opencode.session_override = (200, bad_payload)
+        with pytest.raises(oc_client.OpenCodeError) as exc_info:
+            oc_client.oc_session(SID_MANAGER)
+        assert exc_info.value.status == 502
+        assert exc_info.value.tag == "read-failure"
+
+
+def test_get_opencode_models_resolves_selected_session_location_for_all_cohorts(store, app, strict_opencode):
+    """Selected-session Location discovery covers default, MANAGER_CWD, custom, fork, moved, and legitimate empty cohorts."""
     dan = app(access_verifier=verifier())
-    status, body, headers = dan.call("GET", "/api/opencode/models", headers=dan_door())
-    assert status == 200
-    assert "no-store" in headers.get("Cache-Control", "")
-    assert body == {
+
+    # 1. Pre-existing default-Location Manager.
+    st_def, body_def, hdrs_def = dan.call("GET", f"/api/opencode/models?id={SID_DEFAULT}", headers=dan_door())
+    assert st_def == 200
+    assert "no-store" in hdrs_def.get("Cache-Control", "")
+    assert body_def["session"] == SID_DEFAULT
+    assert body_def["directory"] == DIR_DEFAULT
+    assert [m["ref"] for m in body_def["models"]] == [DEFAULT_ONLY_REF, REQUESTED]
+    assert strict_opencode.calls[-2:] == [
+        ("GET", f"/api/session/{SID_DEFAULT}", None),
+        ("GET", "/api/model?location%5Bdirectory%5D=%2Fsrv%2Fdefault", None),
+    ]
+
+    # 2. Launch Phase B MANAGER_CWD Manager returns distinct catalog (filtering enabled=False, preserving slash ID).
+    st_mgr, body_mgr, hdrs_mgr = dan.call("GET", f"/api/opencode/models?id={SID_MANAGER}", headers=dan_door())
+    assert st_mgr == 200
+    assert "no-store" in hdrs_mgr.get("Cache-Control", "")
+    assert body_mgr == {
         "schemaVersion": 1,
         "backend": "opencode",
+        "session": SID_MANAGER,
+        "directory": DIR_MANAGER,
         "models": [
             {
                 "providerID": "openai",
@@ -364,38 +525,129 @@ def test_get_opencode_models_projects_native_choices_and_enforces_route_boundari
         ],
     }
 
-    # Tower clarification: unlisted POST /api/opencode/models hits outer _admit_write -> 404 not_found;
-    # HEAD reaches _opencode_route's GET-only check -> 405 method.
-    st_post, body_post, _ = dan.call("POST", "/api/opencode/models", {}, headers=dan_door())
+    # 3. Custom caller-cwd Manager returns its third distinct Location catalog.
+    st_cus, body_cus, _ = dan.call("GET", f"/api/opencode/models?id={SID_CUSTOM}", headers=dan_door())
+    assert st_cus == 200
+    assert body_cus["session"] == SID_CUSTOM
+    assert body_cus["directory"] == DIR_CUSTOM
+    assert [m["ref"] for m in body_cus["models"]] == [CUSTOM_REF]
+
+    # 4. Native fork cohort resolves its inherited parent Location without migration or cache.
+    st_fork, body_fork, _ = dan.call("GET", f"/api/opencode/models?id={SID_FORK}", headers=dan_door())
+    assert st_fork == 200
+    assert body_fork["session"] == SID_FORK and body_fork["directory"] == DIR_MANAGER
+    assert [m["ref"] for m in body_fork["models"]] == [SOL_REF, SLASH_REF, GLM_REF]
+
+    # 5. Moved session cohort reflects its live native Location immediately on the next read (zero cache).
+    st_m1, body_m1, _ = dan.call("GET", f"/api/opencode/models?id={SID_MOVED}", headers=dan_door())
+    assert st_m1 == 200 and body_m1["directory"] == DIR_DEFAULT
+    assert [m["ref"] for m in body_m1["models"]] == [DEFAULT_ONLY_REF, REQUESTED]
+    strict_opencode.sessions[SID_MOVED] = {"id": SID_MOVED, "location": {"directory": DIR_CUSTOM}}
+    st_m2, body_m2, _ = dan.call("GET", f"/api/opencode/models?id={SID_MOVED}", headers=dan_door())
+    assert st_m2 == 200 and body_m2["directory"] == DIR_CUSTOM
+    assert [m["ref"] for m in body_m2["models"]] == [CUSTOM_REF]
+
+    # 6. Legitimate empty catalog for an existing Location -> 200 with exact session, directory, and models=[].
+    st_empty, body_empty, _ = dan.call("GET", f"/api/opencode/models?id={SID_EMPTY_DIR}", headers=dan_door())
+    assert st_empty == 200
+    assert body_empty == {
+        "schemaVersion": 1,
+        "backend": "opencode",
+        "session": SID_EMPTY_DIR,
+        "directory": DIR_EMPTY,
+        "models": [],
+    }
+
+
+def test_get_opencode_models_enforces_exact_query_method_door_and_fail_closed_errors(store, app, strict_opencode, monkeypatch):
+    """Exact id query, method/door checks, and fail-closed session/location/model errors never fall back to default Location or 200 []."""
+    dan = app(access_verifier=verifier())
+
+    # Exact query validation -> 400 schema with ZERO OpenCode HTTP calls (never falls back to process.cwd() or accepts browser directory).
+    for bad_path in (
+        "/api/opencode/models",
+        "/api/opencode/models?",
+        "/api/opencode/models?id=",
+        "/api/opencode/models?id=%20%20",
+        f"/api/opencode/models?id={SID_MANAGER}&id={SID_DEFAULT}",
+        f"/api/opencode/models?id={SID_MANAGER}&foo=bar",
+        f"/api/opencode/models?id={SID_MANAGER}&directory={DIR_DEFAULT}",
+        "/api/opencode/models?foo=bar",
+        "/api/opencode/models?id",
+    ):
+        st_q, body_q, _ = dan.call("GET", bad_path, headers=dan_door())
+        assert (st_q, body_q["ok"], body_q["status"]) == (400, False, "schema"), (bad_path, st_q, body_q)
+    assert strict_opencode.calls == [], "Invalid query params must not call OpenCode"
+
+    # Method boundaries: unlisted POST hits outer _admit_write -> 404 not_found; HEAD -> 405 method.
+    st_post, body_post, _ = dan.call("POST", f"/api/opencode/models?id={SID_MANAGER}", {}, headers=dan_door())
     assert (st_post, body_post["status"]) == (404, "not_found")
-    st_head, _, _ = dan.call("HEAD", "/api/opencode/models", headers=dan_door())
+    st_head, _, _ = dan.call("HEAD", f"/api/opencode/models?id={SID_MANAGER}", headers=dan_door())
     assert st_head == 405
+    assert strict_opencode.calls == []
 
-    st_q, body_q, _ = dan.call("GET", "/api/opencode/models?foo=bar", headers=dan_door())
-    assert (st_q, body_q["status"]) == (400, "schema")
+    # Unverified remote caller refused 403 verified_door_required with ZERO OpenCode calls.
+    class _RemoteHandler(server.Handler):
+        def handle(self):
+            self.client_address = ("198.51.100.10", 54321)
+            super().handle()
 
-    # Unverified remote caller refused 403 verified_door_required (simulate non-loopback peer).
-    monkeypatch.setattr(server, "_peer_is_loopback", lambda _h: False, raising=False)
+    remote_app = app(handler_cls=_RemoteHandler, access_verifier=verifier())
+    st_rem, body_rem, _ = remote_app.call("GET", f"/api/opencode/models?id={SID_MANAGER}")
+    assert (st_rem, body_rem["ok"], body_rem["status"]) == (403, False, "verified_door_required")
+    assert strict_opencode.calls == []
 
-    # Legitimate empty list -> 200 {"models": []}.
-    strict_opencode.models_payload = {"data": []}
-    st_empty, body_empty, _ = dan.call("GET", "/api/opencode/models", headers=dan_door())
-    assert st_empty == 200 and body_empty["models"] == []
+    # Missing session -> 404 opencode_session_not_found, ZERO GET /api/model fallback.
+    st_nf, body_nf, _ = dan.call("GET", f"/api/opencode/models?id={SID_UNKNOWN}", headers=dan_door())
+    assert (st_nf, body_nf["ok"], body_nf["status"]) == (404, False, "opencode_session_not_found")
+    assert [c[1] for c in strict_opencode.calls] == [f"/api/session/{SID_UNKNOWN}"]
 
-    # OpenCode 503 / 500 / malformed JSON / unreachable port -> fail-closed 503 opencode_models_unavailable (NEVER 200 []).
+    # Malformed native session ID (400 InvalidRequestError) -> 400 invalid_argument, ZERO GET /api/model fallback.
+    strict_opencode.calls.clear()
+    st_badid, body_badid, _ = dan.call("GET", f"/api/opencode/models?id={SID_BAD_ID}", headers=dan_door())
+    assert (st_badid, body_badid["ok"], body_badid["status"]) == (400, False, "invalid_argument")
+    assert [c[1] for c in strict_opencode.calls] == [f"/api/session/{SID_BAD_ID}"]
+
+    # Missing, relative, or blank native location.directory -> 503 opencode_location_unavailable, ZERO GET /api/model fallback.
+    for bad_loc_sid in (SID_BAD_LOC_NONE, SID_BAD_LOC_REL, SID_BAD_LOC_EMPTY):
+        strict_opencode.calls.clear()
+        st_loc, body_loc, _ = dan.call("GET", f"/api/opencode/models?id={bad_loc_sid}", headers=dan_door())
+        assert (st_loc, body_loc["ok"], body_loc["status"]) == (503, False, "opencode_location_unavailable")
+        assert [c[1] for c in strict_opencode.calls] == [f"/api/session/{bad_loc_sid}"]
+
+    # Deleted/missing directory on disk (404 LocationNotFoundError) -> 404 opencode_location_not_found (NEVER 200 [] or default fallback).
+    strict_opencode.calls.clear()
+    st_mdir, body_mdir, _ = dan.call("GET", f"/api/opencode/models?id={SID_MISSING_DIR}", headers=dan_door())
+    assert (st_mdir, body_mdir["ok"], body_mdir["status"]) == (404, False, "opencode_location_not_found")
+    assert len(strict_opencode.calls) == 2
+    assert strict_opencode.calls[1][1] == "/api/model?location%5Bdirectory%5D=%2Fnonexistent%2Fdeleted-dir"
+
+    # Native /api/session 503 / 500 / non-object JSON -> 503 opencode_models_unavailable.
+    for status_code, payload in (
+        (503, {"_tag": "ServiceUnavailableError", "message": "booting"}),
+        (500, {"_tag": "InternalError", "message": "boom"}),
+        (200, {"data": ["not-a-dict"]}),
+    ):
+        strict_opencode.session_override = (status_code, payload)
+        st_serr, body_serr, _ = dan.call("GET", f"/api/opencode/models?id={SID_MANAGER}", headers=dan_door())
+        assert (st_serr, body_serr["ok"], body_serr["status"]) == (503, False, "opencode_models_unavailable")
+    strict_opencode.session_override = None
+
+    # Native /api/model 503 / 500 / malformed JSON / invalid entry -> 503 opencode_models_unavailable (NEVER 200 []).
     for status_code, payload in (
         (503, {"_tag": "ServiceUnavailableError", "message": "booting"}),
         (500, {"_tag": "InternalError", "message": "boom"}),
         (200, {"data": {"not": "a list"}}),
         (200, {"data": [{"providerID": "bad/prov", "id": "m", "enabled": True}]}),
     ):
-        strict_opencode.models_status = status_code
-        strict_opencode.models_payload = payload
-        st_err, body_err, _ = dan.call("GET", "/api/opencode/models", headers=dan_door())
+        strict_opencode.models_override = (status_code, payload)
+        st_err, body_err, _ = dan.call("GET", f"/api/opencode/models?id={SID_MANAGER}", headers=dan_door())
         assert (st_err, body_err["ok"], body_err["status"]) == (503, False, "opencode_models_unavailable")
+    strict_opencode.models_override = None
 
+    # Unreachable OpenCode port -> 503 opencode_models_unavailable.
     monkeypatch.setattr(transport_routes, "opencode_base", _closed_port_url)
-    st_down, body_down, _ = dan.call("GET", "/api/opencode/models", headers=dan_door())
+    st_down, body_down, _ = dan.call("GET", f"/api/opencode/models?id={SID_MANAGER}", headers=dan_door())
     assert (st_down, body_down["ok"], body_down["status"]) == (503, False, "opencode_models_unavailable")
 
 
@@ -422,13 +674,13 @@ def test_discovery_switch_and_room_readback_end_to_end_over_strict_204(store, ap
 
     def on_switch(_path, _parsed):
         # Verify Tx1 cleared requested_model & effort before HTTP and released SQLite write lock.
-        mid = row(store)
+        mid = row(store, SID_MANAGER)
         assert mid["requested_model"] is None and mid["effort"] is None
         with patience(0.2):
             other = Store.open(store.path)
             try:
                 with other.write("state") as tx:
-                    tx.execute("UPDATE sessions SET requested_model = 'probe-model' WHERE id = ?", (SID,))
+                    tx.execute("UPDATE sessions SET requested_model = 'probe-model' WHERE id = ?", (SID_MANAGER,))
             finally:
                 other.close()
         probe["write"] = True
@@ -436,23 +688,23 @@ def test_discovery_switch_and_room_readback_end_to_end_over_strict_204(store, ap
     strict_opencode.on_switch = on_switch
     dan = app(access_verifier=verifier())
 
-    # 1. Read static metadata efforts + live native models.
+    # 1. Read static metadata efforts (zero live OpenCode HTTP) + selected-session Location models for SID_MANAGER.
     st_meta, meta_body, meta_headers = dan.call("GET", "/api/app/metadata", headers=dan_door())
     assert st_meta == 200 and meta_headers.get("ETag")
     assert strict_opencode.calls == [], "GET /api/app/metadata must make ZERO live OpenCode calls"
     canonical = meta_body["models"]["efforts"]["canonical"]
 
-    st_mod, mod_body, _ = dan.call("GET", "/api/opencode/models", headers=dan_door())
-    assert st_mod == 200
+    st_mod, mod_body, _ = dan.call("GET", f"/api/opencode/models?id={SID_MANAGER}", headers=dan_door())
+    assert st_mod == 200 and mod_body["session"] == SID_MANAGER and mod_body["directory"] == DIR_MANAGER
     sol = next(m for m in mod_body["models"] if m["ref"] == SOL_REF)
     supported = [v for v in canonical if v in sol["variants"]]
     assert "xhigh" in supported
 
-    # 2. Submit POST /api/opencode/model with discovered model + canonical variant.
+    # 2. Submit POST /api/opencode/model with discovered MANAGER_CWD model + canonical variant.
     st_sw, sw_body, _ = dan.call(
         "POST",
         "/api/opencode/model",
-        {"targetRef": SID, "model": SOL_REF, "variant": "xhigh"},
+        {"targetRef": SID_MANAGER, "model": SOL_REF, "variant": "xhigh"},
         headers=dan_door(),
     )
     assert st_sw == 200
@@ -468,12 +720,12 @@ def test_discovery_switch_and_room_readback_end_to_end_over_strict_204(store, ap
     assert probe == {"write": True}
     assert strict_opencode.calls[-1] == (
         "POST",
-        f"/api/session/{SID}/model",
+        f"/api/session/{SID_MANAGER}/model",
         {"model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}},
     )
 
     # 3. Verify Room readback via GET /api/v2/sessions/<sid>.
-    st_sess, sess_body, _ = dan.call("GET", f"/api/v2/sessions/{SID}", headers=dan_door())
+    st_sess, sess_body, _ = dan.call("GET", f"/api/v2/sessions/{SID_MANAGER}", headers=dan_door())
     assert st_sess == 200
     assert sess_body["session"]["requested_model"] == SOL_REF
     assert sess_body["session"]["effort"] == "xhigh"
@@ -484,25 +736,25 @@ def test_discovery_switch_and_room_readback_end_to_end_over_strict_204(store, ap
     st_sl, sl_body, _ = dan.call(
         "POST",
         "/api/opencode/model",
-        {"targetRef": SID, "model": f"{SLASH_REF}#high"},
+        {"targetRef": SID_MANAGER, "model": f"{SLASH_REF}#high"},
         headers=dan_door(),
     )
     assert st_sl == 200 and sl_body["model"] == SLASH_REF and sl_body["effort"] == "high"
     assert strict_opencode.calls[-1][2] == {
         "model": {"providerID": "openrouter", "id": "anthropic/claude-opus-5.5", "variant": "high"}
     }
-    assert row(store)["requested_model"] == SLASH_REF and row(store)["effort"] == "high"
+    assert row(store, SID_MANAGER)["requested_model"] == SLASH_REF and row(store, SID_MANAGER)["effort"] == "high"
 
     # 5. Default (variant omitted or "") omits variant on wire and clears effort to NULL.
     st_def, def_body, _ = dan.call(
         "POST",
         "/api/opencode/model",
-        {"targetRef": SID, "model": SOL_REF, "variant": ""},
+        {"targetRef": SID_MANAGER, "model": SOL_REF, "variant": ""},
         headers=dan_door(),
     )
     assert st_def == 200 and def_body["effort"] is None
     assert "variant" not in strict_opencode.calls[-1][2]["model"]
-    assert row(store)["requested_model"] == SOL_REF and row(store)["effort"] is None
+    assert row(store, SID_MANAGER)["requested_model"] == SOL_REF and row(store, SID_MANAGER)["effort"] is None
 
 
 def test_switch_errors_and_pre_tx1_or_tx1_refusals_preserve_truth(store, app, strict_opencode, monkeypatch):
