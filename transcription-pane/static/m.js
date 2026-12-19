@@ -2755,7 +2755,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@bankedResetNodes,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Banked resets are monthly detail; an annual fallback keeps any retained list on the monthly banked observation, not the frame clock. Preserve the separate stale marker, grant expiry and primary or banked retry notes.,
+  //   comment=Formats only supplied active-Claude reset_credits with their own banked observation clock, stale marker, expiry and response-declared retry fields. This consumer does not provide annual fallback, banked retention or provider scheduling; the current raw CLI response also lacks its expected usage envelope. Persistent banked history and independent failure presentation remain required.,
   // ]
   function bankedResetNodes(u, now, waiting) {
     const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity, count=c=>Number.isInteger(c.count) && c.count > 0 ? c.count : 1;
@@ -2830,7 +2830,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@renderPhoneContext,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Phone Context composes Manager meters from live Room manager rows, active-Claude banked resets, each provider controller's own viewed-account quota and the read-only Neon room-left rows from the same cached default usage reading. The default poll never paints GPT quota plan or banked labels. Failed-current readings have a boxed 18px orange foot, and stale banked resets are boxed orange above their grants. No selection or native action.,
+  //   comment=Phone Context composes live Room Manager meters and supplied usage fields, with each account controller owning its viewed quota. The default consumer expects schemaVersion=1/backend=usage while the current route returns a raw CLI object; cache, banked-history and independent failure requirements are not supplied by these renderers. The default poll never paints GPT quota plan or banked labels. No selection or native action.,
   // ]
   function renderContext() {
     if (state.view !== 'context') return;
@@ -2852,13 +2852,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     text($('usage-status'),u?.refreshing && age === null ? 'Reading the providers…' :
       age === null ? (failed ? 'Not read: '+failed : '') :
       (failed ? 'Last refresh failed: '+failed+' · ' : '')+'Updated '+ago(age)+(u.refreshing ? ' · updating…' : '')+
-      (wait !== null ? ' · waiting out the Claude rate limit · next read in '+span(wait) : ''));
+      (wait !== null ? ' · response-declared next read in '+span(wait) : ''));
   }
   // @beacon[
   //   id=opc-pane@phoneReadUsage,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Reads the shared usage route once for Claude banked resets, strip shading and the Neon batch; an explicit Refresh asks for a fresh provider read. No abort timer or budget cuts the read; every failure is surfaced visibly.,
+  //   comment=Requests the default usage route for banked, strip and Neon consumers, retaining only the expected schemaVersion=1/backend=usage envelope. Production returns a raw CLI object and refresh=1 is not forwarded, so working interoperability remains required. Visible-page cadence and browser-held data are not a server cache or provider backoff; failures surface by name.,
   // ]
   async function phoneReadUsage(force=false) {
     if (state.usageBusy || (!force && Date.now() < (state.usageNext || 0))) return;

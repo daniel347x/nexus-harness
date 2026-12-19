@@ -479,3 +479,27 @@ def test_gpt_quota_guide_keeps_direct_read_and_browser_envelope_distinct():
                     "banked-reset, historical and independent failure displays",
                     "no default-home fallback"):
         assert current in text
+
+
+def test_phone_usage_comments_distinguish_supplied_fields_from_server_features():
+    text = (ROOT / "transcription-pane" / "static" / "m.js").read_text(encoding="utf-8")
+    for obsolete in ("an annual fallback keeps any retained list",
+                     "same cached default usage reading",
+                     "an explicit Refresh asks for a fresh provider read",
+                     "waiting out the Claude rate limit"):
+        assert obsolete not in text
+    for current in ("raw CLI object", "schemaVersion=1/backend=usage",
+                    "refresh=1 is not forwarded", "response-declared next read",
+                    "independent failure presentation remain required"):
+        assert current in text
+
+
+def test_phone_chip_guide_does_not_promise_a_cache_or_free_provider_reads():
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    phone = " ".join(text.split("### Phone Manager page `/m`", 1)[1].split("\n### ", 1)[0].split())
+    for obsolete in ("That costs no provider calls of its own", "ReadingCache",
+                     "cross-process snapshot, shared with `oc.sh usage`"):
+        assert obsolete not in phone
+    for current in ("STRIP_USAGE_MS", "90 s", "15 s", "raw CLI object",
+                    "versioned usage envelope", "not a server cache"):
+        assert current in phone
