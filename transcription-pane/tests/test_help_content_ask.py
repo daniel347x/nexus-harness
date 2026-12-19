@@ -88,6 +88,18 @@ def test_relay_help_source_index_names_current_stage_owners():
         assert "choose_seat" in text
 
 
+def test_quick_worker_engine_help_uses_recorded_engine_and_shared_router():
+    strings = _load_help_strings(entry_id="quick-worker")
+    field = next(text for text in strings if text.startswith("- Which engine"))
+    assert "any other runs on OpenCode" not in field
+    for current in (
+        "Room-recorded `engine`", "backend_for", "catalog", "Antigravity",
+        "Claude backend", "claude", "antigravity", "opencode",
+        "not the prefix",
+    ):
+        assert current in field
+
+
 @pytest.mark.parametrize(
     ("entry", "verb", "required"),
     [
