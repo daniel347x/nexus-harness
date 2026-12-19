@@ -84,6 +84,17 @@ CHECK_IN_BODY = (
     "and cover this item with your stop."
 )
 
+ALLOCATOR_CHECK_IN_BODY = (
+    "Scheduled allocator check-in: confirm your seat with `oc.sh standing holder allocator`, "
+    "run one allocator pass per [ap:51IP7G] and [ap:S9M5VD] (check live provider usage, "
+    "pool status, and allocations, and update policy if needed), and cover this item with your stop."
+)
+
+_CHECK_IN_TARGETS: dict[str, tuple[str, str, str, str]] = {
+    "inbox": ("oc-check-in", "role:inbox", "check-in", CHECK_IN_BODY),
+    "allocator": ("oc-allocator-check-in", "role:allocator", "allocator-check-in", ALLOCATOR_CHECK_IN_BODY),
+}
+
 
 class StandingError(Exception):
     """Fail-closed typed refusal raised by standing-seat commands."""
@@ -580,8 +591,9 @@ def hand_over(
     choose_seat_fn: Callable[..., Any] | None = None,
     start_session_fn: Callable[..., str] | None = None,
     close_session_fn: Callable[..., Any] | None = None,
+    stop_engine_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Seat an existing (`--to`) or freshly started session into `role:<role>` via Core I-6 case 1 or 2."""
+    """Seat an existing (`--to`) or freshly started session into `role:<role>` via Core I-6 case 1 or 2, closing any outgoing holder."""
     seat = seat_for(role)
     roles = load_standing_roles(roles_path)
     cfg = roles[role]
@@ -628,17 +640,20 @@ def hand_over(
         next_number = int(number) if prior_max is None else int(prior_max) + 1
 
         expect_holder = str(seat_data["holder"]) if seat_data["status"] == "held" else None
+        expect_holder_engine: str | None = None
         expect_holder_generation: int | None = None
         if expect_holder is not None:
             holder_sess = _require_room_ok(
                 target_room.session(expect_holder, live=False),
                 label=f"Room.session({expect_holder})",
             )["data"]
+            expect_holder_engine = str(holder_sess["engine"])
             expect_holder_generation = holder_sess.get("generation")
 
         eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
         ts = time.time() if now is None else float(now)
         eff_close = close_session_fn or oc_seat.close_session
+        eff_stop_engine = stop_engine_fn or oc_seat._stop_session_engine
 
         if to is not None:
             if not isinstance(to, str) or not to.strip():
@@ -682,6 +697,7 @@ def hand_over(
                     carry=carry_text,
                 ),
             }
+            close_outgoing = bool(expect_holder is not None and expect_holder != target_sid)
             try:
                 with target_store.write(seat_write_modules()) as tx:
                     seat_res = state_sessions.seat(
@@ -694,11 +710,16 @@ def hand_over(
                         caller=caller_id,
                         env=env,
                         number=number,
+                        handoff_close_outgoing=close_outgoing,
                         catalog=eff_catalog,
                         now=ts,
                     )
             except StateRefused as err:
                 raise StandingError(err.code, err.message, exit_code=EXIT_REFUSED, details=err.details) from None
+
+            if close_outgoing and expect_holder is not None and expect_holder_engine is not None:
+                state_sessions.wait_for_no_passing(target_store, session=expect_holder)
+                eff_stop_engine(expect_holder_engine, expect_holder, expect_holder_generation, host=host)
 
             return {
                 "dry_run": False,
@@ -826,6 +847,7 @@ def hand_over(
                 carry=carry_text,
             ),
         }
+        close_outgoing = bool(expect_holder is not None and expect_holder != s_new)
         try:
             with target_store.write(seat_write_modules()) as tx:
                 seat_res = state_sessions.seat(
@@ -838,6 +860,7 @@ def hand_over(
                     caller=caller_id,
                     env=env,
                     number=number,
+                    handoff_close_outgoing=close_outgoing,
                     catalog=eff_catalog,
                     now=ts,
                 )
@@ -860,6 +883,10 @@ def hand_over(
                 exit_code=EXIT_REFUSED,
                 details={"closed_new_session": s_new, **err.details},
             ) from None
+
+        if close_outgoing and expect_holder is not None and expect_holder_engine is not None:
+            state_sessions.wait_for_no_passing(target_store, session=expect_holder)
+            eff_stop_engine(expect_holder_engine, expect_holder, expect_holder_generation, host=host)
 
         return {
             "dry_run": False,
@@ -1439,14 +1466,22 @@ def wait_on(
 
 def check_in(
     *,
+    role: str = "inbox",
     store: Store | None = None,
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Send one scheduled `check-in:<INVOCATION_ID>` notice to `role:inbox` as `job:oc-check-in` (U8-P13)."""
+    """Send one scheduled check-in notice (`role:inbox` as `job:oc-check-in` or `role:allocator` as `job:oc-allocator-check-in`)."""
+    if role not in _CHECK_IN_TARGETS:
+        raise StandingError(
+            "invalid_argument",
+            f"unsupported check-in role {role!r}; expected one of {', '.join(_CHECK_IN_TARGETS)}",
+            exit_code=EXIT_CLI,
+        )
+    expected_unit, target_seat, key_prefix, body_text = _CHECK_IN_TARGETS[role]
     eff_env = os.environ if env is None else env
     _attest_job_actor(
-        expected_bare_unit="oc-check-in",
+        expected_bare_unit=expected_unit,
         required_act="notice",
         env=eff_env,
     )
@@ -1465,9 +1500,9 @@ def check_in(
         try:
             msg, created = Mail(target_store).send(
                 kind="notice",
-                to="role:inbox",
-                key=f"check-in:{inv}",
-                body=CHECK_IN_BODY,
+                to=target_seat,
+                key=f"{key_prefix}:{inv}",
+                body=body_text,
                 delivery="steer",
                 attested_actor=True,
                 act="notice",
@@ -1494,7 +1529,7 @@ def check_in(
 #   id=oc-standing@cmd_check_in,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI handler for `oc.sh standing check-in` (kernel-attested job:oc-check-in, U8-P13): requires INVOCATION_ID and sends one keyed notice check-in:<INVOCATION_ID> to role:inbox through core Mail.send on schedule alone with zero holder, turn, or lateness reads.,
+#   comment=CLI handler for `oc.sh standing check-in [--role inbox|allocator]` (kernel-attested job:oc-check-in for role:inbox, job:oc-allocator-check-in for role:allocator): requires INVOCATION_ID and sends one keyed notice through core Mail.send on schedule alone with zero holder, turn, or lateness reads.,
 # ]
 def cmd_check_in(
     args: argparse.Namespace,
@@ -1504,7 +1539,7 @@ def cmd_check_in(
     now: float | None = None,
 ) -> int:
     """CLI boundary for `oc.sh standing check-in`."""
-    res = check_in(store=store, env=env, now=now)
+    res = check_in(role=getattr(args, "role", "inbox"), store=store, env=env, now=now)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
@@ -1551,7 +1586,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--clear", action="store_true", help="clear the mark for PROGRAM")
     p_wait.add_argument("--json", action="store_true", help="emit JSON")
 
-    p_ci = verbs.add_parser("check-in", help="send one scheduled check-in notice to role:inbox (job:oc-check-in)")
+    p_ci = verbs.add_parser("check-in", help="send one scheduled check-in notice to role:inbox or role:allocator")
+    p_ci.add_argument(
+        "--role",
+        choices=("inbox", "allocator"),
+        default="inbox",
+        help="target standing role (default: inbox; inbox uses job:oc-check-in, allocator uses job:oc-allocator-check-in)",
+    )
     p_ci.add_argument("--json", action="store_true", help="emit JSON")
 
     return parser
@@ -1620,6 +1661,7 @@ def main(
                 choose_seat_fn=choose_seat_fn,
                 start_session_fn=start_session_fn,
                 close_session_fn=close_session_fn,
+                stop_engine_fn=stop_engine_fn,
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))

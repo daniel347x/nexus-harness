@@ -46,6 +46,7 @@ RETAINED_ONESHOT_UNITS: dict[str, int] = {
     "oc-boom": 21540,  # Desk D-782 [ap:M0I7BG]
     "oc-standing-recover": 3600,
     "oc-check-in": 3600,
+    "oc-allocator-check-in": 3600,
 }
 
 RETAINED_DAEMON_UNITS: dict[str, int] = {
@@ -94,7 +95,7 @@ def _basis_comment_above_deadlines(text: str, first_directive_prefix: str) -> st
 
 def test_each_listed_unit_carries_its_literal_and_basis():
     """U8-P14 (15-s15:204): all 11 retained Unit 8 units carry exact literals >= 3600, matching stop/abort/start/watchdog directives, measurement+date basis comments, ExecStopPost=, and Dan-cut oc-context-line is absent."""
-    assert len(RETAINED_ONESHOT_UNITS) + len(RETAINED_DAEMON_UNITS) == 11
+    assert len(RETAINED_ONESHOT_UNITS) + len(RETAINED_DAEMON_UNITS) == 12
 
     # Dan [ap:CDRNX9] cut: oc-context-line remains absent.
     for cut_path in (

@@ -1321,6 +1321,16 @@ def test_return_waiting_bound_to_registry_piece_and_rejects_unowned_key_family(t
             assert row["state"] == "returned"
             assert row["returned_why"] == "covered"
             assert tx.execute("SELECT state FROM messages WHERE id = ?", (m_other["id"],)).fetchone()["state"] == "waiting"
+
+            # 'retired' is also admitted for X2 displaced-holder / role:primary birth-deadline retirement.
+            m_dl2, _ = messages.insert_message(
+                tx, key="deadline:ses_w1:2", kind="ring", sender="ses_w1", to="role:inbox",
+                body="dl2", delivery="steer", wake="at:999999", now=102.0,
+            )
+            assert ctx.return_waiting(tx, key="deadline:ses_w1:2", why="retired") is True
+            row2 = tx.execute("SELECT state, returned_why FROM messages WHERE id = ?", (m_dl2["id"],)).fetchone()
+            assert row2["state"] == "returned"
+            assert row2["returned_why"] == "retired"
     finally:
         store.close()
 

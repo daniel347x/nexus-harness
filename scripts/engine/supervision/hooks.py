@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): delegates ordinary deadline destination to Deadlines.issue (exempting role=base and seat=role:primary from automatic deadlines), handles incoming current deadline reports in X5's previous_covered_seq interval before own close/primary exemptions and preserves any applicable live waiting head exactly, preserves current reports stranded by recipient close in X6 before own-head retirement, writes Desk D-711/M-208 auto_resume_on_mail birth intent and X1(phase='record') recovered_generations, keeps Room-backed X20 recovery gate (CQ-K4), X19 seat-cutoff gate (SW-1), and explicit no-op X13.,
+#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): delegates ordinary deadline destination to Deadlines.issue and seat-aware check_in_seconds (exempting role=base and seat=role:primary from automatic deadlines), retires any previous holder's waiting deadline and any role:primary birth deadline in X2 with returned_why='retired', handles incoming current deadline reports in X5's previous_covered_seq interval before own close/primary exemptions, arms/preserves a deadline in X5 only while owes_work is true and cancels idle stops with returned_why='covered', preserves current reports stranded by recipient close in X6 before own-head retirement, writes Desk D-711/M-208 auto_resume_on_mail birth intent and X1(phase='record') recovered_generations, and keeps Room-backed X20 recovery gate (CQ-K4), X19 seat-cutoff gate (SW-1), and explicit no-op X13.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
@@ -184,7 +184,11 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             if eff_seat == "role:primary":
                 return None
 
-            eff_until = until_override if until_override is not None else (ts + check_in_seconds(role))
+            eff_until = (
+                until_override
+                if until_override is not None
+                else (ts + check_in_seconds(role, seat=eff_seat))
+            )
             Deadlines.issue(
                 tx,
                 session,
@@ -242,7 +246,11 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 return None
 
             if state_sessions.owes_work(tx, session) and not Deadlines.has_live_deadline(tx, session):
-                eff_until = until_override if until_override is not None else (ts + check_in_seconds(role))
+                eff_until = (
+                    until_override
+                    if until_override is not None
+                    else (ts + check_in_seconds(role, seat=eff_seat))
+                )
                 Deadlines.issue(
                     tx,
                     session,
@@ -276,6 +284,21 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 f"X2 requires attested caller outside case 4 role:primary (case={case!r}, seat={seat!r})",
             )
 
+        # Retire any waiting deadline still held by the displaced outgoing holder
+        # (no-op when X6 already returned it as 'session_closed' via handoff_close_outgoing=True).
+        if previous is not None and previous != session:
+            prev_sup = tx.execute(
+                "SELECT deadline_id FROM session_supervision WHERE session = ?",
+                (previous,),
+            ).fetchone()
+            if prev_sup is not None and prev_sup["deadline_id"] is not None:
+                prev_msg = tx.execute(
+                    "SELECT key FROM messages WHERE id = ?",
+                    (int(prev_sup["deadline_id"]),),
+                ).fetchone()
+                if prev_msg is not None:
+                    ctx.return_waiting(tx, key=prev_msg["key"], why="retired")
+
         srow = tx.execute(
             "SELECT role, started_by_job FROM sessions WHERE id = ?",
             (session,),
@@ -284,13 +307,24 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             return None
         if seat == "role:primary":
             Deadlines._ensure_row(tx, session)
+            sup = tx.execute(
+                "SELECT deadline_id FROM session_supervision WHERE session = ?",
+                (session,),
+            ).fetchone()
+            if sup is not None and sup["deadline_id"] is not None:
+                msg = tx.execute(
+                    "SELECT key FROM messages WHERE id = ?",
+                    (int(sup["deadline_id"]),),
+                ).fetchone()
+                if msg is not None:
+                    ctx.return_waiting(tx, key=msg["key"], why="retired")
             return None
         if Deadlines.has_live_deadline(tx, session):
             return None
 
         ts = float(now)
         Deadlines._ensure_row(tx, session)
-        eff_until = ts + check_in_seconds(srow["role"])
+        eff_until = ts + check_in_seconds(srow["role"], seat=seat)
         Deadlines.issue(
             tx,
             session,
@@ -323,7 +357,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         ts = float(now)
         Deadlines._ensure_row(tx, sid)
         role = session["role"]
-        eff_until = ts + check_in_seconds(role)
+        eff_until = ts + check_in_seconds(role, seat=session.get("seat"))
         Deadlines.issue(
             tx,
             sid,
@@ -374,13 +408,13 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         if srow is None or srow["close_requested_at"] is not None:
             return None
 
-        if kind == "waiting" or owes_work:
+        if owes_work:
             if srow["seat"] == "role:primary":
                 return None
             if Deadlines.has_live_deadline(tx, caller):
                 return None
             Deadlines._ensure_row(tx, caller)
-            eff_until = ts + check_in_seconds(srow["role"])
+            eff_until = ts + check_in_seconds(srow["role"], seat=srow["seat"])
             Deadlines.issue(
                 tx,
                 caller,

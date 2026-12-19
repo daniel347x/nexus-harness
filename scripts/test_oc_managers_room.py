@@ -963,7 +963,7 @@ def test_jobs_line_reads_windows_tasks_and_stop_deadlines() -> None:
         raise AssertionError(f"unexpected command {cmd!r}")
 
     jobs = oc_managers.read_jobs(runner=_runner)
-    assert len(jobs["linux"]) == 11
+    assert len(jobs["linux"]) == 12
     assert [u["unit"] for u in jobs["linux"]] == list(oc_managers.UNIT8_LINUX_UNITS)
     assert "oc-context-line" not in [u["unit"] for u in jobs["linux"]]
     assert [t["task"] for t in jobs["windows"]] == ["oc-tripwire-e", "wsl-backup-watchdog"]
@@ -972,7 +972,7 @@ def test_jobs_line_reads_windows_tasks_and_stop_deadlines() -> None:
     expected_props = ",".join(oc_managers.SYSTEMD_JOB_PROPERTIES)
     linux_cmds = [c for c in seen_cmds if c[0] == "systemctl"]
     win_cmds = [c for c in seen_cmds if c[0] == "schtasks.exe"]
-    assert len(linux_cmds) == 11
+    assert len(linux_cmds) == 12
     assert all(c[:5] == ["systemctl", "show", "-p", expected_props, "--no-pager"] for c in linux_cmds)
     assert win_cmds == [
         ["schtasks.exe", "/Query", "/TN", "oc-tripwire-e", "/V", "/FO", "CSV"],

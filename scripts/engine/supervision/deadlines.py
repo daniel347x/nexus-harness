@@ -116,10 +116,25 @@ def _parse_original_deadline_until(root: Mapping[str, Any]) -> float:
     return float(parsed)
 
 
-def check_in_seconds(role: str, *, path: Path | str | None = None) -> int:
-    """Read `[check_in_s].<role>` from `config/seat_roles.toml`; fail closed `check_in_unconfigured`."""
+def check_in_seconds(
+    role: str,
+    *,
+    seat: str | None = None,
+    path: Path | str | None = None,
+) -> int:
+    """Read `[check_in_s].<key>` from `config/seat_roles.toml`; fail closed `check_in_unconfigured`.
+
+    When `role == 'standing'` and `seat` is `'role:<name>'`, reads `[check_in_s].<name>`;
+    otherwise reads `[check_in_s].<role>`.
+    """
     if not isinstance(role, str) or not role.strip():
         raise StateRefused("invalid_argument", f"role must be a non-empty string, got {role!r}")
+
+    key = role
+    if role == "standing" and isinstance(seat, str) and seat.startswith("role:"):
+        seat_role = seat[len("role:") :]
+        if seat_role:
+            key = seat_role
 
     import seat_roles
 
@@ -134,11 +149,11 @@ def check_in_seconds(role: str, *, path: Path | str | None = None) -> int:
             "check_in_unconfigured",
             "[check_in_s] table is not configured in config/seat_roles.toml",
         )
-    value = section.get(role)
+    value = section.get(key)
     if type(value) is not int or value <= 0:
         raise StateRefused(
             "check_in_unconfigured",
-            f"[check_in_s].{role} must be a positive integer in config/seat_roles.toml, got {value!r}",
+            f"[check_in_s].{key} must be a positive integer in config/seat_roles.toml, got {value!r}",
         )
     return value
 
@@ -495,7 +510,7 @@ class Deadlines:
             if fresh is None or int(fresh["head"]["deadline_id"]) != int(root["id"]):
                 continue
 
-            next_until = ts + check_in_seconds(subject["role"])
+            next_until = ts + check_in_seconds(subject["role"], seat=subject["seat"])
             res = Deadlines.issue(
                 tx,
                 subject_id,
@@ -740,7 +755,11 @@ class Deadlines:
         if until is not None:
             eff_until = _validate_finite(until, "until")
         else:
-            eff_until = ts + check_in_seconds(caller_row["role"], path=seat_roles_path)
+            eff_until = ts + check_in_seconds(
+                caller_row["role"],
+                seat=caller_row["seat"],
+                path=seat_roles_path,
+            )
 
         res = Deadlines.issue(
             tx,

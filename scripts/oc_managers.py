@@ -69,6 +69,7 @@ UNIT8_LINUX_UNITS: tuple[str, ...] = (
     "oc-boom",
     "oc-standing-recover",
     "oc-check-in",
+    "oc-allocator-check-in",
     "oc-memory-cap-watch",
     "oc-tripwire",
     "wsl-backup-15m",

@@ -116,6 +116,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-payload-proxy": ("job", []),
         "oc-standing-recover": ("job", ["own_failure", "notice", "standing_recover", "close"]),
         "oc-check-in": ("job", ["own_failure", "notice"]),
+        "oc-allocator-check-in": ("job", ["own_failure", "notice"]),
         "oc-seat-cutoff": ("job", ["own_failure", "notice", "seat_cutoff_close"]),
         "oc-access-heal": ("job", ["own_failure", "notice", "access_heal"]),
         "oc-workflowy-tab": ("job", ["own_failure", "notice", "workflowy_tab"]),
@@ -141,7 +142,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-wfsize": ("job", ["own_failure", "notice"]),
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 41
+    assert len(raw_prod["non_session_actors"]) == 42
     assert set(actors.keys()) == {f"{u}.service" for u in expected_actors}
     for bare, (kind, acts) in expected_actors.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")

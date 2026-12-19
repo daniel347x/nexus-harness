@@ -660,7 +660,7 @@ def build_pinned_old_cohort_db(tmp_path: Path, scenario: str) -> tuple[Path, dic
 
 
 def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
-    """A1: Real checkin then waiting stop reproduces all 3 [ap:7DPHC9] witnesses plus 18h/27h waits."""
+    """A1: While owes_work is true, waiting stops preserve explicit long checkins; idle waiting stops cancel with why='covered'."""
     work_dir = tmp_path / "cwd"
     work_dir.mkdir()
     store = _open_full_store(tmp_path / "a1.sqlite3")
@@ -670,7 +670,7 @@ def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
             _seed_open_program(tx, "[ap:A1PROG]")
             _seed_open_program(tx, "[ap:A1COND]")
 
-        # Witness 1: Neon worker explicit 4h checkin, then waiting stop 19s later + repeated wait.
+        # Witness 1: Neon worker explicit 4h checkin, then waiting stop while a second delivered input is still owed.
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
@@ -687,33 +687,36 @@ def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
         m1, _ = Mail(store, clock=lambda: 1060.0).send(
             kind="steer", body="long task", key="a1:w1:1", to="agy-w1", env=_env_oc("ses-primary"), now=1060.0
         )
+        m2, _ = Mail(store, clock=lambda: 1062.0).send(
+            kind="steer", body="followup still owed", key="a1:w1:2", to="agy-w1", env=_env_oc("ses-primary"), now=1062.0
+        )
         _deliver_host(store, int(m1["id"]), now=1061.0)
+        _deliver_host(store, int(m2["id"]), now=1063.0)
         chk1 = oc_ring.checkin(store, until="+4h", env=_env_agy("agy-w1"), now=2000.0)
         assert chk1["until"] == 2000.0 + 4 * 3600.0
+        # Covering m1 while m2 is still owed preserves exact 4h head.
         state_sessions.stop(
             store, caller="agy-w1", covers=int(m1["id"]), kind="waiting", env=_env_agy("agy-w1"), now=2019.0
         )
         dl1 = Room(store).deadline("agy-w1")["data"]
         assert dl1["deadline_id"] == chk1["deadline_id"]
         assert dl1["deadline_n"] == chk1["deadline_n"]
+        assert dl1["message"]["state"] == "waiting"
         assert dl1["message"]["wake"] == f"at:{chk1['until']}"
         assert dl1["message"]["to"] == chk1["to"]
         assert dl1["last_checkin_at"] == 2000.0
 
-        # Repeated wait after another input still preserves exact 4h head.
-        m2, _ = Mail(store, clock=lambda: 2030.0).send(
-            kind="steer", body="followup", key="a1:w1:2", to="agy-w1", env=_env_oc("ses-primary"), now=2030.0
-        )
-        _deliver_host(store, int(m2["id"]), now=2031.0)
+        # Covering final input m2 with kind='waiting' (owes_work == False) cancels deadline with why='covered'.
         state_sessions.stop(
             store, caller="agy-w1", covers=int(m2["id"]), kind="waiting", env=_env_agy("agy-w1"), now=2040.0
         )
-        dl1_rep = Room(store).deadline("agy-w1")["data"]
-        assert dl1_rep["deadline_id"] == chk1["deadline_id"]
-        assert dl1_rep["deadline_n"] == chk1["deadline_n"]
-        assert dl1_rep["last_checkin_at"] == 2000.0
+        dl1_idle = Room(store).deadline("agy-w1")["data"]
+        assert dl1_idle["deadline_id"] == chk1["deadline_id"]
+        assert dl1_idle["message"]["state"] == "returned"
+        assert dl1_idle["message"]["returned_why"] == "covered"
+        assert dl1_idle["last_checkin_at"] == 2000.0
 
-        # Witnesses 2 & 3 + 18h/27h scheduled waits: OpenCode Conductor holding program:[ap:A1COND].
+        # Witnesses 2 & 3 + 18h/27h waits: OpenCode Conductor holding program:[ap:A1COND].
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
@@ -731,13 +734,9 @@ def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
 
         for idx, (chk_now, until_spec, stop_now) in enumerate(
             [
-                # Witness 2: 16:10 UTC intention vs 14:51:41 stop (+1h would be 15:51:41)
                 (1797605500.0, "2026-12-18T16:10:00Z", 1797605501.0),
-                # Witness 3: 19:10 UTC intention vs 15:48:59 stop (+1h would be 16:48:59)
                 (1797608930.0, "2026-12-18T19:10:00Z", 1797608939.0),
-                # 18-hour scheduled wait
                 (1797610000.0, "+18h", 1797610010.0),
-                # 27-hour scheduled wait
                 (1797620000.0, "+27h", 1797620010.0),
             ],
             start=1,
@@ -746,23 +745,37 @@ def test_waiting_stop_preserves_explicit_long_deadline(tmp_path: Path) -> None:
                 kind="steer", body=f"turn {idx}", key=f"a1:cond:m{idx}", to="program:[ap:A1COND]",
                 env=_env_oc("ses-primary"), now=chk_now - 5.0,
             )
+            m_owed, _ = Mail(store, clock=lambda t=chk_now: t - 4.0).send(
+                kind="steer", body=f"owed {idx}", key=f"a1:cond:owed{idx}", to="program:[ap:A1COND]",
+                env=_env_oc("ses-primary"), now=chk_now - 4.0,
+            )
             _deliver_oc(store, int(m_c["id"]), now=chk_now - 2.0)
+            _deliver_oc(store, int(m_owed["id"]), now=chk_now - 1.0)
             chk = oc_ring.checkin(store, until=until_spec, env=_env_oc("ses-cond"), now=chk_now)
+            # Covering m_c while m_owed remains owed preserves the explicit deadline head.
             state_sessions.stop(
                 store, caller="ses-cond", covers=int(m_c["id"]), kind="waiting", env=_env_oc("ses-cond"), now=stop_now
             )
             dl = Room(store).deadline("ses-cond")["data"]
             assert dl["deadline_id"] == chk["deadline_id"]
             assert dl["deadline_n"] == chk["deadline_n"]
+            assert dl["message"]["state"] == "waiting"
             assert dl["message"]["wake"] == f"at:{chk['until']}"
             assert dl["message"]["to"] == "role:inbox"
             assert dl["last_checkin_at"] == chk_now
+            # Covering the last owed input cancels the waiting deadline cleanly.
+            state_sessions.stop(
+                store, caller="ses-cond", covers=int(m_owed["id"]), kind="waiting", env=_env_oc("ses-cond"), now=stop_now + 1.0
+            )
+            dl_done = Room(store).deadline("ses-cond")["data"]
+            assert dl_done["message"]["state"] == "returned"
+            assert dl_done["message"]["returned_why"] == "covered"
     finally:
         store.close()
 
 
 def test_waiting_stop_preserves_earlier_and_due_intent(tmp_path: Path) -> None:
-    """A2: Deliberately earlier intention and already-due waiting report stay exact (not max or now+period)."""
+    """A2: While owes_work is true, earlier and already-due waiting intentions stay exact; idle waiting cancels as covered."""
     store = _open_full_store(tmp_path / "a2.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1000.0)
@@ -774,24 +787,30 @@ def test_waiting_stop_preserves_earlier_and_due_intent(tmp_path: Path) -> None:
         m1, _ = Mail(store, clock=lambda: 1060.0).send(
             kind="steer", body="task 1", key="a2:m1", to="ses-w", env=_env_oc("ses-primary"), now=1060.0
         )
+        m2, _ = Mail(store, clock=lambda: 1062.0).send(
+            kind="steer", body="task 2", key="a2:m2", to="ses-w", env=_env_oc("ses-primary"), now=1062.0
+        )
+        m3, _ = Mail(store, clock=lambda: 1064.0).send(
+            kind="steer", body="task 3", key="a2:m3", to="ses-w", env=_env_oc("ses-primary"), now=1064.0
+        )
         _deliver_oc(store, int(m1["id"]), now=1061.0)
+        _deliver_oc(store, int(m2["id"]), now=1063.0)
+        _deliver_oc(store, int(m3["id"]), now=1065.0)
 
-        # Deliberately earlier intention: +10m (600s < worker's 3600s period).
+        # Deliberately earlier intention: +10m (600s < worker's 3600s period) preserved while m2/m3 owed.
         chk_early = oc_ring.checkin(store, until="+10m", env=_env_oc("ses-w"), now=2000.0)
         assert chk_early["until"] == 2600.0
         state_sessions.stop(store, caller="ses-w", covers=int(m1["id"]), kind="waiting", env=_env_oc("ses-w"), now=2010.0)
         dl_early = Room(store).deadline("ses-w")["data"]
         assert dl_early["deadline_id"] == chk_early["deadline_id"]
+        assert dl_early["message"]["state"] == "waiting"
         assert dl_early["message"]["wake"] == "at:2600.0"
 
-        # Already due (2600.0 < stop_now 2700.0) and still state='waiting': stop(waiting) must NOT push it forward!
-        m2, _ = Mail(store, clock=lambda: 2650.0).send(
-            kind="steer", body="task 2", key="a2:m2", to="ses-w", env=_env_oc("ses-primary"), now=2650.0
-        )
-        _deliver_oc(store, int(m2["id"]), now=2651.0)
+        # Already due (2600.0 < stop_now 2700.0) and still state='waiting' while m3 owed: stop(waiting) must NOT push it forward!
         state_sessions.stop(store, caller="ses-w", covers=int(m2["id"]), kind="waiting", env=_env_oc("ses-w"), now=2700.0)
         dl_due = Room(store).deadline("ses-w")["data"]
         assert dl_due["deadline_id"] == chk_early["deadline_id"]
+        assert dl_due["message"]["state"] == "waiting"
         assert dl_due["message"]["wake"] == "at:2600.0"
         assert dl_due["last_checkin_at"] == 2000.0
 
@@ -800,12 +819,18 @@ def test_waiting_stop_preserves_earlier_and_due_intent(tmp_path: Path) -> None:
         assert chk_long["until"] == 9000.0 and chk_long["last_checkin_at"] == 2750.0
         chk_short = oc_ring.checkin(store, until=3000.0, env=_env_oc("ses-w"), now=2760.0)
         assert chk_short["until"] == 3000.0 and chk_short["last_checkin_at"] == 2760.0
+
+        # Covering the last owed input (m3) cancels the waiting deadline as 'covered'.
+        state_sessions.stop(store, caller="ses-w", covers=int(m3["id"]), kind="waiting", env=_env_oc("ses-w"), now=2770.0)
+        dl_idle = Room(store).deadline("ses-w")["data"]
+        assert dl_idle["message"]["state"] == "returned"
+        assert dl_idle["message"]["returned_why"] == "covered"
     finally:
         store.close()
 
 
 def test_card_until_is_stance_not_a_second_checkin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A3: card --waiting --until writes stance_until only, preserves checkin head; timer != checkin."""
+    """A3: card --waiting --until writes stance_until only, preserves checkin head while owed (cancels when idle); timer != checkin."""
     import asyncio
 
     store = _open_full_store(tmp_path / "a3.sqlite3")
@@ -824,9 +849,14 @@ def test_card_until_is_stance_not_a_second_checkin(tmp_path: Path, monkeypatch: 
                 first_input={"key": "a3:boot", "kind": "steer", "sender": "ses-primary", "body": "go", "delivery": "steer"},
                 birth_program="[ap:A3PRG]", caller="ses-primary", env=_env_oc("ses-primary"), now=1051.0,
             )
+        m_owed, _ = Mail(store, clock=lambda: 1052.0).send(
+            kind="steer", body="owed steer", key="a3:owed", to="program:[ap:A3PRG]",
+            env=_env_oc("ses-primary"), now=1052.0,
+        )
         _deliver_oc(store, rc["seat_input"], now=1052.0)
+        _deliver_oc(store, int(m_owed["id"]), now=1053.0)
 
-        # Explicit supervision promise at 10000.0; program stance_until at 6000.0.
+        # Explicit supervision promise at 10000.0; program stance_until at 6000.0 while m_owed remains owed.
         chk = oc_ring.checkin(store, until=10000.0, env=_env_oc("ses-lead"), now=2000.0)
         monkeypatch.setattr(oc_card, "clock", lambda: 2010.0)
         args = oc_card.stop_parser().parse_args(
@@ -842,6 +872,7 @@ def test_card_until_is_stance_not_a_second_checkin(tmp_path: Path, monkeypatch: 
         dl = Room(store).deadline("ses-lead")["data"]
         assert dl["deadline_id"] == chk["deadline_id"]
         assert dl["deadline_n"] == chk["deadline_n"]
+        assert dl["message"]["state"] == "waiting"
         assert dl["message"]["wake"] == "at:10000.0"
         assert dl["last_checkin_at"] == 2000.0
 
@@ -850,6 +881,17 @@ def test_card_until_is_stance_not_a_second_checkin(tmp_path: Path, monkeypatch: 
         dl_after_timer = Room(store).deadline("ses-lead")["data"]
         assert dl_after_timer["deadline_id"] == chk["deadline_id"]
         assert dl_after_timer["last_checkin_at"] == 2000.0
+
+        # Covering the last owed input sets stance_until and cancels the idle deadline with why='covered'.
+        monkeypatch.setattr(oc_card, "clock", lambda: 2030.0)
+        args2 = oc_card.stop_parser().parse_args(
+            ["--waiting", "--until", "7000", "--covers", f"M-{m_owed['id']}"]
+        )
+        assert asyncio.run(oc_card.run_stop(args2, store=store, env=_env_oc("ses-lead"))) == 0
+        assert Room(store).program("[ap:A3PRG]")["data"]["stance_until"] == 7000.0
+        dl_idle = Room(store).deadline("ses-lead")["data"]
+        assert dl_idle["message"]["state"] == "returned"
+        assert dl_idle["message"]["returned_why"] == "covered"
 
         help_text = oc_card.stop_parser().format_help()
         assert "stance" in help_text.lower()
@@ -1709,10 +1751,14 @@ def test_unrelated_f5_and_f8_contracts_are_preserved(tmp_path: Path) -> None:
         # Primary has no automatic deadline.
         assert Room(store).deadline("ses-primary")["data"]["deadline_id"] is None
 
-        # Role intervals unchanged.
+        # Role intervals match [check_in_s] including Item 6 (helper/desk=3600; inbox/allocator/unseated standing=1800).
         assert check_in_seconds("worker") == 3600
-        assert check_in_seconds("helper") == 1800
+        assert check_in_seconds("helper") == 3600
+        assert check_in_seconds("desk") == 3600
+        assert check_in_seconds("standing", seat="role:desk") == 3600
         assert check_in_seconds("standing") == 1800
+        assert check_in_seconds("standing", seat="role:inbox") == 1800
+        assert check_in_seconds("standing", seat="role:allocator") == 1800
         assert check_in_seconds("conductor") == 3600
 
         # F8 X5: opencode_restart_requests waiting -> ready AND operations.program_waits preserved across stop.
@@ -2179,7 +2225,7 @@ def test_startup_preserves_nonmatching_deadline_classes(tmp_path: Path) -> None:
 
 
 def test_standing_waiting_stop_preserves_exact_head_and_destination(tmp_path: Path) -> None:
-    """A20: Actual role='standing' holders (Inbox/Allocator/Desk) preserve M-18170/M-18212/earlier/due heads."""
+    """A20: Actual role='standing' holders (Inbox/Allocator/Desk) preserve live heads while owed and cancel with why='covered' when idle."""
     store = _open_full_store(tmp_path / "a20.sqlite3")
     try:
         _bootstrap_primary_and_inbox(store, now=1797650000.0)
@@ -2187,7 +2233,7 @@ def test_standing_waiting_stop_preserves_exact_head_and_destination(tmp_path: Pa
         for sid, seat in (("ses-allocator", "role:allocator"), ("ses-desk", "role:desk")):
             with store.write(start_write_modules()) as tx:
                 state_sessions.start(
-                    tx, core_row=_core_row(sid, role="standing", started_at=1797650010.0),
+                    tx, core_row=_core_row(sid, role="standing", seat=seat, started_at=1797650010.0),
                     caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")}, now=1797650010.0,
                 )
             with store.write(seat_write_modules()) as tx:
@@ -2198,13 +2244,18 @@ def test_standing_waiting_stop_preserves_exact_head_and_destination(tmp_path: Pa
                 )
             _deliver_oc(store, rs["seat_input"], now=1797650012.0)
             state_sessions.stop(store, caller=sid, covers=rs["seat_input"], kind="waiting", env=_env_oc(sid), now=1797650013.0)
+            # Idle boot waiting stop clears deadline cleanly with why='covered'.
+            assert Room(store).deadline(sid)["data"]["message"]["returned_why"] == "covered"
 
-        # 1) Allocator fourth witness: M-18170 at 04:26:37 UTC (1797654397.71069) survives waiting stop at 03:33:14 UTC
-        # (old X5 replaced it with 1797651194.4988995 + 1800 = 1797652994.4988995 = 04:03:14 UTC!).
+        # 1) Allocator: explicit head preserved while another input remains owed, then cancelled on idle stop.
         m_alloc, _ = Mail(store, clock=lambda: 1797651100.0).send(
-            kind="steer", body="alloc pass", key="a20:alloc:1", to="role:allocator", env=_env_oc("ses-primary"), now=1797651100.0
+            kind="steer", body="alloc pass 1", key="a20:alloc:1", to="role:allocator", env=_env_oc("ses-primary"), now=1797651100.0
+        )
+        m_alloc2, _ = Mail(store, clock=lambda: 1797651102.0).send(
+            kind="steer", body="alloc pass 2", key="a20:alloc:2", to="role:allocator", env=_env_oc("ses-primary"), now=1797651102.0
         )
         _deliver_oc(store, int(m_alloc["id"]), now=1797651105.0)
+        _deliver_oc(store, int(m_alloc2["id"]), now=1797651106.0)
         chk_alloc = oc_ring.checkin(store, until=1797654397.71069, env=_env_oc("ses-allocator"), now=1797651180.0)
         state_sessions.stop(
             store, caller="ses-allocator", covers=int(m_alloc["id"]), kind="waiting",
@@ -2213,16 +2264,28 @@ def test_standing_waiting_stop_preserves_exact_head_and_destination(tmp_path: Pa
         dl_alloc = Room(store).deadline("ses-allocator")["data"]
         assert dl_alloc["deadline_id"] == chk_alloc["deadline_id"]
         assert dl_alloc["deadline_n"] == chk_alloc["deadline_n"]
+        assert dl_alloc["message"]["state"] == "waiting"
         assert dl_alloc["message"]["wake"] == "at:1797654397.71069"
         assert dl_alloc["message"]["to"] == "role:primary"
         assert dl_alloc["last_checkin_at"] == 1797651180.0
+        # Covering last owed input cancels cleanly.
+        state_sessions.stop(
+            store, caller="ses-allocator", covers=int(m_alloc2["id"]), kind="waiting",
+            env=_env_oc("ses-allocator"), now=1797651200.0,
+        )
+        assert Room(store).deadline("ses-allocator")["data"]["message"]["returned_why"] == "covered"
 
-        # 2) Inbox 04:15:19 UTC head (1797653719.6827228) survives waiting stop.
+        # 2) Inbox: explicit head preserved while owed, cancelled on idle waiting stop.
         m_inb, _ = Mail(store, clock=lambda: 1797651900.0).send(
-            kind="steer", body="check-in notice", key="a20:inbox:1", to="role:inbox", wake="now",
+            kind="steer", body="check-in 1", key="a20:inbox:1", to="role:inbox", wake="now",
             env=_env_oc("ses-primary"), now=1797651900.0,
         )
+        m_inb2, _ = Mail(store, clock=lambda: 1797651902.0).send(
+            kind="steer", body="check-in 2", key="a20:inbox:2", to="role:inbox", wake="now",
+            env=_env_oc("ses-primary"), now=1797651902.0,
+        )
         _deliver_oc(store, int(m_inb["id"]), now=1797651905.0)
+        _deliver_oc(store, int(m_inb2["id"]), now=1797651906.0)
         chk_inb = oc_ring.checkin(store, until=1797653719.6827228, env=_env_oc("ses-inbox"), now=1797651919.6827228)
         state_sessions.stop(
             store, caller="ses-inbox", covers=int(m_inb["id"]), kind="waiting",
@@ -2230,29 +2293,44 @@ def test_standing_waiting_stop_preserves_exact_head_and_destination(tmp_path: Pa
         )
         dl_inb = Room(store).deadline("ses-inbox")["data"]
         assert dl_inb["deadline_id"] == chk_inb["deadline_id"]
+        assert dl_inb["message"]["state"] == "waiting"
         assert dl_inb["message"]["wake"] == "at:1797653719.6827228"
         assert dl_inb["message"]["to"] == "role:primary"
         assert dl_inb["last_checkin_at"] == 1797651919.6827228
+        state_sessions.stop(
+            store, caller="ses-inbox", covers=int(m_inb2["id"]), kind="waiting",
+            env=_env_oc("ses-inbox"), now=1797651960.0,
+        )
+        assert Room(store).deadline("ses-inbox")["data"]["message"]["returned_why"] == "covered"
 
-        # 3) Desk: earlier intention AND already-due waiting head survive unchanged.
+        # 3) Desk: earlier intention AND already-due waiting head survive while owed, then cancel when idle.
         m_d1, _ = Mail(store, clock=lambda: 1797652000.0).send(
             kind="steer", body="desk 1", key="a20:desk:1", to="role:desk", wake="now", env=_env_oc("ses-primary"), now=1797652000.0
         )
+        m_d2, _ = Mail(store, clock=lambda: 1797652002.0).send(
+            kind="steer", body="desk 2", key="a20:desk:2", to="role:desk", wake="now", env=_env_oc("ses-primary"), now=1797652002.0
+        )
+        m_d3, _ = Mail(store, clock=lambda: 1797652004.0).send(
+            kind="steer", body="desk 3", key="a20:desk:3", to="role:desk", wake="now", env=_env_oc("ses-primary"), now=1797652004.0
+        )
         _deliver_oc(store, int(m_d1["id"]), now=1797652005.0)
+        _deliver_oc(store, int(m_d2["id"]), now=1797652006.0)
+        _deliver_oc(store, int(m_d3["id"]), now=1797652007.0)
         chk_d_early = oc_ring.checkin(store, until=1797652500.0, env=_env_oc("ses-desk"), now=1797652010.0)
         state_sessions.stop(store, caller="ses-desk", covers=int(m_d1["id"]), kind="waiting", env=_env_oc("ses-desk"), now=1797652020.0)
         assert Room(store).deadline("ses-desk")["data"]["deadline_id"] == chk_d_early["deadline_id"]
         assert Room(store).deadline("ses-desk")["data"]["message"]["wake"] == "at:1797652500.0"
         assert Room(store).deadline("ses-desk")["data"]["message"]["to"] == "role:primary"
 
-        # Already due at 1797652600.0 -> still preserved!
-        m_d2, _ = Mail(store, clock=lambda: 1797652550.0).send(
-            kind="steer", body="desk 2", key="a20:desk:2", to="role:desk", wake="now", env=_env_oc("ses-primary"), now=1797652550.0
-        )
-        _deliver_oc(store, int(m_d2["id"]), now=1797652555.0)
+        # Already due at 1797652600.0 while m_d3 is still owed -> still preserved!
         state_sessions.stop(store, caller="ses-desk", covers=int(m_d2["id"]), kind="waiting", env=_env_oc("ses-desk"), now=1797652600.0)
         assert Room(store).deadline("ses-desk")["data"]["deadline_id"] == chk_d_early["deadline_id"]
         assert Room(store).deadline("ses-desk")["data"]["message"]["wake"] == "at:1797652500.0"
+        assert Room(store).deadline("ses-desk")["data"]["message"]["state"] == "waiting"
+
+        # Covering m_d3 clears the idle Desk deadline cleanly.
+        state_sessions.stop(store, caller="ses-desk", covers=int(m_d3["id"]), kind="waiting", env=_env_oc("ses-desk"), now=1797652610.0)
+        assert Room(store).deadline("ses-desk")["data"]["message"]["returned_why"] == "covered"
 
         # Primary remains exempt.
         assert Room(store).deadline("ses-primary")["data"]["deadline_id"] is None
@@ -2261,7 +2339,7 @@ def test_standing_waiting_stop_preserves_exact_head_and_destination(tmp_path: Pa
 
 
 def test_planned_standing_wait_requires_deliberate_checkin_intention(tmp_path: Path) -> None:
-    """A21: Preserving an earlier head alone fails a later plan; deliberate checkin --until before stop succeeds."""
+    """A21: Idle standing waiting stops cancel deadlines as 'covered' so quiet 50m intervals never false-alarm, while active owed stops still enforce check-in deadlines and X3 re-arms on next arrival."""
     import asyncio
 
     store = _open_full_store(tmp_path / "a21.sqlite3")
@@ -2269,7 +2347,7 @@ def test_planned_standing_wait_requires_deliberate_checkin_intention(tmp_path: P
         _bootstrap_primary_and_inbox(store, now=1797650000.0)
         with store.write(start_write_modules()) as tx:
             state_sessions.start(
-                tx, core_row=_core_row("ses-allocator", role="standing", started_at=1797650010.0),
+                tx, core_row=_core_row("ses-allocator", role="standing", seat="role:allocator", started_at=1797650010.0),
                 caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")}, now=1797650010.0,
             )
         with store.write(seat_write_modules()) as tx:
@@ -2279,11 +2357,11 @@ def test_planned_standing_wait_requires_deliberate_checkin_intention(tmp_path: P
                 caller="ses-primary", env=_env_oc("ses-primary"), now=1797650011.0,
             )
         _deliver_oc(store, ra["seat_input"], now=1797650012.0)
-        oc_ring.checkin(store, until=1797660000.0, env=_env_oc("ses-allocator"), now=1797650012.5)
         state_sessions.stop(store, caller="ses-allocator", covers=ra["seat_input"], kind="waiting", env=_env_oc("ses-allocator"), now=1797650013.0)
+        assert Room(store).deadline("ses-allocator")["data"]["message"]["returned_why"] == "covered"
 
-        # 1) Inbox bare checkin at pass start records 04:15:19 UTC (1797653719.6827228); preserving it alone
-        # does NOT represent the attributed 04:26:37 UTC (1797654397.71069) plan: at 04:20 UTC it is genuinely due!
+        # 1) Inbox covers its pass with nothing owed: idle waiting stop cancels its 30m pass-start checkin
+        # as 'covered', so a quiet 50m gap before the next oc-check-in.timer never false-alarms!
         m1, _ = Mail(store, clock=lambda: 1797651900.0).send(
             kind="steer", body="check-in 1", key="a21:inb:1", to="role:inbox", wake="now",
             env=_env_oc("ses-primary"), now=1797651900.0,
@@ -2293,47 +2371,159 @@ def test_planned_standing_wait_requires_deliberate_checkin_intention(tmp_path: P
         assert chk_start["until"] == pytest.approx(1797653719.6827228)
         args1 = oc_card.stop_parser().parse_args(["--waiting", "--covers", f"M-{m1['id']}"])
         assert asyncio.run(oc_card.run_stop(args1, store=store, env=_env_oc("ses-inbox"))) == 0
-        dl_preserved = Room(store).deadline("ses-inbox")["data"]
-        assert dl_preserved["deadline_id"] == chk_start["deadline_id"]
-        with store.read_snapshot() as snap:
-            due_early, rang_early, _ = state_messages.evaluate_wake(
-                state_sessions._SnapshotTx(snap), dl_preserved["message"], now=1797654000.0
-            )
-        assert due_early is True and rang_early == "time"
+        dl_idle = Room(store).deadline("ses-inbox")["data"]
+        assert dl_idle["deadline_id"] == chk_start["deadline_id"]
+        assert dl_idle["message"]["state"] == "returned"
+        assert dl_idle["message"]["returned_why"] == "covered"
+        # At 04:20 UTC (past the cancelled 04:15:19 checkin): zero false alarm!
+        step_mid = Mail(store, clock=lambda: 1797654000.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock", launch_unit=lambda _c: None, catalog=_CATALOG
+        )
+        assert not step_mid["errors"]
+        assert all(p["id"] != chk_start["deadline_id"] for p in step_mid["picked"])
 
-        # 2) Deliberate checkin --until D consistent with the 04:26:37 UTC plan before covering stop succeeds;
-        # earlier head is superseded and does not ring, while missing D past 04:26:37 remains reportable!
+        # 2) Next arrival re-arms via X3 automatically; while work remains owed, explicit checkin --until D
+        # survives a covering waiting stop and genuinely missed D past 04:26:37 remains reportable!
         m2, _ = Mail(store, clock=lambda: 1797651960.0).send(
             kind="steer", body="check-in 2", key="a21:inb:2", to="role:inbox", wake="now",
             env=_env_oc("ses-primary"), now=1797651960.0,
         )
+        m3, _ = Mail(store, clock=lambda: 1797651962.0).send(
+            kind="steer", body="check-in 3 owed", key="a21:inb:3", to="role:inbox", wake="now",
+            env=_env_oc("ses-primary"), now=1797651962.0,
+        )
         _deliver_oc(store, int(m2["id"]), now=1797651965.0)
+        dl_x3 = Room(store).deadline("ses-inbox")["data"]
+        assert dl_x3["message"]["state"] == "waiting"
+        assert dl_x3["message"]["wake"] == f"at:{1797651965.0 + 1800.0}"
+        _deliver_oc(store, int(m3["id"]), now=1797651966.0)
         planned_d = 1797654397.71069
         chk_plan = oc_ring.checkin(store, until=planned_d, env=_env_oc("ses-inbox"), now=1797651970.0)
         args2 = oc_card.stop_parser().parse_args(["--waiting", "--covers", f"M-{m2['id']}"])
         assert asyncio.run(oc_card.run_stop(args2, store=store, env=_env_oc("ses-inbox"))) == 0
         dl_plan = Room(store).deadline("ses-inbox")["data"]
         assert dl_plan["deadline_id"] == chk_plan["deadline_id"]
+        assert dl_plan["message"]["state"] == "waiting"
         assert dl_plan["message"]["wake"] == f"at:{planned_d}"
-        assert dl_plan["message"]["supersedes"] == chk_start["deadline_id"]
-        # At 04:20 UTC: superseded earlier head is returned/superseded by Mail.step; planned head is NOT due yet.
-        step_mid = Mail(store, clock=lambda: 1797654000.0).step(
-            halt_lock_path=tmp_path / "no-halt.lock", launch_unit=lambda _c: None, catalog=_CATALOG
-        )
-        assert not step_mid["errors"]
-        assert Room(store).message(chk_start["deadline_id"])["data"]["returned_why"] == "superseded"
-        assert all(p["id"] != chk_plan["deadline_id"] for p in step_mid["picked"])
         # Past planned_d (04:30 UTC): genuinely missed D IS due and reportable!
         step_late = Mail(store, clock=lambda: 1797654600.0).step(
             halt_lock_path=tmp_path / "no-halt.lock", launch_unit=lambda _c: None, catalog=_CATALOG
         )
         assert any(p["id"] == chk_plan["deadline_id"] for p in step_late["picked"])
 
-        # 3) Authorized allocator wake timer creation & delivery never write last_checkin_at or a deadline.
+        # 3) Timer ring creation never stamps last_checkin_at; delivery of a timer to idle allocator
+        # re-arms a fresh +1800s deadline via X3 without stamping last_checkin_at.
         dl_alloc_before = Room(store).deadline("ses-allocator")["data"]
+        assert dl_alloc_before["last_checkin_at"] is None
         wake_res = oc_ring.ring_at(store, 1797654097.71069, env=_env_oc("ses-allocator"), now=1797651200.0)
         assert Room(store).deadline("ses-allocator")["data"] == dl_alloc_before
         _deliver_oc(store, wake_res["id"], now=1797654100.0)
-        assert Room(store).deadline("ses-allocator")["data"] == dl_alloc_before
+        dl_alloc_after = Room(store).deadline("ses-allocator")["data"]
+        assert dl_alloc_after["message"]["state"] == "waiting"
+        assert dl_alloc_after["message"]["wake"] == f"at:{1797654100.0 + 1800.0}"
+        assert dl_alloc_after["last_checkin_at"] is None
+    finally:
+        store.close()
+
+
+# ==============================================================================
+# False-alarm package ([ap:YAEPLV] M-20327): Items 1, 3, 5, 6 end-to-end
+# ==============================================================================
+
+
+def test_false_alarm_package_seat_aware_desk_helper_ttl_and_x2_retirements(tmp_path: Path) -> None:
+    """Items 1, 3, 5, 6 end-to-end: standing role:desk=3600s, helper=3600s, inbox/allocator/unseated=1800s,
+    X2 retires displaced predecessor & role:primary birth deadlines, and idle waiting stops cancel with why='covered'."""
+    store = _open_full_store(tmp_path / "pkg.sqlite3")
+    try:
+        _bootstrap_primary_and_inbox(store, now=1000.0)
+
+        # Item 6: live standing Desk (role='standing', seat='role:desk') gets 3600s across X1, X3, X5, checkin, and recurrence.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-desk-1", role="standing", seat="role:desk", started_at=2000.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=2000.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-alloc-1", role="standing", seat="role:allocator", started_at=2000.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=2000.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-unseated-st", role="standing", seat=None, started_at=2000.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=2000.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-helper-1", role="helper", parent="ses-primary", started_at=2000.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=2000.0,
+            )
+        assert Room(store).deadline("ses-desk-1")["data"]["message"]["wake"] == "at:5600.0"       # +3600s
+        assert Room(store).deadline("ses-alloc-1")["data"]["message"]["wake"] == "at:3800.0"      # +1800s
+        assert Room(store).deadline("ses-unseated-st")["data"]["message"]["wake"] == "at:3800.0"  # +1800s
+        assert Room(store).deadline("ses-helper-1")["data"]["message"]["wake"] == "at:5600.0"     # +3600s
+
+        # Seat desk-1, cover its boot input (Item 1 cancels idle waiting deadline), then verify X3 & bare checkin use +3600s.
+        with store.write(seat_write_modules()) as tx:
+            rd = state_sessions.seat(
+                tx, seat="role:desk", session="ses-desk-1", expect_holder=None, number=1,
+                first_input={"key": "pkg:desk:1", "kind": "steer", "sender": "ses-primary", "body": "boot", "delivery": "steer"},
+                caller="ses-primary", env=_env_oc("ses-primary"), now=2005.0,
+            )
+        _deliver_oc(store, rd["seat_input"], now=2006.0)
+        state_sessions.stop(store, caller="ses-desk-1", covers=rd["seat_input"], kind="waiting", env=_env_oc("ses-desk-1"), now=2010.0)
+        assert Room(store).deadline("ses-desk-1")["data"]["message"]["returned_why"] == "covered"
+
+        m_d, _ = Mail(store, clock=lambda: 2100.0).send(
+            kind="steer", body="desk batch", key="pkg:desk:2", to="role:desk", wake="now",
+            env=_env_oc("ses-primary"), now=2100.0,
+        )
+        _deliver_oc(store, int(m_d["id"]), now=2105.0)
+        assert Room(store).deadline("ses-desk-1")["data"]["message"]["wake"] == "at:5705.0"  # X3 +3600s
+        chk_d = oc_ring.checkin(store, env=_env_oc("ses-desk-1"), now=2200.0)
+        assert chk_d["until"] == 5800.0  # bare checkin +3600s
+
+        # Item 3: non-closing seat swap retires ses-desk-1's waiting deadline with why='retired'.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-desk-2", role="standing", seat="role:desk", started_at=2300.0),
+                caller_check={"caller": "ses-primary", "env": _env_oc("ses-primary")},
+                now=2300.0,
+            )
+        with store.write(seat_write_modules()) as tx:
+            state_sessions.seat(
+                tx, seat="role:desk", session="ses-desk-2", expect_holder="ses-desk-1",
+                first_input={"key": "pkg:desk:swap", "kind": "steer", "sender": "ses-primary", "body": "swap", "delivery": "steer"},
+                caller="ses-primary", env=_env_oc("ses-primary"), handoff_close_outgoing=False, now=2305.0,
+            )
+        prev_dl = Room(store).deadline("ses-desk-1")["data"]
+        assert prev_dl["message"]["state"] == "returned"
+        assert prev_dl["message"]["returned_why"] == "retired"
+
+        # Item 5: a Manager born with seat=None gets a birth deadline, and seating onto role:primary cancels it as 'retired'.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-mgr-cold", role="manager", seat=None, started_at=2400.0),
+                now=2400.0,
+            )
+        cold_birth = Room(store).deadline("ses-mgr-cold")["data"]
+        assert cold_birth["deadline_n"] == 1 and cold_birth["message"]["state"] == "waiting"
+        with store.write(seat_write_modules()) as tx:
+            state_sessions.seat(
+                tx, seat="role:primary", session="ses-mgr-cold", expect_holder="ses-primary",
+                first_input={"key": "pkg:primary:swap", "kind": "steer", "sender": "ses-primary", "body": "swap", "delivery": "steer"},
+                caller="ses-primary", env=_env_oc("ses-primary"), now=2410.0,
+            )
+        cold_after = Room(store).deadline("ses-mgr-cold")["data"]
+        assert cold_after["message"]["state"] == "returned"
+        assert cold_after["message"]["returned_why"] == "retired"
     finally:
         store.close()

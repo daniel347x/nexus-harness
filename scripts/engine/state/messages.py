@@ -952,10 +952,10 @@ def _return_waiting_bound(
     why: str,
 ) -> bool:
     """Internal implementation exposed ONLY through BoundFillerContext.return_waiting."""
-    if why not in ("covered", "session_closed"):
+    if why not in ("covered", "session_closed", "retired"):
         raise StateRefused(
             "invalid_argument",
-            f"return_waiting why must be 'covered' or 'session_closed', got {why!r}",
+            f"return_waiting why must be 'covered', 'session_closed', or 'retired', got {why!r}",
         )
     if not isinstance(key, str) or not any(key.startswith(prefix) for prefix in key_prefixes):
         raise StateRefused(

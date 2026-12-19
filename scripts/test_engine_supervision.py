@@ -759,15 +759,19 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
         assert reporting_seat_for("worker", seat=standing_seat) == "role:primary"
     assert reporting_seat_for("worker", started_by_job="job:oc-engine-daily") == "role:primary"
 
-    # Production config/seat_roles.toml [check_in_s] values + fail-closed check_in_unconfigured.
+    # Production config/seat_roles.toml [check_in_s] values + seat-aware standing lookup + fail-closed check_in_unconfigured.
     assert check_in_seconds("manager") == 7200
     assert check_in_seconds("conductor") == 3600
     assert check_in_seconds("worker") == 3600
-    assert check_in_seconds("helper") == 1800
+    assert check_in_seconds("helper") == 3600
     assert check_in_seconds("base") == 3600
     assert check_in_seconds("standing") == 1800
+    assert check_in_seconds("standing", seat=None) == 1800
+    assert check_in_seconds("standing", seat="role:inbox") == 1800
+    assert check_in_seconds("standing", seat="role:desk") == 3600
+    assert check_in_seconds("standing", seat="role:allocator") == 1800
     assert check_in_seconds("inbox") == 1800
-    assert check_in_seconds("desk") == 1800
+    assert check_in_seconds("desk") == 3600
     assert check_in_seconds("allocator") == 1800
 
     with pytest.raises(StateRefused) as err:
@@ -811,8 +815,8 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
             assert forbidden not in body
         assert "inspect room for uncovered inputs as of this claim" not in body
 
-        # Pre-seating standing-role births (`inbox`, `desk`, `allocator`, seat=None): X1 uses exact [check_in_s]=1800
-        # and reports to role:primary (never self-reporting to role:inbox); checkin renews to role:primary with +1800.
+        # Pre-seating standing-role births (`inbox`, `desk`, `allocator`, seat=None): X1 uses exact [check_in_s]
+        # (inbox=1800, desk=3600, allocator=1800) and reports to role:primary; checkin renews to role:primary.
         with store.write(start_write_modules()) as tx:
             for standing_role in ("inbox", "desk", "allocator"):
                 state_sessions.start(
@@ -826,12 +830,16 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
                     ),
                     now=2000.0,
                 )
-        for standing_role in ("inbox", "desk", "allocator"):
+        for standing_role, expected_wake in (
+            ("inbox", "at:3800.0"),
+            ("desk", "at:5600.0"),
+            ("allocator", "at:3800.0"),
+        ):
             s_dl = Room(store).deadline(f"agy-birth-{standing_role}")["data"]
             assert s_dl["deadline_n"] == 1
             assert s_dl["auto_resume_on_mail"] == 0
             assert s_dl["message"]["to"] == "role:primary"
-            assert s_dl["message"]["wake"] == "at:3800.0"
+            assert s_dl["message"]["wake"] == expected_wake
 
         with store.write(("state", "supervision")) as tx:
             c_in = Deadlines.checkin(
@@ -1065,9 +1073,17 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
         assert (d_closed["state"], d_closed["returned_why"]) == ("returned", "session_closed")
         assert (g_closed["state"], g_closed["returned_why"]) == ("returned", "session_closed")
 
-        # X2 seating: role:primary is exempt from automatic deadlines; non-primary seats issue when none live.
+        # X2 seating: role:primary is exempt and cancels any prior waiting birth deadline with why='retired';
+        # non-primary seats issue when none live and retire any previous holder's waiting deadline.
+        with store.write(start_write_modules()) as tx:
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-mgr-2", engine="opencode", role="manager", seat=None),
+                now=1075.0,
+            )
+        birth_dl_mgr2 = room.deadline("ses-mgr-2")["data"]
+        assert birth_dl_mgr2["deadline_n"] == 1 and birth_dl_mgr2["message"]["state"] == "waiting"
         with store.write(seat_write_modules()) as tx:
-            _seed_session(tx, "ses-mgr-2", engine="opencode", role="manager")
             state_sessions.seat(
                 tx,
                 seat="role:primary",
@@ -1084,10 +1100,12 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
                 now=1080.0,
             )
         mgr2_dl = room.deadline("ses-mgr-2")["data"]
-        assert mgr2_dl["deadline_n"] == 0 and mgr2_dl["deadline_id"] is None and mgr2_dl["message"] is None
+        assert mgr2_dl["deadline_n"] == 1
+        assert mgr2_dl["message"]["state"] == "returned"
+        assert mgr2_dl["message"]["returned_why"] == "retired"
 
         with store.write(seat_write_modules()) as tx:
-            _seed_session(tx, "ses-desk-x2", engine="opencode", role="desk")
+            _seed_session(tx, "ses-desk-x2", engine="opencode", role="standing")
             state_sessions.seat(
                 tx,
                 seat="role:desk",
@@ -1109,9 +1127,34 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
         assert desk_x2_dl["deadline_n"] == 1
         assert desk_x2_dl["message"]["sender"] == "ses-mgr-2"
         assert desk_x2_dl["message"]["to"] == "role:primary"
+        assert desk_x2_dl["message"]["wake"] == "at:4685.0"  # role='standing' on role:desk -> 3600 s
 
-        # X5 stop: waiting renews deadline; clean done with nothing owed returns deadline with why='covered';
-        # close=True is a no-op (X6 already returned as session_closed).
+        # Non-closing seat swap retires previous holder's waiting deadline with why='retired'.
+        with store.write(seat_write_modules()) as tx:
+            _seed_session(tx, "ses-desk-x2-next", engine="opencode", role="standing")
+            state_sessions.seat(
+                tx,
+                seat="role:desk",
+                session="ses-desk-x2-next",
+                expect_holder="ses-desk-x2",
+                first_input={
+                    "key": "first:desk-x2-next",
+                    "kind": "steer",
+                    "sender": "ses-mgr-2",
+                    "body": "boot desk 2",
+                    "delivery": "steer",
+                },
+                caller="ses-mgr-2",
+                env={},
+                handoff_close_outgoing=False,
+                now=1086.0,
+            )
+        prev_desk_dl = room.deadline("ses-desk-x2")["data"]
+        assert prev_desk_dl["message"]["state"] == "returned"
+        assert prev_desk_dl["message"]["returned_why"] == "retired"
+
+        # X5 stop: arms/preserves deadline ONLY when owes_work is True; idle waiting or done stop
+        # with nothing owed cancels any waiting deadline with why='covered'.
         with store.write(("state", "supervision")) as tx:
             _seed_session(tx, "ses-stop", engine="opencode", role="worker")
             m_work1, _ = state_messages.insert_message(
@@ -1125,15 +1168,6 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
                 wake="now",
                 now=1090.0,
             )
-            tx.execute(
-                "UPDATE messages SET state='passed', passed_to='ses-stop', passed_at=1091.0, passed_seq=1 WHERE id=?",
-                (int(m_work1["id"]),),
-            )
-        state_sessions.stop(store, caller="ses-stop", covers=int(m_work1["id"]), kind="waiting", env={}, now=1100.0)
-        stop_dl1 = room.deadline("ses-stop")["data"]
-        assert stop_dl1["deadline_n"] == 1 and stop_dl1["message"]["state"] == "waiting"
-
-        with store.write(("state", "supervision")) as tx:
             m_work2, _ = state_messages.insert_message(
                 tx,
                 key="work:stop:2",
@@ -1143,13 +1177,23 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
                 body="step 2",
                 delivery="steer",
                 wake="now",
-                now=1110.0,
+                now=1092.0,
             )
             tx.execute(
-                "UPDATE messages SET state='passed', passed_to='ses-stop', passed_at=1111.0, passed_seq=2 WHERE id=?",
+                "UPDATE messages SET state='passed', passed_to='ses-stop', passed_at=1091.0, passed_seq=1 WHERE id=?",
+                (int(m_work1["id"]),),
+            )
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses-stop', passed_at=1093.0, passed_seq=2 WHERE id=?",
                 (int(m_work2["id"]),),
             )
-        state_sessions.stop(store, caller="ses-stop", covers=int(m_work2["id"]), kind="done", env={}, now=1120.0)
+        # Covering only m_work1 while m_work2 is still owed -> arms waiting deadline.
+        state_sessions.stop(store, caller="ses-stop", covers=int(m_work1["id"]), kind="waiting", env={}, now=1100.0)
+        stop_dl1 = room.deadline("ses-stop")["data"]
+        assert stop_dl1["deadline_n"] == 1 and stop_dl1["message"]["state"] == "waiting"
+
+        # Covering m_work2 with kind='waiting' and nothing owed -> cancels deadline with why='covered'.
+        state_sessions.stop(store, caller="ses-stop", covers=int(m_work2["id"]), kind="waiting", env={}, now=1120.0)
         stop_dl2 = room.deadline("ses-stop")["data"]
         assert stop_dl2["message"]["state"] == "returned"
         assert stop_dl2["message"]["returned_why"] == "covered"
