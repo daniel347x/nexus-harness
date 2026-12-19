@@ -1786,9 +1786,11 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 > Remaining `oc_optimizer.py` operational client edges (`O27`/`A7`) reconcile in `10d`.
 
-A frontier seat (`wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh/max, then Neon xhigh behind
-the H2 start gate, by room) started in **clock mode** (default), **Tower mode** (`--mode tower`), or **side-channel
-veto mode** (`--mode veto --note-file F`). For the veto, Tower, right-of-refusal and remediation doctrine, read its
+A frontier seat chosen through `Room.allocator_ladders` ([ap:UM3CSW] mirror; global ladders owned solely by `role:primary`) —
+`wallclock_optimizers` (Sol 6.1 or Opus 5.5 at xhigh/max, then Neon xhigh behind the H2 start gate) for **clock mode**
+(default), **Tower mode** (`--mode tower`), and scheduled `once-over`, or `side_channel_veto` (`global:*:side_channel_veto`:
+Neon xhigh preferred, Opus 5.5 xhigh acceptable, zero last-resort rung) for **side-channel veto mode** (`--mode veto --note-file F`).
+For the veto, Tower, right-of-refusal and remediation doctrine, read its
 live owners rather than restating them here: veto seat [ap:QBVKQP], Tower [ap:3OYGGK], right of refusal [ap:6EKDRI] §4.0,
 and optimizer/remediation manual [ap:3XGMY1] §6. Code: `scripts/oc_optimizer.py`.
 
@@ -1804,7 +1806,7 @@ cached ladders for the inbox, allocator, watch, memory seats other than the Desk
 `config/allocator-providers.json` `background_work`), automatic Desk report writers, engine daily pass,
 boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
 Boom gatherers and boom answerers (`MGR_TOOL.boom`, `oc_view.research`, `oc_view.answer`) and wall-clock optimizers,
-Towers and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`) are allowed on Neon again (Dan, 2026-12-11;
+Towers, vetoes, and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`, `ANALYST.veto`) are allowed on Neon again (Dan, 2026-12-11;
 both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and
 skipped to the next open rung whenever the H2 start gate is closed.
 Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
@@ -1819,25 +1821,29 @@ on `"no"` (`quiet: false`), and `2` on `"unknown"`. The Manager App's `GET /api/
 same quiet output (enriched with host session names without letting host records decide the count). Full switch control
 (`drain`, `gate status|close|open`, `check`): `docs/claude-headless-host.md` and [ap:DSXMTG] §4.8.2.
 
-- `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
-  while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
-  line, not at its wall; exit 3 when none); writes the socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›`
-  (#prog-recon, beneath `📁 Working notes` or the root) with its prompt; starts
-  `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` (wakes travel through Mail/Room). With `--mode tower`, picks from
-  the same frontier ladder (exit 3 when no rung is open) without blocking on a running clock pass, builds no telemetry
-  digest, writes `⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · ‹agent›` (#prog-recon) with a Tower
-  clearance prompt (one combined flight by default, or optional takeoff/landing), records only `tower_history` in the program state file (leaving clock-mode `last_start`,
-  `last_done`, `skip`, `reminders`, hot list and `done` untouched), and returns the started session and ring id.
-- `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
-  (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--json]`: the pass state, one
-  JSON per program in `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads
-  the program's newest session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by
-  `start` in that file, reads busy or waiting now (a native pass: while its host socket is unreleased), unless it is
-  released: a native pass whose host knows its owner gone and which never reached SessionStart, or one named by
-  `release`, the operator's word (recorded even when the host reads it owned, and said so; `status` names it with its
-  time and reason). A program done, halted or sealed in `Room.program` / its 📇 card reads `finished`, never due.
-  A program Program Core reads `paused` is never reported due or reminded: its stored schedule, skip and reminder
-  records stay untouched, and the same schedule is used again when Core reads it unpaused.
+- `start "[ap:ROOT]" [--mode clock|tower|veto] [--socket "[ap:PARENT]"] [--hot-list "[ap:H]"] [--note-file F] [--agent A] [--dry-run]`:
+  enforces core program-authority preflight (`program:[ap:P]`, `role:primary`, or attested open non-legacy `desk-run`;
+  standing `role:desk` excluded), reads Neon background admission solely through
+  `background_seat_policy.neon_allowed`, checks `engine.neon_gate.require_open` before socket capture when Neon is
+  allowed, and selects a seat through `oc_seat_posture.choose_seat(..., prefer_quick=True)` over `wallclock_optimizers`
+  (`clock`/`tower`) or `side_channel_veto` (`veto`); refuses exit 3 with zero socket written when the ladder is absent
+  (`unmapped_role`) or exhausted (`ladder_exhausted`). In `clock` mode (default), refuses while an unreleased
+  `ANALYST.wallclock` pass runs (exit 2), clears an active skip (`skip_clear`), builds the digest, writes
+  `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `--socket` or `Room.program.notes_ap`),
+  and launches `oc_seat.sh quick --ladder ‹resolved SeatChoice.ladder› --row ANALYST.wallclock --no-wait --json` (omitting `--agent`
+  on default ladder starts so `oc_seat.cmd_quick` preserves program-scoped role bindings, records `requested_ladder`/`requested_rung`, and walks admission refusals,
+  while preserving explicit `--agent` overrides). With `--mode tower` or `--mode veto`, starts without blocking on a running
+  clock pass, builds no telemetry digest, leaves `optimizer_passes` untouched, writes
+  `⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · ‹agent›` or
+  `⚡ QUICK · SIDE-CHANNEL VETO · HH:MM UTC · ‹agent›` (#prog-recon), and launches `oc_seat.sh quick --ladder ‹resolved SeatChoice.ladder› --row ANALYST.{tower|veto} --no-wait --json --keep-open`.
+- `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none [--why-file F]`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
+  (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--all] [--json]`:
+  appends declarations (`done`, `skip`, `skip_clear`, `release`) to `optimizer_passes` in `engine.sqlite3` via
+  `engine.optimizer.store.record_pass_event` and reads declarations plus open `ANALYST.{wallclock,tower,veto}` sessions
+  strictly through `Room` (`optimizer_passes`, `optimizer_program_summary`, `open_sessions`). Per-program clock passes
+  (`ANALYST.wallclock`) call `done` then `oc.sh card --done --covers M-‹n› --close`; Towers, vetoes, and programless
+  once-overs never call `done` (refused `no_authority`). Declarations (`next_at`, `skip`) are display-only and drive no
+  doorbell or schedule; `release` frees the per-program clock-pass slot without cancelling the session.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
   session of the program (Program Core's members, with their helpers) on OpenCode, Claude and Neon (Antigravity: timed
@@ -1845,20 +1851,21 @@ same quiet output (enriched with host session names without letting host records
   worker has no parent seat, is not on a SUPPORT socket, and has an IMPL row, or a RESEARCH, PROSE or unknown row on a
   leg or unit RESULT socket (classified from the current Workflowy cache title and tags when resolved, falling back to
   telemetry's socket title); each session row says why.
-- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
-  work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
-  doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
-  notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
-  nothing while the tripwire's halt stands.
-- `fleet [--dry-run]`: the once-over across programs, started by the sweep every six hours while two or more programs are
-  active: one fresh frontier seat chosen by room on the `wallclock_optimizers` ladder (as a program's pass is; it
-  waits when no rung is open), started through `oc_seat.sh quick --row ANALYST.wallclock` with no program. Its socket
-  (its doctrine `agents/memory/fleet-optimizer.md`, then its brief) goes in the current primary Manager Session Dock;
-  its run folder is `…/optimizer/fleet/FO-‹stamp›/` (`run.json`, `brief.md`, its `report.md`). It tells the inbox only
-  when something is worth acting on.
-- `install [--dry-run]`: writes `scripts/systemd/oc-optimizer.{service,timer}` into `/etc/systemd/system` (sudo -n) and
-  enables the timer, as `oc.sh engine install` does. A new standing job: only on the Manager's or the Desk's word. The
-  engine's minute check watches it (`oc_engine.JOBS`) and raises `UNINSTALLED` after five minutes if its unit is absent.
+- `once-over [--dry-run]`: the scheduled cross-program once-over tick (`ExecStart` of `oc-optimizer.service`, attested
+  `job:oc-optimizer`): checks `Room.open_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 if open `< 1h`,
+  or if `>= 1h` closes the session via listed-job `sessions.request_close` + engine stop with exact recorded generation and
+  sends one act-2 `optimizer-timed-out:<sid>` notice to `role:primary`. Otherwise requires `>= 2` open `Room.programs()`,
+  resolves `role:primary`'s recorded `socket`, reads Neon background admission solely through
+  `background_seat_policy.neon_allowed` (`ANALYST.wallclock`, `oc_optimizer.fleet`) + conditional pre-capture
+  `engine.neon_gate.require_open`, chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
+  `wallclock_optimizers` (exiting 0 waiting with zero socket when exhausted), captures its socket beneath `role:primary`'s
+  socket, and launches in-process via attested `oc_seat.cmd_quick` with `agent=None, ladder=‹resolved SeatChoice.ladder›, row="ANALYST.wallclock"`
+  (stamping `requested_ladder`/`requested_rung` and walking admission refusals). The once-over concludes with
+  `oc.sh card --done --covers M-‹n› --close` (never `oc.sh optimizer done`).
+- `install [--dry-run]`: validates `oc-optimizer.{service,timer}` through the X-12 `oc_tripwire.check_timer_registry_for_enable`
+  gate, writes `scripts/systemd/oc-optimizer.{service,timer}`, and enables the timer, as `oc.sh engine install` does. A new
+  standing job: only on the Manager's or the Desk's word. The engine's minute check watches it (`oc_engine.JOBS`) and raises
+  `UNINSTALLED` after five minutes if its unit is absent.
 
 ## The allocator overlay
 
