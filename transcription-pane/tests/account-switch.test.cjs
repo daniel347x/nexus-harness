@@ -273,8 +273,11 @@ test('Neon room-left rows are read-only and come from an already-fetched usage r
   assert.match(text, /not native identity verification/);
   assert.match(text, /operator-declared active login/);
   assert.match(text, /agy acp --login/);
-  assert.match(text, /subscriptions use neon:LABEL --mode record/);
-  assert.match(text, /Next native Neon read/);
+  assert.doesNotMatch(text, /--mode record/);
+  assert.match(text, /subscriptions enroll neon:LABEL --identity NATIVE_ID/);
+  assert.match(text, /Manual Neon attribution remains unresolved/);
+  assert.match(text, /Response-declared next Neon read/);
+  assert.doesNotMatch(text, /at most one each hour/);
   const before = page.requests.length, posts = page.requests.filter(request => request.method !== 'GET').length;
   page.api.get(page.ui.root).paintQuota();
   await tick();
@@ -285,6 +288,17 @@ test('Neon room-left rows are read-only and come from an already-fetched usage r
   assert.match(missing, /unknown/, 'an old server or missing block stays visibly unknown');
   const made = page.api.neonRows(neon, now);
   assert.equal(made.some(node => /button/i.test(String(node.className))), false, 'the builder creates no controls');
+});
+
+test('Neon waiting copy does not promise a cached quota read or a reload fix', async () => {
+  const page = boot({quotaRoute: () => new Promise(() => {})});
+  await tick();
+  const waiting = page.ui.neonRows.children.map(node => node.outerHTML).join('|');
+  assert.match(waiting, /compatible quota response/);
+  assert.doesNotMatch(waiting, /cached Claude quota/);
+  const missing = page.api.neonRows(undefined, 1800000000).map(node => node.outerHTML).join('|');
+  assert.match(missing, /unknown/);
+  assert.doesNotMatch(missing, /Reload after the App update/);
 });
 
 test('the mount rings the active login, selects its view and keeps both view buttons enabled', async () => {

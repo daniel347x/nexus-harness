@@ -1,9 +1,9 @@
 /* Subscription allotments at a glance: one quiet row in the desktop sidebar (sessions.html, under
-   ＋ New Manager, above the Show filter). It reads the pane's cached GET /api/usage, the same reading
-   the phone's Context view shows: the server gives each Claude login one bounded cache (beside an
-   independent GPT cache), so this page only reads that cache (every 60 s while the page is visible)
-   and asks for a fresh reading when the row is clicked (refresh=1, still server-bounded and never
-   before a provider's retry time). Each gauge shows the share USED (fills and turns green → orange →
+   ＋ New Manager, above the Show filter). It requests GET /api/usage every 60 s while visible and
+   sends refresh=1 on a click. Its reader requires schemaVersion=1 and backend=usage; the production
+   route currently returns a raw CLI object instead, so the integration remains unresolved.
+   The retained browser snapshot is not a server cache or proof of provider retry scheduling.
+   Each gauge shows the share USED (fills and turns green → orange →
    red) and, in brackets, the time until that window resets, plus the reading's own recorded age;
    unknown is a grey "?", never zero, and a failed read is shown in place by name. The phone page never
    loads this file. */
@@ -152,7 +152,7 @@
   //   id=opc-pane@createQuotaBar,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): reads the cached GET /api/usage every 60 s while the page is visible and on a click or Enter asks refresh=1 (server-bounded and waits out a provider backoff); a failed read is painted in place by name and read again on the next 60 s display refresh; repaints every 30 s so freshness, the bracketed time left and passed resets stay true.,
+  //   comment=Desktop sidebar quota row requests GET /api/usage every 60 s while visible and refresh=1 on click/Enter; it requires the usage envelope, not the current raw CLI object. Failed reads stay visible with any retained browser snapshot; repaint runs every 30 s. No server-cache, backoff or producer-compatibility guarantee is supplied by this consumer.,
   // ]
   function createQuotaBar(bar, {fetch = globalThis.fetch, doc = bar.ownerDocument} = {}) {
     const state = {usage: null, receivedAt: 0, error: null, busy: false, timer: 0, due: 0};

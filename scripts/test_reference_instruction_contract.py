@@ -419,3 +419,22 @@ def test_running_recent_reference_points_to_proxy_facts_not_a_removed_info_flag(
     text = REFERENCE.read_text(encoding="utf-8")
     assert "seat info SID --relay" not in text
     assert "exact proxy inventory is at `/_proxy/status?session=SID`" in text
+
+
+def test_sidebar_quota_guide_distinguishes_browser_envelope_from_the_live_route():
+    text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
+    text = " ".join(text.split("* **Quota row**", 1)[1].split("* **Re-check settings**", 1)[0].split())
+    for obsolete in ("same cached", "no click reads before", "5 s while the server refreshes"):
+        assert obsolete not in text
+    for current in ("schemaVersion", "backend", "usage", "raw CLI object",
+                    "integration gap", "refresh=1", "not forwarded", "60 s"):
+        assert current in text
+
+
+def test_quota_source_comments_do_not_claim_a_removed_server_cache():
+    text = (ROOT / "transcription-pane" / "static" / "sessions-quota.js").read_text(encoding="utf-8")
+    for obsolete in ("server gives each Claude login one bounded cache",
+                     "reads the cached GET", "server-bounded and waits out a provider backoff"):
+        assert obsolete not in text
+    for current in ("raw CLI object", "schemaVersion=1", "backend=usage", "not a server cache"):
+        assert current in text

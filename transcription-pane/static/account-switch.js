@@ -1,6 +1,7 @@
 /* Shared Claude account reader: account names ONLY change the quota view;
  * the green ring follows the new-work default, never a historical restart receipt.
- * Quota caches are account-labelled; the server gives the active label and its named view one reading.
+ * The browser keeps account-labelled quota snapshots. Its expected usage envelope is distinct from the
+ * production route's raw CLI object; these renderers do not establish a working server cache or quota bridge.
  * A press is one synchronous POST whose own reply is shown; a lost reply reads "not known" and is never
  * replayed or polled. The display refreshes every 60 s while the page is visible (and on visibilitychange),
  * and every read failure is shown by name. Both headers receive the same ordered login status, separate from
@@ -61,7 +62,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-  //   comment=One ordered status reader feeds account controls and each viewed Claude login's banked resets plus the read-only Neon block from existing usage responses. The display refreshes every 60 s while the page is visible and on visibilitychange; a press is one synchronous POST shown from its own reply, a lost reply reads not known and is never replayed or polled, and a failed status read shows its own visible error.,
+  //   comment=One ordered status reader feeds account controls; supplied usage-envelope fields feed the viewed login's banked and Neon renderers without proving the current raw-CLI route supplies them. The display refreshes every 60 s while visible and on visibilitychange; a press shows its synchronous reply, a lost reply reads not known without replay, and a failed status read is visible.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -222,7 +223,7 @@
       if (!newest) {
         const waiting = document.createElement('div');
         waiting.className = 'account-quota-note';
-        waiting.textContent = 'Neon room left arrives with the same cached Claude quota reading; waiting for it.';
+        waiting.textContent = 'Neon quota is not available yet; this view needs a compatible quota response.';
         nodes = [waiting];
       } else {
         nodes = neonRows(newest.neon, now);
@@ -233,7 +234,7 @@
     }
 
     function quotaAge(data) {
-      // The server adds the provider's own cross-process age, so this is the endpoint reading's age.
+      // Use the response's explicit age when supplied; a missing field does not establish provider freshness.
       return Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
     }
     function quotaRetryAt(label) {
@@ -262,7 +263,7 @@
     //   id=opc-pane@paintBankedResets,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show the viewed Claude login's banked count and next expiry from the monthly meter path, dated by the reading's own observed time; a server-declared stale reading or a passed retry keeps the count marked stale. Painting never reads the provider.,
+    //   comment=Render the viewed login's supplied banked-count and expiry fields with their recorded times and stale marks; this formatter supplies no banked-reset reader and painting never reads a provider.,
     // ]
     function paintBankedResets(reading, now, add) {
       const credits = reading?.reset_credits, observed = reading?.reset_credits_observed_at;
@@ -366,7 +367,7 @@
       view.shown = label;
       if (details) details.open = true;
       paint();
-      void readQuota(label, false); // viewing is read-only: the cached reading is enough, never a provider read
+      void readQuota(label, false); // Selection is unchanged; the current route may perform a direct provider read.
     }
 
     function announce(op = view.press) {
@@ -473,7 +474,7 @@
     useButton.addEventListener('click', () => use(view.shown));
     if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true));
     paint();
-    // Account discovery supplies the labels; refreshStatus then warms every enrolled read-only cache.
+    // Account discovery supplies the labels; refreshStatus then requests their read-only quota views.
     refreshStatus(false).then(idleRefresh);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
@@ -489,7 +490,7 @@
   //   id=opc-pane@neonRows,
   //   slice_labels=opc-pane,opc-neon-usage,
   //   kind=ast,
-  //   comment=Build every read-only Neon detail row for the desktop Usage pop-up and the unchanged expanded phone Context: native last reading, hand reading, pooled estimate, historical or unknown per account, with percent left, source age, reset, the next hourly read, operator-declared attribution (label, time, never native identity verification), and the last observed percentage for historical or passed-reset windows. No button, fetch or account action.,
+  //   comment=Render supplied legacy Neon detail fields for desktop and phone without fetching or acting: native/manual/pool/history values and response-declared next-read time remain labelled by their input, not proof the current producer supplies them. Operator text keeps native sign-in, complete explicit-identity registry enrollment, and the unresolved manual-attribution feature distinct.,
   // ]
   function neonRows(neon, now) {
     const rows = [];
@@ -508,7 +509,7 @@
       rows.push(node); return node;
     };
     if (!neon || typeof neon !== 'object') {
-      note('Neon: unknown — this pane server has no Neon reading. Reload after the App update.');
+      note('Neon quota is unknown: this response has no Neon account reading.');
       return rows;
     }
     const stamp = seconds => {
@@ -624,11 +625,11 @@
       });
     }
     const next = Number.isFinite(neon.next_read_at) ? neon.next_read_at : null;
-    if (next !== null) note('Next native Neon read ' + stamp(next) + (next > now ? ' · in ' + span(next - now) : ' · due now') +
-      ' · at most one each hour, shared by every view.');
+    if (next !== null) note('Response-declared next Neon read ' + stamp(next) +
+      (next > now ? ' · in ' + span(next - now) : ' · due now'));
     note('Native sign-in is yours to run outside the App: agy acp --login');
-    note('After signing in, record that account for future readings: oc.sh subscriptions use neon:LABEL --mode record ' +
-      '(enroll it first with oc.sh subscriptions enroll neon:LABEL). The App never signs in or switches for you.');
+    note('Registry enrollment uses oc.sh subscriptions enroll neon:LABEL --identity NATIVE_ID with the actual public identity. ' +
+      'Enrollment does not sign in or prove the active login. Manual Neon attribution remains unresolved.');
     return rows;
   }
 

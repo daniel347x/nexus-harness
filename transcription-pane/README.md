@@ -2287,10 +2287,13 @@ current behavior only.
   availability). No reading, a failed provider without a last-good reading, a missing figure or a window that reset after the
   reading is a grey `?`, never zero; a reading over 5 minutes old stays visible, dimmed, and Claude's or
   ChatGPT's own stale last-good snapshot stays visible too, marked stale with its provider age; a Claude
-  rate-limit backoff is a quiet countdown in the tooltip and no click reads before its `retry_at`. It
-  polls the same cached `GET /api/usage` every 60 s while the page is
-  visible (5 s while the server refreshes, 20 s after a failure); a click asks `refresh=1`, still
-  bounded by the server. Narrow lists shorten the brackets to `(4h)`/`(5d)`, then drop them, then the
+  response-declared retry time can be displayed in the tooltip. The browser requests `GET /api/usage`
+  every 60 s while visible, including after failure; a click adds `refresh=1`, which is not forwarded
+  by the production route. The consumer requires `schemaVersion: 1`, `backend: "usage"` and its
+  provider/age fields, while that route returns the raw CLI object described under Claude accounts.
+  This is an integration gap, not a working server-cache or backoff guarantee. The browser can retain
+  an earlier compatible snapshot; that is not proof a new provider reading succeeded.
+  Narrow lists shorten the brackets to `(4h)`/`(5d)`, then drop them, then the
   provider words, then the window names (container widths 490/405/320/255 px, measured).
 * **Re-check settings** asks Claude Code for the applied model/thinking (one read-only
   `get_settings`): a matching readback clears a stale settings hold; nothing is set or sent.
