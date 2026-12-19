@@ -519,6 +519,30 @@ def test_boom_tool_help_preserves_declared_exclusions_and_actual_web_guidance() 
     assert "no fixed Haiku-only helper rule" in text
 
 
+def test_conductor_fork_help_separates_explicit_child_from_automatic_return_owner() -> None:
+    text = "\n".join(_load_help_strings(entry_id="cd-c-fork"))
+    assert "role `conductor_fork`" in text
+    assert "not a new program-seat holder" in text
+    assert "native conversation inheritance is not a fresh read" in text
+    assert "automatic return-loop integration remains unresolved" in text
+    assert "generated reading packets" in text
+
+
+def test_conductor_fork_help_names_conditional_boundary_and_real_assignment_receipt() -> None:
+    import oc_seat
+
+    strings = _load_help_strings(entry_id="cd-c-fork")
+    text = "\n".join(strings)
+    assert "OpenCode requires the actual plugin-supplied `--before`" in text
+    assert "`--note 'short words'`" in text
+    assert "printed session ID and M number identify the assignment" in text
+    assert "completion ring is not a successful account" in text
+    command = next(value for value in strings if value.startswith("oc_seat.sh fork "))
+    args = oc_seat.build_parser().parse_args(shlex.split(command.removeprefix("oc_seat.sh ")))
+    assert args.fork_self is True
+    assert args.returns == ["[ap:OUTPUT]"]
+
+
 def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> None:
     brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
     for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
