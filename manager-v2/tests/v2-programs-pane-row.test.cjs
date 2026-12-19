@@ -308,7 +308,7 @@ test('Stage 2 V2 Programs pane renders verbatim sessions.row beside role across 
   const condRow = detailRows.find(r => r.dataset.sid === 'ses_cond_ui_1');
   assert.ok(implRow && condRow);
   assert.equal(implRow.querySelector('.v2-sess-title').textContent, 'Named Impl');
-  assert.equal(implRow.querySelector('.v2-sess-sub').children[0].textContent, 'worker · IMPL.primary · open · 3t');
+  assert.equal(implRow.querySelector('.v2-sess-sub').children[0].textContent, 'worker · IMPL.primary · open');
   assert.equal(condRow.querySelector('.v2-sess-title').textContent, 'ses_cond_ui_1');
   assert.equal(condRow.querySelector('.v2-sess-sub').children[0].textContent, 'conductor · open');
   assert.equal(condRow.querySelector('.v2-sess-sub').children[0].textContent.includes('null'), false);

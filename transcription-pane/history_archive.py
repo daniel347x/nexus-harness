@@ -93,7 +93,7 @@ def _answer(status, **fields):
 #   id=opc-history@select_copy,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one stateless live-vs-historical source decision from recorded facts only (never from an exception): a purged row, or a session whose close was requested and which records no transcript_path, reads History's labelled historical copy; a session with a recorded path reads exactly that file live, and a session whose process is gone but whose close was never requested stays live (never a silent History fallback); an id with no Room row needs a verified History record or answers 404 no_session_row.,
+#   comment=The one stateless live-vs-historical source decision from recorded facts only (never from an exception): a purged row reads History's labelled historical copy; an unpurged OpenCode row (even when closed, since OpenCode has no file transcript_path) stays live; a Claude/Neon session with a recorded path reads that file live, a closed one without a path reads History, and an unclosed session stays live; an id with no Room row needs a verified History record or answers 404 no_session_row.,
 # ]
 def select_copy(session_key, session, *, exists=None):
     """`{'copy': 'live'|'historical', 'reason': str}` for one session's recorded facts.
@@ -114,6 +114,8 @@ def select_copy(session_key, session, *, exists=None):
     purge = session.get('purge') if isinstance(session.get('purge'), dict) else {}
     if purge.get('state') == 'purged':
         return {'copy': 'historical', 'reason': 'purged'}
+    if session.get('engine') == 'opencode':
+        return {'copy': 'live', 'reason': 'unpurged OpenCode session'}
     path = session.get('transcript_path')
     recorded = isinstance(path, str) and bool(path.strip())
     closed = session.get('close_requested_at') is not None

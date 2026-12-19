@@ -19,6 +19,7 @@ directly without extra dependencies.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from functools import lru_cache
 import copy
@@ -410,6 +411,34 @@ def load_provider_data(path: str | Path | None = None) -> dict:
 def background_work(*, path: str | Path | None = None) -> dict[str, dict[str, bool]]:
     """Return a fresh copy of the declared ``background_work`` table (``standing_roles``, ``rows``, ``launchers``)."""
     return copy.deepcopy(load_provider_data(path)["background_work"])
+
+
+def declared_rows(*, path: str | Path | None = None) -> dict[str, bool]:
+    """Return a fresh copy of the sole codebook row table ``background_work.rows``."""
+    return copy.deepcopy(load_provider_data(path)["background_work"]["rows"])
+
+
+# @beacon[
+#   id=allocator-providers@validate_row,
+#   slice_labels=opc-allocator,opc-agents-prompts,
+#   kind=ast,
+#   comment=Sole shared validator for sessions.row codebook membership against config/allocator-providers.json background_work.rows: returns bool (True=background, False=foreground) and raises ValueError on any non-string or undeclared code.,
+# ]
+def validate_row(
+    value: object,
+    *,
+    path: str | Path | None = None,
+    rows: Mapping[str, bool] | None = None,
+    where: str = "row",
+) -> bool:
+    """Validate one codebook row against ``background_work.rows``; return its background flag or raise ValueError."""
+    table = rows if rows is not None else load_provider_data(path)["background_work"]["rows"]
+    if not isinstance(value, str) or value not in table:
+        raise ValueError(
+            f"undeclared_background_row: {where}={value!r} is not declared in background_work.rows "
+            "(run `oc.sh seat rows` for valid codes)"
+        )
+    return bool(table[value])
 
 
 # ---------------------------------------------------------------------------- subscription & billing catalog

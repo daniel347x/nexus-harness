@@ -457,7 +457,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- --no-wait returns after committing M1 without observing its delivery. Delivery observation is separate from completion and from reading the Result.',
-              '- --row CODE is optional classification for usage records; declared row codes live in config/allocator-providers.json under background_work.rows.',
+              '- --row CODE is optional classification for usage records; declared row codes live in config/allocator-providers.json under background_work.rows (list them with `oc.sh seat rows`).',
               '- --socket is required for an ordinary quick worker. A receipt that does not supply a first-input M number does not authorize inventing one or restoring a completion command.',
               '- Which engine an agent runs on is its Room-recorded `engine` field, not the prefix of its id: a Claude agent (`quick-opus55-…`, `quick-haiku55-…`) runs on Claude Code; any other runs on OpenCode. The engine gives the id (`cc-…`, `agy-…` or `ses_…`).',
               '- A worker starts its own [[helper|helpers]] the same way, with `--parent-seat ‹its own id›`. A helper never starts helpers.',

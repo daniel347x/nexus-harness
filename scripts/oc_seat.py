@@ -1543,7 +1543,7 @@ def _walk_choose_seat_and_start(
 #   id=oc-seat@_start_engine_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Create one session through its engine owner, forwarding explicit row/context_target and caller checks; Claude launches also carry the dispatch's successfully attested app_act for host peer verification and F1 birth recording, never an inferred sealed-writer identity.,
+#   comment=Create one session through its engine owner, forwarding explicit row/context_target and caller checks; OpenCode records canonical effort when sent on create or inherited base_effort on fork (never an untransmitted --variant); Claude launches also carry the dispatch's successfully attested app_act for host peer verification and F1 birth recording, never an inferred sealed-writer identity.,
 # ]
 def _start_engine_session(
     *,
@@ -1558,6 +1558,7 @@ def _start_engine_session(
     requested_ladder: str | None,
     requested_rung: str | None,
     variant: str | None,
+    base_effort: str | None = None,
     title: str | None,
     agent: str | None,
     row: str | None,
@@ -1836,6 +1837,7 @@ def _start_engine_session(
                     code="opencode_create_failed",
                 ) from None
             new_id = _extract_opencode_session_id(created, op="create")
+        oc_effort = base_effort if fork_base is not None else (variant if (model_dict is not None and variant) else None)
         core_row: dict[str, Any] = {
             "id": new_id,
             "engine": "opencode",
@@ -1847,6 +1849,7 @@ def _start_engine_session(
             "requested_model": requested_model,
             "requested_ladder": requested_ladder,
             "requested_rung": requested_rung,
+            "effort": oc_effort,
             "seat": seat,
             "close_on_done": close_on_done,
         }
@@ -2116,7 +2119,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch with existing I-3 and X11 authority, resolving default auto-ring destination through core sessions.waiter_address_for (held seat when seated, else raw caller id; returning ring_to on every path) and forwarding an explicit app_act only after successful App attestation; preserves standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
+#   comment=Admitted two-transaction dispatch with existing I-3 and X11 authority, resolving default auto-ring destination through core sessions.waiter_address_for (held seat when seated, else raw caller id; returning ring_to on every path) and forwarding an explicit app_act only after successful App attestation; executes optional OpenCode fork --base --variant override via begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: strictly after Tx1 and before M1 (falling into existing close/interrupt cleanup on failure); preserves standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2135,6 +2138,8 @@ def dispatch_two_tx(
     requested_ladder: str | None = None,
     requested_rung: str | None = None,
     variant: str | None = None,
+    base_effort: str | None = None,
+    opencode_fork_variant: str | None = None,
     title: str | None = None,
     agent: str | None = None,
     row: str | None = None,
@@ -2644,6 +2649,7 @@ def dispatch_two_tx(
         requested_ladder=requested_ladder,
         requested_rung=requested_rung,
         variant=variant,
+        base_effort=base_effort,
         title=title,
         agent=agent,
         row=row,
@@ -2688,6 +2694,43 @@ def dispatch_two_tx(
     eff_body = body(sid) if callable(body) else body
     x8_results: dict[str, Any] = {}
     try:
+        if engine == "opencode" and fork_base is not None and opencode_fork_variant is not None:
+            parts = oc_backend.model_parts(requested_model or "")
+            with store.write("state") as sw_tx1:
+                state_sessions.begin_opencode_model_switch(
+                    sw_tx1,
+                    session=sid,
+                    requested_model=requested_model,
+                    requested_ladder=requested_ladder,
+                    requested_rung=requested_rung,
+                    catalog=catalog,
+                )
+            sw_succeeded = False
+            sw_err_detail = ""
+            try:
+                sw_status, sw_reply = oc_client.oc_switch_model(
+                    sid,
+                    {"providerID": parts["provider"], "id": parts["model"], "variant": opencode_fork_variant},
+                )
+                sw_succeeded = isinstance(sw_status, int) and 200 <= sw_status < 300
+                if not sw_succeeded:
+                    sw_err_detail = f"OpenCode POST /api/session/{sid}/model returned HTTP {sw_status}: {sw_reply!r}"
+            except Exception as sw_exc:  # noqa: BLE001
+                sw_err_detail = f"OpenCode POST /api/session/{sid}/model failed: {type(sw_exc).__name__}: {sw_exc}"
+            finally:
+                with store.write("state") as sw_tx2:
+                    state_sessions.complete_opencode_model_switch(
+                        sw_tx2,
+                        session=sid,
+                        succeeded=sw_succeeded,
+                        requested_model=requested_model if sw_succeeded else None,
+                        requested_ladder=requested_ladder if sw_succeeded else None,
+                        requested_rung=requested_rung if sw_succeeded else None,
+                        effort=opencode_fork_variant if sw_succeeded else None,
+                    )
+            if not sw_succeeded:
+                raise StateRefused("opencode_variant_switch_failed", sw_err_detail)
+
         with store.write(tx2_modules) as tx:
             if seat_addr is not None:
                 holder_ans = room.seat(seat_addr, tx=tx)
@@ -2924,7 +2967,7 @@ def _manager_launch_inputs(
 #   id=oc-seat@launch_manager_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), records Dan-door opener provenance (dan_app with original_text and optional reply_segments_json when supplied, else app_notice for template-only launches), reads Room.seat('role:primary') before any engine launch (Dan's App press names any holder in the CAS and seats by Core I-6 case 6, the hand-over, leaving the outgoing Manager open; a terminal launch refuses primary_already_seated on a live holder and seats by case 4), validates model/effort, starts role='manager' via _start_engine_session, with clean rollback close on refusal, and optionally awaits M1 delivery.,
+#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), records Dan-door opener provenance (dan_app with original_text and optional reply_segments_json when supplied, else app_notice for template-only launches), reads Room.seat('role:primary') before any engine launch (Dan's App press names any holder in the CAS and seats by Core I-6 case 6, the hand-over, leaving the outgoing Manager open; a terminal launch refuses primary_already_seated on a live holder and seats by case 4), validates model/effort, starts role='manager' with row='MANAGER' via _start_engine_session, with clean rollback close on refusal, and optionally awaits M1 delivery.,
 # ]
 def launch_manager_session(
     *,
@@ -3092,7 +3135,7 @@ def launch_manager_session(
         variant=variant,
         title=title,
         agent=agent,
-        row=None,
+        row="MANAGER",
         target=None,
         seat="role:primary",
         excluded_families=None,
@@ -3205,7 +3248,7 @@ def launch_manager_session(
 #   id=oc-seat@launch_manager_sub_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key (requiring Room.session strictly with zero fabricated defaults), attests app:oc-manager-app act 'new_manager' under Dan door 1/2, forwards optional Dan-door opener provenance (original_text, reply_segments_json, author_kind) onto M1, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
+#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key (requiring Room.session strictly with zero fabricated defaults), attests app:oc-manager-app act 'new_manager' under Dan door 1/2, forwards optional Dan-door opener provenance (original_text, reply_segments_json, author_kind) onto M1, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with row='MANAGER.sub', parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
 # ]
 def launch_manager_sub_session(
     *,
@@ -3345,6 +3388,7 @@ def launch_manager_sub_session(
         variant=variant,
         title=title,
         agent=agent,
+        row="MANAGER.sub",
         close_on_done=0,
         no_wait=no_wait,
         attested_app_start=True,
@@ -3381,7 +3425,7 @@ def launch_manager_sub_session(
 #   id=oc-seat@_run_opencode_self_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
+#   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
 # ]
 def _run_opencode_self_fork(
     *,
@@ -3588,6 +3632,7 @@ def _run_opencode_self_fork(
         "requested_model": req_model,
         "requested_ladder": req_ladder,
         "requested_rung": req_rung,
+        "effort": caller_row.get("effort"),
         "seat": None,
         "close_on_done": 0,
     }
@@ -3935,7 +3980,7 @@ def start_manager_fork(
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Conductor self-fork (role=conductor_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool, explicit row (or None when omitted), and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
+#   comment=Conductor self-fork (role=conductor_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, defaults row to 'CONDUCTOR.fork' when omitted, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
 # ]
 def start_conductor_self_fork(
     *,
@@ -3966,7 +4011,7 @@ def start_conductor_self_fork(
         override_context=override_context,
         variant=variant,
         cwd=cwd,
-        row=row,
+        row=row or "CONDUCTOR.fork",
         no_wait=no_wait,
         no_auto_resume=no_auto_resume,
         env=environ,
@@ -4013,7 +4058,7 @@ def _read_manifest_block(handle: str) -> str:
 #   id=oc-seat@cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a seat base (role=base) via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), single backend_for per attempt, and Core sessions.start + M1 manifest prompt.,
+#   comment=Create a seat base (role=base, default row='PREPASS.base' or validated --row) via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), single backend_for per attempt, and Core sessions.start + M1 manifest prompt.,
 # ]
 def cmd_create(
     a: argparse.Namespace,
@@ -4034,8 +4079,9 @@ def cmd_create(
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
+        create_row = getattr(a, "row", None) or "PREPASS.base"
         neon_allowed = _check_neon_allowed(
-            own=background_seat_policy.Classification(launcher="oc_seat.create"),
+            own=background_seat_policy.Classification(row=create_row, launcher="oc_seat.create"),
         )
         manifest = manifest_text if manifest_text is not None else _read_manifest_block(a.manifest_ap)
         body = f"Seat base ({a.role}) for {a.program}\n\n{manifest}"
@@ -4081,6 +4127,7 @@ def cmd_create(
                 variant=eff_effort,
                 title=f"base ({a.role}) · {a.program}",
                 agent=eff_agent,
+                row=create_row,
                 no_auto_resume=True,
                 close_on_done=0,
                 no_wait=True,
@@ -4135,7 +4182,7 @@ def cmd_create(
 #   id=oc-seat@cmd_fork_self,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=CLI entry for Conductor fork --self: delegates to start_conductor_self_fork under LOCKED R9 (--override-context) and R22 (--before <messageID> on OpenCode), forwarding explicit --row (or None when omitted).,
+#   comment=CLI entry for Conductor fork --self: delegates to start_conductor_self_fork under LOCKED R9 (--override-context) and R22 (--before <messageID> on OpenCode), defaulting row to 'CONDUCTOR.fork' when --row is omitted.,
 # ]
 def cmd_fork_self(
     a: argparse.Namespace,
@@ -4186,7 +4233,7 @@ def cmd_fork_self(
 #   id=oc-seat@cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C 18-field receipt (including message_id, ring_id, ring_to) directly.,
+#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; on OpenCode inherits base_row.get('effort') strictly and when explicit --variant differs requires recorded base requested_model pre-effect (model_not_known otherwise) and executes the two-tx oc_switch_model act before M1; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C 18-field receipt (including message_id, ring_id, ring_to) directly.,
 # ]
 def cmd_fork(
     a: argparse.Namespace,
@@ -4235,6 +4282,8 @@ def cmd_fork(
         explicit_model = getattr(a, "model", None)
         eff_catalog = load_provider_catalog() if catalog is None else catalog
 
+        base_effort: str | None = None
+        opencode_fork_variant: str | None = None
         if engine == "opencode":
             if explicit_model is not None:
                 raise oc_backend.SeatError(
@@ -4243,9 +4292,35 @@ def cmd_fork(
                     code="model_not_applicable",
                 )
             eff_model = None
-            eff_effort = getattr(a, "variant", None)
+            eff_effort = None
+            base_effort = base_row.get("effort")
             req_model = base_row.get("requested_model")
             req_ladder = base_row.get("requested_ladder")
+            explicit_variant = getattr(a, "variant", None)
+            if explicit_variant is not None:
+                canonical_effs = model_catalog.canonical_efforts()
+                if not isinstance(explicit_variant, str) or explicit_variant not in canonical_effs:
+                    raise oc_backend.SeatError(
+                        f"❌ invalid_argument: variant must be one of {canonical_effs}, got {explicit_variant!r}",
+                        oc_backend.EXIT_ERROR,
+                        code="invalid_argument",
+                    )
+                if explicit_variant != base_effort:
+                    if not isinstance(req_model, str) or "/" not in req_model:
+                        raise oc_backend.SeatError(
+                            "❌ model_not_known: cannot apply --variant on OpenCode fork when base requested_model is not recorded",
+                            oc_backend.EXIT_ERROR,
+                            code="model_not_known",
+                        )
+                    try:
+                        oc_backend.model_parts(req_model)
+                    except Exception:  # noqa: BLE001
+                        raise oc_backend.SeatError(
+                            "❌ model_not_known: cannot apply --variant on OpenCode fork when base requested_model is not recorded",
+                            oc_backend.EXIT_ERROR,
+                            code="model_not_known",
+                        ) from None
+                    opencode_fork_variant = explicit_variant
         else:
             eff_model, eff_effort = _resolve_fork_model_and_effort(
                 engine,
@@ -4276,6 +4351,8 @@ def cmd_fork(
             requested_model=req_model,
             requested_ladder=req_ladder,
             variant=eff_effort,
+            base_effort=base_effort,
+            opencode_fork_variant=opencode_fork_variant,
             title=getattr(a, "title", None),
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
@@ -4554,6 +4631,7 @@ def cmd_quick(
                 model=None,
                 requested_model=src_row.get("requested_model"),
                 requested_ladder=src_row.get("requested_ladder"),
+                base_effort=src_row.get("effort"),
                 title=getattr(a, "title", None),
                 row=getattr(a, "row", None),
                 target=getattr(a, "target", None),
@@ -5696,13 +5774,32 @@ def cmd_report(a: argparse.Namespace, *, store: Store | None = None, env: Mappin
     return 0
 
 
+# @beacon[
+#   id=oc-seat@cmd_rows,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read-only codebook row listing (oc.sh seat rows [--json]): prints sorted declared codes and foreground/background flags strictly from config/allocator-providers.json background_work.rows via allocator_providers.declared_rows().,
+# ]
+def cmd_rows(a: argparse.Namespace) -> int:
+    """List every declared codebook row from `config/allocator-providers.json` `background_work.rows`."""
+    rows = allocator_providers.declared_rows()
+    ordered = {code: bool(rows[code]) for code in sorted(rows)}
+    if getattr(a, "json", False):
+        print(json.dumps({"ok": True, "rows": ordered}, ensure_ascii=False))
+        return 0
+    for code, is_bg in ordered.items():
+        kind = "background" if is_bg else "foreground"
+        print(f"{code}\t{kind}")
+    return 0
+
+
 # ------------------------------------------------------------------------------------ parser & main
 
 # @beacon[
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), resume (--follow-up, no --socket), state, info, cancel, close, list, socket, forks, resolve, and report.,
+#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), resume (--follow-up, no --socket), state, info, cancel, close, list, socket, forks, resolve, rows, and report.,
 # ]
 def build_parser() -> argparse.ArgumentParser:
     """Construct the Destination 2 seat CLI parser."""
@@ -5719,6 +5816,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--manifest-ap", required=True, help="seat-base node holding ## Manifest block")
     c.add_argument("--variant", choices=VARIANTS, help="thinking level")
     c.add_argument("--cwd", help="explicit working directory (Claude/Neon)")
+    c.add_argument("--row", help="cast/codebook row (defaults to PREPASS.base)")
     c.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     c.set_defaults(fn=cmd_create)
 
@@ -5849,6 +5947,10 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("prefix", help="session id prefix")
     rs.add_argument("--json", action="store_true", help="emit JSON")
     rs.set_defaults(fn=cmd_resolve)
+
+    rw = sub.add_parser("rows", help="list declared codebook rows from config/allocator-providers.json")
+    rw.add_argument("--json", action="store_true", help="emit JSON")
+    rw.set_defaults(fn=cmd_rows)
 
     rep = sub.add_parser("report", help="commit Manager fork report via ForkReports.record")
     rep.add_argument("--receipt", metavar="AP", help="receipt AP-ID")

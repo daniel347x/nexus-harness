@@ -1385,6 +1385,7 @@ def _default_start_daily_seat(
         variant=eff_effort,
         title=f"Daily pass {run_id}",
         agent=eff_agent,
+        row="MGR_TOOL",
         target=DAILY_SEAT["context_target"],
         no_auto_resume=True,
         close_on_done=1,

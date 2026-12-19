@@ -47,6 +47,8 @@ def test_watch_holder_reads_room_seat_and_i3_identity():
     assert holder is not None and holder["holder"] == "cc-watch-1"
     warn = sess.also_open(holder, "408-a")
     assert "cc-watch-1" in warn and "Room" in warn
+    assert "oc.sh standing hand-over watch" not in warn
+    assert "managed watch lifecycle remains unresolved" in warn
 
     msg = asyncio.run(
         sess.watch_tenure("open", "408-a", "uuid-page", room=FakeRoom(watch_holder=None), environ={"CC_CONTEXT_EXECUTION_ID": "cc-sub-1"})

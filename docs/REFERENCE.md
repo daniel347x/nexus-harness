@@ -277,7 +277,8 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 ## The codebook row of a seat (`--row`)
 
 A start can record the codebook row the session fills (`sessions.row` in `engine.sqlite3`). The closed code list is
-`config/allocator-providers.json` `background_work.rows`. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
+`config/allocator-providers.json` `background_work.rows`; run `oc.sh seat rows` (`--json` for JSON) to print every
+declared code and its foreground/background flag. Optional `--row CODE` on `oc_seat quick | dispatch | fork`,
 `quick --fork-self` and `oc_quick` sets it explicitly (e.g. `--row RESEARCH.measure`); an unknown code is refused
 before anything starts. `oc.sh room` (`Room.session`) reads the stored row and role across OpenCode, Claude and
 Antigravity.
@@ -1005,7 +1006,7 @@ role/agent, model/thinking and title. Recent shows active sessions, or the newes
 up to two newest workers when none are active. It fetches no histories. Program headers use the
 same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
 at most one relay marker per busy session from one proxy status batch (a footer line explains it), without
-acquiring history reads; `seat info SID --relay` has the exact relay list.
+acquiring history reads; the exact proxy inventory is at `/_proxy/status?session=SID` on the configured proxy.
 `oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
 the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
 An older conductor's final is the last assistant text of the turn spanning successor creation:

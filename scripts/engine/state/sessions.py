@@ -749,7 +749,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols incl. row in core_row and forwards start_args to bound X1 gate/record hooks across all 3 engines): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 via Rule 7 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
+#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols incl. row in core_row and forwards start_args to bound X1 gate/record hooks across all 3 engines): validates Claude/Neon absolute cwd + required canonical effort and OpenCode optional canonical effort (null when unrecorded/variantless; generation/boot_id/binding_sha256/run_dir/cwd null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 via Rule 7 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
 # ]
 def start(
     tx: Any,
@@ -864,11 +864,20 @@ def start(
                 f"{engine} start requires canonical effort in {efforts}, got {effort!r}",
             )
     else:
-        if any(v is not None for v in (generation, boot_id, binding_sha256, run_dir, cwd, effort)):
+        if any(v is not None for v in (generation, boot_id, binding_sha256, run_dir, cwd)):
             raise StateRefused(
                 "invalid_argument",
-                "OpenCode start requires generation, boot_id, binding_sha256, run_dir, cwd, and effort to be None",
+                "OpenCode start requires generation, boot_id, binding_sha256, run_dir, and cwd to be None",
             )
+        if effort is not None:
+            import model_catalog
+
+            efforts = model_catalog.canonical_efforts()
+            if not isinstance(effort, str) or effort not in efforts:
+                raise StateRefused(
+                    "invalid_argument",
+                    f"opencode start requires effort to be None or canonical effort in {efforts}, got {effort!r}",
+                )
 
     seat_val = core_row.get("seat")
     if seat_val is not None:
@@ -1243,7 +1252,7 @@ def start(
 #   id=engine.state.sessions@begin_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx1: validates OpenCode and unclosed row, checks core X11 admission, and clears requested_* to NULL before HTTP with zero witness or journal.,
+#   comment=OpenCode two-tx model switch Tx1: validates OpenCode and unclosed row, checks core X11 admission, and clears requested_* and effort to NULL before HTTP with zero witness or journal.,
 # ]
 def begin_opencode_model_switch(
     tx: Any,
@@ -1254,7 +1263,7 @@ def begin_opencode_model_switch(
     requested_rung: str | None = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Tx1 of OpenCode model switch: validate X11 and clear `requested_*` to NULL before HTTP.
+    """Tx1 of OpenCode model switch: validate X11 and clear `requested_*` and `effort` to NULL before HTTP.
 
     Accepted limits (Design §3.1 & §6.5; Dan [ap:H72OHQ] simplicity ruling): no switch
     witness, lock file, clock, or crash-repair journal; concurrent own-act switches both
@@ -1282,7 +1291,7 @@ def begin_opencode_model_switch(
 
     cur = tx.execute(
         """UPDATE sessions
-           SET requested_model = NULL, requested_ladder = NULL, requested_rung = NULL
+           SET requested_model = NULL, requested_ladder = NULL, requested_rung = NULL, effort = NULL
            WHERE id = ? AND engine = 'opencode' AND close_requested_at IS NULL""",
         (session,),
     )
@@ -1293,7 +1302,7 @@ def begin_opencode_model_switch(
 #   id=engine.state.sessions@complete_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx2: writes requested_* strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure.,
+#   comment=OpenCode two-tx model switch Tx2: writes requested_* and validated canonical effort (or NULL) strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure.,
 # ]
 def complete_opencode_model_switch(
     tx: Any,
@@ -1303,15 +1312,25 @@ def complete_opencode_model_switch(
     requested_model: str | None = None,
     requested_ladder: str | None = None,
     requested_rung: str | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
-    """Tx2 of OpenCode model switch: record `requested_*` on 2xx, else keep NULL."""
+    """Tx2 of OpenCode model switch: record `requested_*` and validated canonical `effort` on 2xx, else keep NULL."""
     if not succeeded:
         return {"updated": False}
+    if effort is not None:
+        import model_catalog
+
+        efforts = model_catalog.canonical_efforts()
+        if not isinstance(effort, str) or effort not in efforts:
+            raise StateRefused(
+                "invalid_argument",
+                f"opencode model switch requires effort to be None or canonical effort in {efforts}, got {effort!r}",
+            )
     cur = tx.execute(
         """UPDATE sessions
-           SET requested_model = ?, requested_ladder = ?, requested_rung = ?
+           SET requested_model = ?, requested_ladder = ?, requested_rung = ?, effort = ?
            WHERE id = ? AND engine = 'opencode' AND close_requested_at IS NULL""",
-        (requested_model, requested_ladder, requested_rung, session),
+        (requested_model, requested_ladder, requested_rung, effort, session),
     )
     return {"updated": cur.rowcount == 1}
 

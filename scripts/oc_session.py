@@ -414,7 +414,7 @@ async def current_watch_holder(*, room: Any = None) -> dict[str, Any] | None:
 
 
 def also_open(holder: dict[str, Any] | None, sid: str, tag: str = WATCH_TAG) -> str:
-    """Name the current Room role:watch seat holder if another session holds it."""
+    """Name the recorded watch holder without teaching an unsupported hand-over command."""
     if holder is None or tag != WATCH_TAG:
         return ""
     who = str(holder.get("holder") or "").strip()
@@ -423,8 +423,8 @@ def also_open(holder: dict[str, Any] | None, sid: str, tag: str = WATCH_TAG) -> 
     if not label:
         return ""
     return (
-        f"⚠️  role:watch currently held by {label} (Room); opening {sid} requires handing over the watch seat "
-        f"via `oc.sh standing hand-over watch`."
+        f"⚠️  role:watch currently held by {label} (Room); opening sub-session {sid} does not transfer coverage. "
+        "The managed watch lifecycle remains unresolved; the standing client has no watch hand-over act."
     )
 
 

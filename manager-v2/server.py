@@ -291,7 +291,7 @@ def _sessions_route(handler: Any, tail: str, query: dict[str, str]) -> None:
 #   id=opc-v2@dispatch,
 #   slice_labels=opc-v2,opc-app-surface,
 #   kind=ast,
-#   comment=The V2 in-process dispatcher called from transcription-pane/server.py's route table: answers /v2, /v2/<asset> (the V2 page stamped and pinned through published_source.asset_document with the served plan, the one shared tag-filter core for tag-filter.js, the rest from manager-v2/static) and every /api/v2 route through the main handler's own _json/_bounded_json/_send behind the door it already verified, and answers an unknown V2 path 404 not_found rather than silence.,
+#   comment=The V2 in-process dispatcher called from transcription-pane/server.py's route table: answers /v2, /v2/<asset> (the V2 page stamped and pinned through published_source.asset_document with the served plan, the one shared tag-filter core for tag-filter.js, the rest from manager-v2/static) and every /api/v2 route (including on-demand paginated /api/v2/programs/<handle>/sessions) through the main handler's own _json/_bounded_json/_send behind the door it already verified, and answers an unknown V2 path 404 not_found rather than silence.,
 # ]
 def dispatch(handler: Any, path: str, query: Any = "") -> bool:
     """Answer one V2 request through the main handler; True when this namespace owns the path."""
@@ -330,13 +330,34 @@ def dispatch(handler: Any, path: str, query: Any = "") -> bool:
         if path.startswith("/api/v2/programs/"):
             tail = path[len("/api/v2/programs/"):]
             parts = [unquote(part) for part in tail.split("/") if part]
-            if len(parts) != 2 or parts[1] != "card":
-                raise MarkBridgeError(404, "not_found", f"unknown program route: {tail}")
-            handle = _normalize(parts[0])
-            with _request_room(handler) as room:
-                payload = reader.program_card(room, handle)
-            _json(handler, 200, payload)
-            return True
+            if len(parts) == 2 and parts[1] == "card":
+                handle = _normalize(parts[0])
+                if not handle:
+                    raise MarkBridgeError(400, "schema", "program handle required")
+                with _request_room(handler) as room:
+                    payload = reader.program_card(room, handle)
+                _json(handler, 200, payload)
+                return True
+            if len(parts) == 2 and parts[1] == "sessions":
+                handle = _normalize(parts[0])
+                if not handle:
+                    raise MarkBridgeError(400, "schema", "program handle required")
+                scope = fields.get("scope", "closed")
+                limit = _int_field(fields, "limit", 500)
+                if limit is None or not (1 <= limit <= 500):
+                    raise MarkBridgeError(400, "schema", f"limit must be between 1 and 500, got {limit!r}")
+                cursor = fields.get("cursor") or None
+                with _request_room(handler) as room:
+                    payload = reader.program_sessions_payload(
+                        room,
+                        handle,
+                        scope=scope,
+                        limit=limit,
+                        cursor=cursor,
+                    )
+                _json(handler, 200, payload)
+                return True
+            raise MarkBridgeError(404, "not_found", f"unknown program route: {tail}")
         if path == "/api/v2/reports":
             with _request_room(handler) as room:
                 payload = reader.reports_payload(

@@ -84,6 +84,7 @@ import note_context
 import view_writer
 import note_saves
 import note_writer
+import oc_client
 from oc_client import auth_header
 from oc_pins import PinsReadError, SessionPins
 import transport_routes
@@ -982,6 +983,56 @@ def _view_root_metadata(factory):
             raise GlimpseError("root metadata not recorded")
         return node["name"], node.get("note" if kind == "node" else "description") or ""
     return metadata
+
+
+def _project_opencode_models(raw):
+    """Project live OpenCode GET /api/model entries into exact native identity + variants; fail closed on bad shape."""
+    if not isinstance(raw, list):
+        raise ValueError("OpenCode /api/model payload must be a list")
+    out = []
+    seen = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("OpenCode /api/model entry must be an object")
+        if entry.get("enabled") is False:
+            continue
+        raw_prov = entry.get("providerID")
+        raw_id = entry.get("id")
+        if not isinstance(raw_prov, str) or not isinstance(raw_id, str):
+            raise ValueError("OpenCode /api/model entry missing string providerID or id")
+        provider_id = raw_prov.strip()
+        model_id = raw_id.strip()
+        if not provider_id or "/" in provider_id or "#" in provider_id or not model_id or "#" in model_id:
+            raise ValueError(f"OpenCode /api/model entry has invalid providerID/id: {raw_prov!r}/{raw_id!r}")
+        ref = f"{provider_id}/{model_id}"
+        # Confirm exact round-trip through the one shared Model.Ref parser.
+        oc_client.parse_model_ref(ref)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        raw_name = entry.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else model_id
+        raw_variants = entry.get("variants")
+        variants = []
+        if raw_variants is not None:
+            if not isinstance(raw_variants, list):
+                raise ValueError(f"OpenCode /api/model entry {ref!r} has non-list variants")
+            seen_v = set()
+            for v in raw_variants:
+                if not isinstance(v, dict) or not isinstance(v.get("id"), str) or not v["id"].strip():
+                    raise ValueError(f"OpenCode /api/model entry {ref!r} has invalid variant entry")
+                vid = v["id"].strip()
+                if vid not in seen_v:
+                    seen_v.add(vid)
+                    variants.append(vid)
+        out.append({
+            "providerID": provider_id,
+            "id": model_id,
+            "ref": ref,
+            "name": name,
+            "variants": variants,
+        })
+    return out
 
 
 def opencode_json(method, path, body=None):
@@ -2783,27 +2834,81 @@ class Handler(BaseHTTPRequestHandler):
             raise ReaderError(400, "schema", "unknown program act")
         return self._json(200, {"schemaVersion": 1, "result": result})
 
+    # @beacon[
+    #   id=opc-pane@opencode_model_route,
+    #   slice_labels=opc-pane,opc-opencode-sessions,
+    #   kind=ast,
+    #   comment=Desktop OpenCode model/thinking switch (POST /api/opencode/model): validates provider/id[#variant] and optional canonical variant pre-Tx1 via oc_client.parse_model_ref and model_catalog.canonical_efforts(), clears requested_* and effort in Tx1, invokes shared oc_client.oc_switch_model(sid, Model.Ref) outside SQLite write lock (accepting genuine empty 204 No Content cleanly), records canonical requested_model and effort strictly on 2xx in Tx2, and maps non-2xx native rejections to 404/400/503 opencode_switch_failed (503 request_failed on transport failure).,
+    # ]
     def _opencode_model_route(self, query):
         self._admit_write("/api/opencode/model")
         args = self._json_args(query)
         sid, model = args.get("targetRef"), args.get("model")
-        if not isinstance(sid, str) or not isinstance(model, str):
+        if not isinstance(sid, str) or not sid.strip() or not isinstance(model, str) or not model.strip():
             raise ReaderError(400, "schema", "targetRef and model required")
+        sid = sid.strip()
+        try:
+            ref = oc_client.parse_model_ref(model)
+        except ValueError as err:
+            raise ReaderError(400, "invalid_argument", str(err)) from None
+        base_model = f"{ref['providerID']}/{ref['id']}"
+        raw_variant = args.get("variant")
+        if raw_variant is not None and not isinstance(raw_variant, str):
+            raise ReaderError(400, "schema", "variant must be a string when supplied")
+        explicit_variant = raw_variant.strip() if isinstance(raw_variant, str) and raw_variant.strip() else None
+        inline_variant = ref.get("variant")
+        if inline_variant and explicit_variant and inline_variant != explicit_variant:
+            raise ReaderError(400, "invalid_argument", "conflicting variant in model and variant fields")
+        parsed_effort = explicit_variant or inline_variant or None
+        if parsed_effort is not None:
+            canonical = model_catalog.canonical_efforts()
+            if parsed_effort not in canonical:
+                raise ReaderError(
+                    400,
+                    "invalid_argument",
+                    f"variant must be one of {list(canonical)}, got {parsed_effort!r}",
+                )
+        model_ref = {"providerID": ref["providerID"], "id": ref["id"]}
+        if parsed_effort is not None:
+            model_ref["variant"] = parsed_effort
+
         store = Store.open()
         succeeded = False
-        transport = getattr(self.server, "opencode_json", opencode_json)
+        switcher = getattr(self.server, "opencode_switch_model", None) or oc_client.oc_switch_model
         try:
             with store.write("state") as tx:
-                sessions.begin_opencode_model_switch(tx, session=sid, requested_model=model)
+                sessions.begin_opencode_model_switch(tx, session=sid, requested_model=base_model)
             # Dan accepts midway outside switches and internal tool models; no switch journal or extra guard.
             try:
-                reply = transport("POST", "/api/session/" + quote(sid, safe="") + "/model", {"model": model})
-                succeeded = True
+                status, reply = switcher(sid, model_ref)
+                succeeded = isinstance(status, int) and 200 <= status < 300
             finally:
                 with store.write("state") as tx:
-                    sessions.complete_opencode_model_switch(tx, session=sid,
-                        succeeded=succeeded, requested_model=model)
-            return self._json(200, {"schemaVersion": 1, "result": reply})
+                    sessions.complete_opencode_model_switch(
+                        tx,
+                        session=sid,
+                        succeeded=succeeded,
+                        requested_model=base_model if succeeded else None,
+                        effort=parsed_effort if succeeded else None,
+                    )
+            if not succeeded:
+                http_code = 404 if status == 404 else 400 if (isinstance(status, int) and 400 <= status < 500) else 503
+                if isinstance(reply, dict):
+                    tag = reply.get("_tag") or ""
+                    msg = reply.get("message") or reply.get("error") or ""
+                    detail = f"OpenCode HTTP {status}" + (f" ({tag})" if tag else "") + (f": {msg}" if msg else "")
+                else:
+                    detail = f"OpenCode HTTP {status}" + (f": {reply}" if reply else "")
+                raise ReaderError(http_code, "opencode_switch_failed", detail)
+            return self._json(200, {
+                "schemaVersion": 1,
+                "ok": True,
+                "status": "switched",
+                "model": base_model,
+                "effort": parsed_effort,
+                "nativeStatus": status,
+                "result": reply,
+            })
         finally:
             store.close()
 
@@ -3535,7 +3640,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, reader.snapshot(args["callRef"], args["fileEpoch"]))
         raise ReaderError(404, "not_found", "Claude route not found")
 
+    # @beacon[
+    #   id=opc-pane@opencode_route,
+    #   slice_labels=opc-pane,opc-opencode-sessions,opc-app-surface,
+    #   kind=ast,
+    #   comment=Read-only OpenCode API routes behind existing _request_door(): includes stateless Cache-Control no-store GET /api/opencode/models projecting live oc_client.oc_models() (503 opencode_models_unavailable on error, 405 on HEAD/non-GET, 400 on query params) beside programs, glance, events, context, and inspect.,
+    # ]
     def _opencode_route(self, path, query):
+        if path == "/api/opencode/models":
+            if self.command != "GET":
+                raise ReaderError(405, "method", "opencode models is GET only")
+            if query:
+                raise ReaderError(400, "schema", "opencode models takes no query parameters")
+            reader = getattr(self.server, "opencode_models", None) or oc_client.oc_models
+            try:
+                raw = reader()
+                models = _project_opencode_models(raw)
+            except (oc_client.OpenCodeError, urllib.error.URLError, OSError, TimeoutError, ValueError, RuntimeError) as err:
+                raise ReaderError(503, "opencode_models_unavailable", f"OpenCode models unavailable: {err}") from None
+            return self._json(200, {"schemaVersion": 1, "backend": "opencode", "models": models})
         if self.command == "POST":
             args = self._json_args(query)
         else:

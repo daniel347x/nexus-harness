@@ -27,8 +27,9 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   with `oc.sh seat close ‹S›` or `oc.sh room close ‹S›`), and end every turn that handled an input
   with `oc.sh card --‹kind› --covers M-‹n›` (adding `--close` when closing).
   A fresh worker gets a complete socket and starts through top-level
-  `oc.sh seat quick --agent AGENT --socket "[ap:JOB]"`, choosing the actual registered agent and socket;
-  do not replace it with a native subagent or swarm. A job resting on this conversation uses
+  `oc.sh seat quick --agent AGENT --socket "[ap:JOB]" --row CODE`, choosing the actual registered
+  agent and socket (`oc.sh seat rows` lists every declared codebook row); do not replace it with a
+  native subagent or swarm. A job resting on this conversation uses
   `oc.sh seat quick --fork-self [--override-context] [--variant V] --row CODE --title 'short title'`.
   That call discovers your bound identity (`I-3`), keeps your native model and level, prints its
   session id and first-input `M-‹n›`, and auto-arms its canonical `wake='covered:M-‹n›'` Room ring.

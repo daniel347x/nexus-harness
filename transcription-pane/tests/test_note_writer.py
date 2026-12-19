@@ -757,6 +757,8 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
 
         # Child env + birth snapshot proofs (output_tokens -> CLAUDE_CODE_MAX_OUTPUT_TOKENS, empty mcp.json).
         row = eng.read('SELECT * FROM sessions WHERE id = ?', (exec_id,))[0]
+        assert row['row'] == 'MGR_TOOL.note_writer'
+        assert row['app_act'] == 'note_writer'
         run_dir = Path(row['run_dir'])
         assert (run_dir / 'prompt.md').read_text(encoding='utf-8') == 'EXACT_SYSTEM_PROMPT'
         assert json.loads((run_dir / 'mcp.json').read_text(encoding='utf-8')) == {'mcpServers': {}}

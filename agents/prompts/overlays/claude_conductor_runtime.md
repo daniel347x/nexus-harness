@@ -16,13 +16,13 @@
 - **Every worker is started by a script, never an in-harness subagent** (no subagent inside a
   program). Each start prints the session id (`ses_…`/`cc-…`/`agy-…`) and first-input `M-‹n›`:
   - **Keyed return jobs:** `oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F` (immediate return,
-    records rings automatically).
+    records rings automatically; include each job's codebook `"row"` from `oc.sh seat rows`).
   - **Single worker / lead seat:** `bash {{OC_SEAT}} dispatch --agent ‹cast› --socket "[ap:S]"
-    --program "[ap:PROG]" [--lead] --no-wait` (or `create`/`fork --base` on OpenCode; Claude lead
-    seats are fresh). Self-fork: `oc.sh seat fork --self [--return "[ap:R]"] [--override-context]
-    --note '…'`.
+    --program "[ap:PROG]" --row CODE [--lead] --no-wait` (or `create`/`fork --base --row CODE` on
+    OpenCode; Claude lead seats are fresh; `oc.sh seat rows` lists valid codes). Self-fork:
+    `oc.sh seat fork --self [--return "[ap:R]"] [--override-context] --note '…'`.
   - **Quick workers / helpers:** `bash {{OC_SEAT}} quick --agent ‹quick› --socket "[ap:S]"
-    --program "[ap:PROG]" --no-wait`. Choose `quick-sol61-fast-‹level›` (2 times the Standard rate
+    --program "[ap:PROG]" --row CODE --no-wait`. Choose `quick-sol61-fast-‹level›` (2 times the Standard rate
     in API pricing; subscription points unmeasured) or ordinary `quick-sol61-‹level›` explicitly by
     the week's load. Helper agents follow CAST [ap:DDXU5A] and
     live `choose_seat` DeepSeek pools by room left at start (fixed-pool starts,
