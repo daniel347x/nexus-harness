@@ -3644,21 +3644,66 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@opencode_route,
     #   slice_labels=opc-pane,opc-opencode-sessions,opc-app-surface,
     #   kind=ast,
-    #   comment=Read-only OpenCode API routes behind existing _request_door(): includes stateless Cache-Control no-store GET /api/opencode/models projecting live oc_client.oc_models() (503 opencode_models_unavailable on error, 405 on HEAD/non-GET, 400 on query params) beside programs, glance, events, context, and inspect.,
+    #   comment=Read-only OpenCode API routes behind existing _request_door(): includes stateless Cache-Control no-store GET /api/opencode/models?id=<sid> requiring exact id query (400 schema on missing/blank/extra keys incl. directory, 405 on HEAD/non-GET), resolving native oc_client.oc_session(sid) location.directory into oc_client.oc_models(directory=...) with zero default-Location fallback (404 opencode_session_not_found / 400 invalid_argument / 503 opencode_location_unavailable / 404 opencode_location_not_found / 503 opencode_models_unavailable) beside programs, glance, events, context, and inspect.,
     # ]
     def _opencode_route(self, path, query):
         if path == "/api/opencode/models":
             if self.command != "GET":
                 raise ReaderError(405, "method", "opencode models is GET only")
-            if query:
-                raise ReaderError(400, "schema", "opencode models takes no query parameters")
-            reader = getattr(self.server, "opencode_models", None) or oc_client.oc_models
+            if not query:
+                raise ReaderError(400, "schema", "opencode models requires exact id query parameter")
             try:
-                raw = reader()
+                params = parse_qs(query, strict_parsing=True, keep_blank_values=True)
+            except ValueError:
+                raise ReaderError(400, "schema", "opencode models requires exact id query parameter") from None
+            if set(params.keys()) != {"id"} or len(params["id"]) != 1:
+                raise ReaderError(400, "schema", "opencode models requires exact id query parameter")
+            sid = params["id"][0].strip()
+            if not sid:
+                raise ReaderError(400, "schema", "opencode models requires exact id query parameter")
+            session_reader = getattr(self.server, "opencode_session", None) or oc_client.oc_session
+            try:
+                sess = session_reader(sid)
+            except oc_client.OpenCodeError as err:
+                if err.status == 404:
+                    raise ReaderError(404, "opencode_session_not_found", f"OpenCode session not found: {err}") from None
+                if err.status == 400:
+                    raise ReaderError(400, "invalid_argument", f"Invalid OpenCode session id: {err}") from None
+                raise ReaderError(503, "opencode_models_unavailable", f"OpenCode session unavailable: {err}") from None
+            except (urllib.error.URLError, OSError, TimeoutError, ValueError, RuntimeError) as err:
+                raise ReaderError(503, "opencode_models_unavailable", f"OpenCode session unavailable: {err}") from None
+            if not isinstance(sess, dict):
+                raise ReaderError(503, "opencode_models_unavailable", "OpenCode session returned non-object payload")
+            loc = sess.get("location")
+            raw_dir = loc.get("directory") if isinstance(loc, dict) else None
+            directory = raw_dir.strip() if isinstance(raw_dir, str) else ""
+            if not directory or not directory.startswith("/") or "\x00" in directory:
+                raise ReaderError(
+                    503,
+                    "opencode_location_unavailable",
+                    f"OpenCode session {sid} missing valid location.directory",
+                )
+            models_reader = getattr(self.server, "opencode_models", None) or oc_client.oc_models
+            try:
+                raw = models_reader(directory=directory)
                 models = _project_opencode_models(raw)
-            except (oc_client.OpenCodeError, urllib.error.URLError, OSError, TimeoutError, ValueError, RuntimeError) as err:
+            except oc_client.OpenCodeError as err:
+                if err.status == 404:
+                    raise ReaderError(
+                        404,
+                        "opencode_location_not_found",
+                        f"OpenCode session location unavailable ({directory}): {err}",
+                    ) from None
                 raise ReaderError(503, "opencode_models_unavailable", f"OpenCode models unavailable: {err}") from None
-            return self._json(200, {"schemaVersion": 1, "backend": "opencode", "models": models})
+            except (urllib.error.URLError, OSError, TimeoutError, ValueError, RuntimeError) as err:
+                raise ReaderError(503, "opencode_models_unavailable", f"OpenCode models unavailable: {err}") from None
+            return self._json(200, {
+                "schemaVersion": 1,
+                "backend": "opencode",
+                "session": sid,
+                "directory": directory,
+                "models": models,
+            })
         if self.command == "POST":
             args = self._json_args(query)
         else:

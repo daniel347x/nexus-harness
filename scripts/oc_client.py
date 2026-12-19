@@ -203,8 +203,19 @@ def oc_sessions(**filters: Any) -> list[dict]:
     return oc_list("/api/session", filters)
 
 
-def oc_session(sid: str) -> dict:
-    return oc_get(f"/api/session/{sid}")
+# @beacon[
+#   id=oc-client@oc_session,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=Shared native OpenCode GET /api/session/<sid> reader with URL-quoted exact session ID, zero default client timeout, and fail-closed dict validation (raising OpenCodeError 502 read-failure on non-object payloads).,
+# ]
+def oc_session(sid: str, *, timeout: float | None = None) -> dict:
+    """One native session record by exact ID; an optional timeout shares the caller's budget."""
+    quoted = urllib.parse.quote(sid, safe="")
+    raw = oc_get(f"/api/session/{quoted}", timeout=timeout)
+    if not isinstance(raw, dict):
+        raise OpenCodeError(502, "read-failure", "OpenCode /api/session returned non-object payload")
+    return raw
 
 
 def oc_import_session(info: dict, messages: list[dict], directory: str) -> tuple[int, Any]:
