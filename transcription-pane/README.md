@@ -4412,7 +4412,7 @@ symbols. Without it the diagnostic says: “Open a Workflowy tab with the NEXUS 
 on the PC; groups/Docks/symbols need its settings. Raw node/subtree works without it.”
 Raw node/subtree reads have no tab-health or catalog prerequisite. Connection URL and
 bearer-token lookup come from `scripts/oc_view.py`; credentials remain on the server.
-These APIs, `/glimpse.html`, `/glimpse.js`, `/glimpse.css`, all `/nexus-md/` files and View's image routes
+These APIs, `/glimpse.html`, `/glimpse.js`, `/glimpse.css`, the `/src/nexus/<N>/` assets and View's image routes
 (`/files/…`, `POST /api/files/meta`, `POST /api/files/list`; below, under *View: images, the lightbox and side by
 side*) use the same loopback/opt-in Serve origin policy described below, with no cross-origin preflight.
 
@@ -4437,8 +4437,8 @@ restarts only the App; do not restart the daemon, OpenCode, Claude host or exten
 ### View: NEXUS documents on the desktop and the phone
 
 **View** shows a Dock, slice group, node or saved render specification exactly as the Workflowy
-extension's Markdown dock does, by the same code: `static/glimpse.html` loads the extension's own
-`/nexus-md/` files (marked 15, KaTeX and its initializer, `glimpse-md-render.js/.css`) and paints
+extension's Markdown dock does, by the same code: `static/glimpse.html` loads the selected published
+NEXUS assets through `/src/nexus/<N>/` (marked 15, KaTeX and its initializer, `glimpse-md-render.js/.css`) and paints
 `GlimpseMd.toHtml`'s HTML straight into the page (raw note HTML stays live; no sanitizer, no frame
 around the document). `glimpse.js` holds the request, the returned Markdown with the daemon's
 rows and render spec, the view/find state and one pending refresh observer; it reads only the bridge routes above. No key, setup
@@ -4467,7 +4467,8 @@ authorized release checks. See `docs/architecture/opc-view.md` and NEXUS `docs/R
 stay whole while code and links may break anywhere, every cell keeps a 10ch floor (never a letter a line), and a table
 too wide even at its minimum scrolls sideways inside the document box (the page is capped at 1,100 px, maximized too).
 A header's bottom-right corner drags its column wider or narrower (a press freezes the table's current widths; the
-other columns stay put). A NEXUS change here needs only a View reload: `/nexus-md/` serves the checkout live.
+other columns stay put). To activate a renderer change, publish the NEXUS change, perform the App
+restart FIRST, reload desktop and `/m`, and verify the actual resident and page-source ancestry.
 On the desktop it opens in place, never in a new tab: in Claude mode as the **📄 View** pane at the right (the
 header's sixth pane toggle), in OpenCode mode as a sheet over the pane with **Close** (the same header button; both
 below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
@@ -4575,12 +4576,11 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   **Show all**, which adds the rest in batches; Source holds every byte; tables, code and formulas
   scroll inside the document, never the page.
 - Groups, Docks and symbols need a Workflowy tab with the NEXUS extension open on the PC (the
-  catalog and the error say so); a pasted Node or Subtree works without one. A missing renderer file
-  is named at the top with the `pane-glimpse.json` setting and the pane's own diagnostic; there is
-  no fallback renderer.
-- **Activation:** a guarded pane-server restart (`start.sh restart`, which refreshes both companion and NEXUS published snapshots), then a page reload; `pane-glimpse.json` must
-  point at a NEXUS checkout that has `glimpse-md-render.js` (tonight the B1 worktree, a local
-  setting only). After Dan merges NEXUS, point it back at main (or remove it) and restart the pane.
+  catalog and the error say so); a pasted Node or Subtree works without one. A missing published renderer
+  asset is named by its commit-addressed route and server diagnostic; there is no fallback renderer.
+- **Activation:** perform the App restart FIRST (`start.sh restart`, which refreshes both companion and NEXUS
+  published snapshots), reload desktop and `/m`, and verify the published NEXUS assets selected for the page
+  separately from the resident server source. A local checkout setting does not select this route.
   The row list needs a daemon with `include_rows` (Dan merges the NEXUS branch and restarts the
   Workflowy MCP daemon; the extension reload is for the dock itself) and a pane serving this page
   (the guarded pane restart, then a page reload); nothing to configure. Until the daemon is restarted,
@@ -4899,7 +4899,7 @@ A note can show Dan images: standard Markdown image lines with the file's absolu
 (`## Opus` then `![card · dark](/mnt/e/…/card-dark.png)`, one line per file). View finds them in whatever it renders
 (a node, a Dock, a group, an estate, a handle tapped in chat). The lightbox is the extension's
 `workflowy-glimpse-cache/glimpse-lightbox.js/.css` (`GlimpseLightbox`, host-neutral, over the vendored PhotoSwipe
-5.4.4), served at `/nexus-md/` and not in the extension's manifest yet; `glimpse.js` supplies the URLs, sizes and
+5.4.4), served through `/src/nexus/<N>/` from the selected published NEXUS snapshot and not in the extension's manifest yet; `glimpse.js` supplies the URLs, sizes and
 listings.
 
 - **Map before mount:** in Rendered, an image whose source is a local path (`/mnt/e/…`, `E:/…` with forward slashes,

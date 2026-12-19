@@ -70,3 +70,48 @@ def test_boom_api_note_counts_the_request_without_claiming_a_restart_wait():
         "not all background Boom work",
     ):
         assert current in text
+
+
+def test_view_and_lightbox_narrative_name_selected_commit_routes():
+    raw = README.read_text(encoding="utf-8")
+    view = raw.split("### View: NEXUS documents", 1)[1].split(
+        "**Refresh activity while View waits:**", 1
+    )[0]
+    lightbox = raw.split("### View: images, the lightbox", 1)[1].split(
+        "- **Map before mount:**", 1
+    )[0]
+    for text in (view, lightbox):
+        assert "/nexus-md/" not in text
+        assert "/src/nexus/<N>/" in text
+        assert "selected published" in text
+
+
+def test_table_renderer_activation_does_not_teach_a_live_checkout_reload():
+    text = README.read_text(encoding="utf-8").split(
+        "**Tables** follow the shared renderer", 1
+    )[1].split("On the desktop it opens in place", 1)[0]
+    assert "needs only a View reload" not in text
+    assert "serves the checkout live" not in text
+    for current in (
+        "publish the NEXUS change",
+        "restart FIRST",
+        "desktop and `/m`",
+        "actual resident and page-source ancestry",
+    ):
+        assert current in text
+
+
+def test_view_maintainer_activation_uses_published_assets_not_a_local_setting():
+    text = README.read_text(encoding="utf-8").split(
+        "- Groups, Docks and symbols need a Workflowy tab", 1
+    )[1].split("### 💥 Boom in View", 1)[0]
+    for retired in ("pane-glimpse.json", "B1 worktree", "point it back at main"):
+        assert retired not in text
+    for current in (
+        "commit-addressed route",
+        "restart FIRST",
+        "published NEXUS assets",
+        "desktop and `/m`",
+        "daemon with `include_rows`",
+    ):
+        assert current in text
