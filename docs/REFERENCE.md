@@ -1320,7 +1320,7 @@ The primary, inbox, desk and allocator are the four standing roles declared in `
 
 **The engine loop and infrastructure jobs (`scripts/oc_engine.py`, Unit 4):**
 
-- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** single-job Mail delivery loop (`Mail.step`), spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
+- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** single-job Mail delivery loop (`Mail.step`), settling dead claims, returning superseded/session-closed waiting rows (via `resolve_sender_notice_target`), emitting snapshot-prechecked and transactionally revalidated `program-blocked:` notices on open `holder_closed`/`no_holder` programs when the holder closed at or after acceptance or the sender is closed/non-session (leaving original program mail waiting and excluding standing seats), and spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
 - **`oc.sh engine alert` (`OnFailure=oc-engine-alert.service`, `job:oc-engine-alert`):** reads `MONITOR_*` environment variables only (zero `systemctl show`), sends one keyed Mail notice to `role:primary`, and launches that notice's pass unit explicitly.
 - **Declared infrastructure timers (verified against `config/field_ownership.toml` `[[units]]`):**
   - `oc.sh engine infra-watch [--json]` (`oc-infra-watch.{service,timer}`, `halt_class = "run"`): declared-unit watch over owner managers.
