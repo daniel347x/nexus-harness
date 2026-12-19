@@ -100,6 +100,52 @@ def test_quick_worker_engine_help_uses_recorded_engine_and_shared_router():
         assert current in field
 
 
+def test_allocator_neon_operator_help_uses_manual_native_sign_in_and_identity_enrollment():
+    strings = _load_help_strings(entry_id="al-how")
+    paragraph = next(text for text in strings if text.startswith("**Neon") and "subscriptions enroll" in text)
+    assert "--mode record" not in paragraph
+    assert "--identity ID" in paragraph
+    assert "agy acp --login" in paragraph
+    assert "--mode manual" in paragraph
+    assert "no declaration write" in paragraph
+    assert "not proof of native sign-in" in paragraph
+
+
+def test_allocator_neon_operator_help_keeps_missing_import_and_attribution_explicit():
+    strings = _load_help_strings(entry_id="al-how")
+    paragraph = next(text for text in strings if text.startswith("**Neon") and "subscriptions enroll" in text)
+    assert "--import-reading" not in paragraph
+    assert "oc.sh usage_neon --json" in paragraph
+    assert "live host quota_read" in paragraph
+    assert "Manual quota import" in paragraph
+    assert "operator-declared attribution" in paragraph
+    assert "unresolved requirements" in paragraph
+
+
+def test_allocator_neon_meter_help_does_not_claim_hourly_cache_or_app_parity():
+    paragraphs = [text for text in _load_help_strings(entry_id="al-how") if text.startswith("**Neon")]
+    paragraph = paragraphs[0]
+    for obsolete in ("one saved observation per account", "agy usage --json", "show the same account evidence"):
+        assert obsolete not in paragraph
+    for current in (
+        "live host quota_read", "signed-out accounts", "not known",
+        "hourly allowance", "historical/manual", "App interoperability",
+        "unresolved requirements",
+    ):
+        assert current in paragraph
+
+
+def test_allocator_wake_overview_separates_current_holder_from_dated_sessions():
+    strings = _load_help_strings(entry_id="al-how")
+    paragraph = next(text for text in strings if "Allocator-001" in text)
+    assert "is one Claude Code session on Opus" not in paragraph
+    for current in (
+        "role:allocator", "Room", "current holder", "config/standing_roles.toml",
+        "allocator_agent", "Historical 18 November",
+    ):
+        assert current in paragraph
+
+
 @pytest.mark.parametrize(
     ("entry", "verb", "required"),
     [
