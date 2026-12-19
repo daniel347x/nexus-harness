@@ -91,7 +91,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Rebuilt v7 usage ledger build: verifies PRAGMA user_version == 7, discovers sessions via Room.sessions_born, ingests unsettled OpenCode/Claude/Neon sessions through native decoders, folds dated tap, R11 login, F4/R11 refusals, phases, lines, direct catalog prices (named error preserving unpriced calls on failure), quota sample, bounds, owner-fact settlement, and writes the N-5 meter_builds row (canonical gap set + predecessor-compared changed bit + finished_at) atomically at the build commit, then post-commit retires closed-day tap files and runs run_daily + incremental_vacuum.,
+#   comment=Rebuilt v7 usage ledger build: verifies PRAGMA user_version == 7, discovers sessions via Room.sessions_born, ingests unsettled OpenCode/Claude/Neon sessions through native decoders, folds dated tap, R11 login, F4/R11 refusals, phases, lines, direct catalog prices (named error preserving unpriced calls on failure), quota sample, bounds, owner-fact settlement (with the Neon final-read callback checking this target's actual errors/unavailable receipt and raising before existing settlement handling), and writes the builds + N-5 meter_builds rows (canonical gap set + predecessor-compared changed bit + finished_at) at the build commit, then post-commit retires closed-day tap files and runs run_daily + incremental_vacuum.,
 # ]
 def build(
     db,
@@ -106,7 +106,7 @@ def build(
     sampler=None,
     registry_path=None,
 ):
-    """Run one complete v7 usage build over Room + engine decoders and commit marks atomically."""
+    """Run one v7 usage build over Room + engine decoders, checking target Neon final-read errors before settlement."""
     from usage_db_claude import ingest_claude
     from usage_db_horizon import run_daily
     from usage_db_lines import label_lines
@@ -174,7 +174,14 @@ def build(
             if engine == "claude":
                 ingest_claude(db, active_room)
             elif engine == "antigravity":
-                ingest_neon(db, active_room)
+                neon_receipt = ingest_neon(db, active_room)
+                if isinstance(neon_receipt, dict):
+                    for err in neon_receipt.get("errors") or ():
+                        if isinstance(err, dict) and err.get("session_id") == _sid:
+                            detail = err.get("error") or str(err)
+                            raise RuntimeError(f"neon final read failed for {_sid}: {detail}")
+                    if _sid in (neon_receipt.get("unavailable") or ()):
+                        raise RuntimeError(f"neon final read unavailable for {_sid}")
 
         receipt["settlement"] = settle_sessions(db, active_room, until, final_read=_final_read)
     finally:

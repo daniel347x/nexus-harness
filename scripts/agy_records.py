@@ -2,14 +2,18 @@
 
 Opens only the caller-supplied regular transcript path, reads any live retained
 tool body solely through Unit 3's one read ``agy_result_codec.retained_body(run_dir,
-tool_call_id)`` keyed by the row's typed tool call id, validates strictly
-increasing step_index order, computes deterministic UUIDv5 row identities,
-reconstructs pre-cutover chunked tool results with chunk range/digest checks,
-and never scans directories, reads ambient environment overrides, inspects
-Unit 3's retained layout or delivery queue record, or queries state databases.
+tool_call_id)`` keyed by the row's typed tool call id, validates native step order
+with exact duplicate-free local GENERIC/MODEL interval closure (preserving sparse
+strictly-increasing non-tool steps and holding incomplete trailing tool batches),
+computes deterministic UUIDv5 row identities, reconstructs pre-cutover chunked tool
+results with chunk range/digest checks, provides single-owner physical-fence
+incremental delta reads over one owned file descriptor, and never scans directories,
+reads ambient environment overrides, inspects Unit 3's retained layout or delivery
+queue record, or queries state databases.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -294,59 +298,534 @@ def _is_consistent_partial_chunks(chunks: list[dict[str, Any]]) -> bool:
     return True
 
 
-def read_transcript(path: str | Path | None) -> list[tuple[int, int, str, dict[str, Any]]]:
-    """Read exact regular transcript_full.jsonl in file order as (offset, end, line_sha256, row) tuples."""
+@dataclass(frozen=True)
+class _OrderedTranscript:
+    entries: list[tuple[int, int, str, dict[str, Any]]]
+    frontier: int | None
+    committed_end: int
+    incomplete_tail: bool
+    unit_boundaries: tuple[tuple[int, int, int], ...]
+
+
+@dataclass(frozen=True)
+class TranscriptDelta:
+    entries: list[tuple[int, int, str, dict[str, Any]]]
+    dev: int
+    ino: int
+    byte_offset: int
+    last_step_index: int | None
+    incomplete_tail: bool
+    warning: dict[str, Any] | None
+
+
+def _is_generic_model(row: dict[str, Any]) -> bool:
+    return row.get("type") == "GENERIC" and row.get("source") == "MODEL"
+
+
+def _decode_jsonl_line(raw_line: bytes, *, path: Path, lineno: int | None) -> dict[str, Any]:
+    loc = f"{path}:{lineno}" if lineno is not None else str(path)
+    try:
+        decoded = raw_line.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AgyReadError(
+            f"read_failed: {loc}: invalid UTF-8 ({exc})",
+            path=str(path),
+            line=lineno,
+        ) from exc
+    try:
+        row = json.loads(decoded)
+    except json.JSONDecodeError as exc:
+        raise AgyReadError(
+            f"read_failed: {loc}: malformed JSON ({exc.msg})",
+            path=str(path),
+            line=lineno,
+        ) from exc
+    if not isinstance(row, dict):
+        raise AgyReadError(
+            f"read_failed: {loc}: JSONL record must be an object, got {type(row).__name__}",
+            path=str(path),
+            line=lineno,
+        )
+    return row
+
+
+def _open_regular_transcript(path: str | Path | None) -> tuple[Path, Any, os.stat_result]:
     if path is None or (isinstance(path, str) and not path.strip()):
         raise CopyUnavailableError("copy_unavailable: transcript_path is missing")
     file_path = Path(path)
     try:
-        st = os.stat(file_path)
+        st0 = os.stat(file_path)
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise CopyUnavailableError(f"copy_unavailable: {file_path}", path=str(file_path)) from exc
     except OSError as exc:
         raise AgyReadError(f"read_failed: {file_path}: {exc}", path=str(file_path)) from exc
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st0.st_mode):
         raise CopyUnavailableError(
             f"copy_unavailable: not a regular file: {file_path}",
             path=str(file_path),
         )
+    try:
+        fh = file_path.open("rb")
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+        raise CopyUnavailableError(f"copy_unavailable: {file_path}", path=str(file_path)) from exc
+    except OSError as exc:
+        raise AgyReadError(f"read_failed: {file_path}: {exc}", path=str(file_path)) from exc
+    try:
+        st = os.fstat(fh.fileno())
+    except OSError as exc:
+        fh.close()
+        raise AgyReadError(f"read_failed: {file_path}: {exc}", path=str(file_path)) from exc
+    if not stat.S_ISREG(st.st_mode):
+        fh.close()
+        raise CopyUnavailableError(
+            f"copy_unavailable: not a regular file: {file_path}",
+            path=str(file_path),
+        )
+    return file_path, fh, st
+
+
+def _read_raw_entries(
+    path: str | Path | None,
+    *,
+    start_offset: int = 0,
+    stop_on_incomplete_line: bool = False,
+    _stream: Any = None,
+    _verified_eof_offset: int | None = None,
+) -> tuple[os.stat_result, list[tuple[int, int, str, dict[str, Any]]]]:
+    """Read raw physical (offset, end, line_sha256, row) tuples from an exact regular path or open stream."""
+    owned_fh = None
+    if _stream is None:
+        file_path, owned_fh, st = _open_regular_transcript(path)
+        fh = owned_fh
+    else:
+        file_path = Path(path) if path is not None else Path("")
+        fh = _stream
+        try:
+            st = os.fstat(fh.fileno())
+        except OSError as exc:
+            raise AgyReadError(f"read_failed: {file_path}: {exc}", path=str(file_path)) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise CopyUnavailableError(
+                f"copy_unavailable: not a regular file: {file_path}",
+                path=str(file_path),
+            )
 
     entries: list[tuple[int, int, str, dict[str, Any]]] = []
-    offset = 0
+    offset = start_offset
+    lineno = 0
     try:
-        with file_path.open("rb") as fh:
-            for lineno, raw_line in enumerate(fh, start=1):
-                end = offset + len(raw_line)
-                if raw_line.strip():
-                    try:
-                        decoded = raw_line.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise AgyReadError(
-                            f"read_failed: {file_path}:{lineno}: invalid UTF-8 ({exc})",
-                            path=str(file_path),
-                            line=lineno,
-                        ) from exc
-                    try:
-                        row = json.loads(decoded)
-                    except json.JSONDecodeError as exc:
-                        raise AgyReadError(
-                            f"read_failed: {file_path}:{lineno}: malformed JSON ({exc.msg})",
-                            path=str(file_path),
-                            line=lineno,
-                        ) from exc
-                    if not isinstance(row, dict):
-                        raise AgyReadError(
-                            f"read_failed: {file_path}:{lineno}: JSONL record must be an object, got {type(row).__name__}",
-                            path=str(file_path),
-                            line=lineno,
-                        )
-                    entries.append((offset, end, sha(raw_line), row))
-                offset = end
+        fh.seek(start_offset)
+        while True:
+            raw_line = fh.readline()
+            if not raw_line:
+                break
+            end = offset + len(raw_line)
+            if (
+                stop_on_incomplete_line
+                and not raw_line.endswith(b"\n")
+                and (_verified_eof_offset is None or end != _verified_eof_offset)
+            ):
+                break
+            lineno += 1
+            if raw_line.strip():
+                row = _decode_jsonl_line(raw_line, path=file_path, lineno=lineno)
+                entries.append((offset, end, sha(raw_line), row))
+            offset = end
     except AgyRecordError:
         raise
     except OSError as exc:
         raise AgyReadError(f"read_failed: {file_path}: {exc}", path=str(file_path)) from exc
+    finally:
+        if owned_fh is not None:
+            owned_fh.close()
+    return st, entries
+
+
+def read_transcript(path: str | Path | None) -> list[tuple[int, int, str, dict[str, Any]]]:
+    """Read exact regular transcript_full.jsonl in file order as (offset, end, line_sha256, row) tuples."""
+    _, entries = _read_raw_entries(path, start_offset=0, stop_on_incomplete_line=False)
     return entries
+
+
+def _order_entries(
+    entries: list[tuple[int, int, str, dict[str, Any]]],
+    *,
+    path: Path | str,
+    start_frontier: int | None = None,
+    start_offset: int = 0,
+    allow_incomplete_tail: bool = True,
+) -> _OrderedTranscript:
+    """Validate native step order, close exact local GENERIC/MODEL permutations, and optionally hold incomplete EOF."""
+    committed: list[tuple[int, int, str, dict[str, Any]]] = []
+    boundaries: list[tuple[int, int, int]] = []
+    frontier: int | None = start_frontier
+    committed_end = start_offset
+    idx = 0
+    total = len(entries)
+
+    while idx < total:
+        entry = entries[idx]
+        _, end, _, raw = entry
+        step = raw.get("step_index")
+        if type(step) is not int or step < 0:
+            raise AgyReadError(
+                f"step_order_invalid: {path}: record {idx + 1} has invalid step_index {step!r}",
+                code="step_order_invalid",
+                path=str(path),
+                line=idx + 1,
+            )
+        if frontier is not None and step <= frontier:
+            raise AgyReadError(
+                f"step_order_invalid: {path}: step_index {step} is not strictly greater than {frontier}",
+                code="step_order_invalid",
+                path=str(path),
+                line=idx + 1,
+            )
+
+        if frontier is None or step == frontier + 1 or not _is_generic_model(raw):
+            committed.append(entry)
+            frontier = step
+            committed_end = end
+            boundaries.append((frontier, committed_end, len(committed)))
+            idx += 1
+            continue
+
+        # Contiguous physical GENERIC/MODEL run strictly above frontier: close at first max_step == frontier + len(batch).
+        batch: list[tuple[int, int, str, dict[str, Any]]] = []
+        seen: set[int] = set()
+        max_step = frontier
+        closed = False
+        while idx < total:
+            b_entry = entries[idx]
+            _, b_end, _, b_raw = b_entry
+            if not _is_generic_model(b_raw):
+                raise AgyReadError(
+                    f"step_order_invalid: {path}: incomplete GENERIC/MODEL batch after step {frontier} "
+                    f"interrupted by {b_raw.get('type')}/{b_raw.get('source')} at step {b_raw.get('step_index')!r}",
+                    code="step_order_invalid",
+                    path=str(path),
+                    line=idx + 1,
+                )
+            b_step = b_raw.get("step_index")
+            if type(b_step) is not int or b_step < 0:
+                raise AgyReadError(
+                    f"step_order_invalid: {path}: record {idx + 1} has invalid step_index {b_step!r}",
+                    code="step_order_invalid",
+                    path=str(path),
+                    line=idx + 1,
+                )
+            if b_step <= frontier:
+                raise AgyReadError(
+                    f"step_order_invalid: {path}: step_index {b_step} is not strictly greater than {frontier}",
+                    code="step_order_invalid",
+                    path=str(path),
+                    line=idx + 1,
+                )
+            if b_step in seen:
+                raise AgyReadError(
+                    f"step_order_invalid: {path}: duplicate step_index {b_step} inside GENERIC/MODEL batch",
+                    code="step_order_invalid",
+                    path=str(path),
+                    line=idx + 1,
+                )
+            seen.add(b_step)
+            batch.append(b_entry)
+            if b_step > max_step:
+                max_step = b_step
+            idx += 1
+            if max_step == frontier + len(batch):
+                batch.sort(key=lambda item: item[3]["step_index"])
+                committed.extend(batch)
+                frontier = max_step
+                committed_end = b_end
+                boundaries.append((frontier, committed_end, len(committed)))
+                closed = True
+                break
+
+        if not closed:
+            if allow_incomplete_tail:
+                return _OrderedTranscript(
+                    entries=committed,
+                    frontier=frontier,
+                    committed_end=committed_end,
+                    incomplete_tail=True,
+                    unit_boundaries=tuple(boundaries),
+                )
+            raise AgyReadError(
+                f"step_order_invalid: {path}: incomplete GENERIC/MODEL batch at EOF after step {frontier} "
+                f"(seen {sorted(seen)})",
+                code="step_order_invalid",
+                path=str(path),
+                line=total,
+            )
+
+    return _OrderedTranscript(
+        entries=committed,
+        frontier=frontier,
+        committed_end=committed_end,
+        incomplete_tail=False,
+        unit_boundaries=tuple(boundaries),
+    )
+
+
+def _iter_lines_backward(stream: Any, byte_offset: int):
+    """Yield exact (line_start, line_end, raw_line) tuples backward over [0, byte_offset), splitting strictly on LF."""
+    pos = byte_offset
+    chunk_size = 65536
+    carry = b""
+    while pos > 0:
+        read_len = min(pos, chunk_size)
+        pos -= read_len
+        stream.seek(pos)
+        chunk = stream.read(read_len)
+        if len(chunk) != read_len:
+            raise OSError("short read while scanning backward")
+        buf = chunk + carry
+        if pos > 0:
+            first_nl = buf.find(b"\n")
+            if first_nl == -1:
+                carry = buf
+                chunk_size = min(chunk_size * 2, 1024 * 1024)
+                continue
+            carry = buf[: first_nl + 1]
+            complete = buf[first_nl + 1 :]
+            complete_base = pos + first_nl + 1
+            if not complete:
+                chunk_size = min(chunk_size * 2, 1024 * 1024)
+                continue
+        else:
+            carry = b""
+            complete = buf
+            complete_base = 0
+
+        cur_end = len(complete)
+        while cur_end > 0:
+            prev_nl = complete.rfind(b"\n", 0, cur_end - 1)
+            cur_start = prev_nl + 1
+            yield (complete_base + cur_start, complete_base + cur_end, complete[cur_start:cur_end])
+            cur_end = cur_start
+        chunk_size = min(chunk_size * 2, 1024 * 1024)
+
+
+def _resume_anchor_before_offset(
+    stream: Any,
+    *,
+    path: Path,
+    byte_offset: int,
+    last_step_index: int | None,
+) -> tuple[int, int | None] | None:
+    """Reconstruct the native non-tool anchor preceding byte_offset; never treat a generic step match as closure."""
+    if type(byte_offset) is not int or byte_offset < 0:
+        return None
+    if last_step_index is not None and (type(last_step_index) is not int or last_step_index < 0):
+        return None
+    if byte_offset == 0:
+        return (0, None) if last_step_index is None else None
+    try:
+        stream.seek(0, os.SEEK_END)
+        file_size = stream.tell()
+        if byte_offset > file_size:
+            return None
+        stream.seek(byte_offset - 1)
+        prev_byte = stream.read(1)
+        if prev_byte != b"\n":
+            if byte_offset < file_size:
+                next_bytes = stream.read(2)
+                if not (next_bytes.startswith(b"\n") or next_bytes == b"\r\n"):
+                    return None
+
+        found_any_nonblank = False
+        last_physical_generic_step: int | None = None
+        max_generic_step: int | None = None
+
+        for _line_start, line_end, raw_line in _iter_lines_backward(stream, byte_offset):
+            if not raw_line.strip():
+                continue
+            row = _decode_jsonl_line(raw_line, path=path, lineno=None)
+            step = row.get("step_index")
+            if type(step) is not int or step < 0:
+                return None
+
+            if not found_any_nonblank:
+                found_any_nonblank = True
+                if last_step_index is None:
+                    return None
+                if not _is_generic_model(row):
+                    return (byte_offset, step) if step == last_step_index else None
+                last_physical_generic_step = step
+                max_generic_step = step
+                continue
+
+            if _is_generic_model(row):
+                if max_generic_step is None or step > max_generic_step:
+                    max_generic_step = step
+                continue
+
+            # Reached the actual preceding non-GENERIC/MODEL record.
+            if last_step_index != last_physical_generic_step and last_step_index != max_generic_step:
+                return None
+            return (line_end, step)
+
+        if not found_any_nonblank:
+            return (byte_offset, None) if last_step_index is None else None
+        if last_step_index != last_physical_generic_step and last_step_index != max_generic_step:
+            return None
+        return (0, None)
+    except (AgyRecordError, OSError):
+        return None
+
+
+# @beacon[
+#   id=agy_records@read_transcript_delta,
+#   slice_labels=opc-usage-store,opc-engine-stores,
+#   kind=ast,
+#   comment=Sole native Neon incremental delta owner over one opened descriptor: reconstructs trailing GENERIC/MODEL context back to the preceding non-tool anchor via _resume_anchor_before_offset, orders through _order_entries, emits only records at physical off >= saved_byte_offset (entering legal Before physical fences and new completed-unit marks without re-emitting consumed planner rows or rewinding held old marks), and validates replaced files with containing-unit anchoring or visible unmatched EOF warning; zero schema change.,
+# ]
+def read_transcript_delta(
+    path: str | Path | None,
+    *,
+    dev: int | None = None,
+    ino: int | None = None,
+    byte_offset: int = 0,
+    last_step_index: int | None = None,
+) -> TranscriptDelta:
+    """Read an incremental, validated Neon transcript delta from an exact regular path over one descriptor."""
+    file_path, fh, st = _open_regular_transcript(path)
+    try:
+        cur_dev, cur_ino, cur_size = st.st_dev, st.st_ino, st.st_size
+        saved_off = 0 if byte_offset is None else byte_offset
+
+        # Branch 1: initial mark.
+        if dev is None and ino is None and last_step_index is None and saved_off == 0:
+            _, raw_entries = _read_raw_entries(
+                file_path, start_offset=0, stop_on_incomplete_line=True, _stream=fh
+            )
+            ordered = _order_entries(
+                raw_entries, path=file_path, start_frontier=None, start_offset=0, allow_incomplete_tail=True
+            )
+            return TranscriptDelta(
+                entries=ordered.entries,
+                dev=cur_dev,
+                ino=cur_ino,
+                byte_offset=ordered.committed_end,
+                last_step_index=ordered.frontier,
+                incomplete_tail=ordered.incomplete_tail,
+                warning=None,
+            )
+
+        # Branch 2: same file with a verified physical application fence.
+        anchor = None
+        if dev == cur_dev and ino == cur_ino and type(saved_off) is int and 0 <= saved_off <= cur_size:
+            anchor = _resume_anchor_before_offset(
+                fh, path=file_path, byte_offset=saved_off, last_step_index=last_step_index
+            )
+        if anchor is not None:
+            anchor_end, anchor_frontier = anchor
+            if anchor_end == saved_off and cur_size == saved_off:
+                return TranscriptDelta(
+                    entries=[],
+                    dev=cur_dev,
+                    ino=cur_ino,
+                    byte_offset=saved_off,
+                    last_step_index=anchor_frontier,
+                    incomplete_tail=False,
+                    warning=None,
+                )
+            verified_eof = saved_off if cur_size == saved_off else None
+            _, raw_entries = _read_raw_entries(
+                file_path,
+                start_offset=anchor_end,
+                stop_on_incomplete_line=True,
+                _stream=fh,
+                _verified_eof_offset=verified_eof,
+            )
+            ordered = _order_entries(
+                raw_entries,
+                path=file_path,
+                start_frontier=anchor_frontier,
+                start_offset=anchor_end,
+                allow_incomplete_tail=True,
+            )
+            if ordered.committed_end >= saved_off:
+                new_entries = [entry for entry in ordered.entries if entry[0] >= saved_off]
+                return TranscriptDelta(
+                    entries=new_entries,
+                    dev=cur_dev,
+                    ino=cur_ino,
+                    byte_offset=ordered.committed_end,
+                    last_step_index=ordered.frontier,
+                    incomplete_tail=ordered.incomplete_tail,
+                    warning=None,
+                )
+            return TranscriptDelta(
+                entries=[],
+                dev=cur_dev,
+                ino=cur_ino,
+                byte_offset=saved_off,
+                last_step_index=last_step_index,
+                incomplete_tail=ordered.incomplete_tail,
+                warning=None,
+            )
+
+        # Branch 3: actual replacement or unverifiable physical fence — validate full replacement first.
+        _, raw_entries = _read_raw_entries(
+            file_path, start_offset=0, stop_on_incomplete_line=True, _stream=fh
+        )
+        ordered = _order_entries(
+            raw_entries, path=file_path, start_frontier=None, start_offset=0, allow_incomplete_tail=True
+        )
+        if type(last_step_index) is int and last_step_index >= 0:
+            anchor_pos = None
+            for idx, entry in enumerate(ordered.entries):
+                if entry[3]["step_index"] == last_step_index:
+                    anchor_pos = idx
+                    break
+            if anchor_pos is not None:
+                slice_start = len(ordered.entries)
+                for _unit_frontier, _unit_end, committed_len_after in ordered.unit_boundaries:
+                    if committed_len_after > anchor_pos:
+                        slice_start = committed_len_after
+                        break
+                return TranscriptDelta(
+                    entries=ordered.entries[slice_start:],
+                    dev=cur_dev,
+                    ino=cur_ino,
+                    byte_offset=ordered.committed_end,
+                    last_step_index=ordered.frontier,
+                    incomplete_tail=ordered.incomplete_tail,
+                    warning=None,
+                )
+            if ordered.incomplete_tail:
+                for entry in raw_entries:
+                    if entry[0] >= ordered.committed_end and entry[3]["step_index"] == last_step_index:
+                        return TranscriptDelta(
+                            entries=[],
+                            dev=cur_dev,
+                            ino=cur_ino,
+                            byte_offset=ordered.committed_end,
+                            last_step_index=ordered.frontier,
+                            incomplete_tail=True,
+                            warning=None,
+                        )
+
+        warning = {
+            "code": "file_replaced_reanchored_at_eof",
+            "path": str(file_path),
+            "previous_last_step_index": last_step_index,
+            "reanchored_step_index": ordered.frontier,
+            "byte_offset": ordered.committed_end,
+        }
+        return TranscriptDelta(
+            entries=[],
+            dev=cur_dev,
+            ino=cur_ino,
+            byte_offset=ordered.committed_end,
+            last_step_index=ordered.frontier,
+            incomplete_tail=ordered.incomplete_tail,
+            warning=warning,
+        )
+    finally:
+        fh.close()
 
 
 def _read_retained_original(retained: Path | str | None, tool_call_id: str | None) -> tuple[str, int] | None:
@@ -575,9 +1054,9 @@ def _event_row(
 
 # @beacon[
 #   id=agy_records@read_conversation,
-#   slice_labels=opc-v2-reader,opc-usage-store,
+#   slice_labels=opc-v2-reader,opc-usage-store,opc-history,opc-engine-stores,
 #   kind=ast,
-#   comment=The one Neon decoder: transcript_full.jsonl at its recorded path only and live retained bodies solely through Unit 3 agy_result_codec.retained_body keyed by typed tool_call_id; no scan, no environment override, no engine-state call.,
+#   comment=Sole Neon conversation decoder: reads exact transcript_full.jsonl and live retained bodies solely through Unit 3 agy_result_codec.retained_body, validates exact local GENERIC/MODEL interval closure while preserving sparse strictly-increasing non-tool steps, holds incomplete EOF parallel batches when allow_incomplete_tail=True, preserves deterministic UUIDv5 identities and physical tuple metadata, and returns required committed_end and incomplete_tail fields; no scan, env override, or engine-state call.,
 # ]
 def read_conversation(
     transcript_path: str | Path | None,
@@ -587,34 +1066,26 @@ def read_conversation(
     retained: Path | str | None,
     after_step: int | None = None,
     include_tool_bodies: bool = True,
+    allow_incomplete_tail: bool = True,
 ) -> dict[str, Any]:
-    """Decode one Neon transcript_full.jsonl with strict step order, UUIDv5 subjects, and verified tool bodies."""
+    """Decode one Neon transcript_full.jsonl with local GENERIC/MODEL closure, UUIDv5 subjects, and verified tool bodies."""
     host_uuid, canonical_host_sid, native_uuid = _normalize_identities(host_session_id, engine_session_id)
-    entries = read_transcript(transcript_path)
+    _, raw_entries = _read_raw_entries(transcript_path, start_offset=0, stop_on_incomplete_line=False)
+    ordered = _order_entries(
+        raw_entries,
+        path=Path(transcript_path),
+        start_frontier=None,
+        start_offset=0,
+        allow_incomplete_tail=allow_incomplete_tail,
+    )
 
-    prev_step: int | None = None
     seen_steps: set[int] = set()
     planned: dict[str, dict[str, Any]] = {}
     chunks: dict[str, list[dict[str, Any]]] = {}
     chunk_steps: dict[str, set[int]] = {}
 
-    for idx, (_, _, _, raw) in enumerate(entries):
-        step = raw.get("step_index")
-        if type(step) is not int or step < 0:
-            raise AgyReadError(
-                f"step_order_invalid: {transcript_path}: record {idx + 1} has invalid step_index {step!r}",
-                code="step_order_invalid",
-                path=str(transcript_path),
-                line=idx + 1,
-            )
-        if prev_step is not None and step <= prev_step:
-            raise AgyReadError(
-                f"step_order_invalid: {transcript_path}: step_index {step} is not strictly greater than {prev_step}",
-                code="step_order_invalid",
-                path=str(transcript_path),
-                line=idx + 1,
-            )
-        prev_step = step
+    for _, _, _, raw in ordered.entries:
+        step = raw["step_index"]
         seen_steps.add(step)
 
         if raw.get("type") == "PLANNER_RESPONSE":
@@ -638,7 +1109,7 @@ def read_conversation(
     all_rows: list[dict[str, Any]] = []
     selected_rows: list[dict[str, Any]] = []
 
-    for offset, end, line_sha, raw in entries:
+    for offset, end, line_sha, raw in ordered.entries:
         step = raw["step_index"]
         tools: list[dict[str, Any]] = []
         row_rids: list[str] = []
@@ -678,12 +1149,13 @@ def read_conversation(
             if step > after_step or completed_after:
                 selected_rows.append(row)
 
-    position = all_rows[-1]["step_index"] if all_rows else None
     return {
         "engine_session_id": native_uuid,
         "host_session_id": canonical_host_sid,
         "host_uuid": host_uuid,
         "rows": selected_rows,
-        "position": position,
+        "position": ordered.frontier,
         "total_rows": len(all_rows),
+        "committed_end": ordered.committed_end,
+        "incomplete_tail": ordered.incomplete_tail,
     }

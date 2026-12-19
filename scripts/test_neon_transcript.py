@@ -801,3 +801,305 @@ def test_neon_step_order_corrupt_jsonl_and_position_unknown(tmp_path: Path) -> N
         after_step=1,
     )
     assert err_pos.code == "position_unknown"
+
+
+def _step_user(step: int, text: str = "prompt", *, source: str = "USER_EXPLICIT") -> dict:
+    return {
+        "step_index": step,
+        "type": "USER_INPUT",
+        "source": source,
+        "status": "DONE",
+        "content": text,
+        "created_at": STAMP,
+    }
+
+
+def _step_planner(step: int, text: str = "plan", *, tc: int = 0) -> dict:
+    row: dict = {
+        "step_index": step,
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "status": "DONE",
+        "model": "gemini-4-neon-xhigh",
+        "content": text,
+        "input_tokens": 100,
+        "cache_read_tokens": 900,
+        "output_tokens": 20,
+        "created_at": STAMP,
+    }
+    if tc > 0:
+        row["tool_calls"] = [
+            {"id": f"call-{step}-{i}", "name": "read_file", "args": {"i": i}}
+            for i in range(tc)
+        ]
+    return row
+
+
+def _step_generic(
+    step: int,
+    status: str = "DONE",
+    *,
+    source: str = "MODEL",
+    content: str = "tool out",
+    tool_call_id: str | None = None,
+) -> dict:
+    row: dict = {
+        "step_index": step,
+        "type": "GENERIC",
+        "source": source,
+        "status": status,
+        "content": content,
+        "created_at": STAMP,
+    }
+    if tool_call_id is not None:
+        row["tool_call_id"] = tool_call_id
+    return row
+
+
+def test_parallel_generic_batches_all_six_observed_shapes_and_stable_uuids(tmp_path: Path) -> None:
+    """T1: All six observed OP1 completion-order GENERIC/MODEL shapes plus multi-sub-run batch decode cleanly."""
+    cases: dict[str, list[dict]] = {
+        "case1_59c381cc": [
+            _step_planner(304, "p304", tc=10),
+            *[_step_generic(s, "INVALID") for s in range(306, 314)],
+            _step_generic(305, "ERROR"),
+            _step_generic(314, "DONE"),
+        ],
+        "case2_901190af": [
+            _step_planner(253, "p253", tc=5),
+            *[_step_generic(s, "INVALID") for s in range(255, 259)],
+            _step_generic(254, "ERROR"),
+            _step_planner(259, "p259"),
+        ],
+        "case3_931a570f": [
+            _step_planner(87, "p87", tc=2),
+            _step_generic(89, "INVALID"),
+            _step_generic(88, "ERROR"),
+            _step_user(90, "btrd frame", source="SYSTEM_SDK"),
+        ],
+        "case4_a89dcf72_zero_error": [
+            _step_planner(92, "p92", tc=7),
+            _step_generic(98, "INVALID"),
+            *[_step_generic(s, "DONE") for s in range(93, 98)],
+            _step_generic(99, "DONE"),
+        ],
+        "case5_b0ba0f35": [
+            _step_planner(221, "p221", tc=4),
+            _step_generic(224, "INVALID"),
+            _step_generic(225, "INVALID"),
+            _step_generic(222, "ERROR"),
+            _step_generic(223, "DONE"),
+            _step_planner(353, "final turn 353"),
+        ],
+        "case6_b1abfaf7": [
+            _step_planner(218, "p218", tc=14),
+            _step_generic(220, "INVALID"),
+            _step_generic(221, "INVALID"),
+            _step_generic(219, "ERROR"),
+            *[_step_generic(s, "DONE") for s in range(222, 233)],
+            _step_planner(454, "later turn 454"),
+            _step_planner(464, "final turn 464"),
+        ],
+        "two_separate_subruns": [
+            _step_planner(10, "p10", tc=5),
+            _step_generic(11, "DONE"),
+            _step_generic(13, "INVALID"),
+            _step_generic(12, "DONE"),
+            _step_generic(15, "CANCELED"),
+            _step_generic(14, "DONE"),
+        ],
+    }
+
+    for name, raw_rows in cases.items():
+        path = _write_jsonl(tmp_path / f"{name}.jsonl", raw_rows)
+        raw_entries = ar.read_transcript(path)
+        # Raw physical order is preserved untouched.
+        assert [obj["step_index"] for _, _, _, obj in raw_entries] == [r["step_index"] for r in raw_rows], name
+        phys_by_step = {obj["step_index"]: (off, end, sha) for off, end, sha, obj in raw_entries}
+
+        conv = ar.read_conversation(
+            path,
+            engine_session_id=NATIVE_UUID,
+            host_session_id=HOST_SID,
+            retained=None,
+        )
+        assert conv["incomplete_tail"] is False, name
+        assert conv["committed_end"] == path.stat().st_size, name
+        rows = conv["rows"]
+        steps = [r["step_index"] for r in rows]
+        assert steps == sorted(r["step_index"] for r in raw_rows), name
+        assert [r["seq"] for r in rows] == list(range(len(rows))), name
+        assert conv["position"] == steps[-1], name
+        assert conv["total_rows"] == len(rows), name
+        for r in rows:
+            assert (r["offset"], r["end"], r["recordSha256"]) == phys_by_step[r["step_index"]], name
+            assert r["uuid"] == ar.agy_row_uuid(HOST_UUID, NATIVE_UUID, r["step_index"]), name
+
+
+def test_incomplete_mid_batch_eof_holds_frontier_then_completes_without_dropping(tmp_path: Path) -> None:
+    """T2: Mid-batch EOF holds frontier safely, rejects strict mode, then delivers closed batch + BTRD re-emission."""
+    rid = "result-22222222-3333-4444-5555-666666666666"
+    pieces = ["Chunk one ", "Chunk two"]
+    frames = _make_btrd_v2_frames(
+        native=NATIVE_UUID,
+        call_id="call-1-2",
+        result_id=rid,
+        tool_name="read_file",
+        chunks=pieces,
+    )
+
+    path = tmp_path / "live.jsonl"
+    row0 = _step_user(0, "start")
+    row1 = _step_planner(1, "calling 3 tools", tc=3)
+    row4 = _step_generic(4, "INVALID", tool_call_id="call-1-3")
+    _write_jsonl(path, [row0, row1, row4])
+    end_of_step_1 = ar.read_transcript(path)[1][1]
+
+    # Step A: default allow_incomplete_tail=True holds at step 1.
+    conv_a = ar.read_conversation(
+        path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None
+    )
+    assert [r["step_index"] for r in conv_a["rows"]] == [0, 1]
+    assert conv_a["position"] == 1
+    assert conv_a["total_rows"] == 2
+    assert conv_a["committed_end"] == end_of_step_1
+    assert conv_a["incomplete_tail"] is True
+
+    poll_a = ar.read_conversation(
+        path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None, after_step=1
+    )
+    assert poll_a["rows"] == []
+    assert poll_a["position"] == 1
+    assert poll_a["incomplete_tail"] is True
+
+    err_unk = _expect_error(
+        ar.PositionUnknownError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        after_step=4,
+    )
+    assert err_unk.code == "position_unknown"
+
+    # Step B: allow_incomplete_tail=False raises step_order_invalid.
+    err_strict = _expect_error(
+        ar.AgyReadError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        allow_incomplete_tail=False,
+    )
+    assert err_strict.code == "step_order_invalid"
+
+    # Step C: append step 2 (still missing step 3) -> still held at 1.
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(_step_generic(2, "ERROR", tool_call_id="call-1-1")) + "\n")
+    poll_c = ar.read_conversation(
+        path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None, after_step=1
+    )
+    assert poll_c["rows"] == []
+    assert poll_c["position"] == 1
+    assert poll_c["committed_end"] == end_of_step_1
+    assert poll_c["incomplete_tail"] is True
+
+    # Step D: append step 3 (closes [2, 3, 4]!) with BTRD pointer.
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _step_generic(
+                    3,
+                    "DONE",
+                    tool_call_id="call-1-2",
+                    content=f"[{rid}] retained preview",
+                )
+            )
+            + "\n"
+        )
+    poll_d = ar.read_conversation(
+        path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None, after_step=1
+    )
+    assert [r["step_index"] for r in poll_d["rows"]] == [2, 3, 4]
+    assert [r["seq"] for r in poll_d["rows"]] == [2, 3, 4]
+    assert poll_d["position"] == 4
+    assert poll_d["total_rows"] == 5
+    assert poll_d["committed_end"] == path.stat().st_size
+    assert poll_d["incomplete_tail"] is False
+
+    poll_d2 = ar.read_conversation(
+        path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None, after_step=4
+    )
+    assert poll_d2["rows"] == []
+    assert poll_d2["position"] == 4
+
+    # Step E: append planner 5 + BTRD chunks at 6, 7 completing step 3 -> re-emits step 3 reconstructed + 5, 6, 7.
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(_step_planner(5, "after tools")) + "\n")
+        fh.write(json.dumps(_step_user(6, f"<USER_REQUEST>\n{frames[0]}\n</USER_REQUEST>", source="SYSTEM_SDK")) + "\n")
+        fh.write(json.dumps(_step_user(7, f"<USER_REQUEST>\n{frames[1]}\n</USER_REQUEST>", source="SYSTEM_SDK")) + "\n")
+    poll_e = ar.read_conversation(
+        path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None, after_step=4
+    )
+    assert [r["step_index"] for r in poll_e["rows"]] == [3, 5, 6, 7]
+    assert poll_e["position"] == 7
+    assert poll_e["rows"][0]["_tool_bodies"][0]["output"] == "".join(pieces)
+    assert poll_e["rows"][0]["calls"][0]["outputSource"] == "transcript-chunks"
+
+
+def test_parallel_batch_corruption_regressions_still_raise_step_order_invalid(tmp_path: Path) -> None:
+    """T3: Every corruption shape still fails closed even with allow_incomplete_tail=True, while sparse non-tool works."""
+    corrupt_cases: dict[str, list[dict]] = {
+        "dup_in_incomplete": [_step_user(0), _step_planner(1), _step_generic(3), _step_generic(3)],
+        "dup_after_closed": [_step_user(0), _step_planner(1), _step_generic(3), _step_generic(2), _step_generic(2)],
+        "regress_behind_frontier": [_step_user(0), _step_planner(1), _step_generic(3), _step_generic(1)],
+        "gap_interrupted_by_planner": [_step_user(0), _step_planner(1), _step_generic(3), _step_planner(4)],
+        "planner_ooo": [_step_user(0), _step_planner(2), _step_planner(1)],
+        "user_sdk_ooo": [_step_user(0), _step_planner(1), _step_user(3, source="SYSTEM_SDK"), _step_generic(2)],
+        "checkpoint_ooo": [
+            _step_user(0),
+            _step_planner(1),
+            {"step_index": 3, "type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE", "content": "c"},
+            _step_generic(2),
+        ],
+        "wrong_generic_source": [_step_user(0), _step_planner(1), _step_generic(3, source="SYSTEM"), _step_generic(2)],
+        "bool_in_batch": [_step_user(0), _step_planner(1), _step_generic(3), {**_step_generic(2), "step_index": True}],
+        "neg_in_batch": [_step_user(0), _step_planner(1), _step_generic(3), {**_step_generic(2), "step_index": -1}],
+        "none_in_batch": [_step_user(0), _step_planner(1), _step_generic(3), {**_step_generic(2), "step_index": None}],
+        "str_in_batch": [_step_user(0), _step_planner(1), _step_generic(3), {**_step_generic(2), "step_index": "2"}],
+    }
+    for name, rows in corrupt_cases.items():
+        path = _write_jsonl(tmp_path / f"corrupt_{name}.jsonl", rows)
+        err = _expect_error(
+            ar.AgyReadError,
+            ar.read_conversation,
+            path,
+            engine_session_id=NATIVE_UUID,
+            host_session_id=HOST_SID,
+            retained=None,
+            allow_incomplete_tail=True,
+        )
+        assert err.code == "step_order_invalid", f"{name}: got {err.code}"
+
+    # Preserved valid behaviors: sparse strictly-increasing non-GENERIC and 1-based start.
+    sparse_path = _write_jsonl(tmp_path / "sparse.jsonl", [_step_user(0), _step_planner(2)])
+    sparse_conv = ar.read_conversation(
+        sparse_path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None
+    )
+    assert [r["step_index"] for r in sparse_conv["rows"]] == [0, 2]
+    assert sparse_conv["incomplete_tail"] is False
+
+    one_based_path = _write_jsonl(
+        tmp_path / "one_based.jsonl",
+        [
+            _step_planner(1),
+            {"step_index": 2, "type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE", "content": "c"},
+        ],
+    )
+    one_conv = ar.read_conversation(
+        one_based_path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None
+    )
+    assert [r["step_index"] for r in one_conv["rows"]] == [1, 2]
+    assert one_conv["incomplete_tail"] is False

@@ -1441,4 +1441,314 @@ def test_archive_body_guards_claude_and_opencode_by_canonical_room_purge_not_pru
         store.close()
 
 
+def test_reduce_antigravity_and_capture_neon_parallel_batch_raw_bytes_and_witness_prefix_monotonicity(world, tmp_path):
+    """T5: Physical-offset witness ordering, exact committed_end raw_bytes, and monotonic _older_capture across append."""
+    from engine.room import Room as RealRoom
+
+    store = _make_file_f2_store(tmp_path / 'engine-t5.sqlite3')
+    try:
+        sid = 'agy-' + NATIVE
+        key = 'antigravity:' + sid
+        tpath = tmp_path / 'brain' / ENGINE_NATIVE / 'transcript_full.jsonl'
+        r0 = {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+              'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Prompt zero'}
+        r1 = {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+              'created_at': '2026-10-01T12:35:00.000Z', 'content': 'Plan one', 'status': 'DONE'}
+        jsonl(tpath, [r0, r1])
+        size_1 = tpath.stat().st_size
+        _seed_store_session(store, sid, engine='antigravity', engine_session_id=ENGINE_NATIVE, transcript_path=str(tpath))
+        real_room = RealRoom.over(store)
+
+        # Phase 1: pre-batch capture.
+        cap1 = h.capture_neon(
+            sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+            settings=world.settings, room=real_room, store=store, caller='job:oc-history-capture',
+            allow_incomplete=False,
+        )
+        assert cap1['written'] is True
+        stored_1 = dict(row(world, key))
+        witness_1 = stored_1['witness']
+        assert len(json.loads(witness_1)['records']) == 2
+        assert stored_1['raw_bytes'] == size_1
+
+        # Phase 2: complete parallel batch AT EOF where physical step 2 is LARGER than step 3 (end(2) > end(3)).
+        r3 = {'step_index': 3, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'INVALID',
+              'created_at': '2026-10-01T12:35:01.000Z', 'content': 'short'}
+        r2 = {'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'ERROR',
+              'created_at': '2026-10-01T12:35:02.000Z', 'content': 'large-' + ('x' * 512)}
+        with tpath.open('ab') as fh:
+            fh.write((json.dumps(r3) + '\n').encode('utf-8'))
+            fh.write((json.dumps(r2) + '\n').encode('utf-8'))
+        size_2 = tpath.stat().st_size
+
+        reduced_2 = h.reduce_antigravity(tpath, engine_session_id=ENGINE_NATIVE, host_session_id=sid)
+        assert reduced_2.raw_bytes == size_2
+        cap2 = h.capture_neon(
+            sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+            settings=world.settings, room=real_room, store=store, caller='job:oc-history-capture',
+            allow_incomplete=False,
+        )
+        assert cap2['written'] is True
+        stored_2 = dict(row(world, key))
+        witness_2 = stored_2['witness']
+        recs_2 = json.loads(witness_2)['records']
+        assert len(recs_2) == 4
+        assert [r[0] for r in recs_2] == sorted(r[0] for r in recs_2)
+        raw_offsets = [off for off, _, _, _ in h.agy_records.read_transcript(tpath)]
+        assert [r[0] for r in recs_2] == raw_offsets
+        assert stored_2['raw_bytes'] == size_2
+        assert h._older_capture(witness_1, witness_2) is True
+        assert h._older_capture(witness_2, witness_1) is False
+
+        # Exact-witness idempotence.
+        cap2_again = h.capture_neon(
+            sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+            settings=world.settings, room=real_room, store=store, caller='job:oc-history-capture',
+            allow_incomplete=False,
+        )
+        assert cap2_again['written'] is False
+
+        # Stale witness_1 refused with ArchiveWriteRefused('older_capture').
+        tpath_stale = jsonl(tmp_path / 'stale/transcript_full.jsonl', [r0, r1])
+        reduced_stale = h.reduce_antigravity(tpath_stale, engine_session_id=ENGINE_NATIVE, host_session_id=sid)
+        stale_row = h._archive_row(key, 'antigravity', sid, None, reduced_stale,
+                                   source_json=h.compact({'kind': 'antigravity_transcript'}))
+        with pytest.raises(h.ArchiveWriteRefused) as older_err:
+            h.write_session(world.con, stale_row, reduced_stale, settings=world.settings)
+        assert older_err.value.code == 'older_capture'
+
+        # Phase 3: append final turn 4 -> witness_2 is exact prefix of witness_3, all turns + UUIDs preserved.
+        r4 = {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+              'created_at': '2026-10-01T12:35:05.000Z', 'content': 'Final reply'}
+        with tpath.open('ab') as fh:
+            fh.write((json.dumps(r4) + '\n').encode('utf-8'))
+        size_3 = tpath.stat().st_size
+        cap3 = h.capture_neon(
+            sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+            settings=world.settings, room=real_room, store=store, caller='job:oc-history-capture',
+            allow_incomplete=False,
+        )
+        assert cap3['written'] is True
+        stored_3 = dict(row(world, key))
+        witness_3 = stored_3['witness']
+        assert stored_3['raw_bytes'] == size_3
+        assert h._older_capture(witness_2, witness_3) is True
+        _, turns = h.stored_turns(world.con, key)
+        assert [t['text'] for t in turns] == ['Prompt zero', 'Plan one', 'Final reply']
+        assert [t['id'] for t in turns] == [
+            h.agy_records.agy_row_uuid(sid, ENGINE_NATIVE, 0),
+            h.agy_records.agy_row_uuid(sid, ENGINE_NATIVE, 1),
+            h.agy_records.agy_row_uuid(sid, ENGINE_NATIVE, 4),
+        ]
+    finally:
+        store.close()
+
+
+def test_capture_neon_incomplete_parallel_batch_eof_defers_live_but_holds_final_purge(world, tmp_path, monkeypatch):
+    """T6: Incomplete mid-batch EOF defers live & dry-run capture as IncompleteTranscript, holds strict purge_one."""
+    import history_trim as trim
+    from engine.room import Room as RealRoom
+    from engine.state import process as state_process
+
+    store = _make_file_f2_store(tmp_path / 'engine-t6.sqlite3')
+    try:
+        sid = 'agy-' + NATIVE
+        key = 'antigravity:' + sid
+        agy_root = tmp_path / 'home' / '.gemini' / 'antigravity-cli'
+        tpath = agy_root / 'brain' / ENGINE_NATIVE / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        conv_db = agy_root / 'conversations' / f'{ENGINE_NATIVE}.db'
+        conv_db.parent.mkdir(parents=True, exist_ok=True)
+        conv_db.write_bytes(b'sqlite-placeholder')
+        run_dir = tmp_path / 'host-state' / 'antigravity' / NATIVE
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (tmp_path / 'tmp').mkdir(parents=True, exist_ok=True)
+        cgroup_root = tmp_path / 'cgroup'
+        scope = '/engine-room.slice/agy-t6-g1.scope'
+        scope_dir = cgroup_root / scope.lstrip('/')
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        (scope_dir / 'cgroup.events').write_text('populated 0\n', encoding='utf-8')
+        proc_root = tmp_path / 'proc'
+        boot_id_path = proc_root / 'sys' / 'kernel' / 'random' / 'boot_id'
+        boot_id_path.parent.mkdir(parents=True, exist_ok=True)
+        boot_id = '11111111-1111-4111-8111-111111111111'
+        boot_id_path.write_text(boot_id + '\n', encoding='utf-8')
+        monkeypatch.setattr(state_process, 'PROC', proc_root)
+        monkeypatch.setattr(state_process, 'BOOT_ID_PATH', boot_id_path)
+
+        jsonl(tpath, [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Prompt'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': '2026-10-01T12:35:00.000Z', 'content': 'Plan'},
+            {'step_index': 4, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'INVALID',
+             'created_at': '2026-10-01T12:35:01.000Z', 'content': 'out of order'},
+        ])
+        with store.write(('purge', 'state')) as tx:
+            tx.execute(
+                'INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, '
+                'started_at, close_requested_at, engine_session_id, program_kind, transcript_path, '
+                'run_dir, run_scope, drained_generation, boot_id, pid, pid_start, close_on_done) '
+                "VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 200.0, ?, 'freestanding', ?, ?, ?, 1, ?, 999999, 12345, 0)",
+                (sid, ENGINE_NATIVE, str(tpath), str(run_dir), scope, boot_id),
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', ?, 'pending', 0)",
+                (sid, ENGINE_NATIVE),
+            )
+        real_room = RealRoom.over(store)
+
+        # 1. Direct live capture_neon(allow_incomplete=True) raises IncompleteTranscript (not swallowed as ValueError).
+        with pytest.raises(h.IncompleteTranscript) as inc_err:
+            h.capture_neon(
+                sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+                settings=world.settings, room=real_room, store=store, caller='job:oc-history-capture',
+                allow_incomplete=True,
+            )
+        assert 'incomplete-parallel-batch' in str(inc_err.value)
+        assert row(world, key) is None
+        assert real_room.history_capture(sid)['ok'] is False
+
+        # 2. Live 15m capture (_archive_body) AND dry-run both classify into report['incomplete'], zero failures/writes.
+        sources = h.Sources(world.projects, room=real_room, opencode=world.client)
+        dry_res = h.archive(
+            world.con, h.Selection(sessions={key}, dry_run=True),
+            sources=sources, room=real_room, settings=world.settings, engine_store=store,
+            recorded_by='job:oc-history-capture',
+        )
+        assert dry_res['incomplete'] == [key] and dry_res['failures'] == [] and dry_res['archived'] == 0
+
+        live_res = h.archive(
+            world.con, h.Selection(sessions={key}),
+            sources=sources, room=real_room, settings=world.settings, engine_store=store,
+            recorded_by='job:oc-history-capture',
+        )
+        assert live_res['incomplete'] == [key] and live_res['failures'] == [] and live_res['archived'] == 0
+        assert row(world, key) is None
+        assert real_room.history_capture(sid)['ok'] is False
+
+        # 3. Strict capture_neon(allow_incomplete=False) raises capture_decode_failed:step_order_invalid.
+        with pytest.raises(h.NeonCaptureError) as strict_err:
+            h.capture_neon(
+                sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+                settings=world.settings, room=real_room, store=store, caller='job:oc-history-sweep',
+                allow_incomplete=False, under_purge_lock=True,
+            )
+        assert strict_err.value.code == 'capture_decode_failed'
+        assert 'step_order_invalid' in strict_err.value.message
+
+        # 4. Real history_trim.purge_one gate holds cleanly with capture_decode_failed:step_order_invalid.
+        purge_res = trim.purge_one(
+            sid,
+            con=world.con,
+            settings=world.settings,
+            room=real_room,
+            store=store,
+            sources=sources,
+            opencode=world.client,
+            antigravity_root=agy_root,
+            claude_sessions_dir=tmp_path / 'home' / '.claude' / 'sessions',
+            tmp_root=tmp_path / 'tmp',
+            proc_root=proc_root,
+            cgroup_root=cgroup_root,
+            boot_id_path=boot_id_path,
+            caller='job:oc-history-sweep',
+        )
+        assert purge_res['outcome'] == 'held'
+        assert purge_res['reason'].startswith('capture_decode_failed:step_order_invalid')
+        assert tpath.exists() and conv_db.exists() and run_dir.exists()
+        assert real_room.purge(sid)['data']['state'] == 'pending'
+
+        # 5. Appending steps 2 & 3 closes the batch -> strict capture_neon succeeds and verifies checksum.
+        with tpath.open('ab') as fh:
+            fh.write((json.dumps({'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'ERROR',
+                                  'created_at': '2026-10-01T12:35:02.000Z', 'content': 'e2'}) + '\n').encode('utf-8'))
+            fh.write((json.dumps({'step_index': 3, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE',
+                                  'created_at': '2026-10-01T12:35:03.000Z', 'content': 'd3'}) + '\n').encode('utf-8'))
+        cap_ok = h.capture_neon(
+            sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+            settings=world.settings, room=real_room, store=store, caller='job:oc-history-sweep',
+            allow_incomplete=False, under_purge_lock=True,
+        )
+        assert cap_ok['status'] == 'captured' and cap_ok['written'] is True
+        stored_row, turns = h.stored_turns(world.con, key)
+        assert stored_row['body_sha256'] == cap_ok['body_sha256']
+        assert [t['text'] for t in turns] == ['Prompt', 'Plan']
+    finally:
+        store.close()
+
+
+def test_capture_neon_replaces_legacy_v3_with_parallel_batch_preserving_missing_turns(world, tmp_path):
+    """T7: Legacy stamped v3 archive row with 2 turns is replaced cleanly by v5 capture containing batch + step 353."""
+    from engine.room import Room as RealRoom
+
+    store = _make_file_f2_store(tmp_path / 'engine-t7.sqlite3')
+    try:
+        sid = 'agy-' + NATIVE
+        old_pruned_at = 1797041106969
+        key = 'antigravity:' + sid
+        # Seed legacy v3 row with 2 turns (missing final assistant step 353).
+        legacy_turns = [
+            {'seq': 0, 'role': 'user', 'ts': AT, 'text': 'Original prompt', 'id': 'legacy-0'},
+            {'seq': 1, 'role': 'assistant', 'ts': AT + 1000, 'text': 'Earlier plan', 'id': 'legacy-1'},
+        ]
+        raw = h.compact(legacy_turns).encode('utf-8')
+        compressed = zlib.compress(raw, 6)
+        _seed_legacy_stamped_neon_archive_row(
+            world.con, sid=sid, cid=ENGINE_NATIVE, pruned_at=old_pruned_at, archived_at=AT,
+        )
+        world.con.execute(
+            'UPDATE sessions SET turns=?, body_sha256=?, body_bytes=? WHERE key=?',
+            (len(legacy_turns), hashlib.sha256(raw).hexdigest(), len(compressed), key),
+        )
+        world.con.execute('UPDATE bodies SET body=? WHERE key=?', (compressed, key))
+        world.con.commit()
+
+        tpath = jsonl(tmp_path / 'brain' / ENGINE_NATIVE / 'transcript_full.jsonl', [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Original prompt'},
+            {'step_index': 221, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': '2026-10-01T12:35:00.000Z', 'content': 'Earlier plan'},
+            {'step_index': 224, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'INVALID',
+             'created_at': '2026-10-01T12:35:01.000Z', 'content': 'inv 224'},
+            {'step_index': 225, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'INVALID',
+             'created_at': '2026-10-01T12:35:01.000Z', 'content': 'inv 225'},
+            {'step_index': 222, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'ERROR',
+             'created_at': '2026-10-01T12:35:09.000Z', 'content': 'err 222'},
+            {'step_index': 223, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': '2026-10-01T12:35:18.000Z', 'content': 'done 223'},
+            {'step_index': 353, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': '2026-10-01T12:36:00.000Z', 'content': 'Missing final turn 353'},
+        ])
+        _seed_store_session(
+            store, sid, engine='antigravity', engine_session_id=ENGINE_NATIVE,
+            transcript_path=str(tpath), close_requested_at=200.0,
+        )
+        with store.write('purge') as tx:
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                "VALUES (?, 'antigravity', ?, 'pending', 0)",
+                (sid, ENGINE_NATIVE),
+            )
+        real_room = RealRoom.over(store)
+
+        cap = h.capture_neon(
+            sid, source_path=tpath, engine_session_id=ENGINE_NATIVE, con=world.con,
+            settings=world.settings, room=real_room, store=store, caller='job:oc-history-sweep',
+            under_purge_lock=True, allow_incomplete=False,
+        )
+        assert cap['status'] == 'captured' and cap['written'] is True
+        stored = dict(row(world, key))
+        assert stored['archive_version'] == 5
+        assert stored['pruned_at'] is None
+        assert stored['archived_at'] > old_pruned_at
+        stored_row, turns = h.stored_turns(world.con, key)
+        assert stored_row['body_sha256'] == cap['body_sha256']
+        assert len(turns) == 3
+        assert [t['text'] for t in turns] == ['Original prompt', 'Earlier plan', 'Missing final turn 353']
+        assert turns[-1]['id'] == h.agy_records.agy_row_uuid(sid, ENGINE_NATIVE, 353)
+    finally:
+        store.close()
+
+
 REAL_COMPACT_FACTS = h.compact_facts
