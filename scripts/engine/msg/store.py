@@ -176,6 +176,12 @@ class _ReadOnlyTxView:
 _BLOCKED_NOTICE_KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "carry"})
 
 
+# @beacon[
+#   id=msg@_evaluate_program_blocked_notice,
+#   slice_labels=opc-mail,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Pure read-only predicate shared by Mail.step snapshot precheck and transactional revalidation for program-blocked notices: admits steer/ask/answer/carry plus owner-verified current F5 deadline reports (via Deadlines.current_report, never ordinary timer/covered rings), routes current F5 reports directly to role:primary without CLI-warning suppression while keeping original waiting rows and all non-F5 predicates unchanged.,
+# ]
 def _evaluate_program_blocked_notice(
     tx: Any,
     row: Mapping[str, Any],
@@ -194,9 +200,23 @@ def _evaluate_program_blocked_notice(
     to_addr = row["to"]
     if not isinstance(to_addr, str) or not to_addr.startswith("program:"):
         return None
-    if row["kind"] not in _BLOCKED_NOTICE_KINDS:
-        return None
     if row["sender"] == "job:oc-base-warm":
+        return None
+
+    kind = row["kind"]
+    is_current_f5_report = False
+    if kind == "ring":
+        from ..supervision.deadlines import Deadlines
+
+        if Deadlines.current_report(tx, row) is None:
+            return None
+        is_current_f5_report = True
+    elif kind in _BLOCKED_NOTICE_KINDS:
+        if kind == "carry":
+            from ..supervision.deadlines import Deadlines
+
+            is_current_f5_report = Deadlines.current_report(tx, row) is not None
+    else:
         return None
 
     mid = int(row["id"])
@@ -225,34 +245,37 @@ def _evaluate_program_blocked_notice(
         return None
 
     holder = disp["holder_row"]
-    holder_closed_at_or_after_accept = (
-        disp["disposition"] == "holder_closed"
-        and holder is not None
-        and holder["close_requested_at"] is not None
-        and row["created_at"] is not None
-        and float(holder["close_requested_at"]) >= float(row["created_at"])
-    )
-    if not holder_closed_at_or_after_accept:
-        sender = row["sender"]
-        sender_row = (
-            tx.execute(
-                "SELECT close_requested_at FROM sessions WHERE id = ?",
-                (sender,),
-            ).fetchone()
-            if isinstance(sender, str) and sender
-            else None
+    if not is_current_f5_report:
+        holder_closed_at_or_after_accept = (
+            disp["disposition"] == "holder_closed"
+            and holder is not None
+            and holder["close_requested_at"] is not None
+            and row["created_at"] is not None
+            and float(holder["close_requested_at"]) >= float(row["created_at"])
         )
-        if sender_row is not None and sender_row["close_requested_at"] is None:
-            return None
+        if not holder_closed_at_or_after_accept:
+            sender = row["sender"]
+            sender_row = (
+                tx.execute(
+                    "SELECT close_requested_at FROM sessions WHERE id = ?",
+                    (sender,),
+                ).fetchone()
+                if isinstance(sender, str) and sender
+                else None
+            )
+            if sender_row is not None and sender_row["close_requested_at"] is None:
+                return None
 
-    target = state_messages.resolve_sender_notice_target(
-        tx,
-        row["sender"],
-        exclude_to=to_addr,
-        fallback_if_excluded="role:primary",
-    )
-    if target is None:
-        return None
+        target = state_messages.resolve_sender_notice_target(
+            tx,
+            row["sender"],
+            exclude_to=to_addr,
+            fallback_if_excluded="role:primary",
+        )
+        if target is None:
+            return None
+    else:
+        target = "role:primary"
 
     holder_token = str(holder["id"]) if holder is not None else "no-holder"
     notice_key = f"program-blocked:{mid}:{holder_token}:{target}"

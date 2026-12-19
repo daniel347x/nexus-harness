@@ -1797,7 +1797,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks.,
+#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks (X5 carrying pre-CAS previous_covered_seq).,
 # ]
 def stop(
     store: Any,
@@ -1883,9 +1883,10 @@ def stop(
             )
 
         # Already-covered TOTAL NO-OP FIRST (Design §3.1:45, T2BC-3): zero writes, zero hook calls.
-        if caller_row["covered_seq"] >= msg["passed_seq"]:
+        previous_covered_seq = int(caller_row["covered_seq"])
+        if previous_covered_seq >= msg["passed_seq"]:
             return {
-                "covered_seq": caller_row["covered_seq"],
+                "covered_seq": previous_covered_seq,
                 "changed": False,
                 "closes": [],
                 "seal": None,
@@ -2078,6 +2079,7 @@ def stop(
                 caller=caller,
                 kind=kind,
                 covers=covers,
+                previous_covered_seq=previous_covered_seq,
                 owes_work=still_owes,
                 close=closing_self,
                 now=ts,

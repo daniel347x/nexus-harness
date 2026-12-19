@@ -1301,7 +1301,13 @@ oc.sh checkin [--until TIME] [--json]
   it without holding a waiting shell open.
 - `ring --at TIME` arms a timer ring (`wake='at:‹canonical›'`, accepting `+<N><s|m|h|d>`, ISO-8601, or positive epoch
   seconds).
-- `checkin [--until TIME]` renews only the attested caller's own live `O22` supervision deadline.
+- `checkin [--until TIME]` is the sole explicit `O22` supervision deadline setter and sole `last_checkin_at` writer
+  for the attested caller (`card --waiting --until T` sets program `stance_until` only, and `ring --at` timers never
+  write deadlines). For a deliberately planned wait, call `oc.sh checkin --until T` before `oc.sh card --waiting
+  --covers M-‹n›`: X5 preserves any current waiting deadline across applicable non-primary callers (workers, helpers,
+  Conductors, and standing Inbox/Allocator/Desk holders; `role:primary` stays exempt). Worker and helper deadlines
+  route through the shared supervisor router (open parent or current program seat, with existing fallback) and re-arm
+  still-owed subjects when the supervisor covers the report or closes.
 - `oc.sh room` (`Room.open_sessions`, `Room.messages`, `Room.program`) replaces retired background-wait listings and
   separate doorbell commands.
 
@@ -1359,7 +1365,7 @@ The primary, inbox, desk and allocator are the four standing roles declared in `
 
 **The engine loop and infrastructure jobs (`scripts/oc_engine.py`, Unit 4):**
 
-- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** single-job Mail delivery loop (`Mail.step`), settling dead claims, returning superseded/session-closed waiting rows (via `resolve_sender_notice_target`), emitting snapshot-prechecked and transactionally revalidated `program-blocked:` notices on open `holder_closed`/`no_holder` programs when the holder closed at or after acceptance or the sender is closed/non-session (leaving original program mail waiting and excluding standing seats), and spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
+- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** arms capture, runs one finite F5 startup adoption of quiet handled current deadline report sets before `READY=1`, then runs the single-job Mail delivery loop (`Mail.step`), settling dead claims, returning superseded/session-closed waiting rows (via `resolve_sender_notice_target`), emitting snapshot-prechecked and transactionally revalidated `program-blocked:` notices on open `holder_closed`/`no_holder` programs for qualifying non-F5 mail and owner-verified due current F5 reports (leaving original program mail waiting and excluding standing seats and ordinary rings), and spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
 - **`oc.sh engine alert` (`OnFailure=oc-engine-alert.service`, `job:oc-engine-alert`):** reads `MONITOR_*` environment variables only (zero `systemctl show`), sends one keyed Mail notice to `role:primary`, and launches that notice's pass unit explicitly.
 - **Declared infrastructure timers (verified against `config/field_ownership.toml` `[[units]]`):**
   - `oc.sh engine infra-watch [--json]` (`oc-infra-watch.{service,timer}`, `halt_class = "run"`): declared-unit watch over owner managers.

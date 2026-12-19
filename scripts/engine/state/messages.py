@@ -988,11 +988,12 @@ def _send_ring_bound(
             "key_family_not_owned",
             f"piece {piece} does not own message key {key!r}",
         )
-    if to not in ("role:inbox", "role:primary"):
-        raise StateRefused(
-            "invalid_argument",
-            f"BoundFillerContext.send_ring target must be 'role:inbox' or 'role:primary', got {to!r}",
-        )
+    from ..msg import vocab as msg_vocab
+
+    try:
+        canonical_to = msg_vocab.parse_recipient(to)
+    except msg_vocab.InvalidRecipient as err:
+        raise StateRefused("invalid_argument", str(err)) from None
     if sender is None:
         pass
     elif isinstance(sender, str) and sender in _SYSTEM_SENDERS:
@@ -1015,7 +1016,7 @@ def _send_ring_bound(
         key=key,
         kind="ring",
         sender=sender,
-        to=to,
+        to=canonical_to,
         body=body,
         delivery="steer",
         supersedes=supersedes,

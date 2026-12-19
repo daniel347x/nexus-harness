@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-session-lifecycle`.
 **Related diagrams:** [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`), [return loop](opc-return-loop.md) (`opc-return-loop`), [engine supervision](opc-engine-check.md) (`opc-engine-check`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Private combined Launch Phase B After view over current main `81e432c32`, adding current last-stop note projection and atomic persistence to the existing stop owner. State is v11 with 52 session columns, preserving Step 10 `app_act` and floors 9/9. Preserves Mail Range 2B of `[ap:TDTYRZ]` revision 4 in `scripts/engine/msg/store.py` beside published Range 2A custody/disposition/hydration, and `[ap:OTCZEW]` revision 4 Split B (`3f7962897`): single `engine/state/messages.py` failure-supervisor router and committed-close-fenced emitter shared by OpenCode `plugins/turn-failure-notice.ts` → `oc.sh room report-turn-failure` (with off-tx `Room.opencode_live_context` enrichment) → `sessions.report_native_turn_failure`, Neon `sessions.record_output`, and Claude F1 `login/fillers.py::x13_hook`. Next-pause delivery, `[ap:AOSNVP]` Items 2–4 and Wave 30 Unit 4 Chain 1 cuts remain intact. Capture-gated Context Split C Claude `result.is_error` remains excluded / unbuilt; no activation is implied.
+**Status:** Updated over published main `c320b4f79` (Launch Phase B `3a027e8e3` current last-stop `stop_note` on `state` v11 / 52 session columns / floors 9/9) with accepted `[ap:2NMN5L]` rev 3 core F5 supervision deadline ownership (worker/helper shared supervisor routing, exact waiting-head preservation, X5 coverage-interval and X6 recipient-close recurrence, finite F5 startup adoption of quiet handled root/carry sets before `READY=1`, and owner-verified current F5 `program-blocked:` notices to `role:primary`), beside Mail Range 2B (`[ap:TDTYRZ]` rev 4), `[ap:OTCZEW]` rev 4 Split B (`3f7962897`), next-pause delivery, `[ap:AOSNVP]` Items 2–4, and Wave 30 Unit 4 Chain 1 cuts. *(Capture-gated Context Split C Claude `result.is_error` remains excluded / unbuilt; no activation is implied.)*
 
 A session's managed lifecycle is recorded strictly in `engine.sqlite3:sessions` (`state` v11: 52 session columns including Step 10 `app_act` and nullable Step 11 `stop_note`; `Room.session` exposes 51 non-secret columns excluding `binding_sha256`; `messages` has 36 columns including `ref`). Every state transition is written by its single owning act at the moment it occurs: start/seat, message delivery (`Mail`), ring/check-in (`oc.sh ring` / `oc.sh checkin`), stop verb (`oc.sh card --covers M-‹n›`), and explicit close (`request_close` + `I-8` engine stop). There is no Switchboard or inferred idle/stall detector.
 
@@ -18,25 +18,39 @@ Every message kind, including a correlated ask, defaults to steering delivery. N
 
 Turn-boundary preservation stays with its existing owners: `sessions.stop` guards closing or quick-auto-sealing Neon sessions against `_owed_messages` and `messages.due_waiting_messages` (`waiting_mail_pending` full rollback); `Mail.step` Step 2 delegates sender-target resolution to `state_messages.resolve_sender_notice_target` for both qualifying `session_closed` returns and post-acceptance `program-blocked:` notices on open `holder_closed`/`no_holder` programs (leaving waiting program mail strictly `waiting`); launch admission retains the single chooser and background-seat policy. Recipient eligibility lives in ONE delivery-aware evaluator (`engine.msg.worker.inspect_recipient`, shared by `MailWorker.check_claim_predicates` and `Room.recipient_disposition`) paired with `format_delivery_disposition`: `oc_steer`, `oc_ask`, `oc_room` (`_mail_answer` / `_mail_send`), and `oc_engage` converge on it (surfacing closed/absent holders, explicit `--queue` Neon turn-boundary holds, and `not known`/`passing` holds without false holds on ordinary steering). `Room.ask_obligation` separates `mail_state`, `covered`, `custodian`, `sender_disposition`, answer chain (`_resolve_answer_chain`), and qualifying recorded rulings under the Priority 1–7 precedence table (never reading `replied_at` as answeredness); `compose_delivered_text` and `oc_room._format_mail_row` expose stored `messages.reply_to` directly.
 
-## 1. Session state machine, Mail/Ring delivery, and O22 deadline supervision
+## 1. F5 deadline ownership, coverage/close recurrence, and finite startup adoption
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Open: sessions.start() / sessions.seat()<br/>(F5 X1/X2 writes initial check-in deadline ring<br/>from config/seat_roles.toml [check_in_s])
-
-    state Open {
-        [*] --> WaitingInput: covered_seq == latest passed_seq
-        WaitingInput --> OwesWork: Keeper Mail.step passes M-n<br/>(passed_seq > covered_seq · F5 X3 claim)
-        OwesWork --> OwesWork: oc.sh checkin [--until T]<br/>(Deadlines.checkin refreshes deadline ring & last_checkin_at)
-        OwesWork --> WaitingInput: oc.sh card --‹kind› --covers M-n<br/>(sessions.stop I-7 · F5 X5 / F8 X5)
-        OwesWork --> DeadlineRung: deadline ring M-d fires at until<br/>(surfaced to reporting_seat_for -> Manager / Conductor · O22)
-        WaitingInput --> BaseGone: I-9 OS process gone (Claude/Neon)<br/>(wake='gone:‹session›' · base-gone: ring)
-    }
-
-    Open --> CloseRequested: oc.sh seat close / oc.sh room close /<br/>oc.sh card --close / oc_seal.seal / oc-seat-cutoff (X19)<br/>(sessions.request_close sets close_requested_at · F5 X6)
-    CloseRequested --> Closed: oc_seat._stop_session_engine (I-8)<br/>+ clear_run_scope_after_drain
-    Closed --> [*]
+flowchart TB
+    INIT[Existing Keeper.run initialization] --> CAP[Existing arm_capture]
+    CAP --> SELECT[F5 finite snapshot: current heads and exact root plus carry sets; close reader]
+    SELECT --> ADOPT[F5 owner transaction: recheck pointer, complete report set, actual coverage, current holds and owed input]
+    ADOPT -->|covered member and no current Mail work; original at time| F5[F5 Deadlines.issue: one monotonic current head]
+    ADOPT -->|current Mail work or uncertainty remains| MAIL
+    ADOPT --> READY[Existing READY notification, then ordinary Mail passes]
+    READY --> MAIL[Existing Mail loop and native delivery / carries]
+    START[Existing start / seat / claim hooks] --> F5
+    PLAN[Standing caller deliberately chooses its permitted wait and check-in intention] --> CHECK[checkin --until D: explicit intention; sole last_checkin_at writer]
+    CHECK --> F5
+    WAKE[Existing authorized wake or scheduled notice] --> CALLER[Caller handles actual input]
+    CALLER --> PLAN
+    STOP[Core sessions.stop: old and new coverage sequence in one transaction] --> X5[F5 X5: handle newly covered current reports before own exemptions; preserve own waiting head]
+    X5 -->|subject still owes work| F5
+    X5 -->|subject finished and no work owed| RETIRE[Existing waiting-head retirement]
+    F5 --> ROUTE[Workers/helpers: existing shared supervisor router; other destinations unchanged]
+    ROUTE --> RING[Existing deadline ring to canonical supervisor address]
+    RING --> MAIL
+    MAIL --> SUP[Actual current supervisor]
+    SUP --> STOP
+    MAIL -->|current F5 report blocked on open unheld / closed-holder program| BLOCK[Existing keyed program-blocked notice to role:primary; original stays waiting]
+    MAIL -->|uncertain write| UNKNOWN[Existing not known outcome and primary notice]
+    CLOSE[Explicit Manager or normal self close] --> X6[Existing X6: preserve current reports stranded by recipient close; retire own heads]
+    X6 -->|still owed subject; original due time| F5
+    X6 --> RETIRE
+    ROOM[Existing Room deadline and Mail readback] -.-> F5
 ```
+
+F5 `Deadlines` owns one monotonic current head per subject (`session_supervision.deadline_n`/`deadline_id`), exact report recognition (`Deadlines.current_report` via `root_of` + UNIQUE `deadline_id`), worker/helper routing via `state.messages.resolve_supervisor_targets(..., message_row=None)` (non-worker `reporting_seat_for`, `role:primary` automatic exemption, and `base-gone:` unchanged), exact waiting-head preservation in `X5` across applicable non-primary callers (workers, helpers, Conductors, and standing Inbox/Allocator/Desk holders), coverage-interval re-arm (`after_report_coverage`, using `previous_covered_seq` before own exemptions), recipient-close preservation at the original `at:` time (`after_recipient_close`), and finite startup adoption (`adopt_covered_reports`, once in `Keeper.run` after `arm_capture` and before `READY=1`, reading `{R} ∪ {carry_of = R.id}` via `idx_messages_carry_of`, closing its snapshot before per-candidate owner transactions that recheck the complete set, coverage, holds, and `owes_work`, with current Mail work taking priority). `oc.sh checkin [--until T]` remains the sole `last_checkin_at` writer; `card --waiting --until T` remains program stance; `BoundFillerContext.send_ring` validates recipients via `engine.msg.vocab.parse_recipient`; and `_evaluate_program_blocked_notice` admits owner-verified current F5 reports directly to `role:primary` without CLI-warning suppression while leaving ordinary rings and non-F5 mail unchanged. *(Tolerated D2-022: unrecorded repeated holder reuse around the one-shot startup snapshot can leave a newly eligible omitted head without a guaranteed act; ordinary handover carries, tolerated X6 replacement on outgoing close, and historical delivered notices add no registry or recall subsystem.)*
 
 ## 2. Message, Ask, Disposition, Obligation, Quick Launch, and Check-in boundaries (`[ap:AOSNVP]` + Range 2 `[ap:TDTYRZ]`)
 
@@ -60,7 +74,7 @@ flowchart LR
     end
 
     subgraph LOOP["Single Delivery Loop &amp; Close"]
-        KPR["oc-engine.service (Keeper · Mail.step · R1 + Range 2B)<br/>Step 2: qualifying session_closed returns -> resolve_sender_notice_target -> session-closed:<mid>:<target>;<br/>open program: waiting &amp; due &amp; holder_closed/no_holder (closed &gt;= created_at OR sender closed/non-session)<br/>-> KEEP waiting + snapshot key precheck -> tx-revalidated program-blocked:<mid>:<holder_token>:<target><br/>Step 3: check_claim_predicates -> inspect_recipient (Neon steers overlap passed prompts;<br/>explicit queues hold; passing/not known hold; older queues never strand steers)<br/>F6 X14 schedules inbox/desk independently of native delivery"]
+        KPR["oc-engine.service (Keeper · F5 startup adoption + Mail.step)<br/>Startup: arm_capture -> Deadlines.adopt_covered_reports (finite root+carry set, current-Mail priority) -> READY=1<br/>Step 2: qualifying session_closed returns -> resolve_sender_notice_target -> session-closed:<mid>:<target>;<br/>open program: waiting &amp; due &amp; holder_closed/no_holder (non-F5 mail + owner-verified current F5 reports -> role:primary)<br/>-> KEEP waiting + snapshot key precheck -> tx-revalidated program-blocked:<mid>:<holder_token>:<target><br/>Step 3: check_claim_predicates -> inspect_recipient (Neon steers overlap passed prompts;<br/>explicit queues hold; passing/not known hold; older queues never strand steers)<br/>F6 X14 schedules inbox/desk independently of native delivery"]
         CLOSE["Manager close act (O22)<br/>oc.sh seat close S | oc.sh room close S<br/>-> request_close + oc_seat._stop_session_engine"]
     end
 

@@ -322,7 +322,6 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
             "seed desk deadline",
             ctx=_f5_ctx(),
             sender="claude-host",
-            to="role:primary",
             now=_NOW,
         )
     _seed_session_row(
@@ -842,7 +841,7 @@ def test_stop_guarded_close_records_stand_down(monkeypatch: pytest.MonkeyPatch) 
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        Deadlines.issue(tx, "cc-desk-1", _NOW + 1800.0, "desk start", ctx=_f5_ctx(), sender="claude-host", to="role:primary", now=_NOW)
+        Deadlines.issue(tx, "cc-desk-1", _NOW + 1800.0, "desk start", ctx=_f5_ctx(), sender="claude-host", now=_NOW)
 
     # Refuses primary role.
     with pytest.raises(oc_standing.StandingError) as exc_prim:
@@ -1042,7 +1041,7 @@ def test_seating_renews_largest_n_deadline_with_supersedes() -> None:
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        dl1 = Deadlines.issue(tx, "oc-adopt-1", _NOW - 60.0, "prior start", ctx=_f5_ctx(), sender="mgr-primary-1", to="role:primary", now=_NOW - 100.0)
+        dl1 = Deadlines.issue(tx, "oc-adopt-1", _NOW - 60.0, "prior start", ctx=_f5_ctx(), sender="mgr-primary-1", now=_NOW - 100.0)
         tx.execute("UPDATE messages SET state = 'passed', passed_at = ? WHERE id = ?", (_NOW - 50.0, dl1["deadline_id"]))
 
     # Seating oc-adopt-1 onto role:inbox (#1) triggers F5 X2 issuing deadline:oc-adopt-1:2 superseding dl1.
@@ -1068,7 +1067,7 @@ def test_seating_renews_largest_n_deadline_with_supersedes() -> None:
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        live_dl = Deadlines.issue(tx, "oc-adopt-2", _NOW + 1800.0, "live start", ctx=_f5_ctx(), sender="mgr-primary-1", to="role:primary", now=_NOW)
+        live_dl = Deadlines.issue(tx, "oc-adopt-2", _NOW + 1800.0, "live start", ctx=_f5_ctx(), sender="mgr-primary-1", now=_NOW)
     ho2 = oc_standing.hand_over(
         "inbox",
         to="oc-adopt-2",
@@ -1171,7 +1170,7 @@ def test_holder_single_role_and_all_four_with_deadline_and_stand_down(
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        dl = Deadlines.issue(tx, "oc-inbox-5", _NOW - 10.0, "inbox start", ctx=_f5_ctx(), sender="mgr-p-1", to="role:primary", now=_NOW - 100.0)
+        dl = Deadlines.issue(tx, "oc-inbox-5", _NOW - 10.0, "inbox start", ctx=_f5_ctx(), sender="mgr-p-1", now=_NOW - 100.0)
         tx.execute("UPDATE messages SET state = 'passed', passed_at = ? WHERE id = ?", (_NOW - 5.0, dl["deadline_id"]))
 
     # Stand down inbox so stood_down=True surfaces beside close_requested_at.
@@ -1663,3 +1662,67 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
         assert rec_bg["outcomes"][0]["status"] == "refused"
         assert rec_bg["outcomes"][0]["code"] == "neon_forbidden_for_background"
         assert seen_neon_allowed[-1] == (bg_ladder, False)
+
+
+# ------------------------------------------------------------------ 18. A23 planned-wait launch instructions (§3.7)
+
+
+def test_standing_launch_instructions_pair_planned_wait_with_explicit_checkin() -> None:
+    """A23: Real load_standing_roles carries exact §3.7 planned-wait instructions while keeping primary & non-instruction fields unchanged."""
+    roles = oc_standing.load_standing_roles()
+
+    inbox_instr = roles["inbox"].instructions
+    assert "Start every pass with `oc.sh checkin` before any work." in inbox_instr
+    assert (
+        "Before a deliberately planned wait, choose and record the check-in intention that goes with that wait "
+        "using oc.sh checkin --until T, then make the covering waiting stop."
+    ) in inbox_instr
+    assert (
+        "Bare checkin at pass start records the default work-time promise; "
+        "it does not automatically describe a later planned return."
+    ) in inbox_instr
+    assert (
+        "Keep the existing scheduled notice and arm no private timer for this duty; "
+        "do not claim an exact scheduled delivery that is not established."
+    ) in inbox_instr
+
+    alloc_instr = roles["allocator"].instructions
+    assert "Start every pass with `oc.sh checkin` before any work." in alloc_instr
+    assert (
+        "After choosing an authorized next wake, record the intended check-in explicitly "
+        "with oc.sh checkin --until T before the covering waiting stop."
+    ) in alloc_instr
+    assert "A wake receipt and a supervision promise remain distinct." in alloc_instr
+    assert (
+        "Preserve the separately unresolved allocator scheduling/completion/coverage obligations; "
+        "this sentence does not implement them."
+    ) in alloc_instr
+
+    desk_instr = roles["desk"].instructions
+    assert "Start every pass with `oc.sh checkin` before any work." in desk_instr
+    assert (
+        "If the dispatcher deliberately chooses a permitted planned wait, choose and record the corresponding "
+        "check-in intention with oc.sh checkin --until T before its covering waiting stop."
+    ) in desk_instr
+    assert (
+        "This creates no new Desk scheduling duty or permission and does not change dispatcher delivery or decision authority."
+    ) in desk_instr
+
+    # role.primary remains unchanged (no oc.sh checkin) and every non-instruction scalar is preserved.
+    assert "oc.sh checkin" not in roles["primary"].instructions
+    assert roles["primary"].title == "Manager"
+    assert roles["primary"].dock == "adee3c89"
+    assert roles["primary"].template == ""
+    assert roles["primary"].ladder == ""
+    assert roles["primary"].row == "MANAGER"
+    assert roles["primary"].recoverable is False
+    assert (roles["inbox"].title, roles["inbox"].dock, roles["inbox"].template, roles["inbox"].ladder, roles["inbox"].row, roles["inbox"].recoverable, roles["inbox"].context_target) == (
+        "Inbox", "5d596123", "[ap:MUYUJ9]", "inbox_agent", "MGR_TOOL.inbox", True, 0.30
+    )
+    assert (roles["desk"].title, roles["desk"].dock, roles["desk"].template, roles["desk"].ladder, roles["desk"].row, roles["desk"].recoverable, roles["desk"].context_target) == (
+        "Desk", "[ap:S1GYXQ]", "[ap:DGIFE2]", "desk_dispatcher", "MGR_TOOL.desk", True, None
+    )
+    assert (roles["allocator"].title, roles["allocator"].dock, roles["allocator"].template, roles["allocator"].ladder, roles["allocator"].row, roles["allocator"].recoverable, roles["allocator"].context_target) == (
+        "Allocator", "[ap:5HJ140]", "[ap:S9M5VD]", "allocator_agent", "MGR_TOOL.allocator", True, None
+    )
+

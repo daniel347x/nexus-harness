@@ -906,7 +906,7 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
         assert w1_dl["auto_resume_on_mail"] == 1
         assert w1_dl["last_checkin_at"] is None
         assert w1_dl["message"]["sender"] == "claude-host"
-        assert w1_dl["message"]["to"] == "role:inbox"
+        assert w1_dl["message"]["to"] == "role:primary"
         assert w1_dl["message"]["key"] == "deadline:agy-w1:1"
 
         agy_mgr_dl = room.deadline("agy-mgr")["data"]

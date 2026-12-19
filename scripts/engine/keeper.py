@@ -23,12 +23,13 @@ from typing import Any
 
 import allocator_providers
 
+from . import identity
 from .msg.store import Mail
 from .msg.worker import DEFAULT_HALT_LOCK
 from .room import Room
-from .state import CoreExtensions, process as state_process
+from .state import CoreExtensions, FillerLoadError, StateRefused, process as state_process
 from .store import StaleBuildError, Store
-from .supervision import UnitNotices
+from .supervision import Deadlines, UnitNotices
 
 PASS_SECONDS = 5.0
 
@@ -168,9 +169,9 @@ class Keeper:
 
     # @beacon[
     #   id=engine@Keeper.run,
-    #   slice_labels=opc-engine,opc-mail,
+    #   slice_labels=opc-engine,opc-mail,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Main-thread loop for oc-engine.service (U4-P2): arms capture before sending READY=1 once, executes Mail.step passes every PASS_SECONDS, sends WATCHDOG=1 strictly from the loop's own main thread only when a pass has zero errors, installs no SIGTERM handler, and closes store + exits 75 on StaleBuildError.,
+    #   comment=Main-thread loop for oc-engine.service (U4-P2 + [ap:2NMN5L] rev 3): arms capture, runs one finite F5 startup adoption (Deadlines.adopt_covered_reports via self.exts or load_extension_fillers -> context_for('F5'), propagating missing-binding/read failures) before sending READY=1 once, then runs the unchanged Mail.step pass cadence every PASS_SECONDS with main-thread WATCHDOG=1 on zero-error passes, no SIGTERM handler, and exit 75 on StaleBuildError.,
     # ]
     def run(
         self,
@@ -180,12 +181,37 @@ class Keeper:
         out: Callable[[str], Any] | None = None,
         arm_capture: Callable[[], Any] | None = None,
     ) -> None:
-        """Run passes every `PASS_SECONDS`; send `READY=1` once before pass 1 and `WATCHDOG=1` on clean passes."""
+        """Run finite F5 startup adoption before `READY=1`, then `Mail.step` passes every `PASS_SECONDS`."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Keeper.run must execute on the main thread")
         try:
             if arm_capture is not None:
                 arm_capture()
+            if self.exts is not None:
+                startup_exts = self.exts
+            else:
+                try:
+                    startup_exts = identity.load_extension_fillers()
+                except FillerLoadError as exc:
+                    if exc.piece == "F5":
+                        raise StateRefused(
+                            "required_piece_missing:F5",
+                            f"required filler F5 failed to load for startup adoption: {exc.message}",
+                            details={"piece": "F5", "interface": "adopt_covered_reports"},
+                        ) from None
+                    raise
+            f5_ctx = startup_exts.context_for("F5")
+            if f5_ctx is None:
+                raise StateRefused(
+                    "required_piece_missing:F5",
+                    "required F5 BoundFillerContext is not bound in CoreExtensions for startup adoption",
+                    details={"piece": "F5", "interface": "adopt_covered_reports"},
+                )
+            Deadlines.adopt_covered_reports(
+                self.store,
+                ctx=f5_ctx,
+                now=float(self.clock()),
+            )
             self.notify("READY=1")
             done = 0
             while passes is None or done < passes:

@@ -112,7 +112,7 @@ class BoundFillerContext:
         supersedes: int | None = None,
         now: float | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Insert a key-family-bound supervision ring (`kind='ring'`, `delivery='steer'`) to a reporting seat."""
+        """Insert a key-family-bound supervision ring (`kind='ring'`, `delivery='steer'`) to a canonical reporting recipient."""
         from .messages import _send_ring_bound
 
         return _send_ring_bound(
