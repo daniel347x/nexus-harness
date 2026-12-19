@@ -167,7 +167,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         JSON.stringify(composer())===controls&&part('quotas').textContent.includes('39% used'));
       f.evidenceMode='absent';await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'older status envelopes leave quota, Send and Refine in place',
-        part('evidence').textContent==='GPT work evidence unavailable.'&&part('ledger').textContent==='Ledger cutoff unavailable.'&&
+         part('evidence').textContent.includes('different evidence shape')&&
+         part('ledger').textContent.includes('current evidence read has no ledger cutoff')&&
         JSON.stringify(composer())===controls&&part('quotas').textContent.includes('39% used')&&f.posts.length===0);
       f.evidenceMode=null;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       const gptStatusReads=()=>f.requests.filter(r=>r.url==='/api/chatgpt/accounts').length;

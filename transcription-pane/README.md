@@ -5305,13 +5305,16 @@ reset becomes **?**, and an unmapped native login never borrows the default Code
 **Refresh quota / active** is a deliberate read; it never selects. A missing or broken optional quota
 mapping does **not** disable a valid saved-native Switch.
 
-**GPT work login** shows when the viewed saved login last had a native GPT completion with a
-qualified billing sample. It gives the original date and age, marks evidence stale at 24 hours,
-and reports unverified or unavailable rather than filling in from another login. The billing sample
-does not prove which credential the request actually used or whether that login works now. The
-ledger cutoff and its age are separate from the completion clock, and the ledger may lag. A recent,
-explicit native OpenAI authorization or grant problem can appear with **affected login unknown**.
-Generic HTTP errors, transport, quota and provider-unknown events do not trigger this notice.
+**GPT work login** needs a dated account display of completed and failed requests, with
+independent failure presentation. The current `chatgpt_accounts.login_evidence` reads
+`Room.proxy_exchanges_by_account` using declared wire-account identities and returns `status`,
+`evidence_kind: sent_and_answered` and per-account `last_completed`/`last_failed`, with no age threshold
+or ledger cutoff. Live active selection, Codex auth presence and inference usability remain separate.
+`ChatGptSwitch.status` forwards that evidence unchanged and names a failed evidence read.
+The browser expects a different evidence shape (`state: available`, `last_success`, sample source
+and `unattributed_failures`), so it does not render those current completed/failed account records.
+Its unavailable message is a display gap, not proof of no work or a bad login. Dated work and failure
+presentation remain required; neither a billing sample nor an account switch implements them.
 **Codex quota** is separate and does not prove the work login. Its stale warning is quieter and
 keeps historical numbers readable. Neither reading gates Switch, Send or Refine. **Login renewal guide**
 opens [ap:MKM0TW] in the desktop View pane or sheet, or the phone's View tab, without replacing
@@ -5325,23 +5328,15 @@ including its proxy retries, keeps its old Authorization**; it has not migrated.
 confirmed stuck old-login request is a separate exact-session operator action (runbook [ap:D8NOYW]),
 not part of this switch.
 
-The pane strictly resolves the requested ID against fresh **saved OpenAI** entries and uses the
-shared switch-and-prove operation (`bash scripts/oc.sh chatgpt_accounts use LABEL` for a mapped CLI label).
-It calls native `Credential.activate` once, then
-waits for the public available catalog in the service default, probe and running-session Locations
-observed before and after one low-effort exact-model `OK` turn; idle/new Locations are not certified.
-The named probe is deleted without a title turn; a cleanup failure names that probe, not a failed
-login, and does not undo a working selection. Confirmed means that catalog and exact-model proof,
-not a selection readback or a 204. When a change fails verification it activates the previous saved
-login again and verifies it the same way, then reports a verified restoration or an unverified
-outcome with the actual active login; a failure on the already-active login restores nothing. There
-is no automatic replay and no restart. Pending, confirmed, failed, conflict/changed and uncertain
-outcomes stay visible. Lost replies and reloads **read the same caller-ID receipt**, never replay
-selection. A historical confirmed receipt does not move the active badge after a later CLI/device
-switch. If the active login changed since the view, no different selection is blindly replayed:
-review the fresh login and deliberately Switch again. Native activation has no compare-and-set/epoch,
-so an external CLI race cannot be atomically excluded; an observed third-party selection is reported
-and left alone.
+The pane resolves the requested ID against fresh **saved OpenAI** entries and calls
+`oc_chatgpt_accounts.use_account` (`bash scripts/oc.sh chatgpt_accounts use LABEL` for a mapped CLI label).
+The act is observational preflight, one activation POST and live `GET /api/integration` readback:
+not engine CAS, and last writer wins. A preflight conflict sends no POST. A matching readback gives
+`switched`/`switched_not_verified`; an already active target gives `unchanged`. There is
+no verification turn, retry or rollback. An HTTP refusal is `failed`; a lost activation reply or unreadable
+readback is `not_known`, not an assumed selection or restoration. The next real request supplies work evidence.
+The App relays the result synchronously and keeps no caller-ID receipt store. Lost replies and
+reloads read current selection, never replay the switch. Native selection alone owns the active badge.
 
 #### One-time operator enrollment (not performed by the app)
 
@@ -5365,10 +5360,9 @@ opencode auth list --format json                                    # public lab
 
 The full procedure and its failure cases: Workflowy runbook [ap:D8NOYW] § *ChatGPT accounts*.
 For a Manager or scripted switch use `bash scripts/oc.sh chatgpt_accounts use ‹label›`: it
-activates the mapped login, waits for the observed catalogs, requires one exact
-`openai/gpt-6.1-sol-fast` `OK` turn and activates the previous login again, verified, on failure;
-`chatgpt_accounts status --json` adds passive work login evidence beside the catalog verdict, with
-no model turn and no switch.
+performs the same observational preflight, activation and live readback, with
+no verification turn, retry or rollback. `chatgpt_accounts status --json` reads current selection
+and passive Room proxy-exchange evidence, with no model turn and no switch.
 
 Keep the first login saved—no logout or credential copying. There is no `--label` login flag; native
 labels may be `OpenAI`, `OpenAI 2`, etc. Enrollment can select the newly created login, so reread the
@@ -5417,19 +5411,17 @@ fixed IDs, never provider/URL/argv/path overrides:
   credential_label,detail}, mapping,error,operation}`. `quota.state` is mapped/missing/invalid/unmapped;
   mapping failure never removes a saved-native row. Only `active.known` plus its actual ID determines
   active badges; array order is native order, not alphabetic. The additive `login_evidence` block
-  follows [the usage ledger contract](../docs/usage-db.md#chatgpt-work-login-evidence), or is null if
-  the optional read fails. The same public inventory observation and a witnessed mapping bind its
-  account rows to the displayed IDs; a concurrent remap can drop account attribution without
-  dropping the inventory or ledger cutoff. No provider request, refresh or new poll comes from this block.
+  is the current [Room evidence read](../docs/usage-db.md#billing-and-login-evidence), or null with
+  `login_evidence_error` if that read raises. No browser-shape conversion, ledger cutoff or age
+  classification occurs in `ChatGptSwitch.status`; the display mismatch above remains unresolved.
 - `POST /api/chatgpt/account-switch`: exactly `{schemaVersion:1, backend:"chatgpt", credentialId,
-  operationId, expectedActiveCredentialId:ID|null}`. The intent (target + expected prior ID) is immutable
-  for that caller ID. Returns the account envelope with its receipt, 202 while pending/attempting,
-  200 after a terminal outcome. Changed intent under the same ID is 409, not another activation.
-- `GET /api/chatgpt/account-switch[?operationId=…]`: fresh account truth plus that historical receipt
-  (or null), with the same optional evidence as the accounts GET. Receipt fields include `id,credentialId,label,phase,detail,attempted,
-  startedAt,updatedAt,finishedAt,activeAtFinish`; phases end in confirmed/failed/changed/conflict/uncertain.
-  Native has no idempotency receipt: the pane's private SQLite journal records attempts/outcomes only,
-  never a second selector. After a pane crash an abandoned pending intent becomes uncertain, not replayed.
+  operationId, expectedActiveCredentialId:ID|null}`. The operation ID is validated and echoed, not
+  retained as an idempotency key. A successful handler call returns 200 with fresh inventory and
+  the act's `operation` and `result`, including a named failed or not-known act. Each explicit
+  request calls the act once; the browser does not replay a lost reply.
+- `GET /api/chatgpt/account-switch[?operationId=…]` is the same current status as the accounts GET.
+  The optional `operationId` is accepted but does not select a historical receipt.
+  There is no private journal, receipt lookup or pending recovery.
 - `GET /api/chatgpt/usage?credentialId=ID[&refresh=1]`: `{schemaVersion:1,backend:"chatgpt-usage",
   credentialId,quotaState,now,observedAt,ageSeconds,refreshing,retryAt,error,chatgpt}`. The existing
   `ChatGptUsage`/`UsageReadings` owners share default-active and named caches by full native/mapping/home
@@ -5441,14 +5433,15 @@ fixed IDs, never provider/URL/argv/path overrides:
 `static/chatgpt-accounts.js` auto-mounts `[data-chatgpt-accounts]`; `window.OCChatGPTAccounts.mount/get(root)`
 returns `refresh(forceQuota=false)`, `viewAccount(id)`, `readQuota(id,force=false)`, `switchAccount()`,
 `paintQuota()` and a diagnostic `snapshot()`. The provider-specific controller shares quota CSS, not
-Claude's wait/restart/Cancel machinery. Its browser intent key is `pane_chatgpt_account_switch_v1`;
+Claude's wait/restart/Cancel machinery. It writes no browser intent key;
 the provider-scoped document event is `oc-chatgpt-account-switch` (`detail.provider:"openai"`), never
 Claude's reconnect event. On the phone this owner alone paints GPT quota, plan and banked captions:
 late default `/api/usage` polls cannot overwrite the viewed account. Generic OpenCode Managers/Send/
 Refine/model controls remain a separate integration, reusable through these fixed account contracts.
 
-**Activation after integration:** one guarded **pane-only** `transcription-pane/start.sh restart`, then
-reload desktop and phone. No OpenCode/proxy/Claude restart is needed to select accounts. Operator
+**Activation after integration:** `transcription-pane/start.sh restart FIRST`, then
+reload desktop and `/m` and verify actual resident ancestry. Publication does not activate resident
+bytes or replace old stored prompts. No OpenCode/proxy/Claude restart is needed to select accounts. Operator
 acceptance still needs the real second login/mapping if desired, desktop and physical phone/Tailscale
 viewing, A → B → A actual active-ID checks and a short new call per login. Offline fixtures do not prove
 real credentials, quota binding, billing or physical-phone behavior.
