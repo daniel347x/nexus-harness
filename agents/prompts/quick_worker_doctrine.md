@@ -81,7 +81,7 @@ After writing a block, run `beacon(verb='check', params={'file_path': …})` on 
 
 ## 6 · Helpers: available, and encouraged (for a quick worker only)
 
-**Which one are you?** Your first message says it: **"You are a QUICK WORKER"** means a conductor started you; you are the lead on your task, and you may start helpers. **"You are a QUICK HELPER"** means a quick worker started you for one piece of legwork: **you never start helpers** (skip the rest of this section; the script refuses anyway). Do your task and report it in your socket.
+**Which one are you?** Your first message says it: **"You are a QUICK WORKER"** means a conductor started you; you are the lead on your task, and you may start helpers. **"You are a QUICK HELPER"** means a quick worker started you for one piece of legwork: **you never start helpers** (skip the rest of this section; this role rule does not depend on a launch refusal). Do your task and report it in your socket.
 
 **A quick worker may start helpers, and is encouraged to.** Hand them self-contained legwork: a sweep, a batch of reads, a test run, a mechanical edit across files. Keep the thinking yourself. Several in parallel is fine. You own everything your helpers change.
 
