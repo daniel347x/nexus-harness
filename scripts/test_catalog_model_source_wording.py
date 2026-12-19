@@ -1,5 +1,6 @@
 """Catalog-authority wording checks without launching a seat or reading live usage."""
 from pathlib import Path
+import tomllib
 
 import pytest
 
@@ -8,6 +9,27 @@ import prompt_composer
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("name", [
+    "quick-fable51-high", "quick-fable51-max", "quick-fable51-medium", "quick-fable51-xhigh",
+    "quick-fable52-high", "quick-fable52-max", "quick-fable52-medium", "quick-fable52-xhigh",
+    "quick-haiku55-high", "quick-haiku55-low", "quick-haiku55-max",
+    "quick-haiku55-medium", "quick-haiku55-xhigh",
+    "quick-opus55-high", "quick-opus55-max", "quick-opus55-medium", "quick-opus55-xhigh",
+])
+def test_claude_quick_descriptions_name_declared_doctrine_not_legacy_input(name):
+    catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))
+    entry = catalog["agents"][name]
+    text = entry["description"]
+    assert "agents/prompts/quick_worker_doctrine.md" in text
+    assert "claude_quick_worker" in text
+    assert "Source composition, native delivery and effective instruction loading are separate" in text
+    assert "quick-worker/AGENTS.md" not in text
+    assert "quick-worker folder's AGENTS.md" not in text
+    assert entry["backend"] == "claude-code"
+    assert entry["install_in_opencode"] is False
+    assert entry["body_template"] == "quick_worker"
 
 
 def test_quick_doctrine_names_the_catalog_model_source():

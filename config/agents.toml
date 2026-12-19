@@ -875,7 +875,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable51-max]
 mode = "subagent"
@@ -886,7 +886,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable51-medium]
 mode = "subagent"
@@ -897,7 +897,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable51-xhigh]
 mode = "subagent"
@@ -908,7 +908,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable52-high]
 mode = "subagent"
@@ -919,7 +919,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable52-max]
 mode = "subagent"
@@ -930,7 +930,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable52-medium]
 mode = "subagent"
@@ -941,7 +941,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-fable52-xhigh]
 mode = "subagent"
@@ -952,7 +952,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-glm53-flashx]
 mode = "subagent"
@@ -1083,7 +1083,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-haiku55-low]
 mode = "subagent"
@@ -1094,7 +1094,7 @@ effort = "low"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL LOW] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL LOW] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-haiku55-max]
 mode = "subagent"
@@ -1105,7 +1105,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-haiku55-medium]
 mode = "subagent"
@@ -1116,7 +1116,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-haiku55-xhigh]
 mode = "subagent"
@@ -1127,7 +1127,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-kimi-k3-or]
 mode = "subagent"
@@ -1208,7 +1208,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-opus55-max]
 mode = "subagent"
@@ -1219,7 +1219,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-opus55-medium]
 mode = "subagent"
@@ -1230,7 +1230,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-opus55-xhigh]
 mode = "subagent"
@@ -1241,7 +1241,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started through oc.sh seat quick; the declared claude_quick_worker profile uses agents/prompts/quick_worker_doctrine.md with Claude runtime adaptations. Source composition, native delivery and effective instruction loading are separate."
 
 [agents.quick-sol61-fast-high]
 mode = "subagent"
