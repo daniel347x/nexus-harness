@@ -90,6 +90,47 @@ def test_glossary_does_not_offer_the_native_subagent_job():
     assert "Fork" in strings
 
 
+def test_prepass_shapes_do_not_promise_a_warm_first_call():
+    text = " ".join(_load_help_strings(entry_id="shapes"))
+    for obsolete in ("starts warm", "starts its job warm", "warm from its first call"):
+        assert obsolete not in text
+    assert "cache reuse is measured" in text
+
+
+def test_prepass_shape_reading_row_is_not_a_one_time_billing_guarantee():
+    strings = _load_help_strings(entry_id="ps-heavy")
+    value = strings[strings.index("The reading") + 2]
+    assert "Paid once" not in value
+    assert "not a one-time billing guarantee" in value
+
+
+def test_conductor_prepass_help_separates_inherited_background_from_cache_warmth():
+    text = " ".join(_load_help_strings(entry_id="cd-prompts"))
+    for obsolete in ("does not start cold each time", "every prompt author start warm"):
+        assert obsolete not in text
+    for current in ("not a guaranteed warm cache", "actual first-new-call usage",
+                    "current inputs", "already-read background"):
+        assert current in text
+
+
+def test_author_fork_help_describes_short_input_and_live_socket_authority():
+    text = " ".join(_load_help_strings(entry_id="cd-p-fork"))
+    for obsolete in ("The note is included in the message", "fork_claude_prompt",
+                     "--- your socket's note, as of your start ---"):
+        assert obsolete not in text
+    for current in ("Fork of BASE_SESSION_ID (worker) for socket [ap:AUTHOR]",
+                    "not pasted into the input", "read the current socket",
+                    "cmd_fork", "background, not authority"):
+        assert current in text
+
+
+def test_author_fork_help_retains_the_session_for_same_job_corrections():
+    strings = _load_help_strings(entry_id="cd-p-fork")
+    command = next(text for text in strings if text.startswith("oc_seat.sh fork --base"))
+    assert "--keep-open" in command
+    assert any("actual Room session" in text for text in strings)
+
+
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
     value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))

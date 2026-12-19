@@ -3927,7 +3927,7 @@ window.opcHelpContent = {
       ],
       whyTitle: 'Why the shapes differ',
       why: [
-        '**A pre-pass reads once.** Every fork inherits its whole reading, so each prompt author, the consolidator and every later planner starts warm instead of reading it all again. {{ps-full|The full program}}',
+        '**A pre-pass reads once.** Each prompt author, the consolidator and every later planner inherits that completed reading as background; cache reuse is measured, not promised by the fork. Current inputs still need their assigned reads. {{ps-full|The full program}}',
         '**A cheap implementer builds exactly what it reads.** With DeepSeek the decisions move into the plan, the tests come first, a reader checks each prompt, and the work is checked from outside. {{ps-deepseek|With DeepSeek}}',
         '**The relay records many legs on one prompt.** The Conductor advances the current runtime with explicit `relay step` calls and uses the existing completion ring while a stage is in flight. Scripted landing checks, the pre-screen and the split audit remain. {{ps-relay|The relay series}}',
         '**Every seat here names its page.** Seats move on CAST and the seat ladders, so each row says where its seat is set: read that page for today\'s seat. {{ps-where|Where each seat is set}}',
@@ -3940,7 +3940,7 @@ window.opcHelpContent = {
         sub: 'with pre-passes · frontier implementers',
         lead: [
           '**The full program as it runs today: the Universal Brief Template [ap:CDRDBM].** You give the spine, the work you are thinking about (usually its implementers, sometimes a spec author or an auditor). The [[Conductor]] completes the support from the template\'s defaults without being asked: a [[pre-pass]], [[prompt author|prompt authors]], helpers almost always, a [[consolidator]] once results multiply, the [[test analyst]] above two implementers. An audit runs only when you allowed one.',
-          '**Read once, fork for each job.** The pre-pass reads the heavy background and stops. Each prompt author, the consolidator and every planner after the first is a new [[pre-pass fork|fork]] of that finished reading, so it starts warm. The workers run light: each is a fresh quick worker on the prompt a fork wrote for it.',
+          '**Read once, fork for each job.** The pre-pass reads the heavy background and stops. Each prompt author, the consolidator and every planner after the first is a new [[pre-pass fork|fork]] of that finished reading, with inherited background rather than a guaranteed warm first call. The workers run light: each is a fresh quick worker on the prompt a fork wrote for it.',
         ],
         cards: [
           {cat: 'ib-in', title: 'Forks of a pre-pass', lines: [
@@ -3972,7 +3972,7 @@ window.opcHelpContent = {
             back: 'The seat ladders [ap:UM3CSW], `spec_authors` (role `pre-pass / base`); how it runs: SEATS [ap:H7FOFB] §4c.',
             brief: [
               {title: 'Why', lines: [
-                'Reading is the expensive part of every author\'s job. Done once, every fork inherits the whole reading conversation and starts its job warm, instead of each author paying for the same reading again.',
+                'Reading is the expensive part of every author\'s job. A fork inherits the completed reading conversation instead of repeating those tool reads. Its first-new-call usage establishes actual cache reuse and cost; inherited reading does not guarantee a cache hit or eliminate new assigned reads.',
               ]},
             ],
             fields: [
@@ -4450,8 +4450,8 @@ window.opcHelpContent = {
           {table: {
             columns: ['', 'Without pre-passes', 'With pre-passes, today'],
             rows: [
-              ['A prompt author', 'A full seat, started fresh for each prompt, reading everything itself.', 'A fork of a finished pre-pass, warm from its first call.'],
-              ['The reading', 'Paid by every author, every time.', 'Paid once; every fork inherits it.'],
+              ['A prompt author', 'A full seat, started fresh for each prompt, reading everything itself.', 'A fork of a finished pre-pass with inherited reading; its first-call cache result is measured.'],
+              ['The reading', 'Paid by every author, every time.', 'One completed reading inherited by each fork, not a one-time billing guarantee.'],
               ['A worker with no author', 'Dispatched to read its manual, clauses and material itself.', 'The same: the heavy path, an exception with its reason written down.'],
             ],
           }},
@@ -5183,7 +5183,7 @@ window.opcHelpContent = {
         sub: 'the reading pass and its forks',
         lead: [
           '**A worker starts with almost nothing: one prompt. Who writes that prompt is one of the Conductor\'s most important choices.** There are three possible writers: the Conductor itself, the Manager, or a **prompt author**, an agent whose whole job is to read what the worker would have read and write its prompt.',
-          'A prompt author does not start cold each time. The heavy reading is done **once**, by a reading pass called a [[pre-pass]], which then stops. Each new prompt is written by a fresh **fork** of that finished reading: a copy that already holds the background and is told, by a note of its own, exactly whose prompt to write.',
+          'A prompt author inherits already-read background, not a guaranteed warm cache. The heavy reading is done **once**, by a reading pass called a [[pre-pass]], which then stops. Each new prompt is written by a fresh **fork** of that finished reading, with its own socket assigning whose prompt to write and which current inputs to read.',
         ],
         cards: [
           {cat: 'cd-both', title: '1 · The pre-pass reads once', lines: [
@@ -5215,7 +5215,7 @@ window.opcHelpContent = {
             back: '**The Conductor** writes its reading assignment; a script starts it.',
             brief: [
               {title: 'Why read once', lines: [
-                'Reading is the expensive part of writing a good prompt. Done once and then copied, it lets every prompt author start warm: it holds the background already, and spends its effort on this one worker\'s prompt.',
+                'Reading is the expensive part of writing a good prompt. A fork holds the completed background already and spends its effort on this one worker\'s prompt. Use actual first-new-call usage for cache and cost evidence; inherited reading is not a cache-hit guarantee.',
               ]},
               {title: 'What it reads, and how that is chosen', lines: [
                 'The Conductor chooses the reading and who it will serve together: the program\'s purpose and strategy, its contracts, the manuals its forks will write by, the Project Map with its rules and gotchas, the documentation, the list of code topics.',
@@ -5246,9 +5246,9 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'cd-p-fork', cat: 'cd-both', name: 'A fork of it: the prompt author', toc: 'The prompt author', cmd: 'oc_seat.sh fork --base ‹pre-pass id› --socket "[ap:AUTHOR]"',
+            id: 'cd-p-fork', cat: 'cd-both', name: 'A fork of it: the prompt author', toc: 'The prompt author', cmd: 'oc_seat.sh fork --base ‹pre-pass id› --socket "[ap:AUTHOR]" --keep-open',
             in: 'A fresh copy of the finished reading, given one job by a note of its own: write this worker\'s whole prompt.',
-            lives: 'It inherits the pre-pass\'s whole conversation, tool results included. Its one new message says: all of that is already read, and its task is not yours; your job is the note of your own socket. The note is included in the message.',
+            lives: 'It inherits the pre-pass\'s conversation, tool results included. The current CLI input names the base, role, new socket and recorded program. The assignment is not pasted into the input: read the current socket for the job and authority. The Conductor writes the specific distinction between the base\'s task and this fork\'s task there; inherited reading is background, not authority to continue the base\'s job.',
             back: '**The Conductor** writes the note and forks; a prompt author writes the prompt.',
             brief: [
               {title: 'What the fork is told', lines: [
@@ -5261,21 +5261,20 @@ window.opcHelpContent = {
                 'The worker\'s job. It writes no code plan and judges nothing in advance. It never steers, rules or starts the worker: the Conductor does that.',
               ]},
             ],
-            runLabel: 'The message a fork receives, after the pre-pass\'s whole conversation',
+            runLabel: 'The short CLI input, and what the Conductor writes in the new socket',
             run: [
-              'You are a FORK (session ‹id›) of ‹pre-pass id› in program [ap:ROOT]. Everything above this message is ‹pre-pass id›\'s conversation: its reading and its work, carried into this session. Treat it as already read, and do not continue the base\'s own task. The base\'s socket [ap:PREPASS] is not yours to write. Your job is the note of [ap:AUTHOR]: read it in full now and follow it exactly.',
-              '--- your socket\'s note, as of your start ---',
-              '‹the Conductor\'s assignment: whose prompt, for which agent, the latest results, the rulings since›',
-              '--- end of your socket\'s note ---',
-              'Read it again only if you have reason to think it has changed.',
-              'It is your assignment and your authority, and it says where your report goes.',
-              '# then PLAN, THEN READ, as for the pre-pass',
+              'Fork of BASE_SESSION_ID (worker) for socket [ap:AUTHOR] in program [ap:ROOT]',
+              '# The line above describes the current CLI input when the program is recorded.',
+              '# The new socket separately supplies the complete assignment:',
+              '# whose prompt, for which agent, current permitted history, new inputs, writes and result home.',
+              '# It says that inherited reading is background, not the base task or its write authority.',
+              '# Read that current socket and follow its assigned reading and work.',
             ],
             fields: [
-              ['A new fork for each job', 'Every new prompt forks the pre-pass afresh, never the previous author: each starts from the clean reading, not from another job\'s work. Only finishing or correcting the same prompt resumes the same fork.'],
+              ['A new fork for each job', 'Every new prompt forks the pre-pass afresh, never the previous author: each starts from the clean reading, not from another job\'s work. For finishing or correcting the same prompt, include `--keep-open` at fork creation and check the actual Room session before assigning more work to that eligible retained fork. The new assignment does not replace its recorded launch socket.'],
               ['The Conductor\'s check', 'Before it starts the worker it reads the prompt: purpose, definition of done, gotchas, contract and writes, test plan, read restrictions, the starting map, the output asked for. A small slip it fixes itself; a real gap goes back to that fork.'],
               ['A cheaper worker', 'Before a worker on a cheaper model than the author (always before DeepSeek), one fresh session on the worker\'s own model reads the prompt and says what it would have to guess, and the author amends it. That is a [[readiness reading]].'],
-              ['Where it is written', 'The prompt-author guidance [ap:24DKOF]; SEATS [ap:H7FOFB] §4c; the author\'s manual [ap:IULRU4]. Code: `fork_claude_prompt` in `scripts/oc_seat.py`.'],
+              ['Where it is written', 'The prompt-author guidance [ap:24DKOF]; SEATS [ap:H7FOFB] §4c; the author\'s manual [ap:IULRU4]. Code: `cmd_fork` and `dispatch_two_tx` in `scripts/oc_seat.py`.'],
             ],
             fine: [
               '- The two traps the guidance names: a prompt that is an assignment form in prose (every handle, every clause, the Project Map "for reference"), and an author that does the job.',
