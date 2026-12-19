@@ -28,7 +28,8 @@ returned (stderr and the seat's ``prompt_drift`` label). :func:`drift_label` nam
 for that label. ``source`` / ``agent_source`` substitute one declared document (tests) without
 editing the manifest. The seat's own ``cc-…`` id is NOT in the system prompt: it arrives in the
 first message (a Conductor's is bound into its registry row), so every session of one kind and agent
-shares one system prompt (and its prompt cache). Nothing here talks to the host.
+shares one system prompt; provider cache reuse is a separate observed outcome, not a composition guarantee.
+Nothing here talks to the host.
 """
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ CAST_SOURCE = REPO / 'agents' / 'prompts' / 'worker_doctrine.md'
 QUICK_SOURCE = REPO / 'agents' / 'prompts' / 'quick_worker_doctrine.md'
 OC_SCRIPTS = _stable_entry('scripts')
 OC_SEAT = _stable_entry('scripts/oc_seat.sh')
-"""The command a seat runs for helpers and waits (the doctrine's own path: the canonical stable entry)."""
+"""The canonical stable seat-script path used by declared prompt sources."""
 CONDUCTOR_AGENT = 'conductor'
 
 SEPARATOR = '\n\n---\n\n'

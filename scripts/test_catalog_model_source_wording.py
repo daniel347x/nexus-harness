@@ -12,6 +12,17 @@ import prompt_composer
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("expected", [
+    "provider cache reuse is a separate observed outcome",
+    "The canonical stable seat-script path",
+])
+def test_native_prompt_source_notes_do_not_promise_cache_or_teach_seat_wait(expected):
+    source = (ROOT / "scripts/claude_headless/seat_prompt.py").read_text(encoding="utf-8")
+    assert expected in source
+    assert "helpers and waits" not in source
+    assert "(and its prompt cache)" not in ast.get_docstring(ast.parse(source))
+
+
 def test_conductor_description_scopes_agent_launch_and_instruction_sources():
     catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))
     entry = catalog["agents"]["conductor"]
