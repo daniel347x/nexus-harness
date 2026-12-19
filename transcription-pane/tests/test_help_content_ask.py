@@ -500,6 +500,10 @@ def test_boom_help_uses_explicit_options_without_environment_or_removed_scope_fl
     for option in ("--answer-agent", "--research-agent", "--helper-agent", "--combiner-model"):
         assert option in tool
     assert "no environment twins" in tool
+    assert "requested agent can be passed over" in tool
+    assert "`passed_over` records why" in tool
+    assert "explicit model is a separate path" in tool
+    assert "not a successful substituted start" not in tool
 
 
 def test_finder_help_describes_fresh_programless_search_without_company_inheritance() -> None:
