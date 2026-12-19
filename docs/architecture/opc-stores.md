@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-stores`, `opc-data-map`, `opc-history`.
 **Related diagrams:** [data map](opc-data-map.md) (`opc-data-map`), [host store](opc-host-store.md) (`opc-host-store`), [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [trim and History](opc-trim.md) (`opc-trim`, `opc-history`), [usage store](opc-usage-store.md) (`opc-usage-store`), [memory stores](opc-memory.md) (`opc-memory`), [backup and custody](opc-backup.md) (`opc-backup`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/store.py`, `scripts/oc_engine_retention.py`, `scripts/engine/warm/schema.py` v2, `scripts/engine/proxy/store.py`, `scripts/engine/refusals/store.py`, `scripts/claude_headless/{store,restart_record}.py`, `scripts/oc_usage_db.py`, `scripts/oc_mem.py`, `scripts/oc_history.py`, `scripts/backup/*`, `config/backup.json`, `config/field_ownership.toml`; `C0`, `W1`, `K1`, `O7`/`O8`, `J2`, `9h`, `[ap:HAOAN5]`, `[ap:TNKX15]`, `[ap:ERM79I]`, `[ap:U2PV19]`, and `[ap:CDRNX9]` applied).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/store.py`, `scripts/oc_engine_retention.py`, `scripts/engine/warm/schema.py` v2, `scripts/engine/proxy/store.py`, `scripts/engine/refusals/store.py`, `scripts/claude_headless/{store,restart_record}.py`, `scripts/oc_usage_db.py`, `scripts/oc_mem.py`, `scripts/oc_history.py`, `scripts/backup/*`, `config/backup.json`, `config/field_ownership.toml`; `C0`, `W1`, `K1`, `O7`/`O8`, `J2`, `9h`, `[ap:HAOAN5]`, `[ap:TNKX15]`, `[ap:ERM79I]`, `[ap:U2PV19]`, and `[ap:CDRNX9]` applied). Section 3 documents the same-user daily census process-memory route (`scripts/adapters/os_probes.py`, `scripts/oc_census.py`, `config/census.json`, `scripts/systemd/oc-census.service`, `scripts/oc_managers.py`; `[ap:4R6OCU]` rev 2).
 
 Every persistent store in the Engine Room has **one** owner, **one** read contract, an explicit retention rule, and an explicit backup group. Managed state lives exclusively in `engine.sqlite3` (`Store.open`/`Store.reader` share the U8-P9 `<store>.maintenance.lock` flock; `Room` is the sole read path); `host.sqlite3` holds only Claude/Neon restart records; Antigravity/Neon conversation files are purge-only (zero raw `.tar.gz` archive and excluded from Group C backup per Dan `[ap:TNKX15]`).
 
@@ -58,3 +58,54 @@ flowchart LR
 | `archive.sqlite3` + originals | `scripts/oc_history.py` (History) + `scripts/history_trim.py` (F2 originals) | `oc.sh history`, `oc_mem.py` (read-only), `history_trim.restore` | Permanent reduced History; `.tar.gz` originals for Claude & OpenCode only | Group D (`archive.sqlite3`); zero new Neon `.tar.gz` originals (`[ap:TNKX15]`) |
 | Native engine stores + Neon wire spool (`transcript_full.jsonl`) | Each engine + Claude/Neon host (`run_dir` spool) | Pure `scripts/{claude,opencode,agy}_records.py` | F2 `purges` state machine (`history_trim.py`); unowned foreign Claude/Neon plain unlink (`[ap:HAOAN5]`) | Group C = Claude only (Neon raw `conversations`/`brain`/`annotations`/`hooks.bin` excluded `[ap:TNKX15]`; `.config/antigravity` in Group A, binary in Group J) |
 | Workflowy exports & `workflowy-size/` | `oc_archive_{cut,sealed,daily}.py`, `oc_carry_forward.py`, `oc_export.py`, `oc_wfsize.py` | NEXUS archives, `nexus-data` Git, `oc_managers.py`, `oc_census.py` | `workflowy-size/nights/` 30-night retention; `archive_daily` / `carry_forward` receipt count retention | Library `workflowy/` folder + `nexus-data` Git; `oc_archive.py` watch census covers 23 locations (deleted `CACHE_DIR` removed in `G2`) |
+
+## 3. Daily census process-memory route
+
+Process-memory sampling for the six daily census alarm lines lives in one adapter function (`scripts/adapters/os_probes.py::list_processes`), scoped by kernel UID ownership (`os.lstat(entry).st_uid == os.geteuid()`) so unprivileged `oc-census.service` runs skip other users' `/proc/<pid>` entries before reading `exe` while keeping fail-closed `OsProbeUnknown` semantics on unreadable root/lstat, unreadable own-user entries, and malformed own-user `statm`.
+
+```mermaid
+flowchart LR
+    UNIT["oc-census.service / .timer (daily 19:30 UTC)<br/>User=@USER@ (installed: daniel347x) · Group=@USER@<br/>ExecStart: source prune -> oc.sh census<br/>(Sundays: census --tables, census --weekly)"]
+    CFG["config/census.json (rev P4-2.10-w7)<br/>6 kind=process, way=alarm, judged_from=now lines:<br/>memory:host (2 GiB) · memory:opencode (2 GiB)<br/>memory:app (3 GiB) · memory:keeper (2 GiB)<br/>memory:proxy (2 GiB) · pty (4 GiB)"]
+    PROC[("/proc/&lt;pid&gt; (kernel procfs)<br/>other-UID entries (e.g. /proc/1) skipped by st_uid<br/>own-UID entries (st_uid == os.geteuid()) sampled")]
+    LP["adapters.os_probes.list_processes(proc_root=proc)<br/>sole production caller: oc_census.measure<br/>uid = os.geteuid(); skips st_uid != uid and ENOENT/ESRCH<br/>fail-closed OsProbeUnknown on bad proc_root, bad lstat,<br/>unreadable own-UID entry, or malformed own-UID statm"]
+    MATCH["oc_census.measure -> _process_reading(spec, rows, home)<br/>measure caches list in cache['processes'] on success<br/>_process_reading matches exe + optional comm/script/args; sums RSS<br/>0 matches -> value=None, missing='no process matched...'"]
+    CATCH["oc_census.measure per-line RuntimeError catch<br/>(only on OsProbeUnknown; bypasses source() wrapper)<br/>sets value=None, missing='OsProbeUnknown: not known (...)'<br/>does NOT add to report['source_errors']"]
+    JUDGE["oc_census.judge<br/>matched -> clear / crossed against GiB limit<br/>value is None -> unknown (retains prior open causes)"]
+    MAIN["oc_census.main<br/>exits 1 ONLY on source_errors or Mail failure"]
+    RPT[("~/.local/state/opencode-companion/census/<br/>YYYY-MM-DD.json (60-day retention)<br/>written atomically by save_report")]
+    MAIL["publish_items -> Mail.send<br/>(kind=notice, to=role:inbox, job:oc-census;<br/>skipped under --report-only)"]
+    CLI["oc.sh census --status [--all] [--json]<br/>(oc_census.status: stale &gt; 36 h,<br/>visible error on corrupt report)"]
+    MGR["oc.sh managers (Stores: line)<br/>oc_managers.read_stores_status -> oc_census.status()"]
+
+    UNIT --> MAIN
+    CFG --> MAIN
+    MAIN --> LP
+    PROC --> LP
+    LP -- "own-user ProcessSample list" --> MATCH
+    LP -- "fail-closed OsProbeUnknown<br/>(unreadable root/lstat, own-UID err, bad statm)" --> CATCH
+    MATCH --> JUDGE
+    CATCH --> JUDGE
+    JUDGE --> RPT
+    JUDGE --> MAIL
+    RPT --> CLI
+    RPT --> MGR
+```
+
+### Six process lines (`config/census.json` rev `P4-2.10-w7`)
+
+| Line | Match criteria (`_process_reading`) | Alarm limit | Basis |
+|---|---|---|---|
+| `memory:host` | `exe` `*/python*`, `comm` `python*`, `argv[1:]` runtime or repo `scripts/claude_host.py` | 2 GiB (`2147483648`) | rev 3 §4.8, host core only |
+| `memory:opencode` | `exe` `*/opencode`, `argv[1:]` contains `serve` | 2 GiB (`2147483648`) | rev 3 §4.8 |
+| `memory:app` | `exe` `*/python*`, `argv[1:]` runtime or repo `transcription-pane/server.py` | 3 GiB (`3221225472`) | rev 3 §4.8 |
+| `memory:keeper` | `exe` `*/python*`, `argv[1:]` runtime or repo `scripts/oc_engine.py`, `args` contains `run` | 2 GiB (`2147483648`) | rev 3 §4.8 |
+| `memory:proxy` | `exe` `*/python*`, `argv[1:]` runtime or repo `proxy/oc_payload_proxy.py` | 2 GiB (`2147483648`) | rev 3 §4.8 |
+| `pty` | `exe` `*/opencode-pty`, `argv[1:]` contains `daemon` | 4 GiB (`4294967296`) | rev 3 §5.8, S7 |
+
+### Failure, boundary, and tolerated semantics
+
+- **Same-user kernel scoping:** `scripts/adapters/os_probes.py::list_processes` reads `uid = os.geteuid()` once per call and checks `os.lstat(entry).st_uid != uid` inside each numeric `/proc/<pid>` entry before reading `exe`, `cmdline`, `statm`, or `comm`. Other-UID entries and mid-read exits (`FileNotFoundError`/`ProcessLookupError`) are skipped cleanly.
+- **Fail-closed own-user and root errors:** Unreadable `proc_root`, unreadable `os.lstat(entry)`, unreadable own-user `exe`/`cmdline`/`statm`/`comm`, or malformed own-user `statm` (`ValueError`/`IndexError`) raise `OsProbeUnknown` (`"not known (<reason>)"`). `oc_census.measure` caches the sample list once in `cache["processes"]` on success; on `OsProbeUnknown` it leaves `cache["processes"]` unset and records `value: None` and `missing: "OsProbeUnknown: not known (...)"` without adding to `report["source_errors"]`. A completed scan matching zero processes yields `value: None`, `pids: []`, `missing: "no process matched the executable path"`, and `judgment: "unknown"` (never `0` or `"clear"`). `judge` retains prior open causes on `unknown`.
+- **Tolerated:** If an own-user `/proc/<pid>` entry ever carries `st_uid == os.geteuid()` yet denies reading `exe`/`cmdline`/`statm`/`comm`, `list_processes` fails closed with `OsProbeUnknown` rather than silently dropping it or adding a counter; any unobserved future harness process under a different UID stays outside this same-user population rather than being covered by a second sampler, PID registry, or cgroup/unit-memory fallback.
+- **Separate boundaries:** `memory:available` (`vitals_memory`), `memory:trim` (`daily_record`), `backup:{unit}` (`systemctl show` `MemoryPeak`), and Room managed session lifecycle stay separate from these six `/proc` RSS lines. Sibling probes in `scripts/adapters/os_probes.py` (`scan_proc_fds` with `hidden_count`, `parse_singleton_lock`, `find_singleton_locks`, `lock_held`) keep their all-user fail-closed backup/delete-guard semantics untouched.
