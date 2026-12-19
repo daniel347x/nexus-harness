@@ -184,6 +184,28 @@ def test_helper_help_distinguishes_agent_request_from_fixed_pool_model():
     assert "not a successful-start receipt" in value
 
 
+def test_deepseek_glossary_uses_pool_choice_without_cutting_implementer_policy():
+    strings = _load_help_strings()
+    value = next(text for text in strings if text.startswith("DeepSeek V4.1 Flash, a cheap Chinese model"))
+    assert "four subscription pools" in value
+    assert "room left at start" in value
+    assert "outage order" in value
+    assert "Go plan first" not in value
+    assert "in a relay series or in a program you name for it" in value
+    assert "never in a company-facing program" in value
+
+
+def test_implementer_between_legs_requires_assignment_not_generation_resume():
+    strings = _load_help_strings(entry_id="ps-f-impl")
+    value = strings[strings.index("Between legs") + 1]
+    assert "Mail follow-up" in value
+    assert "actual Room session and context" in value
+    assert "Native generation resume sends no assignment" in value
+    assert "[ap:4OHHH0]" in value
+    for choice in ("fresh author fork", "fresh pre-pass", "full seat", "consolidator"):
+        assert choice in value
+
+
 @pytest.mark.parametrize("entry_id", ["ps-f-conductor", "ps-r-conductor"])
 def test_conductor_shapes_use_current_program_cast_and_room_ladder(entry_id):
     strings = _load_help_strings(entry_id=entry_id)

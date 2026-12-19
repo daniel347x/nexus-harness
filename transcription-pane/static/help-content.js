@@ -4032,7 +4032,7 @@ window.opcHelpContent = {
             lives: 'GPT-6.1 Sol · max first.',
             back: 'The seat ladders [ap:UM3CSW], `implementers`; the program\'s cast names its seat.',
             fields: [
-              ['Between legs', 'The same worker resumed, a fresh author fork given every earlier result, a fresh pre-pass, a full seat, or a consolidator first: the Conductor chooses each time and records it in a line.'],
+              ['Between legs', 'A retained eligible worker given a complete Mail follow-up after checking its actual Room session and context ([ap:4OHHH0]), a fresh author fork given every earlier result, a fresh pre-pass, a full seat, or a consolidator first: the Conductor chooses each time and records it in a line. Native generation resume sends no assignment.'],
               ['Many', 'One expected that comes back with work left becomes a sequence of legs; several known up front get a [[piece plan]] from the prompt author\'s first job.'],
               ['DeepSeek', 'On no implementer ladder: the allocator never picks it here. Whenever it implements anyway, the DeepSeek shape binds (in a relay series, the relay\'s own shape), as the ladder\'s own note and CAST *Fallbacks* both say. {{ps-deepseek|With DeepSeek}}'],
             ],
@@ -7398,7 +7398,7 @@ window.opcHelpContent = {
         {term: 'Implementer', also: ['implementers'], text: 'The worker that builds the code, one leg at a time, in its own worktree.'},
         {term: 'Worktree', also: ['worktrees'], text: 'A separate checkout of the repository on its own branch, so each worker builds without touching `main` or anyone else\'s work. The Conductor merges it.'},
         {term: 'Frontier', also: ['frontier model', 'frontier implementer', 'route: frontier'], text: 'The strongest models, Claude Opus and GPT Sol, as against a cheap implementer such as DeepSeek. `route: frontier` gives one piece to a stronger implementer.'},
-        {term: 'DeepSeek', also: ['ds41'], text: 'DeepSeek V4.1 Flash, a cheap Chinese model, at max: every `ds41` agent, `quick-ds41go-flash` on your OpenCode Go plan first. The default helper; an implementer only in a relay series or in a program you name for it; never in a company-facing program.'},
+        {term: 'DeepSeek', also: ['ds41'], text: 'DeepSeek V4.1 Flash, a cheap Chinese model, at max: ordinary helpers use CAST\'s four subscription pools by room left at start, not a fixed Go default; its separate outage order applies when those routes cannot start or answer. An agent request can join the matching pooled ladder group rather than pin a pool. The default helper; an implementer only in a relay series or in a program you name for it; never in a company-facing program.'},
         {term: 'Company-facing', also: ['company-facing program'], text: 'A program configured with `rule:no_chinese` where no model made in China may run. DeepSeek, GLM and Kimi are left out there; CAST and the seat ladders name its seats.'},
         {term: 'Readiness reading', also: ['readiness reader', 'readiness readings'], text: 'Before anyone builds, one fresh session on the implementer\'s own model reads the plan as the implementer will and says what it would have to guess. The plan\'s author answers by amending it. READINESS READING [ap:31ZMEB].'},
         {term: 'Acceptance tests', also: ['acceptance test', 'acceptance files'], text: 'Tests a GPT test author writes from the contract before any leg builds, each failing at the base for its stated reason, committed (that commit is called T). No leg may edit them.'},
