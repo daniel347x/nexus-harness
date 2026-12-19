@@ -152,6 +152,23 @@ def test_root_readme_fork_report_keeps_page_and_authored_projection_gaps_explici
         assert current in forks
 
 
+def test_root_readme_boom_gatherer_does_not_teach_an_environment_override():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "OC_VIEW_RESEARCH_AGENT" not in text
+    for current in ("--research-agent AGENT", "current Room policy", "not an environment override"):
+        assert current in text
+
+
+def test_root_readme_boom_answerer_uses_current_ladder_policy_not_a_fixed_model():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "boom_answerers`, Claude Opus 5.5 by default" not in text
+    for current in ("--answer-agent AGENT", "Neither ladder name fixes the current model",
+                    "Room program exclusions and pool closures"):
+        assert current in text
+    # The sealed standing writer is a distinct route with its own real default.
+    assert "the sealed writer defaults to `claude-opus-5-5:high`" in text
+
+
 def test_pane_readme_describes_current_session_readers_and_known_ui_gap():
     text = (ROOT / "transcription-pane" / "README.md").read_text(encoding="utf-8")
     for obsolete in ("oc.sh unbog show --json", "oc_meta.places", "Meta's answers"):
