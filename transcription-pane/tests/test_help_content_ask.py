@@ -432,6 +432,37 @@ def test_conductor_ignition_examples_match_current_pure_composers() -> None:
         assert current in text
 
 
+def test_ignition_help_names_explicit_resume_branches_not_all_later_inputs() -> None:
+    import oc_handoff
+    import oc_launch
+
+    text = "\n".join(_load_help_strings(entry_id="cd-s-message"))
+    assert "explicit `resume` argument" in text
+    assert "not inferred from the seat number" in text
+    assert "`oc_handoff._handoff_m1_body`" in text
+    assert "for every later one" not in text
+    assert "Resuming from" in oc_launch.compose_ignition("[ap:ROOT]", True, 1, False)
+    assert "Resuming from" not in oc_handoff._handoff_m1_body("[ap:ROOT]", 2, None)
+
+
+def test_ignition_help_names_optional_human_present_input_without_extra_authority() -> None:
+    import oc_launch
+
+    text = "\n".join(_load_help_strings(entry_id="cd-s-message"))
+    assert "`--human-present`" in text
+    assert "omitted means `false`" in text
+    assert "not a presence detector" in text
+    assert "never extra permission" in text
+    parser = oc_launch.build_parser()
+    argv = ["[ap:ROOT]", "--resume", "--model", "MODEL", "--variant", "xhigh"]
+    for option, expected in (([], False), (["--human-present"], True)):
+        parsed = parser.parse_args(argv + option)
+        assert parsed.human_present is expected
+        assert f"human_present: {str(expected).lower()}." in oc_launch.compose_ignition(
+            "[ap:ROOT]", True, 2, parsed.human_present
+        )
+
+
 def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> None:
     brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
     for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
