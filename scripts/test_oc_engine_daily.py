@@ -170,7 +170,7 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
         assert dispatch_calls[0]["requested_ladder"] is None
         assert dispatch_calls[0]["requested_rung"] is None
         assert dispatch_calls[0]["variant"] == oc_engine.DAILY_SEAT["effort"]
-        assert dispatch_calls[0]["cwd"] is None
+        assert dispatch_calls[0]["cwd"] == str(folder)
         assert dispatch_calls[0]["system_prompt"] is None
         assert dispatch_calls[0]["attested_job_start"] is True
         assert len(create_calls) == 1

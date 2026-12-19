@@ -296,6 +296,12 @@ def _close_unseated_session(
         ) from exc
 
 
+# @beacon[
+#   id=oc-launch@_start_conductor_no_input,
+#   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Create the native Conductor without input; OpenCode receives explicit home Location and no native parentID, while managed parent lineage and seating remain with core birth. Native Claude and Neon launch contracts are unchanged.,
+# ]
 def _start_conductor_no_input(
     *,
     engine: str,
@@ -318,7 +324,7 @@ def _start_conductor_no_input(
                 title=title,
                 agent=CONDUCTOR_AGENT,
                 model=model_ref,
-                parent=oc_seat._opencode_native_parent(parent),
+                directory=str(Path.home()),
             )
         except Exception as exc:  # noqa: BLE001
             raise oc_backend.SeatError(

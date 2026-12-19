@@ -1327,6 +1327,12 @@ def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str
     )
 
 
+# @beacon[
+#   id=oc-engine@_default_start_daily_seat,
+#   slice_labels=opc-engine-check,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Start one admitted daily seat through dispatch_two_tx with the explicit run folder on every engine, preserving job attestation, chooser policy and the closing-stop brief.,
+# ]
 def _default_start_daily_seat(
     *,
     store: Any,
@@ -1365,7 +1371,7 @@ def _default_start_daily_seat(
     eff_req_model = validated["canonical_model"]
     eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
     eff_agent = validated.get("agent") or choice.agent
-    eff_cwd = str(folder) if engine in ("claude", "antigravity") else None
+    eff_cwd = str(folder)
     eff_prompt = oc_seat._compose_system_prompt(engine, mode="quick", agent=eff_agent)
     return oc_seat.dispatch_two_tx(
         store=store,

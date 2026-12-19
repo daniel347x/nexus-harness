@@ -2210,6 +2210,42 @@ def check_pty_handoff(rep: Report, src: SourceTree) -> None:
                         'yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })'))
 
 
+# @beacon[
+#   id=oc-upgrade@check_instruction_entries,
+#   slice_labels=opc-opencode-sessions,opc-runtime-compat,opc-agents-prompts,
+#   kind=ast,
+#   comment=Pin the experimental InstructionEntry PUT route, required JSON value, path identities, HTTP 204 success and 404/413 errors used before managed OpenCode birth; schema evidence only, never a live activation or provider proof.,
+# ]
+def check_instruction_entries(rep: Report, spec: Spec) -> None:
+    """Check the supported durable per-session instruction carriage contract without side effects."""
+    c = rep.check(
+        "UP-20", "SCHEMA", "durable per-session InstructionEntry PUT",
+        "oc_client.oc_put_instruction_entry before managed birth and M1",
+        "protocol/openapi.json experimental session instruction entries",
+        "native instruction carriage changed; review the launch consumer before upgrading",
+        "schema evidence only; installed native carriage remains a separate live proof",
+    )
+    path = "/api/experimental/session/{sessionID}/instructions/entries/{key}"
+    try:
+        op = spec.op(path, "put")
+        c.need(op.get("operationId") == "experimental.session.instructions.entry.put",
+               "InstructionEntry PUT operation identity changed")
+        payload = spec.request_schema(path, "put")
+        need_props(c, spec, payload, ("value",), "InstructionEntry PUT body")
+        need_required(c, spec, payload, ("value",), "InstructionEntry PUT body")
+        params = spec.params(path, "put")
+        for name in ("sessionID", "key"):
+            p = params.get(name, {})
+            c.need(p.get("in") == "path" and p.get("required") is True,
+                   f"InstructionEntry PUT requires path parameter {name}")
+        responses = spec.responses(path, "put")
+        for code in ("204", "404", "413"):
+            c.need(code in responses, f"InstructionEntry PUT must retain HTTP {code}")
+        c.need(not responses.get("204", {}).get("content"), "InstructionEntry PUT success must have no content")
+    except KeyError as exc:
+        c.need(False, f"InstructionEntry PUT contract absent: {exc}")
+
+
 def run(packages: Path, repo: Path, *, version: str | None = None) -> Report:
     src = SourceTree(packages, repo)
     rep = Report()
@@ -2221,6 +2257,7 @@ def run(packages: Path, repo: Path, *, version: str | None = None) -> Report:
         spec = Spec({})
     check_up03(rep, spec)
     check_up04(rep, spec, src)
+    check_instruction_entries(rep, spec)
     check_up05(rep, spec, src)
     check_up06(rep, src)
     check_up07(rep, spec, src)

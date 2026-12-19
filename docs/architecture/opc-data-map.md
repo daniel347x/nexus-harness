@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-data-map`, `opc-engine`, `opc-room-api`.
 **Related diagrams:** [stores and retention](opc-stores.md) (`opc-stores`), [program core](opc-program-core.md) (`opc-program-core`), [addressing and identity](opc-addressing.md) (`opc-addressing`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [seat allocator](opc-allocator.md) (`opc-allocator`), [host store](opc-host-store.md) (`opc-host-store`).
-**Status:** Current ground truth applied on `cf62a6e6b` (schema-label Before ground truth synced to `state` v10 / `sessions.app_act`: `scripts/engine/store.py` 17 compositions, `scripts/engine/state/schema.py` v10, `config/field_ownership.toml` 494 `[[fields]]`, and all 23 kept `scripts/engine/*/schema.py` & `prog/*.py` modules; `C0`, `O3`, `O5`/`O11`, `W1`, `K1`, `K2`, `[ap:ERM79I]`, `[ap:U2PV19]`, `[ap:95BZJ7]`, `[ap:CDRNX9]`, `[ap:IPJAQ8]` Stage 4 title rev 2 `[ap:AG8RCT]`, and step-10 `sessions.app_act` `[ap:FK68LN]` applied) and updated for `[ap:OTCZEW]` rev 4 Split A (`scripts/engine/room.py` now 131 public methods adding `Room.opencode_live_context`, off-snapshot single-session `live_context` / `last_turn_outcome` / honest `tokens` overlays with zero DDL change and OpenCode stored `model`/`context_*` kept `NULL`, and `oc_standing.py` passing validated `config/standing_roles.toml` `context_target` through existing `F1 X1` `CH-F1-1`; unbuilt Split B `messages.emit_turn_failure_notice` / `turn-failure-notice.ts` are not drawn as live). Only the 23 retired schema entries remain in `SCHEMA_CODE_VERSIONS` until C7 step 7c drops them.
+**Status:** Launch Phase B After view over `061241482`: state v11 retains the accepted nullable Step 11 `stop_note` after Step 10 `app_act`, with 52 session columns and 51 non-secret Room columns. The existing sessions.stop CAS owns the current note; there is no history table, default or index. Context Split A live overlays, published Split B routing, Mail and all unrelated ownership remain unchanged. The inventory's other subsystem counts retain their cited baseline; this source view is not live activation evidence.
 
 One SQLite file (`engine.sqlite3`, WAL, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `Store.open` F1 live-store refusals and U8-P9 shared `<store>.maintenance.lock` flock) holds every managed-state table under single-module write authorization (`Store.write`). Every managed-state read flows through **one** read path (`scripts/engine/room.py` `Room`, `131` public methods, `I-4`). There is **zero** `records` table (`[ap:ERM79I]`), **zero** Switchboard or Docket table (`[ap:U2PV19]`), and **zero** removed `[ap:95BZJ7]` or `[ap:CDRNX9]` table.
 
@@ -16,8 +16,8 @@ flowchart TB
         FILL["7 Registered [[extension_fillers]] (config/field_ownership.toml)<br/>F1 login (X1,X3,X4,X13,X15) · F2 purge (X6,X12) · F3 alloc (X1,X7) ·<br/>F4 app (X14) · F5 supervision (X1,X2,X3,X5,X6,X13,X19,X20) ·<br/>F6 desk (X8,X14,X18) · F8 operations (X1,X5,X7,X21)"]
     end
 
-    subgraph CORE["Core state Module (schema v10 · 4 tables · ZERO records table)"]
-        T_ST[("programs (22 cols incl. export_opt_out)<br/>sessions (51 cols incl. F1/F3, pool, pool_read, cwd, effort, step-10 app_act)<br/>messages (36 cols incl. F4 door, original_text, reply_segments_json, author_kind, ref)<br/>cutover (3 cols) · step-6..9 indexes idx_messages_to_wake_id, idx_messages_ref,<br/>idx_messages_sender_id, idx_sessions_parent_id & idx_sessions_daily_counted")]
+    subgraph CORE["Core state Module (schema v11 · 4 tables · ZERO records table)"]
+        T_ST[("programs (22 cols incl. export_opt_out)<br/>sessions (52 cols incl. F1/F3, pool, pool_read, cwd, effort, app_act and stop_note)<br/>messages (36 cols incl. F4 provenance and ref)<br/>cutover (3 cols) · existing indexes unchanged; stop_note has no index or default")]
     end
 
     subgraph FEAT["Feature Modules in engine.sqlite3 (19 kept feature write modules / 22 kept schemas)"]
@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph READ["One Read Path · scripts/engine/room.py (I-4 · 131 public methods)"]
-        ROOM["Room.open / Room.over(store)<br/>bounded indexed queries ONLY · zero side tables<br/>Room.session projects 50 non-secret cols (incl. app_act; excludes binding_sha256)<br/>OpenCode stored sessions.{model,context_*} remain NULL · bulk list verbs stay zero-HTTP"]
+        ROOM["Room.open / Room.over(store)<br/>bounded indexed queries ONLY · zero side tables<br/>Room.session projects 51 non-secret cols including current stop_note and app_act<br/>last_stop.stop_note; binding_sha256 excluded · OpenCode stored model/context_* stay NULL"]
         ROOM_LIVE["Single-session live (b) overlays (Split A · never stored in engine.sqlite3)<br/>Room.session(live=True) & Room.opencode_live_context (off-snapshot OpenCode HTTP)<br/>live_context (n=10 assistant + GET /api/model · input+cache.read+cache.write · zero fabricated zeros)<br/>last_turn_outcome (OpenCode type='idle'/assistant error + Neon messages.reply_error via _neon_turn)"]
     end
 
@@ -57,7 +57,7 @@ flowchart TB
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
 |---|---|---|
 | `engine` | `engine` (11) | `engine_schema` (step 10 dropped `engine_once`, `engine_heartbeat`, `engine_events`, `engine_restore_receipts`) |
-| `state` | `state` (10) | `programs` (22 cols), `sessions` (51 cols incl. step-10 `app_act`), `messages` (36 cols incl. `ref`), `cutover` (3 cols); steps 6–9 add `idx_messages_to_wake_id`, `idx_messages_ref`, `idx_messages_sender_id`, `idx_sessions_parent_id`, `idx_sessions_daily_counted` |
+| `state` | `state` (11) | `programs` (22 cols), `sessions` (52 cols including Step 10 `app_act` and Step 11 `stop_note`), `messages` (36 cols including `ref`), `cutover` (3 cols); existing indexes unchanged, floors remain 9/9 |
 | `operations` | `operations` (1) | `opencode_restart_runs`, `opencode_restart_requests`, `standing_stand_downs`, `program_waits`, `delete_guard_mode`, `backup_deadlines`, `archive_targets`, `program_archives`, `halt_recovery_sessions` |
 | `desk` | `desk` (4) | `desk_runs`, `desk_run_items`, `desk_rulings`, `desk_ruling_{bodies,notes,evidence,fates}`, `desk_modes`, `desk_relays`, `desk_counters`, `desk_seq_log` |
 | `alloc` | `alloc` (4) | `alloc_program_policy`, `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_{programs,families}`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats` |
@@ -75,7 +75,7 @@ flowchart TB
 
 - **41 `[[non_session_actors]]`** attested via `I-3`/`I-13`: `app:oc-manager-app` plus 40 `job:*` actors (`job:oc-boom`, `job:oc-allocator-loop`, `job:oc-memory-cap-watch`, `job:oc-tripwire`, `job:usage-db-{build,sample,backup}`, `job:oc-upgrade-watch`, `job:oc-base-warm`, `job:oc-engine-daily`, `job:oc-mem-{claims,ingest}`, `job:oc-optimizer`, `job:oc-engine-alert`, `job:oc-infra-watch`, `job:oc-history-{sweep,capture}`, `job:oc-engine-retention`, `job:oc-archive-daily`, `job:oc-phone-links`, `job:oc-login-watch`, `job:oc-session-recover`, `job:oc-payload-proxy`, `job:oc-standing-recover`, `job:oc-check-in`, `job:oc-seat-cutoff`, `job:oc-access-heal`, `job:oc-workflowy-tab`, `job:oc-windows-watch`, `job:oc-opencode-restart`, `job:wsl-backup-{15m,1h,6h,daily,library,weekly}`, `job:oc-census`, `job:oc-export`, `job:oc-vitals`, `job:oc-wfsize`).
 - **41 `[[units]]`** declared in ONE registry: `3` `continuous_service`, `3` `watchdog_daemon` (`oc-engine`, `oc-tripwire`, `oc-memory-cap-watch`), and `35` `timer_job` (`29` `pause`-class + `6` `run`-class: `oc-upgrade-watch`, `usage-db-sample`, `oc-infra-watch`, `oc-access-heal`, `oc-workflowy-tab`, `oc-windows-watch`).
-- **494 `[[fields]]`** (incl. 111 `engine.state.*` managed rows: 22 `programs`, 51 `sessions`, 36 `messages`, 2 `cutover`), **7 `[[extension_fillers]]`**, and **2 `[[message_key_families]]`** (`F5`: `deadline:`, `base-gone:`; `F1`: `login-expiring:`, `signin-age:`, `login-config-missing:`, `login-recover:`, `claude-refusal:`).
+- **495 `[[fields]]`** (including 112 `engine.state.*` managed rows: 22 `programs`, 52 `sessions`, 36 `messages`, 2 `cutover`), **7 `[[extension_fillers]]`**, and **2 `[[message_key_families]]`** (`F5`: `deadline:`, `base-gone:`; `F1`: `login-expiring:`, `signin-age:`, `login-config-missing:`, `login-recover:`, `claude-refusal:`).
 - **23 retired schema names** (`seats.{tenures,duties,coverage,recoveries,mirror,waits,queue}`, `meta.{index,closes,records}`, `sb.{cursor,switch,actions,commitments,mirror,watches}`, `msg`, `strand`, `dk`, `prog.{bookkeeping,rows}`, `desk.w4e_fixture`, `mark.w4e_fixture`) remain listed in `SCHEMA_CODE_VERSIONS` strictly as `"retired"` until C7 step 7c drops them; zero live writers exist for them.
 
 ## 4. `sessions.row` ownership, sole F1 X1 birth writer, and converged `Room` readers
@@ -95,7 +95,7 @@ flowchart LR
     end
 
     subgraph ROOM_API["Single Authorized Read API: scripts/engine/room.py (Room)"]
-        ROOM_SESS["Room.session(sid, tx=reader_tx, live=False)<br/>projects 50 non-secret cols incl. row/app_act/engine/generation/login*<br/>over active Tx or _SnapshotTx"]
+        ROOM_SESS["Room.session(sid, tx=reader_tx, live=False)<br/>projects 51 non-secret cols incl. row/app_act/stop_note/engine/generation/login*<br/>over active Tx or _SnapshotTx"]
         ROOM_MSG["Room.messages(passed_to, state, generation, limit, tx=reader_tx)<br/>indexed over idx_messages_passed_to_state (passed / not known)"]
     end
 
@@ -121,7 +121,7 @@ flowchart LR
 flowchart LR
     subgraph CONTRACT["Aligned Ownership (After)"]
         TOML_T["config/field_ownership.toml:743-750<br/>owner_script = oc_launch.seed_program_birth; oc_quick.seed_program_birth;<br/>oc_promote; oc_room._program_meta_set; oc_program_titles.apply_titles<br/>moment = at birth; on promote --title; once from null by role:primary"]
-        SCHEMA_T["schema.py:40 (state v10, unchanged)<br/>programs.title TEXT (nullable, zero default, zero index)"]
+        SCHEMA_T["schema.py programs.title (unchanged in state v11)<br/>nullable TEXT, zero default, zero index"]
     end
 
     subgraph WRITERS_T["Sole Writer Module: scripts/engine/state/programs.py (Store.write('state'))"]

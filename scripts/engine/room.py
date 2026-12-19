@@ -755,10 +755,10 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 #   id=engine-room@_project_session_core,
 #   slice_labels=opc-room-api,opc-data-map,
 #   kind=ast,
-#   comment=Project all 50 non-secret session columns, including the explicit birth-immutable app_act, through Room session and session-list reads; never expose binding_sha256 or reconstruct an absent act.,
+#   comment=Project all 51 non-secret session columns, including birth-immutable app_act and current last-stop stop_note, through Room session and session-list reads; never expose binding_sha256 or reconstruct absent facts.,
 # ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 50 non-secret session columns, including app_act; never expose binding_sha256."""
+    """Project all 51 non-secret session columns, including app_act and stop_note; omit binding_sha256."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -783,6 +783,7 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "covered_seq": row["covered_seq"],
         "stop_kind": row["stop_kind"],
         "stopped_at": row["stopped_at"],
+        "stop_note": row["stop_note"],
         "context_tokens": row["context_tokens"],
         "context_window": row["context_window"],
         "context_at": row["context_at"],
@@ -928,6 +929,7 @@ def _session_overlays(
         {
             "stopped_at": row["stopped_at"],
             "stop_kind": row["stop_kind"],
+            "stop_note": row["stop_note"],
             "covered_seq": row["covered_seq"],
         }
         if (row["stopped_at"] is not None or row["stop_kind"] is not None)
@@ -1232,7 +1234,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (50 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (11 F6 operational incl. desk_open_run_for_session, desk_released_roots, desk_item_status + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only authority over core state including 51 non-secret session columns and current last_stop.stop_note; retains core-hook, bounded Desk, supervision, off-transaction live context and all kept subsystem readers. Check reader floors on every call, propagate unlisted schema errors, report stale builds as unknown_coverage, use indexed bounded queries, and never write or synthesize absent facts.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1470,7 +1472,7 @@ class Room:
         opencode_live_loaded: bool = False,
         opencode_live_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Project 50 non-secret session columns (incl. app_act) plus process, message overlays, §3.2 live display, live_context, last_turn_outcome, and §3.3 shows."""
+        """Project 51 non-secret session columns including stop_note, plus existing live and message overlays."""
         data = _project_session_core(row)
         sid = row["id"]
         engine = row["engine"]
@@ -1779,11 +1781,11 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 50 non-secret columns (42 core incl. D-3 cwd/effort + 8 locked F1/F3 cols incl. step-10 app_act, excluding binding_sha256; stored OpenCode model/context_* stay NULL), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/honest tokens/live_context/last_turn_outcome off-transaction (tx is None and live only; zero fabricated zeros), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session by PK with 51 non-secret columns, current stop_note and last_stop.stop_note, excluding binding_sha256. Preserve three-value process, bounded owes_work and message overlays; OpenCode model/context columns remain NULL and live_context/tokens/outcome enrichment stays off-transaction and live-only, without fabricated zeros or absent-row fallback.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One session strictly by PK sessions(id) with 50 non-secret columns (incl. app_act), owes_work, live_context, honest tokens, last_turn_outcome, and §3.3 shows."""
+        """One session by PK with 51 non-secret columns, current last-stop note and existing live overlays."""
         sid = _non_empty_str(session_id, "session_id")
         live_enabled = bool(live and tx is None)
 
@@ -1921,7 +1923,7 @@ class Room:
     #   id=engine-room@Room.seat_by_number,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number (O24), returning 50 non-secret session columns or not_found.,
+    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number, returning 51 non-secret session columns or not_found.,
     # ]
     @_query
     def seat_by_number(self, seat: str, number: int, *, tx: Any = None) -> dict[str, Any]:
@@ -2624,7 +2626,7 @@ class Room:
     #   id=engine-room@Room.session_by_prefix,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=PK range seek on sessions(id) using upper-bound arithmetic (never LIKE scan): returns the unique 50-column non-secret session dict (excluding binding_sha256), not_found on zero matches, or ambiguous_prefix with bounded match ids (up to 20 plus truncated flag).,
+    #   comment=PK range seek on sessions(id) using upper-bound arithmetic, never a LIKE scan: returns the unique 51-column non-secret session dict, not_found on no match, or ambiguous_prefix with at most 20 match ids and a truncated flag.,
     # ]
     @_query
     def session_by_prefix(self, prefix: str, *, tx: Any = None) -> dict[str, Any]:
@@ -2649,7 +2651,7 @@ class Room:
     #   id=engine-room@Room.session_by_label,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact lookup of an unclosed labeled session via UNIQUE partial index idx_sessions_open_label (close_requested_at IS NULL AND label = ?), returning 50 non-secret session columns or not_found.,
+    #   comment=Exact lookup of an unclosed labeled session through UNIQUE partial index idx_sessions_open_label, returning 51 non-secret session columns or not_found.,
     # ]
     @_query
     def session_by_label(self, label: str, *, tx: Any = None) -> dict[str, Any]:
@@ -2811,7 +2813,7 @@ class Room:
     #   id=engine-room@Room.sessions_by_engine_session_id,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact indexed lookup via idx_sessions_engine_session_id returning all matching 50-column non-secret session rows (excluding binding_sha256) ordered by id ASC.,
+    #   comment=Exact lookup through idx_sessions_engine_session_id returning all matching 51-column non-secret session rows, excluding binding_sha256, ordered by id ascending.,
     # ]
     @_query
     def sessions_by_engine_session_id(self, engine_session_id: str, *, tx: Any = None) -> dict[str, Any]:

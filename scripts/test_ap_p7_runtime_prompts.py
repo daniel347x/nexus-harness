@@ -515,7 +515,7 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
 
     assert not (REPO / "agents" / "AGENTS.md").exists(), "agents/AGENTS.md must be deleted in AP-P7"
 
-    # 1. install_files() stages marker-free ~/AGENTS.md, QUICK_WORKER_DIR/AGENTS.md, and legacy managed quick-worker AGENTS.md
+    # 1. Stage current carriers without creating a legacy quick-worker file.
     home_cfg = tmp_path / "cfg"
     user_home = tmp_path / "home"
     quick_dir = tmp_path / "quick-worker"
@@ -535,10 +535,9 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
     staged_qwd = user_home / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md"
     assert staged_wd.is_file(), f"install_files() did not stage {staged_wd}"
     assert staged_new_qwd.is_file(), f"install_files() did not stage quick-worker doctrine {staged_new_qwd}"
-    assert staged_qwd.is_file(), f"install_files() did not stage managed quick-worker doctrine {staged_qwd}"
-    assert staged_new_qwd.read_bytes() == staged_qwd.read_bytes()
+    assert not staged_qwd.exists()
     wd_text = staged_wd.read_text(encoding="utf-8")
-    qwd_text = staged_qwd.read_text(encoding="utf-8")
+    qwd_text = staged_new_qwd.read_text(encoding="utf-8")
     assert not LEAKED_MARKER_RE.search(wd_text)
     assert not LEAKED_MARKER_RE.search(qwd_text)
     assert "# Global Agent Instructions" in wd_text
@@ -548,7 +547,7 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
     entry = oc_backend.native_quick_worker("quick-neon-xhigh")
     assert entry is not None
     assert entry["model"] == "gemini-4-neon", "bare model invariant must stay intact after H22"
-    assert entry["doctrine_source"].endswith(".local/share/opencode-companion/quick-worker/AGENTS.md"), (
+    assert entry["doctrine_source"] == str(ac.QUICK_WORKER_DIR / "AGENTS.md"), (
         f"A4 H22 cutover: expected managed runtime quick-worker/AGENTS.md, got {entry['doctrine_source']!r}"
     )
 

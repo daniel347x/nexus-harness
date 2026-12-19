@@ -911,13 +911,13 @@ def _preflight_quick_worker_dir(quick_dir: Path) -> None:
 #   id=oc-server@install_files,
 #   slice_labels=opc-basic,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Preflights agent_catalog.QUICK_WORKER_DIR existence and writability before mutating any file (failing loudly with the sudo install -d command, zero partial write or $HOME fallback), then installs rendered config, catalog-rendered agents, and atomically writes strict composer outputs to ~/AGENTS.md, QUICK_WORKER_DIR/AGENTS.md, and (in Phase A) the legacy quick-worker AGENTS.md without a sidecar. Returns only whether opencode.json changed.,
+#   comment=Preflights agent_catalog.QUICK_WORKER_DIR existence and writability before installed mutations, failing loudly with the sudo install -d remedy and no home fallback; installs rendered config and agents and atomically writes strict composer outputs only to ~/AGENTS.md and QUICK_WORKER_DIR/AGENTS.md, leaving existing legacy quick doctrine untouched. Returns only whether opencode.json changed.,
 # ]
 def install_files() -> bool:
     """Install rendered config, agents and marker-free composer-owned runtime doctrine files.
-    Preflights agent_catalog.QUICK_WORKER_DIR before mutating any file; Phase A dual-stages
-    exact strict opencode_quick_doctrine bytes to QUICK_WORKER_DIR/AGENTS.md and the legacy
-    quick-worker path without a sidecar manifest. Deletes the 11 legacy copied companion plugins
+    Preflights agent_catalog.QUICK_WORKER_DIR before mutating any installed file and writes
+    exact strict opencode_quick_doctrine bytes only to QUICK_WORKER_DIR/AGENTS.md, without
+    touching existing legacy quick doctrine or writing a sidecar. Deletes the legacy copied companion plugins
     while preserving foreign plugins."""
     quick_dir = Path(agent_catalog.QUICK_WORKER_DIR)
     _preflight_quick_worker_dir(quick_dir)
@@ -935,13 +935,10 @@ def install_files() -> bool:
         dest.write_bytes(data)
         print('Installed opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
     new_quick_path = quick_dir / 'AGENTS.md'
-    legacy_quick_path = HOME / '.local' / 'share' / 'opencode-companion' / 'quick-worker' / 'AGENTS.md'
     doctrine_targets = [
         ('~/AGENTS.md (the worker instructions)', worker_doctrine, HOME / 'AGENTS.md'),
         (f'{new_quick_path} (quick-worker instructions)', quick_doctrine, new_quick_path),
     ]
-    if legacy_quick_path != new_quick_path:
-        doctrine_targets.append(('managed quick-worker/AGENTS.md', quick_doctrine, legacy_quick_path))
     for label, payload, destination in doctrine_targets:
         changed = write_if_changed(payload, destination)
         print(f"Installed {label}: {'updated' if changed else 'already current'}.", flush=True)

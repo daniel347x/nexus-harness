@@ -2022,7 +2022,7 @@ class Runtime:
     #   id=oc-relay@Runtime.start_stage,
     #   slice_labels=opc-relay-series,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Crash-traced stage start (15-s15:70-72): checks M1 key first for recovery, chooses seat via Unit 6 choose_seat, calls oc_seat.dispatch_two_tx with require_seat, ring_to=program:[ap:P], and explicit role (relay-leg or relay-auditor; passes no cast row so sessions.row stays NULL), reads (M1.to, M1.id) back via Room.message_by_key, closes own idle session via I-8 on race loss without attaching, and CAS-attaches ONLY M1.to in RelayStore.,
+    #   comment=Crash-traced stage start: checks M1 key before choosing, dispatches with require_seat, program ring, explicit role and CAST_CWD on OpenCode; preserves nullable row, authoritative M1 readback, I-8 race-loss cleanup and CAS attachment of only the stored M1 target.,
     # ]
     def start_stage(
         self,
@@ -2099,6 +2099,7 @@ class Runtime:
             requested_rung=choice.rung,
             variant=choice.variant,
             agent=chosen_agent,
+            cwd=str(oc_seat.CAST_CWD) if engine == "opencode" else None,
             no_wait=True,
             env=self.env,
             host=self.host,

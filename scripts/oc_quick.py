@@ -592,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validate quick or full launch flags and exclusions, call backend_for once per start, enforce background_seat_policy and explicit --allow-concurrent-neon opt-in strictly above check_runtimes, report truthful dry-run concurrent_neon_check (zero-I/O store-less fork deferral vs explicit store/room fork check), run pre-birth fork-base admission or single oc_seat._choose_seat_with_effects (preserving refusal/meter/stderr effects) strictly before Workflowy root/job creation and Core birth_program + Conductor seating (I-11 + I-6 case 3 + Desk D-648 point 2 M1 watch), and start optional fork quick worker via oc_seat.dispatch_two_tx or fresh quick worker via oc_seat._walk_choose_seat_and_start consuming initial_choice once with shared effect-dedup sets and F3 pool/pool_read/preflight forwarding.,
+#   comment=Validate and admit quick/full launch before Workflowy birth, preserving explicit Neon/background policy, truthful dry runs, one chooser and effect deduplication. Fresh OpenCode quick workers receive QUICK_DIR; both fresh and genuine native-fork worker M1s require the closing covering stop. Preserve Core Conductor seating, typed receipts, F3 pool/preflight forwarding and native fork boundaries.,
 # ]
 def _run_quick(
     ap: argparse.ArgumentParser,
@@ -872,7 +872,7 @@ def _run_quick(
                     role="worker",
                     program=root,
                     socket=job,
-                    body=f"Your socket is {job}: read it in full and follow it.",
+                    body=f"Your socket is {job}: read it in full and follow it.\n{oc_seat._covering_stop_instruction(1)}",
                     m1_key=f"quick-worker:{root}:{job}",
                     model=w_model,
                     requested_model=w_model,
@@ -905,7 +905,7 @@ def _run_quick(
                     eff_req_model = validated["canonical_model"]
                     eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
                     eff_agent = validated.get("agent") or choice.agent
-                    eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
+                    eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine in ("claude", "opencode") else None
                     eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
                     return oc_seat.dispatch_two_tx(
                         store=target_store,
@@ -914,7 +914,7 @@ def _run_quick(
                         role="worker",
                         program=root,
                         socket=job,
-                        body=f"Your socket is {job}: read it in full and follow it.",
+                        body=f"Your socket is {job}: read it in full and follow it.\n{oc_seat._covering_stop_instruction(1)}",
                         m1_key=f"quick-worker:{root}:{job}",
                         agent=eff_agent,
                         model=eff_model,

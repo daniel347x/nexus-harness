@@ -54,6 +54,7 @@ _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
     "covered_seq",
     "stop_kind",
     "stopped_at",
+    "stop_note",
     "context_tokens",
     "context_window",
     "context_at",
@@ -749,7 +750,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols incl. row in core_row and forwards start_args to bound X1 gate/record hooks across all 3 engines): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 via Rule 7 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
+#   comment=Core birth writer for 44 core columns: stop_note must be None and is inserted NULL; F1/F3 piece fields remain with their bound hooks. Preserve caller/job/peer and require_seat attestation, native cwd/effort rules with OpenCode NULL, X11/X12 and Rule 7 gates, bounded daily admission with I-9 boot/process evidence, and post-create refusal cleanup.,
 # ]
 def start(
     tx: Any,
@@ -826,6 +827,7 @@ def start(
         "read_offset",
         "stop_kind",
         "stopped_at",
+        "stop_note",
         "context_tokens",
         "context_window",
         "context_at",
@@ -1108,7 +1110,7 @@ def start(
                     model, requested_model, requested_ladder, requested_rung,
                     generation, pid, pid_start, boot_id, binding_sha256,
                     spool, read_offset, seat, seat_number, holds_seat, seat_input,
-                    covered_seq, stop_kind, stopped_at,
+                    covered_seq, stop_kind, stopped_at, stop_note,
                     context_tokens, context_window, context_at,
                     started_at, started_by_job, close_requested_at, close_requested_by,
                     engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
@@ -1118,7 +1120,7 @@ def start(
                     NULL, ?, ?, ?,
                     ?, NULL, NULL, ?, ?,
                     NULL, NULL, ?, NULL, 0, NULL,
-                    0, NULL, NULL,
+                    0, NULL, NULL, NULL,
                     NULL, NULL, NULL,
                     ?, ?, ?, ?,
                     NULL, ?, NULL, ?, ?, ?, NULL,
@@ -1776,7 +1778,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout Room.open_state_watch/Room.message level wait while covers is passing (zero sleep/direct read), Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, Neon-only turn-boundary guard before stance/seal/close/X5 refusing waiting_mail_pending (full tx rollback) on closing_self or will_auto_seal_quick when _owed_messages or due_waiting_messages finds non-warm uncovered/due steer/ask/answer/carry (preserving current-gen not known exception), program set_stance + next-pause --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
+#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks.,
 # ]
 def stop(
     store: Any,
@@ -1792,11 +1794,14 @@ def stop(
     now: float | None = None,
     poll_interval: float = 0.02,
 ) -> dict[str, Any]:
-    """Record a session stop covering `covers` inside one transaction (Design §3.1:41-52, Unit 5 B8, F5 R35b-2, F8 CH-W)."""
+    """Record coverage, outcome and the current last-stop note atomically; retries are total no-ops."""
     from . import messages, programs
 
     if not isinstance(kind, str) or kind not in _VALID_STOP_KINDS:
         raise StateRefused("invalid_argument", f"invalid stop kind: {kind!r}")
+    if stance_note is not None and not isinstance(stance_note, str):
+        raise StateRefused("invalid_argument", "stance_note must be text or None")
+    eff_stop_note = (stance_note.strip() or None) if stance_note is not None else None
     mapped_stance = kind if kind in _STOP_STANCE_KINDS else None
     if stance is not None and stance != mapped_stance:
         raise StateRefused(
@@ -1879,16 +1884,16 @@ def stop(
         if caller_row["engine"] in ("claude", "antigravity"):
             cur = tx.execute(
                 """UPDATE sessions
-                   SET covered_seq = ?, stop_kind = ?, stopped_at = ?
+                   SET covered_seq = ?, stop_kind = ?, stopped_at = ?, stop_note = ?
                    WHERE id = ? AND close_requested_at IS NULL AND covered_seq < ? AND generation = ?""",
-                (msg["passed_seq"], kind, ts, caller, msg["passed_seq"], caller_row["generation"]),
+                (msg["passed_seq"], kind, ts, eff_stop_note, caller, msg["passed_seq"], caller_row["generation"]),
             )
         else:
             cur = tx.execute(
                 """UPDATE sessions
-                   SET covered_seq = ?, stop_kind = ?, stopped_at = ?
+                   SET covered_seq = ?, stop_kind = ?, stopped_at = ?, stop_note = ?
                    WHERE id = ? AND close_requested_at IS NULL AND covered_seq < ?""",
-                (msg["passed_seq"], kind, ts, caller, msg["passed_seq"]),
+                (msg["passed_seq"], kind, ts, eff_stop_note, caller, msg["passed_seq"]),
             )
         if cur.rowcount == 0:
             latest = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (caller,)).fetchone()
@@ -2011,7 +2016,7 @@ def stop(
                 tx,
                 id=held_program,
                 stance=mapped_stance,
-                stance_note=stance_note,
+                stance_note=eff_stop_note,
                 stance_until=stance_until,
                 caller=caller,
                 env=env,

@@ -35,10 +35,7 @@ _DEFAULT_MODELS_RESOLVED = model_catalog.DEFAULT_PATH.resolve()
 
 MANAGED_AGENT_HEADER = "---\n# managed-by: opencode-companion/agent-catalog\n"
 QUICK_WORKER_DIR = Path("/var/lib/opencode-companion/quick-worker")
-# Phase A keeps MANAGED_QUICK_WORKER_DOCTRINE on the legacy path until Manager Act 1
-# stages and verifies QUICK_WORKER_DIR / "AGENTS.md" and Phase B switches launchers.
-MANAGED_QUICK_WORKER_DOCTRINE = str(
-    Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md")
+MANAGED_QUICK_WORKER_DOCTRINE = str(QUICK_WORKER_DIR / "AGENTS.md")
 
 _ROOT_KEYS = frozenset({"schema_version", "permission_profiles", "body_templates", "agents"})
 _AGENT_KEYS = frozenset({
@@ -413,7 +410,7 @@ def antigravity_agents(*, path: Path | None = None,
 #   id=agent-catalog@native_quick_workers_projection,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Project every Antigravity agent into the exact eight-key native quick-worker shape the registry and allocator read, preserving the bare gemini-4-neon model id and pointing doctrine_source at the managed runtime quick-worker file staged by the prompt composer.,
+#   comment=Project every Antigravity agent into the exact eight-key native quick-worker shape the registry and allocator read, preserving the bare gemini-4-neon model id and pointing doctrine_source at the composer-owned QUICK_WORKER_DIR/AGENTS.md outside home.,
 # ]
 def native_quick_workers_projection(*, path: Path | None = None,
                                     models_path: Path | None = None) -> dict[str, dict[str, Any]]:

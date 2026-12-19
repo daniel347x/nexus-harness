@@ -525,8 +525,7 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     quick_doctrine = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
     assert (user_home / "AGENTS.md").read_text(encoding="utf-8") == worker_doctrine
     assert (quick_dir / "AGENTS.md").read_text(encoding="utf-8") == quick_doctrine
-    assert (user_home / ".local/share/opencode-companion/quick-worker/AGENTS.md").read_text(
-        encoding="utf-8") == quick_doctrine
+    assert not (user_home / ".local/share/opencode-companion/quick-worker/AGENTS.md").exists()
     for doctrine in (worker_doctrine, quick_doctrine):
         assert "<!-- @slot:" not in doctrine and "<!-- @end:" not in doctrine
         assert "<!-- opencode-only" not in doctrine and "<!-- worker-only" not in doctrine
