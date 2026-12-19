@@ -394,7 +394,7 @@ body_template = "cast_worker"
 status = "retired"
 status_reason = "retired: use glm53-openrouter-flashx"
 twin_agent = "glm53-openrouter-flashx"
-description = "retired: use glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars, not the Coding Plan: the plan refuses FlashX at high and at max (HTTP 429 code 1311). New work uses glm53-openrouter-flashx, or the plan Flash agents when Flash is enough. Never in a company-facing program (no Chinese model)."
+description = "retired: use glm53-openrouter-flashx. Metered OpenRouter dollars, not the Coding Plan: the plan refuses FlashX at high and at max (HTTP 429 code 1311). New work uses glm53-openrouter-flashx, or the plan Flash agents when Flash is enough. Never in a company-facing program (no Chinese model)."
 
 [agents.glm53-openrouter-flashx]
 mode = "subagent"
@@ -964,7 +964,7 @@ body_template = "quick_worker"
 status = "retired"
 status_reason = "retired: use quick-glm53-openrouter-flashx"
 twin_agent = "quick-glm53-openrouter-flashx"
-description = "retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars. The helper fallback is now quick-glm53sub-flash-high on the Coding Plan. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
+description = "retired: use quick-glm53-openrouter-flashx. Metered OpenRouter dollars. The helper fallback is now quick-glm53sub-flash-high on the Coding Plan. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53-openrouter-flashx]
 mode = "subagent"

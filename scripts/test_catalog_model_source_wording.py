@@ -11,6 +11,21 @@ import prompt_composer
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("name,twin", [
+    ("glm53-flashx", "glm53-openrouter-flashx"),
+    ("quick-glm53-flashx", "quick-glm53-openrouter-flashx"),
+])
+def test_retired_glm_descriptions_do_not_promise_old_name_launch_compatibility(name, twin):
+    catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))
+    entry = catalog["agents"][name]
+    assert "Kept so existing prompts that name this file still launch." not in entry["description"]
+    assert entry["description"].startswith(f"retired: use {twin}.")
+    assert entry["status"] == "retired"
+    assert entry["status_reason"] == f"retired: use {twin}"
+    assert entry["twin_agent"] == twin
+    assert catalog["agents"][twin]["status"] == "active"
+
+
 @pytest.mark.parametrize("name", [
     "quick-astra-high", "quick-astra-low", "quick-astra-max",
     "quick-astra-medium", "quick-astra-xhigh",
