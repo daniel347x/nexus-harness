@@ -105,8 +105,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   steers, follows up with a program or offers it the request through `oc.sh ask` (a program the
   fork chose may decline, and the request stays the fork's), and launches zero, one or several
   quick programs; a full program only when Dan's words ask for one. It routes by 🚦 PARALLEL
-  PROGRAMS [ap:8TRTVQ] on fresh program views and relays its ROUTE; its first message carries the
-  routing, the launch reads and the records a launch obliges. A **fork boom** (Dan says "fork
+  PROGRAMS [ap:8TRTVQ] on fresh program views and relays its ROUTE. The first input is the short title assignment,
+  not an automatically collected fresh policy/health packet; inherited conversation is not current mutable reading evidence. A **fork boom** (Dan says "fork
   boom", with or without a hint) is the same call titled `Boom · ‹what›`, finishing with `seat
   report --no-human`; with no hint to draw on at all, a plain boom in your own turn is enough, in
   the background like every verbose boom of yours (`oc.sh view … --wait`; never your foreground).
@@ -122,11 +122,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   allocator's live new-work choice. The title (a few plain words, its own for each fork) names it
   in Dan's sidebar; before several calls in one message, say in one line which title does which
   part: what you write after the call is yours, never the fork's job.
-  **What comes back.** The call prints the fork's session id, its first-input message id `M-‹n›`,
-  and its result Anchor Point (`🍴 Result · ‹title›`), and auto-arms its canonical
+  **What comes back.** The call prints the fork's session id and its first-input message id `M-‹n›`,
+  and auto-arms its canonical
   `wake='covered:‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
   use bare `oc.sh ring --on M-‹n›` only for external/ask wakes or idempotent checks). End your turn
-  with your covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). The fork commits its
+  with your covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). The report's receipt_ap names an actual existing reporting page,
+  not a page inferred from those printed ids. The fork commits its
   report with `oc.sh seat report` and ends its turn with `oc.sh card --done --covers M-‹id›`
   (omitting `--close` so warm follow-ups stay open). Read its result Anchor Point and `Programs:`
   block when woken, report it to Dan, add every engaged, resumed, created or declined program to
