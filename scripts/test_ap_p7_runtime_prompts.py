@@ -292,6 +292,39 @@ def test_at_ap12_all_14_routes_structural_composition():
             assert "seat_prompt" not in (node.module or "")
 
 
+def test_agy_quick_worker_background_test_guidance():
+    """The existing native worker route carries notification, not cancellation, guidance once."""
+    pc, _, _ = _import_h22_modules()
+    from claude_headless import antigravity as agy
+
+    paragraph = (
+        "For a long background test command expected to finish, also set run_command "
+        "NotificationTimeoutSeconds to a task-appropriate positive duration. It requests a native "
+        "notification if the command is still running after WaitMsBeforeAsync and that duration; "
+        "it is not a cancellation bound or proof of a stall. Give a runner that can otherwise wait "
+        "forever its own appropriate test timeout, such as Node's --test-timeout, and keep "
+        "deliberately long work long; use completion or the native notification instead of a "
+        "polling loop or a separate status timer."
+    )
+    direct = pc.compose("agy_quick_worker", strict=True)
+    native = agy.compose_quick_worker_prompt("quick-neon-xhigh", strict=True)
+    assert direct["text"].count(paragraph) == 1
+    assert native["text"] == direct["text"]
+    assert direct["warnings"] == native["warnings"] == []
+    assert "WaitMsBeforeAsync: 500" in native["text"]
+    assert "IsDaemon: false" in native["text"]
+    assert native["text"].index("There is no host turn\ndeadline or silence-triggered action.") < native["text"].index(paragraph)
+    assert not re.search(r"\d|@slot", paragraph), "The paragraph adds no numeric job cap or slot"
+
+    overlay = "agents/prompts/overlays/agy_quick_runtime.md"
+    manifest = pc.load_manifest()
+    assert set(manifest.profiles) == set(ALL_12_ROUTES)
+    assert sum(part.get("path") == overlay for part in manifest.profiles["agy_quick_worker"]["parts"]) == 1
+    for composed in (direct, native):
+        assert sum(Path(item["path"]).resolve() == (REPO / overlay).resolve()
+                   for item in composed["sources"]) == 1
+
+
 def test_at_ap12_negative_mutation_proofs_must_go_red(tmp_path):
     """AT-AP12 (§7.4:245): three structural negative proofs at prompt_composer's own interface
     (reverted replacement, dropped runtime overlay, worker_only_* text retained in a Conductor

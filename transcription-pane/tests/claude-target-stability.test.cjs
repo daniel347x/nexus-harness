@@ -1,21 +1,30 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {pane}=require('./pane-fixture.cjs');
+const U41 = require('./u41-target-fixture.cjs');
+const roomPath = t => '/api/v2/sessions/' + encodeURIComponent(t.id);
+// These legacy envelopes exercise the still-used history/Refine parser, not selection authority.
 const ref=c=>c.repeat(32),uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
   leafRef:ref('L'),fileEpoch:ref('E'),uuid,leafUuid:null,source:'host',scope:'main',title:'Manager',executionId:'cc-'+uuid,
   generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}});
 const envelope=t=>({...t,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:t});
 const response=(data,status=200)=>({ok:status<400,status,text:async()=>JSON.stringify(data)});
-const row=t=>({...t,state:'ready',scopes:[{label:'main',scopeRef:t.scopeRef}]});
-test('host selection/reload binds session identity despite leaf replacement and transcript growth',async()=>{
-  const f=pane(),old=target(),next={...old,leafRef:ref('F'),leafUuid:'22222222-2222-4222-8222-222222222222'};
+test('Room selection/reload revalidates the saved session identity without reading changing history',async()=>{
+  const f=pane(),record=U41.manager('A'),old=f.api.validatedClaudeTarget(U41.authority(record),record.id);
   f.storage.set(f.api.K.backend,'claude');f.storage.set(f.api.K.claudeTarget,JSON.stringify(old));
-  f.ctx.fetch=async()=>response(envelope(next));await f.api.initializeTargetState();
-  assert.equal(f.api.state.claudeTarget.targetRef,old.targetRef);assert.equal(f.api.state.claudeTarget.leafRef,next.leafRef);
+  const requests=[];
+  f.ctx.fetch=async url=>{requests.push(url);
+    if(url===roomPath(record))return response(U41.authority({...record,title:'Renamed Manager',display_name:'Renamed Manager'}));
+    throw new Error('unexpected selection request: '+url);};
+  await f.api.initializeTargetState();
+  assert.deepEqual(requests,[roomPath(record)]);
+  assert.equal(f.api.state.claudeTarget.targetRef,record.id);
+  assert.equal(f.api.state.claudeTarget.source,'room');
+  assert.equal(f.api.state.claudeTarget.title,'Renamed Manager');
   assert.equal(f.api.state.claudeTargetError,null);assert.equal(f.el('send-btn').disabled,false);
-  assert.equal(f.api.hostSessionMatches(old,next),true);
+  assert.equal(f.api.hostSessionMatches(old,f.api.state.claudeTarget),true);
 });
-test('specific metadata failure names the field, rather than a generic native identity error',()=>{
+test('legacy history metadata parser names the invalid field rather than a generic native identity error',()=>{
   const f=pane(),t=target();
   for(const [field,change]of [['target reference',{targetRef:ref('X')}],['host generation',{generation:0}],['host role',{role:'manager'}],['host execution ID',{executionId:'cc-other'}]]){
     const data=envelope({...t,...change});assert.throws(()=>f.api.validatedClaudeTarget(data,t.targetRef),new RegExp(field));
@@ -24,7 +33,7 @@ test('specific metadata failure names the field, rather than a generic native id
   const broken=envelope(t);broken.targetInfo={...t,fileEpoch:'wrong'};
   assert.throws(()=>f.api.validatedClaudeTarget(broken,t.targetRef),/fileEpoch response mismatch/);
 });
-test('indexing host fallback never invalidates Send authority; native targets stay strict',()=>{
+test('legacy history parser accepts indexing host metadata while native history stays strict',()=>{
   const f=pane(),t=target();
   for(const status of ['indexing']){
     assert.equal(f.api.validatedClaudeTarget({...envelope(t),status},t.targetRef).executionId,t.executionId);
@@ -63,44 +72,71 @@ test('a live turn moving on never blocks host Refine: the pinned read decides, t
     pinned=change;await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/source\/path\/epoch changed/);
   }
 });
-test('startup never silently accepts changed generation or capabilities under a saved ref',async()=>{
-  for(const patch of [{generation:2},{capabilities:{nativeInput:false,controls:false}}]){
-    const f=pane(),t=target();f.storage.set(f.api.K.backend,'claude');f.storage.set(f.api.K.claudeTarget,JSON.stringify(t));
-    f.ctx.fetch=async url=>url.startsWith('/api/claude/target?')?response(envelope({...t,...patch})):
-      response({schemaVersion:1,backend:'claude',sessions:[],hasMore:false});
+test('startup never silently accepts changed Room generation, role or capabilities under a saved session ID',async()=>{
+  for(const patch of [{generation:2},{role:'worker',is_manager:false},
+    {state:'closed',close_requested_at:1792000000}]){
+    const f=pane(),record=U41.manager('A'),saved=f.api.validatedClaudeTarget(U41.authority(record),record.id);
+    f.storage.set(f.api.K.backend,'claude');f.storage.set(f.api.K.claudeTarget,JSON.stringify(saved));
+    f.box.value='Words retained during saved target validation';const requests=[];
+    f.ctx.fetch=async url=>{requests.push(url);
+      if(url===roomPath(record))return response(U41.authority({...record,...patch}));
+      throw new Error('unexpected saved target request: '+url);};
     await f.api.initializeTargetState();assert.equal(f.api.state.claudeTarget,null);
     assert.match(f.el('status').textContent,/generation\/role\/capabilities changed/);assert.equal(f.api.state.claudeTargetError,'host session generation/role/capabilities changed; reselect current Manager');
+    assert.deepEqual(requests,[roomPath(record)]);
+    assert.equal(f.box.value,'Words retained during saved target validation');
+    assert.equal(f.storage.get(f.api.K.claudeTarget),JSON.stringify(saved));
   }
 });
-// U1.1 · Selection and Send authority come from the host's registry state (GET /api/claude/target),
+// U1.1 · Selection authority comes from the recorded Room session (GET /api/v2/sessions/<sid>),
 // never from a page of history; Refine's frozen pin is still minted and checked by its own history reads.
-const authority=t=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,sessionRef:t.sessionRef,scopeRef:t.scopeRef,
+const legacyAuthority=t=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,sessionRef:t.sessionRef,scopeRef:t.scopeRef,
   status:'authority',source:'host',role:t.role,executionId:t.executionId,generation:t.generation,
   targetInfo:{...t,leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,status:'authority'}});
-test('U1.1: selecting a Manager reads its registry authority only, never a history page, and Send is ready at once',async()=>{
-  const f=pane(),t=target(),requests=[];f.api.state.backend='claude';
-  f.ctx.fetch=async url=>{requests.push(url);
-    if(url==='/api/claude/target?targetRef='+t.targetRef)return response(authority(t));
+test('U1.1: selecting a Manager reads its encoded Room session only, never a history page, and Send is ready at once',async()=>{
+  const f=pane(),t=U41.manager('A'),requests=[];f.api.state.backend='claude';
+  const room=U41.authority(t);
+  assert.equal(Object.hasOwn(room.session,'capabilities'),false);
+  f.ctx.fetch=async (url,options)=>{requests.push(url);
+    assert.equal(options.cache,'no-store');assert.equal(options.credentials,'same-origin');
+    if(url===roomPath(t))return response(room);
     throw new Error('a selection must not read history: '+url);};
-  const accepted=await f.api.acceptClaudeTarget(t.targetRef,f.api.state.targetRevision,()=>true);
-  assert.deepEqual(requests,['/api/claude/target?targetRef='+t.targetRef]);
+  const accepted=await f.api.acceptClaudeTarget(t.id,f.api.state.targetRevision,()=>true);
+  assert.deepEqual(requests,[roomPath(t)]);
+  assert.equal(accepted.targetRef,t.id);assert.equal(accepted.source,'room');
   assert.equal(accepted.executionId,t.executionId);assert.equal(accepted.generation,1);assert.equal(f.api.isClaudeManager(),true);
-  for(const k of ['leafRef','fileEpoch','leafUuid','contextIdentity'])assert.equal(accepted[k],null,k);
+  assert.equal(accepted.role,'Manager');assert.equal(accepted.state,'open');assert.equal(accepted.process,'alive');
+  assert.deepEqual(U41.copy(accepted.capabilities),{nativeInput:true,controls:true,reconnect:false});
+  for(const k of ['leafRef','fileEpoch','leafUuid','contextIdentity'])assert.equal(Object.hasOwn(accepted,k),false,k);
   assert.equal(f.el('send-btn').disabled,false);assert.equal(f.el('refine-btn').disabled,false);
 });
-test('U1.1: the authority shape is host-only and never carries history fields; a native target keeps its history read',async()=>{
+test('legacy authority envelope parser keeps host-only authority distinct from native history',()=>{
   const f=pane(),t=target();
-  assert.equal(f.api.validatedClaudeTarget(authority(t),t.targetRef).leafRef,null);
-  for(const k of ['leafRef','fileEpoch','leafUuid','contextIdentity']){const data=authority(t);data.targetInfo[k]=ref('Z');
+  assert.equal(f.api.validatedClaudeTarget(legacyAuthority(t),t.targetRef).leafRef,null);
+  for(const k of ['leafRef','fileEpoch','leafUuid','contextIdentity']){const data=legacyAuthority(t);data.targetInfo[k]=ref('Z');
     assert.throws(()=>f.api.validatedClaudeTarget(data,t.targetRef),/Claude target validation failed/,k);}
-  const native=authority({...t,source:'native'});assert.throws(()=>f.api.validatedClaudeTarget(native,t.targetRef),/history status authority/);
-  // A handle the facade does not own (native history) is answered through its history read, as before.
-  const requests=[];f.api.state.backend='claude';
+  const native=legacyAuthority({...t,source:'native'});assert.throws(()=>f.api.validatedClaudeTarget(native,t.targetRef),/history status authority/);
+});
+test('U1.1: Room authority failure retains words without a retired target call, history fallback or Send',async()=>{
+  const f=pane(),t=U41.manager('A'),requests=[];f.api.state.backend='claude';
+  f.box.value='  Unsent words survive unavailable authority 雪.  ';f.api.saveDraft();
+  const stored=[...f.storage];
   f.ctx.fetch=async url=>{requests.push(url);
-    if(url.startsWith('/api/claude/target?'))return response({schemaVersion:1,backend:'claude',status:'history-target',error:'not a host session handle'},409);
-    return response(envelope(t));};
-  assert.equal((await f.api.acceptClaudeTarget(t.targetRef,f.api.state.targetRevision,()=>true)).leafRef,t.leafRef);
-  assert.deepEqual(requests,['/api/claude/target?targetRef='+t.targetRef,'/api/claude/events?targetRef='+t.targetRef]);
+    if(url===roomPath(t))return response({ok:false,error:'Room authority unavailable'},503);
+    throw new Error('unexpected authority fallback: '+url);};
+  await assert.rejects(f.api.acceptClaudeTarget(t.id,f.api.state.targetRevision,()=>true),/Room authority unavailable/);
+  assert.deepEqual(requests,[roomPath(t)]);
+  assert.ok(requests.every(url=>!url.startsWith('/api/claude/target')&&!url.includes('/events')&&!url.includes('/context')&&!url.includes('/send')));
+  assert.equal(f.api.state.claudeTarget,null);assert.equal(f.api.isClaudeManager(),false);
+  assert.equal(f.box.value,'  Unsent words survive unavailable authority 雪.  ');
+  assert.deepEqual([...f.storage],stored);
+});
+test('U1.1: Room session identity and recorded engine must match the requested Manager',()=>{
+  const f=pane(),t=U41.manager('A');
+  for(const [patch,reason] of [[{id:U41.manager('B',411).id},/session identity mismatch/],
+    [{runtime:'opencode'},/recorded engine is not Claude or Antigravity/]]){
+    assert.throws(()=>f.api.validatedClaudeTarget(U41.authority({...t,...patch}),t.id),reason);
+  }
 });
 test('U1.1: Refine from an authority-only target still freezes and re-checks its context through the pinned history read',async()=>{
   const f=pane(),t={...target(),leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null};
@@ -141,9 +177,7 @@ test('a Claude read\'s refusal never passes for the provider rejecting the Refin
   assert.equal(f.api.state.claudeTargetError,null,'not a lost target: no recovery');
 });
 // U41: actual editor/selection boundaries; fixture actors only schedule IO.
-const U41 = require('./u41-target-fixture.cjs');
-const u41TargetRead = (request, t) => request.path === '/api/claude/target' &&
-  request.query.targetRef === t.targetRef;
+const u41TargetRead = (request, t) => request.method === 'GET' && request.url === roomPath(t);
 const u41Ack = f => f.messages.map(message => message.data).filter(message => message.type === 'ack');
 const u41Outcome = promise => promise.then(value => ({value}), error => ({error}));
 test('U41 P1 · late_a_validation_cannot_reinstate_a', async t => {
@@ -259,7 +293,7 @@ test('U41 P1 · a withdrawn choice cannot revive a Claude validation begun befor
       f.box.value = '  The words belong to the newer choice 雪.  ';
       if (entry === 'start-up restoration') {
         f.storage.set(f.api.K.backend, 'claude');
-        f.storage.set(f.api.K.claudeTarget, JSON.stringify(A));
+        f.storage.set(f.api.K.claudeTarget, JSON.stringify(f.api.validatedClaudeTarget(U41.authority(A),A.id)));
       }
       assert.equal(f.api.state.pendingTarget, null);
       const held = f.hold(request => u41TargetRead(request, A));
