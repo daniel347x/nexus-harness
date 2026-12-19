@@ -464,35 +464,6 @@ window.opcHelpContent = {
               '- A ring observes the named input, not the whole program lifecycle. If more work follows, read the actual continuation and successor records.',
             ],
           },
-          {
-            id: 'subagent', cat: 'worker', small: true, name: '🤖 `manager-quick` subagent', toc: '🤖 Subagent', tag: 'the same worker, run as a child of the Manager\'s own conversation',
-            in: '"Use a subagent." Only then: it is never the Manager\'s own choice.',
-            lives: 'The Manager writes a socket and runs a child of its own conversation on it, with its own tool rather than a script.',
-            back: 'Its final reply, in the completion notice; its `## Result` in the socket.',
-            brief: [
-              {title: 'When', lines: [
-                'Only when you ask for a subagent. The Manager\'s default is the quick worker above: a session of its own, with its own id, that any later Manager can wait on or ask.',
-              ]},
-              {title: 'What is different', lines: [
-                '- It is the simplest to start and to steer: no script, and its completion notice is built in, so there is no wait to start.',
-                '- It leaves no record beyond its socket, and on Claude it has no id: `oc.sh ask` cannot reach it afterwards.',
-                '- On Claude it runs on the Manager\'s own model, so every child spends Claude quota.',
-              ]},
-            ],
-            fields: [
-              ['How it starts', 'By the Manager only, with a tool of its own, not a command. Claude Code: the `Agent` tool with `subagent_type: "manager-quick"` (or `manager-quick-medium`, `-high`, `-xhigh`, `-max` for another thinking level) and `run_in_background: true`. OpenCode: the `subagent` tool with `agent: manager-quick`.'],
-              ['The prompt goes in', 'A socket, written by the Manager. The `Agent` call\'s own prompt only names it. No script is involved.'],
-              ['The long answer lives', 'In the socket, under `## Result`.'],
-              ['What comes back', 'Its final reply: a short completion, delivered in the notice that wakes the Manager. The Manager then reads the socket.'],
-              ['The doorbell', 'The actual native completion notice: Claude Code\'s task notification or OpenCode\'s subagent return. A later Manager reads the socket and any native task status it actually has; this CLI supplies no socket-polling reattachment command. An absent notice is not proof of failure or completion.'],
-              ['Where it is written', 'Code: `scripts/claude_headless/quick_agent.py` builds the Claude child\'s definition at every Manager launch, from the quick worker\'s own instructions; on OpenCode, `manager-quick` in `config/agents.toml`, rendered in memory by `agent_catalog` and `prompt_composer`.'],
-            ],
-            fine: [
-              '- It cannot start subagents of its own. Ordinary helper starts require the actual socket: `oc.sh seat quick --helper --socket "[ap:JOB]" --agent AGENT --no-wait`.',
-              '- It is never used inside a program.',
-              '- On OpenCode the child is a real `ses_…` session; its model comes from `config/agents.toml` or the `subagent` call.',
-            ],
-          },
           {group: 'Programs', sub: 'what a fork starts', cat: 'quick-program'},
           {
             id: 'quick-program', cat: 'quick-program', name: '⚡ Quick program', tag: 'generally started by a fork', cmd: 'oc.sh quick',
@@ -1616,7 +1587,7 @@ window.opcHelpContent = {
         title: 'Doorbells',
         sub: 'what wakes the Manager, and what it carries',
         lead: [
-          'A [[doorbell]] is a completion notice. Top-level work uses Mail rings on the actual input M number; a native subagent has its own built-in completion notice. A ring names an outcome, not a scraped final message or a semantic answer.',
+          'A [[doorbell]] is a completion notice. Top-level work uses Mail rings on the actual input M number. A ring names an outcome, not a scraped final message or a semantic answer.',
         ],
         items: [
           {table: {
@@ -1624,7 +1595,6 @@ window.opcHelpContent = {
             rows: [
               ['`oc.sh ring --on M-‹n›`: the actual input to a worker or Conductor', 'that input is covered or has a terminal gone, closed or returned outcome', 'the actual input and outcome; read the authorized Result page'],
               ['A fork call (`oc.sh seat quick --fork-self`, any fork or fork boom)', 'when the fork\'s first input `M-‹n›` is covered, gone, closed or returned (via its recorded `covered:M-‹n›` ring, or `oc.sh ring --on M-‹n›`)', 'the completion wake naming the fork session and `M-‹n›`; read its `🍴 Result` page and `oc.sh room fork get ‹fork id›`'],
-              ['A `manager-quick` subagent', 'it finishes: the notice is built in', 'its final reply'],
               ['`oc.sh ask TARGET --file F --wait`', 'the correlated answer is recorded, or observation reports its actual terminal or unresolved state', 'the recorded answer relation, not every message in the turn'],
               ['`oc.sh view … --wait` or `oc.sh view --find …`', 'that command\'s own observation finishes', 'the owner\'s returned answer or explicit unresolved outcome'],
               ['A steer', 'its actual M number can be observed with a ring', 'commit or delivery is not proof of handling; an ask needs its correlated answer'],
@@ -1660,7 +1630,7 @@ window.opcHelpContent = {
             ['A fork that stopped before reporting', 'Its result page holds only its first line, `Created by …`, after the fork has ended, with no committed report in `oc.sh room fork get ‹id›`. Read its history (`oc.sh peek --sid ‹id›`), and start a new fork for what is left.'],
             ['A ring that fires before the program is done', 'A ring on a quick program\'s Conductor (`oc.sh ring --on M-‹n›`) fires when that Conductor stops. A Conductor that hands over to a successor, because its context is full or after promoting the job to a full program, stops while the program goes on.'],
             ['"Nothing has changed", on a running quick program', 'Rare. The boom reads a program\'s root note as one record, and a running quick program\'s Conductor rewrites its state there as it works. So a question asked again about a running quick program nearly always finds a change, and is brought up to date rather than shown unchanged.'],
-            ['Asking an agent that finished long ago', 'A finished agent can still be asked, until its conversation is [[trimmed]] to History. After that it can be read, not asked. A Claude `manager-quick` subagent can never be asked: it has no id.'],
+            ['Asking an agent that finished long ago', 'A finished agent can still be asked, until its conversation is [[trimmed]] to History. After that it can be read, not asked.'],
             ['A very long answer to `ask`', 'Over 40,000 bytes, the output shows the first 4,000 characters and the path of a file that holds all of it. The 💬 Q&A still has the whole answer.'],
             ['Asking a Manager', 'Use the actual role selector or registered target, for example `oc.sh ask --manager primary --file F --key KEY`. Steer with asks uses the same correlated Mail authority. The answerer uses the original ask M number through room answer.'],
             ['A named-program boom on a long program with no Navigator', 'With no Navigator account to show, the Markdown modal gets every human account the program has: a hundred or more on a long one. `--no-modal` skips the push; `--modal navigator` shows only Navigator accounts.'],
@@ -7285,7 +7255,6 @@ window.opcHelpContent = {
         {term: 'Offer', text: 'A fork\'s request to a program it chose, which you did not name, to take your request as its follow-up: an `oc.sh ask` to its Conductor beginning `Offer from fork`. TAKE: the fork writes the follow-up and steers it. DECLINE, with a reason, or no answer: the fork still owns your request, and starts a new quick program, tries another program, or brings it back to the Manager.'},
         {term: 'Programs block', also: ['Programs:'], text: 'The lines in a fork\'s report naming every program it engaged, resumed, created or was declined by, or `none`: an authored duty. `oc.sh seat report` renders structured program rows, not a parsed prose block; an empty array renders `- none`. The Manager adds every actual program to its table of phrases.'},
         {term: 'oc.sh engage', also: ['engagement card'], text: 'One look at each program before a fork engages it: its state, Conductor, workers, card, questions asked, company-facing, and every move open now with its exact command. Seconds; it sends and writes nothing.'},
-        {term: 'Subagent', also: ['manager-quick'], text: 'A worker run as a child of the Manager\'s own conversation, through the Manager\'s own subagent tool (`Agent`, on Claude Code). `manager-quick` is the one the Manager uses, and only when you ask for a subagent.'},
         {term: 'Program', text: 'Work owned by a Conductor, with a root of its own in Workflowy that holds its records. It outlives any one conversation and is listed among the programs.'},
         {term: 'Quick program', text: 'The simplest program: one bounded job, a Conductor, and one worker at a time.'},
         {term: 'Full program', text: 'A program run by the whole procedure, with whichever pieces the work needs: several workers side by side, units grouped in waves, a specification, independent audits, a Navigator. It can also be small: a promoted quick program is usually one worker and one report.'},

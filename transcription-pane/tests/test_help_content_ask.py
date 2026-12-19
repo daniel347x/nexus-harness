@@ -56,6 +56,40 @@ console.log(JSON.stringify(out));
     return json.loads(proc.stdout)
 
 
+def test_jobs_help_has_no_native_manager_quick_entry():
+    strings = _load_help_strings(entry_id="kinds")
+    assert "subagent" not in strings
+    assert "quick-worker" in strings
+    assert "fork" in strings
+
+
+def test_doorbell_lead_does_not_teach_a_native_subagent_route():
+    strings = _load_help_strings(entry_id="doorbells")
+    lead = next(text for text in strings if text.startswith("A [[doorbell]]"))
+    assert "native subagent" not in lead
+    assert "actual input M number" in lead
+
+
+def test_doorbell_rows_do_not_offer_manager_quick_completion():
+    strings = _load_help_strings(entry_id="doorbells")
+    assert not any("manager-quick" in text for text in strings)
+    assert any("oc.sh seat quick --fork-self" in text for text in strings)
+
+
+def test_finished_agent_edge_does_not_teach_a_manager_quick_exception():
+    strings = _load_help_strings(entry_id="edges")
+    value = strings[strings.index("Asking an agent that finished long ago") + 1]
+    assert "manager-quick" not in value
+    assert "[[trimmed]]" in value
+
+
+def test_glossary_does_not_offer_the_native_subagent_job():
+    strings = _load_help_strings()
+    assert "Subagent" not in strings
+    assert "Quick worker" in strings
+    assert "Fork" in strings
+
+
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
     value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))
@@ -1327,7 +1361,7 @@ def test_archive_command_index_uses_current_forms_and_retention_owners() -> None
 
 
 def test_worker_start_help_uses_first_input_rings_not_retired_waits() -> None:
-    for entry in ("quick-worker", "program-worker", "subagent"):
+    for entry in ("quick-worker", "program-worker"):
         text = "\n".join(_load_help_strings(entry_id=entry))
         for retired in ("seat wait", "cmd_wait", "stamp --rows", "--tail N", "up to 540 s"):
             assert retired not in text
