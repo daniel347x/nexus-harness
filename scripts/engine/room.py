@@ -295,7 +295,11 @@ def _read_opencode_live_state(
     exclude_message_id: str | None = None,
     include_idle: bool = True,
 ) -> dict[str, Any]:
-    """ONE bounded live (b) OpenCode context & turn-outcome extractor (Design §6.4; zero stored copy, zero fabricated zeros)."""
+    """Read bounded tokens and outcomes; resolve the executed model's window only in the exact native session's observed current Location.
+
+    Current Location is not historical assistant attribution or an atomic move snapshot.
+    Preserve strict selection, Design §6.4 arithmetic and partial facts without a stored copy.
+    """
     import oc_client
 
     asst_msgs: list[Any] | None = None
@@ -382,7 +386,7 @@ def _read_opencode_live_state(
                 }
                 valid_used_tokens = int(round(float(inp) + float(cread) + float(cwrite)))
 
-    # Build live_context (exact §6.4 formula + exact live oc_models() lookup).
+    # Build live_context from completed facts and the exact session's current Location catalog.
     if asst_err is not None:
         live_context = _opencode_live_not_known(asst_err)
     elif valid_msg is None or valid_completed_s is None or valid_used_tokens is None:
@@ -413,13 +417,30 @@ def _read_opencode_live_state(
             models: list[Any] | None = None
             models_err: str | None = None
             try:
-                raw_models = oc_client.oc_models()
-                if isinstance(raw_models, list):
-                    models = raw_models
-                else:
-                    models_err = "oc_models() returned non-list payload"
+                native_session = oc_client.oc_session(session_id)
             except Exception as exc:  # noqa: BLE001
-                models_err = f"oc_models() failed: {exc}"
+                models_err = f"oc_session() failed: {exc}"
+            else:
+                if not isinstance(native_session, dict):
+                    models_err = "oc_session() returned non-dict payload"
+                elif native_session.get("id") != session_id:
+                    models_err = "oc_session() returned a different or missing session id"
+                elif not isinstance(native_session.get("location"), dict):
+                    models_err = "native session location is missing or not an object"
+                else:
+                    directory = native_session["location"].get("directory")
+                    if not isinstance(directory, str) or not directory.strip():
+                        models_err = "native session location.directory is missing or not a nonblank string"
+
+            if models_err is None:
+                try:
+                    raw_models = oc_client.oc_models(directory=directory)
+                    if isinstance(raw_models, list):
+                        models = raw_models
+                    else:
+                        models_err = "oc_models() returned non-list payload"
+                except Exception as exc:  # noqa: BLE001
+                    models_err = f"oc_models() failed: {exc}"
 
             if models_err is not None or models is None:
                 live_context = _opencode_live_not_known(
@@ -1758,7 +1779,7 @@ class Room:
     #   id=engine-room@Room.opencode_live_context,
     #   slice_labels=opc-room-api,opc-opencode-sessions,opc-proxy-plugins,
     #   kind=ast,
-    #   comment=ONE bounded live (b) OpenCode context reader (§6.4 input + cache.read + cache.write against live exact (providerID, id) oc_models() limit.input/limit.context over newest 10 assistant messages; optional before= message ID exclusion; zero stored copy and zero fabricated zeros).,
+    #   comment=Reads one bounded OpenCode context measurement from completed assistant tokens and the executed model, resolving limits only in the exact native session's observed current Location; preserves before exclusion, partial not_known facts and zero stored copy.,
     # ]
     @_query
     def opencode_live_context(
@@ -1767,7 +1788,11 @@ class Room:
         *,
         before: str | None = None,
     ) -> dict[str, Any]:
-        """One bounded live (b) OpenCode context measurement for `session_id`, optionally skipping `before`."""
+        """Read bounded completed context, excluding `before`, with the executed model's limits from the exact session's observed current Location.
+
+        Retains known partial facts on unavailable limits; stores no copy and makes no
+        historical Location attribution across a manual move.
+        """
         sid = _non_empty_str(session_id, "session_id")
         exclude_id: str | None = None
         if before is not None:

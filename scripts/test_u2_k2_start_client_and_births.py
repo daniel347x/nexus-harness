@@ -1009,8 +1009,11 @@ def test_opencode_self_fork_carries_caller_pool_blocks_r17_before_fork_and_needs
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "limit": {"context": 200000, "input": 100000}}],
         )
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/birth-context"},
+        })
 
         fork_calls = 0
 
@@ -2153,8 +2156,11 @@ def test_stage2_all_three_engines_row_births_self_forks_and_cmd_info(tmp_path: P
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 200000, "input": 100000}}],
         )
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/birth-context"},
+        })
         fork_ids = iter(["ses_s2_mf_row", "ses_s2_mf_null", "ses_s2_cf_row", "ses_s2_cf_null"])
         monkeypatch.setattr(oc_client, "oc_fork", lambda sid, before=None: (200, {"id": next(fork_ids)}))
 

@@ -662,7 +662,12 @@ def test_oc_room_report_turn_failure_enriches_measured_context_off_tx(
             ]
         return []
 
-    def _stub_models() -> list[dict[str, Any]]:
+    def _stub_session(sid: str) -> dict[str, Any]:
+        assert not in_write_tx
+        return {"id": sid, "location": {"directory": "/native/notice-context"}}
+
+    def _stub_models(*, directory: str) -> list[dict[str, Any]]:
+        assert directory == "/native/notice-context"
         model_calls.append(in_write_tx)
         return [
             {"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500000, "output": 65536}},
@@ -670,6 +675,7 @@ def test_oc_room_report_turn_failure_enriches_measured_context_off_tx(
         ]
 
     monkeypatch.setattr(oc_client, "oc_recent_messages", _stub_recent)
+    monkeypatch.setattr(oc_client, "oc_session", _stub_session)
     monkeypatch.setattr(oc_client, "oc_models", _stub_models)
 
     def _run_cli(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -810,6 +816,9 @@ def test_oc_room_report_turn_failure_honest_unknown_and_read_failure_never_block
     assert "Split A enrichment pending" not in body2
 
     # 3. Valid assistant frame but live oc_models() omits exact (providerID, id) -> honest model-omission reason.
+    monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+        "id": sid, "location": {"directory": "/native/notice-context"},
+    })
     monkeypatch.setattr(
         oc_client,
         "oc_recent_messages",
@@ -824,7 +833,7 @@ def test_oc_room_report_turn_failure_honest_unknown_and_read_failure_never_block
             }
         ],
     )
-    monkeypatch.setattr(oc_client, "oc_models", lambda: [])
+    monkeypatch.setattr(oc_client, "oc_models", lambda *, directory: [])
     rc3, ans3, body3 = _run_event("evt_unk_omitted_model")
     assert rc3 == 0 and ans3["ok"] is True and ans3["data"]["emitted"] is True
     assert "last measured context: not known (live GET /api/model omits exact ('xai', 'grok-4.7'))" in body3

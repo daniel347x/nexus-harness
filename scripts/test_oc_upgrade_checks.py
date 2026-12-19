@@ -297,6 +297,75 @@ def test_consumed_link_failure_reaches_existing_bash_exit4_and_override_policy(t
 
 # ───────────────────────────── schema witnesses (UP-03/04/05/13) ─────────────────────────────
 
+@pytest.mark.parametrize("mutation", ["location-required", "directory-required", "directory-type"])
+def test_up03_requires_session_location_directory(mutation):
+    """Mutate only the exact GET session's resolved native Location contract."""
+    packages = REAL_UPSTREAMS[-1]
+    doc = json.loads((packages / "protocol/openapi.json").read_text())
+    spec = oc_upgrade_checks.Spec(doc)
+    baseline = oc_upgrade_checks.Report()
+    oc_upgrade_checks.check_up03(baseline, spec)
+    assert baseline.fails == 0, baseline.render()
+    info = oc_upgrade_checks.props(spec, spec.response_schema("/api/session/{sessionID}", "get"))["data"]
+    info = spec.resolve(info)
+    location = spec.resolve(info["properties"]["location"])
+    if mutation == "location-required":
+        info["required"].remove("location")
+    elif mutation == "directory-required":
+        location["required"].remove("directory")
+    else:
+        directory = spec.resolve(location["properties"]["directory"])
+        directory["type"] = "number"
+    changed = oc_upgrade_checks.Report()
+    oc_upgrade_checks.check_up03(changed, oc_upgrade_checks.Spec(doc))
+    assert changed.fails == 1, changed.render()
+    assert "location" in changed.render().lower()
+
+
+@pytest.mark.parametrize("mutation", [
+    "query-removed", "query-style", "query-explode", "query-directory-type",
+    "model-query", "model-query-fields", "model-middleware", "request-query",
+    "request-directory", "middleware-selection", "model-handler",
+])
+def test_up13_requires_model_location_query(mutation):
+    """Native schema/source positive and isolated query/selection mutations, without changing the clone."""
+    packages = REAL_UPSTREAMS[-1]
+    doc = json.loads((packages / "protocol/openapi.json").read_text())
+    baseline = oc_upgrade_checks.Report()
+    oc_upgrade_checks.check_up13(
+        baseline, oc_upgrade_checks.Spec(doc), oc_upgrade_checks.SourceTree(packages, REPO),
+    )
+    assert baseline.fails == 0, baseline.render()
+    source = oc_upgrade_checks.SourceTree(packages, REPO)
+    operation = doc["paths"]["/api/model"]["get"]
+    location = next(p for p in operation["parameters"] if p["name"] == "location")
+    if mutation == "query-removed":
+        operation["parameters"].remove(location)
+    elif mutation == "query-style":
+        location["style"] = "form"
+    elif mutation == "query-explode":
+        location["explode"] = False
+    elif mutation == "query-directory-type":
+        location["schema"]["properties"]["directory"] = {"type": "number"}
+    else:
+        rel, old, new = {
+            "model-query": ("protocol/src/groups/model.ts", "query: ListQuery,", "query: Schema.Struct({}),"),
+            "model-query-fields": ("protocol/src/groups/model.ts", "...LocationQuery.fields,", ""),
+            "model-middleware": ("protocol/src/api.ts", ".add(ModelGroup.middleware(locationMiddleware))", ".add(ModelGroup)"),
+            "request-query": ("server/src/location.ts", 'query.get("location[directory]")', 'query.get("directory")'),
+            "request-directory": ("server/src/location.ts", "directory: AbsolutePath.make(directory)", "directory: AbsolutePath.make(process.cwd())"),
+            "middleware-selection": ("server/src/location.ts", "locations.get(requestRef(request))", "locations.get(Location.Ref.make({ directory: process.cwd() }))"),
+            "model-handler": ("server/src/handlers/model.ts", "response(models.available(ctx.query.types))", "response([])"),
+        }[mutation]
+        text = source.read(rel)
+        assert old in text, f"Native witness drift in {rel}"
+        source._cache[packages / rel] = text.replace(old, new, 1)
+    changed = oc_upgrade_checks.Report()
+    oc_upgrade_checks.check_up13(changed, oc_upgrade_checks.Spec(doc), source)
+    assert changed.fails == 1, changed.render()
+    assert "location" in changed.render().lower()
+
+
 def _drop_variant(doc):
     del doc["components"]["schemas"]["Model.Ref"]["properties"]["variant"]
 

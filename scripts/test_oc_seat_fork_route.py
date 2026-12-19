@@ -505,8 +505,11 @@ def test_opencode_self_fork_with_before_runs_four_step_contract(tmp_path, monkey
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
         )
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/fork-context"},
+        })
 
         fork_calls: list[tuple[str, str | None]] = []
         interrupts: list[str] = []
@@ -666,7 +669,10 @@ def test_self_fork_context_limit_refuses_at_or_above_and_not_known_unless_overri
             ],
         )
         # Missing exact match -> not known -> refuses before oc_fork!
-        monkeypatch.setattr(oc_client, "oc_models", lambda: [{"providerID": "other", "id": "gpt-6-sol", "limit": {"context": 100000}}])
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/fork-context"},
+        })
+        monkeypatch.setattr(oc_client, "oc_models", lambda *, directory: [{"providerID": "other", "id": "gpt-6-sol", "limit": {"context": 100000}}])
         with pytest.raises(oc_backend.SeatError) as exc_oc_nk:
             oc_seat.start_manager_fork(
                 title="oc nk",
@@ -684,7 +690,7 @@ def test_self_fork_context_limit_refuses_at_or_above_and_not_known_unless_overri
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
         )
         with pytest.raises(oc_backend.SeatError) as exc_oc_hi:
             oc_seat.start_manager_fork(

@@ -773,8 +773,11 @@ def test_manager_sub_may_fork_self_across_all_three_engines(
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
         )
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/sub-session-context"},
+        })
         monkeypatch.setattr(oc_client, "oc_fork", lambda _sid, before=None: {"id": "ses_sub_fork_1"})
         res_oc = oc_seat.start_manager_fork(
             title="sub-oc-fork",

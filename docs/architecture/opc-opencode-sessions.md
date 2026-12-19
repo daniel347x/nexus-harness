@@ -44,13 +44,14 @@ flowchart TD
 
 ```mermaid
 flowchart TB
-    subgraph OC_LIVE["OpenCode Native API (:4096 · pinned in oc_upgrade_checks.py UP-04/UP-13)"]
+    subgraph OC_LIVE["OpenCode Native API (:4096 · pinned in oc_upgrade_checks.py UP-03/UP-04/UP-13)"]
         MSG_API["GET /api/session/{id}/message?order=desc&type=assistant&limit=10<br/>Session.Message.Assistant (model, finish, error, tokens, time.completed)<br/>GET /api/session/{id}/message?order=desc&type=idle&limit=1<br/>Session.Message.Idle (outcome, error, time.created)"]
-        MOD_API["GET /api/model<br/>Model.Info exact (providerID, id) · limit.input & limit.context"]
+        SESSION_API["GET /api/session/{id} via existing oc_session<br/>validated exact ID · current native location.directory"]
+        MOD_API["GET /api/model?location[directory]=… via existing oc_models<br/>native directory unchanged · exact executed (providerID, id) · limit.input & limit.context"]
     end
 
     subgraph ROOM_A["Single Live (b) Authority · scripts/engine/room.py (never stored in SQLite)"]
-        EXTR["Room.session(sid, live=True) & Room.opencode_live_context(sid, before=...)<br/>runs bounded HTTP strictly off-snapshot · bulk open_sessions() stays zero-HTTP<br/>1 formula: input + cache.read + cache.write (strict TokenUsage.Info; zero fabricated zeros)<br/>window: positive limit.input < limit.context else limit.context<br/>projects live_context + honest tokens (None on absence) + last_turn_outcome<br/>stored OpenCode sessions.{model,context_tokens,context_window,context_at} remain NULL"]
+        EXTR["Room.session(sid, live=True) & Room.opencode_live_context(sid, before=...)<br/>off-snapshot: bounded assistant + optional idle, exact native session, then scoped catalog<br/>bulk gains zero per-session context HTTP; existing batched active observation unchanged<br/>input + cache.read + cache.write · existing positive input/context rule<br/>same live_context; partial tokens/model/time survive unavailable Location or limits<br/>current Location is not historical assistant attribution; independent last_turn_outcome<br/>stored OpenCode sessions.{model,context_tokens,context_window,context_at} remain NULL"]
     end
 
     subgraph CALLERS_A["Converged Split A Consumers"]
@@ -62,7 +63,9 @@ flowchart TB
     end
 
     MSG_API --> EXTR
-    MOD_API --> EXTR
+    SESSION_API -- "exact current directory" --> EXTR
+    EXTR -- "explicit native directory only" --> MOD_API
+    MOD_API -- "scoped limit or reasoned unknown" --> EXTR
     EXTR --> CS & FORK & G7 & STAND & DISP
 ```
 
