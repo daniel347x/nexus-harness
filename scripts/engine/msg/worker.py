@@ -854,11 +854,39 @@ def _read_fork_report_for_ring(
     return {"receipt_ap": receipt_ap, "human_page_ap": human_page_ap}
 
 
+def _read_covered_stop_note(
+    tx: Any, row: Mapping[str, Any], root: Mapping[str, Any],
+) -> str | None:
+    """Read the covered target session's current last-stop scalar, not a per-input history."""
+    if row["kind"] != "ring" and root["kind"] != "ring":
+        return None
+    mid = state_messages.covered_target_message_id(root.get("wake"))
+    if mid is None:
+        return None
+    origin = tx.execute(
+        'SELECT id, carry_of, passed_to FROM messages WHERE id = ?', (mid,),
+    ).fetchone()
+    if origin is None:
+        return None
+    root_id = origin["carry_of"] if origin["carry_of"] is not None else origin["id"]
+    carry = tx.execute(
+        "SELECT passed_to FROM messages WHERE carry_of = ? ORDER BY id DESC LIMIT 1", (root_id,),
+    ).fetchone()
+    target = carry if carry is not None else origin
+    if target["passed_to"] is None:
+        return None
+    session = tx.execute("SELECT stop_note FROM sessions WHERE id = ?", (target["passed_to"],)).fetchone()
+    if session is None:
+        return None
+    note = session["stop_note"]
+    return note if isinstance(note, str) and note.strip() else None
+
+
 # @beacon[
 #   id=msg@compose_delivered_text,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Sole writer of the delivered `[M-<id>]` prefix: places a blank line between `[M-<id>]` and non-empty body across every delivered message so line-1 Markdown headings and blocks render cleanly, then appends claim-time deadline evidence, held rang_on, manager_fork report APs, the ask answer command, and stored messages.reply_to correlation on kind='answer' and carries of kind='answer'.,
+#   comment=Compose the delivered M-id prefix and blank line, claim-time deadline evidence and held rang_on; append the covered session's current stop_note only on covered rings, never gone/closed/returned/time. Preserve Manager report handles, ask answer command and stored reply_to correlation on answers and carried answers.,
 # ]
 def compose_delivered_text(
     row: Mapping[str, Any],
@@ -868,9 +896,10 @@ def compose_delivered_text(
     gone_detail: str | None = None,
     deadline_claim: Mapping[str, Any] | None = None,
     fork_report: Mapping[str, Any] | None = None,
+    stop_note: str | None = None,
     tx: Any = None,
 ) -> str:
-    """Compose delivered input text with `[M-<id>]` + blank line, claim-time deadline evidence, held `rang_on`, manager_fork report APs, ask answer command, and stored reply_to on answers."""
+    """Compose input, correlation and claim-time evidence; covered rings may carry the current last-stop note."""
     prefix = f"[M-{row['id']}]"
     if deadline_claim is not None:
         uncovered_items = list(deadline_claim.get("uncovered") or ())
@@ -900,6 +929,12 @@ def compose_delivered_text(
             condition_line = f"(rang_on: {eff_rang_on})"
         if condition_line not in text:
             text = f"{text}\n{condition_line}"
+        if eff_rang_on.startswith("covered:"):
+            current_note = stop_note
+            if current_note is None and tx is not None:
+                current_note = _read_covered_stop_note(tx, row, root)
+            if isinstance(current_note, str) and current_note.strip():
+                text = f"{text}\nstop_note: {current_note}"
     eff_fork_report = fork_report
     if eff_fork_report is None and tx is not None:
         eff_fork_report = _read_fork_report_for_ring(tx, row, root)
@@ -1016,7 +1051,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=Per-claim Mail delivery: attest liveness/generation, exclusions, first input, wakes and claim witness; serialize passing writes and preserve uncertain Neon holds while allowing native steers past open prompts and older explicit queues. Compose canonical message and claim-time evidence, mark before the single native adapter write, then commit its witness-checked passed/refused/not-known outcome and any required carry or notice.,
+#   comment=Per-claim Mail delivery attests recipient, generation, exclusions, input, wake and witness; captures report handles and the covered target's current stop_note in that same claim snapshot. Preserve Neon holds and steering parity, mark before the single native write, then commit the witness-checked outcome and required carry or notice. Non-covered wakes never receive a note.,
 # ]
 def pass_one(
     store: Store,
@@ -1091,6 +1126,7 @@ def pass_one(
     gone_detail: str | None = None
     deadline_claim: dict[str, Any] | None = None
     fork_report: dict[str, str | None] | None = None
+    stop_note: str | None = None
     claim_refused_reason: str | None = None
 
     try:
@@ -1173,6 +1209,8 @@ def pass_one(
             gone_detail = g_detail
             deadline_claim = _read_deadline_claim_evidence(tx, claimed_row, root_row, claim_ts=ts)
             fork_report = _read_fork_report_for_ring(tx, claimed_row, root_row)
+            if rang_on is not None and rang_on.startswith("covered:"):
+                stop_note = _read_covered_stop_note(tx, claimed_row, root_row)
 
             for _piece, hook in loaded_exts.hooks_for("X3"):
                 hook(
@@ -1205,6 +1243,7 @@ def pass_one(
         gone_detail=gone_detail,
         deadline_claim=deadline_claim,
         fork_report=fork_report,
+        stop_note=stop_note,
     )
 
     # 3. Mark transaction BEFORE calling any adapter (CAS on own witness).

@@ -15,9 +15,10 @@ import time
 from urllib.parse import urlencode, quote
 
 from oc_client import oc_raw
+import agent_catalog
 
 REPOS = "/mnt/e/__daniel347x/__Dan_Root/__repos"
-QUICK_LOCATION = REPOS + "/quick-worker"
+QUICK_LOCATION = str(agent_catalog.QUICK_WORKER_DIR)
 DEFAULT_LOCATIONS = (REPOS + "/manager-sessions", "/home/daniel347x", QUICK_LOCATION)
 README_PATH = REPOS + "/opencode-companion/README.md"
 LOCAL_COMMAND = "printf 'LOCAL_PERMISSION_SENTINEL\\n'"

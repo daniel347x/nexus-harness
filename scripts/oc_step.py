@@ -231,6 +231,12 @@ def _build_m1_body(
     return f"Step dispatch ({role}) for program {program} · return {return_ap} · socket {socket} · key {job_key}"
 
 
+# @beacon[
+#   id=oc-step@run_step,
+#   slice_labels=opc-seat-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=Dispatch keyed jobs through the existing admitted chooser and two-transaction owner, with caller cwd or CAST_CWD on OpenCode; preserve program-seat authority, typed receipts, queue semantics and idempotent M1-key recovery.,
+# ]
 def run_step(
     program: str,
     *,
@@ -349,7 +355,7 @@ def run_step(
                 eff_agent = validated.get("agent") or choice.agent
                 eff_cwd = (
                     (job["cwd"] or str(oc_seat.CAST_CWD))
-                    if engine == "claude"
+                    if engine in ("claude", "opencode")
                     else (job["cwd"] if engine == "antigravity" else None)
                 )
                 eff_prompt = oc_seat._compose_system_prompt(engine, mode="cast", agent=eff_agent)

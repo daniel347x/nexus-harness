@@ -14,3 +14,9 @@ Output, YAML:
         why: "…"
 
 Your Result: how many candidates, and anything in the day you were unsure how to read.
+
+As your final act, end the handled [M-<id>] input with
+`bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh card --done --covers M-<id> --close`.
+Replace `<id>` with the delivered input number. Use `--partial` or `--failed`, still with
+`--covers` and `--close`, if unfinished. Rerun a refused or timed-out stop; on `not known`,
+preserve your Result and end your turn.

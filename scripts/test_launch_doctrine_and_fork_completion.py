@@ -1,9 +1,7 @@
-"""Real-owner failing-first Phase A tests for [ap:X7XMQ5] rev 3 (Gates G1a & G4a only).
+"""Real-owner launch and current last-stop regressions for [ap:X7XMQ5] revision 3.
 
-Covers strictly Phase A carrier staging, repository prompt/overlay alignment, and
-additive schema-only Step 11 (sessions.stop_note) with zero launcher directory
-switches, zero stop_note production queries/readers/writers, zero live state touches,
-and zero HOME assignment.
+Private Store, Room, dispatch, memory and installer owners; transport leaves only.
+Phase A evidence is retained in its accepted Result, not asserted as current Phase B behavior.
 """
 from __future__ import annotations
 
@@ -30,6 +28,460 @@ import oc_permission_preflight  # noqa: E402
 import oc_seat  # noqa: E402
 import opencode_server as s  # noqa: E402
 import prompt_composer  # noqa: E402
+
+
+@pytest.fixture
+def launch_world(tmp_path, monkeypatch):
+    """Real private Store and Room; only OpenCode's HTTP leaf is replaced."""
+    import oc_client
+    from test_u2_k2_start_client_and_births import _make_full_store, _seed_primary_and_programs
+
+    store, room = _make_full_store()
+    env = _seed_primary_and_programs(store)
+    calls = []
+
+    def request(method, path, body=None, **kwargs):
+        calls.append((method, path, body))
+        if path == "/api/session":
+            return 200, {"id": f"ses_launch_{len(calls)}"}
+        if path.endswith("/fork"):
+            return 200, {"id": f"ses_fork_{len(calls)}"}
+        if "/instructions/entries/" in path:
+            sid = path.split("/")[4]
+            assert room.session(sid, live=False)["code"] == "not_found"
+            assert not store.read("SELECT id FROM messages WHERE key LIKE 'memory:%'")
+            return 204, None
+        raise AssertionError(f"Unexpected native request: {method} {path}")
+
+    monkeypatch.setattr(oc_client, "oc_request", request)
+    yield store, room, env, calls
+    store.close()
+
+
+class TestPhaseB:
+    def test_instruction_entry_wire_and_upgrade_contract(self, monkeypatch):
+        import copy
+        import oc_client
+        import oc_upgrade_checks as checks
+        calls = []
+        monkeypatch.setattr(oc_client, "oc_request", lambda *a, **kw: (calls.append((a, kw)) or (204, None)))
+        assert oc_client.oc_put_instruction_entry("ses_1", "memory-doctrine", "Exact doctrine.") == (204, None)
+        assert calls[0][0][:3] == (
+            "PUT", "/api/experimental/session/ses_1/instructions/entries/memory-doctrine",
+            {"value": "Exact doctrine."},
+        )
+        for sid, key in [("", "key"), ("ses_1", ""), ("ses_1", "bad/key")]:
+            with pytest.raises(ValueError):
+                oc_client.oc_put_instruction_entry(sid, key, "Unused.")
+        path = "/api/experimental/session/{sessionID}/instructions/entries/{key}"
+        operation = {
+            "operationId": "experimental.session.instructions.entry.put",
+            "parameters": [{"name": name, "in": "path", "required": True} for name in ("sessionID", "key")],
+            "requestBody": {"content": {"application/json": {"schema": {
+                "type": "object", "properties": {"value": {}}, "required": ["value"],
+            }}}},
+            "responses": {"204": {}, "404": {}, "413": {}},
+        }
+        for mutation in ("none", "route", "value", "204", "413"):
+            op = copy.deepcopy(operation)
+            doc = {"paths": {path: {"put": op}}}
+            if mutation == "route":
+                doc["paths"].clear()
+            elif mutation == "value":
+                op["requestBody"]["content"]["application/json"]["schema"]["required"] = []
+            elif mutation in ("204", "413"):
+                del op["responses"][mutation]
+            report = checks.Report()
+            checks.check_instruction_entries(report, checks.Spec(doc))
+            assert bool(report.rows[0].problems) == (mutation != "none")
+
+    @pytest.mark.parametrize("helper", [False, True])
+    @pytest.mark.parametrize("keep_open", [False, True])
+    def test_opencode_quick_worker_and_helper_forward_quick_dir_and_no_parent_id(
+        self, launch_world, helper, keep_open, capsys
+    ):
+        store, room, env, calls = launch_world
+        argv = ["quick", "--agent", "quick-sol61-xhigh", "--socket", "[ap:TESTB1]", "--no-wait"]
+        if helper:
+            argv += ["--helper", "--parent-seat", "ses_primary"]
+        if keep_open:
+            argv += ["--keep-open"]
+        args = oc_seat.build_parser().parse_args(argv)
+        assert oc_seat.cmd_quick(args, store=store, room=room, env=env) == 0
+        sid, mid = capsys.readouterr().out.strip().split()
+        method, path, body = calls[0]
+        assert (method, path) == ("POST", "/api/session")
+        assert body["location"] == {"directory": str(agent_catalog.QUICK_WORKER_DIR)}
+        assert "parentID" not in body
+        child = room.session(sid, live=False)["data"]
+        assert child["parent"] == "ses_primary"
+        assert child["cwd"] is None and child["prompt_source"] is None
+        assert child["close_on_done"] is not keep_open
+        m1 = room.message(mid)["data"]["body"]
+        assert "oc.sh card --done --covers M-" in m1
+        assert ("without --close" in m1) if keep_open else ("--close" in m1)
+
+    def test_opencode_memory_seat_forwards_run_dir_and_puts_instruction_entry(
+        self, launch_world, tmp_path
+    ):
+        from memory.seats import start_seat
+        store, room, env, calls = launch_world
+        out = start_seat(
+            "claim-writer", tmp_path, "Read the run inventory.",
+            model="openai/gpt-6.1-sol", effort="xhigh",
+            store=store, room=room, env=env, repo_root=REPO_ROOT,
+        )
+        assert calls[0][2]["location"] == {"directory": str(tmp_path)}
+        assert "parentID" not in calls[0][2]
+        assert calls[1][:2] == (
+            "PUT", f"/api/experimental/session/{out['session']}/instructions/entries/memory-doctrine"
+        )
+        value = calls[1][2]["value"]
+        assert value.startswith("This is a memory seat")
+        assert (REPO_ROOT / "agents/memory/claim-writer.md").read_text() in value
+        assert value not in room.message(out["message_id"])["data"]["body"]
+
+    @pytest.mark.parametrize("failure", [413, 404, 500, 200, "transport"])
+    def test_opencode_instruction_entry_413_fails_closed_before_tx1_and_m1(
+        self, launch_world, tmp_path, monkeypatch, failure
+    ):
+        import oc_backend
+        import oc_client
+        from memory.seats import start_seat
+        store, room, env, calls = launch_world
+        original = oc_client.oc_request
+
+        def request(method, path, body=None, **kwargs):
+            if "/instructions/entries/" in path:
+                calls.append((method, path, body))
+                if failure == "transport":
+                    raise OSError("Private transport failure")
+                return failure, {"error": "ValueTooLargeError"}
+            if path.endswith("/interrupt"):
+                calls.append((method, path, body))
+                return 200, {}
+            return original(method, path, body, **kwargs)
+
+        monkeypatch.setattr(oc_client, "oc_request", request)
+        with pytest.raises(oc_backend.SeatError) as caught:
+            start_seat(
+                "claim-writer", tmp_path, "Never sent.", model="openai/gpt-6.1-sol",
+                effort="xhigh", store=store, room=room, env=env, repo_root=REPO_ROOT,
+            )
+        assert caught.value.code == "opencode_instruction_entry_failed"
+        assert calls[-1][1].endswith("/interrupt")
+        assert not store.read("SELECT id FROM sessions WHERE id LIKE 'ses_launch_%'")
+        assert not store.read("SELECT id FROM messages WHERE key LIKE 'memory:%'")
+
+    @pytest.mark.parametrize("prompt", ["", "   ", 42])
+    def test_empty_instruction_entry_refused_before_native_create(
+        self, launch_world, tmp_path, prompt
+    ):
+        import oc_backend
+        store, room, env, calls = launch_world
+        with pytest.raises(oc_backend.SeatError) as caught:
+            oc_seat.dispatch_two_tx(
+                store=store, room=room, engine="opencode", role="worker",
+                program=None, socket=None, body="Not sent.", m1_key="empty-system",
+                requested_model="openai/gpt-6.1-sol", system_prompt=prompt,
+                cwd=str(tmp_path), no_wait=True, env=env,
+            )
+        assert caught.value.code == "empty_system_prompt"
+        assert calls == []
+
+    @pytest.mark.parametrize("cwd", ["relative/path", 42])
+    def test_invalid_directory_refused_before_native_create(self, launch_world, cwd):
+        import oc_backend
+        store, room, env, calls = launch_world
+        with pytest.raises(oc_backend.SeatError) as caught:
+            oc_seat.dispatch_two_tx(
+                store=store, room=room, engine="opencode", role="worker", program=None,
+                socket=None, body="Not sent.", m1_key="invalid-directory",
+                requested_model="openai/gpt-6.1-sol", cwd=cwd, no_wait=True, env=env,
+            )
+        assert caught.value.code == "invalid_argument"
+        assert calls == []
+
+    def test_opencode_conductor_launch_forwards_home_and_no_parent_id(self, launch_world):
+        import oc_launch
+        _, _, _, calls = launch_world
+        oc_launch._start_conductor_no_input(
+            engine="opencode", choice={}, canonical_model="openai/gpt-6.1-sol",
+            variant="xhigh", program="[ap:K2OPEN]", title="Private conductor",
+            parent="ses_primary", target=None, excluded_families=[],
+        )
+        assert calls[0][2]["location"] == {"directory": str(Path.home())}
+        assert "parentID" not in calls[0][2]
+
+    @pytest.mark.parametrize("mode, expected", [
+        ("quick", "QUICK_DIR"), ("cast", "CAST_CWD"), ("desk-run", "REPO"), ("desk-grill", "REPO"),
+    ])
+    def test_opencode_launch_inputs_preserve_mode_directory(self, mode, expected, tmp_path):
+        values = oc_seat.prepare_launch_inputs(
+            "opencode", mode=mode, agent="quick-sol61-xhigh",
+        )
+        assert values["cwd"] == str(getattr(oc_seat, expected))
+        assert values["system_prompt"] is None
+        explicit = oc_seat.prepare_launch_inputs(
+            "opencode", mode=mode, agent="quick-sol61-xhigh", cwd=str(tmp_path),
+        )
+        assert explicit["cwd"] == str(tmp_path)
+
+    def test_opencode_manager_launch_preserves_manager_cwd(self, launch_world, tmp_path, monkeypatch):
+        from claude_headless.manager import MANAGER_CWD
+        from test_so20_sub_session_birth import _setup_env_and_ownership, DAN_DOOR
+        store, room, env, calls = launch_world
+        _setup_env_and_ownership(tmp_path, monkeypatch)
+        out = oc_seat.launch_manager_sub_session(
+            store=store, room=room, engine="opencode", body="Private manager work.",
+            m1_key="phase-b-manager", model="openai/gpt-6.1-sol", variant="xhigh",
+            no_wait=True, env={}, parent_number=1, door=DAN_DOOR,
+        )
+        assert calls[0][2]["location"] == {"directory": str(MANAGER_CWD)}
+        assert "parentID" not in calls[0][2]
+        assert room.session(out["session"], live=False)["data"]["parent"] == "ses_primary"
+
+    @pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
+    @pytest.mark.parametrize("fork_role", ["manager_fork", "conductor_fork"])
+    def test_manager_and_conductor_self_fork_m1_contains_covering_stop_all_three_engines(
+        self, launch_world, tmp_path, monkeypatch, engine, fork_role
+    ):
+        import oc_backend
+        import oc_client
+        from engine.neon_gate import set_gate
+        from test_u2_k2_start_client_and_births import _RealStartHost
+        store, room, _, calls = launch_world
+        cfg = tmp_path / "config.json"
+        cfg.write_text(json.dumps({
+            "max_live_manager_forks": 12, "fork_context_limit": 0.70,
+            "claude_max_seats": 50, "claude_quota_seven_day": 0.97,
+        }))
+        monkeypatch.setattr(oc_backend, "CONFIG_PATH", cfg)
+        set_gate(store, state="open", expected_version=0, caller="ses_primary",
+                 env={"OPENCODE_SESSION_ID": "ses_primary"})
+        sid = {"claude": "cc-parent", "antigravity": "agy-parent", "opencode": "ses_parent"}[engine]
+        model = {
+            "claude": "anthropic/claude-opus-5-5", "antigravity": "antigravity/gemini-4-neon",
+            "opencode": "openai/gpt-6.1-sol",
+        }[engine]
+        role = "manager" if fork_role == "manager_fork" else "conductor"
+        secret = "private-parent-binding"
+        with store.write("state") as tx:
+            _insert_minimal_session(
+                tx, sid, engine=engine, role=role, requested_model=model, model=model if engine != "opencode" else None,
+                pool="chatgpt" if engine == "opencode" else None,
+                generation=1 if engine != "opencode" else None,
+                binding_sha256=hashlib.sha256(secret.encode()).hexdigest() if engine != "opencode" else None,
+                boot_id="boot-k2" if engine != "opencode" else None,
+                cwd=str(tmp_path) if engine != "opencode" else None,
+                effort="xhigh" if engine != "opencode" else None,
+                run_dir=str(tmp_path) if engine != "opencode" else None,
+                context_tokens=100 if engine != "opencode" else None,
+                context_window=100000 if engine != "opencode" else None,
+                program="[ap:K2OPEN]" if role == "conductor" else None,
+                program_kind="program" if role == "conductor" else "freestanding",
+            )
+        prefix = "CC" if engine == "claude" else "AGY"
+        env = {"OPENCODE_SESSION_ID": sid} if engine == "opencode" else {
+            f"{prefix}_CONTEXT_EXECUTION_ID": sid, f"{prefix}_CONTEXT_GENERATION": "1",
+            f"{prefix}_CONTEXT_BINDING": secret,
+        }
+
+        def native_read(method, path, body=None, *args, **kwargs):
+            if "/message" in path:
+                return 200, {"data": [{
+                    "id": "msg_previous", "time": {"completed": 1000},
+                    "model": {"providerID": "openai", "id": "gpt-6.1-sol"},
+                    "tokens": {"input": 100, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                }]}
+            if path == "/api/model":
+                return 200, {"data": [{
+                    "providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 872000},
+                }]}
+            raise AssertionError(path)
+
+        monkeypatch.setattr(oc_client, "oc_raw", native_read)
+        host = _RealStartHost(store, config_path=cfg, run_dir=tmp_path, cwd=tmp_path)
+        out = oc_seat._start_self_fork(
+            fork_role=fork_role, title="Private fork", before="msg_cut", no_wait=True,
+            env=env, store=store, room=room, host=host, config_path=cfg,
+        )
+        body = room.message(out["message_id"])["data"]["body"]
+        assert "oc.sh card --done --covers M-" in body and "without --close" in body
+        if fork_role == "manager_fork":
+            assert body.index("oc.sh seat report") < body.index("oc.sh card")
+        child = room.session(out["session"], live=False)["data"]
+        assert child["parent"] == sid and child["close_on_done"] is False
+        assert child["covered_seq"] == 0 and child["stop_kind"] is None
+        if engine == "opencode":
+            assert calls[-1] == ("POST", f"/api/session/{sid}/fork", {"before": "msg_cut"})
+
+    def test_opencode_quick_program_fresh_worker_forwards_quick_dir_and_stop_m1(
+        self, launch_world, tmp_path, monkeypatch
+    ):
+        import oc_quick
+        from test_oc_quick import _patch_quick_workflowy
+        store, room, env, calls = launch_world
+        _patch_quick_workflowy(monkeypatch, root="[ap:BQUICK]", job="[ap:BQJOB]")
+        job = tmp_path / "job.md"
+        job.write_text("Private quick program assignment.")
+        parser = oc_quick.build_parser()
+        args = parser.parse_args([
+            "--parent", "[ap:PARENT]", "--title", "Private quick program",
+            "--job", str(job), "--route", "fresh", "--worker", "quick-sol61-xhigh",
+            "--row", "IMPL.primary", "--authority", "[ap:AUTH01]",
+            "--model", "openai/gpt-6.1-sol", "--variant", "xhigh", "--no-wait", "--exclusions", "none",
+        ])
+        # Runtime availability is an IPC observation leaf, not the dispatch owner.
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **kw: {"ok": True})
+        rc, out = oc_quick._run_quick(parser, args, store=store, room=room, env=env)
+        assert rc == 0
+        assert calls[-1][2]["location"] == {"directory": str(agent_catalog.QUICK_WORKER_DIR)}
+        assert "parentID" not in calls[-1][2]
+        worker = out["worker"]
+        body = room.message(worker["message_id"])["data"]["body"]
+        assert "oc.sh card --done --covers M-" in body and "--close" in body
+
+    def test_opencode_native_context_fork_preserved_without_parent_id(self, launch_world):
+        store, room, env, calls = launch_world
+        out = oc_seat.dispatch_two_tx(
+            store=store, room=room, engine="opencode", role="worker",
+            program=None, socket="[ap:TESTB2]", body="Native context fork.",
+            m1_key="phase-b-native-fork", requested_model="openai/gpt-6.1-sol",
+            fork_base="ses_primary", before="msg_cut", close_on_done=0,
+            no_wait=True, env=env,
+        )
+        assert calls == [("POST", "/api/session/ses_primary/fork", {"before": "msg_cut"})]
+        child = room.session(out["session"], live=False)["data"]
+        assert child["parent"] == "ses_primary" and child["close_on_done"] is False
+
+    def test_claims_first_message_and_extract_prompt_have_no_retired_wait_and_have_closing_stop(self, tmp_path):
+        from memory.claims import _first_message
+        text = _first_message(
+            {"run": "test-run", "since": 0, "until": 1000, "digests": []}, tmp_path, {}, "ses_writer"
+        )
+        assert " wait " not in text and "seat wait" not in text
+        assert "Room ring" in text and "card --waiting --covers" in text
+        extract = (REPO_ROOT / "agents/memory/claim-extract.md").read_text()
+        assert "oc.sh card --done --covers M-" in extract and "--close" in extract
+
+    def test_non_lead_worker_failed_stop_persists_stop_note_and_survives_self_close(
+        self, tmp_path, capsys
+    ):
+        import argparse
+        import asyncio
+        import oc_card
+        from test_oc_card_stop_verb import _open_store, _seed_passed_message, _seed_session
+        store = _open_store(tmp_path)
+        try:
+            env = _seed_session(store, "ses_note_worker", program=None)
+            mid = _seed_passed_message(store, to="ses_note_worker", passed_to="ses_note_worker")
+            note = "The native launch could not load its tools."
+            args = argparse.Namespace(
+                stop_kind="failed", covers=f"M-{mid}", until=None, note=note,
+                close=True, json=True, db=None,
+            )
+            seen = []
+
+            def terminate(sid, generation):
+                data = Room.over(store).session(sid, live=False)["data"]
+                assert data["stop_note"] == note
+                assert data["covered_seq"] == 1 and data["close_requested_at"] is not None
+                seen.append(sid)
+                raise RuntimeError("Simulated immediate self termination after commit")
+
+            with pytest.raises(RuntimeError, match="Simulated immediate"):
+                asyncio.run(oc_card.run_stop(args, store=store, env=env, engine_stop=terminate))
+            assert seen == ["ses_note_worker"]
+            data = Room.over(store).session("ses_note_worker", live=False)["data"]
+            assert data["last_stop"]["stop_note"] == note
+            capsys.readouterr()
+            info = oc_seat.build_parser().parse_args(["info", "ses_note_worker", "--json"])
+            assert oc_seat.cmd_info(info, store=store, room=Room.over(store), live=False) == 0
+            assert json.loads(capsys.readouterr().out)["stop_note"] == note
+        finally:
+            store.close()
+
+    def test_stop_note_clears_on_unannotated_stop_and_retry_is_total_no_op(self, tmp_path):
+        from engine.state import sessions
+        from test_oc_card_stop_verb import _open_store, _seed_passed_message, _seed_session
+        store = _open_store(tmp_path)
+        try:
+            env = _seed_session(store, "ses_note", program=None)
+            mid = _seed_passed_message(store, to="ses_note", passed_to="ses_note")
+            sessions.stop(store, caller="ses_note", covers=mid, kind="failed", stance_note="  Explanation.  ", env=env)
+            assert Room.over(store).session("ses_note", live=False)["data"]["stop_note"] == "Explanation."
+            snapshot = dict(store.read("SELECT * FROM sessions WHERE id = 'ses_note'")[0])
+            retry = sessions.stop(store, caller="ses_note", covers=mid, kind="done", env=env)
+            assert retry["changed"] is False
+            assert dict(store.read("SELECT * FROM sessions WHERE id = 'ses_note'")[0]) == snapshot
+            mid2 = _seed_passed_message(store, to="ses_note", passed_to="ses_note", passed_seq=2)
+            sessions.stop(store, caller="ses_note", covers=mid2, kind="done", env=env)
+            assert Room.over(store).session("ses_note", live=False)["data"]["stop_note"] is None
+        finally:
+            store.close()
+
+    def test_claimed_ring_freezes_current_stop_note_before_native_delivery(
+        self, launch_world, tmp_path
+    ):
+        from engine.msg.worker import pass_one
+        from engine.state import sessions
+        from test_oc_card_stop_verb import _seed_passed_message
+        store, room, _, _ = launch_world
+        with store.write("state") as tx:
+            _insert_minimal_session(tx, "ses_ring_child", engine="opencode", role="worker",
+                                    requested_model="openai/gpt-6.1-sol", program_kind="freestanding")
+        env = {"OPENCODE_SESSION_ID": "ses_ring_child"}
+        mid = _seed_passed_message(store, to="ses_ring_child", passed_to="ses_ring_child")
+        sessions.stop(store, caller="ses_ring_child", covers=mid, kind="failed", stance_note="Claim-time note.", env=env)
+        next_mid = _seed_passed_message(store, to="ses_ring_child", passed_to="ses_ring_child", passed_seq=2)
+        primary_mid = _seed_passed_message(store, to="role:primary", passed_to="ses_primary")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET seat_input = ? WHERE id = 'ses_primary'", (primary_mid,))
+            cur = tx.execute(
+                """INSERT INTO messages(key, kind, sender, "to", body, wake, delivery, state, created_at, claims)
+                   VALUES ('phase-b-ring', 'ring', 'ses_ring_child', 'ses_primary', 'Worker stopped.', ?,
+                           'steer', 'waiting', 100, 0)""", (f"covered:{mid}",),
+            )
+            ring_id = int(cur.lastrowid)
+        texts = []
+
+        def native_prompt(sid, text, **kw):
+            texts.append(text)
+            assert sid == "ses_primary"
+            sessions.stop(store, caller="ses_ring_child", covers=next_mid, kind="partial",
+                          stance_note="Later warm stop.", env=env)
+            assert "stop_note: Claim-time note." in text
+            return 200, {"id": kw["id"]}
+
+        out = pass_one(store, ring_id, halt_lock_path=tmp_path / "absent-halt-lock",
+                       opencode_prompt=native_prompt)
+        assert out["outcome"] == "passed" and len(texts) == 1, out
+        assert room.session("ses_ring_child", live=False)["data"]["stop_note"] == "Later warm stop."
+
+    @pytest.mark.parametrize("rang_on", ["covered:failed", "gone", "closed", "returned", "time"])
+    def test_covered_ring_delivers_stop_note_while_gone_and_unannotated_stops_omit_it(
+        self, tmp_path, rang_on
+    ):
+        from engine.msg.worker import compose_delivered_text
+        from engine.state import sessions
+        from test_oc_card_stop_verb import _open_store, _seed_passed_message, _seed_session
+        store = _open_store(tmp_path)
+        try:
+            env = _seed_session(store, "ses_ring_note", program=None)
+            mid = _seed_passed_message(store, to="ses_ring_note", passed_to="ses_ring_note")
+            sessions.stop(store, caller="ses_ring_note", covers=mid, kind="failed", stance_note="Last stop.", env=env)
+            ring = {"id": 999, "kind": "ring", "body": "Worker returned.", "wake": f"covered:{mid}"}
+            with store.write("state") as tx:
+                text = compose_delivered_text(ring, ring, rang_on=rang_on, tx=tx)
+            assert ("stop_note: Last stop." in text) == rang_on.startswith("covered:")
+            mid2 = _seed_passed_message(store, to="ses_ring_note", passed_to="ses_ring_note", passed_seq=2)
+            sessions.stop(store, caller="ses_ring_note", covers=mid2, kind="done", env=env)
+            with store.write("state") as tx:
+                text = compose_delivered_text(ring, ring, rang_on="covered:done", tx=tx)
+            assert "stop_note:" not in text
+        finally:
+            store.close()
 
 
 def _fixture_agent(name: str, body: str = "fixture body") -> bytes:
@@ -96,7 +548,7 @@ def test_quick_worker_dir_is_outside_home_and_install_files_fails_loud_if_missin
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gate G1a: agent_catalog.QUICK_WORKER_DIR sits outside $HOME, Phase A launchers stay unchanged,
+    """Gate G1b: agent_catalog.QUICK_WORKER_DIR sits outside $HOME, launchers share it,
     and opencode_server.install_files() preflights existence/writability before any mutation."""
     # Confirm imports resolve inside this worktree, never another checkout.
     assert Path(agent_catalog.__file__).resolve().parent == SCRIPTS_DIR
@@ -107,11 +559,9 @@ def test_quick_worker_dir_is_outside_home_and_install_files_fails_loud_if_missin
     assert Path.home() not in quick_dir.parents
     assert quick_dir != Path.home()
 
-    # Phase A invariant: zero launcher or MANAGED_QUICK_WORKER_DOCTRINE switch yet.
-    legacy_dir = Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker"
-    assert oc_seat.QUICK_DIR == legacy_dir
-    assert agent_catalog.MANAGED_QUICK_WORKER_DOCTRINE == str(legacy_dir / "AGENTS.md")
-    assert oc_permission_preflight.QUICK_LOCATION != str(quick_dir)
+    assert oc_seat.QUICK_DIR == quick_dir
+    assert agent_catalog.MANAGED_QUICK_WORKER_DOCTRINE == str(quick_dir / "AGENTS.md")
+    assert oc_permission_preflight.QUICK_LOCATION == str(quick_dir)
 
     remedy = (
         "sudo install -d -o daniel347x -g daniel347x -m 0755 "
@@ -167,14 +617,11 @@ def test_quick_worker_dir_is_outside_home_and_install_files_fails_loud_if_missin
             unwritable_dir.chmod(0o755)
 
 
-def test_phase_a_carrier_staging_keeps_legacy_and_writes_exact_sha256_before_launcher_switch(
+def test_phase_b_carrier_writes_exact_sha256_and_leaves_legacy_untouched(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gate G1a ([ap:R55UDZ] C9/C18): install_files() atomically dual-stages exact strict composer
-    opencode_quick_doctrine UTF-8 bytes (matching prompt_sha256 and byte length) to BOTH
-    QUICK_WORKER_DIR/AGENTS.md and legacy ~/.local/share/opencode-companion/quick-worker/AGENTS.md
-    with zero .tmp remnants and zero sidecar manifest while Phase A launchers stay on the legacy path."""
+    """The existing installer writes exact strict bytes to the new carrier, never the legacy file."""
     repo, cfg_home, user_home, _ = _stage_install_world(tmp_path)
     new_quick_dir = tmp_path / "staged-quick-worker"
     new_quick_dir.mkdir(mode=0o755)
@@ -206,11 +653,9 @@ def test_phase_a_carrier_staging_keeps_legacy_and_writes_exact_sha256_before_lau
     home_bytes = home_file.read_bytes()
 
     assert new_bytes == expected_quick_bytes
-    assert legacy_bytes == expected_quick_bytes
-    assert new_bytes == legacy_bytes
+    assert legacy_bytes == b"sentinel-legacy-quick-agents\n"
     assert len(new_bytes) == composed_quick["bytes"]
     assert hashlib.sha256(new_bytes).hexdigest() == composed_quick["prompt_sha256"]
-    assert hashlib.sha256(legacy_bytes).hexdigest() == composed_quick["prompt_sha256"]
     assert home_bytes == expected_worker_bytes
     assert hashlib.sha256(home_bytes).hexdigest() == composed_worker["prompt_sha256"]
 
@@ -226,11 +671,6 @@ def test_phase_a_carrier_staging_keeps_legacy_and_writes_exact_sha256_before_lau
     assert [p.name for p in user_home.iterdir() if p.name.startswith(".") and p.name != ".local"] == [], (
         f"temporary remnant left in {user_home}"
     )
-
-    # Phase A launcher choices remain untouched on the pre-switch path.
-    expected_legacy = Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker"
-    assert oc_seat.QUICK_DIR == expected_legacy
-    assert agent_catalog.MANAGED_QUICK_WORKER_DOCTRINE == str(expected_legacy / "AGENTS.md")
 
     # Config backup preserved and plugin directory bundle written properly.
     installed_cfg = json.loads((cfg_home / "opencode.json").read_text(encoding="utf-8"))
@@ -285,10 +725,7 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gate G4a ([ap:MSEP8A]): additive schema-only Step 11 (sessions.stop_note TEXT) preserves
-    Step 10 app_act and compatibility floors 9, keeps unmigrated Step-10 Room reads valid under
-    Phase A code before Act 1 ensure, upgrades cleanly without backfill, and keeps v9/v10 readers
-    compatible after ensure."""
+    """Preserve the completed additive Step 11 migration, app_act, nullable old rows and floors."""
     assert Path(state_schema.__file__).resolve().parents[2] == SCRIPTS_DIR
     assert Path(engine_store.__file__).resolve().parents[1] == SCRIPTS_DIR
 
@@ -309,16 +746,6 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
         pre_cols = [r["name"] for r in store.read("PRAGMA table_info(sessions)")]
         assert "app_act" in pre_cols
         assert "stop_note" not in pre_cols
-
-        # Unmigrated Phase A Room reads MUST succeed with zero 'no such column: stop_note' error.
-        room = Room.over(store)
-        pre_res = room.session("pre-note-writer", live=False)
-        assert pre_res["ok"] is True
-        assert pre_res["data"]["app_act"] == "note_writer"
-        assert "stop_note" not in pre_res["data"]
-        open_res = room.open_sessions()
-        assert open_res["ok"] is True
-        assert {item["id"] for item in open_res["items"]} == {"pre-note-writer", "pre-ordinary"}
 
         # 2. Manager Act 1 runs state.schema.ensure(store) -> upgrades cleanly to Step 11, floors 9/9.
         assert state_schema.ensure(store) == 11
@@ -364,15 +791,3 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
             "SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
         assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (11, 11)
-
-    # 5. Phase A strict gate: zero stop_note queries/readers/writers in production engine modules.
-    for rel in (
-        "scripts/engine/room.py",
-        "scripts/engine/state/sessions.py",
-        "scripts/engine/msg/worker.py",
-        "scripts/oc_card.py",
-        "scripts/oc_seat.py",
-    ):
-        assert "stop_note" not in (REPO_ROOT / rel).read_text(encoding="utf-8"), (
-            f"Phase A must have zero stop_note queries/writers in {rel}"
-        )

@@ -739,11 +739,13 @@ def _first_message(data, folder: Path, cfg, execution_id: str) -> str:
         "1. Read each filled helper prompt above. Capture a socket under the working-pages node with "
         "anchor.point.capture (ap_id: auto), its note the filled extract prompt.",
         f'2. Start it: bash {helper_launcher} quick --agent ‹that digest\'s agent› --socket "[ap:H]" '
-        f"--parent-seat {execution_id} --no-wait",
-        f"3. Wait on each helper with bash {helper_launcher} wait ‹helper id› --max 540, "
-        "in the background (exit 2 = still running: wait again).",
-        "4. Never end the turn while a helper runs with no wait on it.",
-        "5. Read each candidates/‹day›.yaml when its helper is done.",
+        f"--parent-seat {execution_id} --no-wait (prints the helper session and M-<helper input> "
+        "and auto-arms its canonical Room ring with wake=covered:<helper input>).",
+        f"3. When no local work remains while helpers run, record your waiting stop without --close: "
+        f"{launcher} card --waiting --covers M-<your input> and end your turn. "
+        "The auto-armed Room ring wakes you; bare oc.sh ring --on M-<helper input> without --key "
+        "is an idempotent check, not a second ring.",
+        "4. When the Room ring wakes you, read each helper's socket ## Result and candidates/‹day›.yaml.",
         "A window under 150,000 characters you may extract yourself.",
         "", "Write drafts/claims.yaml in this format (topic_title and topic_header are needed for a new topic):",
         "```yaml",
@@ -786,7 +788,7 @@ def _summary(data) -> str:
 #   id=memory-claims@_start_run,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start one unattended claim-writer run under run.lock using bounded mem_claim_runs queries, hourly done-today skip, Room/I-9/close_requested_at predecessor check and Dan's [ap:MGS0KW] 1-hour Core close cutoff across Claude/Neon/OpenCode, keyed act-2 role:primary notices, finished-only window anchoring (Condition 3a), full digest + inventory.md rebuild (Condition 3b), synchronous U2-P5 launch, and monotone post-start session writeback.,
+#   comment=Start one unattended claim-writer run under run.lock with existing bounded predecessor, hourly and one-hour cutoff rules, finished-window and inventory owners. Its M1 uses auto-armed Room rings and explicit non-closing waiting stops for helpers, never a retired shell wait; preserve synchronous U2-P5 birth, keyed notices and monotone run writeback.,
 # ]
 def _start_run(
     args,

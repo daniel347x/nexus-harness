@@ -216,7 +216,7 @@ class InstallTests(unittest.TestCase):
             managed = user / '.local/share/opencode-companion/quick-worker/AGENTS.md'
             self.assertEqual((user / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)   # the home folder, not the config
             self.assertEqual(staged_quick.read_text(encoding='utf-8'), quick_doctrine)
-            self.assertEqual(managed.read_text(encoding='utf-8'), quick_doctrine)
+            self.assertFalse(managed.exists())
             for doctrine in (worker_doctrine, quick_doctrine):
                 self.assertNotIn('<!-- @slot:', doctrine)
                 self.assertNotIn('<!-- @end:', doctrine)
@@ -233,8 +233,7 @@ class InstallTests(unittest.TestCase):
                              'atomic writes must leave no temporary file behind')
             self.assertEqual([p.name for p in staged_quick.parent.iterdir() if p.name.startswith('.')], [],
                              'atomic writes must leave no temporary file behind')
-            self.assertEqual([p.name for p in managed.parent.iterdir() if p.name.startswith('.')], [],
-                             'atomic writes must leave no temporary file behind')
+            self.assertFalse(managed.parent.exists())
 
     def test_install_files_preflights_quick_worker_dir_before_mutating_any_file(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -602,8 +601,7 @@ class LifecycleTests(unittest.TestCase):
         quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
         self.assertEqual((self.home / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)
         self.assertEqual((self.quick_worker / 'AGENTS.md').read_text(encoding='utf-8'), quick_doctrine)
-        self.assertEqual((self.home / '.local/share/opencode-companion/quick-worker/AGENTS.md').read_text(encoding='utf-8'),
-                         quick_doctrine)
+        self.assertFalse((self.home / '.local/share/opencode-companion/quick-worker/AGENTS.md').exists())
         for doctrine in (worker_doctrine, quick_doctrine):
             self.assertNotIn('<!-- @slot:', doctrine)
             self.assertNotIn('<!-- @end:', doctrine)

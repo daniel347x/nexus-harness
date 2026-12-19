@@ -103,7 +103,7 @@ REPO = HERE.parent
 CONFIG_PATH = HERE / ".oc_config.json"
 DEFAULT_CATALOG_PATH = REPO / "config" / "allocator-providers.json"
 VARIANTS: tuple[str, ...] = model_catalog.canonical_efforts()
-QUICK_DIR = Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker"
+QUICK_DIR = agent_catalog.QUICK_WORKER_DIR
 CAST_CWD = Path.home()
 
 _AUTO_RESUME_ROLES = frozenset({
@@ -654,7 +654,7 @@ def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str 
 #   id=oc-seat@prepare_launch_inputs,
 #   slice_labels=opc-agents-prompts,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single per-engine launch-input builder over _validate_engine_launch_choice and _compose_system_prompt: resolves bare OpenCode agent model/effort via agent_catalog, keeps cwd=None on Antigravity (preserving private workspace + delete-guard hook) and str(REPO) on Claude, and leaves prompt_source attestation to _start_engine_session.,
+#   comment=Single per-engine launch-input builder over model validation and prompt composition: OpenCode receives explicit caller cwd or QUICK_DIR for quick, CAST_CWD for cast, and REPO for Desk; native directory and prompt behavior and prompt_source attestation remain with their existing owners.,
 # ]
 def prepare_launch_inputs(
     engine: str,
@@ -706,7 +706,7 @@ def prepare_launch_inputs(
     elif engine == "antigravity":
         eff_cwd = cwd
     else:
-        eff_cwd = None
+        eff_cwd = cwd or str(QUICK_DIR if mode == "quick" else CAST_CWD if mode == "cast" else REPO)
     system_prompt = _compose_system_prompt(engine, mode=mode, agent=eff_agent)
     return {
         "model": out_model,
@@ -999,12 +999,6 @@ def _extract_opencode_session_id(created: Any, *, op: str) -> str:
             code="opencode_missing_id",
         )
     return new_id
-
-
-def _opencode_native_parent(parent: Any) -> str | None:
-    """OpenCode's native `parentID` can only name another OpenCode session (it refuses anything not `ses…`);
-    a Claude (cc-) or Neon (agy-) parent is not passed and stays the engine row's `parent`, the one lineage fact."""
-    return parent if isinstance(parent, str) and parent.startswith("ses") else None
 
 
 def _slug_meter_reason(reason: Any) -> str:
@@ -1541,9 +1535,9 @@ def _walk_choose_seat_and_start(
 
 # @beacon[
 #   id=oc-seat@_start_engine_session,
-#   slice_labels=opc-seat-lifecycle,opc-claude-seats,
+#   slice_labels=opc-seat-lifecycle,opc-claude-seats,opc-opencode-sessions,opc-agents-prompts,
 #   kind=ast,
-#   comment=Create one session through its engine owner, forwarding explicit row/context_target and caller checks; OpenCode records canonical effort when sent on create or inherited base_effort on fork (never an untransmitted --variant); Claude launches also carry the dispatch's successfully attested app_act for host peer verification and F1 birth recording, never an inferred sealed-writer identity.,
+#   comment=Create through the engine owner with explicit row/context_target and caller checks; OpenCode records canonical effort sent on create or inherited base_effort on fork, never an untransmitted --variant. Claude carries successfully attested app_act for host peer verification and F1 birth. Fresh OpenCode forwards directory=cwd with no native parentID and requires InstructionEntry HTTP 204 for explicit system_prompt before Tx1/M1; failed installation best-effort interrupts an empty unrowed remnant. Genuine oc_fork stays native.,
 # ]
 def _start_engine_session(
     *,
@@ -1790,6 +1784,16 @@ def _start_engine_session(
                 ) from None
             new_id = _extract_opencode_session_id(created, op="fork")
         else:
+            if cwd is not None and (not isinstance(cwd, str) or not Path(cwd).is_absolute()):
+                raise oc_backend.SeatError(
+                    "❌ invalid_argument: OpenCode cwd must be an absolute path string",
+                    oc_backend.EXIT_ERROR, code="invalid_argument",
+                )
+            if system_prompt is not None and (not isinstance(system_prompt, str) or not system_prompt.strip()):
+                raise oc_backend.SeatError(
+                    "❌ empty_system_prompt: explicit OpenCode system_prompt must be non-empty text",
+                    oc_backend.EXIT_ERROR, code="empty_system_prompt",
+                )
             try:
                 _precheck_opencode_f3(
                     store=store,
@@ -1823,12 +1827,11 @@ def _start_engine_session(
                 if variant:
                     model_dict["variant"] = variant
             try:
-                native_parent = _opencode_native_parent(parent) if role != "manager_sub" else None
                 created = oc_client.oc_create_session(
                     title=title or socket or role,
                     agent=agent,
                     model=model_dict,
-                    parent=native_parent,
+                    directory=cwd,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise oc_backend.SeatError(
@@ -1837,6 +1840,32 @@ def _start_engine_session(
                     code="opencode_create_failed",
                 ) from None
             new_id = _extract_opencode_session_id(created, op="create")
+            if system_prompt is not None:
+                try:
+                    status, body = oc_client.oc_put_instruction_entry(new_id, "memory-doctrine", system_prompt)
+                    failure = None if status == 204 else f"HTTP {status}: {body!r}"
+                except Exception as exc:  # Transport failure before any managed birth or input.
+                    failure = str(exc)
+                if failure is not None:
+                    try:
+                        oc_client.oc_interrupt(new_id)
+                    except Exception:  # Best effort only; the native session has no managed row or M1.
+                        pass
+                    detail = (
+                        f"InstructionEntry installation failed for {new_id}: {failure}; "
+                        "an empty unrowed native session remains, with no managed birth or input"
+                    )
+                    if record_refusal:
+                        _record_seat_refusal(
+                            store, act="start", code="opencode_instruction_entry_failed",
+                            engine="opencode", model=requested_model or model, pool=eff_pool,
+                            program=program, caller=caller_id, detail=detail,
+                        )
+                    err = oc_backend.SeatError(
+                        f"❌ {detail}", oc_backend.EXIT_ERROR, code="opencode_instruction_entry_failed",
+                    )
+                    err._refusal_recorded = record_refusal
+                    raise err
         oc_effort = base_effort if fork_base is not None else (variant if (model_dict is not None and variant) else None)
         core_row: dict[str, Any] = {
             "id": new_id,
@@ -2119,7 +2148,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=Admitted two-transaction dispatch with existing I-3 and X11 authority, resolving default auto-ring destination through core sessions.waiter_address_for (held seat when seated, else raw caller id; returning ring_to on every path) and forwarding an explicit app_act only after successful App attestation; executes optional OpenCode fork --base --variant override via begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: strictly after Tx1 and before M1 (falling into existing close/interrupt cleanup on failure); preserves standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
+#   comment=Admitted two-transaction dispatch with I-3/X11 authority and explicit successfully attested app_act; _start_engine_session installs explicit OpenCode directory and InstructionEntry before Tx1/M1. Core sessions.waiter_address_for owns default auto-ring destination (held seat when seated, else raw caller id), with ring_to returned on every path. Optional OpenCode fork --base --variant override executes begin/complete_opencode_model_switch and shared oc_client.oc_switch_model inside try: after Tx1 and before M1, retaining close/interrupt cleanup on failure, standing binds, refusal cleanup, and sealed Claude writer passthrough and close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -2947,7 +2976,7 @@ def _manager_launch_inputs(
 ) -> tuple[str | None, str | None, str | None, str | None, str | None, str | None, str | None]:
     """A Manager start's (model, requested_model, variant, cwd, system_prompt, agent, prompt_source),
     filled through the one builder :func:`claude_headless.manager.manager_launch_spec`."""
-    from claude_headless.manager import manager_launch_spec
+    from claude_headless.manager import MANAGER_CWD, manager_launch_spec
 
     raw_model = model if model is not None else requested_model
     try:
@@ -2960,7 +2989,7 @@ def _manager_launch_inputs(
         eff_model = oc_backend.canonical_model_id(engine, spec["model"])
         return (eff_model, eff_model, spec["effort"], spec["cwd"], spec["system_prompt"],
                 spec["agent"], prompt_source)
-    return (None, raw_model, variant, None, None, spec["agent"], prompt_source)
+    return (None, raw_model, variant, spec["cwd"] or MANAGER_CWD, None, spec["agent"], prompt_source)
 
 
 # @beacon[
@@ -3759,11 +3788,28 @@ def _run_opencode_self_fork(
     return out
 
 
+def _covering_stop_instruction(close_on_done: int) -> str:
+    """M1 reminder only; explicit coverage and closure remain owned by sessions.stop."""
+    command = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+    if close_on_done:
+        return (
+            f"End your handled [M-<id>] input with: {command} card --done --covers M-<id> --close "
+            "(use --partial or --failed with --close if unfinished). Replace <id> with the delivered input number. "
+            "Rerun a refused or timed-out stop; on not known, preserve your Result and end your turn."
+        )
+    return (
+        f"End your handled [M-<id>] input with: {command} card --done --covers M-<id> "
+        "(without --close while kept open; use --partial, --failed, or --waiting as appropriate). "
+        "Replace <id> with the delivered input number. Rerun a refused or timed-out stop; "
+        "on not known, preserve your Result and end your turn."
+    )
+
+
 # @beacon[
 #   id=oc-seat@_start_self_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Unified Manager/Conductor self-fork across Claude, Neon, and OpenCode: accepts explicit row (staying None when omitted) and delegates default completion-ring addressing to core sessions.waiter_address_for via ring_to=None in both OpenCode _run_opencode_self_fork and Claude/Neon dispatch_two_tx (zero holds_seat-ignoring role:primary special case).,
+#   comment=Unified native Manager/Conductor self-fork with explicit row and warm close_on_done=0: M1 requires Manager seat report before the explicit covering stop, or the Conductor covering stop, without closing warm forks. Default completion-ring addressing delegates to core sessions.waiter_address_for through ring_to=None on both native routes.,
 # ]
 def _start_self_fork(
     *,
@@ -3822,7 +3868,12 @@ def _start_self_fork(
         if fork_role == "manager_fork":
             if not title or not title.strip():
                 raise oc_backend.SeatError("❌ --title is required for --fork-self", oc_backend.EXIT_ERROR)
-            body = f"Manager self-fork: {title.strip()}"
+            body = (
+                f"Manager self-fork: {title.strip()}\n"
+                "Your delivered input opens with [M-<id>]. When writing a structured fork report, run "
+                "oc.sh seat report first so receipt_ap and human_page_ap commit before the wake fires.\n"
+                + _covering_stop_instruction(0)
+            )
             m1_key = f"self-fork:{caller_id}:{uuid.uuid4().hex}"
         else:
             open_beside = []
@@ -3838,6 +3889,7 @@ def _start_self_fork(
             if open_beside:
                 parts.append("Open sibling conductor_forks: " + ", ".join(open_beside))
             body = "\n".join(parts)
+            body += "\n" + _covering_stop_instruction(0)
             m1_key = f"self-fork:{caller_id}:{uuid.uuid4().hex}"
 
         if engine == "opencode":
@@ -4058,7 +4110,7 @@ def _read_manifest_block(handle: str) -> str:
 #   id=oc-seat@cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a seat base (role=base, default row='PREPASS.base' or validated --row) via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), single backend_for per attempt, and Core sessions.start + M1 manifest prompt.,
+#   comment=Create a seat base (role=base, default row='PREPASS.base' or validated --row) via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), single backend_for per attempt, and Core sessions.start + M1 manifest prompt; OpenCode and Claude receive explicit caller cwd or CAST_CWD with native prompt contracts preserved.,
 # ]
 def cmd_create(
     a: argparse.Namespace,
@@ -4106,7 +4158,7 @@ def cmd_create(
             eff_agent = validated.get("agent") or choice.agent
             eff_cwd = (
                 (getattr(a, "cwd", None) or str(CAST_CWD))
-                if engine == "claude"
+                if engine in ("claude", "opencode")
                 else (getattr(a, "cwd", None) if engine == "antigravity" else None)
             )
             eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
@@ -4389,7 +4441,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh program worker or lead seat in two transactions via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi pre-create and X1 wiring), setting close_on_done=0 for --lead/--keep-open else 1, emitting typed Contract C message_id/ring_id/ring_to receipt fields, with single RB-3 backend_for per attempt, Core X11 admission, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
+#   comment=Dispatch a fresh worker or lead through the existing chooser, F3/X11 and two-transaction owner; OpenCode and Claude receive caller cwd or CAST_CWD. Preserve lead/keep-open lifetime, typed message_id/ring_id/ring_to receipts, listed-job support and delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -4439,7 +4491,7 @@ def cmd_dispatch(
             eff_agent = validated.get("agent") or choice.agent
             eff_cwd = (
                 (getattr(a, "cwd", None) or str(CAST_CWD))
-                if engine == "claude"
+                if engine in ("claude", "opencode")
                 else (getattr(a, "cwd", None) if engine == "antigravity" else None)
             )
             eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
@@ -4519,7 +4571,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via _walk_choose_seat_and_start (prefer_quick=True so bare ladder rungs resolve to quick-* twins; choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), emitting typed Contract C message_id/ring_id/ring_to receipt fields, one-hop parent seat/row inheritance, single backend_for per attempt, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, explicit OpenCode context fork or Manager self-fork through the existing chooser and F3 admission; keeps parent/row inheritance, typed message_id/ring_id/ring_to receipts and delivery watch. Fresh OpenCode and Claude receive QUICK_DIR, and fresh/fork M1 covering-stop guidance matches close_on_done so warm seats remain open.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -4590,6 +4642,7 @@ def cmd_quick(
             else ("helper" if is_helper else "worker")
         )
         role = standing_role if standing_role else ("helper" if is_helper else "worker")
+        eff_close_on_done = 0 if (standing_role or getattr(a, "keep_open", False)) else 1
 
         program = getattr(a, "program", None)
         parent_row = _require_room_session(target_room, parent_seat, live=False) if parent_seat else None
@@ -4615,7 +4668,7 @@ def cmd_quick(
                     f"❌ --fork-from/--before applies to OpenCode sessions only (got engine={engine!r})",
                     oc_backend.EXIT_ERROR,
                 )
-            body = f"Quick fork from {fork_from} for socket {a.socket}"
+            body = f"Quick fork from {fork_from} for socket {a.socket}\n{_covering_stop_instruction(eff_close_on_done)}"
             m1_key = getattr(a, "key", None) or f"quick-fork:{fork_from}:{a.socket}"
             res = dispatch_two_tx(
                 store=target_store,
@@ -4637,7 +4690,7 @@ def cmd_quick(
                 target=getattr(a, "target", None),
                 excluded_families=freestanding_exclusions,
                 no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-                close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
+                close_on_done=eff_close_on_done,
                 no_wait=bool(getattr(a, "no_wait", False)),
                 env=env,
                 attested_job_start=attested_job_start,
@@ -4680,6 +4733,7 @@ def cmd_quick(
         body = f"Quick {role} for socket {a.socket}{maps_note}"
         if program:
             body += f" · program {program}"
+        body += "\n" + _covering_stop_instruction(eff_close_on_done)
         m1_key = getattr(a, "key", None) or f"quick:{program or 'freestanding'}:{a.socket}"
 
         def _attempt_quick(
@@ -4701,7 +4755,7 @@ def cmd_quick(
             eff_agent = validated.get("agent") or choice.agent
             eff_cwd = (
                 (getattr(a, "cwd", None) or str(QUICK_DIR))
-                if engine == "claude"
+                if engine in ("claude", "opencode")
                 else (getattr(a, "cwd", None) if engine == "antigravity" else None)
             )
             eff_prompt = _compose_system_prompt(engine, mode="quick", agent=eff_agent)
@@ -4728,7 +4782,7 @@ def cmd_quick(
                 standing_role=standing_role,
                 excluded_families=freestanding_exclusions,
                 no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-                close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
+                close_on_done=eff_close_on_done,
                 no_wait=bool(getattr(a, "no_wait", False)),
                 env=env,
                 attested_job_start=attested_job_start,
@@ -5414,7 +5468,7 @@ def cmd_state(
 #   id=oc-seat@cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project declared Room.session(S) fields including row beside role (or None when omitted), live_context, and last_turn_outcome for exact PK S (refusing no_session_row with zero prefix resolution) plus optional --tail N live engine display output stored nowhere.,
+#   comment=Project declared Room.session fields including current stop_note, row, live_context and last_turn_outcome for exact PK S, refusing a missing row without prefix resolution; optional tail remains live display only and is never stored.,
 # ]
 def cmd_info(
     a: argparse.Namespace,
@@ -5450,6 +5504,7 @@ def cmd_info(
             "close_requested_at": sess.get("close_requested_at"),
             "stop_kind": sess.get("stop_kind"),
             "stopped_at": sess.get("stopped_at"),
+            "stop_note": sess.get("stop_note"),
             "covered_seq": sess.get("covered_seq"),
         }
         tail_n = int(getattr(a, "tail", 0) or 0)

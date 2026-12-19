@@ -353,6 +353,34 @@ def oc_create_session(*, title: str, agent: str | None = None, model: dict | Non
     return oc_request("POST", "/api/session", body)
 
 
+# @beacon[
+#   id=oc-client@oc_put_instruction_entry,
+#   slice_labels=opc-opencode-sessions,opc-agents-prompts,
+#   kind=ast,
+#   comment=Install or replace one durable native instruction entry through PUT /api/experimental/session/<sid>/instructions/entries/<key>; returns raw status and body, with 204 as sole success and 404/413 or transport failures explicit. No fallback prompt channel.,
+# ]
+def oc_put_instruction_entry(
+    sid: str, key: str, value: Any, *, timeout: float | None = None,
+    base_url: str | None = None, password: str | None = None,
+) -> tuple[int, Any]:
+    """Put one native instruction entry; the caller must require HTTP 204 before sending input."""
+    if not isinstance(sid, str) or not sid.strip():
+        raise ValueError("sid must be a non-empty string")
+    if not isinstance(key, str) or not key.strip() or "/" in key:
+        raise ValueError("key must be a non-empty string without a slash")
+    options: dict[str, Any] = {}
+    if base_url is not None:
+        options["base_url"] = base_url
+    if password is not None:
+        options["password"] = password
+    return oc_request(
+        "PUT",
+        f"/api/experimental/session/{urllib.parse.quote(sid, safe='')}/instructions/entries/"
+        f"{urllib.parse.quote(key, safe='')}",
+        {"value": value}, timeout=timeout, **options,
+    )
+
+
 def oc_update_session(sid: str, *, title: str | None = None) -> tuple[int, Any]:
     body: dict[str, Any] = {}
     if title is not None:
