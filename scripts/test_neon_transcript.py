@@ -1103,3 +1103,497 @@ def test_parallel_batch_corruption_regressions_still_raise_step_order_invalid(tm
     )
     assert [r["step_index"] for r in one_conv["rows"]] == [1, 2]
     assert one_conv["incomplete_tail"] is False
+
+
+def test_native_planner_slot_pairing_single_parallel_ooo_and_mixed_statuses(tmp_path: Path) -> None:
+    """Native PLANNER_RESPONSE tool_calls (strictly name+args, no id) pair 1-to-1 with contiguous GENERIC/MODEL steps."""
+    # Single call + multi-tool out-of-order completion batch with mixed statuses.
+    path = _write_jsonl(
+        tmp_path / "native_slot_pairing.jsonl",
+        [
+            _step_user(0, "inspect everything"),
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "model": "gemini-4-neon-xhigh",
+                "content": "reading one node",
+                "tool_calls": [
+                    {"name": "mcp_workflowy_node", "args": {"verb": "read", "params": {"node_handle": "adee3c89"}}},
+                ],
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "Created At: 2026-12-19T18:00:00Z\nCompleted At: 2026-12-19T18:00:01Z\n{\"ok\":true}",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "model": "gemini-4-neon-xhigh",
+                "content": "running five tools in parallel",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/a.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "git status"}},
+                    {"name": "mcp_context_context_status", "args": {"toolSummary": "Check"}},
+                    {"name": "mcp_workflowy_anchor", "args": {"verb": "dock.peek", "params": {"dock_handle": "74bd1a7a"}}},
+                    {"name": "search_web", "args": {"query": "test"}},
+                ],
+                "created_at": STAMP,
+            },
+            # Written in completion order (6, 8, 4, 7, 5) with mixed statuses!
+            {"step_index": 6, "type": "GENERIC", "source": "MODEL", "status": "ERROR", "content": "err 6", "created_at": STAMP},
+            {"step_index": 8, "type": "GENERIC", "source": "MODEL", "status": "CANCELED", "content": "can 8", "created_at": STAMP},
+            {"step_index": 4, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "done 4", "created_at": STAMP},
+            {"step_index": 7, "type": "GENERIC", "source": "MODEL", "status": "INVALID", "content": "inv 7", "created_at": STAMP},
+            {"step_index": 5, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "run 5", "created_at": STAMP},
+        ],
+    )
+
+    conv = ar.read_conversation(path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None)
+    by_step = {r["step_index"]: r for r in conv["rows"]}
+
+    assert by_step[2]["calls"][0]["name"] == "mcp_workflowy_node"
+    assert by_step[2]["calls"][0]["nativeCallId"] is None
+    assert by_step[2]["_tool_bodies"][0]["input"] == ar.canonical(
+        {"params": {"node_handle": "adee3c89"}, "verb": "read"}
+    )
+
+    expected = [
+        (4, "read_file", {"Path": "/a.py"}, "stored", "DONE"),
+        (5, "run_command", {"CommandLine": "git status"}, "running", "RUNNING"),
+        (6, "mcp_context_context_status", {"toolSummary": "Check"}, "error", "ERROR"),
+        (7, "mcp_workflowy_anchor", {"params": {"dock_handle": "74bd1a7a"}, "verb": "dock.peek"}, "error", "INVALID"),
+        (8, "search_web", {"query": "test"}, "error", "CANCELED"),
+    ]
+    for step, name, args, status, native_status in expected:
+        row = by_step[step]
+        call = row["calls"][0]
+        assert call["id"] == f"agy-step-{step}"
+        assert call["name"] == name
+        assert call["nativeCallId"] is None
+        assert call["status"] == status
+        assert call["nativeStatus"] == native_status
+        assert call["previewData"] == args
+        assert row["_tool_bodies"][0]["input"] == ar.canonical(args)
+
+
+def test_explicit_precedence_wo6_fail_honest_bounds_and_veto_note_2(tmp_path: Path, monkeypatch) -> None:
+    """Priority 1 & 2 win over slot pairing, WO-6 reads strictly args, bounds fail honestly, Veto Note 2 holds."""
+    run_dir = tmp_path / "run_dir"
+    rid = "result-12345678-1111-2222-3333-444444444444"
+    retained_calls = _stub_retained_body(
+        monkeypatch,
+        {
+            (run_dir, "plan-id-0"): b"MUST NEVER BE READ FOR UNTYPED ROW",
+            (run_dir, "explicit-id"): b"retained explicit output",
+        },
+    )
+
+    path = _write_jsonl(
+        tmp_path / "precedence_bounds.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "plan",
+                "tool_calls": [
+                    # Carries an "id" in planner, while step 1 is UNTYPED with [result-...] -> Veto Note 2!
+                    {"id": "plan-id-0", "name": "slot_tool_0", "args": {"k": 0}},
+                    # Carries "input" instead of "args" -> WO-6 ignores "input" on native PLANNER_RESPONSE!
+                    {"name": "slot_wo6", "input": {"forbidden": True}},
+                    # Explicit inline tool_calls on step 3 must take precedence over slot 2.
+                    {"name": "slot_shadowed_inline", "args": {"slot": 2}},
+                    # Explicit tool_call_id on step 4 must take precedence over slot 3.
+                    {"id": "explicit-id", "name": "explicit_planned_tool", "args": {"from": "planned_by_id"}},
+                ],
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": f"[{rid}] preview on untyped step",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "wo6 out",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [{"name": "inline_winner", "args": {"win": 1}}],
+                "content": "inline out",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "explicit-id",
+                "content": "explicit out",
+                "created_at": STAMP,
+            },
+            # Slot 4 >= len(tool_calls) (4) -> fail-honest unknown tool.
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "out of range slot",
+                "created_at": STAMP,
+            },
+            # Non-GENERIC steps reset active_planner!
+            _step_user(6, "interrupt user"),
+            {"step_index": 7, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "after user", "created_at": STAMP},
+            {
+                "step_index": 8,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "plan 2",
+                "tool_calls": [{"name": "should_be_cleared", "args": {"a": 1}}],
+                "created_at": STAMP,
+            },
+            {"step_index": 9, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "sys", "created_at": STAMP},
+            {"step_index": 10, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "after sys", "created_at": STAMP},
+            {
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "plan 3",
+                "tool_calls": [{"name": "cleared_by_checkpoint", "args": {"b": 2}}],
+                "created_at": STAMP,
+            },
+            {"step_index": 12, "type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE", "content": "cp", "created_at": STAMP},
+            {"step_index": 13, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "after cp", "created_at": STAMP},
+        ],
+    )
+
+    conv = ar.read_conversation(path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=run_dir)
+    by_step = {r["step_index"]: r for r in conv["rows"]}
+
+    # Step 1: slot 0 resolves name+args, NEVER borrows "id" into nativeCallId, NEVER calls retained_body!
+    assert by_step[1]["calls"][0]["name"] == "slot_tool_0"
+    assert by_step[1]["calls"][0]["nativeCallId"] is None
+    assert by_step[1]["_tool_bodies"][0]["input"] == '{"k":0}'
+    assert by_step[1]["_tool_bodies"][0]["outputSource"] == "not_known"
+    assert retained_calls == [(run_dir, "explicit-id")]
+
+    # Step 2: WO-6 strictly ignores "input" on native PLANNER_RESPONSE.
+    assert by_step[2]["calls"][0]["name"] == "slot_wo6"
+    assert by_step[2]["calls"][0]["inputBytes"] is None
+    assert by_step[2]["calls"][0]["inputPreview"] is None
+    assert by_step[2]["_tool_bodies"][0]["input"] is None
+
+    # Step 3: Priority 1 inline wins.
+    assert by_step[3]["calls"][0]["name"] == "inline_winner"
+    assert by_step[3]["_tool_bodies"][0]["input"] == '{"win":1}'
+
+    # Step 4: Priority 2 explicit tool_call_id wins and uses retained_body.
+    assert by_step[4]["calls"][0]["name"] == "explicit_planned_tool"
+    assert by_step[4]["calls"][0]["nativeCallId"] == "explicit-id"
+    assert by_step[4]["_tool_bodies"][0]["output"] == "retained explicit output"
+
+    # Steps 5, 7, 10, 13: fail-honest unknown tool with input=None, inputBytes=None.
+    for orphan_step in (5, 7, 10, 13):
+        call = by_step[orphan_step]["calls"][0]
+        body = by_step[orphan_step]["_tool_bodies"][0]
+        assert call["name"] == "unknown tool", orphan_step
+        assert call["inputBytes"] is None, orphan_step
+        assert call["inputPreview"] is None, orphan_step
+        assert body["input"] is None, orphan_step
+
+
+def test_include_tool_bodies_false_previews_and_after_step_unselected_row_skip(tmp_path: Path, monkeypatch) -> None:
+    """include_tool_bodies=False returns bounded previews without _tool_bodies and skips unselected rows on after_step."""
+    rid = "result-33333333-4444-5555-6666-777777777777"
+    long_arg = "A" * 250
+    long_out = "B" * 250
+    frames = _make_btrd_v2_frames(
+        native=NATIVE_UUID,
+        call_id="call-btrd",
+        result_id=rid,
+        tool_name="mcp_workflowy_node",
+        chunks=["C" * 160, "D" * 160],
+    )
+    path = _write_jsonl(
+        tmp_path / "lightweight.jsonl",
+        [
+            _step_user(0, "start"),
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "first batch",
+                "tool_calls": [
+                    {"name": "big_tool", "args": {"payload": long_arg}},
+                    {"id": "call-btrd", "name": "mcp_workflowy_node", "args": {"h": "12345678"}},
+                ],
+                "created_at": STAMP,
+            },
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": long_out, "created_at": STAMP},
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-btrd",
+                "content": f"[{rid}] preview",
+                "created_at": STAMP,
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "second batch",
+                "tool_calls": [{"name": "after_cursor_tool", "args": {"x": 42}}],
+                "created_at": STAMP,
+            },
+            {"step_index": 5, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "after out", "created_at": STAMP},
+            _step_user(6, f"<USER_REQUEST>\n{frames[0]}\n</USER_REQUEST>", source="SYSTEM_SDK"),
+            _step_user(7, f"<USER_REQUEST>\n{frames[1]}\n</USER_REQUEST>", source="SYSTEM_SDK"),
+        ],
+    )
+
+    # Full lightweight read: bounded previews <= 120 chars, previewData preserved, _tool_bodies omitted.
+    full = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        include_tool_bodies=False,
+    )
+    assert full["total_rows"] == 8
+    for row in full["rows"]:
+        assert "_tool_bodies" not in row
+    step2_call = full["rows"][2]["calls"][0]
+    assert step2_call["name"] == "big_tool"
+    assert len(step2_call["inputPreview"]) == 120
+    assert step2_call["inputBytes"] == len(ar.canonical({"payload": long_arg}).encode("utf-8"))
+    assert step2_call["previewData"] == {"payload": long_arg}
+    assert len(step2_call["outputPreview"]) == 120
+    assert step2_call["outputBytes"] == 250
+
+    step3_call = full["rows"][3]["calls"][0]
+    assert step3_call["name"] == "mcp_workflowy_node"
+    assert step3_call["outputSource"] == "transcript-chunks"
+    assert step3_call["outputBytes"] == 320
+    assert step3_call["outputPreview"] == "C" * 120
+
+    # Incremental read with after_step=4:
+    # - skips _tool_body and _event_row for unselected rows (0, 1, 2, 4)
+    # - STILL resolves step 5's tool name/args from PLANNER_RESPONSE at step 4 (<= after_step)
+    # - STILL re-emits step 3 because its BTRD chunks arrived at steps 6 & 7 (> after_step)
+    body_steps: list[int] = []
+    event_steps: list[int] = []
+    orig_tool_body = ar._tool_body
+    orig_event_row = ar._event_row
+
+    def spy_tool_body(native_row, *args, **kwargs):
+        body_steps.append(native_row["step_index"])
+        return orig_tool_body(native_row, *args, **kwargs)
+
+    def spy_event_row(host_uuid, canonical_host_sid, native_uuid, seq, raw, tools):
+        event_steps.append(raw["step_index"])
+        return orig_event_row(host_uuid, canonical_host_sid, native_uuid, seq, raw, tools)
+
+    monkeypatch.setattr(ar, "_tool_body", spy_tool_body)
+    monkeypatch.setattr(ar, "_event_row", spy_event_row)
+
+    delta = ar.read_conversation(
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        after_step=4,
+        include_tool_bodies=False,
+    )
+    assert delta["total_rows"] == 8
+    assert [r["step_index"] for r in delta["rows"]] == [3, 5, 6, 7]
+    assert [r["seq"] for r in delta["rows"]] == [3, 5, 6, 7]
+    assert body_steps == [3, 5], "unselected step 2 must never invoke _tool_body"
+    assert event_steps == [3, 5, 6, 7], "unselected steps 0, 1, 2, 4 must never invoke _event_row"
+    by_step = {r["step_index"]: r for r in delta["rows"]}
+    assert by_step[5]["calls"][0]["name"] == "after_cursor_tool"
+    assert by_step[5]["calls"][0]["inputPreview"] == '{"x":42}'
+    assert by_step[3]["calls"][0]["outputSource"] == "transcript-chunks"
+    assert by_step[3]["calls"][0]["outputBytes"] == 320
+
+
+def test_read_tool_call_single_target_retained_btrd_validation_and_body_limit(tmp_path: Path, monkeypatch) -> None:
+    """read_tool_call decodes only one requested (step, block), skips sibling retained reads, validates call_id, and keeps >8 MiB bodies when enforce_body_limit=False."""
+    run_dir = tmp_path / "run_dir"
+    rid = "result-44444444-5555-6666-7777-888888888888"
+    frames = _make_btrd_v2_frames(
+        native=NATIVE_UUID,
+        call_id="call-btrd",
+        result_id=rid,
+        tool_name="btrd_tool",
+        chunks=["alpha-", "omega"],
+    )
+    retained_calls = _stub_retained_body(
+        monkeypatch,
+        {
+            (run_dir, "call-ret-target"): b"retained target payload",
+            (run_dir, "call-ret-sibling"): b"SIBLING MUST NOT BE READ",
+        },
+    )
+
+    path = _write_jsonl(
+        tmp_path / "single_call.jsonl",
+        [
+            _step_user(0, "go"),
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "calls",
+                "tool_calls": [
+                    {"name": "native_tool", "args": {"path": "/x.py"}},
+                    {"id": "call-ret-sibling", "name": "sibling_tool", "args": {"s": 1}},
+                    {"id": "call-ret-target", "name": "retained_tool", "args": {"t": 2}},
+                    {"id": "call-btrd", "name": "btrd_tool", "args": {"b": 3}},
+                ],
+                "created_at": STAMP,
+            },
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "native body", "created_at": STAMP},
+            {"step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE", "tool_call_id": "call-ret-sibling", "content": "sib preview", "created_at": STAMP},
+            {"step_index": 4, "type": "GENERIC", "source": "MODEL", "status": "DONE", "tool_call_id": "call-ret-target", "content": "tgt preview", "created_at": STAMP},
+            {"step_index": 5, "type": "GENERIC", "source": "MODEL", "status": "DONE", "tool_call_id": "call-btrd", "content": f"[{rid}] preview", "created_at": STAMP},
+            {
+                "step_index": 6,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "multi_0", "args": {"idx": 0}},
+                    {"name": "multi_1", "args": {"idx": 1}},
+                ],
+                "content": "multi output",
+                "created_at": STAMP,
+            },
+            _step_user(7, f"<USER_REQUEST>\n{frames[0]}\n</USER_REQUEST>", source="SYSTEM_SDK"),
+            _step_user(8, f"<USER_REQUEST>\n{frames[1]}\n</USER_REQUEST>", source="SYSTEM_SDK"),
+        ],
+    )
+
+    # 1. Malformed call_ids return None immediately without opening disk (even on nonexistent path).
+    for bad_id in ("bad", "agy-step-2-0", "agy-step-01", "agy-step-2-01", "agy-step-2\n", "", None):
+        assert (
+            ar.read_tool_call(
+                tmp_path / "does_not_exist.jsonl",
+                engine_session_id=NATIVE_UUID,
+                host_session_id=HOST_SID,
+                retained=run_dir,
+                call_id=bad_id,  # type: ignore[arg-type]
+            )
+            is None
+        ), repr(bad_id)
+
+    # 2. Non-GENERIC step, missing step, and out-of-range block return None.
+    for missing_id in ("agy-step-0", "agy-step-1", "agy-step-99", "agy-step-2-1", "agy-step-6-2"):
+        assert (
+            ar.read_tool_call(
+                path,
+                engine_session_id=NATIVE_UUID,
+                host_session_id=HOST_SID,
+                retained=run_dir,
+                call_id=missing_id,
+            )
+            is None
+        ), missing_id
+    assert retained_calls == []
+
+    # 3. Native slot-paired committed call (step 2) never calls retained_body for sibling step 3/4.
+    rec2 = ar.read_tool_call(path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=run_dir, call_id="agy-step-2")
+    assert rec2 is not None
+    assert rec2["step_index"] == 2
+    assert rec2["call"]["name"] == "native_tool"
+    assert rec2["input"] == '{"path":"/x.py"}'
+    assert rec2["output"] == "native body"
+    assert rec2["created_at"] == STAMP
+    assert retained_calls == []
+
+    # 4. Retained target (step 4) reads ONLY target retained_body, never sibling step 3!
+    rec4 = ar.read_tool_call(path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=run_dir, call_id="agy-step-4")
+    assert rec4 is not None
+    assert rec4["call"]["name"] == "retained_tool"
+    assert rec4["output"] == "retained target payload"
+    assert rec4["outputSource"] == "retained-original"
+    assert retained_calls == [(run_dir, "call-ret-target")]
+
+    # 5. BTRD chunked call (step 5) reconstructs chunks without reading sibling retained bodies.
+    retained_calls.clear()
+    rec5 = ar.read_tool_call(path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=run_dir, call_id="agy-step-5")
+    assert rec5 is not None
+    assert rec5["call"]["name"] == "btrd_tool"
+    assert rec5["output"] == "alpha-omega"
+    assert rec5["outputSource"] == "transcript-chunks"
+    assert retained_calls == []
+
+    # 6. Multi-block inline call selects exact block 1.
+    rec6_1 = ar.read_tool_call(path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=run_dir, call_id="agy-step-6-1")
+    assert rec6_1 is not None
+    assert rec6_1["call"]["name"] == "multi_1"
+    assert rec6_1["input"] == '{"idx":1}'
+
+    # 7. Over-8 MiB body is NOT dropped when enforce_body_limit=False (default), and IS dropped when True.
+    huge_out = "Z" * (ar.BODY_LIMIT + 1024)
+    huge_path = _write_jsonl(
+        tmp_path / "huge.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "big",
+                "tool_calls": [{"name": "huge_tool", "args": {"k": 1}}],
+                "created_at": STAMP,
+            },
+            {"step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": huge_out, "created_at": STAMP},
+        ],
+    )
+    unbounded = ar.read_tool_call(
+        huge_path, engine_session_id=NATIVE_UUID, host_session_id=HOST_SID, retained=None, call_id="agy-step-1"
+    )
+    assert unbounded is not None
+    assert unbounded["bodyLimit"] is True
+    assert unbounded["input"] == '{"k":1}'
+    assert unbounded["output"] == huge_out
+
+    bounded = ar.read_tool_call(
+        huge_path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=None,
+        call_id="agy-step-1",
+        enforce_body_limit=True,
+    )
+    assert bounded is not None
+    assert bounded["bodyLimit"] is True
+    assert bounded["input"] is None
+    assert bounded["output"] is None

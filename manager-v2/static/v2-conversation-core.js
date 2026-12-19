@@ -978,16 +978,22 @@
           detail.textContent = t.reason || 'Native tool body unavailable.';
           return;
         }
+        if (typeof t.name === 'string' && t.name.trim() && card._v2ToolSlots?.name) {
+          card._v2ToolSlots.name.textContent = t.name;
+        }
+        const fmt = raw => (typeof raw === 'string' && raw)
+          ? (globalThis.opcToolReading?.prettyJSON?.(raw, 8 * 1024 * 1024)?.text ?? raw)
+          : '';
         const inLabel = doc.createElement('div');
         inLabel.className = 'v2-tool-detail-label';
         inLabel.textContent = `Input (${M.fmtBytes(t.input_bytes)}${t.input_truncated ? ' · truncated at 2 MB' : ''})`;
         const inPre = doc.createElement('pre');
-        inPre.textContent = t.input || '(empty)';
+        inPre.textContent = fmt(t.input) || '(empty)';
         const outLabel = doc.createElement('div');
         outLabel.className = 'v2-tool-detail-label';
         outLabel.textContent = `Output (${M.fmtBytes(t.output_bytes)}${t.output_truncated ? ' · truncated at 2 MB' : ''})`;
         const outPre = doc.createElement('pre');
-        outPre.textContent = t.output || '(empty)';
+        outPre.textContent = fmt(t.output) || '(empty)';
         detail.append(inLabel, inPre, outLabel, outPre);
       } catch (err) {
         detail.textContent = 'Fetch failed: ' + err.message;

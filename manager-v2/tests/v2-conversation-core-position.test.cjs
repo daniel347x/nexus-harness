@@ -199,6 +199,8 @@ function makeHarness(responder) {
     console,
     URL,
     URLSearchParams,
+    TextEncoder,
+    TextDecoder,
     Date,
     Math,
     JSON,
@@ -239,7 +241,7 @@ function makeHarness(responder) {
     showManagersDropdown: false,
     pollIntervalMs: 60000,
   });
-  return { ctrl, requests };
+  return { ctrl, requests, sandbox };
 }
 
 function flushMicrotasks() {
@@ -449,5 +451,76 @@ test('WO-15: OpenCode sends rev without position and keeps DOM intact on changed
   assert.equal(seenQueries[1].position, undefined);
   assert.equal(seenQueries[1].rev, '77');
   assert.equal(ctrl.turnsList.children.length, 1, 'changed:false must NOT wipe OpenCode turns');
+  ctrl.destroy();
+});
+
+test('toggleInlineToolDetail refreshes tool name from server and pretty-prints Neon timestamp+JSON output when opcToolReading is loaded', async () => {
+  const sid = 'agy-11111111-2222-3333-4444-555555555555';
+  const neonOutput = 'Created At: 2026-12-19T18:23:01Z\nCompleted At: 2026-12-19T18:23:02Z\n{"ok":true}';
+  const { ctrl, sandbox } = makeHarness((parsed) => {
+    if (parsed.pathname === `/api/v2/sessions/${sid}/turns`) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          changed: true,
+          reset: true,
+          reset_epoch: 0,
+          rev: 5,
+          position: 2,
+          turn_count: 1,
+          copy: 'live',
+          session: { id: sid, engine: 'antigravity', runtime: 'antigravity', state: 'open' },
+          turns: [{
+            seq: 0,
+            subject: `turn:${sid}@step-2`,
+            role: 'assistant',
+            text: '',
+            ts: 1000,
+            tools: [{ id: 'agy-step-2', name: 'unknown tool', status: 'ok', in_preview: '', in_bytes: 0, out_preview: 'Created At:', out_bytes: 90, has_ref: true }],
+          }],
+        },
+      };
+    }
+    if (parsed.pathname === `/api/v2/sessions/${sid}/tools/agy-step-2`) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          tool: {
+            id: 'agy-step-2',
+            name: 'mcp_workflowy_node',
+            status: 'ok',
+            available: true,
+            input: '{"verb":"read"}',
+            input_bytes: 15,
+            output: neonOutput,
+            output_bytes: neonOutput.length,
+          },
+        },
+      };
+    }
+    return { status: 404, body: { ok: false, error: 'unexpected: ' + parsed.pathname } };
+  });
+
+  // Load real tool-record-text.js + tool-reading.js into sandbox.
+  const paneStatic = path.resolve(__dirname, '..', '..', 'transcription-pane', 'static');
+  vm.runInContext(fs.readFileSync(path.join(paneStatic, 'tool-record-text.js'), 'utf8'), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(paneStatic, 'tool-reading.js'), 'utf8'), sandbox);
+
+  ctrl.setSession(sid);
+  await flushMicrotasks();
+
+  const card = ctrl.turnsList.querySelector('.v2-tool-card');
+  assert.ok(card);
+  assert.equal(card._v2ToolSlots.name.textContent, 'unknown tool');
+  card._v2ToolSlots.btn.onclick();
+  await flushMicrotasks();
+
+  assert.equal(card._v2ToolSlots.name.textContent, 'mcp_workflowy_node');
+  const pres = card.querySelectorAll('pre');
+  assert.equal(pres.length, 2);
+  assert.equal(pres[0].textContent, '{\n  "verb": "read"\n}');
+  assert.equal(pres[1].textContent, 'Created At: 2026-12-19T18:23:01Z\nCompleted At: 2026-12-19T18:23:02Z\n{\n  "ok": true\n}');
   ctrl.destroy();
 });

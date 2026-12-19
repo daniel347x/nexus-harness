@@ -446,13 +446,19 @@ def _claude_turn(row: dict[str, Any], item: dict[str, Any], seq: int,
     return None
 
 
-def _neon_tool(body: dict[str, Any]) -> dict[str, Any]:
-    call = body.get("call") if isinstance(body.get("call"), dict) else {}
-    preview = body.get("preview")
+def _neon_tool(call: dict[str, Any]) -> dict[str, Any]:
+    entry = call if isinstance(call, dict) else {}
+    input_value = entry.get("inputPreview") if entry.get("inputPreview") is not None else entry.get("previewData")
+    output_value = entry.get("preview") if entry.get("preview") is not None else entry.get("outputPreview")
     return _public_tool(
-        call.get("id"), call.get("name"), call.get("status"), call.get("previewData"), call.get("inputBytes"),
-        preview if preview is not None else body.get("output"), call.get("outputBytes"),
-        has_ref=isinstance(call.get("id"), str),
+        entry.get("id"),
+        entry.get("name"),
+        entry.get("status"),
+        input_value,
+        entry.get("inputBytes"),
+        output_value,
+        entry.get("outputBytes"),
+        has_ref=isinstance(entry.get("id"), str),
     )
 
 
@@ -463,11 +469,12 @@ def _neon_reading(row: dict[str, Any], position: int | None) -> tuple[list[tuple
             row.get("transcript_path"),
             engine_session_id=row.get("engine_session_id") or "",
             host_session_id=str(row.get("id") or ""),
-            # The retained display root is the session's own recorded run_dir. Unit 3's
-            # agy_result_codec.retained_body is the seam agy_records delegates to (wave 19); this reader
-            # passes the recorded path and never checks whether a live run directory exists.
-            retained=row.get("run_dir"),
+            # Conversation turns return lightweight card summaries only (zero tool-body preload and zero
+            # retained/ disk reads); on-demand single-call detail reads use agy_records.read_tool_call
+            # with retained=row.get("run_dir") in tool_payload.
+            retained=None,
             after_step=position,
+            include_tool_bodies=False,
         )
     except agy_records.CopyUnavailableError as error:
         raise MarkBridgeError(404, "copy_unavailable", str(error)) from error
@@ -489,7 +496,7 @@ def _neon_turn(row: dict[str, Any], event: dict[str, Any], seq: int) -> dict[str
     subject = event.get("subject") or marks_bridge.turn_subject(
         sid, "antigravity", row.get("engine_session_id"), native)
     if kind == "assistant":
-        tools = event.get("_tool_bodies") if isinstance(event.get("_tool_bodies"), list) else []
+        calls = event.get("calls") if isinstance(event.get("calls"), list) else []
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         return {
             "seq": seq,
@@ -499,7 +506,7 @@ def _neon_turn(row: dict[str, Any], event: dict[str, Any], seq: int) -> dict[str
             "ts": event.get("created_at_ms") or 0,
             "text": str(event.get("text") or ""),
             "thinking": event.get("thinking") if isinstance(event.get("thinking"), str) else None,
-            "tools": [_neon_tool(body) for body in tools],
+            "tools": [_neon_tool(call) for call in calls if isinstance(call, dict)],
             "model": event.get("model"),
             "input_tokens": usage.get("input_tokens"),
             "output_tokens": usage.get("output_tokens"),
@@ -1535,7 +1542,7 @@ def session_payload(room: Room, sid: str) -> dict[str, Any]:
 #   id=opc-v2@turns_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
 #   kind=ast,
-#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) or the archive's labelled historical copy (reading top-level aliases from HistoryArchive.events() and recorded backend for canonical item_key), joining user turns by exact native_turn_id against Room.messages for sender/author_kind/sender_label (defaulting unmatched user turns to 'not recorded', or 'task notification' for typed task turns) and attaching reply_source to every turn; unchanged incremental positioned reads and unchanged rev-matched whole reads (rev fingerprinted over the complete projected turns list) answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
+#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index with include_tool_bodies=False and retained=None for lightweight card summaries with zero tool-body preload, OpenCode whole list) or the archive's labelled historical copy (reading top-level aliases from HistoryArchive.events() and recorded backend for canonical item_key), joining user turns by exact native_turn_id against Room.messages for sender/author_kind/sender_label (defaulting unmatched user turns to 'not recorded', or 'task notification' for typed task turns) and attaching reply_source to every turn; unchanged incremental positioned reads and unchanged rev-matched whole reads (rev fingerprinted over the complete projected turns list) answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
 # ]
 def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int | None = None,
                   after_seq: int | None = None) -> dict[str, Any]:
@@ -1578,7 +1585,7 @@ def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int
 #   id=opc-v2@tool_payload,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Serve /api/v2/sessions/<sid>/tools/<call_id>: the call's whole input and output from its own engine read (transcript, Neon step, or OpenCode message route), bounded to 2 MiB per field, 404 tool_call_not_found when that engine no longer holds the call.,
+#   comment=Serve /api/v2/sessions/<sid>/tools/<call_id>: the call's whole input and output from its own engine read (Claude transcript, single-call Neon lookup via agy_records.read_tool_call without decoding sibling tools, or OpenCode message route), bounded to 2 MiB per field, 404 tool_call_not_found when that engine no longer holds the call.,
 # ]
 def tool_payload(room: Room, sid: str, call_id: str) -> dict[str, Any]:
     """`GET /api/v2/sessions/<sid>/tools/<call_id>`: one tool call's whole body from its own engine."""
@@ -1601,14 +1608,24 @@ def tool_payload(room: Room, sid: str, call_id: str) -> dict[str, Any]:
                                         tool.get("input"), tool.get("result"))
         raise MarkBridgeError(404, "tool_call_not_found", f"no Claude call {call_id!r} in this transcript")
     if engine == "antigravity":
-        pairs, _position, _total = _neon_reading(row, None)
-        for _seq, event in pairs:
-            for body in event.get("_tool_bodies") or ():
-                call = body.get("call") if isinstance(body, dict) and isinstance(body.get("call"), dict) else {}
-                if call.get("id") == call_id:
-                    return _tool_detail(call_id, call.get("name"), call.get("status"),
-                                        body.get("input"), body.get("output"))
-        raise MarkBridgeError(404, "tool_call_not_found", f"no Neon call {call_id!r} in this transcript")
+        try:
+            body = agy_records.read_tool_call(
+                row.get("transcript_path"),
+                engine_session_id=row.get("engine_session_id") or "",
+                host_session_id=str(row.get("id") or ""),
+                retained=row.get("run_dir"),
+                call_id=call_id,
+            )
+        except agy_records.CopyUnavailableError as error:
+            raise MarkBridgeError(404, "copy_unavailable", str(error)) from error
+        except agy_records.AgyRecordError as error:
+            raise MarkBridgeError(503, error.code, str(error)) from error
+        except ValueError as error:
+            raise MarkBridgeError(404, "copy_unavailable", f"Neon copy not recorded for this session: {error}") from error
+        if body is None:
+            raise MarkBridgeError(404, "tool_call_not_found", f"no Neon call {call_id!r} in this transcript")
+        call = body.get("call") if isinstance(body.get("call"), dict) else {}
+        return _tool_detail(call_id, call.get("name"), call.get("status"), body.get("input"), body.get("output"))
     if engine == "opencode":
         try:
             reading = opencode_records.read_conversation(sid)

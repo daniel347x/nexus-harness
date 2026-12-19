@@ -391,3 +391,67 @@ test('global Send and Refine shortcuts are blocked only while inspector/divider 
   }
   assert.equal(sends, 4); assert.equal(refines, 1);
 });
+
+test('prettyJSON preserves exact Created At / Completed At headers above JSON containers, decodes docs/suffix, refuses scalars/prose/malformed headers, and keeps raw Copy identical', async () => {
+  const f = fixture();
+  const hdr2 = 'Created At: 2026-12-19T18:23:01.250Z\nCompleted At: 2026-12-19T18:23:02.500Z\n';
+  const rawObj = hdr2 + String.raw`{"ok":true,"note":"# Title\n\n- **one**\n- two"}`;
+  const viewObj = f.reading.prettyJSON(rawObj, 8 * 1024 * 1024);
+  assert.equal(viewObj.reason, 'JSON');
+  assert.ok(viewObj.text.startsWith(hdr2 + '{\n  "ok": true,\n'));
+  assert.equal(viewObj.documents, 1);
+  assert.ok(viewObj.pieces.some(p => p.document && p.text === '# Title\n\n- **one**\n- two'));
+  const reading = f.reading.readingView(viewObj, rawObj);
+  assert.equal(reading.markdown, 1);
+
+  // Created At only (RUNNING step) + JSON array.
+  const hdr1 = 'Created At: 2026-12-19T18:23:01-05:00\n';
+  const rawArr = hdr1 + '[1,{"a":2}]';
+  const viewArr = f.reading.prettyJSON(rawArr, 8 * 1024 * 1024);
+  assert.equal(viewArr.reason, 'JSON');
+  assert.equal(viewArr.text, hdr1 + '[\n  1,\n  {\n    "a": 2\n  }\n]');
+
+  // Header + JSON + Markdown suffix.
+  const suffix = '\n\n## Details\n\n- **alpha**\n- beta';
+  const rawSuffix = hdr2 + '{"ok":true}' + suffix;
+  const viewSuffix = f.reading.prettyJSON(rawSuffix, 8 * 1024 * 1024);
+  assert.equal(viewSuffix.reason, 'JSON + text');
+  assert.ok(viewSuffix.text.startsWith(hdr2 + '{\n  "ok": true\n}' + suffix));
+  const suffixReading = f.reading.readingView(viewSuffix, rawSuffix);
+  assert.equal(suffixReading.markdown, 1);
+
+  // Refusals: prose, bare scalars, broken JSON, concatenated JSON, malformed timestamp, arbitrary prefix.
+  for (const bad of [
+    hdr2 + 'plain text output',
+    hdr2 + '42',
+    hdr2 + 'true',
+    hdr2 + '"just a string"',
+    hdr2 + '{"a":',
+    hdr2 + '{"a":1}{"b":2}',
+    'Created At: bad\n{"a":1}',
+    'Created At: 2026-12-19T18:23:01Z\nCompleted At: nope\n{"a":1}',
+    'prefix {"a":1}',
+  ]) {
+    const res = f.reading.prettyJSON(bad, 8 * 1024 * 1024);
+    assert.equal(res.reason, 'non-JSON', bad);
+    assert.equal(res.text, bad, bad);
+  }
+
+  // End-to-end showV2Tool: updates #inspector-title from server-returned tool.name, pretty-prints Neon output, and Copy stays exact raw.
+  f.api.showV2Tool(call(
+    async () => V2({
+      name: 'mcp_context_context_status',
+      input: '{"toolSummary":"Check"}',
+      output: rawObj,
+      input_bytes: 23,
+      output_bytes: Buffer.byteLength(rawObj, 'utf8'),
+    }),
+    { runtime: 'antigravity', tool: { id: 'agy-step-13', name: 'unknown tool', status: 'ok' } },
+  ));
+  assert.equal(f.el('inspector-title').textContent, 'unknown tool');
+  await settle();
+  assert.equal(f.el('inspector-title').textContent, 'mcp_context_context_status');
+  assert.ok(f.el('inspector-output').textContent.startsWith(hdr2 + '{\n  "ok": true,\n'));
+  await f.el('inspector-copy-output').onclick();
+  assert.equal(f.copies.at(-1), rawObj, 'raw Copy must remain byte-for-byte unmodified');
+});

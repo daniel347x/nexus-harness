@@ -1298,7 +1298,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneV2InspectTool,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Inline expandable <details> tool-card inspector for phone /m direct-mounted V2 Conversation: fetches GET /api/v2/sessions/<id>/tools/<call_id> on tap with formatted Input/Output, Copy buttons, and calm 503/unavailable error recovery.,
+  //   comment=Inline expandable <details> tool-card inspector for phone /m direct-mounted V2 Conversation: fetches GET /api/v2/sessions/<id>/tools/<call_id> strictly on tap, refreshes <summary> from server-returned tool.name, surfaces available: false cleanly, formats Input/Output via display-only opcToolReading.prettyJSON while keeping unmodified raw Copy, and provides calm 503/unavailable error recovery.,
   // ]
   function phoneV2InspectTool({sessionId,tool,card}) {
     if (!card || !sessionId || !tool?.id) return false;
@@ -1327,6 +1327,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
             })();
         if (!det.isConnected) return;
         const callData=data?.tool || data || {};
+        if (typeof callData.name === 'string' && callData.name.trim()) {
+          text(sum, callData.name + ' · details');
+        }
         body.replaceChildren();
         const bar=element('div',undefined,'v2-phone-tool-bar');
         const st=element('span',callData.status || tool.status || 'stored','v2-phone-tool-status');
@@ -1334,16 +1337,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         refreshBtn.addEventListener('click',e=>{ e.preventDefault(); e.stopPropagation(); void load(); });
         bar.append(st,refreshBtn);
         body.append(bar);
+        if (callData.available === false) {
+          body.append(element('div', callData.reason || 'Native tool body unavailable.', 'v2-phone-tool-error'));
+          return;
+        }
         for (const [label,rawVal] of [['Input',callData.input ?? callData.arguments ?? null],['Output',callData.output ?? callData.result ?? null]]) {
-          const formatted=rawVal === null || rawVal === undefined ? ''
+          const rawText=rawVal === null || rawVal === undefined ? ''
             : typeof rawVal === 'string' ? rawVal
             : (()=>{ try { return JSON.stringify(rawVal,null,2); } catch (_) { return String(rawVal); } })();
+          const displayText=rawText
+            ? (globalThis.opcToolReading?.prettyJSON?.(rawText, 8 * 1024 * 1024)?.text ?? rawText)
+            : '';
           const hdr=element('div',undefined,'v2-phone-tool-io-head');
-          const lbl=element('span',label+(formatted ? ' · '+formatted.length+' chars' : ' · empty'),'v2-phone-tool-io-label');
-          const copyBtn=copyButton('Copy',()=>formatted,'Copy tool '+label.toLowerCase());
-          copyBtn.disabled=!formatted;
+          const lbl=element('span',label+(rawText ? ' · '+rawText.length+' chars' : ' · empty'),'v2-phone-tool-io-label');
+          const copyBtn=copyButton('Copy',()=>rawText,'Copy tool '+label.toLowerCase());
+          copyBtn.disabled=!rawText;
           hdr.append(lbl,copyBtn);
-          const pre=element('pre',formatted || '(empty)','v2-phone-tool-io');
+          const pre=element('pre',displayText || '(empty)','v2-phone-tool-io');
           body.append(hdr,pre);
         }
       } catch (e) {

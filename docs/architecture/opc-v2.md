@@ -21,7 +21,7 @@ flowchart TB
     end
 
     subgraph READ["Stateless Request-Scoped Readers & Marks Bridge (Zero Store · Zero Cache)"]
-        RDR["manager-v2/reader.py (one live read per request)<br/>per-engine read positions:<br/>Claude -> last record uuid · Neon -> last step_index · OpenCode -> whole list<br/>(missing position -> 409 position_unknown; missing fact -> named refusal)"]
+        RDR["manager-v2/reader.py (one live read per request)<br/>per-engine read positions:<br/>Claude -> last record uuid · Neon -> last step_index (include_tool_bodies=False on /turns; single-call read_tool_call on /tools/&lt;call_id&gt;) · OpenCode -> whole list<br/>(missing position -> 409 position_unknown; missing fact -> named refusal)"]
         MBR["manager-v2/marks_bridge.py<br/>canonical V1 subjects: program:[ap:CORE] · session:‹sid› · turn:‹sid›@‹msg›<br/>Neon row UUIDv5 -> agy_records.agy_row_uuid()"]
     end
 
@@ -42,7 +42,7 @@ flowchart TB
 
 | Beacon label(s) | Live files on `2a578068a` | Role in Destination 2 |
 |---|---|---|
-| `opc-v2-reader` | `manager-v2/reader.py`, `scripts/claude_records.py`, `scripts/agy_records.py`, `scripts/opencode_records.py`, `transcription-pane/history_archive.py` | Stateless Room/session payload builders (`session_meta`, `programs_payload`, `managers_payload`, `rounds_payload`, `session_payload`, `turns_payload`, `tool_payload`, `turn_capture`) and pure engine decoders over each engine's native records and History archive copies (shared with `oc_view`, `usage_db`, and `oc_mem`). |
+| `opc-v2-reader` | `manager-v2/reader.py`, `scripts/claude_records.py`, `scripts/agy_records.py`, `scripts/opencode_records.py`, `transcription-pane/history_archive.py` | Stateless Room/session payload builders (`session_meta`, `programs_payload`, `managers_payload`, `rounds_payload`, `session_payload`, `turns_payload` with lightweight `include_tool_bodies=False, retained=None` Neon card reads, `tool_payload` with single-call `agy_records.read_tool_call` on click, `turn_capture`) and pure engine decoders over each engine's native records and History archive copies (shared with `oc_view`, `usage_db`, and `oc_mem`). |
 | `opc-v2`, `opc-v2-toggle` | `transcription-pane/claude_live.py`, `transcription-pane/static/{m,sessions}.js` | Stateless Manager/session read adapters and direct-mount shell wiring (`wireV2Direct`) over `/api/v2/managers` and `/api/v2/sessions/<sid>`. |
 | `opc-v2-programs` | `transcription-pane/static/{m,sessions}.js` → `manager-v2/static/v2-programs-pane.js` | Desktop `#v2-programs-host` and phone `#m-programs-host` program cards and session trees read live from `/api/v2/programs`. |
 | `opc-v2-conversation` | `transcription-pane/static/{m,sessions,tool-inspector}.js` → `manager-v2/static/v2-conversation-core.js` | Live conversation turns and `showV2Tool` inspector over `/api/v2/sessions/<sid>` and pure decoders. |
