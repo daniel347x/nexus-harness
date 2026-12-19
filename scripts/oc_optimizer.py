@@ -13,6 +13,8 @@
 
 --socket is required for start and resume when Room.program has no recorded notes_ap;
 otherwise the recorded pointer supplies the capture parent. It is not the new pass socket.
+Veto starts and resumes also require non-empty --note-file input naming the draft or
+remediation revision being judged.
 
 Every declaration (`done`, `skip`, `skip_clear`, `release`) writes one row through
 `engine.optimizer.store.record_pass_event`. Every read uses `Room` (`program`, `programs`,
@@ -2552,7 +2554,7 @@ def install(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse optimizer commands with explicit conditional capture-parent help."""
+    """Parse optimizer commands with explicit conditional capture-parent and veto-note help."""
     ap = argparse.ArgumentParser(prog="oc.sh optimizer", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="verb", required=True)
 
@@ -2561,7 +2563,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--mode", choices=MODES, default="clock", help="clock (default), tower, or veto")
     s.add_argument("--socket", dest="socket_parent", help='parent handle "[ap:PARENT]" (required when Room.program notes_ap is not recorded; otherwise uses that pointer)')
     s.add_argument("--hot-list", dest="hot_list", help='explicit hot-list handle "[ap:H]" for clock mode')
-    s.add_argument("--note-file", help="note text file passed into the prompt; - reads stdin")
+    s.add_argument("--note-file", help="note text file (required for veto); passed into the prompt; - reads stdin")
     s.add_argument("--agent", help="explicit frontier seat (a quick-* agent)")
     s.add_argument("--dry-run", action="store_true", help="read and choose only: print the seat, socket and prompt")
 

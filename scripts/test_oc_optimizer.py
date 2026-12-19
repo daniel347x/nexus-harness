@@ -226,6 +226,16 @@ def test_optimizer_module_synopses_explain_the_conditional_parent():
     assert "otherwise the recorded pointer supplies the capture parent" in text
 
 
+def test_optimizer_veto_start_help_names_its_required_note(capsys):
+    """Start help explains the existing veto-only note requirement without running a command."""
+    with pytest.raises(SystemExit) as exc:
+        O.main(["start", "--help"])
+    assert exc.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    note_help = text.split("--note-file NOTE_FILE", 2)[-1].split("--agent AGENT", 1)[0]
+    assert "required for veto" in note_help
+
+
 # ------------------------------------------------------------------------------ seat choice & start_seat
 
 
