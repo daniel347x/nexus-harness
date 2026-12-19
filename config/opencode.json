@@ -19,6 +19,7 @@
       "ssh-gpu1": {
         "type": "local",
         "codemode": false,
+        "cwd": "/home/daniel347x",
         "command": [
           "/home/daniel347x/.local/bin/ssh-mcp",
           "--host=198.51.100.242",
