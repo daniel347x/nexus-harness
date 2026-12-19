@@ -1281,6 +1281,18 @@ def test_history_trim_help_uses_current_f2_plan_and_delivery_sequence():
         assert current in text
 
 
+def test_history_quick_field_distinguishes_lead_stop_from_purge_and_daily_archive():
+    strings = _load_help_strings(entry_id="ab-s-trim")
+    field = strings[strings.index("A quick program") + 1]
+    assert "A done card is not an automatic seal" not in field
+    for current in (
+        "held quick lead", "--done", "open, unpaused", "no Keep mark",
+        "--waiting", "program continues", "Non-lead workers",
+        "actual session/program facts", "daily Workflowy archive does not seal",
+    ):
+        assert current in field
+
+
 def test_history_full_original_help_preserves_per_engine_restore_boundaries():
     sessions = "\n".join(_load_help_strings(entry_id="ab-sessions"))
     restore = "\n".join(_load_help_strings(entry_id="ab-s-restore"))

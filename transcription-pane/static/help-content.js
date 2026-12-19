@@ -6723,7 +6723,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['A ★ on a session', 'Active session and program marks are read by Room.trim_facts and hold the automatic purge. Their display role does not cancel that retention fact.'],
-              ['A quick program', 'A done card is not an automatic seal. The purge owner checks actual session/program facts; the daily Workflowy archive does not seal open quick programs. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
+              ['A quick program', 'A held quick lead\'s covering `--done` auto-seals an open, unpaused program with no Keep mark; it declares the whole program finished. Use `--waiting` while the program continues. Non-lead workers retain ordinary done covering closes. The purge owner checks actual session/program facts; the daily Workflowy archive does not seal open quick programs. {{ab-workflowy/ab-y-sealed|A sealed program, whole}}'],
               ['Where it is written', '`docs/session-history.md`, *Purging a live copy*; [ap:BZ38US]. Code: history_trim.sweep_purges, _eval_planning_predicate, _execute_rowed_purge and restore_purged; oc_history.sweep owns capture and period publication.'],
             ],
           },
