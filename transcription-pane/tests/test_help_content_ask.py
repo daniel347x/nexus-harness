@@ -100,6 +100,45 @@ def test_quick_worker_engine_help_uses_recorded_engine_and_shared_router():
         assert current in field
 
 
+def test_manager_fork_help_separates_declared_read_groups_from_actual_input():
+    strings = _load_help_strings(entry_id="fork")
+    field = strings[strings.index("Its reads") + 1]
+    for current in (
+        "declared library inventory", "Manager self-fork:", "_start_self_fork",
+        "does not collect or attach", "fresh reads", "unresolved requirement",
+    ):
+        assert current in field
+    assert "Two groups of reads" not in field
+
+
+def test_manager_fork_packet_files_are_not_a_launch_or_retention_receipt():
+    strings = _load_help_strings(entry_id="fork")
+    fine = next(text for text in strings if text.startswith("- The held-back reads"))
+    for current in ("Packet.save", "recorded `created_at`", "only when", "not proof",
+                    "automatic collection and retention"):
+        assert current in fine
+    assert "the newest 300 forks are kept" not in fine
+
+
+def test_launching_fork_help_does_not_claim_automatic_health_or_policy_reads():
+    strings = _load_help_strings(entry_id="forklift")
+    fine = next(text for text in strings if text.startswith("- Its call"))
+    assert "gathers the usual checks as it starts" not in fine
+    for current in ("short assignment", "explicitly read", "not a fresh observation",
+                    "automatic launch-check packet remains unresolved", "ROUTE"):
+        assert current in fine
+
+
+def test_quick_worker_command_label_supplies_its_required_socket():
+    import oc_seat
+
+    strings = _load_help_strings(entry_id="quick-worker")
+    command = next(text for text in strings if text.startswith("oc.sh seat quick"))
+    args = oc_seat.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh seat ")))
+    assert args.socket == "[ap:JOB]"
+    assert args.agent == "AGENT"
+
+
 def test_allocator_neon_operator_help_uses_manual_native_sign_in_and_identity_enrollment():
     strings = _load_help_strings(entry_id="al-how")
     paragraph = next(text for text in strings if text.startswith("**Neon") and "subscriptions enroll" in text)

@@ -8,6 +8,20 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent
 
 
+def test_manager_guide_does_not_claim_automatic_self_fork_reading_packets():
+    source = (SCRIPTS.parent / "docs" / "claude-headless-manager.md").read_text(encoding="utf-8")
+    text = source.split("**A job that rests on this conversation:", 1)[1].split(
+        "An engage fork already at work", 1,
+    )[0]
+    assert "oc_fork_packet` gathers the fork's reading packets into its first message" not in text
+    for current in (
+        "declared read groups", "Manager self-fork:", "_start_self_fork",
+        "does not invoke the collector", "automatic reading-packet integration remains unresolved",
+        "fresh reads", "not a fresh policy or health observation",
+    ):
+        assert current in " ".join(text.split())
+
+
 @pytest.mark.parametrize(
     "prefix",
     [
