@@ -217,7 +217,7 @@ window.opcHelpContent = {
             'oc.sh ask "[ap:PROG]" --wait --max 540',
             'oc.sh view "[ap:PROG]" -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:RESULT]"',
             '# 6 · it saves its report, with a Programs: line for every program it touched, and its For the human page',
-            'oc.sh seat report --receipt "[ap:RESULT]" --title "‹title›" --human-file ‹human file› --report-file ‹report file›',
+            'oc.sh seat report --receipt "[ap:RESULT]" --report-json REPORT_JSON --human-file HUMAN_FILE',
             '# 7 · the completion ring wakes the Manager; it reads the report, puts each program in its list, and tells you',
             '# 8 · later: the same fork can be asked again, and its page is found again',
             'oc.sh ask ‹fork id› --wait --max 540',
@@ -305,7 +305,7 @@ window.opcHelpContent = {
               '- Refused for anyone but a Manager (`not_a_forking_role`, a fork never forks); past `fork_context_limit` (65% of the Manager\'s context; `--override-context` overrides `fork_context_limit` / `not known`); with `--standing-role`; or on OpenCode without `--before ‹messageID›` from `oc_self_fork`. The fallback is a quick worker with the context written into its socket.',
               '- `--variant` sets another thinking level. `--model anthropic/…` (Claude only) sets another model, which costs one full re-read of the conversation. `--no-wait` returns after committing `M1` without waiting for delivery.',
               '- A fork may start helpers. It never talks to you, edits no Residue or Board, and steers, seals, resumes or cancels nothing beyond your request.',
-              '- With no certain session Dock, or a Workflowy failure, the call makes no result page, and the fork creates its own.',
+              '- The current self-fork call supplies no result-page creation receipt. The fork supplies an existing receipt Anchor Point to `seat report`; automatic result-page creation and binding at launch remain unresolved. An absent page or an old stub is not proof that the fork stopped before reporting.',
               '- An OpenCode Manager\'s fork uses `_run_opencode_self_fork` in `scripts/oc_seat.py` with `--before ‹messageID›` from `oc_self_fork`.',
               '- The held-back reads have file and receipt support in `oc_fork_packet.Packet.save`: only when invoked does it save `‹fork id›.‹group›.md` and prune to the newest 300 receipts by recorded `created_at`. That library capability is not proof that the self-fork launch gathered, saved or retained anything; automatic collection and retention on this path remain unresolved.',
             ],
@@ -418,7 +418,7 @@ window.opcHelpContent = {
               ['The prompt goes in', 'No socket. The fork passes your question, in your words where you gave them, to the boom on stdin.'],
               ['The long answer lives', '`🍴 Result · Boom · ‹what›` in the session Dock, with the boom\'s output appended byte for byte (`node.append_note` from the output file); the answer\'s `🧾 Answer` node beneath it when the fork passed `--keep-under`; and the boom\'s own record, for good.'],
               ['What comes back', 'The fork\'s final message, up to 20,000 characters: the page\'s handle first.'],
-              ['The ring', 'The fork call\'s completion ring, as for any fork. It finishes with `oc.sh seat report --no-human`: a boom-only result, no For the human page, its `Programs:` lines naming each program it asked (`engaged … · asked the boom (run ‹id›, 🧾 [ap:…])`).'],
+              ['The ring', 'The fork call\'s completion ring, as for any fork. It finishes with `oc.sh seat report --receipt "[ap:RESULT]" --report-json REPORT_JSON --no-human`: a boom-only result, no For the human page, its structured program rows naming each program it asked (`engaged … · asked the boom (run ‹id›, 🧾 [ap:…])`). Use the actual Manager metadata, route and program rows; no prose parser supplies them.'],
               ['Where it is written', '`cmd_report` in `scripts/oc_seat.py`; `scripts/engine/seats/forks.py`; PROGRAM ENGAGEMENT [ap:FWSV8B] §3; THE BOOM [ap:2BZ6DY].'],
             ],
             fine: [
@@ -619,7 +619,7 @@ window.opcHelpContent = {
             'On the fork\'s result page: what it did and why, the answer in the words of whoever gave it, what it created, and what is owed to you. Beside it, a short For the human page that stands alone.',
           ]},
           {cat: 'quick-program', title: '🗂️ Every program, by name', lines: [
-            'One `Programs:` line for each program the fork touched, with its handle and the phrase you will know it by. A report without them is refused before anything is written.',
+            'One `Programs:` line for each program the fork touched, with its handle and the phrase you will know it by: an authored duty. The command validates structured program rows, not a block scraped from prose; an empty array renders `- none` and is not proof that nothing was touched.',
           ]},
           {cat: '', title: '🔔 The ring', lines: [
             'One completion ring for every fork, registered on its first input `M-‹n›` (and re-armable with `oc.sh ring --on M-‹n›`).',
@@ -628,7 +628,7 @@ window.opcHelpContent = {
         items: [
           {group: 'The report', sub: 'saved once, read by the Manager, kept for good', cat: 'forklift'},
           {
-            id: 'fork-report', cat: 'forklift', name: '📋 The report', cmd: 'oc.sh seat report',
+            id: 'fork-report', cat: 'forklift', name: '📋 The report', cmd: 'oc.sh seat report --receipt "[ap:RESULT]" --report-json REPORT_JSON --human-file HUMAN_FILE',
             in: 'Nothing: the fork writes it when it is done.',
             lives: 'The fork commits its structured report and mirrors its Markdown summary and For the human page onto its result page.',
             back: 'Its final message: the page\'s handle, then the report. The Manager reads the page and tells you.',
@@ -648,20 +648,21 @@ window.opcHelpContent = {
               ]},
             ],
             run: [
-              '# inside the fork, last: both files written first, in one Bash call',
-              'oc.sh seat report --receipt "[ap:RESULT]" --title "‹title›" --human-file ‹human file› --report-file ‹report file›',
+              '# inside the fork: prepare the actual structured report JSON and human account first',
+              'oc.sh seat report --receipt "[ap:RESULT]" --report-json REPORT_JSON --human-file HUMAN_FILE',
               '# a fork boom: its boom\'s output already appended byte for byte, no human page',
-              'oc.sh seat report --receipt "[ap:RESULT]" --title "‹title›" --no-human --report-file ‹report file›',
+              'oc.sh seat report --receipt "[ap:RESULT]" --report-json REPORT_JSON --no-human',
             ],
             fields: [
               ['The prompt goes in', 'Nothing: it is the fork\'s own last step.'],
-              ['The long answer lives', 'In `seats_fork_reports` and on the result page: the command commits the structured report, creates its one `🗣️ For the human` child (tagged `prog-human`) with a `Full record →` link back, and appends the rendered Markdown summary below the stub line.'],
+              ['Structured input', '`REPORT_JSON` supplies the actual `manager_session_num` integer, `manager_session_id`, `fork_kind` and `route_kind`, with structured `programs` rows for the work actually touched. The caller\'s attested identity supplies `fork_session`; an explicit different fork id is refused. `receipt_ap` may instead come from this JSON. `--report-file` only supplies `route_summary` when it is absent; it does not parse a `Programs:` block. The renderer accepts an empty program array and prints `- none`; complete program accounting remains an authored duty.'],
+              ['The long answer lives', 'In `seats_fork_reports` and on the existing receipt page. The command creates a `🗣️ For the human` child only when human text is requested and no `human_page_ap` was supplied, then appends the rendered Markdown. The report commit precedes the Workflowy writes: this is not an atomic store-and-page transaction, and the mirror can fail after the report was committed. Read the committed report through Room separately from the page.'],
               ['What comes back', 'A confirmation naming the receipt page, human child and mirrored bytes; the Manager reads the result page and committed report (`oc.sh room fork get ‹fork id›`).'],
-              ['Refused', 'An invalid route or report payload, a mismatched `--fork-session`, or without `--no-human` a missing or empty `--human-file` writes nothing. For a report that touched no program, record `- none · ‹why›` under `Programs:` ("the fix is one line under `Programs:`: `- none · ‹why›`. Nothing was written.").'],
+              ['Refused', 'Invalid metadata, route or structured program rows, a mismatched `--fork-session`, or without `--no-human` a missing or empty `--human-file` fails before the first report commit. A later child or Markdown-mirror failure can leave a committed report; inspect Room and the actual page rather than treating every nonzero return as nothing written. For work that touched no program, explicitly record that fact in the structured rows and authored account.'],
               ['Where it is written', 'The command: `cmd_report` in `scripts/oc_seat.py`; structured store and renderer: `ForkReports.record` and `render_report_markdown` in `scripts/engine/seats/forks.py`. PROGRAM ENGAGEMENT [ap:FWSV8B] §7. The Manager\'s side: `agents/prompts/manager.md` and `agents/prompts/overlays/claude_manager_runtime.md`.'],
             ],
             fine: [
-              '- The result page starts with one stub line naming the fork (`Created by …`). Only that line, after the fork has ended, means it stopped before reporting.',
+              '- The command needs the actual existing receipt page; automatic result-page creation and binding by the self-fork launch remain unresolved. A stub alone does not establish failure or the absence of a committed report: inspect Room and the actual report and mirror outcome.',
               '- A fork whose room was too short for the job says so here: what it left out, the fresh worker it handed the job to (with that worker\'s id and message id), or that it gave the job back to the Manager. {{jobs/fork|First, your room}}',
               '- `--no-human` is a boom-only result: no human page, the boom\'s output on the page above the report.',
             ],
@@ -673,7 +674,7 @@ window.opcHelpContent = {
             back: 'Each program by handle and phrase: engaged, resumed, created, declined, or `none`.',
             brief: [
               {title: 'Why it is required', lines: [
-                'A fork may start quick programs you never named. Without a line for each, the Manager would not know they exist, and neither would you. So the one fixed duty of every fork is this block, and the report command refuses a report without it.',
+                'A fork may start quick programs you never named. Without a line for each, the Manager would not know they exist, and neither would you. Complete program accounting is an authored duty: supply structured program rows for every program touched. The command validates those rows; it does not extract this block from narrative or reject an empty array.',
               ]},
             ],
             runLabel: 'The block, as the fork writes it',
@@ -731,7 +732,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- `oc.sh seat info ‹fork id›` reads the fork\'s Room session record; `oc.sh room fork list` lists committed fork reports.',
-              '- If a fork ends without committing a report, its result page holds only its stub line and `oc.sh peek --sid ‹fork id›` shows its history.',
+              '- The current launch supplies no automatic result-page creation receipt; that integration remains unresolved. Read Room\'s fork report and session facts, the actual page if one exists, and `oc.sh peek --sid ‹fork id›` for history. An absent page or a stub alone proves neither failure nor an absent committed report.',
             ],
           },
         ],
@@ -1353,7 +1354,7 @@ window.opcHelpContent = {
         title: 'One request, start to finish',
         sub: 'a worked example',
         lead: [
-          '**You ask about two things at once, and name only one program.** The fork asks the program you named, offers the other request to a program it chose, which declines, starts a quick program instead, and reports. Every line below is in the scripts\' own form; the programs, ids and handles are made up.',
+          '**You ask about two things at once, and name only one program.** The fork asks the program you named, offers the other request to a program it chose, which declines, starts a quick program instead, and reports. Commands are templates using actual prepared files; the programs, ids and handles here are made up. The report head is an authored outline, not literal `cmd_report` output: Worker, Purpose, Records and Owed remain authored content, separate from the typed summary.',
         ],
         items: [
           {group: 'The sequence', sub: 'what runs, in order', cat: 'forklift'},
@@ -1378,13 +1379,13 @@ window.opcHelpContent = {
             '# choose EXCLUSIONS from the actual launch policy; use the returned root',
             'oc.sh card "[ap:ROOT]" --purpose-file P',
             '# last, its report and its For the human page, together',
-            'oc.sh seat report --receipt "[ap:R7K2QF]" --title "Paging status and the archive timer" --human-file ‹human file› --report-file ‹report file›',
+            'oc.sh seat report --receipt "[ap:R7K2QF]" --report-json REPORT_JSON --human-file HUMAN_FILE',
             '# the completion ring wakes the Manager; it reads the page, adds the three programs to its list, and tells you',
           ]},
-          {group: 'The report\'s head', sub: 'as the Manager reads it', cat: 'forklift'},
+          {group: 'The report\'s authored head', sub: 'an outline, not literal renderer output', cat: 'forklift'},
           {code: [
             '[ap:R7K2QF]',
-            'ROUTE: PROCEED · nothing else running touches the archive timer',
+            'ROUTE: LAUNCHED · nothing else running touches the archive timer',
             'Worker: cc-… · fork of Manager-Session-NNN (cc-…)',
             '‹the new program\'s Purpose paragraph›',
             'Programs:',
@@ -7282,7 +7283,7 @@ window.opcHelpContent = {
         {term: 'Quick worker', text: 'A fresh agent started on a socket the Manager writes. One agent, one result. Not a program.'},
         {term: 'Fork', also: ['fork worker', 'fork it', 'engage', 'Universal Engage tool', 'Universal Program tool'], text: 'A copy of the Manager\'s conversation, started by one call (`oc.sh seat quick --fork-self`), whatever you call it: "engage …", "fork it", "fork boom", the Universal Engage tool or the Universal Program tool. It knows everything the Manager knew, and does the job asked just before the call, deciding as it goes: it answers it itself, asks or tells the programs the topic belongs to, follows up with a program you named, makes an [[offer]] to one it chose, or launches quick programs (a full program only on your words). Its report\'s [[Programs block]] names each program it touched. Not a program itself.'},
         {term: 'Offer', text: 'A fork\'s request to a program it chose, which you did not name, to take your request as its follow-up: an `oc.sh ask` to its Conductor beginning `Offer from fork`. TAKE: the fork writes the follow-up and steers it. DECLINE, with a reason, or no answer: the fork still owns your request, and starts a new quick program, tries another program, or brings it back to the Manager.'},
-        {term: 'Programs block', also: ['Programs:'], text: 'The lines near the top of a fork\'s report naming every program it engaged, resumed, created or was declined by, or `none`. The Manager adds each to its table of program phrases at once; `oc.sh seat report` refuses a report without it.'},
+        {term: 'Programs block', also: ['Programs:'], text: 'The lines in a fork\'s report naming every program it engaged, resumed, created or was declined by, or `none`: an authored duty. `oc.sh seat report` renders structured program rows, not a parsed prose block; an empty array renders `- none`. The Manager adds every actual program to its table of phrases.'},
         {term: 'oc.sh engage', also: ['engagement card'], text: 'One look at each program before a fork engages it: its state, Conductor, workers, card, questions asked, company-facing, and every move open now with its exact command. Seconds; it sends and writes nothing.'},
         {term: 'Subagent', also: ['manager-quick'], text: 'A worker run as a child of the Manager\'s own conversation, through the Manager\'s own subagent tool (`Agent`, on Claude Code). `manager-quick` is the one the Manager uses, and only when you ask for a subagent.'},
         {term: 'Program', text: 'Work owned by a Conductor, with a root of its own in Workflowy that holds its records. It outlives any one conversation and is listed among the programs.'},

@@ -13,6 +13,7 @@ import re
 import shlex
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -137,6 +138,94 @@ def test_quick_worker_command_label_supplies_its_required_socket():
     args = oc_seat.build_parser().parse_args(shlex.split(command.removeprefix("oc.sh seat ")))
     assert args.socket == "[ap:JOB]"
     assert args.agent == "AGENT"
+
+
+@pytest.mark.parametrize("entry", ["how", "fork-report", "example"])
+def test_fork_report_examples_supply_runtime_required_structured_fields(entry, monkeypatch):
+    import oc_seat
+
+    commands = [text for text in _load_help_strings(entry_id=entry)
+                if text.startswith("oc.sh seat report ")]
+    assert commands
+    monkeypatch.setattr(
+        oc_seat.identity, "session_identity",
+        lambda env: "cc-00000000-0000-4000-8000-000000000101",
+    )
+    with TemporaryDirectory(prefix="fork-report-", dir=Path.home()) as scratch:
+        report = Path(scratch) / "report.json"
+        report.write_text(json.dumps({
+            "manager_session_num": 420,
+            "manager_session_id": "cc-00000000-0000-4000-8000-000000000100",
+            "fork_kind": "quick_fork",
+            "route_kind": "done",
+            "programs": [{"disposition": "none", "note": "The fixture touched no program."}],
+        }), encoding="utf-8")
+        for command in commands:
+            assert "--report-json REPORT_JSON" in command
+            argv = shlex.split(command.removeprefix("oc.sh seat "))
+            argv[argv.index("--report-json") + 1] = str(report)
+            args = oc_seat.build_parser().parse_args(argv)
+            payload = oc_seat._report_payload(args)
+            assert payload["manager_session_num"] == 420
+            assert payload["fork_session"] == "cc-00000000-0000-4000-8000-000000000101"
+            assert payload["receipt_ap"]
+            assert payload["programs"][0]["disposition"] == "none"
+            assert args.no_human or args.human_file
+
+
+def test_fork_report_help_names_structured_fields_and_no_prose_program_parser():
+    text = "\n".join(_load_help_strings(entry_id="fork-report"))
+    for current in (
+        "manager_session_num", "manager_session_id", "fork_kind", "route_kind",
+        "structured `programs`", "route_summary", "does not parse a `Programs:` block",
+        "empty program array", "authored duty",
+    ):
+        assert current in text
+    assert "report that touched no program, record `- none" not in text
+
+
+def test_fork_report_help_distinguishes_committed_report_from_failed_mirror():
+    text = "\n".join(_load_help_strings(entry_id="fork-report"))
+    for current in (
+        "existing receipt", "human_page_ap", "commit precedes",
+        "mirror can fail after", "Room", "not an atomic",
+    ):
+        assert current in text
+    assert "appends the rendered Markdown summary below the stub line" not in text
+
+
+@pytest.mark.parametrize("entry", ["fork", "fork-report", "fork-bell"])
+def test_fork_result_page_help_does_not_infer_failure_from_an_automatic_stub(entry):
+    text = "\n".join(_load_help_strings(entry_id=entry))
+    assert "automatic result-page creation" in text
+    assert "unresolved" in text
+    for obsolete in (
+        "With no certain session Dock, or a Workflowy failure, the call makes no result page",
+        "Only that line, after the fork has ended, means it stopped before reporting",
+        "its result page holds only its stub line",
+    ):
+        assert obsolete not in text
+
+
+@pytest.mark.parametrize("entry", ["back", "programs-block", "glossary"])
+def test_fork_program_lines_remain_an_authoring_duty_not_a_prose_validation_gate(entry):
+    text = "\n".join(_load_help_strings(entry_id=entry))
+    for obsolete in (
+        "A report without them is refused before anything is written",
+        "report command refuses a report without it",
+        "seat report` refuses a report without it",
+    ):
+        assert obsolete not in text
+    assert "structured" in text
+    assert "authored duty" in text
+
+
+def test_worked_fork_report_is_an_authored_outline_not_literal_renderer_output():
+    text = "\n".join(_load_help_strings(entry_id="example"))
+    assert "authored outline" in text
+    assert "not literal" in text
+    assert "Every line below is in the scripts' own form" not in text
+    assert "ROUTE: LAUNCHED" in text
 
 
 def test_allocator_neon_operator_help_uses_manual_native_sign_in_and_identity_enrollment():
