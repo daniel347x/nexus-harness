@@ -2261,10 +2261,10 @@ def _sealed_model(ap, value, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh view: routes usage, history, find, NOW, running, recent, and named views strictly over Room with --programless/--exclusions Boom scope flags and zero legacy env overrides or pre-cutover gates.,
+#   comment=CLI entry point for oc.sh view: routes usage, history, find, NOW, running, recent, and named views strictly over Room with --programless/--exclusions Boom scope flags and explicit answering/gatherer agent requests; zero legacy env overrides or pre-cutover gates.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route usage, selectors and accounts through Room and Boom's declared contracts."""
+    """Route usage, selectors and accounts through Room/Boom, with live stage-agent requests."""
     argv = list(sys.argv[1:] if argv is None else argv)
     flags = argv[:argv.index("--")] if "--" in argv else argv
     if "--usage" in flags:
@@ -2295,8 +2295,8 @@ def main(argv: list[str] | None = None) -> None:
         "--tools", metavar="SIZE", nargs="?", type=_tool_size, const=tool_numbers(None), default=None,
         help=f"tool budget (-v): {sizes}; {TOOL_MIN_TOKENS // 1000}K-{TOOL_MAX_TOKENS // 1000}K",
     )
-    ap.add_argument("--answer-agent", metavar="AGENT", default=None, help="answering agent override")
-    ap.add_argument("--research-agent", metavar="AGENT", default=None, help="gatherer agent override")
+    ap.add_argument("--answer-agent", metavar="AGENT", default=None, help="request answering agent (live stage choice)")
+    ap.add_argument("--research-agent", metavar="AGENT", default=None, help="request gatherer agent (live stage choice)")
     ap.add_argument("--helper-agent", metavar="AGENT", default=None, help="gatherer helper override")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
                     help=f"question selector (default {TOOL_COMBINER_MODEL})")

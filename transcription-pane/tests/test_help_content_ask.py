@@ -99,6 +99,14 @@ def test_tool_stage_lifecycle_help_does_not_promise_frozen_choices_or_same_seat_
         assert current in value
 
 
+def test_gatherer_glossary_describes_an_agent_request_not_a_fixed_override():
+    strings = _load_help_strings()
+    value = strings[strings.index("Gatherer") + 1]
+    assert "overridable with" not in value
+    assert "`--research-agent` requests an agent" in value
+    assert "current stage choice" in value
+
+
 def test_asked_help_uses_current_count_and_normalized_preview():
     strings = _load_help_strings(entry_id="asked")
     operands = strings[strings.index("The prompt goes in") + 1]

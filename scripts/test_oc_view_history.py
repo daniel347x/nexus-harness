@@ -226,6 +226,14 @@ def test_answer_prints_the_stored_answer_word_for_word_and_an_unknown_run_is_one
     assert R.show_answer("../etc/passwd", root=root) == 1
 
 
+def test_missing_answer_source_hint_supplies_the_required_wait_operand():
+    import inspect
+
+    # This checks the retained hint, not that Room reaches this branch for an unpublished blob.
+    source = inspect.getsource(R.show_answer)
+    assert "oc.sh view --wait-on {run_id} --wait 3000" in source
+
+
 def test_answer_with_keep_under_writes_the_node_at_once(cache, capsys):
     register_program()
     slim(cache, "run00001", "What binds?")

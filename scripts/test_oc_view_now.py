@@ -42,6 +42,45 @@ def assistant(created, text="", tool=None):
     return {"type": "assistant", "time": {"created": created}, "content": content}
 
 
+@pytest.mark.parametrize("manager", [None, {"engine": "opencode"}, {"engine": "claude"}, {"engine": "antigravity"}])
+def test_rewait_hint_supplies_the_required_wait_operand(manager):
+    import re
+    import shlex
+
+    line = N.rewait_line("Still building", "oc.sh view --wait-on run00001", manager)
+    command = re.search(r"`([^`]+)`", line).group(1)
+    args = shlex.split(command)
+    assert args == ["oc.sh", "view", "--wait-on", "run00001", "--wait", "3000"]
+    assert "never resending the question" in line
+    assert "background" in line
+
+
+def test_now_and_find_wait_hints_preserve_run_ids_and_supply_the_wait_operand(monkeypatch):
+    import re
+    import shlex
+    import oc_view_find
+    import published_source
+
+    monkeypatch.setattr(published_source, "stable_entry", lambda *args, **kwargs: Path("/owned/scripts/oc.sh"))
+    lines = [
+        N.wait_on_line([("[ap:FIRST]", "run00001"), ("[ap:SECOND]", "run00002")]),
+        oc_view_find.wait_on_line({"runId": "find-000001"}),
+    ]
+    commands = [shlex.split(re.search(r"`([^`]+)`", line).group(1)) for line in lines]
+    assert commands[0] == ["bash", "/owned/scripts/oc.sh", "view", "--wait-on", "run00001",
+                           "--wait-on", "run00002", "--wait", "3000"]
+    assert commands[1] == ["bash", "/owned/scripts/oc.sh", "view", "--wait-on", "find-000001",
+                           "--wait", "3000"]
+
+
+def test_stage_option_help_describes_agent_requests_not_fixed_overrides():
+    import inspect
+
+    source = inspect.getsource(oc_view.main)
+    assert 'help="request answering agent (live stage choice)"' in source
+    assert 'help="request gatherer agent (live stage choice)"' in source
+
+
 def test_verbose_card_progress_is_printed_after_purpose():
     import program_cards
 

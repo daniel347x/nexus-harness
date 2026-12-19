@@ -4538,7 +4538,7 @@ def show_asked(
 #   id=oc-view-run@show_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Read one verified Boom answer strictly through Room.boom_answer with off-snapshot SHA-256 verification and visible store/content error propagation.,
+#   comment=Read one verified Boom answer strictly through Room.boom_answer with off-snapshot SHA-256 verification and visible store/content error propagation; the retained pending-run hint supplies the required --wait operand.,
 # ]
 def show_answer(
     run_id: str,
@@ -4584,7 +4584,7 @@ def show_answer(
             raise BoomAnswerError("store_unavailable", receipt_error.get("message") or "The Boom run could not be read.")
         run = (receipt or {}).get("data") or {}
         why = (
-            f"its build is {run.get('state')}: oc.sh view --wait-on {run_id} --wait"
+            f"its build is {run.get('state')}: oc.sh view --wait-on {run_id} --wait 3000"
             if run and run.get("state") not in TERMINAL
             else f"its build is {run.get('state')}"
             if run and run.get("state") in ("failed", "cancelled")

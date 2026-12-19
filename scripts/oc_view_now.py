@@ -1764,13 +1764,13 @@ def _background_hint(engine: str | None) -> str:
 
 
 def rewait_line(state: str, command: str, manager: dict | None = None) -> str:
-    """The ⏳ re-wait line using Room.session(S).engine strictly."""
+    """The ⏳ re-wait line with the required --wait operand and Room.session(S).engine hint."""
     if manager is None:
         return (f"⏳ {state}. Wait again, never resending the question: "
-                f"`{command} --wait`. A Manager runs that line in the background.")
+                f"`{command} --wait 3000`. A Manager runs that line in the background.")
     how = _background_hint(manager.get("engine"))
     return (f"⏳ {state}. Wait again in the background, never resending the question: "
-            f"start `{command} --wait` {how}, answer Dan meanwhile and read its outcome when it returns.")
+            f"start `{command} --wait 3000` {how}, answer Dan meanwhile and read its outcome when it returns.")
 
 
 def wait_on_line(pending, manager: dict | None = None) -> str:
