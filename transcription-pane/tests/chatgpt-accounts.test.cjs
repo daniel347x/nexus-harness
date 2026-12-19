@@ -105,6 +105,24 @@ test('evidence comments distinguish the current producer from the unchanged samp
   assert.doesNotMatch(source,/Desktop and phone show dated GPT work evidence/);
 });
 
+test('a direct quota reading names the envelope gap without inventing quota or disabling Switch',async()=>{
+  const p=boot({quotaRoute:()=>({ok:true,status:'ok',observed_at:NOW/1000,
+    account:{label:'fixture-a',opencode_credential_id:A},windows:[{percent:42}]})});
+  await tick();p.api.viewAccount(B);await tick();
+  assert.match(p.ui.quotas.text,/schemaVersion 1/);
+  assert.match(p.ui.quotas.text,/no response conversion is implemented/);
+  assert.doesNotMatch(p.ui.quotas.text,/42% used/);
+  assert.match(p.ui.banked.text,/unknown/);
+  assert.equal(p.ui.switch.disabled,false);
+  assert.equal(posts(p).length,0);
+});
+
+test('quota comments name the direct producer and retain the missing display requirements',()=>{
+  assert.match(source,/direct oc_usage\.chatgpt_account_usage reading/);
+  assert.match(source,/not a server cache or renewal/);
+  assert.match(source,/Banked, historical and independent failure displays remain required/);
+});
+
 test('renewal guide opens the Anchor Point in View without an account request or Switch state change',async()=>{
   const opens=[],p=boot({openInView:(handle,{node})=>opens.push([handle,node])});await tick();
   p.ui.button(B).listeners.click();await tick();
