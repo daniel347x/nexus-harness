@@ -8,6 +8,25 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "/** Interpret one I-15",
+        "//   comment=Effect-native execute.before",
+    ],
+)
+def test_relay_root_comment_examples_supply_the_chain_operand(prefix):
+    import oc_room
+
+    source = (SCRIPTS.parent / "plugins" / "relay-leg-guard.ts").read_text(encoding="utf-8")
+    line = next(line for line in source.splitlines() if line.startswith(prefix))
+    assert "oc.sh room relay roots --chain <id1,id2,...> --json" in line
+    parsed = oc_room.parser().parse_args(
+        ["relay", "roots", "--chain", "ses_example,ses_parent", "--json"],
+    )
+    assert parsed.chain == "ses_example,ses_parent"
+
+
 @pytest.mark.parametrize("argv", [["--help"], ["--covers", "M-1", "--help"]])
 def test_card_help_distinguishes_program_finish_from_input_coverage(argv, capsys):
     import oc_card

@@ -409,7 +409,7 @@ export function gatherSessionChain(ctx: any, sessionID: unknown): Effect.Effect<
   })
 }
 
-/** Interpret one I-15 `oc.sh room relay roots --chain` JSON envelope. */
+/** Interpret one I-15 `oc.sh room relay roots --chain <id1,id2,...> --json` envelope. */
 export function parseRelayScopeAnswer(answer: unknown, sessionID: string, chain: string[]): RelayScope {
   if (!record(answer)) {
     return { status: "unknown", code: "malformed_answer", reason: "malformed_answer: Room returned a non-object" }
@@ -759,7 +759,7 @@ export function commandRefusal(
 //   id=relay-leg-guard@effectRelayLegGuard,
 //   slice_labels=opc-relay-series,opc-proxy-plugins,opc-opencode-sessions,
 //   kind=ast,
-//   comment=Effect-native execute.before direct Tool.Error relay-leg guard: resolves Desk D-642 (2) I-15 relay scope via parentID chain + ONE runScopedJSON oc.sh room relay roots --chain call (failing closed on unknown_coverage or read errors, no_row outside coverage), enforces C2 service/rm/git rules, and checks literal PID and -pgid kill targets via direct O(1) /proc/<id> UID, pgrp===pgid, and OPENCODE_SESSION_ID ownership (U3H-T1) with zero caches or local deadlines.,
+//   comment=Effect-native execute.before direct Tool.Error relay-leg guard: resolves Desk D-642 (2) I-15 relay scope via parentID chain + ONE runScopedJSON oc.sh room relay roots --chain <id1,id2,...> --json call (failing closed on unknown_coverage or read errors, no_row outside coverage), enforces C2 service/rm/git rules, and checks literal PID and -pgid kill targets via direct O(1) /proc/<id> UID, pgrp===pgid, and OPENCODE_SESSION_ID ownership (U3H-T1) with zero caches or local deadlines.,
 // ]
 export function effectRelayLegGuard(ctx: any, options: any = {}) {
   return Effect.gen(function* () {
