@@ -472,6 +472,22 @@ def test_boom_packet_help_uses_live_inventory_and_room_owned_pointers() -> None:
     assert "the Briefs and reports on its registry" not in text
 
 
+def test_boom_packet_labels_and_soft_brief_help_do_not_certify_invocation_readings() -> None:
+    text = "\n".join(_load_help_strings(entry_id="boom-stages"))
+    assert "section labels do not certify an invocation reading set" in text
+    assert "Room-backed registry spine prints Briefs as not known" in text
+    assert "unlinked Brief documents are ordinary history" in text
+    assert "not evidence of a current or historical invocation assignment" in text
+
+
+def test_packet_and_registry_glossary_distinguish_authored_notes_from_room_sources() -> None:
+    text = "\n".join(_load_help_strings(entry_id="glossary"))
+    assert "live tenure reader is Room-backed" in text
+    assert "authored root-note list is not a managed session binding" in text
+    assert "live-only inventory and eligible cut-ledger earlier records" in text
+    assert "not a complete archived-body or invocation-reading inventory" in text
+
+
 def test_boom_frame_help_keeps_missing_live_briefs_distinct_from_fixture_selection() -> None:
     text = "\n".join(_load_help_strings(entry_id="boom-stages"))
     assert "`Current Briefs: not known`" in text

@@ -23,6 +23,38 @@ def test_boom_source_docs_separate_live_brief_gaps_from_fixture_orientation():
     assert "does not discover invocation Briefs" in frame_doc
 
 
+def test_boom_reference_packet_and_gatherer_frame_do_not_invent_live_brief_readings():
+    text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
+    evidence = text.split("**Evidence and storage.**", 1)[1].split(
+        "**Destination 2 Boom authority", 1
+    )[0]
+    gatherer = text.split("**The standing account's gatherer**", 1)[1].split(
+        "**The question's gatherer**", 1
+    )[0]
+    assert "historical/current Briefs" not in evidence
+    assert "registry's Briefs and reports" not in evidence
+    assert "seed's StageConfiguration" not in evidence
+    for current in (
+        "live-only scry", "archive-inclusive omission metadata", "Room-backed tenure history",
+        "Current Briefs: not known", "non-Room fixture inputs",
+        "live ConductorState", "stage_config_handle", "cut ledger",
+    ):
+        assert current in evidence
+    assert "Room-backed invocation Briefs remain not known" in gatherer
+    assert "not a discovered invocation reading set" in gatherer
+
+
+def test_boom_emitted_source_order_does_not_promise_current_briefs():
+    import oc_view_story
+
+    result = oc_view_story.select_sources([], {}, program_kind="full")
+    order = result["text"].split("Source order:", 1)[1].split("\n\n", 1)[0]
+    assert "/SkyView/current Briefs" not in order
+    assert "selected orientation" in order
+    assert "Room-backed invocation Briefs are not known" in order
+    assert "Source order is not authority" in order
+
+
 def test_boom_lifecycle_reference_distinguishes_agent_groups_from_explicit_models():
     text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
     lifecycle = text.split("**Every boom seat's lifecycle.**", 1)[1].split(
@@ -51,6 +83,7 @@ def test_boom_lifecycle_reference_uses_room_completion_and_recorded_retry_gates(
     )[0]
     for obsolete in (
         "one nudge", "UNKNOWN_BOUND_SECONDS", "3 hours", "turn end unknown",
+        "A trim is one further turn",
     ):
         assert obsolete not in lifecycle
     for current in (
@@ -58,6 +91,8 @@ def test_boom_lifecycle_reference_uses_room_completion_and_recorded_retry_gates(
         "Claude and Neon require", "process == 'gone'", "at most two",
         "attempt-scoped", "no unknown-state deadline", "no same-seat nudge",
         "launcher_exited_before_writeback", "stage_exhausted",
+        "unexported", "seat.backend_supports_resume", "NO input",
+        "does not deliver the trim assignment", "Mail", "oldest-first",
     ):
         assert current in lifecycle
 

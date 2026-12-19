@@ -711,11 +711,16 @@ and does not gain a quota check. Cache hits and retained results take no new cre
 `note_writer.write` call produces the standing account. The six writer slots are shared across owners and checkouts;
 preparation and gathering never take one. Native gatherer usage and sealed usage are separate.
 
-**Evidence and storage.** `oc_view_story` walks the complete numeric registry, whole report notes including dated
-continuations, historical/current Briefs, recursive decisions, actual plan/scope names, the whole Ledger and
-selected explanatory human/Navigator accounts. **The current overlays are the live ones:** the plan, scope, Ledger,
-the one live ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, all
-guaranteed; an earlier-record, archived, outside or completed plan, scope or Ledger is guaranteed history labelled
+**Evidence and storage.** `oc_view_story.gather_program` starts with a live-only scry and archive-inclusive omission
+metadata, then reads Room program pointers and complete Room-backed tenure history. Registered report pointers,
+whole report notes including dated continuations, decisions, plan/scope records, the Ledger and selected explanatory
+human/Navigator accounts are distinct from invocation readings. Full-program Room-backed tenures report
+`Current Briefs: not known`; neither the authored root registry nor message prose supplies that reading set.
+Explicit current or historical Brief items in non-Room fixture inputs remain supported by the pure selector.
+**The current overlays are the live ones:** the plan, scope, Ledger and the one live ConductorState. For the active
+StageConfiguration, `select_sources` uses `stage_config_handle` when the caller supplies Room `policy_data`,
+otherwise the live ConductorState's record; a seed pointer alone is not the active configuration.
+These are guaranteed; an earlier-record, archived, outside or completed plan, scope or Ledger is guaranteed history labelled
 not current, every other ConductorState copy (verbatim or pruned) soft history, and Dan's Authorization (by its
 title) guaranteed history. It preserves completed/child-Dock/archive provenance, directly
 follows registry handles absent from live discovery, and uses actual ordered quick Result legs rather than
@@ -739,9 +744,10 @@ of unchanged content is not progress. The background owner and standalone collec
 fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK clients' SSE event limit and stale
 sockets after gatherer/writer waits. References absent from the program inventory use whole shallow cached notes
 first, retaining archive provenance and the supported whole-note fallback. **The packet renders the program's own
-material only** (Dan, 2026-11-16): reference expansion follows explicit ownership alone (the seed's records, the
-registry's Briefs and reports, the quick job, and the program's own state/record pointers), even
-outside discovery; a link a note merely names is never read. Both modes read the program's earlier-record Docks.
+material only** (Dan, 2026-11-16): reference expansion follows actual Room program pointers and tenure report
+pointers, authored job and state-record references, even outside discovery. Non-Room fixture registry Briefs are
+supported separately; they do not establish live invocation projection. A link a note merely names is never read.
+Both modes request eligible earlier-record Docks from the cut ledger; archive omissions and source gaps stay explicit.
 Every block's heading starts with its id, `### B0001 · ‹class› · ‹handle› · ‹title› …` (the changes file's are
 `C0001` …).
 
@@ -789,16 +795,20 @@ Claude and Neon require `process == 'gone'` before retry, while OpenCode require
 Each role has at most two recorded attempts, each with its own output folder and socket. A recorded attempt with
 no session after its launcher exited is marked `launcher_exited_before_writeback`; existing session rows are
 observed rather than duplicated. Two unusable attempts raise `stage_exhausted`; an earlier selection or retry
-refusal can end the stage sooner. A trim is one further turn of the recorded gatherer when its backend supports
-resume; its end and size check return to deterministic oldest-first drops on failure or an oversized hand-off.
+refusal can end the stage sooner. The optional trim path constructs an extension socket but calls the currently
+unexported `seat.backend_supports_resume` helper. Its later `seat.cmd_resume` call starts a generation with NO input:
+native resume does not deliver the trim assignment through Mail. Existing ceiling handling records trim failure
+and uses deterministic oldest-first drops if the prompt remains oversized; this is not proof of an assigned trim turn.
 
 **The standing account's gatherer** uses that same lifecycle and ladder as a question.
 `--research-agent AGENT` requests the actual registered gatherer. Stage selection uses the declared ladder,
 current exclusions and recorded eligibility through `choose_boom_seat`; model and level come from the selected
 seat facts, not a company-name heuristic or an environment override. Missing policy and refused choices stay
 explicit. No fixed provider allow-list or Haiku substitution is implied by this guide. Its socket (`🔬 Boom research · …`) goes under
-the caller's Manager Session receipt Dock. It receives the frame inline in its first message (the 📇 card whole,
-its Result and Owed a dated snapshot, then the SkyView and the current Briefs, as the writer gets them), then, for
+the caller's Manager Session receipt Dock. It receives the selected frame inline in its first message (the 📇 card
+whole, its Result and Owed a dated snapshot, then selected orientation such as the SkyView or quick assignment).
+Room-backed invocation Briefs remain not known; explicit fixture Brief items are not a discovered invocation reading set.
+Then, for
 the gatherer alone, the **references block** (`oc_view_sources.references`: Part A, every Anchor Point, Dock, slice
 group, `{"tags", "root"}` parcel and file path the StageConfiguration or a quick `policy:` block names; and the
 **curated DECISION list**, each DECISION with only the references it names that the packet neither carries nor

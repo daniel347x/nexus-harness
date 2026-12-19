@@ -1604,8 +1604,9 @@ def _finalize(result, current=None):
     for error in current.get("errors") or []:
         result["coverage"]["missing"].append({"class": "messages", "reason": str(error), "pending": True})
     heading = f"# Program evidence · {result.get('handle') or 'unknown'} · {result.get('title') or 'unknown title'}\n"
-    mapping = ("Source order: the card (its Purpose, then its Result/Owed as a dated snapshot)/SkyView/current Briefs; "
-               "oldest-first registry reports, decisions, the consolidators' "
+    mapping = ("Source order: the card (its Purpose, then its Result/Owed as a dated snapshot), then selected orientation; "
+               "Room-backed invocation Briefs are not known. "
+               "Oldest-first registry reports, decisions, the consolidators' "
                "FINALs (and an open scope's current PREFIX) and leg Results; "
                "current plan/state/whole Ledger; current Conductor/primary-worker material, in whole rounds. "
                "Source order is not authority: newer evidence and later Ledger dispositions can supersede stale snapshots.")
