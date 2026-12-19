@@ -78,8 +78,8 @@ def test_quick_doctrine_is_the_slot_marked_source_with_the_declared_native_fragm
     assert read(sp.QUICK_SOURCE).startswith("# Quick Worker Instructions")
     for fragment in sorted(FRAGMENTS.glob("quick_native_*.md")):
         assert read(fragment).strip() in text, fragment.name
-    assert "Your working directory is not your project." in text
-    assert "Never write files here." in text
+    assert "Your working directory does not select your project." in text
+    assert "keep project outputs out of a dedicated instruction folder" in text
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
                           "plugin-provided", "OpenCode's own", "`read` returns", "`read` tool", "no web tool"):
         assert opencode_only not in text, opencode_only
