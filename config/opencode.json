@@ -135,7 +135,7 @@
     "xai": {
       "settings": {
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "moonshotai": {
