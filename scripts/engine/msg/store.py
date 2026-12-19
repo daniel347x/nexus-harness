@@ -7,9 +7,11 @@ addresses for answers, and delegates once to `engine.state.messages.send_message
 
 `Mail.step` runs one bounded single-job loop pass reading only SQLite rows, `/proc` via I-9, and
 `/var/lib/oc-tripwire/halt.lock` outside SQLite (zero engine/host calls): settles dead claims, returns
-superseded and session-closed waiting rows (never sealed-program waiting rows), picks the oldest due waiting
-message per target session (evaluating X11 read-only and required F8 gate `X21` when halted), and launches
-transient user units (`oc-pass-<id>-<k>`, `oc-pass-recovery-<id>-<k>`, `oc-settle-<id>-<claims>`).
+superseded and session-closed waiting rows (never sealed-program waiting rows), emits snapshot-prechecked
+post-acceptance `program-blocked:` notices via `inspect_recipient` and `resolve_sender_notice_target`
+(keeping original program mail strictly `waiting`), picks the oldest due waiting message per target
+session (evaluating X11 read-only and required F8 gate `X21` when halted), and launches transient user
+units (`oc-pass-<id>-<k>`, `oc-pass-recovery-<id>-<k>`, `oc-settle-<id>-<claims>`).
 """
 from __future__ import annotations
 
@@ -49,6 +51,7 @@ from .worker import (
     _record_not_known_with_notice,
     _target_program_lifecycle,
     check_claim_predicates,
+    inspect_recipient,
     read_halt_lock,
 )
 
@@ -168,6 +171,107 @@ class _ReadOnlyTxView:
 
     def read(self, sql: str, args: Any = ()) -> list[Any]:
         return self._snap.read(sql, args)
+
+
+_BLOCKED_NOTICE_KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "carry"})
+
+
+def _evaluate_program_blocked_notice(
+    tx: Any,
+    row: Mapping[str, Any],
+    *,
+    now: float,
+    read_proc: Callable[..., str] = state_process.read_process,
+    boot_id_path: Path = state_process.BOOT_ID_PATH,
+) -> dict[str, str] | None:
+    """Evaluate whether one waiting program-addressed row triggers a `program-blocked:` notice (§3.2).
+
+    Pure read-only predicate shared by `Mail.step` Step 2's snapshot precheck and transactional
+    revalidation. Returns `{notice_key, target, body}` or `None`.
+    """
+    if row["state"] != "waiting":
+        return None
+    to_addr = row["to"]
+    if not isinstance(to_addr, str) or not to_addr.startswith("program:"):
+        return None
+    if row["kind"] not in _BLOCKED_NOTICE_KINDS:
+        return None
+    if row["sender"] == "job:oc-base-warm":
+        return None
+
+    mid = int(row["id"])
+    root_id = int(row["carry_of"]) if row["carry_of"] is not None else mid
+    if state_messages.is_superseded(tx, root_id):
+        return None
+
+    wake_due, _rang_on, _gone_detail = state_messages.evaluate_wake(
+        tx,
+        row,
+        now=now,
+        read_proc=read_proc,
+        boot_id_path=boot_id_path,
+    )
+    if not wake_due:
+        return None
+
+    disp = inspect_recipient(
+        tx,
+        to_addr,
+        delivery=row["delivery"],
+        read_proc=read_proc,
+        boot_id_path=boot_id_path,
+    )
+    if disp["program_lifecycle"] != "open" or disp["disposition"] not in ("holder_closed", "no_holder"):
+        return None
+
+    holder = disp["holder_row"]
+    holder_closed_at_or_after_accept = (
+        disp["disposition"] == "holder_closed"
+        and holder is not None
+        and holder["close_requested_at"] is not None
+        and row["created_at"] is not None
+        and float(holder["close_requested_at"]) >= float(row["created_at"])
+    )
+    if not holder_closed_at_or_after_accept:
+        sender = row["sender"]
+        sender_row = (
+            tx.execute(
+                "SELECT close_requested_at FROM sessions WHERE id = ?",
+                (sender,),
+            ).fetchone()
+            if isinstance(sender, str) and sender
+            else None
+        )
+        if sender_row is not None and sender_row["close_requested_at"] is None:
+            return None
+
+    target = state_messages.resolve_sender_notice_target(
+        tx,
+        row["sender"],
+        exclude_to=to_addr,
+        fallback_if_excluded="role:primary",
+    )
+    if target is None:
+        return None
+
+    holder_token = str(holder["id"]) if holder is not None else "no-holder"
+    notice_key = f"program-blocked:{mid}:{holder_token}:{target}"
+    prog_id = str(disp["program"] or to_addr[len("program:") :])
+    if disp["disposition"] == "holder_closed" and holder is not None:
+        reason_detail = f"holder_closed (holder {holder['id']} has close requested)"
+    else:
+        reason_detail = "no_holder (no current Conductor)"
+    body = (
+        f"Message M-{mid} ({row['kind']}) to {to_addr} is blocked ({reason_detail}): "
+        f"stored (waiting), NOT delivered; resume required "
+        f'(oc.sh launch "{prog_id}" --resume ...). '
+        f"Existing message M-{mid} remains waiting and will deliver automatically after successor startup."
+    )
+    return {
+        "notice_key": notice_key,
+        "target": target,
+        "body": body,
+    }
 
 
 # @beacon[
@@ -311,7 +415,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02 + AOSNVP R1) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed) emitting atomic keyed session-closed:<mid>:<target> engine notices on steer/ask/answer/carry returns (excluding warm/self) iff neither resolved target nor open current-holder session owns a non-superseded waiting covered: ring across the full carry_of chain, evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode (nonzero exit records error to stderr and errors without appending to launched/settlers_launched) with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02 + AOSNVP R1 + TDTYRZ R2B) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed) resolving sender targets via state_messages.resolve_sender_notice_target for atomic keyed session-closed:<mid>:<target> notices (excluding warm/self/active covered: rings across carry_of), emits snapshot-prechecked and tx-revalidated program-blocked:<mid>:<holder_token>:<target> notices via inspect_recipient and resolve_sender_notice_target on open holder_closed/no_holder programs when holder closed at/after accept or sender is closed/non-session (leaving original program mail strictly waiting), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
     # ]
     def step(
         self,
@@ -555,20 +659,39 @@ class Mail:
                         traceback.print_exc(file=sys.stderr)
                         errors.append(f"launch-settle:M-{mid}: {type(exc).__name__}: {exc}")
 
-        # Step 2: Final-fact returns on waiting rows (superseded or session_closed only; NEVER sealed).
+        # Step 2: Final-fact returns on waiting rows (superseded or session_closed only; NEVER sealed)
+        # and post-acceptance program-blocked notices (leaving program waiting rows strictly waiting).
         return_candidates: list[int] = []
+        blocked_candidates: list[int] = []
         with self.store.read_snapshot() as snap:
             view = _ReadOnlyTxView(snap)
-            for raw in snap.read("SELECT id, \"to\", carry_of FROM messages WHERE state = 'waiting' ORDER BY id ASC"):
-                mid = int(raw["id"])
-                root_id = int(raw["carry_of"]) if raw["carry_of"] is not None else mid
+            for raw in snap.read(
+                'SELECT id, "to", kind, sender, delivery, wake, carry_of, created_at, state '
+                "FROM messages WHERE state = 'waiting' ORDER BY id ASC"
+            ):
+                row = dict(raw)
+                mid = int(row["id"])
+                root_id = int(row["carry_of"]) if row["carry_of"] is not None else mid
                 if state_messages.is_superseded(view, root_id):
                     return_candidates.append(mid)
                     continue
-                if not _is_seat_address(raw["to"]):
-                    srows = snap.read("SELECT close_requested_at FROM sessions WHERE id = ?", (raw["to"],))
+                if not _is_seat_address(row["to"]):
+                    srows = snap.read("SELECT close_requested_at FROM sessions WHERE id = ?", (row["to"],))
                     if srows and srows[0]["close_requested_at"] is not None:
                         return_candidates.append(mid)
+                    continue
+                blocked = _evaluate_program_blocked_notice(
+                    view,
+                    row,
+                    now=ts,
+                    read_proc=read_proc,
+                    boot_id_path=boot_id_path,
+                )
+                if blocked is not None and not snap.read(
+                    "SELECT 1 FROM messages WHERE key = ?",
+                    (blocked["notice_key"],),
+                ):
+                    blocked_candidates.append(mid)
 
         for mid in return_candidates:
             def _return_one(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
@@ -601,52 +724,17 @@ class Mail:
                         )
                         if cur.rowcount == 1:
                             if (
-                                fresh["kind"] in ("steer", "ask", "answer", "carry")
+                                fresh["kind"] in _BLOCKED_NOTICE_KINDS
                                 and fresh["sender"] != "job:oc-base-warm"
                             ):
                                 sender = fresh["sender"]
-                                sender_row = (
-                                    cur_tx.execute(
-                                        "SELECT id, seat, holds_seat, program, close_requested_at "
-                                        "FROM sessions WHERE id = ?",
-                                        (sender,),
-                                    ).fetchone()
-                                    if isinstance(sender, str) and sender
-                                    else None
+                                target = state_messages.resolve_sender_notice_target(
+                                    cur_tx,
+                                    sender,
+                                    exclude_to=fresh["to"],
+                                    fallback_if_excluded=None,
                                 )
-                                if sender_row is not None:
-                                    seat = sender_row["seat"]
-                                    if isinstance(seat, str) and seat:
-                                        if seat.startswith("program:"):
-                                            prow = cur_tx.execute(
-                                                "SELECT lifecycle FROM programs WHERE id = ?",
-                                                (seat[len("program:") :],),
-                                            ).fetchone()
-                                            target = (
-                                                seat
-                                                if (prow is not None and prow["lifecycle"] == "open")
-                                                else "role:primary"
-                                            )
-                                        else:
-                                            target = seat
-                                    elif sender_row["close_requested_at"] is None:
-                                        target = str(sender_row["id"])
-                                    elif isinstance(sender_row["program"], str) and sender_row["program"]:
-                                        prow = cur_tx.execute(
-                                            "SELECT lifecycle FROM programs WHERE id = ?",
-                                            (sender_row["program"],),
-                                        ).fetchone()
-                                        target = (
-                                            f"program:{sender_row['program']}"
-                                            if (prow is not None and prow["lifecycle"] == "open")
-                                            else "role:primary"
-                                        )
-                                    else:
-                                        target = "role:primary"
-                                else:
-                                    target = "role:primary"
-
-                                if target != fresh["to"]:
+                                if target is not None:
                                     carry_ids = [
                                         int(r["id"])
                                         for r in cur_tx.execute(
@@ -657,6 +745,15 @@ class Mail:
                                     chain_ids = sorted({root_id, _mid, *carry_ids})
                                     ring_wakes = tuple(f"covered:{cid}" for cid in chain_ids)
                                     ring_addresses = [target]
+                                    sender_row = (
+                                        cur_tx.execute(
+                                            "SELECT id, seat, holds_seat, close_requested_at "
+                                            "FROM sessions WHERE id = ?",
+                                            (sender,),
+                                        ).fetchone()
+                                        if isinstance(sender, str) and sender
+                                        else None
+                                    )
                                     if (
                                         sender_row is not None
                                         and sender_row["close_requested_at"] is None
@@ -702,6 +799,38 @@ class Mail:
             res = _run_tx(f"return-waiting:M-{mid}", _return_one)
             if res is not None:
                 returned.append(res)
+
+        for mid in blocked_candidates:
+            def _notify_program_blocked(cur_tx: Tx, *, _mid: int = mid) -> dict[str, Any] | None:
+                fresh = cur_tx.execute(
+                    'SELECT id, "to", kind, sender, delivery, wake, carry_of, created_at, state '
+                    "FROM messages WHERE id = ?",
+                    (_mid,),
+                ).fetchone()
+                if fresh is None:
+                    return None
+                blocked = _evaluate_program_blocked_notice(
+                    cur_tx,
+                    dict(fresh),
+                    now=ts,
+                    read_proc=read_proc,
+                    boot_id_path=boot_id_path,
+                )
+                if blocked is None:
+                    return None
+                notice_row, created = state_messages.notice(
+                    cur_tx,
+                    key=blocked["notice_key"],
+                    sender="engine",
+                    to=blocked["target"],
+                    body=blocked["body"],
+                    now=ts,
+                )
+                if not created:
+                    return None
+                return {"id": int(notice_row["id"]), "key": blocked["notice_key"], "to": blocked["target"]}
+
+            _run_tx(f"program-blocked:M-{mid}", _notify_program_blocked)
 
         # Step 3 & 4: Pick oldest due waiting per target session (zero engine calls) and launch transient units.
         if lock_state == "unreadable":
