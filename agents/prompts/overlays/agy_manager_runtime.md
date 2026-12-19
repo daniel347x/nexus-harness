@@ -32,7 +32,7 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   native subagent or swarm. A job resting on this conversation uses
   `oc.sh seat quick --fork-self [--override-context] [--variant V] --row CODE --title 'short title'`.
   That call discovers your bound identity (`I-3`), keeps your native model and level, prints its
-  session id and first-input `M-‹n›`, and auto-arms its canonical `wake='covered:M-‹n›'` Room ring.
+  session id and first-input `M-‹n›`, and auto-arms its canonical `wake='covered:‹n›'` Room ring.
   The fork commits its report with `oc.sh seat report` and ends its turn with
   `oc.sh card --done --covers M-‹id›` (omitting `--close` so warm follow-ups stay open); close the
   finished fork explicitly with `oc.sh seat close ‹id›` once no follow-up is needed. It is not an
@@ -40,7 +40,7 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   automatic reaction to a quota reading.
 - **Rings and long commands.** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) is
   the sole wake for workers, forks and timers. Session-launched `oc.sh seat quick`/`dispatch`/`fork`
-  and `oc.sh step` already auto-arm the canonical `wake='covered:M-‹n›'` Room ring (do not add a
+  and `oc.sh step` already auto-arm the canonical `wake='covered:‹n›'` Room ring (do not add a
   duplicate `oc.sh ring --on` or custom `--key`; use bare `oc.sh ring --on M-‹n›` only for
   external/ask wakes or idempotent checks, and `oc.sh ring --at ‹TIME›` for timers): answer Dan,
   record your covering stop `oc.sh card --‹kind› --covers M-‹your input›`, and **end your turn (call

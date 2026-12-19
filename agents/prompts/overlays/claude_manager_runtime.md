@@ -57,7 +57,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   --socket "[ap:JOB]" --row CODE --no-wait` prints a `cc-…` id and first-input `M-‹n›`;
   `quick-fable51-‹level›` for Fable 5.1, `quick-fable52-‹level›` for Fable 5.2) or an OpenCode seat
   (`quick-sol61-…`, a `ses_…` id). Launching a quick seat auto-arms its canonical
-  `wake='covered:M-‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
+  `wake='covered:‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
   use bare `oc.sh ring --on M-‹n›` only for external/ask wakes or idempotent checks), so end your
   turn with your covering stop and read its socket's `## Result` when the ring wakes you; a
   finished session is not task acceptance.
@@ -124,7 +124,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   part: what you write after the call is yours, never the fork's job.
   **What comes back.** The call prints the fork's session id, its first-input message id `M-‹n›`,
   and its result Anchor Point (`🍴 Result · ‹title›`), and auto-arms its canonical
-  `wake='covered:M-‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
+  `wake='covered:‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
   use bare `oc.sh ring --on M-‹n›` only for external/ask wakes or idempotent checks). End your turn
   with your covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). The fork commits its
   report with `oc.sh seat report` and ends its turn with `oc.sh card --done --covers M-‹id›`
