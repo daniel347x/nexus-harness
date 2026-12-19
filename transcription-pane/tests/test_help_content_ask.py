@@ -131,6 +131,30 @@ def test_author_fork_help_retains_the_session_for_same_job_corrections():
     assert any("actual Room session" in text for text in strings)
 
 
+def test_shape_author_command_retains_the_expected_readiness_correction_session():
+    strings = _load_help_strings(entry_id="ps-f-author")
+    command = next(text for text in strings if text.startswith("oc.sh seat fork --base"))
+    assert "--keep-open" in command
+
+
+def test_same_worker_help_keeps_current_reads_and_cache_evidence_explicit():
+    text = " ".join(_load_help_strings(entry_id="cd-next"))
+    for obsolete in ("No warm-up, and nothing read twice", "and nothing is read twice"):
+        assert obsolete not in text
+    for current in ("current assigned inputs", "actual native usage",
+                    "not a cache-hit guarantee", "already-read background"):
+        assert current in text
+
+
+def test_fresh_worker_help_names_current_quick_input_and_separate_socket_prompt():
+    text = " ".join(_load_help_strings(entry_id="cd-n-fresh"))
+    for obsolete in ("One fixed message", "`quick_prompt`"):
+        assert obsolete not in text
+    for current in ("cmd_quick", "explicit --map", "current socket",
+                    "not automatically projected", "actual loaded instructions"):
+        assert current in text
+
+
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
     value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))

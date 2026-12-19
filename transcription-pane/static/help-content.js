@@ -3986,7 +3986,7 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'ps-f-author', cat: 'ib-in', name: 'Prompt author', cmd: 'oc.sh seat fork --base ‹pre-pass id› --socket "[ap:AUTHOR]"', tag: 'a fork of the pre-pass',
+            id: 'ps-f-author', cat: 'ib-in', name: 'Prompt author', cmd: 'oc.sh seat fork --base ‹pre-pass id› --socket "[ap:AUTHOR]" --keep-open', tag: 'a fork of the pre-pass',
             in: 'Reads what the worker would have read and writes the worker\'s whole prompt: its purpose, its gotchas, a checked starting map, the contract by handle. A new fork for each job.',
             lives: 'Its pre-pass\'s model: Claude Opus 5.5 · max, then xhigh.',
             back: 'The seat ladders [ap:UM3CSW], `prompt_authors`; the role: PROMPT AUTHOR [ap:IULRU4].',
@@ -5347,7 +5347,7 @@ window.opcHelpContent = {
         ],
         cards: [
           {cat: 'cd-quick', title: 'The same worker, resumed', lines: [
-            'When the work is on its ground and a check shows it has room. The Conductor writes the new piece\'s prompt itself and sends it into the same conversation. No warm-up, and nothing read twice.',
+            'When the work is on its ground and actual session/context facts support another assignment. The Conductor sends the new piece\'s complete instruction into that eligible retained conversation. Its existing history is already-read background; current assigned inputs still need reading, and actual native usage establishes cache and cost evidence. Reuse is not a cache-hit guarantee.',
           ]},
           {cat: 'cd-quick', title: 'A fresh worker', lines: [
             'When the old one is at its target or gone, or the work is not on its ground. A prompt author writes its prompt, or the Conductor does for a narrow piece. It starts knowing only that prompt.',
@@ -5379,7 +5379,7 @@ window.opcHelpContent = {
             back: '**The Conductor** judges and writes the explicit instruction file; steering sends that input.',
             brief: [
               {title: 'Why this comes first', lines: [
-                'The worker already holds the ground: the code it read, what it changed, and why. A short prompt is enough, and nothing is read twice.',
+                'The worker already holds the earlier code, changes and reasons as background. Give it the complete new assignment and current assigned inputs; inherited context is not evidence that mutable sources remain current or that another native call is warm.',
               ]},
               {title: 'The prompt it writes', lines: [
                 'Complete by reference, so that a fresh worker could take it over if this one cannot: your request verbatim, with its handle; *your previous leg\'s prompt still binds where unchanged*; every ruling or answer since, by handle; and where the Result goes.',
@@ -5410,13 +5410,13 @@ window.opcHelpContent = {
                 'Actual context or a reported capacity limit means the old worker should land; its conversation is closed; or the next piece is not on its ground. Missing telemetry alone proves neither exhaustion nor room.',
               ]},
               {title: 'What the new worker receives', lines: [
-                'One fixed message: *"You are a QUICK WORKER … Your socket is ‹leg›: its note is your prompt. Read it in full and follow it"*, and the program\'s Project Maps to render before it acts. Nothing of the old worker\'s conversation, and nothing of the author\'s.',
+                'The current cmd_quick input names the role and socket, adds the program when supplied, and names any explicit --map handles. The current socket supplies the complete prompt and assigned reads. Authored program maps are not automatically projected from root prose. Declared doctrine, actual loaded instructions and completed reading remain separate facts; the fresh route does not copy the old worker\'s or author\'s conversation.',
               ]},
             ],
             fields: [
               ['The author', 'Reads the latest leg and the rulings since, and may ask the boom about older history. {{cd-prompts/cd-p-quick|The boom-fed author}}'],
               ['Still one at a time', 'A new session is not a new program, and not a second job. It never runs beside the old worker.'],
-              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]: *The next worker*, steps 2 and 3, and step 3 of *For the Conductor* (start a worker). Code: `quick_prompt` in `scripts/oc_seat.py`.'],
+              ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84]: *The next worker*, steps 2 and 3, and step 3 of *For the Conductor* (start a worker). Code: `cmd_quick` and `dispatch_two_tx` in `scripts/oc_seat.py`.'],
             ],
             fine: [
               '- If the reading pass cannot start (the Claude quota, or the limit on Claude seats), the Conductor writes that piece\'s prompt itself this once, as fully as an author would, and says so in its record.',
