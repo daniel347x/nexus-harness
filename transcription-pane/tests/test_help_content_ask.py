@@ -135,6 +135,30 @@ def test_app_boom_picker_messages_do_not_promise_cached_agents_or_a_successful_d
         assert current in source
 
 
+def test_app_boom_read_help_names_direct_room_program_reads():
+    strings = _load_help_strings(entry_id="boom-pane")
+    value = strings[strings.index("How it runs") + 1]
+    assert 'oc.sh view --json -v "[ap:PROG]"' not in value
+    for current in ("list", "oc.sh view --json", "Room", "stored standing account", "verified"):
+        assert current in value
+
+
+def test_app_boom_fetch_help_does_not_promise_a_ten_minute_server_cache():
+    strings = _load_help_strings(entry_id="boom-pane")
+    assert "The server keeps a program’s payload for 10 minutes" not in "\n".join(strings)
+    value = next(text for text in strings if text.startswith("- The browser keeps"))
+    for current in ("last-good payloads", "Fetch the latest", "Room", "each read", "not a ten-minute"):
+        assert current in value
+
+
+def test_app_boom_open_help_distinguishes_reads_from_deliberate_enqueue():
+    strings = _load_help_strings(entry_id="boom-pane")
+    value = next(text for text in strings if text.startswith("- Opening a program"))
+    assert "can start a background build" not in value
+    for current in ("stored standing account", "does not enqueue", "deliberate", "remains required"):
+        assert current in value
+
+
 def test_asked_help_uses_current_count_and_normalized_preview():
     strings = _load_help_strings(entry_id="asked")
     operands = strings[strings.index("The prompt goes in") + 1]

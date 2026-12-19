@@ -1247,7 +1247,7 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['How it runs', 'Nothing to run yourself. The App\'s server runs `oc.sh view --json` for the list and `oc.sh view --json -v "[ap:PROG]"` for a program.'],
+              ['How it runs', 'Nothing to run yourself. The server runs `oc.sh view --json` for the list; selected-program, question-list and verified-answer reads use Room and the permanent question reader directly. A program open reads its stored standing account rather than starting the verbose CLI account path.'],
               ['The cast list', '`POST /api/boom`, mode `cast`, returns registered quick-agent metadata and static `STAGE_LADDERS` default names, with `runnable` and `reason` display fields. The picker renders every returned entry rather than filtering on `runnable`; a static Default can be disabled separately. `companyFacing` and `nonChinese` are `null` in this response. This is not a program-filtered permitted cast or a resolved live default. Full exclusion-policy filtering remains required, as does working App run integration; the display alone certifies neither.'],
               ['The long answer lives', 'On screen and in the boom’s existing account and question history. A new question’s answer is kept by the CLI for good.'],
               ['What comes back', 'A program\'s Card, its standing account from the boom\'s cache, its Conductors\' latest words and its busy sessions.'],
@@ -1255,8 +1255,8 @@ window.opcHelpContent = {
               ['Where it is written', 'Code: `transcription-pane/boom_bridge.py`, `static/boom.js`, `static/boom-question.js`.'],
             ],
             fine: [
-              '- The server keeps a program’s payload for 10 minutes; Fetch the latest skips that reuse. Run a new standing account deliberately rebuilds it.',
-              '- Opening a program can start a background build of its standing account, exactly as a verbose boom would.',
+              '- The browser keeps last-good payloads in separate slots. Fetch the latest requests current data again; the server opens Room for each read of a selected program, not a ten-minute payload cache. A read does not itself request a rebuild.',
+              '- Opening a program reads its stored standing account and does not enqueue a build. Question and rebuild buttons make deliberate requests to the enqueue seam. Working App enqueue, operation-state and result integration remains required; a read or a displayed choice is not a successful-build receipt.',
             ],
           },
         ],
