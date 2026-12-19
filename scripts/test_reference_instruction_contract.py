@@ -221,6 +221,30 @@ def test_optimizer_once_over_reference_names_its_captured_socket_not_a_parent():
     assert "parent operand" in text
 
 
+def test_optimizer_digest_reference_uses_recorded_classification_not_socket_titles():
+    text = " ".join(_section("The wall-clock optimizer: `oc.sh optimizer`").split())
+    digest = text.split('- `digest "[ap:ROOT]"', 1)[1].split("- `once-over", 1)[0]
+    assert "current Workflowy cache title" not in digest
+    for current in (
+        "recorded parent", "before assignment_purpose", "IMPL.",
+        "not known", "no socket-title or Workflowy-cache classification",
+        "not a productive-time or utilization certificate",
+    ):
+        assert current in digest
+
+
+def test_optimizer_digest_reference_does_not_promise_native_hook_clocks():
+    text = " ".join(_section("The wall-clock optimizer: `oc.sh optimizer`").split())
+    digest = text.split('- `digest "[ap:ROOT]"', 1)[1].split("- `once-over", 1)[0]
+    assert "timed from the host's own hook records" not in digest
+    for current in (
+        "Room program members", "transitive recorded children",
+        "Claude phases are unavailable", "problems and unsupported",
+        "question-wait and audit-gating measurements remain required",
+    ):
+        assert current in digest
+
+
 def test_manager_fork_reference_names_conditional_boundary_and_title():
     text = _section("Manager forks")
     assert "OpenCode self-forks require" in text

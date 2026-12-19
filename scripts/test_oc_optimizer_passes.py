@@ -258,6 +258,21 @@ def test_status_reads_rows_and_room_only(store: Store, capsys):
     assert all_progs == {P, OTHER, SEALED}
 
 
+def test_blocking_clock_start_hint_requires_authored_release_reason(store: Store, start_seams, capsys):
+    """The blocking notice teaches the existing release reason operand without releasing a pass."""
+    assert O.cmd_start(
+        P, mode="clock", store=store,
+        env={"OPENCODE_SESSION_ID": "ses_lead1111111111"}, now=NOW,
+    ) == 2
+    out = capsys.readouterr().out
+    assert (
+        f"oc.sh optimizer release {P} --session ses_clock111111111 --why-file F"
+    ) in out
+    assert "F must contain your actual release reason" in out
+    assert "content" not in start_seams
+    assert Room.over(store).optimizer_passes(P)["items"] == []
+
+
 def test_start_slot_refusal_and_released_pass_does_not_block(store: Store, start_seams, capsys):
     """Open ANALYST.wallclock pass blocks clock start (exit 2); releasing it unblocks; Towers/vetoes never block."""
     lead_env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}

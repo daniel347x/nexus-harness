@@ -1885,13 +1885,19 @@ same quiet output (enriched with host session names without letting host records
   (`ANALYST.wallclock`) call `done` then `oc.sh card --done --covers M-‹n› --close`; Towers, vetoes, and programless
   once-overs never call `done` (refused `no_authority`). Declarations (`next_at`, `skip`) are display-only and drive no
   doorbell or schedule; `release` frees the per-program clock-pass slot without cancelling the session.
-- `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
-  test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
-  session of the program (Program Core's members, with their helpers) on OpenCode, Claude and Neon (Antigravity: timed
-  from the host's own hook records). A primary
-  worker has no parent seat, is not on a SUPPORT socket, and has an IMPL row, or a RESEARCH, PROSE or unknown row on a
-  leg or unit RESULT socket (classified from the current Workflowy cache title and tags when resolved, falling back to
-  telemetry's socket title); each session row says why.
+- `digest "[ap:ROOT]" [--since/--until ISO]`: builds the digest a pass reads first, writing `digest.md` and `digest.json` in
+  `…/optimizer/‹program›/‹stamp›/`, or the supplied `--out DIR`. It selects Room program members
+  and transitive recorded children, then summarizes the available engine-decoder observations.
+  Claude phases are unavailable; inspect the reported problems and unsupported sessions rather
+  than treating an omitted session as idle. The current classifier checks a recorded parent
+  before assignment_purpose, row and role: any parent means support, even for an `IMPL.` row.
+  Without a parent, a supplied typed purpose takes precedence over row, then role; unrecognized
+  or absent classification facts remain not known. There is no socket-title or Workflowy-cache classification.
+  The reported primary busy span is a union of classified primary step intervals; gaps of at
+  least ten minutes and transitions use that classification. Per-session active and test-side
+  totals can overlap: this is not a productive-time or utilization certificate. Reconcile the
+  underlying records when the labels misdescribe actual workers. Complete question-wait and
+  audit-gating measurements remain required; this digest supplies no dedicated fields for them.
 - `once-over [--dry-run]`: the scheduled cross-program once-over tick (`ExecStart` of `oc-optimizer.service`, attested
   `job:oc-optimizer`): checks `Room.open_sessions()` for `started_by_job == 'job:oc-optimizer'` — exits 0 if open `< 1h`,
   or if `>= 1h` closes the session via listed-job `sessions.request_close` + engine stop with exact recorded generation and

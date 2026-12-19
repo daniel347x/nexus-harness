@@ -209,6 +209,23 @@ def test_digest_cli_writes_its_folder(tmp_path: Path, monkeypatch):
     assert (tmp_path / "digest.json").exists()
 
 
+@pytest.mark.parametrize("verb", ("start", "resume"))
+def test_optimizer_parent_help_explains_missing_notes_requirement(verb, capsys):
+    """Help exits before command execution and names the conditional capture-parent requirement."""
+    with pytest.raises(SystemExit) as exc:
+        O.main([verb, "--help"])
+    assert exc.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "required when Room.program notes_ap is not recorded" in text
+    assert "otherwise uses that pointer" in text
+
+
+def test_optimizer_module_synopses_explain_the_conditional_parent():
+    text = " ".join(O.__doc__.split())
+    assert "--socket is required for start and resume when Room.program has no recorded notes_ap" in text
+    assert "otherwise the recorded pointer supplies the capture parent" in text
+
+
 # ------------------------------------------------------------------------------ seat choice & start_seat
 
 

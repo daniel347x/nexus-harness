@@ -11,6 +11,9 @@
     bash …/oc.sh optimizer digest "[ap:ROOT]" [--since 2026-12-03T16:45Z] [--until 2026-12-04T13:40Z] [--json] [--out DIR]
     bash …/oc.sh optimizer install [--dry-run]
 
+--socket is required for start and resume when Room.program has no recorded notes_ap;
+otherwise the recorded pointer supplies the capture parent. It is not the new pass socket.
+
 Every declaration (`done`, `skip`, `skip_clear`, `release`) writes one row through
 `engine.optimizer.store.record_pass_event`. Every read uses `Room` (`program`, `programs`,
 `session`, `open_sessions`, `optimizer_passes`, `optimizer_program_summary`, `seat`,
@@ -1195,7 +1198,7 @@ def format_completion_wake(
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock pass, Tower, or veto seat via U2-P5 oc_seat.sh quick --row ANALYST.{wallclock|tower|veto} (Option 4A: --keep-open on tower|veto only; ANALYST.wallclock stays close_on_done=1): runs snapshot preflight via core sessions.check_program_authority_snapshot(allow_desk_run=True, allow_role_desk=False), reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, selects seat through oc_seat_posture.choose_seat(..., prefer_quick=True), forwards the exact resolved qualified --ladder (SeatChoice.ladder) without --agent on default ladder starts, checks the clock-pass slot via Room.open_sessions minus released_open_sessions (omitting ring hint on blocking-pass refusal and dry-run), records skip_clear over an active skip through unified record_pass_event, resolves socket parent from --socket or Room.program(P).notes_ap, reads typed Contract C (message_id, ring_id, ring_to) from start_seat with zero stdout scraping, and prints exact armed completion wake output.,
+#   comment=Start a clock pass, Tower or veto seat after snapshot authority, declared Neon policy and clock-slot checks; choose through choose_seat with quick preference and qualified ladder forwarding, resolve the explicit or recorded capture parent, and launch through typed start_seat receipts without stdout scraping. A blocking clock notice includes the required release reason file; it releases nothing. Tower/veto keep open, clock does not; existing skip_clear and completion-wake acts remain distinct.,
 # ]
 def cmd_start(
     program: str,
@@ -1213,6 +1216,7 @@ def cmd_start(
     now: float | None = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> int:
+    """Start one pass; a blocking clock notice names the release reason operand without releasing it."""
     from engine.optimizer.store import record_pass_event
     from engine.state import StateRefused
 
@@ -1277,7 +1281,8 @@ def cmd_start(
                     f"⛔ a wall-clock optimizer pass already runs in {program}: {', '.join(blocking)}. "
                     f"Nothing started; no input was created by this attempt. "
                     f"Inspect with oc.sh optimizer status {program} or release a stale session with "
-                    f"oc.sh optimizer release {program} --session {blocking[0]}."
+                    f"oc.sh optimizer release {program} --session {blocking[0]} --why-file F. "
+                    "F must contain your actual release reason."
                 )
                 return 2
 
@@ -2547,13 +2552,14 @@ def install(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse optimizer commands with explicit conditional capture-parent help."""
     ap = argparse.ArgumentParser(prog="oc.sh optimizer", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="verb", required=True)
 
     s = sub.add_parser("start", help="start a clock pass, Tower clearance seat, or side-channel veto seat")
     s.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
     s.add_argument("--mode", choices=MODES, default="clock", help="clock (default), tower, or veto")
-    s.add_argument("--socket", dest="socket_parent", help='explicit parent handle "[ap:PARENT]" (default: Room.program notes_ap)')
+    s.add_argument("--socket", dest="socket_parent", help='parent handle "[ap:PARENT]" (required when Room.program notes_ap is not recorded; otherwise uses that pointer)')
     s.add_argument("--hot-list", dest="hot_list", help='explicit hot-list handle "[ap:H]" for clock mode')
     s.add_argument("--note-file", help="note text file passed into the prompt; - reads stdin")
     s.add_argument("--agent", help="explicit frontier seat (a quick-* agent)")
@@ -2563,7 +2569,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("program", help='program root handle, e.g. "[ap:BJZ5G4]"')
     rs.add_argument("--session", required=True, help="the Tower's or veto seat's session id (ses_…, cc-… or agy-…)")
     rs.add_argument("--mode", choices=("tower", "veto"), required=True, help="tower or veto")
-    rs.add_argument("--socket", dest="socket_parent", help='explicit parent handle "[ap:PARENT]" (default: Room.program notes_ap)')
+    rs.add_argument("--socket", dest="socket_parent", help='parent handle "[ap:PARENT]" (required when Room.program notes_ap is not recorded; otherwise uses that pointer)')
     rs.add_argument("--note-file", help="note text file (required for veto); - reads stdin")
     rs.add_argument("--dry-run", action="store_true", help="print the socket and prompt; write and send nothing")
 
