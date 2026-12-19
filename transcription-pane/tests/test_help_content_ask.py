@@ -53,6 +53,29 @@ console.log(JSON.stringify(out));
     return json.loads(proc.stdout)
 
 
+def test_allocator_order_help_separates_rank_facts_from_policy_steps():
+    text = "\n".join(_load_help_strings(entry_id="al-order"))
+    assert "allocator's judgment" in text
+    assert "does not calculate the 0.2-point saving" in text
+    assert "not a current queue-write command" in text
+
+
+def test_allocator_note_help_names_the_json_fact_not_an_automated_note_policy():
+    text = "\n".join(_load_help_strings(entry_id="al-note"))
+    assert "JSON" in text
+    assert "text renderer does not print the note" in text
+    assert "not an executable seat policy" in text
+    assert "18 November" in text
+    assert 'Dan: \'I\'m waiting for it to be done.\'' in text
+
+
+def test_allocator_ladder_example_is_not_a_live_write_or_current_cast():
+    text = "\n".join(_load_help_strings(entry_id="al-ladders"))
+    assert "Historical ladder notation" in text
+    assert "not a current cast or write command" in text
+    assert "Room.allocator_ladders" in text
+
+
 def _extract_ask_invocations(strings: list[str]) -> list[str]:
     found: list[str] = []
     # Match either backticked `oc.sh ask ...` spans or standalone command strings starting with (bash .../scripts/)?oc.sh ask

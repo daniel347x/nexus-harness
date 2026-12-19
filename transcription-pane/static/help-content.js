@@ -1861,17 +1861,17 @@ window.opcHelpContent = {
           {
             id: 'al-order', cat: 'al-once', name: 'Your order', toc: 'Order',
             in: 'Which program matters most. The list\'s order is the only priority.',
-            lives: 'First = most important. When a subscription runs hot, the lowest program steps down first; when room would go unused, the highest steps up first.',
-            back: '**You**, through the Manager; the allocator applies it.',
+            lives: 'First = most important. Room supplies the committed rank; hot/cold stepping is the allocator\'s judgment under the policy, not an automatic effect of moving a displayed entry.',
+            back: '**You**, through the Manager, choose the order; the typed queue act records it.',
             brief: [
               {title: 'What it changes', lines: [
-                'When a subscription runs hot, the allocator steps down the lowest-ranked program whose step would save at least 0.2 points an hour on it: stepping a program that draws nothing achieves nothing. When a subscription is cold with room that will expire before its reset, it steps programs up in your order.',
+                'The allocator\'s judgment rule is to step down the lowest-ranked program whose step would save at least 0.2 points an hour on a hot subscription, and step up in your order when cold room would otherwise expire. Current posture reports rank and recorded spend; it does not calculate the 0.2-point saving or execute these steps. Automatic saving and step selection remain unresolved requirements.',
               ]},
               {title: 'How you say it', lines: [
-                '"Put Conversation view first." The Manager moves the entry; the next wake works from the new order.',
+                '"Put Conversation view first." The Manager commits the actual queue order through `oc.sh allocator_queue`; moving the Workflowy mirror does not write that order. The allocator reads the committed rank.',
               ]},
             ],
-            runLabel: 'An example of the displayed order',
+            runLabel: 'Historical display notation · not a current queue-write command',
             run: [
               'allocator_queue:              # schema allocator-queue/2; first = most important',
               '  - program: "[ap:ZN65YR]"',
@@ -1966,8 +1966,8 @@ window.opcHelpContent = {
             id: 'al-note', cat: 'al-once', name: 'Note',
             in: 'One line of nuance, in your words.',
             lives: 'What a field would get wrong: *"Speed. Everything else is blocked on this"* allows faster seats when ChatGPT is cold; *"it\'s got to be done perfectly"* keeps its auditor seats from stepping down.',
-            back: '**You**; the allocator reads it as you meant it.',
-            runLabel: 'How it is written',
+            back: '**You** supply the words; the Manager records the typed note and the allocator reads the actual stored words.',
+            runLabel: 'Historical note example · not an executable seat policy',
             run: [
               '  - program: "[ap:E74ZGR]"',
               '    words: allocator Help',
@@ -1980,7 +1980,7 @@ window.opcHelpContent = {
               ['Stands', 'Until you change it.'],
             ],
             fine: [
-              '- No code reads a note: the script prints it for the allocator.',
+              '- `oc_posture.build_posture` includes the stored note in JSON; its current text renderer does not print the note or turn it into a seat rule. The allocator can read `Room.allocator_queue` or the JSON fact. Default text visibility and automatic note interpretation are not established by this historical example.',
             ],
           },
           {
@@ -2030,7 +2030,7 @@ window.opcHelpContent = {
                 'No model made in China in a restricted/company-facing program (example: `rule:no_chinese`); deciding roles on Claude unless the ladder lists another model; maker and adjudicator from different families; Grok never above GLM for implementers; OpenRouter only for the named cash seats.',
               ]},
             ],
-            runLabel: 'How it is written',
+            runLabel: 'Historical ladder notation · not a current cast or write command',
             run: [
               'seat_ladders:              # schema seat-ladders/1',
               '  conductor:',
