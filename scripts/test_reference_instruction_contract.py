@@ -154,6 +154,15 @@ def test_reading_reference_describes_room_warmth_and_queued_notices_not_idle_cal
         assert obsolete not in warmth
 
 
+def test_seat_reference_keeps_two_transaction_starts_distinct_from_keyed_replies():
+    text = " ".join(_section("Seat bases, follow-ups and live model preflight").split())
+    first_input = text.split("- **First-input idempotency", 1)[1]
+    assert "commits session identity and M1 atomically" not in first_input
+    for current in ("separate transactions", "Room.message_by_key", "actual Room session",
+                    "unknown result", "not a native delivery guarantee"):
+        assert current in first_input
+
+
 def test_seat_follow_up_reference_uses_real_room_and_input_contract():
     text = _section("Seat bases, follow-ups and live model preflight")
     for obsolete in ("--check-only", 'resume SID --socket', "fork a fresh seat past"):

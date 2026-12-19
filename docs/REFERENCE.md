@@ -383,9 +383,12 @@ changes need no service restart; installed plugin/config changes still use the e
   `--follow-up` declares admission mode; it does not send a prompt or return a first-input M number.
   Model and effort choices go through the actual resume owner; no default is inferred from an old example.
   A live in-generation `apply_effort` does not rewrite `sessions.effort` (core amendment D-3).
-- **First-input idempotency & live model preflight (OpenCode):** `quick` commits session identity and M1 atomically
-  through `oc_seat.dispatch_two_tx` (`record_first_input` semantics via keyed M1 in `engine.sqlite3`), so an interrupted
-  start deduplicates on its key instead of repeating. On OpenCode, `/api/model` catalog reads remain fail-closed without
+- **First-input idempotency & live model preflight (OpenCode):** ordinary `quick` dispatch creates the session
+  and commits its first Mail input in separate transactions through `oc_seat.dispatch_two_tx`.
+  Its pre-start `Room.message_by_key` read returns an already committed M1 for the same key without another start.
+  That is not an atomic native-start-and-input act: an unknown result still needs the actual Room session and Mail
+  facts reconciled before a retry. A committed input or keyed reply is not a native delivery guarantee or a completed
+  worker Result. On OpenCode, `/api/model` catalog reads remain fail-closed without
   falling back to a default model.
 
 ## Unattended execution readiness
