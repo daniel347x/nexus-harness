@@ -91,10 +91,11 @@ class FakeHostClient:
         assert "labels" not in params
         assert params["resume"] is False
         assert params["role"] == "Manager"
+        assert params["seat"] == "role:primary"
         assert "prompt_source" in params
         sid = "cc-" + params["native_uuid"]
         with self.store.write("state") as tx:
-            _seed_session(tx, sid, role="manager", engine="claude")
+            _seed_session(tx, sid, role="manager", engine="claude", seat=params["seat"])
         return {
             "execution_id": sid,
             "native_uuid": params["native_uuid"],
@@ -137,6 +138,8 @@ def test_fresh_launch_binds_primary_by_case_4_only_with_number(
         assert res1["seat_number"] == 420
         assert res1["previous_holder"] is None
         assert isinstance(res1["seat_input"], int) and res1["seat_input"] > 0
+        # Cold-bootstrap Manager launches with seat='role:primary', so no automatic birth deadline exists.
+        assert Room.over(store).deadline(expected_sid1)["data"]["deadline_id"] is None
 
         seat_after_first = Room.over(store).seat("role:primary")
         assert seat_after_first["ok"] is True

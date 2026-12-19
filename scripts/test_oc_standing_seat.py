@@ -322,7 +322,6 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
             "seed desk deadline",
             ctx=_f5_ctx(),
             sender="claude-host",
-            to="role:primary",
             now=_NOW,
         )
     _seed_session_row(
@@ -358,7 +357,7 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
     assert by_role["inbox"]["detail"] == "opencode_holder_unclosed"
     assert room.seat("role:inbox")["data"]["holder"] == "oc-inbox-1"
 
-    # Claude process_gone replaced; N-7 leaves cc-desk-gone UNCLOSED with its live deadline intact.
+    # Claude process_gone replaced; N-7 leaves cc-desk-gone UNCLOSED while X2 retires its waiting deadline ('retired').
     assert by_role["desk"]["status"] == "recovered"
     assert by_role["desk"]["reason"] == "process_gone"
     assert by_role["desk"]["session"] == "oc-new-desk"
@@ -367,7 +366,8 @@ def test_recover_eligible_unheld_closed_gone_holds_alive_not_known(
     assert old_desk["close_requested_at"] is None
     assert old_desk["holds_seat"] == 0
     old_desk_dl = room.deadline("cc-desk-gone")["data"]
-    assert old_desk_dl["message"]["state"] == "waiting"
+    assert old_desk_dl["message"]["state"] == "returned"
+    assert old_desk_dl["message"]["returned_why"] == "retired"
     notice_desk = room.message_by_key("standing-recover:role:desk:21")["data"]
     assert "process_gone" in notice_desk["body"]
     assert "oc.sh seat close cc-desk-gone" in notice_desk["body"]
@@ -842,7 +842,7 @@ def test_stop_guarded_close_records_stand_down(monkeypatch: pytest.MonkeyPatch) 
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        Deadlines.issue(tx, "cc-desk-1", _NOW + 1800.0, "desk start", ctx=_f5_ctx(), sender="claude-host", to="role:primary", now=_NOW)
+        Deadlines.issue(tx, "cc-desk-1", _NOW + 1800.0, "desk start", ctx=_f5_ctx(), sender="claude-host", now=_NOW)
 
     # Refuses primary role.
     with pytest.raises(oc_standing.StandingError) as exc_prim:
@@ -1042,7 +1042,7 @@ def test_seating_renews_largest_n_deadline_with_supersedes() -> None:
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        dl1 = Deadlines.issue(tx, "oc-adopt-1", _NOW - 60.0, "prior start", ctx=_f5_ctx(), sender="mgr-primary-1", to="role:primary", now=_NOW - 100.0)
+        dl1 = Deadlines.issue(tx, "oc-adopt-1", _NOW - 60.0, "prior start", ctx=_f5_ctx(), sender="mgr-primary-1", now=_NOW - 100.0)
         tx.execute("UPDATE messages SET state = 'passed', passed_at = ? WHERE id = ?", (_NOW - 50.0, dl1["deadline_id"]))
 
     # Seating oc-adopt-1 onto role:inbox (#1) triggers F5 X2 issuing deadline:oc-adopt-1:2 superseding dl1.
@@ -1063,12 +1063,14 @@ def test_seating_renews_largest_n_deadline_with_supersedes() -> None:
     assert dl_after_seat["message"]["supersedes"] == dl1["deadline_id"]
     assert dl_after_seat["message"]["state"] == "waiting"
 
-    # Re-seating a session that ALREADY holds a live deadline keeps it untouched (no duplicate n+1).
+    # Re-seating a session that ALREADY holds a live deadline keeps it untouched (no duplicate n+1),
+    # and hand-over closes the outgoing holder atomically + stops its engine via I-8.
+    stopped_outgoing: list[tuple[str, str, int | None]] = []
     _seed_session_row(store, "oc-adopt-2", engine="opencode", role="standing")
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        live_dl = Deadlines.issue(tx, "oc-adopt-2", _NOW + 1800.0, "live start", ctx=_f5_ctx(), sender="mgr-primary-1", to="role:primary", now=_NOW)
+        live_dl = Deadlines.issue(tx, "oc-adopt-2", _NOW + 1800.0, "live start", ctx=_f5_ctx(), sender="mgr-primary-1", now=_NOW)
     ho2 = oc_standing.hand_over(
         "inbox",
         to="oc-adopt-2",
@@ -1077,8 +1079,17 @@ def test_seating_renews_largest_n_deadline_with_supersedes() -> None:
         env=primary_env,
         now=_NOW + 5.0,
         catalog=_CATALOG,
+        stop_engine_fn=lambda eng, sid, gen, **_kw: stopped_outgoing.append((eng, sid, gen)),
     )
     assert ho2["seat_number"] == 2
+    assert ho2["previous"] == "oc-adopt-1"
+    prev_sess = room.session("oc-adopt-1", live=False)["data"]
+    assert prev_sess["close_requested_at"] is not None
+    assert prev_sess["close_requested_by"] == "mgr-primary-1"
+    assert prev_sess["holds_seat"] is False
+    assert room.deadline("oc-adopt-1")["data"]["message"]["state"] == "returned"
+    assert room.deadline("oc-adopt-1")["data"]["message"]["returned_why"] == "session_closed"
+    assert stopped_outgoing == [("opencode", "oc-adopt-1", None)]
     dl_kept = room.deadline("oc-adopt-2")["data"]
     assert dl_kept["deadline_n"] == 1
     assert dl_kept["deadline_id"] == live_dl["deadline_id"]
@@ -1155,6 +1166,40 @@ def test_check_in_job_sends_one_keyed_notice_per_invocation(
     rc = oc_standing.main(["check-in", "--json"], store=store, env={"INVOCATION_ID": "inv-cli-2"}, now=_NOW + 5.0)
     assert rc == oc_standing.EXIT_OK
 
+    # Allocator check-in refuses job:oc-check-in (wrong unit), succeeds as job:oc-allocator-check-in.
+    with pytest.raises(oc_standing.StandingError) as exc_cross:
+        oc_standing.check_in(role="allocator", store=store, env={"INVOCATION_ID": "inv-alloc-0"}, now=_NOW + 10.0)
+    assert exc_cross.value.code == "no_authority"
+
+    _attest_unit(monkeypatch, tmp_path, "oc-allocator-check-in.service")
+    with pytest.raises(oc_standing.StandingError) as exc_cross_inb:
+        oc_standing.check_in(role="inbox", store=store, env={"INVOCATION_ID": "inv-inb-cross"}, now=_NOW + 11.0)
+    assert exc_cross_inb.value.code == "no_authority"
+
+    alloc_inv = "inv-alloc-123456"
+    alloc_first = oc_standing.check_in(role="allocator", store=store, env={"INVOCATION_ID": alloc_inv}, now=_NOW + 12.0)
+    assert alloc_first["created"] is True
+    assert alloc_first["key"] == f"allocator-check-in:{alloc_inv}"
+    assert alloc_first["to"] == "role:allocator"
+    alloc_msg = room.message_by_key(f"allocator-check-in:{alloc_inv}")["data"]
+    assert alloc_msg["kind"] == "notice"
+    assert alloc_msg["sender"] == "job:oc-allocator-check-in"
+    assert "[ap:51IP7G]" in alloc_msg["body"]
+
+    # Idempotent repeat in the same invocation returns the same row.
+    alloc_second = oc_standing.check_in(role="allocator", store=store, env={"INVOCATION_ID": alloc_inv}, now=_NOW + 14.0)
+    assert alloc_second["created"] is False
+    assert alloc_second["id"] == alloc_first["id"]
+
+    # CLI check-in --role allocator --json exits 0.
+    rc_alloc = oc_standing.main(
+        ["check-in", "--role", "allocator", "--json"],
+        store=store,
+        env={"INVOCATION_ID": "inv-alloc-cli-2"},
+        now=_NOW + 15.0,
+    )
+    assert rc_alloc == oc_standing.EXIT_OK
+
 
 # ------------------------------------------------------------------ 11. holder single-role & all-4 listing
 
@@ -1171,7 +1216,7 @@ def test_holder_single_role_and_all_four_with_deadline_and_stand_down(
     with store.write(("state", "supervision")) as tx:
         from engine.supervision.deadlines import Deadlines
 
-        dl = Deadlines.issue(tx, "oc-inbox-5", _NOW - 10.0, "inbox start", ctx=_f5_ctx(), sender="mgr-p-1", to="role:primary", now=_NOW - 100.0)
+        dl = Deadlines.issue(tx, "oc-inbox-5", _NOW - 10.0, "inbox start", ctx=_f5_ctx(), sender="mgr-p-1", now=_NOW - 100.0)
         tx.execute("UPDATE messages SET state = 'passed', passed_at = ? WHERE id = ?", (_NOW - 5.0, dl["deadline_id"]))
 
     # Stand down inbox so stood_down=True surfaces beside close_requested_at.
@@ -1261,7 +1306,7 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
     carry_file = tmp_path / "carry.md"
     carry_file.write_text("Two items pending in inbox.", encoding="utf-8")
     monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "oc-inbox-10"})
-    monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: None)
+    monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: (200, {}))
 
     started = oc_standing.hand_over(
         "inbox",
@@ -1309,6 +1354,8 @@ def test_hand_over_fresh_start_adopt_number_carry_dry_run_neon_ban_and_tx2_close
     )
     assert adopted["seat_number"] == 11
     assert "Stdin carry text." in room.message_by_key("bind:role:inbox:11")["data"]["body"]
+    # Hand-over closed the outgoing #10 holder atomically.
+    assert room.session("oc-inbox-10", live=False)["data"]["close_requested_at"] is not None
 
     # Refusal in Tx 2 after Tx 1 start closes S_new via close_session before raising.
     closed_sids: list[str] = []
@@ -1412,15 +1459,18 @@ def test_manager_session_ids_syntax_only_pruned() -> None:
 
 
 def test_systemd_unit_templates_and_field_ownership_rows() -> None:
-    """Both U8-P14 unit pairs and their C0 hand-off field_ownership.toml rows match the locked contract."""
+    """All three standing unit pairs (recover, inbox check-in, allocator check-in) and field_ownership.toml rows match the locked contract."""
     recover_svc = (SYSTEMD_DIR / "oc-standing-recover.service").read_text(encoding="utf-8")
     recover_tmr = (SYSTEMD_DIR / "oc-standing-recover.timer").read_text(encoding="utf-8")
     checkin_svc = (SYSTEMD_DIR / "oc-check-in.service").read_text(encoding="utf-8")
     checkin_tmr = (SYSTEMD_DIR / "oc-check-in.timer").read_text(encoding="utf-8")
+    alloc_ci_svc = (SYSTEMD_DIR / "oc-allocator-check-in.service").read_text(encoding="utf-8")
+    alloc_ci_tmr = (SYSTEMD_DIR / "oc-allocator-check-in.timer").read_text(encoding="utf-8")
 
     for text, cmd in (
         (recover_svc, 'ExecStart=/bin/bash "@OC_SH@" standing recover'),
         (checkin_svc, 'ExecStart=/bin/bash "@OC_SH@" standing check-in'),
+        (alloc_ci_svc, 'ExecStart=/bin/bash "@OC_SH@" standing check-in --role allocator'),
     ):
         assert "Type=oneshot" in text
         assert cmd in text
@@ -1431,17 +1481,18 @@ def test_systemd_unit_templates_and_field_ownership_rows() -> None:
         assert "infinity" not in text.lower()
         assert "[ap:ERSQ0A]" in text
         assert "D-460" in text and "D-481" in text and "D-504" in text
-        assert "measured 2026-12-15" in text
+        assert "measured 2026-12-" in text
 
     assert "OnBootSec=5min" in recover_tmr
     assert "OnUnitActiveSec=5min" in recover_tmr
     assert "Persistent=false" in recover_tmr
     assert "WantedBy=timers.target" in recover_tmr
 
-    assert "OnBootSec=50min" in checkin_tmr
-    assert "OnUnitActiveSec=50min" in checkin_tmr
-    assert "Persistent=false" in checkin_tmr
-    assert "WantedBy=timers.target" in checkin_tmr
+    for tmr in (checkin_tmr, alloc_ci_tmr):
+        assert "OnBootSec=50min" in tmr
+        assert "OnUnitActiveSec=50min" in tmr
+        assert "Persistent=false" in tmr
+        assert "WantedBy=timers.target" in tmr
 
     fo = tomllib.loads((CONFIG_DIR / "field_ownership.toml").read_text(encoding="utf-8"))
     actors = {row["id"]: row for row in fo["non_session_actors"]}
@@ -1449,11 +1500,14 @@ def test_systemd_unit_templates_and_field_ownership_rows() -> None:
     assert set(actors["job:oc-standing-recover"]["acts"]) == {"own_failure", "notice", "standing_recover", "close"}
     assert actors["job:oc-check-in"]["unit"] == "oc-check-in.service"
     assert set(actors["job:oc-check-in"]["acts"]) == {"own_failure", "notice"}
+    assert actors["job:oc-allocator-check-in"]["unit"] == "oc-allocator-check-in.service"
+    assert set(actors["job:oc-allocator-check-in"]["acts"]) == {"own_failure", "notice"}
 
     units = {row["unit"]: row for row in fo["units"]}
     for svc_name, tmr_name in (
         ("oc-standing-recover.service", "oc-standing-recover.timer"),
         ("oc-check-in.service", "oc-check-in.timer"),
+        ("oc-allocator-check-in.service", "oc-allocator-check-in.timer"),
     ):
         row = units[svc_name]
         assert row["owner_unit"] == "unit8"
@@ -1573,7 +1627,8 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert seen_neon_allowed[-1] == ("desk_dispatcher", True)
     assert started_rows[-1] == ("agy-desk-start-1", "MGR_TOOL.desk", "antigravity")
 
-    # 2. hand-over --to <neon_sid> on desk admits Neon adoption cleanly.
+    # 2. hand-over --to <neon_sid> on desk admits Neon adoption cleanly and closes outgoing desk holder.
+    stopped_desk: list[tuple[str, str, int | None]] = []
     _seed_session_row(store, "agy-desk-adopt-2", engine="antigravity", role="standing", pid=3002, pid_start=30020)
     ho_adopt = oc_standing.hand_over(
         "desk",
@@ -1583,14 +1638,19 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
         env=primary_env,
         now=_NOW + 5.0,
         catalog=_CATALOG,
+        stop_engine_fn=lambda eng, sid, gen, **_kw: stopped_desk.append((eng, sid, gen)),
     )
     assert ho_adopt["mode"] == "adopt"
     assert ho_adopt["engine"] == "antigravity"
     assert ho_adopt["session"] == "agy-desk-adopt-2"
     assert ho_adopt["seat_number"] == 2
+    assert room.session("agy-desk-start-1", live=False)["data"]["close_requested_at"] is not None
+    assert stopped_desk == [("antigravity", "agy-desk-start-1", 1)]
 
-    # 3. recover(role="desk") passes neon_allowed=True and recovers desk on Neon cleanly.
+    # 3. recover(role="desk") passes neon_allowed=True, recovers desk on Neon cleanly,
+    # leaves process_gone predecessor open (N-7) and retires its waiting deadline via X2 ('retired').
     _patch_process(monkeypatch, {3002: "gone"})
+    assert room.deadline("agy-desk-adopt-2")["data"]["message"]["state"] == "waiting"
     rec_desk = oc_standing.recover(
         role="desk",
         store=store,
@@ -1605,6 +1665,9 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     assert rec_desk["outcomes"][0]["status"] == "recovered"
     assert rec_desk["outcomes"][0]["session"] == "agy-desk-recover-3"
     assert rec_desk["outcomes"][0]["seat_number"] == 3
+    assert room.session("agy-desk-adopt-2", live=False)["data"]["close_requested_at"] is None
+    assert room.deadline("agy-desk-adopt-2")["data"]["message"]["state"] == "returned"
+    assert room.deadline("agy-desk-adopt-2")["data"]["message"]["returned_why"] == "retired"
     assert seen_neon_allowed[-1] == ("desk_dispatcher", True)
     assert started_rows[-1] == ("agy-desk-recover-3", "MGR_TOOL.desk", "antigravity")
 
@@ -1663,3 +1726,48 @@ def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
         assert rec_bg["outcomes"][0]["status"] == "refused"
         assert rec_bg["outcomes"][0]["code"] == "neon_forbidden_for_background"
         assert seen_neon_allowed[-1] == (bg_ladder, False)
+
+
+# ------------------------------------------------------------------ 18. A23 planned-wait launch instructions (§3.7)
+
+
+def test_standing_launch_instructions_pair_planned_wait_with_explicit_checkin() -> None:
+    """Real load_standing_roles matches Items 1 & 2 (idle stops clear deadlines; Inbox & Allocator use 50m systemd timers) while keeping primary & non-instruction fields unchanged."""
+    roles = oc_standing.load_standing_roles()
+
+    inbox_instr = roles["inbox"].instructions
+    assert "Start every pass with `oc.sh checkin` before any work." in inbox_instr
+    assert "job:oc-check-in" in inbox_instr
+    assert "Never arm a private timer" in inbox_instr
+    assert "when no input remains owed, your deadline clears until the next arrival." in inbox_instr
+
+    alloc_instr = roles["allocator"].instructions
+    assert "Start every pass with `oc.sh checkin` before any work." in alloc_instr
+    assert "job:oc-allocator-check-in" in alloc_instr
+    assert "Never arm a private check-in timer" in alloc_instr
+    assert "ring --at +50m" not in alloc_instr
+    assert "when no input remains owed, your deadline clears until the next arrival." in alloc_instr
+
+    desk_instr = roles["desk"].instructions
+    assert "Start every pass with `oc.sh checkin` before any work." in desk_instr
+    assert "oc.sh checkin --until T" in desk_instr
+    assert "when no input remains owed, your stop clears the deadline until the next arrival." in desk_instr
+
+    # role.primary remains unchanged (no oc.sh checkin) and every non-instruction scalar is preserved.
+    assert "oc.sh checkin" not in roles["primary"].instructions
+    assert roles["primary"].title == "Manager"
+    assert roles["primary"].dock == "adee3c89"
+    assert roles["primary"].template == ""
+    assert roles["primary"].ladder == ""
+    assert roles["primary"].row == "MANAGER"
+    assert roles["primary"].recoverable is False
+    assert (roles["inbox"].title, roles["inbox"].dock, roles["inbox"].template, roles["inbox"].ladder, roles["inbox"].row, roles["inbox"].recoverable, roles["inbox"].context_target) == (
+        "Inbox", "5d596123", "[ap:MUYUJ9]", "inbox_agent", "MGR_TOOL.inbox", True, 0.30
+    )
+    assert (roles["desk"].title, roles["desk"].dock, roles["desk"].template, roles["desk"].ladder, roles["desk"].row, roles["desk"].recoverable, roles["desk"].context_target) == (
+        "Desk", "[ap:S1GYXQ]", "[ap:DGIFE2]", "desk_dispatcher", "MGR_TOOL.desk", True, None
+    )
+    assert (roles["allocator"].title, roles["allocator"].dock, roles["allocator"].template, roles["allocator"].ladder, roles["allocator"].row, roles["allocator"].recoverable, roles["allocator"].context_target) == (
+        "Allocator", "[ap:5HJ140]", "[ap:S9M5VD]", "allocator_agent", "MGR_TOOL.allocator", True, None
+    )
+

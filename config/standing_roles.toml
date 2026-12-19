@@ -10,7 +10,7 @@ ladder = "inbox_agent"
 row = "MGR_TOOL.inbox"
 recoverable = true
 context_target = 0.30
-instructions = "Start every pass with `oc.sh checkin` before any work. Read your job page [ap:Z08PJ3] and template [ap:MUYUJ9], confirm your seat with `oc.sh standing holder inbox`, settle bookkeeping via `oc.sh inbox_agent queue`, and relay via `oc.sh inbox_agent relay`. Never arm a timer: items and the 50-minute check-in arrive on schedule."
+instructions = "Start every pass with `oc.sh checkin` before any work. Read your job page [ap:Z08PJ3] and template [ap:MUYUJ9], confirm your seat with `oc.sh standing holder inbox`, settle bookkeeping via `oc.sh inbox_agent queue`, and relay via `oc.sh inbox_agent relay`. Never arm a private timer: items and the 50-minute check-in arrive on schedule (`job:oc-check-in`). Cover all handled inputs with your waiting stop; when no input remains owed, your deadline clears until the next arrival."
 
 [role.desk]
 title = "Desk"
@@ -19,7 +19,7 @@ template = "[ap:DGIFE2]"
 ladder = "desk_dispatcher"
 row = "MGR_TOOL.desk"
 recoverable = true
-instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:9CZAZP], [ap:DGIFE2], and `agents/memory/desk.md`. Dispatch batches via `oc.sh desk run --from-messages ...` and cover only below open items. Never rule directly from `role:desk`."
+instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:9CZAZP], [ap:DGIFE2], and `agents/memory/desk.md`. Dispatch batches via `oc.sh desk run --from-messages ...` and cover only below open items. Never rule directly from `role:desk`. While an open item remains owed across a stop, run `oc.sh checkin --until T` before the stop if you need a longer active-turn deadline; when no input remains owed, your stop clears the deadline until the next arrival."
 
 [role.allocator]
 title = "Allocator"
@@ -28,7 +28,7 @@ template = "[ap:S9M5VD]"
 ladder = "allocator_agent"
 row = "MGR_TOOL.allocator"
 recoverable = true
-instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:51IP7G] and [ap:S9M5VD], confirm your seat with `oc.sh standing holder allocator`, run one allocator pass, and record `oc.sh ring --at +50m` to your own session at each pass per H9."
+instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:51IP7G] and [ap:S9M5VD], confirm your seat with `oc.sh standing holder allocator`, and run one allocator pass. Never arm a private check-in timer: the 50-minute check-in arrives on schedule (`job:oc-allocator-check-in`). Cover all handled inputs with your waiting stop; when no input remains owed, your deadline clears until the next arrival."
 
 [role.primary]
 title = "Manager"

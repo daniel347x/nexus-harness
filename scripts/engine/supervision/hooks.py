@@ -14,7 +14,7 @@ from typing import Any
 from ..room import Room
 from ..state import BoundFillerContext, StateRefused
 from ..state import sessions as state_sessions
-from .deadlines import STANDING_SEATS, Deadlines, check_in_seconds, reporting_seat_for
+from .deadlines import STANDING_SEATS, Deadlines, check_in_seconds
 
 _DEFAULT_AUTO_RESUME_ROLES: frozenset[str] = frozenset({
     "conductor",
@@ -94,9 +94,9 @@ def _birth_default_auto_resume(
 
 # @beacon[
 #   id=engine.supervision.hooks@build_f5_fillers,
-#   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,
+#   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): monotonic deadlines (exempting role=base and seat=role:primary from automatic check-in deadlines) and base-gone rings under CH-S senders, Desk D-711/M-208 auto_resume_on_mail birth intent, X1(phase='record') recovered_generations write after X20 admission, read-only Room-backed X20 recovery gate (CQ-K4) and X19 seat-cutoff gate (SW-1), and explicit no-op X13 accepting the core spool read_offset.,
+#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): delegates ordinary deadline destination to Deadlines.issue and seat-aware check_in_seconds (exempting role=base and seat=role:primary from automatic deadlines), retires any previous holder's waiting deadline and any role:primary birth deadline in X2 with returned_why='retired', handles incoming current deadline reports in X5's previous_covered_seq interval before own close/primary exemptions, arms/preserves a deadline in X5 only while owes_work is true and cancels idle stops with returned_why='covered', preserves current reports stranded by recipient close in X6 before own-head retirement, writes Desk D-711/M-208 auto_resume_on_mail birth intent and X1(phase='record') recovered_generations, and keeps Room-backed X20 recovery gate (CQ-K4), X19 seat-cutoff gate (SW-1), and explicit no-op X13.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
@@ -184,8 +184,11 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             if eff_seat == "role:primary":
                 return None
 
-            eff_until = until_override if until_override is not None else (ts + check_in_seconds(role))
-            to = reporting_seat_for(role, seat=eff_seat, started_by_job=started_by_job)
+            eff_until = (
+                until_override
+                if until_override is not None
+                else (ts + check_in_seconds(role, seat=eff_seat))
+            )
             Deadlines.issue(
                 tx,
                 session,
@@ -193,7 +196,6 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 "session start",
                 ctx=ctx,
                 sender=ring_sender,
-                to=to,
                 now=ts,
             )
             return None
@@ -244,8 +246,11 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 return None
 
             if state_sessions.owes_work(tx, session) and not Deadlines.has_live_deadline(tx, session):
-                eff_until = until_override if until_override is not None else (ts + check_in_seconds(role))
-                to = reporting_seat_for(role, seat=eff_seat, started_by_job=started_by_job)
+                eff_until = (
+                    until_override
+                    if until_override is not None
+                    else (ts + check_in_seconds(role, seat=eff_seat))
+                )
                 Deadlines.issue(
                     tx,
                     session,
@@ -253,7 +258,6 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                     f"session resume generation {generation}",
                     ctx=ctx,
                     sender=ring_sender,
-                    to=to,
                     now=ts,
                 )
             return None
@@ -280,6 +284,21 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 f"X2 requires attested caller outside case 4 role:primary (case={case!r}, seat={seat!r})",
             )
 
+        # Retire any waiting deadline still held by the displaced outgoing holder
+        # (no-op when X6 already returned it as 'session_closed' via handoff_close_outgoing=True).
+        if previous is not None and previous != session:
+            prev_sup = tx.execute(
+                "SELECT deadline_id FROM session_supervision WHERE session = ?",
+                (previous,),
+            ).fetchone()
+            if prev_sup is not None and prev_sup["deadline_id"] is not None:
+                prev_msg = tx.execute(
+                    "SELECT key FROM messages WHERE id = ?",
+                    (int(prev_sup["deadline_id"]),),
+                ).fetchone()
+                if prev_msg is not None:
+                    ctx.return_waiting(tx, key=prev_msg["key"], why="retired")
+
         srow = tx.execute(
             "SELECT role, started_by_job FROM sessions WHERE id = ?",
             (session,),
@@ -288,14 +307,24 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             return None
         if seat == "role:primary":
             Deadlines._ensure_row(tx, session)
+            sup = tx.execute(
+                "SELECT deadline_id FROM session_supervision WHERE session = ?",
+                (session,),
+            ).fetchone()
+            if sup is not None and sup["deadline_id"] is not None:
+                msg = tx.execute(
+                    "SELECT key FROM messages WHERE id = ?",
+                    (int(sup["deadline_id"]),),
+                ).fetchone()
+                if msg is not None:
+                    ctx.return_waiting(tx, key=msg["key"], why="retired")
             return None
         if Deadlines.has_live_deadline(tx, session):
             return None
 
         ts = float(now)
         Deadlines._ensure_row(tx, session)
-        eff_until = ts + check_in_seconds(srow["role"])
-        to = reporting_seat_for(srow["role"], seat=seat, started_by_job=srow["started_by_job"])
+        eff_until = ts + check_in_seconds(srow["role"], seat=seat)
         Deadlines.issue(
             tx,
             session,
@@ -303,7 +332,6 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             f"seating on {seat}",
             ctx=ctx,
             sender=ring_sender,
-            to=to,
             now=ts,
         )
         return None
@@ -329,8 +357,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         ts = float(now)
         Deadlines._ensure_row(tx, sid)
         role = session["role"]
-        eff_until = ts + check_in_seconds(role)
-        to = reporting_seat_for(role, seat=session.get("seat"), started_by_job=session.get("started_by_job"))
+        eff_until = ts + check_in_seconds(role, seat=session.get("seat"))
         Deadlines.issue(
             tx,
             sid,
@@ -338,7 +365,6 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             f"claim of M-{message['id']}",
             ctx=ctx,
             sender="engine",
-            to=to,
             now=ts,
         )
         return None
@@ -349,10 +375,30 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         caller: str,
         kind: str,
         covers: int,
+        previous_covered_seq: int,
         owes_work: bool,
         close: bool,
         now: float,
     ) -> None:
+        ts = float(now)
+        covers_row = tx.execute(
+            "SELECT passed_seq FROM messages WHERE id = ?",
+            (covers,),
+        ).fetchone()
+        if covers_row is None or covers_row["passed_seq"] is None:
+            raise StateRefused(
+                "covers_not_passed",
+                f"X5 covers message M-{covers} lacks passed_seq",
+            )
+        Deadlines.after_report_coverage(
+            tx,
+            recipient=caller,
+            after_seq=int(previous_covered_seq),
+            through_seq=int(covers_row["passed_seq"]),
+            ctx=ctx,
+            now=ts,
+        )
+
         if close:
             return None
         srow = tx.execute(
@@ -362,13 +408,13 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         if srow is None or srow["close_requested_at"] is not None:
             return None
 
-        if kind == "waiting" or owes_work:
+        if owes_work:
             if srow["seat"] == "role:primary":
                 return None
-            ts = float(now)
+            if Deadlines.has_live_deadline(tx, caller):
+                return None
             Deadlines._ensure_row(tx, caller)
-            eff_until = ts + check_in_seconds(srow["role"])
-            to = reporting_seat_for(srow["role"], seat=srow["seat"], started_by_job=srow["started_by_job"])
+            eff_until = ts + check_in_seconds(srow["role"], seat=srow["seat"])
             Deadlines.issue(
                 tx,
                 caller,
@@ -376,7 +422,6 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 f"stop ({kind}, covers M-{covers})",
                 ctx=ctx,
                 sender=caller,
-                to=to,
                 now=ts,
             )
             return None
@@ -402,6 +447,12 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         door: str | None,
         now: float,
     ) -> None:
+        Deadlines.after_recipient_close(
+            tx,
+            recipient=session,
+            ctx=ctx,
+            now=float(now),
+        )
         sup = tx.execute(
             "SELECT deadline_id, base_gone_id FROM session_supervision WHERE session = ?",
             (session,),

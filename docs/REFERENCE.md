@@ -1301,7 +1301,13 @@ oc.sh checkin [--until TIME] [--json]
   it without holding a waiting shell open.
 - `ring --at TIME` arms a timer ring (`wake='at:‹canonical›'`, accepting `+<N><s|m|h|d>`, ISO-8601, or positive epoch
   seconds).
-- `checkin [--until TIME]` renews only the attested caller's own live `O22` supervision deadline.
+- `checkin [--until TIME]` is the sole explicit `O22` supervision deadline setter and sole `last_checkin_at` writer
+  for the attested caller (`card --waiting --until T` sets program `stance_until` only, and `ring --at` timers never
+  write deadlines). In `X5`, a stop preserves any live waiting deadline while the session still owes work (and arms
+  one from seat-aware `check_in_seconds` if none is live); when no work remains owed, `X5` cancels any waiting
+  deadline with `returned_why='covered'` until the next arrival (`X3` re-arms on claim). Worker and helper deadlines
+  route through the shared supervisor router (open parent or current program seat, with existing fallback) and re-arm
+  still-owed subjects when the supervisor covers the report or closes.
 - `oc.sh room` (`Room.open_sessions`, `Room.messages`, `Room.program`) replaces retired background-wait listings and
   separate doorbell commands.
 
@@ -1322,7 +1328,7 @@ concern at 95% (about 473,388), separately from the reported 1,048,576 native wi
 
 Destination 2 retires the separate `#mgr-watch` role, background timer shells, coverage notices, and the legacy watch queue. Check-ins and timed wakes run on two first-class mechanisms:
 
-- **Scheduled hourly check-in (`oc-check-in.timer` / `oc-check-in.service`, `job:oc-check-in`):** runs **`oc.sh standing check-in [--json]`** (`scripts/oc_standing.py`), sending one keyed scheduled check-in notice directly to `role:inbox` via `Mail.send`. No agent arms a background sleep loop for check-ins.
+- **Scheduled 50-minute check-ins (`oc-check-in.{service,timer}` / `job:oc-check-in` and `oc-allocator-check-in.{service,timer}` / `job:oc-allocator-check-in`):** run **`oc.sh standing check-in [--role inbox|allocator] [--json]`** (`scripts/oc_standing.py`), sending one keyed scheduled check-in notice directly to `role:inbox` or `role:allocator` via `Mail.send`. No agent arms a background sleep loop or private timer for check-ins.
 - **Explicit timed wakes (`oc.sh ring --at`):** when a Manager or other session needs a one-shot reminder at a future time, it records **`oc.sh ring --at TIME [--note-file F] [--key K] [--json]`** (`scripts/oc_ring.py`, `wake='at:‹canonical›'`, default key `timer:‹waiter›:‹canonical›`; `TIME` accepts `+‹N›‹s|m|h|d›`, ISO-8601, or positive epoch seconds) rather than holding a background shell open.
 - **Read-only operational overview (`oc.sh managers [--session ‹sid›] [--json]`, `scripts/oc_managers.py`, O2):** projects each standing role (`primary`, `inbox`, `desk`, `allocator`) from `Room.seat`, `Room.session`, `Room.deadline`, `Room.standing_stand_down` (`N-1`), and `Room.seat_latest_number`; `Dan waits on:` from `Room.program_waits` (`N-2`); open sub-sessions (`role="manager_fork"`); `You may steer:` from Unit 4's sole predicate `oc_steer.manager_admission`; open sessions; Workflowy size (`oc_wfsize.status()`); store census (`oc_census.status()`); archive status (`oc_archive_daily`); sign-in (`Room.login_selection()` + `claude_headless.accounts`); and live `systemctl show` / `schtasks.exe` job rows. Unavailable reads display visibly as `not known (‹reason›)`.
 
@@ -1350,16 +1356,16 @@ The primary, inbox, desk and allocator are the four standing roles declared in `
 
 - **Kept `oc.sh standing` verbs (6):**
   - `oc.sh standing holder [ROLE] [--json]`: shows current holder(s) for `primary`, `inbox`, `desk`, `allocator` with seat number, session, deadline, and stand-down facts.
-  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for background/standing roles).
+  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for background/standing roles), closes the outgoing holder atomically (`handoff_close_outgoing=True`) and stops its engine via I-8.
   - `oc.sh standing recover [--role ROLE] [--dry-run] [--json]`: evaluates and recovers eligible dead/unseated recoverable roles (`inbox`, `desk`, `allocator`); sole scheduled owner is `job:oc-standing-recover` (`oc-standing-recover.{service,timer}`). Stopped roles carrying a matching seat-number stand-down are left alone.
   - `oc.sh standing stop ROLE [--json]`: closes the current holder of a recoverable role (`inbox`, `desk`, `allocator`) and records a seat-number-scoped stand-down (`N-1`).
   - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: sets, clears (`--clear`), or lists Dan-waits-on marks (`N-2`, `operations.program_waits`, `role:primary` writes; displayed on `oc.sh managers`'s `Dan waits on:` line; preserved across lead `--done` `F8 X5` and non-primary auto/lead seals so `role:inbox` sees it at the 5-minute `X14` boundary, and cleared only by `role:primary` `--clear` or `role:primary`/`app:*` `F8 X7` seal).
-  - `oc.sh standing check-in [--json]`: sends one scheduled check-in notice to `role:inbox` (sole owner: `job:oc-check-in`, `oc-check-in.{service,timer}`).
+  - `oc.sh standing check-in [--role inbox|allocator] [--json]`: sends one scheduled check-in notice to `role:inbox` (`job:oc-check-in`, `oc-check-in.{service,timer}`) or `role:allocator` (`job:oc-allocator-check-in`, `oc-allocator-check-in.{service,timer}`).
 - `oc.sh seat cancel ses_… --note TEXT`: OpenCode's own abort of the session's turn (the owner card's OpenCode terminal act); it never closes or deletes the session.
 
 **The engine loop and infrastructure jobs (`scripts/oc_engine.py`, Unit 4):**
 
-- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** single-job Mail delivery loop (`Mail.step`), settling dead claims, returning superseded/session-closed waiting rows (via `resolve_sender_notice_target`), emitting snapshot-prechecked and transactionally revalidated `program-blocked:` notices on open `holder_closed`/`no_holder` programs when the holder closed at or after acceptance or the sender is closed/non-session (leaving original program mail waiting and excluding standing seats), and spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
+- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** arms capture, runs one finite F5 startup adoption of quiet handled current deadline report sets before `READY=1`, then runs the single-job Mail delivery loop (`Mail.step`), settling dead claims, returning superseded/session-closed waiting rows (via `resolve_sender_notice_target`), emitting snapshot-prechecked and transactionally revalidated `program-blocked:` notices on open `holder_closed`/`no_holder` programs for qualifying non-F5 mail and owner-verified due current F5 reports (leaving original program mail waiting and excluding standing seats and ordinary rings), and spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
 - **`oc.sh engine alert` (`OnFailure=oc-engine-alert.service`, `job:oc-engine-alert`):** reads `MONITOR_*` environment variables only (zero `systemctl show`), sends one keyed Mail notice to `role:primary`, and launches that notice's pass unit explicitly.
 - **Declared infrastructure timers (verified against `config/field_ownership.toml` `[[units]]`):**
   - `oc.sh engine infra-watch [--json]` (`oc-infra-watch.{service,timer}`, `halt_class = "run"`): declared-unit watch over owner managers.

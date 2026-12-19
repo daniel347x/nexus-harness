@@ -191,11 +191,12 @@ def build_f8_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         caller: str,
         kind: str,
         covers: int,
+        previous_covered_seq: int = 0,
         owes_work: bool,
         close: bool,
         now: float,
     ) -> None:
-        del kind, covers, owes_work, close
+        del kind, covers, previous_covered_seq, owes_work, close
 
         if now is None:
             ts = time.time()

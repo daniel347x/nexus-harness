@@ -1635,9 +1635,16 @@ def test_engine_cli_run_pass_and_pass_one_load_declared_catalog_for_protected_pr
     finally:
         seed_store.close()
 
+    from engine.state import BoundFillerContext
+
+    f5_ctx = BoundFillerContext(piece="F5", key_prefixes=("deadline:", "base-gone:"))
     orig_open = Store.open
     monkeypatch.setattr(Store, "open", classmethod(lambda cls, *_a, **_kw: orig_open(db_path)))
-    monkeypatch.setattr(identity, "load_extension_fillers", lambda *_a, **_kw: CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=()))
+    monkeypatch.setattr(
+        identity,
+        "load_extension_fillers",
+        lambda *_a, **_kw: CoreExtensions(hooks={}, store_modules={}, contexts={"F5": f5_ctx}, pieces=("F5",)),
+    )
     monkeypatch.setattr(state_process, "read_process", lambda *_a, **_kw: "alive")
     monkeypatch.setattr(state_process, "capture_witness", lambda _pid: {"pid": 3001, "pid_start": 4001, "boot_id": "boot-test-1"})
     monkeypatch.setattr(worker_mod, "DEFAULT_HALT_LOCK", tmp_path / "no-halt.lock")

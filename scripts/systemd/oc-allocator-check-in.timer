@@ -1,0 +1,11 @@
+[Unit]
+Description=Scheduled standing allocator check-in notice every 50 minutes (opencode-companion oc.sh standing check-in --role allocator)
+
+[Timer]
+# Runs fifty minutes after boot and fifty minutes after each completion; non-persistent so missed ticks never pile up.
+OnBootSec=50min
+OnUnitActiveSec=50min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

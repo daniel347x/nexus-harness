@@ -134,6 +134,7 @@ def build_launch_params(
         "system_prompt": prompt_text,
         "resume": False,
         "role": MANAGER_ROLE,
+        "seat": PRIMARY_SEAT,
         "agent": agent,
         "program": program,
         "socket_handle": socket_handle,
@@ -154,7 +155,7 @@ def host_client(args: argparse.Namespace):
 #   id=opc@claude_manager_headless.run_launch,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with zero labels and honest prompt_source from published_source, and binds role:primary via I-6 sessions.seat(caller=None, env={}) under engine_state.seat_write_modules() with --number and seat_input.,
+#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with seat='role:primary', zero labels and honest prompt_source from published_source, and binds role:primary via I-6 sessions.seat(caller=None, env={}) under engine_state.seat_write_modules() with --number and seat_input.,
 # ]
 def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
     """Bootstrap ``role:primary`` via case 4 only when no live holder exists."""

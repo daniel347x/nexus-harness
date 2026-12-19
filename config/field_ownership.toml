@@ -212,6 +212,12 @@ unit = "oc-check-in.service"
 acts = ["own_failure", "notice"]
 
 [[non_session_actors]]
+id = "job:oc-allocator-check-in"
+kind = "job"
+unit = "oc-allocator-check-in.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
 id = "job:oc-seat-cutoff"
 kind = "job"
 unit = "oc-seat-cutoff.service"
@@ -391,6 +397,14 @@ owner_unit = "unit8"
 manager = "system"
 class = "timer_job"
 timer = "oc-check-in.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-allocator-check-in.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-allocator-check-in.timer"
 halt_class = "pause"
 
 [[units]]

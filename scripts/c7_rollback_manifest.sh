@@ -134,6 +134,8 @@ NEW_D2_SYSTEM_UNITS = (
     "oc-standing-recover.timer",
     "oc-check-in.service",
     "oc-check-in.timer",
+    "oc-allocator-check-in.service",
+    "oc-allocator-check-in.timer",
     "oc-base-warm.service",
     "oc-base-warm.timer",
     "oc-upgrade-watch.service",

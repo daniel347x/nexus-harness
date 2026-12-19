@@ -700,8 +700,8 @@ def test_c1_manifest_writer_generates_complete_verified_manifest_and_stages_scri
     assert user_units["usage-db-build.timer"]["present"] is False
 
     new_d2_names = [row["unit"] for row in data["new_d2_system_units"]]
-    assert len(new_d2_names) == 43
-    assert len(set(new_d2_names)) == 43
+    assert len(new_d2_names) == 45
+    assert len(set(new_d2_names)) == 45
     assert set(new_d2_names).isdisjoint(set(sys_units))
 
     # Root installs (historical evidence) and explicit windows_tasks

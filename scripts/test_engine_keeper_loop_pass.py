@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from engine import identity
 from engine.keeper import Keeper
 from engine.msg.store import Mail
 from engine.msg.worker import compose_delivered_text
@@ -45,6 +46,10 @@ def _open_store(tmp_path: Path) -> Store:
 
 def _empty_exts() -> CoreExtensions:
     return CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=())
+
+
+def _real_f5_exts() -> CoreExtensions:
+    return identity.load_extension_fillers()
 
 
 def _seed_program(
@@ -612,7 +617,7 @@ def test_watchdog_notify_only_from_loop_thread_after_pass_commit(tmp_path: Path)
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
             read_proc=lambda *_a, **_kw: "alive",
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper.run(passes=2, sleep=lambda _s: None)
@@ -648,7 +653,7 @@ def test_raise_in_any_pass_transaction_withholds_watchdog_and_is_journaled(
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
             read_proc=lambda *_a, **_kw: "alive",
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper.run(passes=1, sleep=lambda _s: None)
@@ -736,7 +741,7 @@ def test_no_skip_list_retry_count_or_memory_for_a_raising_row(
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
             read_proc=lambda *_a, **_kw: "alive",
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper.run(passes=3, sleep=lambda _s: None)
@@ -746,17 +751,28 @@ def test_no_skip_list_retry_count_or_memory_for_a_raising_row(
         store.close()
 
 
-def test_ready_sent_once_after_store_open_and_capture_armed_before_first_pass(tmp_path: Path) -> None:
+def test_ready_sent_once_after_store_open_and_capture_armed_before_first_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.supervision import Deadlines
+
     store = _open_store(tmp_path)
     try:
         order: list[str] = []
         mail = Mail(store, clock=lambda: 1000.0)
         orig_step = mail.step
+        orig_adopt = Deadlines.adopt_covered_reports
+
+        def _recording_adopt(st: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            order.append("adopt_covered_reports")
+            return orig_adopt(st, **kwargs)
 
         def _recording_step(**kwargs: Any) -> dict[str, Any]:
             order.append("pass")
             return orig_step(**kwargs)
 
+        monkeypatch.setattr(Deadlines, "adopt_covered_reports", staticmethod(_recording_adopt))
         mail.step = _recording_step  # type: ignore[method-assign]
         keeper = Keeper(
             store,
@@ -766,11 +782,19 @@ def test_ready_sent_once_after_store_open_and_capture_armed_before_first_pass(tm
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
             read_proc=lambda *_a, **_kw: "alive",
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper.run(passes=2, sleep=lambda _s: None, arm_capture=lambda: order.append("arm_capture"))
-        assert order == ["arm_capture", "notify:READY=1", "pass", "notify:WATCHDOG=1", "pass", "notify:WATCHDOG=1"]
+        assert order == [
+            "arm_capture",
+            "adopt_covered_reports",
+            "notify:READY=1",
+            "pass",
+            "notify:WATCHDOG=1",
+            "pass",
+            "notify:WATCHDOG=1",
+        ]
     finally:
         store.close()
 
@@ -786,7 +810,7 @@ def test_loop_installs_no_sigterm_handler(tmp_path: Path) -> None:
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
             read_proc=lambda *_a, **_kw: "alive",
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper.run(passes=1, sleep=lambda _s: None)
@@ -882,7 +906,7 @@ def test_keeper_clears_open_engine_fault_on_first_clean_pass_only(tmp_path: Path
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda _cmd: None,
             read_proc=lambda *_a, **_kw: "alive",
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper.run(passes=2, sleep=lambda _s: None)
@@ -1080,7 +1104,7 @@ def test_nonzero_launch_exit_fails_loud_and_suppresses_watchdog_for_pass_and_set
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=None,
             read_proc=_oracle,
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper_default.run(passes=1, sleep=lambda _s: None)
@@ -1110,7 +1134,7 @@ def test_nonzero_launch_exit_fails_loud_and_suppresses_watchdog_for_pass_and_set
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unit start denied"),
             read_proc=_oracle,
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper_inj.run(passes=1, sleep=lambda _s: None)
@@ -1139,7 +1163,7 @@ def test_nonzero_launch_exit_fails_loud_and_suppresses_watchdog_for_pass_and_set
             halt_lock_path=tmp_path / "no-halt.lock",
             launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
             read_proc=_oracle,
-            exts=_empty_exts(),
+            exts=_real_f5_exts(),
             catalog=_CATALOG,
         )
         keeper_ok.run(passes=1, sleep=lambda _s: None)
@@ -1429,4 +1453,109 @@ def test_step2_session_closed_ring_dedup_ownership_and_multihop_carry_chain(tmp_
         assert "SCAN messages" not in eqp_rings
     finally:
         store.close()
+
+
+# ==============================================================================
+# A22 · Real Keeper startup F5 adoption precedes READY and is not a pass ([ap:2NMN5L] rev 3)
+# ==============================================================================
+
+
+def test_startup_adoption_precedes_ready_and_is_not_a_pass(tmp_path: Path) -> None:
+    """A22: Real Keeper.run adopts direct & R/A/C/B cohorts before READY, preserves current-uncovered control, fails loud on missing F5/schema."""
+    from test_engine_supervision_deadline_lifecycle import build_pinned_old_cohort_db
+
+    db_path, meta = build_pinned_old_cohort_db(tmp_path, "combined_keeper_ready")
+    store = Store.open(db_path, create=False)
+    try:
+        order: list[str] = []
+        ready_heads: dict[str, Any] = {}
+        mail = Mail(store, clock=lambda: 3000.0)
+        orig_step = mail.step
+
+        def _recording_step(**kwargs: Any) -> dict[str, Any]:
+            order.append("pass")
+            return orig_step(**kwargs)
+
+        mail.step = _recording_step  # type: ignore[method-assign]
+
+        def _notify(msg: str) -> None:
+            order.append(f"notify:{msg}")
+            if msg == "READY=1":
+                room = Room(store)
+                ready_heads["direct"] = room.deadline(meta["direct_worker"])["data"]
+                ready_heads["racb"] = room.deadline(meta["racb_worker"])["data"]
+                ready_heads["neg"] = room.deadline(meta["neg_worker"])["data"]
+
+        keeper = Keeper(
+            store,
+            mail=mail,
+            clock=lambda: 3000.0,
+            notify=_notify,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            catalog=_CATALOG,
+        )
+        keeper.run(passes=2, sleep=lambda _s: None, arm_capture=lambda: order.append("arm_capture"))
+
+        # Exact order: capture -> READY once -> exactly 2 requested passes (adoption is NOT a pass!).
+        assert order == ["arm_capture", "notify:READY=1", "pass", "notify:WATCHDOG=1", "pass", "notify:WATCHDOG=1"]
+        assert keeper.number == 2
+
+        # Both direct-covered and R/A/C/B handled-carry subjects ALREADY had committed heads at READY!
+        assert ready_heads["direct"]["deadline_n"] == 2
+        assert ready_heads["direct"]["message"]["state"] == "waiting"
+        assert ready_heads["direct"]["message"]["supersedes"] == meta["direct_r"]
+        assert ready_heads["direct"]["message"]["wake"] == f"at:{meta['direct_until']}"
+        assert ready_heads["direct"]["message"]["to"] == "program:[ap:OLDPRG]"
+
+        assert ready_heads["racb"]["deadline_n"] == 2
+        assert ready_heads["racb"]["message"]["state"] == "waiting"
+        assert ready_heads["racb"]["message"]["supersedes"] == meta["racb_r"]
+        assert ready_heads["racb"]["message"]["wake"] == f"at:{meta['racb_until']}"
+        assert ready_heads["racb"]["message"]["to"] == "program:[ap:OLDPRG]"
+
+        # Current uncovered-member control retained its original head!
+        assert ready_heads["neg"]["deadline_n"] == 1
+        assert ready_heads["neg"]["deadline_id"] == meta["neg_r"]
+    finally:
+        store.close()
+
+    # Required F5 binding failure (empty exts without F5 context) propagates BEFORE READY!
+    store_missing_f5 = _open_store(tmp_path / "missing_f5")
+    try:
+        notified_f5: list[str] = []
+        with pytest.raises(StateRefused) as err_f5:
+            Keeper(
+                store_missing_f5,
+                clock=lambda: 3000.0,
+                notify=notified_f5.append,
+                halt_lock_path=tmp_path / "no-halt.lock",
+                launch_unit=lambda _c: None,
+                exts=_empty_exts(),
+                catalog=_CATALOG,
+            ).run(passes=0, sleep=lambda _s: None)
+        assert err_f5.value.code == "required_piece_missing:F5"
+        assert notified_f5 == []
+    finally:
+        store_missing_f5.close()
+
+    # Missing supervision schema read failure propagates BEFORE READY (no healthy empty fallback!).
+    store_no_sup = Store.open(tmp_path / "no_sup" / "engine.sqlite3", create=True)
+    state_schema.ensure(store_no_sup)
+    try:
+        notified_sup: list[str] = []
+        with pytest.raises(Exception):
+            Keeper(
+                store_no_sup,
+                clock=lambda: 3000.0,
+                notify=notified_sup.append,
+                halt_lock_path=tmp_path / "no-halt.lock",
+                launch_unit=lambda _c: None,
+                catalog=_CATALOG,
+            ).run(passes=0, sleep=lambda _s: None)
+        assert notified_sup == []
+    finally:
+        store_no_sup.close()
+
 

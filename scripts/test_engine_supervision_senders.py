@@ -116,13 +116,25 @@ def test_bound_filler_context_send_ring_enforcement(
                 assert row["sender"] == sender
                 assert row["to"] == to_addr
 
+            tx.execute(
+                "INSERT INTO programs(id, kind, excluded_families, lifecycle) VALUES ('[ap:PRG001]', 'full', '[]', 'open')"
+            )
+
+            # Canonical recipients accepted via engine.msg.vocab.parse_recipient (standing, program, direct session)
+            for idx, canonical_to in enumerate(("ses_real", "role:desk", "role:allocator", "program:[ap:PRG001]")):
+                row, created = ctx.send_ring(
+                    tx, sender="engine", key=f"sup:canon-{idx}", to=canonical_to, wake="at:9999", body="ok", now=210.5 + idx * 0.1
+                )
+                assert created is True
+                assert row["to"] == canonical_to
+
             # Unowned key prefix -> key_family_not_owned
             with pytest.raises(StateRefused) as exc_key:
                 ctx.send_ring(tx, sender="engine", key="foreign:1", to="role:inbox", wake="at:9999", body="bad", now=210.0)
             assert exc_key.value.code == "key_family_not_owned"
 
-            # Non-reporting address -> invalid_argument
-            for bad_to in ("ses_real", "role:desk", "role:allocator", "program:[ap:PRG001]"):
+            # Malformed or retired recipient address -> invalid_argument
+            for bad_to in ("", "manager", "role:bogus", "program:not-ap", "has space"):
                 with pytest.raises(StateRefused) as exc_to:
                     ctx.send_ring(tx, sender="engine", key="sup:bad-to", to=bad_to, wake="at:9999", body="bad", now=211.0)
                 assert exc_to.value.code == "invalid_argument"

@@ -1364,7 +1364,7 @@ def test_deadline_claim_composes_claim_time_uncovered_inputs_via_owes_work_index
             _seed_session(tx, "ses_inbox", engine="opencode", role="inbox", seat="role:inbox", holds_seat=1)
             _seed_session(tx, "ses_worker", engine="opencode", role="worker")
             _seed_session(tx, "ses_clean", engine="opencode", role="worker")
-            tx.execute("UPDATE sessions SET covered_seq = 1 WHERE id IN ('ses_worker', 'ses_clean')")
+            tx.execute("UPDATE sessions SET covered_seq = 1, parent = 'ses_inbox' WHERE id IN ('ses_worker', 'ses_clean')")
 
             # Covered input (passed_seq=1 <= covered_seq=1) -> must NOT appear.
             m_cov = _insert_msg(tx, key="dl-cov", to="ses_worker", body="already covered")
@@ -1393,7 +1393,6 @@ def test_deadline_claim_composes_claim_time_uncovered_inputs_via_owes_work_index
                 1700000100.0,
                 "session start",
                 sender="ses_inbox",
-                to="role:inbox",
                 env={"OPENCODE_SESSION_ID": "ses_inbox"},
                 now=1700000000.0,
             )
@@ -1403,7 +1402,6 @@ def test_deadline_claim_composes_claim_time_uncovered_inputs_via_owes_work_index
                 1700000100.0,
                 "session start",
                 sender="ses_inbox",
-                to="role:inbox",
                 env={"OPENCODE_SESSION_ID": "ses_inbox"},
                 now=1700000001.0,
             )

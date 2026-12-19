@@ -844,6 +844,7 @@ def test_field_rows_name_each_column_once():
         "oc-payload-proxy.service": ("job:oc-payload-proxy", []),
         "oc-standing-recover.service": ("job:oc-standing-recover", ["own_failure", "notice", "standing_recover", "close"]),
         "oc-check-in.service": ("job:oc-check-in", ["own_failure", "notice"]),
+        "oc-allocator-check-in.service": ("job:oc-allocator-check-in", ["own_failure", "notice"]),
         "oc-seat-cutoff.service": ("job:oc-seat-cutoff", ["own_failure", "notice", "seat_cutoff_close"]),
         "oc-access-heal.service": ("job:oc-access-heal", ["own_failure", "notice", "access_heal"]),
         "oc-workflowy-tab.service": ("job:oc-workflowy-tab", ["own_failure", "notice", "workflowy_tab"]),
@@ -869,9 +870,9 @@ def test_field_rows_name_each_column_once():
         "oc-wfsize.service": ("job:oc-wfsize", ["own_failure", "notice"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 41
+    assert isinstance(raw_actors, list) and len(raw_actors) == 42
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 41
+    assert len(loaded_actors) == 42
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",

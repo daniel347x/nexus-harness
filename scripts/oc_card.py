@@ -316,7 +316,14 @@ def stop_parser() -> argparse.ArgumentParser:
         "--covers", required=True, metavar="M-N",
         help="delivered input covered (e.g. M-42); coverage alone is not program completion: a continuing lead uses --waiting",
     )
-    p.add_argument("--until", help="with --waiting: UTC ISO-8601 instant or finite epoch seconds later than now")
+    p.add_argument(
+        "--until",
+        help=(
+            "with --waiting: program stance timestamp only (UTC ISO-8601 instant or finite epoch seconds later "
+            "than now); does not set your supervision check-in promise (run `oc.sh checkin --until T` before "
+            "this covering stop for an intended check-in time)"
+        ),
+    )
     prose_flag(p, "--note", help="current last-stop explanation on sessions.stop_note for every session; also programs.stance_note for leads")
     p.add_argument("--close", action="store_true", help="request this session's own close in the same transaction")
     p.add_argument("--db", help="explicit engine store path")
