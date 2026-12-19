@@ -1850,12 +1850,14 @@ same quiet output (enriched with host session names without letting host records
   (`unmapped_role`) or exhausted (`ladder_exhausted`). In `clock` mode (default), refuses while an unreleased
   `ANALYST.wallclock` pass runs (exit 2), clears an active skip (`skip_clear`), builds the digest, writes
   `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `--socket` or `Room.program.notes_ap`),
-  and launches `oc_seat.sh quick --ladder ‹resolved SeatChoice.ladder› --row ANALYST.wallclock --no-wait --json` (omitting `--agent`
+  and launches `oc_seat.sh quick --ladder ‹resolved SeatChoice.ladder› --socket "[ap:PASS]" --program "[ap:ROOT]" --row ANALYST.wallclock --no-wait --json` (omitting `--agent`
   on default ladder starts so `oc_seat.cmd_quick` preserves program-scoped role bindings, records `requested_ladder`/`requested_rung`, and walks admission refusals,
   while preserving explicit `--agent` overrides). With `--mode tower` or `--mode veto`, starts without blocking on a running
   clock pass, builds no telemetry digest, leaves `optimizer_passes` untouched, writes
   `⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · ‹agent›` or
-  `⚡ QUICK · SIDE-CHANNEL VETO · HH:MM UTC · ‹agent›` (#prog-recon), and launches `oc_seat.sh quick --ladder ‹resolved SeatChoice.ladder› --row ANALYST.{tower|veto} --no-wait --json --keep-open`.
+  `⚡ QUICK · SIDE-CHANNEL VETO · HH:MM UTC · ‹agent›` (#prog-recon), and launches `oc_seat.sh quick --ladder ‹resolved SeatChoice.ladder› --socket "[ap:PASS]" --program "[ap:ROOT]" --row ANALYST.{tower|veto} --no-wait --json --keep-open`.
+  Here PASS is the newly captured pass socket; ROOT is its program. This launch socket is not the
+  parent operand supplied to `optimizer start --socket "[ap:PARENT]"`.
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none [--why-file F]`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--all] [--json]`:
   appends declarations (`done`, `skip`, `skip_clear`, `release`) to `optimizer_passes` in `engine.sqlite3` via
@@ -1879,8 +1881,8 @@ same quiet output (enriched with host session names without letting host records
   `background_seat_policy.neon_allowed` (`ANALYST.wallclock`, `oc_optimizer.fleet`) + conditional pre-capture
   `engine.neon_gate.require_open`, chooses via `oc_seat_posture.choose_seat(..., prefer_quick=True)` on
   `wallclock_optimizers` (exiting 0 waiting with zero socket when exhausted), captures its socket beneath `role:primary`'s
-  socket, and launches in-process via attested `oc_seat.cmd_quick` with `agent=None, ladder=‹resolved SeatChoice.ladder›, row="ANALYST.wallclock"`
-  (stamping `requested_ladder`/`requested_rung` and walking admission refusals). The once-over concludes with
+  socket, and launches in-process via attested `oc_seat.cmd_quick` with `agent=None, socket=socket_ap, program=None, ladder=‹resolved SeatChoice.ladder›, row="ANALYST.wallclock"`
+  (`socket_ap` is the captured pass socket; the call stamps `requested_ladder`/`requested_rung` and walks admission refusals). The once-over concludes with
   `oc.sh card --done --covers M-‹n› --close` (never `oc.sh optimizer done`).
 - `install [--dry-run]`: validates `oc-optimizer.{service,timer}` through the X-12 `oc_tripwire.check_timer_registry_for_enable`
   gate, writes `scripts/systemd/oc-optimizer.{service,timer}`, and enables the timer, as `oc.sh engine install` does. A new

@@ -1,6 +1,8 @@
 """Current parser contracts for the repaired operator-guide sections."""
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
@@ -146,6 +148,25 @@ def test_reference_layout_names_catalog_registration_not_agent_files():
     for current in ("config/agents.toml", "agent_catalog", "rendered",
                     "agents/prompts/**", "agents/memory/*.md"):
         assert current in row
+
+
+@pytest.mark.parametrize("row", ("ANALYST.wallclock", "ANALYST.{tower|veto}"))
+def test_optimizer_launch_reference_includes_captured_socket_and_program(row):
+    text = _section("The wall-clock optimizer: `oc.sh optimizer`")
+    command = next(
+        part for part in text.split("`")
+        if part.startswith("oc_seat.sh quick ") and f"--row {row}" in part
+    )
+    assert '--socket "[ap:PASS]"' in command
+    assert '--program "[ap:ROOT]"' in command
+
+
+def test_optimizer_once_over_reference_names_its_captured_socket_not_a_parent():
+    text = " ".join(_section("The wall-clock optimizer: `oc.sh optimizer`").split())
+    once_over = text.split("- `once-over [--dry-run]`:", 1)[1].split("- `install ", 1)[0]
+    assert "socket=socket_ap, program=None" in once_over
+    assert "pass socket" in text
+    assert "parent operand" in text
 
 
 def test_manager_fork_reference_names_conditional_boundary_and_title():
