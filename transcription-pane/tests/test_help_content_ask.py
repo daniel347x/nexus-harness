@@ -488,6 +488,37 @@ def test_brief_glossary_does_not_promote_authored_registry_rows_to_current_readi
     assert "the current Briefs are the current Conductor's" not in text
 
 
+def test_boom_help_uses_explicit_options_without_environment_or_removed_scope_flags() -> None:
+    text = "\n".join(_load_help_strings())
+    for retired in (
+        "OC_VIEW_FIND_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_ANSWER_AGENT",
+        "OC_VIEW_HELPER_AGENT", "OC_VIEW_COMBINER_MODEL", "--no-chinese",
+        "An unknown agent warns and takes the ladder",
+    ):
+        assert retired not in text
+    tool = "\n".join(_load_help_strings(entry_id="tool-mode"))
+    for option in ("--answer-agent", "--research-agent", "--helper-agent", "--combiner-model"):
+        assert option in tool
+    assert "no environment twins" in tool
+
+
+def test_finder_help_describes_fresh_programless_search_without_company_inheritance() -> None:
+    text = "\n".join(_load_help_strings(entry_id="find"))
+    assert "fresh Room/History index" in text
+    assert "no one-hour answer cache" in text
+    assert "programless with an empty exclusions list" in text
+    assert "automatic exclusion-policy inheritance remains unresolved" in text
+    assert "renewed every six hours" not in text
+
+
+def test_boom_tool_help_preserves_declared_exclusions_and_actual_web_guidance() -> None:
+    text = "\n".join(_load_help_strings(entry_id="tool-mode"))
+    assert "Room.program(P).excluded_families" in text
+    assert "read_stage_exclusions" in text
+    assert "no web lookups when those exclusions are nonempty" in text
+    assert "no fixed Haiku-only helper rule" in text
+
+
 def test_brief_and_promotion_help_keeps_projection_gaps_separate_from_kind() -> None:
     brief = "\n".join(_load_help_strings(entry_id="cd-r-brief"))
     for current in ("--brief", "explicit invocation", "briefs_known", "not known"):
