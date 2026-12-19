@@ -140,10 +140,10 @@
   function castBlock(cast) {
     const box = el('div', 'boom-question-cast');
     box.append(el('p', 'boom-question-cast-note',
-      'Choices apply when this starts a new question boom. The same question answered within the hour, or one already building, returns its original agents; reopening a stored answer or a running boom never changes them.'));
+      'Choices are agent requests for a new question boom, subject to the owner’s live stage choice. Reopening a stored answer does not reassign its agents.'));
     const out = { box, answerSelect: null, gatherSelect: null };
     if (cast?.error) {
-      box.append(el('p', 'boom-question-cast-note', 'Model choices are unavailable right now (' + cast.error + '); the boom’s defaults will answer.'));
+      box.append(el('p', 'boom-question-cast-note', 'Model choices are unavailable right now (' + cast.error + '); the chooser supplies no new agent choice.'));
       return out;
     }
     if (!cast?.entries) return out;

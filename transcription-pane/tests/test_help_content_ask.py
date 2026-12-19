@@ -107,6 +107,34 @@ def test_gatherer_glossary_describes_an_agent_request_not_a_fixed_override():
     assert "current stage choice" in value
 
 
+def test_app_boom_picker_help_distinguishes_displayed_defaults_from_agent_requests():
+    strings = _load_help_strings(entry_id="boom-pane")
+    value = next(text for text in strings if text.startswith("The question window offers"))
+    for retired in ("permitted cast", "one already building, returns its original agents"):
+        assert retired not in value
+    for current in ("static", "Default sends no explicit agent choice", "agent name", "live stage choice"):
+        assert current in value
+
+
+def test_app_boom_cast_help_does_not_claim_program_policy_filtering():
+    strings = _load_help_strings(entry_id="boom-pane")
+    value = strings[strings.index("The cast list") + 1]
+    for retired in ("resolved defaults", "never offered", "offered no Chinese-provider model"):
+        assert retired not in value
+    for current in ("STAGE_LADDERS", "runnable", "reason", "renders every returned entry",
+                    "companyFacing", "nonChinese", "null", "not a program-filtered permitted cast",
+                    "remains required"):
+        assert current in value
+
+
+def test_app_boom_picker_messages_do_not_promise_cached_agents_or_a_successful_default():
+    source = (PANE_DIR / "static" / "boom-question.js").read_text(encoding="utf-8")
+    assert "one already building, returns its original agents" not in source
+    assert "the boom’s defaults will answer" not in source
+    for current in ("Choices are agent requests", "live stage choice", "the chooser supplies no new agent choice"):
+        assert current in source
+
+
 def test_asked_help_uses_current_count_and_normalized_preview():
     strings = _load_help_strings(entry_id="asked")
     operands = strings[strings.index("The prompt goes in") + 1]
