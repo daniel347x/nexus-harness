@@ -155,6 +155,35 @@ def test_fresh_worker_help_names_current_quick_input_and_separate_socket_prompt(
         assert current in text
 
 
+@pytest.mark.parametrize("entry_id", ["ps-f-helpers", "ps-r-arm"])
+def test_helper_shape_uses_pool_choice_not_a_fixed_go_default(entry_id):
+    text = " ".join(_load_help_strings(entry_id=entry_id))
+    assert "room left at start" in text
+    assert "company-facing" in text
+    assert "outage order" in text
+    assert "DeepSeek V4.1 Flash · max, on Go" not in text
+
+
+def test_cast_glossary_distinguishes_subscription_pools_from_outage_order():
+    strings = _load_help_strings()
+    value = strings[strings.index("CAST") + 1]
+    assert "four DeepSeek subscription pools" in value
+    assert "room left at start" in value
+    assert "separate outage order" in value
+    assert "where DeepSeek may implement" in value
+
+
+def test_helper_help_distinguishes_agent_request_from_fixed_pool_model():
+    strings = _load_help_strings(entry_id="ps-f-helpers")
+    assert "Pool request" in strings
+    value = strings[strings.index("Pool request") + 1]
+    assert "--agent quick-ds41go-flash" in value
+    assert "--model" in value
+    assert "config/agents.toml" in value
+    assert "not a universally required flag" in value
+    assert "not a successful-start receipt" in value
+
+
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
     value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))

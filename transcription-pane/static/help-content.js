@@ -4093,8 +4093,11 @@ window.opcHelpContent = {
           {
             id: 'ps-f-helpers', cat: 'ib-record', name: 'Helpers', small: true,
             in: 'Legwork for a worker: a sweep, a batch of reads, a test run. The worker keeps the thinking and owns what they change.',
-            lives: 'DeepSeek V4.1 Flash · max, on Go (`quick-ds41go-flash`), then its [[outage order]]; in a [[company-facing]] program, Claude Haiku 5.5 · max.',
+            lives: 'CAST [ap:DDXU5A] owns the helper policy and outage order: ordinary DeepSeek work uses its four subscription pools by room left at start, not a fixed Go default. In a company-facing program, retain CAST\'s Claude Haiku policy. Actual program exclusions, pool closures and the authorized cast still apply.',
             back: 'CAST [ap:DDXU5A], its helper paragraph: the one place that names them.',
+            fields: [
+              ['Pool request', 'A request such as `--agent quick-ds41go-flash` can join the matching consecutive pooled ladder group rather than pin Go. For a deliberate fixed-pool request allowed by CAST, pass the registered model from `config/agents.toml` through `agent_catalog` with `--model`; this is not a universally required flag or permission to bypass actual exclusions and closures. A request is not a successful-start receipt.'],
+            ],
           },
         ],
       },
@@ -4340,7 +4343,7 @@ window.opcHelpContent = {
           {
             id: 'ps-r-arm', cat: 'ib-in', name: 'Arming helper', small: true, tag: 'F9',
             in: 'Compares each piece of the standing prompt with the spec, word for word and field for field, and each acceptance file\'s bytes, before the relay starts.',
-            lives: 'CAST\'s helper default: DeepSeek V4.1 Flash · max, on Go.',
+            lives: 'CAST [ap:DDXU5A] owns the helper choice: eligible DeepSeek subscription pools by room left at start, not Go first; its company-facing policy and outage order remain.',
             back: 'The relay guidance [ap:24ZVP5], *Arming*; CAST [ap:DDXU5A].',
           },
           {group: 'The legs', sub: 'the relay runs them', cat: 'ib-answer'},
@@ -7420,7 +7423,7 @@ window.opcHelpContent = {
         {term: 'Planner', also: ['planners', 'spine planner', 'support planner'], text: 'An agent for a planning job: the spine planner proposes or checks the primary pieces, the support planner the assistance around them. Most programs need neither at the start.'},
         {term: 'Heavy path', text: 'A worker dispatched to read its own manual, clauses and material, with no prompt author. Kept as an exception, its reason written down; never for a DeepSeek leg.'},
         {term: 'Brief Template', also: ['Brief Templates', 'Universal Brief Template'], text: 'Reusable Brief wording for a program\'s shape, cited by handle in a Brief and followed by its Conductor: the Universal Brief Template [ap:CDRDBM], its DeepSeek variant [ap:64LSA4], RELAY SERIES [ap:L3WEGW].'},
-        {term: 'CAST', text: 'The page of every registered agent and its model, [ap:DDXU5A]: the helper default and its outage order, the DeepSeek routes, and where DeepSeek may implement: a relay series\' step-down legs (under RELAY SERIES), or a program you name for it (under the DeepSeek template\'s guardrails).'},
+        {term: 'CAST', text: 'The authored cast guide [ap:DDXU5A]: the helper policy, four DeepSeek subscription pools chosen by room left at start and the separate outage order; the DeepSeek routes, and where DeepSeek may implement: a relay series\' step-down legs (under RELAY SERIES), or a program you name for it (under the DeepSeek template\'s guardrails).'},
         {term: 'Outage order', also: ['fallback', 'fallbacks'], text: 'The seats tried next, in order, when one fails to start or is refused (an outage, a quota, a 402). CAST names them, for helpers and for DeepSeek.'},
         {term: 'Thinking level', also: ['level', 'levels'], text: 'How hard a model thinks: low, medium, high, xhigh or max. The agent name carries it: `quick-sol61-high` is GPT-6.1 Sol at high.'},
       ]},
