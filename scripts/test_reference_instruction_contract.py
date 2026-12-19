@@ -111,6 +111,49 @@ def test_reading_seat_examples_separate_assignment_from_generation_resume():
     assert "no pre-pass-specific extension" in text
 
 
+def test_manifest_base_reference_describes_literal_input_and_actual_session_identity():
+    text = " ".join(_section("Seat bases, follow-ups and live model preflight").split())
+    assert "- **Manifest seat bases" in text
+    base = text.split("- **Manifest seat bases", 1)[1].split("- **Thinking level", 1)[0]
+    for current in ("## Manifest", "literal text", "role: base", "Manifest page as its socket",
+                    "actual session id", "new create key", "not content-addressed reuse",
+                    "does not parse or render", "automatic rendering and item-error parity"):
+        assert current in base
+    for obsolete in ("kind=warm", "answers `ACK`", "byte-identical `create` reuses"):
+        assert obsolete not in base
+
+
+def test_reading_reference_does_not_teach_a_snapshot_handle_as_a_base_session():
+    text = " ".join(_section("Read once, independent seat jobs").split())
+    assert "`sb-" not in text
+    assert "actual returned base session id" in text
+    assert "Manifest AP is the input page, not the native session id" in text
+
+
+def test_reading_reference_uses_native_usage_not_seat_info_for_cache_comparisons():
+    text = " ".join(_section("Read once, independent seat jobs").split())
+    assert "`oc.sh seat info` shows the first" not in text
+    for current in ("`oc.sh seat info ID` reads declared Room session fields",
+                    "`--tail N` is display-only", "actual native assistant-call usage",
+                    "not a generated cache-hit account", "not an automatic CLI report"):
+        assert current in text
+
+
+def test_reading_reference_describes_room_warmth_and_queued_notices_not_idle_calls():
+    text = " ".join(_section("Read once, independent seat jobs").split())
+    assert "**Owned Claude base warmth.**" in text
+    warmth = text.split("**Owned Claude base warmth.**", 1)[1].split(
+        "**Cache evidence.**", 1
+    )[0]
+    for current in ("Room.warm_bases", "waiting rings", "context_at", "50 minutes",
+                    "job:oc-base-warm", "queued Mail notice", "not a direct native call",
+                    "only a sealed program", "not done or halted", "release SESSION",
+                    "arm SESSION --max-age SECONDS"):
+        assert current in warmth
+    for obsolete in ("idle-only call", "until owner release, program done/halted/sealed"):
+        assert obsolete not in warmth
+
+
 def test_seat_follow_up_reference_uses_real_room_and_input_contract():
     text = _section("Seat bases, follow-ups and live model preflight")
     for obsolete in ("--check-only", 'resume SID --socket', "fork a fresh seat past"):

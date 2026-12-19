@@ -315,23 +315,35 @@ Additional reading needs an explicit assignment and write authority. Steering se
 does not reassign the recorded socket. There is no pre-pass-specific extension act or extension receipt
 that enforces a reading-only role. Verify the actual input's completion before another fork: later forks
 inherit completed reading; earlier jobs do not change. A new reading seat is another explicit choice.
-Manifest-built `sb-…` snapshots/helpers remain a separate path. A fork may change thinking level before its first prompt.
+Manifest bases use the actual returned base session id too: the Manifest AP is the input page, not the native session id.
+A fork's supported thinking-level request is described below; it is not a cache-hit certificate.
 
 Native Claude forks keep their base's login and monthly/annual credential route through the existing
-parent-affinity rule, not the allocator's new-work default. Fresh work keeps that default. After a warm host
-restart for health `seat_fork_login`, commission `oc.sh base_warm install` once: future native pre-passes and
-sources actually forked by seats/Conductors get a fixed tiny idle-only call after 50 quiet minutes, until owner
-release, program done/halted/sealed, or eight hours since real fork use. `base_warm release cc-UUID` stays off
-until explicit `arm`; `status`, `arm --max-age SECONDS` and timer `disable` provide the controls. Installation enrolls no old
-sessions. OpenCode warming stays off. Full operation: `claude-headless-host.md`, *Owned fork-base warmth*.
+parent-affinity rule, not the allocator's new-work default. Fresh work keeps that default.
 
-`oc.sh seat info` shows the first **NEW model call** account (tools allowed), against the last completed call
-in that fork's copied history: raw input/read/write/full-input, **new-input cached %** and **base-input coverage %**.
-Coverage is approximate and can exceed 100%. OpenCode labels ≥90% coverage HIT, <10% MISS, otherwise PARTIAL;
-Claude retains its separate 95% convention. Missing evidence says PENDING/UNAVAILABLE with a reason. A MISS changes
-cost, never permission or inherited reading; recall alone is not a HIT, and a HIT does not prove socket obedience.
-Level/date/runtime/provider retention can make a fork cold; no TTL or universal warmth is promised. Follow-up spend
-and text remain follow-up-only; any displayed fork account is labelled original, not follow-up warmth.
+**Owned Claude base warmth.** `oc.sh base_warm` reads `Room.warm_bases`, Claude program-seat holders and
+their waiting rings. An open Claude session is retained by an active horizon or waiting rings on its held
+program seat, unless released or its program is sealed. A close request also stops retention; only a sealed program
+stops it through the program-lifecycle check, not done or halted stance. The default explicit horizon is eight hours.
+When due, the warmer sends one keyed queued Mail notice as `job:oc-base-warm`, not a direct native call.
+It skips an existing waiting/passing warm notice, a warm notice created within 50 minutes, or a completed-call
+`context_at` within 50 minutes; null `context_at` does not skip. `oc.sh base_warm release SESSION` stays off
+until explicit `oc.sh base_warm arm SESSION --max-age SECONDS`. `status [--all] [--json]` reads the recorded
+retention and due facts; `install` and `disable` manage the timer through the unit registry without enrolling old sessions
+or clearing retention rows. This is a Claude-only mechanism, not OpenCode warming. A queued notice is not completed
+cache maintenance or proof of the required work-aware quiet settlement and coverage. Full operation:
+`claude-headless-host.md`, *Companion Claude CLIs*.
+
+**Cache evidence.** `oc.sh seat info ID` reads declared Room session fields; `--tail N` is display-only,
+not a generated cache-hit account. Use actual native assistant-call usage for the first **NEW model call**
+(tools allowed), against the last completed call in that fork's copied history. The authored comparison in
+[ap:MCC7MG] uses raw input/read/write/full-input, **new-input cached %** and **base-input coverage %**.
+Coverage is approximate and can exceed 100%. Its OpenCode convention is ≥90% coverage HIT, <10% MISS,
+otherwise PARTIAL; the separate Claude convention is 95%. This is not an automatic CLI report.
+Missing evidence stays PENDING/UNAVAILABLE with a reason. A MISS changes cost, never permission or inherited reading;
+recall alone is not a HIT, and a HIT does not prove socket obedience. Level/date/runtime/provider retention can make a
+fork cold; no TTL or universal warmth is promised. Follow-up spend and text remain follow-up-only; a retained original
+fork comparison is not evidence of follow-up warmth.
 
 `oc.sh cache_check` keeps its simple-turn diagnostic; its opt-in feature smoke is for explicitly owned scratch
 inputs and real post-merge proof, not something ordinary dispatch/wait runs automatically. Upgrade `--check`
@@ -340,15 +352,19 @@ changes need no service restart; installed plugin/config changes still use the e
 
 ## Seat bases, follow-ups and live model preflight
 
-- **OpenCode seat bases (`create`, `fork --base`, `list`):** `oc.sh seat create` renders the one fenced block
-  under `## Manifest` on the conductor's seat-base node (`oc_pack.parse_manifest`: `map [ap:…]` required, optional
-  `skyview [ap:…]`, then `note | ap | file | dock | estate | symbol | render | text` in reading order; never a worker
-  clause), sends it to a parked top-level OpenCode session (`kind=warm`; the model answers `ACK`) and records the base
-  in `engine.sqlite3` (read via `Room`; the old standalone seat-base JSON map is retired; [ap:MCC7MG], [ap:QBMHEQ]).
-  A byte-identical `create` reuses a live parked session; an unknown or gone handle stops loudly (`create` again).
-  Nothing is kept warm and provider retention is not promised; a MISS never blocks a job or removes inherited reading.
-  `fork --base ‹id› --socket "[ap:S]"` forks the parked top-level session (keeping the prompt-cache key shared with its
-  source) and sends the one worker line (read the Primary Worker Clause, then your socket).
+- **Manifest seat bases (`create`, `fork --base`, `list`):** `oc.sh seat create` reads from the
+  `## Manifest` heading through the end of the conductor's input note and sends that section as literal text
+  in the base's first Mail input. It records `role: base`, the program and the Manifest page as its socket,
+  retains the session after a done stop, and prints the actual session id. Each invocation makes a new create key,
+  not content-addressed reuse. The command does not parse or render the resource grammar: the assigned map,
+  SkyView and material order and the base's actual reading Result remain distinct. Full automatic rendering and
+  item-error parity remain required features, not effects of a successful create ([ap:MCC7MG], [ap:QBMHEQ]).
+  Use `oc.sh seat list --program "[ap:PROG]" --role base` for the open Room inventory.
+  `fork --base ACTUAL_BASE_SESSION_ID --socket "[ap:S]"` assigns a new job to the copied conversation; its
+  first input names the base, role, job socket and recorded program, not the full job briefing. The socket supplies
+  that authority. Add `--keep-open` when later assignments to the fork are intended. Read the base's Result before
+  claiming its material was loaded, and reconcile actual Room session and Mail facts after an uncertain start
+  before choosing a continuation or replacement. Provider retention and a cache hit are not promised.
 - **Thinking level (`--variant`):** fresh `create` and `dispatch` use the selected request from the chooser.
   Agent model/effort defaults come from `config/agents.toml` through `agent_catalog`, not generated Markdown.
   A selected ladder candidate can supply its effort; an explicit `--variant` takes precedence there.
