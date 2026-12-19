@@ -288,18 +288,34 @@ async def write_birth(
 
 # ----------------------------------------------------------------------------- stop verb (I-7)
 
+STOP_ROLE_HELP = (
+    "A program lead uses --waiting to cover an input while the program continues, and --done only when the "
+    "whole program is finished. A lead's --done writes programs.stance='done' and emits stop-done to role:inbox "
+    "even without --close. It auto-seals an open, unpaused quick program with no Keep mark. "
+    "Non-lead workers retain ordinary --done input coverage and their normal --close."
+)
+
 
 def stop_parser() -> argparse.ArgumentParser:
     from oc_common import prose_flag
 
     p = argparse.ArgumentParser(
         prog="oc.sh card",
-        description="Declare a session stop covering M-<n> (I-7).",
+        description="Declare a session stop covering M-<n> (I-7). " + STOP_ROLE_HELP,
     )
     kind_group = p.add_mutually_exclusive_group(required=True)
     for kind in STOP_KINDS:
-        kind_group.add_argument(f"--{kind}", dest="stop_kind", action="store_const", const=kind)
-    p.add_argument("--covers", required=True, metavar="M-N", help="message id covered by this stop (e.g. M-42)")
+        kind_group.add_argument(
+            f"--{kind}", dest="stop_kind", action="store_const", const=kind,
+            help={
+                "done": "program lead: finish the whole program; non-lead worker: finish the handled input",
+                "waiting": "cover the input while the program continues",
+            }.get(kind),
+        )
+    p.add_argument(
+        "--covers", required=True, metavar="M-N",
+        help="delivered input covered (e.g. M-42); coverage alone is not program completion: a continuing lead uses --waiting",
+    )
     p.add_argument("--until", help="with --waiting: UTC ISO-8601 instant or finite epoch seconds later than now")
     prose_flag(p, "--note", help="optional stance note")
     p.add_argument("--close", action="store_true", help="request this session's own close in the same transaction")
@@ -470,7 +486,8 @@ def parser() -> argparse.ArgumentParser:
             "With no program handle, `oc.sh card` is instead every session's covering stop: "
             "oc.sh card (--done | --partial | --failed | --halted | --waiting [--until T] | --handoff) "
             "--covers M-<n> [--note …] [--close]; it marks your inputs through M-<n> handled, so they are "
-            "never carried to your successor (`oc.sh card --covers M-1 --help` shows its options)."
+            "never carried to your successor (`oc.sh card --covers M-1 --help` shows its options). "
+            + STOP_ROLE_HELP
         ),
     )
     p.add_argument("program", help='bracketed program handle, e.g. "[ap:Y3DWY2]"')
@@ -772,7 +789,7 @@ def _is_stop_invocation(argv: Sequence[str]) -> bool:
 #   id=oc-card@main,
 #   slice_labels=opc-basic,opc-cards-reports,opc-program-core,
 #   kind=ast,
-#   comment=CLI entry dispatching oc.sh card between the I-7 stop verb (one consumer per closed pair: oc_seal.finish or I-8 stops) and card prose/typed Owed mode with loud oc_freeze.pin_node (EXIT_PIN_FAILED=7); retired wait, --running, and --by are rejected.,
+#   comment=CLI entry dispatching oc.sh card between I-7 stops and card prose/typed Owed mode; help distinguishes a continuing lead's waiting coverage from whole-program done (stance and inbox notice, with conditional quick auto-seal), preserving ordinary non-lead done closes and one post-commit consumer per closed pair. Loud pin failures remain EXIT_PIN_FAILED=7; retired wait, --running, and --by are rejected.,
 # ]
 def main(
     argv: Sequence[str] | None = None,

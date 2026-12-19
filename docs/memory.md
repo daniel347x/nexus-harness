@@ -80,7 +80,7 @@ Dan's one-hour bounded-job cutoff closes an unfinished claims session and report
 
 Launch and seating acts write O22 check-in deadlines; `oc.sh checkin [--until T]` refreshes them. They surface unfinished work without a quiet-time heuristic. The Manager's explicit response is `oc.sh seat close ‹S›` or `oc.sh room close ‹S›`.
 
-Every handled input ends with `oc.sh card --‹kind› --covers M-‹n›`. Claim writers, engine-daily sessions and finished run workers use `--close`. Rerun a refused or tool-timed-out stop; on `not known`, leave the report and end the turn. A ring records a later wake without a waiting shell.
+Every handled input ends with `oc.sh card --‹kind› --covers M-‹n›`. A program lead uses `--waiting --covers M-‹n›` while the program continues; its `--done` declares the whole program finished, writes `programs.stance='done'` and emits `stop-done` to `role:inbox` even without `--close`. Non-lead claim writers, engine-daily sessions and finished run workers retain ordinary `--done` input coverage and use `--close`. Conditional quick auto-seal is described in [program-cards.md](program-cards.md). Rerun a refused or tool-timed-out stop; on `not known`, leave the report and end the turn. A ring records a later wake without a waiting shell.
 
 ## Stores, retention and Git
 

@@ -8,6 +8,54 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent
 
 
+@pytest.mark.parametrize("argv", [["--help"], ["--covers", "M-1", "--help"]])
+def test_card_help_distinguishes_program_finish_from_input_coverage(argv, capsys):
+    import oc_card
+
+    with pytest.raises(SystemExit) as stopped:
+        oc_card.main(argv)
+    assert stopped.value.code == 0
+    text = " ".join(capsys.readouterr().out.split()).lower()
+    for wording in (
+        "program lead", "--waiting", "while the program continues",
+        "whole program is finished", "programs.stance", "stop-done", "role:inbox",
+        "open, unpaused quick program", "no keep mark", "non-lead workers",
+    ):
+        assert wording in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "agents/prompts/conductor.md",
+        "agents/prompts/worker_doctrine.md",
+        "docs/program-cards.md",
+        "docs/conductor-return-loop.md",
+        "docs/memory.md",
+        "docs/architecture/opc-session-lifecycle.md",
+    ],
+)
+def test_shared_stop_teaching_separates_continuing_lead_from_finished_program(path):
+    text = " ".join((SCRIPTS.parent / path).read_text(encoding="utf-8").split())
+    assert "--waiting --covers" in text
+    assert "while the program continues" in text
+    assert "whole program" in text
+    assert "stop-done" in text
+
+
+@pytest.mark.parametrize("profile", ["opencode_conductor", "claude_conductor", "agy_conductor"])
+def test_fresh_conductor_composition_keeps_program_finish_distinction(profile):
+    import prompt_composer
+
+    text = prompt_composer.compose(profile, strict=True)["text"]
+    for wording in (
+        "--waiting --covers", "while the program continues", "whole program is finished",
+        "programs.stance", "stop-done", "role:inbox", "open, unpaused quick program",
+        "no Keep mark", "Non-lead workers",
+    ):
+        assert wording in text
+
+
 @pytest.mark.parametrize("path", ["oc_map_refresh.sh", "_oc_wsl_env.sh"])
 def test_launcher_comments_name_current_wrappers(path):
     source = (SCRIPTS / path).read_text(encoding="utf-8")

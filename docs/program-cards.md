@@ -8,14 +8,18 @@ The one card schema has no per-card quick/full discriminator. The program's kind
 
 ## Stop after handling an input
 
-Every session ends a handled input through the same stop door:
+Every session ends a handled input through the same stop door, but the outcome depends on the caller's actual seat hold.
+A program lead uses `--waiting --covers M-‹n›` while the program continues. Use `--done` only when the whole program
+is finished: a held lead's stop writes `programs.stance='done'` and emits a `stop-done` notice to `role:inbox`,
+even without `--close`. Non-lead workers retain ordinary `--done` input coverage and their normal finished-worker closes.
 
 ```text
+oc.sh card --waiting --covers M-‹n›
+# --done declares program completion for a lead; ordinary input completion for a non-lead worker
 oc.sh card --done --covers M-‹n›
 oc.sh card --partial --covers M-‹n›
 oc.sh card --failed --covers M-‹n›
 oc.sh card --halted --covers M-‹n›
-oc.sh card --waiting --covers M-‹n›
 oc.sh card --handoff --covers M-‹n›
 oc.sh card --done --covers M-‹n› --close
 ```
@@ -24,7 +28,10 @@ Run through `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scri
 
 `--close` requests the caller's own close; job-started one-shot sessions and finished counted workers use it. The engine stop follows the commit, with the caller stopped last where the act returns a cohort. A close request is a stored act, not an inference that the OS process has ended.
 
-**Quick completion:** a quick lead's `--done` seals its program automatically unless its Keep mark holds it. The same seal hooks run as the explicit seal. This is not inferred from the last chat line or a Result heading.
+**Quick completion:** a held lead's `--done` auto-seals an open, unpaused quick program with no Keep mark.
+A paused or kept quick program does not auto-seal through this predicate; its lead's `--done` still declares the
+whole program finished and emits the notice. The same seal hooks run as the explicit seal. Neither waiting rings,
+omitting `--close`, the last chat line nor a Result heading changes the meaning of the lead's `--done`.
 
 Rerun a refused or tool-timed-out stop. On a `not known` refusal, preserve the Result and end the turn. A launch/seating act wrote the initial O22 deadline; `oc.sh checkin [--until T]` refreshes it. A passed deadline surfaces unfinished work to its declared recipient; the Manager's explicit close is `oc.sh seat close ‹S›` or `oc.sh room close ‹S›`. `oc.sh ring --on M-‹n›` and `--at T` record later wakes without keeping a shell running.
 

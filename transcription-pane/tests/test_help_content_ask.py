@@ -583,6 +583,17 @@ def test_conductor_mode_lead_names_existing_promotion_without_claiming_projectio
     assert "automatic registry, archive and Brief projection remain unresolved" in text
 
 
+def test_conductor_help_separates_lead_input_coverage_from_whole_program_finish():
+    text = "\n".join(_load_help_strings(entry_id="cd-how"))
+    for wording in (
+        "oc.sh card --waiting --covers M-<n>",
+        "while the program continues", "whole program is finished",
+        "programs.stance", "stop-done", "role:inbox", "without --close",
+        "open, unpaused quick program", "no Keep mark", "Non-lead workers",
+    ):
+        assert wording in text
+
+
 def test_active_allocator_help_does_not_teach_retired_lifecycle_or_queue_flags() -> None:
     text = "\n".join(_load_help_strings(entry_id="allocator"))
     for retired in (

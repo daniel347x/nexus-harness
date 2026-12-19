@@ -43,7 +43,7 @@ oc.sh checkin [--until TIME] [--json]
 
 ## Worker return and Conductor wake
 
-1. Every session finishes a handled input through the stop door (`oc.sh card --done|--partial|--failed|--halted|--waiting|--handoff --covers M-‹n› [--close]`; see [program-cards.md](program-cards.md)).
+1. Every session finishes a handled input through the stop door. A program lead uses `oc.sh card --waiting --covers M-‹n›` while the program continues; its `--done` declares the whole program finished, writes `programs.stance='done'` and emits `stop-done` to `role:inbox` even without `--close`. Non-lead workers retain ordinary `--done` covering closes. Other actual outcomes remain `--partial`, `--failed`, `--halted` and `--handoff`; see [program-cards.md](program-cards.md) for conditional quick auto-seal.
 2. Covering M1 releases every `covered:M1` ring waiting on that message (including the ring `oc.sh step` or `oc_seat.dispatch_two_tx` armed for `program:[ap:P]`).
 3. If the session closes before covering M1 (for example via `oc.sh seat close` or `job:oc-seat-cutoff`), core fires `covered:M1` with `rang_on='closed'` so the waiter still learns the outcome without polling.
 4. The one engine loop delivers waiting messages and fired rings to `program:[ap:P]`'s current seat holder (`oc.sh room` is the sole read path for message, ring and session state). A hand-over moves the `program:[ap:P]` seat hold to the successor Conductor, so pending rings belong to the new holder automatically.
