@@ -56,6 +56,49 @@ console.log(JSON.stringify(out));
     return json.loads(proc.stdout)
 
 
+def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
+    strings = _load_help_strings(entry_id="tool-mode")
+    value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))
+    assert "Claude Opus 5.5 at xhigh by default" not in value
+    for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
+        assert current in value
+
+
+def test_boom_stage_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
+    strings = _load_help_strings(entry_id="boom-stages")
+    value = next(text for text in strings if text.startswith("Two readers, always both"))
+    assert "Claude Opus 5.5 at xhigh by default" not in value
+    for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
+        assert current in value
+
+
+def test_delta_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
+    strings = _load_help_strings(entry_id="boom-stages")
+    value = next(text for text in strings if text.startswith("- **The question's delta.**"))
+    assert "Claude Opus 5.5 at xhigh by default" not in value
+    for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
+        assert current in value
+
+
+def test_answerer_glossary_uses_live_stage_choice_not_a_fixed_model_default():
+    strings = _load_help_strings()
+    value = strings[strings.index("Answering agent") + 1]
+    assert "Claude Opus 5.5 at xhigh by default" not in value
+    for current in ("choose_boom_seat", "current `boom_answerers` role", "--answer-agent", "request"):
+        assert current in value
+
+
+def test_tool_stage_lifecycle_help_does_not_promise_frozen_choices_or_same_seat_nudges():
+    strings = _load_help_strings(entry_id="tool-mode")
+    value = next(text for text in strings if text.startswith("- Seat lifecycle"))
+    for retired in ("seats are chosen once up front", "clean missing deliverable nudges the same seat", "97%"):
+        assert retired not in value
+    for current in ("prepare_seats", "initial plan", "run_stage_seat", "each new attempt",
+                    "attempt's deliverable", "at most two attempts", "same-seat completion nudge",
+                    "not implemented", "login health", "_check_answerer_quota", "non-Claude"):
+        assert current in value
+
+
 def test_asked_help_uses_current_count_and_normalized_preview():
     strings = _load_help_strings(entry_id="asked")
     operands = strings[strings.index("The prompt goes in") + 1]
