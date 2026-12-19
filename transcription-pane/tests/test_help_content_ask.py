@@ -184,6 +184,28 @@ def test_helper_help_distinguishes_agent_request_from_fixed_pool_model():
     assert "not a successful-start receipt" in value
 
 
+@pytest.mark.parametrize("entry_id", ["ps-f-conductor", "ps-r-conductor"])
+def test_conductor_shapes_use_current_program_cast_and_room_ladder(entry_id):
+    strings = _load_help_strings(entry_id=entry_id)
+    assert not any("Kimi K3.1 Pro · max first" in text for text in strings)
+    for current in ("authorized Conductor cast", "current Room `conductor` ladder",
+                    "exclusions", "allocator closures", "selected request"):
+        assert any(current in text for text in strings)
+
+
+def test_relay_conductor_shape_keeps_the_critical_program_policy():
+    strings = _load_help_strings(entry_id="ps-r-conductor")
+    assert any("critical program" in text and "Claude" in text for text in strings)
+    assert any("only: [opus55-xhigh]" in text for text in strings)
+
+
+def test_relay_conductor_care_setting_is_not_an_enforcement_receipt():
+    text = " ".join(_load_help_strings(entry_id="ps-r-conductor"))
+    assert "preferred Conductor is Kimi alone" not in text
+    assert "not proof that this authored restriction was enforced" in text
+    assert "careful" in text
+
+
 def test_tool_answerer_help_uses_live_stage_choice_not_a_fixed_model_default():
     strings = _load_help_strings(entry_id="tool-mode")
     value = next(text for text in strings if text.startswith("- **Then the [[answering agent]]**"))

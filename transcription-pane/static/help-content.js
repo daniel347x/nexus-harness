@@ -4066,7 +4066,7 @@ window.opcHelpContent = {
           {
             id: 'ps-f-conductor', cat: 'ib-record', name: 'Conductor',
             in: 'Owns the program: starts every seat, reads every result, decides what happens next and records each decision. It reshapes the program as it runs, within your fixed decisions.',
-            lives: 'Kimi K3.1 Pro · max first, then Claude Opus 5.5 · xhigh; a quick program takes Opus first.',
+            lives: 'The program\'s authorized Conductor cast and current Room `conductor` ladder, subject to its actual exclusions and allocator closures. Inspect the selected request separately from the effective native seat.',
             back: 'The seat ladders [ap:UM3CSW], `conductor`.',
           },
           {
@@ -4432,10 +4432,10 @@ window.opcHelpContent = {
           {
             id: 'ps-r-conductor', cat: 'ib-record', name: 'Conductor',
             in: 'Arms the series, calls `relay step` after arming and on each stage wake, and retains the actual stage input and completion ring. It rules on stops by [[DECISION]] and calibrates verdicts. The operating requirement for no per-leg Conductor work remains unresolved in this explicit-step runtime.',
-            lives: 'Kimi K3.1 Pro · max first; a critical program keeps it on Claude Opus 5.5 · xhigh.',
+            lives: 'The program\'s authorized Conductor cast and current Room `conductor` ladder, subject to its actual exclusions and allocator closures. Inspect the selected request; a critical program retains the template\'s Claude-only policy.',
             back: 'The seat ladders [ap:UM3CSW], `conductor`; the relay template [ap:L3WEGW], *Care*.',
             fine: [
-              '- A critical program runs at [[care]] `careful` and holds its Conductor on Claude with an exception in its settings, `conductor: {only: [opus55-xhigh]}`: under `careful` the ladder\'s preferred Conductor is Kimi alone.',
+              '- A critical program retains the template\'s Claude-only Conductor requirement and authored `conductor: {only: [opus55-xhigh]}` setting. Setting [[care]] to `careful` is not proof that this authored restriction was enforced; inspect the actual selected request.',
             ],
           },
           {note: '**As in the full program:** the helpers (CAST [ap:DDXU5A]), the test analyst (by time and test volume, never per leg), the Navigator, and the consolidator: at most one [[PREFIX]] a series, none when every unit runs in series, and the [[FINAL]] at the unit\'s close.'},
