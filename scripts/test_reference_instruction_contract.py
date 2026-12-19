@@ -23,6 +23,45 @@ def test_boom_source_docs_separate_live_brief_gaps_from_fixture_orientation():
     assert "does not discover invocation Briefs" in frame_doc
 
 
+def test_boom_lifecycle_reference_distinguishes_agent_groups_from_explicit_models():
+    text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
+    lifecycle = text.split("**Every boom seat's lifecycle.**", 1)[1].split(
+        "**The standing account's gatherer**", 1
+    )[0]
+    for obsolete in (
+        "company-facing: Grok", "environment twin", "rung 0",
+        "even at a wall, with a warning", "one built-in default",
+        "One posture reading", "never waiting or failing the boom",
+    ):
+        assert obsolete not in lifecycle
+    for current in (
+        "Room.allocator_ladders", "Room.program(P).excluded_families",
+        "Room.allocator(P).closed_families", "passed_over",
+        "requested agent", "pooled group", "remaining ladder groups",
+        "explicit model", "not swapped", "unmapped role", "ladder_exhausted",
+        "largest minimum remaining fraction", "not a warning-based default",
+    ):
+        assert current in lifecycle
+
+
+def test_boom_lifecycle_reference_uses_room_completion_and_recorded_retry_gates():
+    text = " ".join(REFERENCE.read_text(encoding="utf-8").split())
+    lifecycle = text.split("**Every boom seat's lifecycle.**", 1)[1].split(
+        "**The standing account's gatherer**", 1
+    )[0]
+    for obsolete in (
+        "one nudge", "UNKNOWN_BOUND_SECONDS", "3 hours", "turn end unknown",
+    ):
+        assert obsolete not in lifecycle
+    for current in (
+        "Room.session", "Room.open_state_watch", "stop_kind", "close_requested_at",
+        "Claude and Neon require", "process == 'gone'", "at most two",
+        "attempt-scoped", "no unknown-state deadline", "no same-seat nudge",
+        "launcher_exited_before_writeback", "stage_exhausted",
+    ):
+        assert current in lifecycle
+
+
 def test_reading_seat_examples_separate_assignment_from_generation_resume():
     text = _section("Read once, independent seat jobs")
     for obsolete in ("--pre-pass", "--extend", "--line", "sol-fast",

@@ -762,27 +762,35 @@ The cache key serializes `[canonical program UUID, effective question or null]` 
 adds the attached earlier questions' keys in order and `"tools"`). Seven-day idle sweep never deletes permanent question
 history (`questions/`), seat sockets, `🧾 Answer` nodes, or native History.
 
-**Every boom seat's lifecycle.** Seats come from Dan's editable seat ladders page [ap:UM3CSW]:
-`boom_gatherers` (`grok47sub-xhigh`, then `glm54sub-max`, the DeepSeek pools, and `neon-xhigh` as last resort;
-company-facing: Grok, then `haiku55-xhigh`, `neon-xhigh`, and `sol61-xhigh`),
-`boom_answerers` (`opus55-xhigh`, then `neon-xhigh`, then `sol61-xhigh`), and `helpers` for the finder.
-One posture reading skips walled families before any seat spends, and a closed H2 Neon start gate skips Neon boom
-rungs to the next open rung (never waiting or failing the boom). An explicit agent or its environment twin is rung 0,
-even at a wall, with a warning (an explicit Neon override still skips to the next open rung while the H2 gate is closed). Unreadable
-readings warn and use available ladder order or one built-in default. No open rung starts nothing.
-The answering rung is resolved before the gatherer and keeps its existing Max quota precheck.
+**Every boom seat's lifecycle.** `choose_boom_seat` delegates to the shared `choose_seat` contract:
+`Room.allocator_ladders` supplies the declared `boom_gatherers`, `boom_answerers` and finder `helpers` roles,
+with program-scoped role mappings before global ones. [ap:UM3CSW] is a one-way display mirror, not a fixed cast.
+Named-program starts read `Room.program(P).excluded_families` and `Room.allocator(P).closed_families`;
+every stage attempt rereads its exclusions. Selection uses declared models, launch eligibility and prior refusals,
+not posture bands or environment overrides. An unreadable Room policy is an error, not a warning-based default.
 
-Every role waits for typed done, attention or gone, then checks its actual deliverable: at least one usable item
-in the owner's manifest render, a nonblank `answer.md`, or parseable finder match/none lines.
-Usable output is used; attention or gone labels it incomplete with the typed category. A clean end without usable
-output gets one nudge on the same seat; otherwise the next open rung is tried once. Running observations re-arm,
-never fail or start another seat. Unknown observations re-arm too, but not forever: a turn end that reads unknown
-without a break for 3 hours (`UNKNOWN_BOUND_SECONDS`; a live reading breaks the stretch, which survives an owner
-restart) ends as attention, category `turn end unknown`, and the rules above decide (a usable file is used labelled
-partial; otherwise the ladder, then the one-hour retry). Error words are diagnosis only. Claimed rows in
-`seats.gatherer`, `seats.answerer` and `seats.finder` are adopted after an owner restart; each role has at most two
-seats, and a second seat has its own child socket and output path. A trim is a further turn of the same gatherer;
-its typed end and size check return directly to oldest-first drops, spending no nudge or fallback.
+A requested agent matching a ladder rung evaluates that rung or its pooled group first; another eligible member
+of the group can win. Consecutive same-tier DeepSeek candidates with the same declared family, pool model and effort
+use uncached provider readings, choosing the largest minimum remaining fraction, with ladder-order ties.
+Unknown or ineligible pooled readings are passed over. A disallowed requested agent can be passed over and the
+remaining ladder groups tried, with `passed_over` reasons. An explicit model is a separate admission path and is
+not swapped. With an unmapped role, an explicit agent is evaluated directly; without one, mapping failure is an
+error. Exhausting a mapped ladder raises `ladder_exhausted`. Start-time admission can still fail; a closed native
+gate is not a guarantee of another successful start. Tool-mode planning resolves answerer and gatherer choices
+before gathering; the stage runner chooses again for the actual attempt.
+
+`run_stage_seat` observes `Room.session` through `Room.open_state_watch`. A recorded `stop_kind` supplies done
+or attention; otherwise Claude or Neon process disappearance, or OpenCode `close_requested_at`, supplies gone.
+No terminal fact means waiting for a Room state change, with no unknown-state deadline or prose-error classifier.
+After an end, the role checks only its recorded attempt-scoped deliverable: a usable manifest render, nonblank
+`answer.md`, or parseable finder match/none lines. Usable output is retained with its recorded end category.
+There is no same-seat nudge in this runner. An unusable attempt is marked failed before another selection;
+Claude and Neon require `process == 'gone'` before retry, while OpenCode requires a recorded `close_requested_at`.
+Each role has at most two recorded attempts, each with its own output folder and socket. A recorded attempt with
+no session after its launcher exited is marked `launcher_exited_before_writeback`; existing session rows are
+observed rather than duplicated. Two unusable attempts raise `stage_exhausted`; an earlier selection or retry
+refusal can end the stage sooner. A trim is one further turn of the recorded gatherer when its backend supports
+resume; its end and size check return to deterministic oldest-first drops on failure or an oversized hand-off.
 
 **The standing account's gatherer** uses that same lifecycle and ladder as a question.
 `--research-agent AGENT` requests the actual registered gatherer. Stage selection uses the declared ladder,
