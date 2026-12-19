@@ -56,6 +56,50 @@ console.log(JSON.stringify(out));
     return json.loads(proc.stdout)
 
 
+def test_asked_help_uses_current_count_and_normalized_preview():
+    strings = _load_help_strings(entry_id="asked")
+    operands = strings[strings.index("The prompt goes in") + 1]
+    output = strings[strings.index("What comes back") + 1]
+    assert "30 by default" not in operands
+    for current in ("10 by default", "--limit 0", "--all", "answered"):
+        assert current in operands
+    assert "first 160 characters" not in output
+    assert "100 normalized characters" in output
+    assert "newest answered first" in output
+
+
+def test_asked_help_keeps_compact_asker_and_optional_node_shapes():
+    strings = _load_help_strings(entry_id="asked")
+    output = strings[strings.index("What comes back") + 1]
+    assert "‹who asked› ‹session›" not in output
+    for current in ("asker label", "omits the session id", "first recorded node", "no node"):
+        assert current in output
+    summary = next(text for text in strings if text.startswith("One row per stored answered question"))
+    assert "first recorded node or `no node`" in summary
+
+
+def test_asked_help_describes_verified_reading_without_backfill_or_timing_promise():
+    text = "\n".join(_load_help_strings(entry_id="asked"))
+    assert "first history read fills in" not in text
+    assert "Seconds." not in text
+    for current in ("stored answered questions", "not submitted or pending questions",
+                    "Room.resolve_boom_program", "Cache.questions", "load_question",
+                    "does not create missing historical records"):
+        assert current in text
+    overview = "\n".join(_load_help_strings(entry_id="questions"))
+    assert "lists every question asked about a program, by anyone" not in overview
+
+
+def test_answer_help_distinguishes_question_record_and_standing_body():
+    strings = _load_help_strings(entry_id="answer")
+    output = strings[strings.index("What comes back") + 1]
+    for current in ("stored question record", "standing account", "verified body",
+                    "400 lines", "250 head", "100 tail", "whole-answer locator",
+                    "JSON does not apply this text crop"):
+        assert current in output
+    assert "Room.boom_answer" in "\n".join(strings)
+
+
 def test_no_summary_card_help_uses_the_shared_room_projection():
     strings = _load_help_strings(entry_id="no-summary-boom")
     text = "\n".join(strings)

@@ -855,7 +855,7 @@ window.opcHelpContent = {
             '**Look**, with no question: what the records say, at once. **Ask**, with a question about one program: agents with tools dig for the answer. The table under *The boom* sets the two side by side; what each reader is handed is its own section, *The boom, stage by stage*.',
           ]},
           {cat: 'boom', title: '📜 Its history: free', lines: [
-            '`oc.sh view "[ap:PROG]" --asked` lists every question asked about a program, by anyone; `oc.sh view --answer RUN` reads one, exactly as stored. No model, nothing built.',
+            '`oc.sh view "[ap:PROG]" --asked` lists stored answered questions about one program, newest answered first, ten by default; `--limit 0` or `--all` shows all matching stored rows, not submitted or pending questions. `oc.sh view --answer RUN` reads a verified stored result without a model or a new build.',
           ]},
         ],
         items: [
@@ -1119,8 +1119,8 @@ window.opcHelpContent = {
           {
             id: 'asked', cat: 'boom', name: '📜 What was asked', tag: 'every stored question about a program, by anyone', cmd: 'oc.sh view "[ap:PROG]" --asked',
             in: '"What has been asked about the paging program?"',
-            lives: 'The boom\'s question history, read from disk: no build, no model, no write. Seconds.',
-            back: 'One row a question, newest first: when, who asked, its first words, the answer\'s size and its `🧾 Answer` node.',
+            lives: 'The boom\'s stored answered questions, resolved through Room and read from disk: no build, no model, no history write. This is not submitted or pending questions; elapsed time depends on the reads.',
+            back: 'One row per stored answered question, newest answered first: when, who asked, its first words, the answer\'s size and its first recorded node or `no node`.',
             brief: [
               {title: 'One history for everyone', lines: [
                 'Every answered question about a program is kept for good, whoever asked: you through the Manager or its fork, the program\'s own Conductor or prompt author, another program\'s agent. Each row says who asked; a question from inside the program is marked `own`. A new question is answered with every earlier answer that bears on it, so you never need to check first whether something was asked before.',
@@ -1132,22 +1132,22 @@ window.opcHelpContent = {
               'oc.sh view "[ap:PROG]" --asked --json      # the records, without their answers',
             ],
             fields: [
-              ['The prompt goes in', 'Nothing: only the program\'s handle. `--since T` (an ISO time, or `7d`, `12h`) and `--limit N` (30 by default; 0 for all) narrow it.'],
+              ['The prompt goes in', 'Only one program\'s handle. `--since T` selects answers at or after an ISO time, or within a span such as `7d` or `12h`; dates and times without a zone are UTC. `--limit N` selects the newest stored answered rows (10 by default); `--limit 0` or `--all` removes the count limit without removing the time selection.'],
               ['The long answer lives', 'Each answer in a permanent record of its own on disk, never swept, and in its `🧾 Answer` node.'],
-              ['What comes back', 'A head line, `N stored questions about [ap:PROG], newest first:`, then one row each: `‹run id› · ‹date time›Z · ‹who asked› ‹session› · "‹first 160 characters›…" · ‹size› · ‹[ap:node] | no node›`.'],
+              ['What comes back', 'A head line counts matching stored questions and names any newest-row cap. Rows are newest answered first: run id, answer time, compact asker label, the first 100 normalized characters of the question, answer size and the first recorded node or `no node`. The compact asker label omits the session id. `--json` returns the selected records without their answer bodies.'],
               ['Who asked', 'A kind: `manager`, `fork`, `conductor`, `prompt_author`, `worker`, `lead_seat`, `helper`, `inbox`, `session` or `unknown`, with `own` when the asker belongs to the program asked. Your questions read as `manager`, `fork` or `unknown`. The boom\'s prompts name an agent asker; yours read as they always did.'],
-              ['Where it is written', 'THE BOOM, FROM INSIDE A PROGRAM [ap:NPXTVF] §5. Code: `show_asked` and `asker_of` in `scripts/oc_view_run.py`, `route_history` in `scripts/oc_view.py`; the asker\'s kind: `agent_asker` in `scripts/oc_view_cache.py`.'],
+              ['Where it is written', 'THE BOOM, FROM INSIDE A PROGRAM [ap:NPXTVF] §5. Code: `route_history` in `scripts/oc_view.py`, `show_asked` in `scripts/oc_view_run.py`, and `Cache.questions`, `load_question`, `asked_row`, `asker_text`, `ASKED_LIMIT` and `ASKED_PREVIEW` in `scripts/oc_view_cache.py`.'],
             ],
             fine: [
               '- The records live under `~/.local/state/opencode-companion/view-summaries/v2/‹program›/questions/`, one file a run. What an answer was built from still ages out after seven idle days; the question and its answer never do.',
-              '- A program\'s first history read fills in any record its older answers lack.',
+              '- `show_asked` resolves the program through `Room.resolve_boom_program`, then `Cache.questions` reads stored records through `load_question` and the shared record verifier. The reader does not create missing historical records.',
             ],
           },
           {
             id: 'answer', cat: 'boom', name: '🧾 One answer, and its node', toc: '🧾 One answer', cmd: 'oc.sh view --answer RUN',
             in: '"Show me that answer again", by its run id from the list or from the answer\'s own header.',
-            lives: 'The stored question and answer, exactly as stored: never built, never summarized. `--keep-under` writes it as a node where you want it.',
-            back: 'The question and its answer, whole; past 400 lines, its head and tail, with where the whole text is.',
+            lives: 'A verified stored result through `Room.boom_answer`, not a build or summary. A question result and a standing account body have different output shapes. `--keep-under` files a stored question answer as a node where you want it.',
+            back: 'A stored question record prints its question and answer; past 400 answer lines, 250 head and 100 tail lines plus a whole-answer locator. A standing account result prints its verified body. JSON retains the uncropped result shape.',
             brief: [
               {title: 'The `🧾 Answer` node', lines: [
                 'Every boom answer is also written into Workflowy, once, byte for byte: `🧾 Answer · ‹run id› · ‹the question\'s first words›`. Its note says when it was answered, who asked and the program, then `Question:` and the question, `---`, and the answer. It goes under each socket named with `--keep-under`, else under the run\'s own `🧰 Boom answer` socket. An agent that asked for its work names that node in its report, so the answer joins its reading set.',
@@ -1162,8 +1162,8 @@ window.opcHelpContent = {
             fields: [
               ['The prompt goes in', 'A run id (from `--asked`, or the answer\'s own header). `--keep-under "[ap:S]"`, with a question or with `--answer`, names where its node goes; it repeats.'],
               ['The long answer lives', 'In its permanent record on disk, and in its `🧾 Answer` nodes: one per socket and run, checked byte for byte.'],
-              ['What comes back', '`--answer`: the stored question and answer (`--json`: the whole record). `--keep-under` adds `🧾 Answer [ap:…] under [ap:S]`; while the answer is still being built, `🧾 Answer under [ap:S]: written when run ‹id› publishes it.`'],
-              ['Where it is written', 'THE BOOM, FROM INSIDE A PROGRAM [ap:NPXTVF] §3 and §5. Code: `show_answer` and `keep_answer` in `scripts/oc_view_run.py`; `oc.sh view --help`.'],
+              ['What comes back', '`--answer` reads a verified stored result. A stored question record prints its header, question and answer; past 400 lines of answer text it keeps 250 head and 100 tail lines with a whole-answer locator. A standing account result prints its verified body, not a question record. JSON does not apply this text crop: question JSON is the whole record, standing JSON is the verified result object. For a stored question, `--keep-under` adds the per-parent filing outcome lines.'],
+              ['Where it is written', 'THE BOOM, FROM INSIDE A PROGRAM [ap:NPXTVF] §3 and §5. Code: `route_history` in `scripts/oc_view.py`; `show_answer` and its 400/250/100 text constants in `scripts/oc_view_run.py`; `Room.boom_answer` and `Boom.verify_and_load_answer` resolve and verify the stored result. `keep_answer` owns question-node filing.'],
             ],
             fine: [
               '- An unknown run id is one line, "no question history holds that run id", exit 1.',

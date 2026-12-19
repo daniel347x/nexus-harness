@@ -169,6 +169,16 @@ def test_root_readme_boom_answerer_uses_current_ladder_policy_not_a_fixed_model(
     assert "the sealed writer defaults to `claude-opus-5-5:high`" in text
 
 
+def test_root_readme_history_distinguishes_stored_answers_from_pending_questions():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for current in (
+        "Every stored answered question", "newest ten", "newest answered first",
+        "`--limit 0` or `--all`", "not pending questions",
+        "`oc.sh view --answer RUN`", "verified stored result without a new build",
+    ):
+        assert current in text
+
+
 def test_root_readme_no_summary_names_its_now_view_scope():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "without `-v`, `--no-summary` changes nothing" not in text
