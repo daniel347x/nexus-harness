@@ -115,12 +115,14 @@ def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Pat
 #   id=seat-prompt@compose_cast_worker_prompt,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat) composed through the declarative claude_cast_worker profile: top-level preamble, cast agent body, the whole worker doctrine, native cast runtime and the context binding; validates the agent name and a non-empty doctrine, returning composer metadata and non-blocking drift.,
+#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat) composed through claude_cast_worker: top-level preamble, cast agent body, whole worker doctrine, native cast runtime and context binding; distinguishes OpenCode's loaded agent system body from separate discovered/configured instructions and effective loading, validates the agent name and non-empty doctrine, and returns composer metadata and non-blocking drift.,
 # ]
 def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for a dispatched cast worker or a fresh lead seat
-    (``oc_seat dispatch``; the OpenCode equivalent: the agent body plus ``~/AGENTS.md``). Workers and lead seats share
-     it: the first message says which. The doctrine keeps its worker-only spans with all slot markers stripped:
+    (``oc_seat dispatch``), composed through ``claude_cast_worker``. OpenCode uses a loaded nonempty agent system body
+    instead of its default coding system text, with discovered/configured instructions selected separately by Location
+    and discovery settings; source composition does not certify effective instruction loading.
+    Workers and lead seats share it: the first message says which. The doctrine keeps its worker-only spans with all slot markers stripped:
     the cut is the Conductor's alone. Same record and refusals as :func:`compose_quick_worker_prompt`."""
     _validate_agent(agent)
     path = Path(source) if source is not None else CAST_SOURCE
@@ -134,14 +136,15 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
 #   id=seat-prompt@compose_conductor_prompt,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=The Claude Conductor system prompt (role policy replace) composed through the declarative claude_conductor profile: preamble, conductor body, the worker doctrine with its marked worker-only spans omitted, the native CONDUCTOR runtime and the context binding; source/agent_source substitute the two dominant documents for tests while live drift stays loud and non-blocking.,
+#   comment=The Claude Conductor system prompt (role policy replace) composed through the declarative claude_conductor profile: preamble, conductor body, worker doctrine with worker-only spans omitted, native CONDUCTOR runtime and context binding; OpenCode's loaded agent system body and separate discovered/configured instructions are not an effective-loading receipt. source/agent_source substitute the dominant documents for tests while live drift stays loud and non-blocking.,
 # ]
 def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None,
                              agent_source: Path | None = None) -> dict:
     """The whole system prompt of a Claude Code Conductor (``oc_launch``; role ``conductor``, policy ``replace``).
-    The OpenCode equivalent is the ``conductor`` agent body, which replaces OpenCode's coding prompt, followed by
-    ``~/AGENTS.md``. Composition is the manifest's ``claude_conductor`` profile: the request's worker-only slots are
-    omitted and the wait/context passages defer to the runtime section. Same record and refusals as
+    OpenCode uses a loaded nonempty agent system body instead of its default coding system text, with
+    discovered/configured instructions selected separately by Location and discovery settings; source composition
+    does not certify effective instruction loading. Composition is the manifest's ``claude_conductor`` profile:
+    the request's worker-only slots are omitted and the wait/context passages defer to the runtime section. Same record and refusals as
     :func:`compose_quick_worker_prompt`; ``source`` / ``agent_source`` substitute the two doctrine documents (tests).
     The Conductor's own id is never in it: it is bound into the registry."""
     overrides = {}

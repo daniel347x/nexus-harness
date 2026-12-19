@@ -1,4 +1,5 @@
 """Catalog-authority wording checks without launching a seat or reading live usage."""
+import ast
 from pathlib import Path
 import tomllib
 
@@ -9,6 +10,45 @@ import prompt_composer
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_conductor_description_scopes_agent_launch_and_instruction_sources():
+    catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))
+    entry = catalog["agents"]["conductor"]
+    text = entry["description"]
+    assert "OpenCode CONDUCTOR primary agent" in text
+    for required in (
+        "oc.sh launch", "--model", "--variant", "claude_conductor", "agy_conductor",
+        "agents/prompts/conductor.md", "opencode_conductor",
+        "loaded nonempty agent system body", "discovered/configured instructions",
+        "Source composition, generated files and effective instruction loading are separate",
+    ):
+        assert required in text
+    assert "self-resume" not in text
+    assert "every conductor session" not in text
+    assert "~/AGENTS.md still follows it" not in text
+    assert entry["backend"] == "opencode"
+    assert entry["mode"] == "primary"
+    assert entry["body_template"] == "conductor"
+    assert "model" not in entry
+
+
+@pytest.mark.parametrize("symbol,profile", [
+    ("compose_cast_worker_prompt", "claude_cast_worker"),
+    ("compose_conductor_prompt", "claude_conductor"),
+])
+def test_native_seat_docstrings_qualify_opencode_instruction_sources(symbol, profile):
+    source = (ROOT / "scripts/claude_headless/seat_prompt.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == symbol)
+    text = ast.get_docstring(function)
+    assert "discovered/configured instructions" in text
+    assert "loaded nonempty agent system body" in text
+    assert "effective instruction loading" in text
+    assert "followed by" not in text
+    assert "``~/AGENTS.md``" not in text
+    assert profile in text
 
 
 @pytest.mark.parametrize("name,twin", [
