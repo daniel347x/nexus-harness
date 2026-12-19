@@ -8,6 +8,16 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_self_fork_reference_distinguishes_input_guidance_from_report_and_packet_effects():
+    text = REFERENCE.read_text(encoding="utf-8")
+    reads = text.split("**Its reads**", 1)[1].split("**Its result.**", 1)[0]
+    assert "report-before-stop reminder" in reads
+    assert "without `--close`" in reads
+    assert "not a report commit" in reads
+    assert "does not gather or attach these groups" in reads
+    assert "Automatic collection, packet delivery, saving and retention" in reads
+
+
 def test_server_lifecycle_installs_quick_doctrine_only_at_its_managed_destination():
     text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
     install = text.split("4. Installs `config/opencode.json`", 1)[1].split("\n5.", 1)[0]

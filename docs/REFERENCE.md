@@ -1238,8 +1238,10 @@ to the asker's own socket or 🍴 Result.
 **Its reads** (`oc_fork_packet`). `READS` is a declared library inventory: `always` contains quick-worker rules;
 `routing` names PARALLEL PROGRAMS [ap:8TRTVQ], PROGRAM ENGAGEMENT [ap:FWSV8B] and the two program views;
 `launch` names posture, health, QUICK PROGRAM's Manager part, Project Maps, shapes, seed advice, ladders and
-starter-supplied launch doctrine. The current `_start_self_fork` builds `Manager self-fork: <title>` and passes
-that short assignment through the native or OpenCode branch; it does not gather or attach these groups.
+starter-supplied launch doctrine. The current `_start_self_fork` begins the assigned input with
+`Manager self-fork: <title>`, then adds the report-before-stop reminder and covering-stop guidance
+without `--close` for the kept-open fork. That guidance is not a report commit or a fresh reading packet:
+the start does not gather or attach these groups.
 The library's `Packet.save`, when called, writes grouped files and a receipt and prunes the newest 300 receipts
 by recorded created_at, not file age. Automatic collection, packet delivery, saving and retention at self-fork
 launch remain unresolved requirements. The fork makes the fresh reads its assignment needs; inherited conversation
