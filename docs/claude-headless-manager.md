@@ -539,7 +539,10 @@ cache kept, while `--model anthropic/M` starts on another Claude model with a co
 script attests the caller via I-3 (`--before <msgID>` is required on OpenCode self-forks and on
 OpenCode `--fork-from`, per locked R22), enforces `fork_context_limit` unless `--override-context`
 is passed (locked R9), and stays within the configured live-fork cap (`max_live_manager_forks`).
-`oc_fork_packet` gathers the fork's reading packets into its first message and saved files, and the fork lands
+`oc_fork_packet` defines declared read groups and collection, file and receipt support. The current
+`_start_self_fork` sends `Manager self-fork: <title>` and does not invoke the collector;
+automatic reading-packet integration remains unresolved. The fork makes the fresh reads its
+assignment needs: inherited conversation is not a fresh policy or health observation. The fork lands
 its Result through `oc.sh seat report` (creating the `🗣️ For the human` child and reporting the
 `Programs:` block). Wakes back to the Manager arrive via first-class Mail rings (`oc.sh ring` /
 `oc.sh room`), never background shell wait loops. On Claude, a fork's first message waits for native
