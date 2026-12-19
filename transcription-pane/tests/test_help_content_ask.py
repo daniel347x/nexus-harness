@@ -100,6 +100,36 @@ def test_answer_help_distinguishes_question_record_and_standing_body():
     assert "Room.boom_answer" in "\n".join(strings)
 
 
+def test_tool_mode_storage_help_separates_permanent_answers_from_retention_layers():
+    strings = _load_help_strings(entry_id="tool-mode")
+    field = strings[strings.index("The long answer lives") + 1]
+    assert "lists every question asked" not in field
+    assert "What it was built from ages out after seven idle days" not in field
+    for current in ("stored answered questions", "permanent question record",
+                    "seven-day idle", "30-day terminal-run", "configured detail",
+                    "not one expiry"):
+        assert current in field
+
+
+def test_asked_storage_help_does_not_turn_source_material_into_one_idle_clock():
+    strings = _load_help_strings(entry_id="asked")
+    field = next(text for text in strings if text.startswith("- The records live under"))
+    assert "What an answer was built from still ages out after seven idle days" not in field
+    for current in ("permanent history", "account bodies", "gathering and thread",
+                    "run rows", "detail", "different retention selections"):
+        assert current in field
+
+
+def test_boom_cache_glossary_names_sqlite_authority_and_current_retention_owner():
+    strings = _load_help_strings()
+    field = strings[strings.index("Boom cache") + 1]
+    assert "Where the boom keeps its accounts, on disk" not in field
+    for current in ("SQLite", "immutable content", "Boom.drive_step",
+                    "seven-day idle", "30-day terminal-run", "boom_detail_retention_s",
+                    "permanent question", "not a blanket all-program hold"):
+        assert current in field
+
+
 def test_no_summary_card_help_uses_the_shared_room_projection():
     strings = _load_help_strings(entry_id="no-summary-boom")
     text = "\n".join(strings)
