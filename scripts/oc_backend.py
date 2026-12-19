@@ -408,15 +408,18 @@ def native_model_arg(engine: str, canonical_model: str) -> str:
 #   id=oc-backend@claude_launch_choice,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate Claude launch model and effort strictly over model_catalog, agent_catalog, and own arguments with zero host-state or display-pricing reads; returns bare model, canonical_model (anthropic/<native>), effort, and model_ref.,
+#   comment=Validate Claude launch model and effort strictly over model_catalog, agent_catalog, and own arguments; a missing-model hint names the registered catalog entry rather than generated Markdown; zero host-state or display-pricing reads; returns bare model, canonical_model (anthropic/<native>), effort, and model_ref.,
 # ]
 def claude_launch_choice(agent: str | None = None, model: str | None = None, variant: str | None = None) -> dict:
-    """{"model": bare name, "canonical_model": "anthropic/…", "effort": level, "model_ref": "anthropic/…#level"}."""
+    """Resolve explicit or catalog-backed Claude model/effort, naming the catalog in missing-model guidance.
+
+    Return {"model": bare name, "canonical_model": "anthropic/…", "effort": level, "model_ref": "anthropic/…#level"}.
+    """
     efforts = model_catalog.canonical_efforts()
     fields = agent_front_matter(agent) if agent else {"model": None, "backend": None}
     spec = model or fields["model"]
     if not spec:
-        raise SeatError("❌ no model: give --model anthropic/… or an agent whose file has a `model:` line")
+        raise SeatError("❌ no model: give --model anthropic/… or a registered agent whose catalog entry supplies a model")
     parts = model_parts(spec)
     if parts["provider"] != "anthropic":
         raise SeatError(f"❌ {spec} is not an anthropic/* model: it runs on OpenCode, not Claude Code")
