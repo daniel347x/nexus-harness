@@ -1,16 +1,34 @@
 """Kept oc_optimizer.py unit tests: recorded-facts digest, seat choice, prompt wording, start_seat, install."""
 from __future__ import annotations
 
+import ast
+import hashlib
+import json
+import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 import oc_optimizer as O
+import oc_room
+from engine import identity
 from engine.alloc.schema import ensure as ensure_alloc
+from engine.desk.schema import ensure as ensure_desk
+from engine.login.schema import ensure as ensure_login
+from engine.neon_gate import set_gate as set_neon_gate
+from engine.neon_gate.schema import ensure as ensure_neon_gate
+from engine.operations.schema import ensure as ensure_operations
 from engine.optimizer.schema import ensure as ensure_optimizer
+from engine.prog import cards as prog_cards
+from engine.purge.schema import ensure as ensure_purge
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
+from engine.supervision.schema import ensure as ensure_supervision
+
+ROOT = Path(__file__).resolve().parent.parent
 
 MIN = 60_000
 NOW = 1_800_000_000.0
@@ -194,42 +212,70 @@ def test_digest_cli_writes_its_folder(tmp_path: Path, monkeypatch):
 # ------------------------------------------------------------------------------ seat choice & start_seat
 
 
-def _seed_optimizer_ladders(tx) -> None:
-    tx.execute(
-        """INSERT INTO alloc_ladders
-           (ladder_id, scope_kind, scope_key, ladder_name, roles_json, enabled, pinned, version, updated_at, updated_by)
-           VALUES
-           ('global:*:wallclock_optimizers', 'global', '*', 'wallclock_optimizers', '["wallclock_optimizers"]', 1, 0, 1, 100.0, 'test'),
-           ('global:*:side_channel_veto', 'global', '*', 'side_channel_veto', '["side_channel_veto"]', 1, 0, 1, 100.0, 'test')"""
-    )
-    tx.execute(
-        """INSERT INTO alloc_ladder_rungs
-           (ladder_id, tier, ordinal, agent, model, effort, account, route_pool, banned)
-           VALUES
-           ('global:*:wallclock_optimizers', 'preferred', 0, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0),
-           ('global:*:wallclock_optimizers', 'preferred', 1, 'quick-sol61-xhigh', 'openai/gpt-6.1', 'xhigh', '', 'chatgpt', 0),
-           ('global:*:wallclock_optimizers', 'last_resort', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
-           ('global:*:side_channel_veto', 'preferred', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
-           ('global:*:side_channel_veto', 'acceptable', 0, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0)"""
-    )
+def _ensure_all_schemas(st: Store) -> None:
+    ensure_state(st)
+    ensure_optimizer(st)
+    ensure_alloc(st)
+    ensure_purge(st)
+    ensure_desk(st)
+    prog_cards.ensure(st)
+    ensure_supervision(st)
+    ensure_operations(st)
+    ensure_login(st)
+    ensure_neon_gate(st)
 
 
-def test_legacy_choose_seat_removed_and_posture_chooser_used(tmp_path: Path):
+def _commission_ladder(
+    db_path: Path,
+    *,
+    name: str,
+    mgr_env: dict[str, str],
+    preferred: str | None = None,
+    acceptable: str | None = None,
+    last_resort: str | None = None,
+) -> None:
+    argv = ["allocator", "ladders", "set", name, "--scope", "global"]
+    if preferred:
+        argv += ["--preferred", preferred]
+    if acceptable:
+        argv += ["--acceptable", acceptable]
+    if last_resort:
+        argv += ["--last-resort", last_resort]
+    argv += ["--db", str(db_path), "--json"]
+    assert oc_room.main(argv, env=mgr_env) == 0
+
+
+def test_legacy_choose_seat_removed_and_posture_chooser_used(tmp_path: Path, capsys):
     from engine.room import Room
 
     assert not hasattr(O, "choose_seat")
     assert not hasattr(O, "BAND_RANK")
-    with Store.open(tmp_path / "seat.sqlite3", create=True) as st:
-        ensure_state(st)
-        ensure_optimizer(st)
-        ensure_alloc(st)
-        with st.write("alloc") as tx:
-            _seed_optimizer_ladders(tx)
-        # Background once-over skips Neon when neon_allowed=False and picks first allowed rung.
+    db_path = tmp_path / "seat.sqlite3"
+    mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr00000000001"}
+    with Store.open(db_path, create=True) as st:
+        _ensure_all_schemas(st)
+        with st.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket) "
+                "VALUES ('ses_mgr00000000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGR001]')"
+            )
+        _commission_ladder(
+            db_path,
+            name="wallclock_optimizers",
+            mgr_env=mgr_env,
+            preferred="sol61-xhigh,opus55-xhigh",
+            acceptable="sol61-max,opus55-max",
+            last_resort="neon-xhigh",
+        )
+        set_neon_gate(st, state="open", expected_version=0, caller="ses_mgr00000000001", env=mgr_env, now=NOW - 10.0)
+        capsys.readouterr()
+
+        # Once-over reads background_seat_policy.neon_allowed + prefer_quick=True over real bare-rung ladders.
         seat, passed, err = O._once_over_seat(room=Room.over(st))
         assert err is None and seat is not None
-        assert seat["agent"] == "quick-opus55-xhigh"
+        assert seat["agent"] == "quick-sol61-xhigh"
         assert seat["ladder"] == "global:*:wallclock_optimizers"
+        assert seat["rung"] == "preferred:0"
         assert passed == []
 
 
@@ -345,8 +391,8 @@ def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, 
     monkeypatch.setattr(
         O,
         "start_seat",
-        lambda agent, socket, program, *, row=O.ROW, keep_open=False: (
-            seen.update(agent=agent, row=row, keep_open=keep_open)
+        lambda agent, socket, program, *, row=O.ROW, ladder=None, keep_open=False: (
+            seen.update(agent=agent, row=row, ladder=ladder, keep_open=keep_open)
             or {
                 "session": "ses_started1111111",
                 "message_id": 501,
@@ -358,33 +404,346 @@ def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, 
         ),
     )
 
-    with Store.open(tmp_path / "t.sqlite3", create=True) as st:
-        ensure_state(st)
-        ensure_optimizer(st)
-        ensure_alloc(st)
-        with st.write("alloc") as tx:
-            _seed_optimizer_ladders(tx)
+    db_path = tmp_path / "t.sqlite3"
+    mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr11111111111"}
+    with Store.open(db_path, create=True) as st:
+        _ensure_all_schemas(st)
         with st.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, notes_ap, excluded_families) VALUES (?, 'full', 'Demo', 'open', ?, '[]')",
                 (P, NOTES_AP),
             )
             tx.execute(
-                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done) VALUES ('ses_lead1111111111', 'opencode', 'conductor', ?, ?, 1, 0, 0)",
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done) VALUES "
+                "('ses_lead1111111111', 'opencode', 'conductor', ?, ?, 1, 0, 0), "
+                "('ses_mgr11111111111', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0)",
                 (P, f"program:{P}"),
             )
+        _commission_ladder(
+            db_path,
+            name="wallclock_optimizers",
+            mgr_env=mgr_env,
+            preferred="sol61-xhigh,opus55-xhigh",
+            acceptable="sol61-max,opus55-max",
+            last_resort="neon-xhigh",
+        )
+        _commission_ladder(
+            db_path,
+            name="side_channel_veto",
+            mgr_env=mgr_env,
+            preferred="neon-xhigh",
+            acceptable="opus55-xhigh",
+        )
+        set_neon_gate(st, state="open", expected_version=0, caller="ses_mgr11111111111", env=mgr_env, now=NOW - 10.0)
+        capsys.readouterr()
+
         env = {"OPENCODE_SESSION_ID": "ses_lead1111111111"}
         assert O.cmd_start(P, mode="tower", note="grill spec", store=st, env=env, now=NOW) == 0
-        assert seen["row"] == O.TOWER_ROW and seen["agent"] == "quick-opus55-xhigh"
+        assert seen["row"] == O.TOWER_ROW and seen["ladder"] == "global:*:wallclock_optimizers" and seen["agent"] is None
+        assert "quick-sol61-xhigh" in seen["name"]
         seen.clear()
         assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC02] rev 1", store=st, env=env, now=NOW) == 0
-        assert seen["row"] == O.VETO_ROW and seen["agent"] == "quick-neon-xhigh"
+        assert seen["row"] == O.VETO_ROW and seen["ladder"] == "global:*:side_channel_veto" and seen["agent"] is None
+        assert "quick-neon-xhigh" in seen["name"]
         # Dry run writes nothing.
         seen.clear()
         assert O.cmd_start(P, mode="veto", note="draft [ap:SPEC02] rev 1", dry_run=True, store=st, env=env, now=NOW) == 0
         assert "content" not in seen
         assert st.read("SELECT COUNT(*) AS n FROM optimizer_passes")[0]["n"] == 0
         capsys.readouterr()
+
+
+def _attest_optimizer_unit(tmp_path: Path, monkeypatch) -> None:
+    cfg = tmp_path / "field_ownership.toml"
+    shutil.copyfile(ROOT / "config/field_ownership.toml", cfg)
+    cg = tmp_path / "cgroup"
+    cg.write_text("0::/system.slice/oc-optimizer.service\n", encoding="utf-8")
+    ns = tmp_path / "ns_cgroup"
+    if not ns.exists():
+        os.symlink(identity.INIT_CGROUP_NS, ns)
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+    for var in identity.SESSION_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_clock_tower_and_once_over_use_single_background_policy_quick_twins_and_ladder(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """T6: clock/tower/once-over resolve quick-* twins, forward ladder, use sole background_seat_policy + require_open, and keep zero hardcoded neon_allowed."""
+    import allocator_providers
+    import oc_backend
+    import oc_client
+    import oc_receipt
+    import oc_seat
+    from engine import state as state_pkg
+    from engine.neon_gate import require_open as real_require_open
+    from engine.room import Room
+    from engine.state import StateRefused, sessions as state_sessions
+
+    db_path = tmp_path / "t6.sqlite3"
+    mgr_env = {"OPENCODE_SESSION_ID": "ses_mgr_t6_000001"}
+    lead_env = {"OPENCODE_SESSION_ID": "ses_lead_t6_00001"}
+    p2 = "[ap:ROOTBB]"
+    run_dir = tmp_path / "t6-runs"
+    cwd = tmp_path / "t6-cwd"
+    run_dir.mkdir()
+    cwd.mkdir()
+
+    with Store.open(db_path, create=True) as st:
+        _ensure_all_schemas(st)
+        with st.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, notes_ap, excluded_families) VALUES "
+                "(?, 'full', 'Alpha', 'open', ?, '[]'), "
+                "(?, 'full', 'Beta', 'open', '[ap:WORK02]', '[]')",
+                (P, NOTES_AP, p2),
+            )
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, program, seat, holds_seat, covered_seq, close_on_done, socket) VALUES "
+                "('ses_mgr_t6_000001', 'opencode', 'manager', NULL, 'role:primary', 1, 0, 0, '[ap:MGRT6]'), "
+                "('ses_lead_t6_00001', 'opencode', 'conductor', ?, ?, 1, 0, 0, '[ap:LEAD6]')",
+                (P, f"program:{P}"),
+            )
+
+        _commission_ladder(
+            db_path,
+            name="wallclock_optimizers",
+            mgr_env=mgr_env,
+            preferred="sol61-xhigh,opus55-xhigh",
+            acceptable="sol61-max,opus55-max",
+            last_resort="neon-xhigh",
+        )
+        set_neon_gate(st, state="open", expected_version=0, caller="ses_mgr_t6_000001", env=mgr_env, now=NOW - 20.0)
+        capsys.readouterr()
+
+        room = Room.over(st)
+        catalog = oc_seat.load_provider_catalog()
+
+        class _RealBirthHost:
+            def __init__(self) -> None:
+                self.n = 0
+                self.agents: dict[str, str | None] = {}
+
+            def call(self, method: str, **params: Any) -> dict[str, Any]:
+                self.n += 1
+                is_neon = method == "antigravity"
+                assert (is_neon and params.get("operation") == "launch") or method == "launch"
+                engine = "antigravity" if is_neon else "claude"
+                sid = f"{'agy' if is_neon else 'cc'}-66666666-6666-4666-8666-6666666666{self.n:02d}"
+                self.agents[sid] = (params.get("start_args") or {}).get("agent")
+                core_row = {
+                    "id": sid,
+                    "engine": engine,
+                    "program": params.get("program"),
+                    "program_kind": params.get("program_kind") or ("program" if params.get("program") else "freestanding"),
+                    "socket": params.get("socket_handle"),
+                    "parent": params.get("parent"),
+                    "role": params.get("role") or "worker",
+                    "requested_model": params.get("model"),
+                    "requested_ladder": params.get("requested_ladder"),
+                    "requested_rung": params.get("requested_rung"),
+                    "generation": 1,
+                    "boot_id": "boot-t6",
+                    "binding_sha256": hashlib.sha256(f"bind-{sid}".encode()).hexdigest(),
+                    "run_dir": str(run_dir),
+                    "cwd": str(params.get("cwd") or cwd),
+                    "effort": params.get("effort") or "xhigh",
+                    "close_on_done": params.get("close_on_done", 1),
+                }
+                attested_peer = "job:oc-optimizer" if params.get("attested_job_start") else None
+                try:
+                    with st.write(state_pkg.start_write_modules()) as tx:
+                        if is_neon:
+                            real_require_open(st, tx=tx)
+                        state_sessions.start(
+                            tx,
+                            core_row=core_row,
+                            caller_check=params.get("caller_check"),
+                            start_args=params.get("start_args"),
+                            catalog=catalog,
+                            attested_peer=attested_peer,
+                            now=NOW + self.n,
+                        )
+                except StateRefused as exc:
+                    raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+                return {"session": sid}
+
+        birth_host = _RealBirthHost()
+        oc_counter = [0]
+
+        def _fake_oc_create(**_kw):
+            oc_counter[0] += 1
+            return (200, {"id": f"ses_t6_oc_{oc_counter[0]:06d}"})
+
+        monkeypatch.setattr(oc_client, "oc_create_session", _fake_oc_create)
+        monkeypatch.setattr(
+            O,
+            "digest",
+            lambda program, since=None, until=None, out=None, use_cache=True, *, room=None: (
+                tmp_path / "digest.md",
+                {"window": {"since": int((NOW - 3 * HOUR) * 1000)}},
+            ),
+        )
+
+        socket_calls: list[dict[str, Any]] = []
+
+        def _fake_write_socket(parent, title, content, tags=("prog-recon",)):
+            idx = len(socket_calls) + 1
+            ap = f"[ap:SKT6{idx:02d}]"
+            socket_calls.append({"parent": parent, "title": title, "content": content, "ap": ap})
+            return ap
+
+        monkeypatch.setattr(O, "write_socket", _fake_write_socket)
+
+        launched_receipts: list[dict[str, Any]] = []
+        launched_cmds: list[list[str]] = []
+
+        def _real_cmd_quick_subprocess(cmd, **_kw):
+            launched_cmds.append(list(cmd))
+            r_idx = cmd.index("--receipt-file")
+            receipt_file = cmd[r_idx + 1]
+            argv = list(cmd[2:r_idx])
+            parsed = oc_seat.build_parser().parse_args(argv)
+            rec: dict[str, Any] = {}
+            try:
+                rc = oc_seat.cmd_quick(
+                    parsed,
+                    store=st,
+                    room=room,
+                    host=birth_host,
+                    catalog=catalog,
+                    env=lead_env,
+                    receipt=rec,
+                )
+            except oc_backend.SeatError as exc:
+                return SimpleNamespace(returncode=int(exc.exit_code or 1), stdout="", stderr=str(exc))
+            if rc == 0:
+                launched_receipts.append(dict(rec))
+                oc_receipt.write_receipt_file(receipt_file, oc_receipt.build_receipt("ok", **rec))
+            return SimpleNamespace(returncode=rc, stdout=f"{rec.get('session', '')} M-1\n", stderr="")
+
+        monkeypatch.setattr(O.subprocess, "run", _real_cmd_quick_subprocess)
+
+        # (a) Normal open Sol/Opus on cmd_start(clock), cmd_start(tower), and cmd_once_over:
+        # all three resolve quick-sol61-xhigh (not bare sol61-xhigh), forward ladder, and stamp provenance.
+        assert O.cmd_start(P, mode="clock", store=st, env=lead_env, now=NOW) == 0
+        assert O.cmd_start(P, mode="tower", note="flight", store=st, env=lead_env, now=NOW + 1) == 0
+        assert "--ladder" in launched_cmds[0] and launched_cmds[0][launched_cmds[0].index("--ladder") + 1] == "global:*:wallclock_optimizers" and "--agent" not in launched_cmds[0]
+        assert "--ladder" in launched_cmds[1] and launched_cmds[1][launched_cmds[1].index("--ladder") + 1] == "global:*:wallclock_optimizers" and "--agent" not in launched_cmds[1]
+        assert launched_receipts[0]["agent"] == "quick-sol61-xhigh"
+        assert launched_receipts[1]["agent"] == "quick-sol61-xhigh"
+        assert socket_calls[0]["title"].endswith(" · quick-sol61-xhigh")
+        assert socket_calls[1]["title"].endswith(" · quick-sol61-xhigh")
+        clock_row = room.session(launched_receipts[0]["session"], live=False)["data"]
+        tower_row = room.session(launched_receipts[1]["session"], live=False)["data"]
+        assert clock_row["requested_ladder"] == "global:*:wallclock_optimizers"
+        assert clock_row["requested_rung"] == "preferred:0"
+        assert clock_row["row"] == O.ROW
+        assert tower_row["requested_ladder"] == "global:*:wallclock_optimizers"
+        assert tower_row["requested_rung"] == "preferred:0"
+        assert tower_row["row"] == O.TOWER_ROW
+        capsys.readouterr()
+
+        _attest_optimizer_unit(tmp_path, monkeypatch)
+        assert O.cmd_once_over(store=st, now=NOW + 2, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
+        assert socket_calls[-1]["title"].endswith(" · quick-sol61-xhigh")
+        oo_sids = [s["id"] for s in room.open_sessions(live=False)["items"] if s.get("started_by_job") == O.ONCE_OVER_JOB]
+        assert len(oo_sids) == 1
+        oo_row = room.session(oo_sids[0], live=False)["data"]
+        assert oo_row["engine"] == "opencode"
+        assert oo_row["requested_ladder"] == "global:*:wallclock_optimizers"
+        assert oo_row["requested_rung"] == "preferred:0"
+        # Close that once-over session cleanly so subsequent subcases can launch fresh once-overs.
+        with st.write("state") as tx:
+            tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = ?", (NOW + 3, oo_sids[0]))
+        capsys.readouterr()
+
+        # (b) Neon-only wallclock_optimizers + live config/allocator-providers.json + neon_gate='open' on cmd_once_over:
+        # once-over admits quick-neon-xhigh (last_resort:0), matching oc_seat.cmd_quick.
+        _commission_ladder(db_path, name="wallclock_optimizers", mgr_env=mgr_env, last_resort="neon-xhigh")
+        capsys.readouterr()
+        assert O.cmd_once_over(store=st, now=NOW + 4, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
+        assert socket_calls[-1]["title"].endswith(" · quick-neon-xhigh")
+        oo_neon_sids = [s["id"] for s in room.open_sessions(live=False)["items"] if s.get("started_by_job") == O.ONCE_OVER_JOB]
+        assert len(oo_neon_sids) == 1
+        oo_neon = room.session(oo_neon_sids[0], live=False)["data"]
+        assert birth_host.agents[oo_neon_sids[0]] == "quick-neon-xhigh"
+        assert oo_neon["engine"] == "antigravity"
+        assert oo_neon["requested_ladder"] == "global:*:wallclock_optimizers"
+        assert oo_neon["requested_rung"] == "last_resort:0"
+        with st.write("state") as tx:
+            tx.execute("UPDATE sessions SET close_requested_at = ? WHERE id = ?", (NOW + 5, oo_neon_sids[0]))
+        capsys.readouterr()
+
+        # (c) Same Neon-only wallclock_optimizers with neon_gate='closed' -> waiting exit 0 with zero socket written.
+        set_neon_gate(st, state="closed", expected_version=1, caller="ses_mgr_t6_000001", env=mgr_env, now=NOW + 6)
+        sockets_before = len(socket_calls)
+        assert O.cmd_once_over(store=st, now=NOW + 7, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
+        out_c = capsys.readouterr().out
+        assert len(socket_calls) == sockets_before
+        assert "neon_gate_closed" in out_c
+
+        # (d) Flip background_work.rows["ANALYST.wallclock"] = True in a temp allocator-providers.json copy
+        # while neon_gate='open': BOTH cmd_once_over and cmd_start skip Neon via neon_forbidden_for_background
+        # without calling engine.neon_gate.require_open.
+        set_neon_gate(st, state="open", expected_version=2, caller="ses_mgr_t6_000001", env=mgr_env, now=NOW + 8)
+        # Release prior clock pass so cmd_start(mode="clock") reaches seat choice.
+        assert O.cmd_release(P, launched_receipts[0]["session"], "free slot for policy flip test", store=st, env=lead_env, now=NOW + 9) == 0
+        capsys.readouterr()
+
+        flipped_data = json.loads((ROOT / "config" / "allocator-providers.json").read_text(encoding="utf-8"))
+        flipped_data["background_work"]["rows"]["ANALYST.wallclock"] = True
+        flipped_cfg = tmp_path / "flipped-allocator-providers.json"
+        flipped_cfg.write_text(json.dumps(flipped_data), encoding="utf-8")
+
+        require_open_calls: list[Any] = []
+        import engine.neon_gate.store as ng_store
+        orig_require_open = ng_store.require_open
+
+        def _spy_require_open(*args, **kwargs):
+            require_open_calls.append((args, kwargs))
+            return orig_require_open(*args, **kwargs)
+
+        monkeypatch.setattr(allocator_providers, "DATA_PATH", flipped_cfg)
+        monkeypatch.setattr(ng_store, "require_open", _spy_require_open)
+        monkeypatch.setattr("engine.neon_gate.require_open", _spy_require_open)
+        allocator_providers.load_provider_data.cache_clear()
+        try:
+            sockets_before = len(socket_calls)
+            assert O.cmd_once_over(store=st, now=NOW + 10, env={}, write=_fake_write_socket, host=birth_host, catalog=catalog) == 0
+            out_oo_flip = capsys.readouterr().out
+            assert len(socket_calls) == sockets_before
+            assert "neon_forbidden_for_background" in out_oo_flip
+            assert require_open_calls == []
+
+            rc_clock_flip = O.cmd_start(P, mode="clock", store=st, env=lead_env, now=NOW + 11)
+            out_clk_flip = capsys.readouterr().out
+            assert rc_clock_flip == 3
+            assert len(socket_calls) == sockets_before
+            assert "neon_forbidden_for_background" in out_clk_flip
+            assert require_open_calls == []
+        finally:
+            allocator_providers.load_provider_data.cache_clear()
+
+    # Mechanical AST check: zero hardcoded neon_allowed literals or defaults in scripts/oc_optimizer.py.
+    source = Path(O.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+            for arg in all_args:
+                assert arg.arg != "neon_allowed", f"hardcoded neon_allowed parameter on {node.name}"
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "neon_allowed" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                    raise AssertionError(f"hardcoded neon_allowed={kw.value.value!r} keyword literal at line {node.lineno}")
+            fn_name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            if fn_name in ("posture_choose_seat", "choose_seat") and len(node.args) >= 6:
+                arg6 = node.args[5]
+                if isinstance(arg6, ast.Constant) and isinstance(arg6.value, bool):
+                    raise AssertionError(f"hardcoded positional neon_allowed={arg6.value!r} at line {node.lineno}")
 
 
 def test_install_runs_commands_without_timeout(capsys):
