@@ -52,6 +52,14 @@ _BIND_SECRET = "split-a-test-secret"
 _BIND_SHA = hashlib.sha256(_BIND_SECRET.encode("utf-8")).hexdigest()
 
 
+@pytest.fixture(autouse=True)
+def _native_context_location(monkeypatch):
+    """Keep existing real extractor fixtures offline at an exact native Location."""
+    monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+        "id": sid, "location": {"directory": "/native/context-truth"},
+    })
+
+
 def _make_full_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)
@@ -274,7 +282,7 @@ def test_room_session_opencode_live_context_survives_seven_errors_includes_cache
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000, "output": 32_000}}],
+            lambda *, directory: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000, "output": 32_000}}],
         )
 
         room = Room.over(store)
@@ -336,7 +344,7 @@ def test_room_session_opencode_live_context_survives_seven_errors_includes_cache
 
         # Bulk Room.open_sessions(live=True) makes ZERO per-session oc_recent_messages / oc_models calls (C17).
         recent_calls.clear()
-        monkeypatch.setattr(oc_client, "oc_models", lambda: (_ for _ in ()).throw(AssertionError("bulk must not call oc_models")))
+        monkeypatch.setattr(oc_client, "oc_models", lambda *, directory: (_ for _ in ()).throw(AssertionError("bulk must not call oc_models")))
         bulk = room.open_sessions(live=True)
         assert bulk["ok"] is True
         assert recent_calls == []
@@ -371,7 +379,7 @@ def test_room_session_opencode_window_basis_invalid_payloads_and_error_only_neve
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 1_000_000, "input": 922_000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 1_000_000, "input": 922_000}}],
         )
         ans = room.session(sid, live=True)
         assert ans["data"]["live_context"]["window"] == 922_000
@@ -382,7 +390,7 @@ def test_room_session_opencode_window_basis_invalid_payloads_and_error_only_neve
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 500_000, "input": 600_000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 500_000, "input": 600_000}}],
         )
         ans_ctx = room.session(sid, live=True)
         assert ans_ctx["data"]["live_context"]["window"] == 500_000
@@ -432,7 +440,7 @@ def test_room_session_opencode_window_basis_invalid_payloads_and_error_only_neve
                 else []
             ),
         )
-        monkeypatch.setattr(oc_client, "oc_models", lambda: [{"providerID": "other", "id": "grok-4.7", "limit": {"context": 500_000}}])
+        monkeypatch.setattr(oc_client, "oc_models", lambda *, directory: [{"providerID": "other", "id": "grok-4.7", "limit": {"context": 500_000}}])
         ans_miss = room.session(sid, live=True)
         lc_miss = ans_miss["data"]["live_context"]
         assert lc_miss["state"] == "not_known"
@@ -544,7 +552,7 @@ def test_self_fork_preflight_delegates_to_room_opencode_live_context_with_cache_
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
+            lambda *, directory: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
         )
 
         frac, why, used_tokens, window = oc_seat._read_opencode_self_fork_fill_detail(sid, before="msg_calling", room=room)
@@ -625,7 +633,7 @@ def test_standing_roles_config_validation_and_birth_context_target(
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
+            lambda *, directory: [{"providerID": "xai", "id": "grok-4.7", "limit": {"context": 500_000}}],
         )
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **_kw: {"id": "ses_inbox_new_1"})
 
@@ -810,7 +818,7 @@ def test_all_six_direct_opencode_routes_in_ask_and_steer_upgrade_via_live_room_s
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 1_000_000, "input": 922_000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6.2-sol", "limit": {"context": 1_000_000, "input": 922_000}}],
         )
 
         qfile = tmp_path / "q.txt"

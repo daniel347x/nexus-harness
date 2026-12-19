@@ -610,8 +610,12 @@ def check_up03(rep: Report, spec: Spec) -> None:
                "Session.ForkBoundary: public boundary types are no longer exactly before/through")
 
         get_props = props(spec, spec.response_schema("/api/session/{sessionID}", "get")).get("data", {})
-        need_required(c, spec, get_props, ("id", "time"), "GET session Session.Info")
-        need_props(c, spec, get_props, ("model", "metadata", "location"), "GET session Session.Info")
+        need_required(c, spec, get_props, ("id", "time", "location"), "GET session Session.Info")
+        get_info = need_props(c, spec, get_props, ("model", "metadata", "location"), "GET session Session.Info")
+        get_location = get_info.get("location", {})
+        need_required(c, spec, get_location, ("directory",), "GET session Session.Info.location")
+        get_directory = need_props(c, spec, get_location, ("directory",), "GET session Session.Info.location")
+        need_string(c, spec, get_directory.get("directory", {}), "GET session Session.Info.location.directory")
 
         need_props(c, spec, spec.request_schema("/api/session/{sessionID}", "patch"), ("title", "metadata"),
                    "PATCH /api/session/{sessionID} request")
@@ -1408,13 +1412,14 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
         "UP-13", "SCHEMA+SOURCE",
         "normalized token counters, live OpenCode context/outcome shapes, copied assistant times and spend partition",
         "U OpenAPI TokenUsage.Info, Session.Message.{Assistant,Idle}, Session.StructuredError, and GET /api/model "
-        "Model.Info.limit; companion Room._read_opencode_live_state, oc_models, msg_tokens, oc_pack.tok, "
+        "Model.Info.limit and Location query; companion Room._read_opencode_live_state, oc_models, msg_tokens, oc_pack.tok, "
         "split_session_turns",
         "paths GET /api/model; components TokenUsage.Info, Session.Message.Assistant, Session.Message.Idle, "
         "Session.StructuredError, Model.Info, Session.Info; "
-        "core/src/session/projector.ts projectFork message/session time",
+        "core/src/session/projector.ts projectFork message/session time; protocol/src/groups/model.ts, "
+        "protocol/src/api.ts, server/src/location.ts and server/src/handlers/model.ts Location selection",
         "the public counter/time, Assistant/Idle model/outcome/error, Model.Info limit, or copied-time partition "
-        "contract changed — Room live OpenCode context truth, last_turn_outcome, and cache/spend accounting need review",
+        "or model Location query contract changed — Room live OpenCode context truth, last_turn_outcome, and cache/spend accounting need review",
         "public schema/source presence does not prove upstream provider normalization (current normalization "
         "internals are UNVERIFIED); smoke compares API full/cached counts with available pay-tap facts",
     )
@@ -1459,6 +1464,19 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
                "Session.Message.Idle.outcome: no longer exactly succeeded/failed/interrupted")
         need_structured_error(c, spec, idle_props.get("error", {}), "Session.Message.Idle.error")
 
+        # The explicit deep-object query is the denominator's Location, not the server default.
+        model_location = spec.params("/api/model", "get").get("location", {})
+        c.need(model_location.get("in") == "query", "GET /api/model: Location query is missing")
+        c.need(model_location.get("style") == "deepObject" and model_location.get("explode") is True,
+               "GET /api/model: Location query no longer uses deepObject with explode=true")
+        query_location = object_variant(spec, model_location.get("schema", {}))
+        query_directory = need_props(c, spec, query_location, ("directory",), "GET /api/model Location query")
+        directory_schema = spec.resolve(query_directory.get("directory", {}))
+        directory_members = directory_schema.get("anyOf", [directory_schema])
+        for member in directory_members:
+            if spec.resolve(member).get("type") != "null":
+                need_string(c, spec, member, "GET /api/model Location query.directory")
+
         models_schema = spec.response_schema("/api/model", "get")
         models_props = need_props(c, spec, models_schema, ("data",), "GET /api/model 200")
         need_required(c, spec, models_schema, ("data",), "GET /api/model 200")
@@ -1484,6 +1502,31 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
                       "Session.Info.tokens (TokenUsage.Info)")
     except KeyError as exc:
         c.need(False, f"protocol/openapi.json: {exc}")
+
+    # Pin the existing native request path using the checker's scoped source windows.
+    src.need_window(c, "protocol/src/groups/model.ts", 'export const ModelGroup =',
+                    'HttpApiEndpoint.get("model.default"', (
+        'HttpApiEndpoint.get("model.list", "/api/model", {',
+        "query: ListQuery,",
+        ".annotateMerge(locationQueryOpenApi)",
+    ))
+    src.need_window(c, "protocol/src/groups/model.ts", "const ListQuery =", "export const ModelGroup =", (
+        "...LocationQuery.fields,",
+    ))
+    src.need_window(c, "protocol/src/api.ts", 'HttpApi.make("server")', ".add(GenerateGroup)", (
+        ".add(ModelGroup.middleware(locationMiddleware))",
+    ))
+    src.need_window(c, "server/src/location.ts", "export function requestRef(", "\n}", (
+        'query.get("location[directory]")',
+        "directory: AbsolutePath.make(directory)",
+    ))
+    src.need_window(c, "server/src/location.ts", "export const layer =", None, (
+        "locations.get(requestRef(request))",
+    ))
+    src.need_window(c, "server/src/handlers/model.ts", "const models = yield* Model.Service",
+                    "response(models.available(ctx.query.types))", (
+        "return yield* response(models.available(ctx.query.types))",
+    ))
 
     # The copied row is built once, then batch-inserted.
     message_insert = src.need_window(c, "core/src/session/projector.ts",

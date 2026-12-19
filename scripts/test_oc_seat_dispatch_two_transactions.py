@@ -629,8 +629,11 @@ def test_dispatch_two_tx_and_self_fork_auto_ring_use_waiter_address_for_and_dedu
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
         )
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/dispatch-context"},
+        })
         monkeypatch.setattr(oc_client, "oc_fork", lambda _sid, before=None: {"id": f"ses_p17_fork_{counter['n'] + 1}"})
 
         # --- Case A: Seated Conductor holding program:[ap:P] -> auto-ring targets program:[ap:P], dedups with oc_ring, survives handover ---

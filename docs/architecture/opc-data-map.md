@@ -31,7 +31,7 @@ flowchart TB
 
     subgraph READ["One Read Path · scripts/engine/room.py (I-4 · 131 public methods)"]
         ROOM["Room.open / Room.over(store)<br/>bounded indexed queries ONLY · zero side tables<br/>Room.session projects 50 non-secret cols (incl. app_act; excludes binding_sha256)<br/>OpenCode stored sessions.{model,context_*} remain NULL · bulk list verbs stay zero-HTTP"]
-        ROOM_LIVE["Single-session live (b) overlays (Split A · never stored in engine.sqlite3)<br/>Room.session(live=True) & Room.opencode_live_context (off-snapshot OpenCode HTTP)<br/>live_context (n=10 assistant + GET /api/model · input+cache.read+cache.write · zero fabricated zeros)<br/>last_turn_outcome (OpenCode type='idle'/assistant error + Neon messages.reply_error via _neon_turn)"]
+        ROOM_LIVE["Single-session live (b) overlays (Context revision 5 · never stored in engine.sqlite3)<br/>Room.session(live=True) & Room.opencode_live_context (off-snapshot OpenCode HTTP)<br/>n=10 assistant + optional idle; executed model → exact oc_session → validated current location.directory<br/>only oc_models(directory=directory), native string unchanged; input + cache.read + cache.write<br/>same JSON and partial tokens/model/time on unavailable denominator; no Location mirror or fallback<br/>current Location is not historical assistant attribution; bulk gains zero per-session context HTTP<br/>independent last_turn_outcome (OpenCode idle/assistant error + Neon messages.reply_error)"]
     end
 
     OPEN --> WRITE

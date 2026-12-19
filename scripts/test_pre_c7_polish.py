@@ -346,8 +346,11 @@ def test_gap1_manager_fork_auto_wake_targets_role_primary_across_all_engines_and
         monkeypatch.setattr(
             oc_client,
             "oc_models",
-            lambda: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
+            lambda *, directory: [{"providerID": "openai", "id": "gpt-6-sol", "limit": {"context": 200000, "input": 100000}}],
         )
+        monkeypatch.setattr(oc_client, "oc_session", lambda sid: {
+            "id": sid, "location": {"directory": "/native/manager-fork-context"},
+        })
         oc_counter = {"n": 0}
 
         def _fake_oc_fork(_sid: str, before: str | None = None) -> dict[str, str]:

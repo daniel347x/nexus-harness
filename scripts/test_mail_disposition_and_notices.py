@@ -515,8 +515,11 @@ def test_steer_ask_room_send_answer_surface_holder_closed_without_dropping_rulin
     )
     monkeypatch.setattr(
         "oc_client.oc_models",
-        lambda: [{"providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 872_000}}],
+        lambda *, directory: [{"providerID": "openai", "id": "gpt-6.1-sol", "limit": {"context": 872_000}}],
     )
+    monkeypatch.setattr("oc_client.oc_session", lambda sid: {
+        "id": sid, "location": {"directory": "/native/mail-context"},
+    })
     store = _open_store(tmp_path, "r22.sqlite3")
     try:
         mgr_env = _seed_session(

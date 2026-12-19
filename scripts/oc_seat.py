@@ -810,7 +810,8 @@ def _read_opencode_self_fork_fill_detail(
     """LOCKED R9 / F1+F3 §3.13: thin delegate to Room.opencode_live_context(parent_id, before=before).
 
     Uses Room's single bounded live OpenCode extractor (n=10 assistant + input + cache.read + cache.write
-    against live exact (providerID, id) oc_models() limit.input/limit.context); any absence returns
+    against exact executed (providerID, id) limits in the native session's observed current Location);
+    Room alone reads the exact session and scoped catalog. Any absence returns
     (None, reason, None, None) — never 0.
     """
     owned_store: Store | None = None
