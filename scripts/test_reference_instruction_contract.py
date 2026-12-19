@@ -8,6 +8,38 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_relay_guide_delegated_checks_consume_typed_verdicts_during_explicit_steps():
+    text = " ".join((ROOT / "docs" / "relay.md").read_text(encoding="utf-8").split())
+    checks = text.split("`--piece-check-ruling` and `--piece-check-agent` arm", 1)[1].split(
+        "The checker's socket holds", 1
+    )[0]
+    assert "applies the checker's one line" not in checks
+    for required in (
+        "explicit `relay step` calls", "passed input ring", "committed typed verdict",
+        "one keyed BACK", "one-follow-up", "two-failed-attempt",
+        "no-extra-wake progression remains required",
+    ):
+        assert required in checks
+
+
+def test_relay_guide_reuses_stage_rings_and_names_active_session_cancellation():
+    text = " ".join((ROOT / "docs" / "relay.md").read_text(encoding="utf-8").split())
+    stage = text.split("Advance the series with", 1)[1].split("`resume` admits", 1)[0]
+    assert "`cancel` lets a running leg land" not in stage
+    for required in (
+        "existing canonical ring", "relay wait --series", "close_stage_session",
+        "leg, piece-check and audit sessions", "actual Room", "not proof",
+    ):
+        assert required in stage
+
+
+def test_relay_guide_command_index_includes_the_immediate_wait_door():
+    text = (ROOT / "docs" / "relay.md").read_text(encoding="utf-8")
+    commands = text.split("## Commands", 1)[1].split("The series' one record", 1)[0]
+    assert 'bash scripts/oc.sh relay wait --series "[ap:SERIES]" [--json]' in commands
+    assert 'bash scripts/oc.sh relay step [--series "[ap:SERIES]"] [--json]' in commands
+
+
 def test_server_lifecycle_distinguishes_instruction_updates_from_installed_files():
     text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
     activation = " ".join(text.split("## Activate changes without a restart", 1)[1]

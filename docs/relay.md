@@ -26,6 +26,7 @@ bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
   [--worktree PATH] [--scratch PATH] [--then "The next action"|--then-file F]
 
 bash scripts/oc.sh relay step [--series "[ap:SERIES]"] [--json]
+bash scripts/oc.sh relay wait --series "[ap:SERIES]" [--json]
 bash scripts/oc.sh relay status [--series "[ap:SERIES]"] [--json]
 bash scripts/oc.sh ring --on M-<n> [--note-file F] [--key K] [--json]
 bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
@@ -86,21 +87,31 @@ exact `quick-` twin is registered and agrees with any bare agent's model, effort
 piece check, and must be given together or not at all. The ruling names the
 standing DECISION whose `piece_check_delegation` block selects, per piece, the
 contract windows and binding standing lines the checker reads; `start` resolves
-and retains those selections in the series state. With them, a landing held
-only by C14a (a planned or doubted piece with undone dependants) no longer
-stops for the Conductor: the owner journals one check per held piece in plan
-order, captures a scoped packet socket, starts a fresh checker (the findings
-row, never the series finder) and applies the checker's one line under the
-standing DECISION. `accept` releases only that hold; a first `repair: cheap`
-re-opens the piece through the same transition `relay resume --reopen` uses and
-runs the repair alone on its own seat, with one second check before dependants
-start. Everything else — a frontier or contract verdict, a second non-accept,
-an unclear line after one follow-up, a checker that fails twice — stops for the
-Conductor with the checks' exact lines. Each plain action is recorded in a
+and retains those selections in the series state. With them, explicit `relay step`
+calls handle a landing held only by C14a (a planned or doubted piece with undone
+dependants): the script records one check per held piece in plan order, captures
+its scoped packet socket and starts a fresh checker using the declared check
+candidates and shared chooser. The intended findings-row selection and separation
+from the series finder remain policy. After the passed input ring, the script
+consumes the committed typed verdict from `relay piece-check submit`, not a line
+parsed from the socket. Under the standing DECISION, `accept` releases only that
+hold; a first `repair: cheap` uses the same admitted reopen transition as
+`relay resume --reopen`. The repair runs alone on its own seat and gets a second
+check before dependants start. These plain applications need no new DECISION,
+but they still require explicit stage steps.
+
+A frontier or contract verdict, or a second check that does not accept, stops for
+the Conductor. If the passed ring has no committed verdict, the current path sends
+one keyed BACK to an eligible existing checker; a missing verdict after that BACK,
+or an unavailable session, stops the check phase. The intended disposition of an
+unclear line after one follow-up and a checker that fails twice remains required:
+those one-follow-up and two-failed-attempt limits are not proof of an implemented
+prose parser or automatic replacement attempt. The intended no-extra-wake
+progression remains required. Each plain action is recorded in a
 `Piece check application · SERIES · Pk · N` Anchor Point under the series, and
-applications, repairs, attempts and unresolved causes appear in the series
-report and the pre-screen. Without the two flags, every held stop keeps its
-Conductor stop unchanged.
+applications, repairs, attempts and unresolved causes appear in the series report
+and the pre-screen. Without the two flags, every held stop keeps its Conductor
+stop unchanged.
 
 The checker's socket holds a scoped packet, not an instruction to load whole
 pages: the purpose, the piece's own paragraph, start state, exclusions, complete
@@ -140,13 +151,18 @@ deletion service.
 `--program` or `--series`) and reports each retained root with its program
 lifecycle and byte status. It writes and deletes nothing.
 
-Advance the series with `oc.sh relay step --series "[ap:SERIES]"` whenever a
-stage finishes or its ring wakes the Conductor. When a stage is in flight, the
-Conductor arms one seat-addressed ring (`oc.sh ring --on M-<n>` on the active
-stage's `m1_message_id` or `back_message_id`, or `oc_relay.py`'s immediate
-ring-recording subcommand) and ends its turn — zero polling and zero sleeping.
-`seats` changes the next start, not a running seat. `cancel` lets a running leg
-land and processes its landing before stopping further starts. `status` reads
+Advance the series with `oc.sh relay step --series "[ap:SERIES]"` after its actual
+stage completion input. While a stage is in flight, retain its existing canonical
+ring on the actual `m1_message_id` or `back_message_id` and end the turn with
+waiting coverage, not a whole-program done stop. `oc.sh relay wait --series
+"[ap:SERIES]"` reports an existing return or records or reuses that stage's ring
+and exits immediately; it does not advance the series. Start and keyed BACK paths
+already arm their canonical rings, so add no duplicate or custom-key ring.
+`seats` changes the next start, not a running seat. `cancel` records cancellation
+and calls `Runtime.close_stage_session` through the supported close owner for
+active leg, piece-check and audit sessions. It does not merely wait for a leg to
+land. A command receipt is not proof that every process is gone or every item of
+work is settled; reconcile its actual Room session and message facts. `status` reads
 the series snapshot plus `Room.{session,message,rings,program}` read-only and
 shows the current leg, session process state, active stage message state,
 active rings, last check, and outcome.
