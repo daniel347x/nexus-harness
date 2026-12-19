@@ -87,6 +87,8 @@ def _validate(data, source: Path) -> None:
         fail("proxy_port", "must be a positive whole port number")
     if type(data.get("default_timeout_ms")) is not int or data["default_timeout_ms"] <= 0:
         fail("default_timeout_ms", "must be a positive whole number of milliseconds")
+    if type(data.get("default_chunk_timeout_ms")) is not int or data["default_chunk_timeout_ms"] <= 0:
+        fail("default_chunk_timeout_ms", "must be a positive whole number of milliseconds")
 
     upstream = data.get("default_upstream")
     if not isinstance(upstream, dict):
@@ -264,7 +266,7 @@ def direct_on_purpose_map(*, path: str | Path | None = None) -> dict[str, str]:
 #   id=transport-routes@check_opencode_config_parity,
 #   slice_labels=opc-basic,opc-provider-billing,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Compares config/opencode.json with config/transport_routes.json and returns the drift as human-readable errors (an empty list is healthy): each provider's header and chunk timeouts must equal the default timeout, an omitted baseURL is allowed only for a route that is direct on purpose, and a proxy baseURL prefix must be v1 for the default provider or a declared route that names that same provider.,
+#   comment=Compares config/opencode.json with config/transport_routes.json and returns the drift as human-readable errors (an empty list is healthy): headerTimeout must equal default_timeout_ms and chunkTimeout must equal default_chunk_timeout_ms, an omitted baseURL is allowed only for a route that is direct on purpose, and a proxy baseURL prefix must be v1 for the default provider or a declared route that names that same provider.,
 # ]
 def check_opencode_config_parity(opencode_json_path: str | Path, *,
                                  path: str | Path | None = None) -> list[str]:
@@ -282,17 +284,18 @@ def check_opencode_config_parity(opencode_json_path: str | Path, *,
 
     by_id = _route_map(routes)
     origin = str(routes["proxy_origin"]).rstrip("/") + "/"
-    timeout = routes["default_timeout_ms"]
+    header_timeout = routes["default_timeout_ms"]
+    chunk_timeout = routes["default_chunk_timeout_ms"]
     default_provider = routes["default_upstream"]["provider_id"]
     errors: list[str] = []
     for provider_id, block in providers.items():
         where = f"providers.{provider_id}"
         settings = block.get("settings") if isinstance(block, dict) else None
         settings = settings if isinstance(settings, dict) else {}
-        if settings.get("headerTimeout") != timeout:
-            errors.append(f"{where}.settings.headerTimeout must be {timeout}")
-        if settings.get("chunkTimeout") != timeout:
-            errors.append(f"{where}.settings.chunkTimeout must be {timeout}")
+        if settings.get("headerTimeout") != header_timeout:
+            errors.append(f"{where}.settings.headerTimeout must be {header_timeout}")
+        if settings.get("chunkTimeout") != chunk_timeout:
+            errors.append(f"{where}.settings.chunkTimeout must be {chunk_timeout}")
         base = settings.get("baseURL")
         if base is None:
             route = next((row for row in routes["routes"] if row["provider_id"] == provider_id), None)

@@ -5,6 +5,7 @@
   "proxy_hosts": ["127.0.0.1", "localhost"],
   "proxy_port": 4097,
   "default_timeout_ms": 3600000,
+  "default_chunk_timeout_ms": 900000,
   "default_upstream": {
     "route_id": "anthropic",
     "provider_id": "anthropic",

@@ -8,7 +8,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_provider_check as check  # noqa: E402
+import transport_routes as tr  # noqa: E402
 import usage_db_prices as prices  # noqa: E402
+
+_ROUTES = tr.load_routes()
+HEADER_MS = _ROUTES["default_timeout_ms"]
+CHUNK_MS = _ROUTES["default_chunk_timeout_ms"]
 
 PROFILES = [
     {"name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "handoff": 0.6, "land_by": 0.65},
@@ -30,8 +35,8 @@ GOOD = {
         "opencode-go": {
             "settings": {
                 "baseURL": "http://127.0.0.1:4097/go/zen/go/v1",
-                "headerTimeout": 3600000,
-                "chunkTimeout": 3600000,
+                "headerTimeout": HEADER_MS,
+                "chunkTimeout": CHUNK_MS,
             }
         }
     }
@@ -60,8 +65,8 @@ CMDCODE = {
         "commandcode": {
             "settings": {
                 "baseURL": "http://127.0.0.1:4097/cmdcode/provider/v1",
-                "headerTimeout": 3600000,
-                "chunkTimeout": 3600000,
+                "headerTimeout": HEADER_MS,
+                "chunkTimeout": CHUNK_MS,
             }
         }
     }
@@ -99,7 +104,7 @@ def test_missing_route_config_and_timeouts_fail(tmp_path):
 
 
 def test_direct_and_mismatched_upstreams_warn(tmp_path):
-    direct = {"providers": {"opencode-go": {"settings": {"headerTimeout": 3600000, "chunkTimeout": 3600000}}}}
+    direct = {"providers": {"opencode-go": {"settings": {"headerTimeout": HEADER_MS, "chunkTimeout": CHUNK_MS}}}}
     assert ("route", "warn") in _rows(tmp_path, config=direct)
     assert ("route", "info") in _rows(
         tmp_path,
@@ -135,8 +140,8 @@ def test_unknown_provider_needs_a_definition(tmp_path):
                 "models": {"m": {}},
                 "settings": {
                     "baseURL": "http://127.0.0.1:4097/commandcode/provider/v1",
-                    "headerTimeout": 3600000,
-                    "chunkTimeout": 3600000,
+                    "headerTimeout": HEADER_MS,
+                    "chunkTimeout": CHUNK_MS,
                 },
             }
         }

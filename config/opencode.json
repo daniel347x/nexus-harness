@@ -53,14 +53,14 @@
       "settings": {
         "baseURL": "http://127.0.0.1:4097/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "openai": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/openai/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       },
       "models": {
         "gpt-6.2-sol": {
@@ -129,7 +129,7 @@
       "settings": {
         "baseURL": "http://127.0.0.1:4097/google/v1beta",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "xai": {
@@ -142,42 +142,42 @@
       "settings": {
         "baseURL": "http://127.0.0.1:4097/moonshotai/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "kimi-code-plan-global": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/kimi/coding/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "zai-coding-plan": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/zai/api/coding/paas/v4",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "opencode-go": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/go/zen/go/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "ollama-cloud": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/ollama/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       }
     },
     "commandcode": {
       "settings": {
         "baseURL": "http://127.0.0.1:4097/cmdcode/provider/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       },
       "models": {
         "deepseek/deepseek-v4.1-flash": {
@@ -191,7 +191,7 @@
       "settings": {
         "baseURL": "http://127.0.0.1:4097/opendesign/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       },
       "models": {
         "deepseek-v4.1-flash-1214": {
@@ -224,7 +224,7 @@
       "settings": {
         "baseURL": "http://127.0.0.1:4097/openrouter/api/v1",
         "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
+        "chunkTimeout": 900000
       },
       "models": {
         "deepseek/deepseek-v4.1-flash-1214": {

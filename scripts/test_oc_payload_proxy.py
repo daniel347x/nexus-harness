@@ -223,14 +223,17 @@ def test_every_proxied_provider_in_the_config_has_its_route():
     xai is direct by design: on Dan's Grok subscription OAuth, a quota 429 must reach OpenCode at once, not after the
     proxy's ~25-minute backoff, and OpenCode's own xAI WebSocket transport cannot pass through the proxy."""
     config = json.loads((ROOT / "config" / "opencode.json").read_text(encoding="utf-8"))
+    routes = json.loads((ROOT / "config" / "transport_routes.json").read_text(encoding="utf-8"))
     for provider, block in config["providers"].items():
         if provider == "xai":
             assert "baseURL" not in block["settings"], "xai goes direct to OpenCode's own api.x.ai endpoint"
-            assert block["settings"]["headerTimeout"] == block["settings"]["chunkTimeout"] == 3600000
+            assert block["settings"]["headerTimeout"] == routes["default_timeout_ms"], provider
+            assert block["settings"]["chunkTimeout"] == routes["default_chunk_timeout_ms"], provider
             continue
         url = block["settings"]["baseURL"]
         assert url.startswith("http://127.0.0.1:4097/"), provider
-        assert block["settings"]["headerTimeout"] == block["settings"]["chunkTimeout"] == 3600000, provider
+        assert block["settings"]["headerTimeout"] == routes["default_timeout_ms"], provider
+        assert block["settings"]["chunkTimeout"] == routes["default_chunk_timeout_ms"], provider
         name, origin, _ = proxy.route(url.split("4097", 1)[1])
         assert name == ("anthropic" if provider == "anthropic" else url.split("/")[3]), provider
     assert config["providers"]["kimi-code-plan-global"]["settings"]["baseURL"] == "http://127.0.0.1:4097/kimi/coding/v1"

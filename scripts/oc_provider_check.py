@@ -29,7 +29,9 @@ import oc_common  # noqa: E402
 import transport_routes as tr  # noqa: E402
 
 PROXY_ORIGIN = tr.load_routes()["proxy_origin"]
-TIMEOUT_MS = tr.load_routes()["default_timeout_ms"]
+_ROUTES = tr.load_routes()
+HEADER_TIMEOUT_MS = _ROUTES["default_timeout_ms"]
+CHUNK_TIMEOUT_MS = _ROUTES["default_chunk_timeout_ms"]
 MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "info": "·"}
 
 
@@ -169,13 +171,17 @@ def check_provider(
         add("ok", "config", f"providers.{provider} in config/opencode.json")
         settings = entry.get("settings") or {}
     if entry is not None:
-        bad = [name for name in ("headerTimeout", "chunkTimeout") if settings.get(name) != TIMEOUT_MS]
+        bad = []
+        if settings.get("headerTimeout") != HEADER_TIMEOUT_MS:
+            bad.append(f"headerTimeout must be {HEADER_TIMEOUT_MS}")
+        if settings.get("chunkTimeout") != CHUNK_TIMEOUT_MS:
+            bad.append(f"chunkTimeout must be {CHUNK_TIMEOUT_MS}")
         add(
             "fail" if bad else "ok",
             "timeouts",
-            f"{', '.join(bad)} must be {TIMEOUT_MS} (above the proxy's ~25-minute backoff)"
+            f"{'; '.join(bad)} (headerTimeout stays above the proxy's ~25-minute backoff)"
             if bad
-            else "headerTimeout and chunkTimeout 3600000",
+            else "headerTimeout and chunkTimeout match the route table",
         )
 
     base = settings.get("baseURL")
