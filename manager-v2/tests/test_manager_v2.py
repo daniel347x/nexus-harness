@@ -40,7 +40,16 @@ def private_engine(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_ENGINE_SENDS", "off")
     import engine.room
     monkeypatch.setattr(engine.room, "_read_opencode_active", lambda: None)
-    monkeypatch.setattr(engine.room, "_read_opencode_recent_messages", lambda session_id: None)
+    monkeypatch.setattr(
+        engine.room,
+        "_read_opencode_live_state",
+        lambda _sid, **_kw: {
+            "idle_since": None,
+            "tokens": None,
+            "live_context": None,
+            "last_turn_outcome": None,
+        },
+    )
     yield
 
 
@@ -1136,3 +1145,72 @@ def test_send_r3_closed_primary_and_archived_history_meta_honest_absence():
     assert hist["is_primary"] is None
     assert hist["archived"] is True
     assert hist["copy"] == "historical"
+
+
+def test_manager_v2_live_poll_across_incomplete_and_completed_parallel_batch(tmp_path):
+    """T4: Real manager-v2/reader.py::turns_payload holds mid-batch without 503, then delivers closed batch + next turn."""
+    _ensure_store()
+    stamp = "2026-12-15T10:00:00.000Z"
+    base_records = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+         "content": "go", "created_at": stamp},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+         "model": "gemini-4-neon-xhigh", "content": "calling tools", "created_at": stamp,
+         "tool_calls": [
+             {"id": "c-2", "name": "read_file", "args": {"p": "2"}},
+             {"id": "c-3", "name": "read_file", "args": {"p": "3"}},
+             {"id": "c-4", "name": "read_file", "args": {"p": "4"}},
+         ]},
+    ]
+    tpath = _transcript(tmp_path / "neon_parallel.jsonl", base_records)
+    _neon_session(tpath)
+
+    def _subj(step: int) -> str:
+        return f"turn:{NEON_SID}@{marks_bridge.agy_row_uuid(NEON_SID, NEON_ENGINE_SID, step)}"
+
+    def _ikey(step: int) -> str:
+        return f"item:antigravity:{NEON_SID}@{marks_bridge.agy_row_uuid(NEON_SID, NEON_ENGINE_SID, step)}"
+
+    # Initial whole read: steps 0, 1.
+    with _room() as room:
+        p0 = reader.turns_payload(room, NEON_SID)
+    assert p0["changed"] is True and p0["position"] == 1
+    assert [t["subject"] for t in p0["turns"]] == [_subj(0), _subj(1)]
+
+    # Append out-of-order step 4 (incomplete batch): poll at position=1 stays quiet with zero 503!
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 4, "type": "GENERIC", "source": "MODEL", "status": "INVALID",
+            "tool_call_id": "c-4", "content": "inv 4", "created_at": stamp,
+        }) + "\n")
+    with _room() as room:
+        p1 = reader.turns_payload(room, NEON_SID, position="1")
+    assert p1["changed"] is False and p1["position"] == 1
+
+    # Append steps 2 and 3 (batch closes!): poll delivers [2, 3, 4] with stable subject/item_key!
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "ERROR",
+            "tool_call_id": "c-2", "content": "err 2", "created_at": stamp,
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+            "tool_call_id": "c-3", "content": "ok 3", "created_at": stamp,
+        }) + "\n")
+    with _room() as room:
+        p2 = reader.turns_payload(room, NEON_SID, position="1")
+    assert p2["changed"] is True and p2["position"] == 4
+    assert [t["subject"] for t in p2["turns"]] == [_subj(2), _subj(3), _subj(4)]
+    assert [t["item_key"] for t in p2["turns"]] == [_ikey(2), _ikey(3), _ikey(4)]
+
+    # Append planner 5: poll at position=4 delivers [5] cleanly.
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "model": "gemini-4-neon-xhigh", "content": "final answer", "created_at": stamp,
+        }) + "\n")
+    with _room() as room:
+        p3 = reader.turns_payload(room, NEON_SID, position="4")
+    assert p3["changed"] is True and p3["position"] == 5
+    assert [t["subject"] for t in p3["turns"]] == [_subj(5)]
+    assert [t["item_key"] for t in p3["turns"]] == [_ikey(5)]

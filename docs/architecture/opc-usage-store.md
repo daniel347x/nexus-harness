@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-usage-store`.
 **Related diagrams:** [provider policy and billing](opc-provider-billing.md) (`opc-provider-billing`), [Neon usage](opc-neon-usage.md) (`opc-neon-usage`), [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [stores and retention](opc-stores.md) (`opc-stores`), [tripwire](opc-tripwire.md) (`opc-tripwire`).
-**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_usage_db.py` v7, `scripts/usage_db_{store,horizon,turns,claude,neon,login,refusals,report}.py`, `config/usage.json`, `scripts/systemd/usage-db-{build,sample,backup}.{service,timer}`, `scripts/engine/refusals/{schema,store}.py`, `scripts/engine/proxy/{schema,store}.py`, `scripts/{claude,opencode,agy}_records.py`, `scripts/allocator_telemetry.py`, `scripts/oc_usage_ledger.py`, `config/field_ownership.toml`; `O4` N-5, `A2`–`A4`, `A6`, `K1`, `J2`, and `9h` applied).
+**Status:** Replaced whole on `d2/followup-decoder-r2-build` (from `origin/main` `0666d02d1`, tree `bd5e43ef88a37616ae03d97631fa790bcdcc0798`) applying `[ap:1QSDVF]` revision 2 (cleared by veto `[ap:361JUC]` and Tower `[ap:SX1HW2]`): direct `agy_records.read_transcript_delta()` delegation in `scripts/usage_db_neon.py` and target-specific Neon final-read error/unavailable propagation in `scripts/oc_usage_db.py::build._final_read`, while preserving `O4` N-5, `A2`–`A4`, `A6`, `K1`, `J2`, and `9h`.
 
 `usage.sqlite` aggregates billed and observed token, cost, login-observation, meter-build (`O4` N-5), and refusal analytics across all three engines from their own first-class records and `engine.sqlite3` (`Room`). Local start/admission/dispatch refusals arrive from F4 `refusals_events` (kept under O27 #9 with 30-day bounded retention), and upstream proxied refusals plus ChatGPT wire attribution arrive from H3 `proxy_exchanges`. Every folder scan, legacy host-receipt side read, per-call non-ChatGPT login-note JSONL reader (`[ap:HAOAN5]`), and unbounded fold tracking table is gone.
 
@@ -20,7 +20,7 @@ flowchart TB
         ROOM["Room (I-4, engine.sqlite3)<br/>Room.sessions_born · own unsettled set ·<br/>Room.proxy_exchanges / proxy_exchanges_by_account (H3 proxy_exchanges) ·<br/>keyset-paged Room.refusals(since_id, limit=200) (F4 O27 #9 refusals_events)"]
         CL_SRC["Claude: sessions.transcript_path -> scripts/claude_records.py<br/>(read_records · merge_answer · queued_delivery)"]
         OC_SRC["OpenCode: scripts/opencode_records.py<br/>(read_usage_delta · fork-filtered incremental accounting +<br/>O(1) fold_anchor_id · OpenCode message API)"]
-        AG_SRC["Antigravity (Neon): transcript_full.jsonl -> scripts/agy_records.py<br/>(per-answer token counts via usage_db_neon.py)"]
+        AG_SRC["Antigravity (Neon): transcript_full.jsonl -> scripts/agy_records.py<br/>(read_transcript_delta: sole native order, resume-anchor &amp; physical-fence owner;<br/>direct usage_db_neon.py call + build._final_read target error/unavailable propagation)"]
         CAT["Direct load_catalog exact-id pricing<br/>(zero snapshot TTL · zero memo · zero -fast strip)"]
     end
 
@@ -44,6 +44,7 @@ flowchart TB
 
 ## 2. Retention (`O4` N-5, `C0`) and removed side inputs (`[ap:HAOAN5]`, `A3`/`A4`, O27 #9, H3)
 
+- **Neon single-owner delta & truthful final-read seam (`[ap:1QSDVF]` rev 2):** `usage_db_neon.py::ingest_neon` deletes its duplicated local reader stack and calls `agy_records.read_transcript_delta()` directly, entering both legal pre-update physical fences and new completed-unit marks via native trailing `GENERIC/MODEL` context without re-admitting folded planner history or changing the four-column `ingest_sessions` transaction. `oc_usage_db.py::build._final_read` inspects the returned `ingest_neon` receipt for the exact target `_sid` in `errors`/`unavailable` and raises `RuntimeError` into existing `usage_db_sources.settle_sessions` exception-before-settlement handling (other targets' errors do not block a healthy target; a valid held generic-only suffix adds no new refusal; canonical `Room.purge == 'purged'` settlement and other engines are unchanged; an unobserved uncheckpointed complete terminal no-newline usage row remains explicitly tolerated under Tower `[ap:SX1HW2]`).
 - **Meter-build horizon (`O4` N-5):** `usage_db_store.py` records each build via `record_meter_build` and exposes `meter_builds_after`; `usage_db_horizon.py` prunes old rows via `prune_meter_builds` against fail-closed `config/usage.json` (`meter_build_retention_days: 30`, raising `UsageConfigError` on missing/invalid config) inside `run_daily`.
 - **30-day local refusal retention (`scripts/engine/refusals/store.py`):** `refusals_events` uses `INTEGER PRIMARY KEY AUTOINCREMENT` so `usage_db_refusals.py`'s `refusals:last_id` keyset cursor stays monotonic across `job:oc-engine-retention` `prune_refusals` bounded deletes (`<= 500` rows per step).
 - **Removed per-call non-ChatGPT login-note JSONL (`[ap:HAOAN5]` Item 6b):** removed from `oc_usage_db.py`, `usage_db_sources.py`, and `usage_db_report.py`; ChatGPT login attribution reads H3 `proxy_exchanges` and OpenCode's message API via `usage_db_login.py`.

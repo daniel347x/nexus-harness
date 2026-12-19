@@ -1056,3 +1056,274 @@ def test_subagent_transcripts_read_beside_transcript_path_no_effort_split_no_unk
         assert ingest_files == {str(main_tp): 0, str(sub_tp): 1}
     finally:
         db.close()
+
+
+def test_neon_old_mark_final_read_settles_only_after_actual_usage_read(tmp_path: Path) -> None:
+    """T15: Drive actual oc_usage_db.build + real nested _final_read + real ingest_neon + real settle_sessions."""
+    import oc_usage_db
+    import usage_db_store
+
+    reg_path = tmp_path / "subscriptions.json"
+    reg_path.write_text(json.dumps({"schemaVersion": 1, "accounts": []}), encoding="utf-8")
+    tap_path = tmp_path / "tap.jsonl"
+    args = type("Args", (), {"program": None, "tap": tap_path})()
+
+    class _BuildRoom(_TestRoomDouble):
+        def sessions_born(
+            self,
+            since: float,
+            until: float,
+            *,
+            limit: int = 200,
+            cursor: str | None = None,
+        ) -> dict[str, Any]:
+            del limit, cursor
+            items = [
+                dict(row)
+                for row in self.sessions.values()
+                if since <= float(row.get("started_at", BASE_TS)) < until
+            ]
+            return _room_items_answer(items)
+
+        def program_kind(self, program_root: str) -> dict[str, Any]:
+            del program_root
+            return _room_data_answer({"kind": "full"})
+
+    def _neon_planner(step: int, ts: float, inp: int = 100, cached: int = 900, out: int = 20) -> dict[str, Any]:
+        return {
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "step_index": step,
+            "model": "gemini-4-neon-xhigh",
+            "created_at": ts,
+            "input_tokens": inp,
+            "cache_read_tokens": cached,
+            "output_tokens": out,
+        }
+
+    def _neon_generic(step: int, status: str, ts: float) -> dict[str, Any]:
+        return {
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": status,
+            "step_index": step,
+            "created_at": ts,
+            "content": f"tool-{step}",
+        }
+
+    def _seed_neon_old_mark(db, sid: str, native: str, tp: Path, p221: dict[str, Any]) -> tuple[int, int, int]:
+        st = os.stat(tp)
+        with db:
+            db.execute(
+                """INSERT INTO ingest_sessions
+                   (session_id, engine, discovered_at, transcript_path, engine_session_id, dev, ino, byte_offset, last_step_index)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (sid, "antigravity", BASE_TS - 200.0, str(tp), native, st.st_dev, st.st_ino, st.st_size, 225),
+            )
+            usage_db_store.upsert_session(
+                db, {"id": sid, "backend": "antigravity", "provider": "antigravity", "native_id": native, "model": "gemini-4-neon"}
+            )
+            usage_db_store.upsert_call(
+                db,
+                {
+                    "id": f"antigravity:{native}:221",
+                    "session_id": sid,
+                    "timestamp": p221["created_at"],
+                    "step_index": 221,
+                    "provider": "antigravity",
+                    "model": "gemini-4-neon",
+                    "thinking_level": "xhigh",
+                    "input_uncached": p221["input_tokens"],
+                    "cache_read": p221["cache_read_tokens"],
+                    "cache_write": 0,
+                    "output": p221["output_tokens"],
+                    "reasoning": None,
+                    "context_tokens": p221["input_tokens"] + p221["cache_read_tokens"],
+                    "usage_known": 1,
+                    "source": "antigravity",
+                    "response_id": f"{native}:221",
+                    "finish": "stop",
+                    "billing_account": None,
+                    "billing_evidence": "Native account identity was not recorded",
+                    "file_path": str(tp),
+                    "call_kind": "planner",
+                    "is_final": 1,
+                    "order_closed": 1,
+                    "final_reason": "neon_step",
+                },
+            )
+        return st.st_dev, st.st_ino, st.st_size
+
+    # 1. Healthy late transition: initial ingest holds on [221, 224, 225]; sampler appends 222, 223, 226;
+    #    real nested _final_read ingests 226 BEFORE close_and_gone settlement!
+    p221 = _neon_planner(221, BASE_TS - 100.0)
+    tp_ok = tmp_path / "neon_ok.jsonl"
+    _write_jsonl(tp_ok, [p221, _neon_generic(224, "INVALID", BASE_TS - 95.0), _neon_generic(225, "INVALID", BASE_TS - 94.0)])
+    db_ok = store_mod.connect(tmp_path / "u_ok.sqlite")
+    try:
+        _seed_neon_old_mark(db_ok, "agy-ok", "nat-ok", tp_ok, p221)
+        room_ok = _BuildRoom(
+            {
+                "agy-ok": {
+                    "id": "agy-ok",
+                    "engine": "antigravity",
+                    "started_at": BASE_TS - 200.0,
+                    "transcript_path": str(tp_ok),
+                    "engine_session_id": "nat-ok",
+                    "close_requested_at": BASE_TS - 10.0,
+                    "process": "gone",
+                    "role": "worker",
+                }
+            }
+        )
+        sampler_ran = []
+
+        def _sampler_append(_db):
+            # Initial ingest already ran and must have held (zero new calls yet).
+            assert _db.execute("SELECT COUNT(*) FROM calls WHERE id='antigravity:nat-ok:226'").fetchone()[0] == 0
+            _append_jsonl(
+                tp_ok,
+                [
+                    _neon_generic(222, "ERROR", BASE_TS - 50.0),
+                    _neon_generic(223, "DONE", BASE_TS - 40.0),
+                    _neon_planner(226, BASE_TS - 20.0, inp=333, cached=444, out=55),
+                ],
+            )
+            sampler_ran.append(True)
+            return {"ok": True}
+
+        r_ok = oc_usage_db.build(
+            db_ok, args, BASE_TS - 300.0, BASE_TS, room=room_ok,
+            catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=_sampler_append, registry_path=reg_path,
+        )
+        assert sampler_ran == [True]
+        assert r_ok["neon"]["calls"] == 0  # initial ingest held!
+        assert r_ok["settlement"]["settled"] == 1 and r_ok["settlement"]["errors"] == []
+        c226 = dict(db_ok.execute("SELECT * FROM calls WHERE id='antigravity:nat-ok:226'").fetchone())
+        assert c226["input_uncached"] == 333 and c226["output"] == 55
+        mark_ok = dict(db_ok.execute("SELECT byte_offset, last_step_index, settled_at, settlement_reason FROM ingest_sessions WHERE session_id='agy-ok'").fetchone())
+        assert mark_ok["byte_offset"] == tp_ok.stat().st_size
+        assert mark_ok["last_step_index"] == 226
+        assert mark_ok["settled_at"] is not None and mark_ok["settlement_reason"] == "close_and_gone"
+    finally:
+        db_ok.close()
+
+    # 2. Actual source error injected at sampler -> real _final_read raises -> settled_at stays NULL, mark unchanged;
+    #    repairing the file lets the next ordinary build ingest 226 and settle with no reset!
+    tp_err = tmp_path / "neon_err.jsonl"
+    _write_jsonl(tp_err, [p221, _neon_generic(224, "INVALID", BASE_TS - 95.0), _neon_generic(225, "INVALID", BASE_TS - 94.0)])
+    db_err = store_mod.connect(tmp_path / "u_err.sqlite")
+    try:
+        _, _, end_225_err = _seed_neon_old_mark(db_err, "agy-err", "nat-err", tp_err, p221)
+        room_err = _BuildRoom(
+            {
+                "agy-err": {
+                    "id": "agy-err",
+                    "engine": "antigravity",
+                    "started_at": BASE_TS - 200.0,
+                    "transcript_path": str(tp_err),
+                    "engine_session_id": "nat-err",
+                    "close_requested_at": BASE_TS - 10.0,
+                    "process": "gone",
+                    "role": "worker",
+                }
+            }
+        )
+
+        def _sampler_corrupt(_db):
+            with tp_err.open("a", encoding="utf-8") as fh:
+                fh.write("{not valid json\n")
+            return {"ok": True}
+
+        r_err = oc_usage_db.build(
+            db_err, args, BASE_TS - 300.0, BASE_TS, room=room_err,
+            catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=_sampler_corrupt, registry_path=reg_path,
+        )
+        assert r_err["neon"]["errors"] == []  # initial ingest saw valid held prefix!
+        assert r_err["settlement"]["settled"] == 0 and len(r_err["settlement"]["errors"]) == 1
+        assert r_err["settlement"]["errors"][0]["session_id"] == "agy-err"
+        mark_err = dict(db_err.execute("SELECT byte_offset, last_step_index, settled_at FROM ingest_sessions WHERE session_id='agy-err'").fetchone())
+        assert mark_err["settled_at"] is None
+        assert (mark_err["byte_offset"], mark_err["last_step_index"]) == (end_225_err, 225)
+
+        # Correct the isolated file (replace with valid complete sequence) and run ordinary build -> ingests 226 & settles.
+        tp_fixed = tmp_path / "neon_err.jsonl.fixed"
+        _write_jsonl(
+            tp_fixed,
+            [
+                p221,
+                _neon_generic(224, "INVALID", BASE_TS - 95.0),
+                _neon_generic(225, "INVALID", BASE_TS - 94.0),
+                _neon_generic(222, "ERROR", BASE_TS - 50.0),
+                _neon_generic(223, "DONE", BASE_TS - 40.0),
+                _neon_planner(226, BASE_TS - 20.0, inp=777, cached=111, out=22),
+            ],
+        )
+        os.replace(tp_fixed, tp_err)
+        r_fix = oc_usage_db.build(
+            db_err, args, BASE_TS - 300.0, BASE_TS + 10.0, room=room_err,
+            catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=lambda _db: {"ok": True}, registry_path=reg_path,
+        )
+        assert r_fix["settlement"]["settled"] == 1 and r_fix["settlement"]["errors"] == []
+        assert db_err.execute("SELECT input_uncached FROM calls WHERE id='antigravity:nat-err:226'").fetchone()[0] == 777
+        assert db_err.execute("SELECT settled_at FROM ingest_sessions WHERE session_id='agy-err'").fetchone()[0] is not None
+    finally:
+        db_err.close()
+
+    # 3. Unlinked source at sampler + per-target isolation + valid held generic-only suffix settles without new refusal.
+    tp_miss = tmp_path / "neon_miss.jsonl"
+    tp_good = tmp_path / "neon_good.jsonl"
+    tp_held = tmp_path / "neon_held_generic.jsonl"
+    for p in (tp_miss, tp_good, tp_held):
+        _write_jsonl(p, [p221, _neon_generic(224, "INVALID", BASE_TS - 95.0), _neon_generic(225, "INVALID", BASE_TS - 94.0)])
+    db_mix = store_mod.connect(tmp_path / "u_mix.sqlite")
+    try:
+        _, _, end_miss = _seed_neon_old_mark(db_mix, "agy-miss", "nat-miss", tp_miss, p221)
+        _seed_neon_old_mark(db_mix, "agy-good", "nat-good", tp_good, p221)
+        _seed_neon_old_mark(db_mix, "agy-held", "nat-held", tp_held, p221)
+        room_mix = _BuildRoom(
+            {
+                sid: {
+                    "id": sid,
+                    "engine": "antigravity",
+                    "started_at": BASE_TS - 200.0,
+                    "transcript_path": str(tp),
+                    "engine_session_id": nat,
+                    "close_requested_at": BASE_TS - 10.0,
+                    "process": "gone",
+                    "role": "worker",
+                }
+                for sid, nat, tp in (
+                    ("agy-miss", "nat-miss", tp_miss),
+                    ("agy-good", "nat-good", tp_good),
+                    ("agy-held", "nat-held", tp_held),
+                )
+            }
+        )
+
+        def _sampler_mixed(_db):
+            tp_miss.unlink()
+            _append_jsonl(
+                tp_good,
+                [_neon_generic(222, "ERROR", BASE_TS - 50.0), _neon_generic(223, "DONE", BASE_TS - 40.0), _neon_planner(226, BASE_TS - 20.0)],
+            )
+            return {"ok": True}
+
+        r_mix = oc_usage_db.build(
+            db_mix, args, BASE_TS - 300.0, BASE_TS, room=room_mix,
+            catalog_fetcher=lambda _url: {"antigravity": {"models": {}}}, sampler=_sampler_mixed, registry_path=reg_path,
+        )
+        # agy-good and agy-held settle; agy-miss stays unsettled with error!
+        assert r_mix["settlement"]["settled"] == 2
+        assert [e["session_id"] for e in r_mix["settlement"]["errors"]] == ["agy-miss"]
+        rows_mix = {
+            r["session_id"]: (r["settled_at"], r["byte_offset"], r["last_step_index"])
+            for r in db_mix.execute("SELECT session_id, settled_at, byte_offset, last_step_index FROM ingest_sessions").fetchall()
+        }
+        assert rows_mix["agy-miss"] == (None, end_miss, 225)
+        assert rows_mix["agy-good"][0] is not None and rows_mix["agy-good"][2] == 226
+        assert rows_mix["agy-held"][0] is not None
+        assert db_mix.execute("SELECT COUNT(*) FROM calls WHERE id='antigravity:nat-good:226'").fetchone()[0] == 1
+    finally:
+        db_mix.close()

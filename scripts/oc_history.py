@@ -593,12 +593,15 @@ def reduce_opencode(info, messages):
 #   id=opc-history@reduce_antigravity,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Reduce one Neon transcript from Room transcript_path (or caller-named path) through the pure agy_records decoder; retain native clocks and exact row witnesses without host reads or raw-byte archives.,
+#   comment=Reduce one Neon transcript from Room transcript_path (or caller-named path) through the pure agy_records decoder: requires decoded committed_end and incomplete_tail (raising IncompleteTranscript on held parallel EOF when allow_incomplete=True), orders witness records strictly by physical byte offset, and sets raw_bytes unconditionally to committed_end without host reads or raw-byte archives.,
 # ]
-def reduce_antigravity(transcript_path, *, engine_session_id, host_session_id):
+def reduce_antigravity(transcript_path, *, engine_session_id, host_session_id, allow_incomplete=False):
     decoded = agy_records.read_conversation(
         transcript_path, engine_session_id=engine_session_id,
-        host_session_id=host_session_id, retained=None, include_tool_bodies=False)
+        host_session_id=host_session_id, retained=None, include_tool_bodies=False,
+        allow_incomplete_tail=allow_incomplete)
+    if decoded['incomplete_tail']:
+        raise IncompleteTranscript('incomplete-parallel-batch')
     reduced = Reduced()
     witnesses = []
     for row in decoded['rows']:
@@ -614,7 +617,8 @@ def reduce_antigravity(transcript_path, *, engine_session_id, host_session_id):
             if row['kind'] == 'assistant' and isinstance(row.get('model'), str):
                 item['model'] = row['model']
             add_turn(reduced, item)
-    reduced.raw_bytes = decoded['rows'][-1]['end'] if decoded['rows'] else 0
+    witnesses.sort(key=lambda item: item[0])
+    reduced.raw_bytes = decoded['committed_end']
     reduced.witness = compact({'kind': 'antigravity-transcript', 'records': witnesses}, sort_keys=True)
     return _reduced_facts(reduced)
 
@@ -877,7 +881,7 @@ def attest_history_caller(
 #   id=opc-history@capture_neon,
 #   slice_labels=opc-history,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records, enforces canonical Room.purge state (refusing purged/deleting as archive_write_refused and Room errors fail-closed) before write_session, maps ArchiveWriteRefused directly to NeonCaptureError('archive_write_refused', ...) without misleading readback checksum mismatch, verifies stored_turns checksum on written or exact-witness unchanged writes before committing history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
+#   comment=Sole writer of archive.sqlite3 and history_captures for Antigravity/Neon: checks before/after fstat, hashes live bytes, decodes via pure agy_records forwarding allow_incomplete (re-raising IncompleteTranscript before the ValueError wrapper so live/dry-run incomplete parallel EOF defers cleanly while strict final capture holds), consumes required committed_end and physical-offset witnesses, enforces canonical Room.purge state (refusing purged/deleting as archive_write_refused and Room errors fail-closed) before write_session, maps ArchiveWriteRefused directly to NeonCaptureError('archive_write_refused', ...) without misleading readback checksum mismatch, verifies stored_turns checksum on written or exact-witness unchanged writes before committing history_captures(status='captured') via a writable Store (opening dedicated Store.open() closed via ExitStack when reading.store is read-only); ordinary live capture takes history_lock(blocking=False) with zero F_OFD_SETLK, while final purge capture runs under caller-held history_lock and F_OFD_SETLK.,
 # ]
 def capture_neon(
     session_id,
@@ -945,7 +949,10 @@ def capture_neon(
                 source_str,
                 engine_session_id=decode_native_id,
                 host_session_id=decode_host_id,
+                allow_incomplete=allow_incomplete,
             )
+        except IncompleteTranscript:
+            raise
         except agy_records.CopyUnavailableError as error:
             raise NeonCaptureError('capture_source_missing', str(error)) from None
         except (agy_records.AgyRecordError, ValueError, OSError) as error:
@@ -1704,7 +1711,12 @@ def _archive_body(con, selection, *, sources, room, settings, engine_store, reco
                     if selection.dry_run:
                         _, source_size, source_sha256, _ = _read_and_hash_neon_source(tpath, allow_incomplete=True)
                         decode_native = managed['engine_session_id'] or session_ids.parse_agy_id(sid)
-                        reduced = reduce_antigravity(tpath, engine_session_id=decode_native, host_session_id=sid)
+                        reduced = reduce_antigravity(
+                            tpath,
+                            engine_session_id=decode_native,
+                            host_session_id=sid,
+                            allow_incomplete=True,
+                        )
                         previous = old.get(key)
                         if previous is not None and previous['witness'] == reduced.witness:
                             report['unchanged'] += 1

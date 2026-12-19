@@ -9,11 +9,8 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
-import json
 import math
-import os
 from pathlib import Path
-import stat
 from typing import Any
 
 import agy_records
@@ -109,187 +106,11 @@ def _extract_neon_call(
     return out
 
 
-def _verify_step_before_offset(path: Path, byte_offset: int, expected_step: int | None) -> bool:
-    if byte_offset == 0:
-        return expected_step is None
-    if expected_step is None:
-        return True
-    try:
-        with path.open("rb") as fh:
-            chunk_size = min(byte_offset, 65536)
-            pos = byte_offset
-            tail = b""
-            while pos > 0:
-                step = min(pos, chunk_size)
-                pos -= step
-                fh.seek(pos)
-                tail = fh.read(step) + tail
-                lines = [ln for ln in tail.splitlines() if ln.strip()]
-                if len(lines) >= 2 or pos == 0:
-                    if not lines:
-                        return False
-                    obj = json.loads(lines[-1].decode("utf-8"))
-                    return isinstance(obj, dict) and obj.get("step_index") == expected_step
-                chunk_size = min(chunk_size * 2, 1024 * 1024)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return False
-
-
-def _read_chunk_from(path: Path, offset: int) -> tuple[list[dict[str, Any]], int, int | None]:
-    rows: list[dict[str, Any]] = []
-    last_step: int | None = None
-    pos = offset
-    lineno = 0
-    with path.open("rb") as fh:
-        fh.seek(offset)
-        while True:
-            begin = fh.tell()
-            raw_line = fh.readline()
-            if not raw_line:
-                pos = begin
-                break
-            if not raw_line.endswith(b"\n"):
-                pos = begin
-                break
-            pos = fh.tell()
-            lineno += 1
-            if not raw_line.strip():
-                continue
-            try:
-                decoded = raw_line.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise agy_records.AgyReadError(
-                    f"read_failed: {path}:+{lineno}: invalid UTF-8 ({exc})",
-                    path=str(path),
-                    line=lineno,
-                ) from exc
-            try:
-                obj = json.loads(decoded)
-            except json.JSONDecodeError as exc:
-                raise agy_records.AgyReadError(
-                    f"read_failed: {path}:+{lineno}: malformed JSON ({exc.msg})",
-                    path=str(path),
-                    line=lineno,
-                ) from exc
-            if not isinstance(obj, dict):
-                raise agy_records.AgyReadError(
-                    f"read_failed: {path}:+{lineno}: JSONL record must be an object",
-                    path=str(path),
-                    line=lineno,
-                )
-            step = obj.get("step_index")
-            if type(step) is not int or step < 0:
-                raise agy_records.AgyReadError(
-                    f"step_order_invalid: {path}:+{lineno}: invalid step_index {step!r}",
-                    code="step_order_invalid",
-                    path=str(path),
-                    line=lineno,
-                )
-            if last_step is not None and step <= last_step:
-                raise agy_records.AgyReadError(
-                    f"step_order_invalid: {path}:+{lineno}: step_index {step} <= {last_step}",
-                    code="step_order_invalid",
-                    path=str(path),
-                    line=lineno,
-                )
-            last_step = step
-            rows.append(obj)
-    return rows, pos, last_step
-
-
-def _read_incremental_neon(
-    path: Path,
-    mark: dict[str, Any],
-) -> tuple[list[dict[str, Any]], int, int, int, int | None, dict[str, Any] | None]:
-    try:
-        st = os.stat(path)
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise agy_records.CopyUnavailableError(f"copy_unavailable: {path}", path=str(path)) from exc
-    except OSError as exc:
-        raise agy_records.AgyReadError(f"read_failed: {path}: {exc}", path=str(path)) from exc
-    if not stat.S_ISREG(st.st_mode):
-        raise agy_records.CopyUnavailableError(f"copy_unavailable: not a regular file: {path}", path=str(path))
-
-    dev, ino, size = st.st_dev, st.st_ino, st.st_size
-    old_dev = mark.get("dev")
-    old_ino = mark.get("ino")
-    old_off = mark.get("byte_offset") or 0
-    old_step = mark.get("last_step_index")
-
-    if old_dev is None and old_ino is None and old_step is None and old_off == 0:
-        entries = agy_records.read_transcript(path)
-        rows: list[dict[str, Any]] = []
-        last_step: int | None = None
-        eof_off = 0
-        for _off, end, _sha, obj in entries:
-            step = obj.get("step_index")
-            if type(step) is not int or step < 0:
-                raise agy_records.AgyReadError(
-                    f"step_order_invalid: {path}: invalid step_index {step!r}",
-                    code="step_order_invalid",
-                    path=str(path),
-                )
-            if last_step is not None and step <= last_step:
-                raise agy_records.AgyReadError(
-                    f"step_order_invalid: {path}: step_index {step} <= {last_step}",
-                    code="step_order_invalid",
-                    path=str(path),
-                )
-            last_step = step
-            eof_off = end
-            rows.append(obj)
-        return rows, dev, ino, eof_off, last_step, None
-
-    same_file = (
-        old_dev == dev
-        and old_ino == ino
-        and size >= old_off
-        and _verify_step_before_offset(path, old_off, old_step)
-    )
-    if same_file:
-        if size == old_off:
-            return [], dev, ino, old_off, old_step, None
-        rows, new_off, new_step = _read_chunk_from(path, old_off)
-        if old_step is not None and rows and rows[0]["step_index"] <= old_step:
-            raise agy_records.AgyReadError(
-                f"step_order_invalid: {path}: step_index {rows[0]['step_index']} <= {old_step}",
-                code="step_order_invalid",
-                path=str(path),
-            )
-        return rows, dev, ino, new_off, (new_step if new_step is not None else old_step), None
-
-    # Replaced file: NEVER re-read from byte 0. Continue strictly after old_step, or re-anchor at EOF visibly.
-    entries = agy_records.read_transcript(path)
-    all_rows = [obj for _off, _end, _sha, obj in entries]
-    eof_off = entries[-1][1] if entries else 0
-    eof_step = all_rows[-1].get("step_index") if all_rows else None
-    if old_step is not None:
-        anchor_idx = None
-        for idx, obj in enumerate(all_rows):
-            if obj.get("step_index") == old_step:
-                anchor_idx = idx
-                break
-        if anchor_idx is not None:
-            tail = all_rows[anchor_idx + 1 :]
-            new_step = tail[-1]["step_index"] if tail else old_step
-            return tail, dev, ino, eof_off, new_step, None
-
-    warning = {
-        "code": "file_replaced_reanchored_at_eof",
-        "path": str(path),
-        "previous_last_step_index": old_step,
-        "reanchored_step_index": eof_step,
-        "byte_offset": eof_off,
-    }
-    return [], dev, ino, eof_off, eof_step, warning
-
-
 # @beacon[
 #   id=usage-db-neon@ingest_neon,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests unsettled Antigravity/Neon sessions strictly via Room transcript_path and agy_records.read_transcript under ingest_sessions read marks, validating models against model_catalog.neon_transcript_models() and keeping CHECKPOINT rows distinct with null model.,
+#   comment=Ingests unsettled Antigravity/Neon sessions strictly via Room transcript_path and direct agy_records.read_transcript_delta calls, extracting PLANNER_RESPONSE/MODEL (validated against model_catalog.neon_transcript_models()) and CHECKPOINT/SYSTEM (null model) rows and publishing stable call IDs and the four ingest_sessions read-mark columns atomically per session.,
 # ]
 def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> dict:
     """Ingest all unsettled Antigravity sessions in ingest_sessions from their Room-recorded transcript_path."""
@@ -320,12 +141,19 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
             continue
         tp = Path(transcript_path)
         try:
-            new_rows, dev, ino, new_off, new_step, replace_warn = _read_incremental_neon(tp, dict(row))
-            if replace_warn is not None:
+            delta = agy_records.read_transcript_delta(
+                tp,
+                dev=row["dev"],
+                ino=row["ino"],
+                byte_offset=row["byte_offset"] or 0,
+                last_step_index=row["last_step_index"],
+            )
+            if delta.warning is not None:
+                replace_warn = dict(delta.warning)
                 replace_warn["session_id"] = sid
                 warnings.append(replace_warn)
             extracted = []
-            for raw in new_rows:
+            for _off, _end, _sha, raw in delta.entries:
                 call = _extract_neon_call(
                     raw,
                     native,
@@ -393,7 +221,7 @@ def ingest_neon(db, room, *, allowed_models: frozenset[str] | None = None) -> di
                     """UPDATE ingest_sessions
                        SET transcript_path=?, engine_session_id=?, dev=?, ino=?, byte_offset=?, last_step_index=?
                        WHERE session_id=?""",
-                    (str(tp), native, dev, ino, new_off, new_step, sid),
+                    (str(tp), native, delta.dev, delta.ino, delta.byte_offset, delta.last_step_index, sid),
                 )
             totals["sessions"] += 1
         except agy_records.CopyUnavailableError:
