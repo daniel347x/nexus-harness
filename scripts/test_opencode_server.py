@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The restart script's own logic, with no server, no service and no network: what it installs (copy-only, the
+"""The restart script's own logic, with no server, no service and no network: what it installs (rendered files, the
 previous opencode.json kept), which probe log lines fail the config check, and which providers need the proxy.
 Linux only (the script locks with fcntl). Run: bash scripts/run_tests.sh scripts/test_opencode_server.py
 """
@@ -717,7 +717,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(order, ['daemon', 'probe', 'install', 'proxy', ('handoff', 123), 'settings', 'restart'])
         self.assert_service_argv('restart')
         stop.assert_not_called()
-        self.assertIn('Restart path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled', out)
+        self.assertIn('Restart path: no PTY handoff (scratch: no handoff route). Shell continuity was not established', out)
         self.assertNotIn('Warm', out)
         self.reload.assert_not_called()
 
@@ -732,8 +732,8 @@ class LifecycleTests(unittest.TestCase):
                                  ('stop', 'Restart'), 'settings', ('publish', record), 'start',
                                  ('report', {'sh_a', 'sh_b'})])
         self.assert_service_argv('start')
-        self.assertIn('Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs '
-                      '(2 background job(s) among them); they keep running.', out)
+        self.assertIn('Restart path: PTY handoff prepared (2 prior background job(s)); '
+                      'new-server job visibility is checked after startup.', out)
         self.assertNotIn('Warm', out)
 
     @both_caller_placements
@@ -802,8 +802,8 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(self.invoke('--warm'), 0)
         self.assertEqual(order, [('handoff', 123), 'jobs', ('stop', 'Warm'), 'settings', ('publish', record), 'start',
                                  ('report', {'sh_a', 'sh_b'})])
-        self.assertIn('Warm path: PTY handoff.', out.getvalue())
-        self.assertIn('(2 background job(s) among them)', out.getvalue())
+        self.assertIn('Warm path: PTY handoff prepared (2 prior background job(s))', out.getvalue())
+        self.assertIn('native turn recovery is not verified by this wrapper', out.getvalue())
 
     @both_caller_placements
     def test_warm_without_a_handoff_takes_todays_path_and_says_why(self):
@@ -815,7 +815,7 @@ class LifecycleTests(unittest.TestCase):
         self.jobs.assert_not_called()
         self.report.assert_not_called()
         self.assert_service_argv('start')
-        self.assertIn('Warm path: no PTY handoff (scratch: no handoff route). In-flight shells are cancelled',
+        self.assertIn('Warm path: no PTY handoff (scratch: no handoff route). Shell continuity was not established',
                       out.getvalue())
 
     @both_caller_placements
@@ -933,18 +933,20 @@ class HandoffReportTests(unittest.TestCase):
             s.report_handoff(before)
         return out.getvalue()
 
-    def test_every_handed_shell_listed_again_is_a_full_takeover(self):
-        self.assertIn('took over all 2 background shell job(s)', self.report({'sh_a', 'sh_b'}, ['sh_a', 'sh_b', 'sh_c']))
+    def test_every_prior_shell_listed_again_reports_visibility_only(self):
+        out = self.report({'sh_a', 'sh_b'}, ['sh_a', 'sh_b', 'sh_c'])
+        self.assertIn('lists all 2 prior background shell job(s)', out)
+        self.assertIn('visibility, not completion or continuity proof', out)
 
     def test_a_shell_not_listed_again_is_named(self):
         out = self.report({'sh_a', 'sh_b'}, ['sh_a'])
         self.assertIn('lists 1 of the 2 background shell job(s)', out)
         self.assertIn('not seen again: sh_b', out)
 
-    def test_no_background_job_says_so_and_that_foreground_calls_are_handed_too(self):
+    def test_empty_prior_job_list_does_not_certify_foreground_handoff(self):
         out = self.report(set(), [])
-        self.assertIn('no background shell job was running', out)
-        self.assertIn('foreground shell calls are handed over too', out)
+        self.assertIn('no prior background shell job was listed', out)
+        self.assertIn('foreground shell-call continuity is not measured here', out)
 
     def test_running_shell_jobs_reads_only_running_shell_jobs_and_raises_on_error(self):
         jobs = [{'id': 'sh_a', 'status': 'running'}, {'id': 'sh_b', 'status': 'completed'}, 'junk', {'status': 'running'}]

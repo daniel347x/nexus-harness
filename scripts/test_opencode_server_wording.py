@@ -5,7 +5,14 @@ from pathlib import Path
 
 
 SOURCE = Path(__file__).with_name("opencode_server.py")
-HELP = ast.get_docstring(ast.parse(SOURCE.read_text(encoding="utf-8")))
+SOURCE_TEXT = SOURCE.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE_TEXT)
+HELP = ast.get_docstring(TREE)
+FUNCTIONS = {
+    node.name: ast.get_source_segment(SOURCE_TEXT, node)
+    for node in TREE.body
+    if isinstance(node, ast.FunctionDef)
+}
 
 
 def test_restart_help_describes_directory_plugins_and_legacy_removal():
@@ -36,3 +43,39 @@ def test_restart_help_distinguishes_tcp_warning_from_post_start_mcp_outcome():
         "other disconnected cases raise",
     ):
         assert current in HELP
+
+
+def test_warm_status_does_not_claim_automatic_native_turn_recovery():
+    body = FUNCTIONS["replace_service"]
+    assert "interrupted turns resume automatically at boot" not in body
+    assert "native turn recovery is not verified by this wrapper" in body
+
+
+def test_pre_start_handoff_status_names_preparation_not_shell_continuity():
+    body = FUNCTIONS["replace_service"]
+    assert "they keep running" not in body
+    assert "In-flight shells are cancelled" not in body
+    assert "PTY handoff prepared" in body
+    assert "job visibility is checked after startup" in body
+    assert "Shell continuity was not established" in body
+
+
+def test_handoff_report_names_job_visibility_not_takeover_or_foreground_proof():
+    body = FUNCTIONS["report_handoff"]
+    assert "took over all" not in body
+    assert "foreground shell calls are handed over too" not in body
+    assert "lists all" in body
+    assert "visibility, not completion or continuity proof" in body
+    assert "foreground shell-call continuity is not measured here" in body
+
+
+def test_reference_warm_restart_sentence_does_not_guarantee_running_workers():
+    reference = (SOURCE.parents[1] / "docs" / "REFERENCE.md").read_text(
+        encoding="utf-8"
+    )
+    text = reference.split("ceiling proof. Install agents/config", 1)[1].split(
+        "The shared GPT-6.2 launch guard", 1
+    )[0]
+    assert "a warm restart keeps workers running" not in text
+    assert "replaces the OpenCode process" in text
+    assert "not proof of native-turn or background-work continuity" in text

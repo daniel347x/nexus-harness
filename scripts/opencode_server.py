@@ -839,19 +839,20 @@ def running_shell_jobs() -> set[str]:
 #   id=oc-server@report_handoff,
 #   slice_labels=opc-pty,
 #   kind=ast,
-#   comment=After OpenCode starts, reads GET /api/experimental/job?kind=shell ONCE (no 30 s poll or error swallow) and prints whether the prior background shell jobs appear on the new server.,
+#   comment=After OpenCode starts, reads GET /api/experimental/job?kind=shell once and reports prior background job ID visibility, not completion, continuity or foreground-call recovery; no polling or error swallow.,
 # ]
 def report_handoff(before: set[str]) -> None:
-    """Report OpenCode's single HTTP answer for background shell jobs handed over across restart."""
+    """Report one post-start background job list without inferring native continuity or completion."""
     if not before:
-        print('PTY handoff: no background shell job was running (foreground shell calls are handed over too; no job '
-              'list shows them).', flush=True)
+        print('PTY handoff: no prior background shell job was listed; '
+              'foreground shell-call continuity is not measured here.', flush=True)
         return
     listed = {str(j.get('id')) for j in oc_get('/api/experimental/job?kind=shell', timeout=15) or []
               if isinstance(j, dict)}
     seen = before & listed
     if seen == before:
-        print(f'PTY handoff: the new server took over all {len(before)} background shell job(s).', flush=True)
+        print(f'PTY handoff: the new server lists all {len(before)} prior background shell job(s); '
+              'this is visibility, not completion or continuity proof.', flush=True)
     else:
         missing = ', '.join(sorted(before - seen))
         print(f'⚠️  PTY handoff: the new server lists {len(seen)} of the {len(before)} background shell job(s) that '
@@ -1249,11 +1250,11 @@ def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> dict[st
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Replaces OpenCode via systemctl reload oc-payload-proxy.service, HTTP-only PTY handoff, verified pidfd stop, service settings, offline store maintenance (snapshot cleanup, opencode.log -> opencode.log.1 rotation, optional VACUUM strictly while stopped), opencode service start/restart exit status, and ONE GET /api/info PID read (zero 60 s sleep poll).,
+#   comment=Replaces OpenCode with conditional proxy reload, HTTP-only handoff preparation, verified pidfd stop when selected, settings and offline maintenance, service start/restart and one PID read; printed preparation and job visibility do not certify native-turn or shell continuity.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
                     compact_store: bool = False) -> tuple[int, set[str] | None]:
-    """Stop the service (when one runs), start it again, and confirm the new PID via ONE GET /api/info."""
+    """Replace the service and confirm its PID, reporting handoff preparation rather than native continuity."""
     label = 'Warm' if warm else 'Restart'
     built = service_built()
     print(f"Environment: {service_env_module.summary_line(built.record)}", flush=True)
@@ -1262,7 +1263,7 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
         restart_proxy(cfg)
     handoff, why, handed = None, 'no service was running', set()
     if old_pid:
-        # The handoff is asked of the old server before its stop; its shells then outlive it in the process daemon.
+        # Ask the old server for a handoff before its stop; later job visibility is a separate read.
         handoff, why = request_pty_handoff(old_pid)
         handed = running_shell_jobs() if handoff else set()
     maintenance = (
@@ -1282,14 +1283,15 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
     if handoff and (failed := publish_pty_handoff(handoff)):
         handoff, why = None, failed
     if warm:
-        print('Warm restart: proxy untouched; interrupted turns resume automatically at boot.', flush=True)
+        print('Warm restart: proxy untouched; native turn recovery is not verified by this wrapper.', flush=True)
     if not old_pid:
         print(f'{label} path: no service was running, so no shell to hand over.', flush=True)
     elif handoff:
-        print(f'{label} path: PTY handoff. The new server takes over the process daemon and every shell it runs '
-              f'({len(handed)} background job(s) among them); they keep running.', flush=True)
+        print(f'{label} path: PTY handoff prepared ({len(handed)} prior background job(s)); '
+              'new-server job visibility is checked after startup.', flush=True)
     else:
-        print(f'{label} path: no PTY handoff ({why}). In-flight shells are cancelled and may need to be redone.', flush=True)
+        print(f'{label} path: no PTY handoff ({why}). Shell continuity was not established; '
+              'inspect actual job results before repeating work.', flush=True)
     verb = 'restart' if old_pid and not stopped else 'start'
     r = subprocess.run(host_argv([str(BINARY), 'service', verb]),
                        capture_output=True, text=True, timeout=120, env=service_env())

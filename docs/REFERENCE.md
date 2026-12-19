@@ -1980,7 +1980,8 @@ Change a running program's speed by steer; its Conductor changes its own speed a
 The fallback is `quick-sol61-fast-xhigh`; `quick-astra-LEVEL` offers GPT-6 Astra. The GPT-6.2 agents (`sol62*`,
 `astra62*`, `quick-sol62*`, `quick-astra62*`) stay installed for explicit replays and experiments only: Dan ruled
 GPT-6.2 out for every role, and each of their descriptions says so. The retained 872K harness operating cap is not an upstream
-ceiling proof. Install agents/config through `restart_oc_server.sh --activate`; a warm restart keeps workers running.
+ceiling proof. Install agents/config through `restart_oc_server.sh --activate`; a warm restart
+replaces the OpenCode process. Its wrapper's PID and job-list readbacks are not proof of native-turn or background-work continuity.
 The shared GPT-6.2 launch guard names Dan's ruling and the exact older model/agent twin on `seat create|fork|quick|dispatch`,
 Manager self-forks, `quick` and `launch`, after resolving the actual model. Explicit experiment replays may pass
 `--allow-gpt62` to those launch commands or set `OC_ALLOW_GPT62=1`.
