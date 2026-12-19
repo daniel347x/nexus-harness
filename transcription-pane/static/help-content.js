@@ -983,17 +983,17 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'no-summary-boom', cat: 'boom', name: '📋 No-summary boom', tag: 'the verbose boom without its account: instant, no model', cmd: 'oc.sh view -v --no-summary',
+            id: 'no-summary-boom', cat: 'boom', name: '📋 No-summary boom', tag: 'the verbose boom without an account build', cmd: 'oc.sh view -v --no-summary',
             in: '"What moved in the last hour?", "What is its Conductor doing right now?"',
-            lives: 'The verbose boom with the account left out, read straight from the sessions and the records: no model, nothing written or kept.',
-            back: 'For each program: its [[📇 Card]], whole (the very short summary every program keeps), its Conductors\' newest words and latest tool call, its busy sessions. No account.',
+            lives: 'The NOW view where account generation is disabled. It reads observed program and session facts and messages, not a generated standing account.',
+            back: 'A named program shows its full [[📇 Card]] projection when recorded; the all-program view uses compact cards. Selected Conductor messages, the latest observed tool call and busy-session lines remain, without an account build.',
             brief: [
               {title: 'Why so much in so little: the card', lines: [
-                'The heart of each block is the program\'s [[📇 Card]], printed whole: a very short summary that is already built into every program. It has four short fields, kept with `oc.sh card`: **Purpose** (a paragraph), **Progress** (its Conductor\'s one-line rough estimate), **Result** (a paragraph) and **Owed** (a few one-line items). Each field draws a warning past 700 characters and is refused past 1,400, so the card stays short by design. It is not the program\'s root note, which can run to hundreds of KB (Sample Swarm\'s is about 197 KB). Each paragraph prints as one line, so a line can run to about 1,000 characters.',
+                'A single-program block uses `ProgramCards.load` and `render_note` for the full Room-backed card projection: retained prose, open typed Owed and report provenance, with recorded pause and seal-request facts when present. An absent card is shown as no card; a card is not guaranteed for every program. The existing authored-text validator warns past 700 characters and refuses past 1,400; Progress is normalized to one line. Those checks do not limit the whole rendered card to four fields or turn a card into program lifecycle authority. The root note is not the card source.',
                 'The card is read from the engine\'s own records (`prog.cards` in `engine.sqlite3`), and its Workflowy note is a one-way copy of them: a hand edit to that note changes nothing, and the next write puts it back. Each Owed item is a typed record, not a sentence — owners (`--owed-owners`), a kind and an urgency — so *Needs you* counts the open items that carry Dan, while an item owed only to the Manager or a Conductor stays on the card and never moves the program.',
               ]},
               {title: 'What it is', lines: [
-                'The verbose boom with the account left out: everything else it shows, read straight from the sessions and the program\'s own records. No model is called, no agent is started or asked, no account is shown or built. So it comes back in seconds, every time, for every program at once.',
+                'The verbose NOW view with account generation disabled: `build_now` does not call `summarize_rows` on this branch. It collects the observed records and selected message material without requesting a new account or question answer. Read failures and missing facts remain visible; this is not a guarantee of a fixed elapsed time or complete conversation history.',
                 'Three ways to boom one program: `-v` adds the [[standing account]], written by a model and cached; a question goes to tool mode; `-v --no-summary` is neither, just the raw recent record, free and instant.',
               ]},
               {title: 'When to use it', lines: [
@@ -1006,16 +1006,16 @@ window.opcHelpContent = {
             ],
             fields: [
               ['The prompt goes in', 'None.'],
-              ['What it shows', 'One line per program active in the window (48 hours, or `--since`), running ones first, as the compact boom lists them. Each running or needs-you program (with `--all`, every one; or each program named) opens into a block: its line; its records line (SkyView, the newest Briefs, its [[policy|settings]], a quick program\'s job and state, its seal; `unknown` when the root note is too big to read cheaply); its 📇 Card (Purpose, Progress, Result, Owed: four short fields, printed whole, not the root note); the current Conductor\'s five newest messages, and every message of its newest round, with its latest tool call; the previous Conductor\'s closing turn, ending with its handoff message; and up to eight busy sessions, each with its newest line.'],
-              ['Where it comes from', 'The sessions\' own histories (OpenCode\'s database, Claude Code\'s transcripts) and live states, the local Card, seal and star stores, History\'s list of programs, and one read of each shown program\'s root note from the Workflowy daemon\'s cache, never a live read.'],
-              ['The long answer lives', 'Only in the output. Nothing is written, cached or pushed to the Markdown modal.'],
-              ['What comes back', 'Those blocks, each message cropped to its first and last 350 characters around a `… [middle cropped] …` mark (the handoff message to 700 and 900; a short message prints whole): about 1,500 to 2,500 tokens a program, however big the program. No account, and no last-hour appendix: that belongs to the account.'],
-              ['What it costs', 'Seconds (measured: 8 to 10, the session reads). No tokens, no quota, no agent woken.'],
-              ['The doorbell', 'Nothing to wait for: it returns in seconds.'],
+              ['What it shows', 'The window defaults to 48 hours, or `--since`. Across programs, every needs-you program is expanded plus enough newest running programs to reach ten, retaining at least three running programs when available; `--all` expands every collected program. A named program is selected whatever its age. The records line uses `Room.program`, `Room.seat` and `Room.reports`: SkyView and Brief pointers, kind, lifecycle, display state and recorded lead/report facts; null pointers read not recorded, not a discovered invocation reading set. Single-program blocks render the whole card projection and the selected current and previous Conductor messages, with the latest observed tool call and up to eight other busy sessions. Compact blocks use shortened cards, the current Conductor\'s newest two selected messages and up to four other busy sessions.'],
+              ['Where it comes from', '`read_program_records` and `program_records` read the records line through Room, not a root-note scan. `ProgramCards.load` supplies the shared card projection; observed message selections come through the native conversation readers. Labelled History rows and source gaps remain distinct from live Room facts.'],
+              ['The long answer lives', 'Only in the output. This disabled-generation route creates no account and pushes no Markdown modal.'],
+              ['What comes back', 'Selected blocks, with messages cropped to 350 characters at each end (700 and 900 for the previous Conductor\'s final; a short message remains whole). The output size depends on the selected records and observed message rounds, not a fixed per-program token allowance. No standing account or account-specific last-hour appendix is built.'],
+              ['What it costs', 'No model generation is requested on the disabled-summary branch. The elapsed time depends on the reads; a prior session-read measurement is not a current timing guarantee.'],
+              ['The doorbell', 'No new account run is requested. The ordinary no-summary call returns the observed view rather than waiting for a generation.'],
               ['Where it is written', 'Code: `scripts/oc_view_now.py` (`build_now`, `program_detail`, `program_block`).'],
             ],
             fine: [
-              '- `--no-summary` needs `-v` to mean anything: on the compact list it changes nothing, since that never calls a model.',
+              '- `--no-summary` belongs to the NOW view. The compact list already calls no model; a named program uses `-v --no-summary`. The non-verbose named selector rejects this NOW option rather than silently ignoring it.',
               '- `--no-summary` wins over every other account option: beside it, a question, `--tools` or `--refresh` starts nothing.',
               '- The boom\'s own agents (the gatherer, the answering agent) may only look this way: a build asked for by one of them is refused, because a summary build from inside one would recurse.',
               '- `oc.sh view --json -v --no-summary` gives the same view as one JSON object: each program\'s `detail` holds its records line, its Conductors\' messages and latest tool call and its busy sessions, with `summary.status` `disabled`.',

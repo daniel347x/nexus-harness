@@ -56,6 +56,59 @@ console.log(JSON.stringify(out));
     return json.loads(proc.stdout)
 
 
+def test_no_summary_card_help_uses_the_shared_room_projection():
+    strings = _load_help_strings(entry_id="no-summary-boom")
+    text = "\n".join(strings)
+    assert "It has four short fields" not in text
+    assert "already built into every program" not in text
+    for current in ("ProgramCards.load", "render_note", "retained prose",
+                    "open typed Owed", "report provenance", "no card"):
+        assert current in text
+    assert "warns past 700 characters" in text
+    assert "refuses past 1,400" in text
+
+
+def test_no_summary_records_help_does_not_read_invocation_briefs_from_root_notes():
+    strings = _load_help_strings(entry_id="no-summary-boom")
+    field = strings[strings.index("What it shows") + 1]
+    assert "unknown` when the root note is too big" not in field
+    assert "the newest Briefs" not in field
+    for current in ("Room.program", "Room.seat", "Room.reports",
+                    "not recorded", "invocation reading set"):
+        assert current in field
+
+
+def test_no_summary_source_help_names_room_readers_not_private_status_stores():
+    strings = _load_help_strings(entry_id="no-summary-boom")
+    field = strings[strings.index("Where it comes from") + 1]
+    assert "local Card, seal and star stores" not in field
+    assert "one read of each shown program's root note" not in field
+    for current in ("read_program_records", "program_records", "ProgramCards.load",
+                    "native conversation readers", "not a root-note scan"):
+        assert current in field
+
+
+def test_no_summary_help_distinguishes_single_and_compact_expansion():
+    strings = _load_help_strings(entry_id="no-summary-boom")
+    field = strings[strings.index("What it shows") + 1]
+    for current in ("at least three running programs", "every collected program",
+                    "Single-program", "Compact", "two selected messages",
+                    "eight other busy sessions", "four"):
+        assert current in field
+
+
+def test_no_summary_help_keeps_named_scope_and_avoids_fixed_size_or_time_promises():
+    text = "\n".join(_load_help_strings(entry_id="no-summary-boom"))
+    for obsolete in ("--no-summary` needs `-v` to mean anything",
+                     "however big the program", "in seconds, every time",
+                     "No tokens, no quota, no agent woken"):
+        assert obsolete not in text
+    for current in ("NOW view", "named program uses `-v --no-summary`",
+                    "generation is disabled", "output size depends on the selected records",
+                    "elapsed time depends on the reads"):
+        assert current in text
+
+
 def test_relay_help_explains_explicit_steps_and_committed_completion():
     text = "\n".join(_load_help_strings(entry_id="ps-r-relay"))
     assert "start` arms" in text
