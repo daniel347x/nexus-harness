@@ -33,8 +33,20 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   `oc.sh seat quick --fork-self [--override-context] [--variant V] --row CODE --title 'short title'`.
   That call discovers your bound identity (`I-3`), keeps your native model and level, prints its
   session id and first-input `M-‹n›`, and auto-arms its canonical `wake='covered:‹n›'` Room ring.
-  The fork commits its report with `oc.sh seat report` and ends its turn with
-  `oc.sh card --done --covers M-‹id›` (omitting `--close` so warm follow-ups stay open); close the
+   Its assigned Mail body is `Manager self-fork: ‹title›`, not an automatically gathered fresh reading packet;
+   inherited history is not a fresh policy or health observation. The fork commits with
+   `oc.sh seat report --report-json REPORT_JSON --human-file HUMAN_FILE` (`--no-human` instead
+   for a boom-only result). REPORT_JSON names the actual existing `receipt_ap`, actual
+   `manager_session_num` and `manager_session_id`, valid `fork_kind` and `route_kind`, and structured
+   `programs` rows; `fork_session` comes from the attested caller. Optional `--report-file` supplies
+   `route_summary` when absent; it does not parse a prose `Programs:` block. The initial typed commit,
+   any human-child/reference commit and Markdown mirror are separate; a mirror failure can leave a
+   committed report. A supplied `human_page_ap` is reused, not rewritten; `--no-human` omits child
+   creation. Complete Worker, Purpose, Records and Owed content and every touched program or an honest
+   none remain authored duties even when typed rows render `- none`. Automatic page creation/binding
+   at launch and full authored-report projection remain required. Read the committed report and actual
+   page separately; printed start ids do not identify a report page. The fork ends its turn with
+   `oc.sh card --done --covers M-‹id›` (omitting `--close` so warm follow-ups stay open); close the
   finished fork explicitly with `oc.sh seat close ‹id›` once no follow-up is needed. It is not an
   OpenCode fork. Native account enrollment or selection remains an explicit operator action, not an
   automatic reaction to a quota reading.

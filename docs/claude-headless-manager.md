@@ -549,9 +549,18 @@ is passed (locked R9), and stays within the configured live-fork cap (`max_live_
 `oc_fork_packet` defines declared read groups and collection, file and receipt support. The current
 `_start_self_fork` sends `Manager self-fork: <title>` and does not invoke the collector;
 automatic reading-packet integration remains unresolved. The fork makes the fresh reads its
-assignment needs: inherited conversation is not a fresh policy or health observation. The fork lands
-its Result through `oc.sh seat report` (creating the `🗣️ For the human` child and reporting the
-`Programs:` block). Wakes back to the Manager arrive via first-class Mail rings (`oc.sh ring` /
+assignment needs: inherited conversation is not a fresh policy or health observation. The fork commits
+with `oc.sh seat report --report-json REPORT_JSON --human-file HUMAN_FILE` (`--no-human` instead for
+a boom-only result). REPORT_JSON names the actual existing `receipt_ap`, actual `manager_session_num`
+and `manager_session_id`, valid `fork_kind` and `route_kind`, and structured `programs` rows;
+`fork_session` comes from the attested caller. Optional `--report-file` supplies `route_summary`
+when absent; it does not parse a prose `Programs:` block. The initial typed commit, any human-child
+creation/reference commit and the Markdown mirror are separate: a mirror failure can leave a committed
+report. A supplied `human_page_ap` is reused, not rewritten; `--no-human` omits child creation. Read the
+committed report and its actual page separately. Complete Worker, Purpose, Records and Owed content,
+and every touched program or an honest none, remain authored duties even when typed rows render
+`- none`. Automatic page creation/binding at launch and full authored-report projection remain required.
+Wakes back to the Manager arrive via first-class Mail rings (`oc.sh ring` /
 `oc.sh room`), never background shell wait loops. On Claude, a fork's first message waits for native
 idle/readiness, and background work does **not** block pane Send once the Manager's own turn closes
 (`host.own_turn_busy`); during the Manager's own turn, pane Send queues a host steer, and the pane's

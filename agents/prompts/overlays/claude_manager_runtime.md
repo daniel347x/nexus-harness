@@ -127,10 +127,20 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `wake='covered:‹n›'` Room ring (do not add a duplicate `oc.sh ring --on` or custom `--key`;
   use bare `oc.sh ring --on M-‹n›` only for external/ask wakes or idempotent checks). End your turn
   with your covering stop (`oc.sh card --‹kind› --covers M-‹your input›`). The report's receipt_ap names an actual existing reporting page,
-  not a page inferred from those printed ids. The fork commits its
-  report with `oc.sh seat report` and ends its turn with `oc.sh card --done --covers M-‹id›`
-  (omitting `--close` so warm follow-ups stay open). Read its result Anchor Point and `Programs:`
-  block when woken, report it to Dan, add every engaged, resumed, created or declined program to
+   not a page inferred from those printed ids. Commit with
+   `oc.sh seat report --report-json REPORT_JSON --human-file HUMAN_FILE` (`--no-human` instead
+   for a boom-only result). REPORT_JSON supplies actual `receipt_ap`, `manager_session_num`,
+   `manager_session_id`, valid `fork_kind` and `route_kind`, and structured `programs` rows;
+   `fork_session` comes from the attested caller. Optional `--report-file` supplies `route_summary`
+   when absent; it does not parse a prose `Programs:` block. The initial typed commit, any
+   human-child/reference commit and Markdown mirror are separate; a mirror failure can leave a
+   committed report. A supplied `human_page_ap` is reused, not rewritten; `--no-human` omits child
+   creation. Complete Worker, Purpose, Records and Owed content and every touched program or an
+   honest none remain authored duties even when typed rows render `- none`. Automatic page creation/binding
+   at launch and full authored-report projection remain required. The fork ends its turn with
+   `oc.sh card --done --covers M-‹id›` (omitting `--close` so warm follow-ups stay open).
+   Read the committed report and actual result page separately when woken, report it to Dan,
+   add every engaged, resumed, created or declined program to
   your phrase table at once, and close the finished fork explicitly with `oc.sh seat close ‹id›`
   once no follow-up is needed. An engage fork already at work on a very similar topic may take a
   follow-up request via `oc.sh ask ‹its id› --wait --max 540` (or omit `--wait` and arm
