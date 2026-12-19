@@ -39,9 +39,12 @@ A later refusal is not proof of zero filesystem effects; it means routine instal
 not follow that failed judgment. The previous config is kept as `opencode.json.bak-prev-sync`; the installer reports which files
 changed and verifies the active companion plugin RPC bundle.
 
-OpenCode 2 watches plugins and agent files: copying them activates them automatically, with no reload. Agent
-updates reach a running session at its next turn. `~/AGENTS.md` reaches new sessions; existing sessions retain
-instructions they already read. A change to **`opencode.json` alone** triggers one `POST /api/location/reload`,
+Installed plugin and agent sources have native reload paths; copying a file is not proof that a particular session received
+its new bytes. The current versioned OpenCode source selects context before a model step and can admit changed sources as
+durable instruction-update notices against the stored epoch baseline. Check actual Location, configured/discovered sources,
+loaded agent and admitted instruction state separately. The clone is advisory source, not a running-binary observation;
+installation neither rewrites every stored baseline nor proves that existing sessions can never receive later updates.
+A change to **`opencode.json` alone** triggers one `POST /api/location/reload`,
 which activates configuration and rebuilds MCP connections without restarting or stopping running turns. On
 OpenCode 2.3+, which runs local shells in its process daemon, it **ends no shell**: a background one keeps running
 and its completion notice arrives, and a foreground one finishes in its turn (`scripts/oc_warm_handoff_check.py

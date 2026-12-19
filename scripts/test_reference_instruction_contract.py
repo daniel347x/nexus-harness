@@ -8,6 +8,21 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs" / "REFERENCE.md"
 
 
+def test_server_lifecycle_distinguishes_instruction_updates_from_installed_files():
+    text = (ROOT / "docs" / "server-lifecycle.md").read_text(encoding="utf-8")
+    activation = " ".join(text.split("## Activate changes without a restart", 1)[1]
+                          .split("\n## ", 1)[0].split())
+    assert "epoch baseline" in activation
+    for required in (
+        "durable instruction-update notices", "actual Location",
+        "not proof that a particular session received",
+        "advisory source, not a running-binary observation",
+    ):
+        assert required in activation
+    assert "updates reach a running session at its next turn" not in activation
+    assert "`~/AGENTS.md` reaches new sessions; existing sessions retain" not in activation
+
+
 def test_self_fork_reference_distinguishes_input_guidance_from_report_and_packet_effects():
     text = REFERENCE.read_text(encoding="utf-8")
     reads = text.split("**Its reads**", 1)[1].split("**Its result.**", 1)[0]
