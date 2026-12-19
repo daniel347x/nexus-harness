@@ -700,7 +700,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-astra-low]
 mode = "subagent"
@@ -711,7 +711,7 @@ effort = "low"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-astra-max]
 mode = "subagent"
@@ -722,7 +722,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-astra-medium]
 mode = "subagent"
@@ -733,7 +733,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-astra-xhigh]
 mode = "subagent"
@@ -744,7 +744,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-astra62-high]
 mode = "subagent"
@@ -757,7 +757,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-astra-high"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-high instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-astra-high instead."
 
 [agents.quick-astra62-low]
 mode = "subagent"
@@ -770,7 +770,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-astra-low"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-low instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-astra-low instead."
 
 [agents.quick-astra62-max]
 mode = "subagent"
@@ -783,7 +783,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-astra-max"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-max instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-astra-max instead."
 
 [agents.quick-astra62-medium]
 mode = "subagent"
@@ -796,7 +796,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-astra-medium"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-medium instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-astra-medium instead."
 
 [agents.quick-astra62-xhigh]
 mode = "subagent"
@@ -809,7 +809,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-astra-xhigh"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-xhigh instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-astra-xhigh instead."
 
 [agents.quick-ds41-flash]
 mode = "subagent"
@@ -820,7 +820,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash 1214, released December 14, 2026, via OpenRouter, metered: an outage and refusal fallback after the four subscription pools quick-ds41go-flash (Go), quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) and quick-ds41opendesign-flash (Open Design), which helpers choose by room left at start. Upstream routing prefers Together and Modal, allows fallbacks and ignores Fireworks. Fixed subscription pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin one. Never in company-facing programs (no Chinese model). CAST [ap:DDXU5A] owns the full helper order. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash 1214, released December 14, 2026, via OpenRouter, metered: an outage and refusal fallback after the four subscription pools quick-ds41go-flash (Go), quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) and quick-ds41opendesign-flash (Open Design), which helpers choose by room left at start. Upstream routing prefers Together and Modal, allows fallbacks and ignores Fireworks. Fixed subscription pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin one. Never in company-facing programs (no Chinese model). CAST [ap:DDXU5A] owns the full helper order. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-ds41cmdcode-flash]
 mode = "subagent"
@@ -831,7 +831,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Command Code GOAT (provider commandcode, proxy route cmdcode) — 1,000,000-token window, reasoning effort max. $10 a month buys $100 on Flash; first-use 5-hour $20 and weekly $50 windows. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 01:00-04:00 and 06:00-10:00 UTC. Zero-data-retention header on this base model only. oc.sh usage estimates from the ledger. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Ollama and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Command Code GOAT (provider commandcode, proxy route cmdcode) — 1,000,000-token window, reasoning effort max. $10 a month buys $100 on Flash; first-use 5-hour $20 and weekly $50 windows. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 01:00-04:00 and 06:00-10:00 UTC. Zero-data-retention header on this base model only. oc.sh usage estimates from the ledger. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Ollama and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-ds41go-flash]
 mode = "subagent"
@@ -842,7 +842,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash on Dan's OpenCode Go plan (provider opencode-go, Go Plus, flat rate). Helpers choose this pool, quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) or quick-ds41opendesign-flash (Open Design) by room left at start; ladder order breaks ties. Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. quick-ds41-flash on OpenRouter and later CAST steps remain outage and refusal fallbacks [ap:DDXU5A], on the same socket. Claude Haiku (quick-haiku55-high) is the company-facing exception (rule:no_chinese), where no Chinese model may run. Dan may name another helper for a program. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash on Dan's OpenCode Go plan (provider opencode-go, Go Plus, flat rate). Helpers choose this pool, quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) or quick-ds41opendesign-flash (Open Design) by room left at start; ladder order breaks ties. Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. quick-ds41-flash on OpenRouter and later CAST steps remain outage and refusal fallbacks [ap:DDXU5A], on the same socket. Claude Haiku (quick-haiku55-high) is the company-facing exception (rule:no_chinese), where no Chinese model may run. Dan may name another helper for a program. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-ds41ollama-flash]
 mode = "subagent"
@@ -853,7 +853,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Ollama Cloud Max, pinned to the December 14 tag (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Ollama Cloud Max, pinned to the December 14 tag (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-ds41opendesign-flash]
 mode = "subagent"
@@ -864,7 +864,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-fable51-high]
 mode = "subagent"
@@ -964,7 +964,7 @@ body_template = "quick_worker"
 status = "retired"
 status_reason = "retired: use quick-glm53-openrouter-flashx"
 twin_agent = "quick-glm53-openrouter-flashx"
-description = "retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars. The helper fallback is now quick-glm53sub-flash-high on the Coding Plan. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars. The helper fallback is now quick-glm53sub-flash-high on the Coding Plan. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53-openrouter-flashx]
 mode = "subagent"
@@ -974,7 +974,7 @@ model = "openrouter/z-ai/glm-5.3-flashx"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3-FlashX via OpenRouter. The plan refuses it at high and at max (HTTP 429 code 1311). Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3-FlashX via OpenRouter. The plan refuses it at high and at max (HTTP 429 code 1311). Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53-openrouter-prime]
 mode = "subagent"
@@ -984,7 +984,7 @@ model = "openrouter/z-ai/glm-5.3-prime"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3 Prime via OpenRouter (Alibaba). The plan has no Prime id: glm-5.3-prime is HTTP 400 code 1211 at high and at max. Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3 Prime via OpenRouter (Alibaba). The plan has no Prime id: glm-5.3-prime is HTTP 400 code 1211 at high and at max. Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53sub-flash-high]
 mode = "subagent"
@@ -995,7 +995,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate; about a third of plain GLM-5.3's plan credits) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate; about a third of plain GLM-5.3's plan credits) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53sub-flash-max]
 mode = "subagent"
@@ -1006,7 +1006,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate; about a third of plain GLM-5.3's plan credits) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate; about a third of plain GLM-5.3's plan credits) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53sub-high]
 mode = "subagent"
@@ -1017,7 +1017,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm53sub-max]
 mode = "subagent"
@@ -1028,7 +1028,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm54sub-high]
 mode = "subagent"
@@ -1039,7 +1039,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-glm54sub-max]
 mode = "subagent"
@@ -1050,7 +1050,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-grok47sub-high]
 mode = "subagent"
@@ -1061,7 +1061,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (provider xai, OpenCode's subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. Implementation; fallback quick-sol61-high. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (provider xai, OpenCode's subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. Implementation; fallback quick-sol61-high. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-grok47sub-xhigh]
 mode = "subagent"
@@ -1072,7 +1072,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL XHIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (provider xai, OpenCode's subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. The gatherer of the boom's tool mode (oc.sh view -v --tools); implementation; fallback quick-sol61-xhigh. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (provider xai, OpenCode's subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. The gatherer of the boom's tool mode (oc.sh view -v --tools); implementation; fallback quick-sol61-xhigh. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-haiku55-high]
 mode = "subagent"
@@ -1138,7 +1138,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] Kimi K3 via OpenRouter, pinned to the fast 1M-context providers (sail-research → parasail → baseten, no fallbacks; see opencode.json). Best-in-class for user-interface design work. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MAX] Kimi K3 via OpenRouter, pinned to the fast 1M-context providers (sail-research → parasail → baseten, no fallbacks; see opencode.json). Best-in-class for user-interface design work. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-kimi31-high]
 mode = "subagent"
@@ -1149,7 +1149,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-kimi31-max]
 mode = "subagent"
@@ -1160,7 +1160,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MAX] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-luna6-high]
 mode = "subagent"
@@ -1171,7 +1171,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL HIGH] GPT-6 Luna via OpenAI DIRECT (the ChatGPT plan): an outage fallback helper, never the default (its place in the order: CAST [ap:DDXU5A]); for legwork, not long multi-step debugging. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL HIGH] GPT-6 Luna via OpenAI DIRECT (the ChatGPT plan): an outage fallback helper, never the default (its place in the order: CAST [ap:DDXU5A]); for legwork, not long multi-step debugging. Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-neon-high]
 mode = "subagent"
@@ -1252,7 +1252,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-fast-low]
 mode = "subagent"
@@ -1263,7 +1263,7 @@ effort = "low"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-fast-max]
 mode = "subagent"
@@ -1274,7 +1274,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-fast-medium]
 mode = "subagent"
@@ -1285,7 +1285,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-fast-xhigh]
 mode = "subagent"
@@ -1296,7 +1296,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-high]
 mode = "subagent"
@@ -1307,7 +1307,7 @@ effort = "high"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-low]
 mode = "subagent"
@@ -1318,7 +1318,7 @@ effort = "low"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-max]
 mode = "subagent"
@@ -1329,7 +1329,7 @@ effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick in the quick-worker folder."
+description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-medium]
 mode = "subagent"
@@ -1340,7 +1340,7 @@ effort = "medium"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol61-xhigh]
 mode = "subagent"
@@ -1351,7 +1351,7 @@ effort = "xhigh"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate."
 
 [agents.quick-sol62-fast-high]
 mode = "subagent"
@@ -1364,7 +1364,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-fast-high"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-high instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-fast-high instead."
 
 [agents.quick-sol62-fast-low]
 mode = "subagent"
@@ -1377,7 +1377,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-fast-low"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-low instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-fast-low instead."
 
 [agents.quick-sol62-fast-max]
 mode = "subagent"
@@ -1390,7 +1390,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-fast-max"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-max instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-fast-max instead."
 
 [agents.quick-sol62-fast-medium]
 mode = "subagent"
@@ -1403,7 +1403,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-fast-medium"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-medium instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-fast-medium instead."
 
 [agents.quick-sol62-fast-xhigh]
 mode = "subagent"
@@ -1416,7 +1416,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-fast-xhigh"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-xhigh instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-fast-xhigh instead."
 
 [agents.quick-sol62-high]
 mode = "subagent"
@@ -1429,7 +1429,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-high"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-high instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-high instead."
 
 [agents.quick-sol62-low]
 mode = "subagent"
@@ -1442,7 +1442,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-low"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-low instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-low instead."
 
 [agents.quick-sol62-max]
 mode = "subagent"
@@ -1455,7 +1455,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-max"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-max instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-max instead."
 
 [agents.quick-sol62-medium]
 mode = "subagent"
@@ -1468,7 +1468,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-medium"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-medium instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-medium instead."
 
 [agents.quick-sol62-xhigh]
 mode = "subagent"
@@ -1481,7 +1481,7 @@ body_template = "quick_worker"
 status = "not_for_use"
 status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
 twin_agent = "quick-sol61-xhigh"
-description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-xhigh instead."
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Quick launch: oc.sh seat quick. Catalog body: agents/prompts/quick_worker.md. Doctrine: agents/prompts/quick_worker_doctrine.md via opencode_quick_doctrine, installed at QUICK_WORKER_DIR/AGENTS.md. Fresh caller: --cwd or QUICK_WORKER_DIR; installed files, actual native Location and effective loading are separate. Use quick-sol61-xhigh instead."
 
 [agents.qwen3-max]
 mode = "subagent"

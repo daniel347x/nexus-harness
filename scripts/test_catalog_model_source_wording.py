@@ -12,6 +12,45 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("name", [
+    "quick-astra-high", "quick-astra-low", "quick-astra-max",
+    "quick-astra-medium", "quick-astra-xhigh",
+    "quick-astra62-high", "quick-astra62-low", "quick-astra62-max",
+    "quick-astra62-medium", "quick-astra62-xhigh",
+    "quick-ds41-flash", "quick-ds41cmdcode-flash", "quick-ds41go-flash",
+    "quick-ds41ollama-flash", "quick-ds41opendesign-flash",
+    "quick-glm53-flashx", "quick-glm53-openrouter-flashx", "quick-glm53-openrouter-prime",
+    "quick-glm53sub-flash-high", "quick-glm53sub-flash-max",
+    "quick-glm53sub-high", "quick-glm53sub-max", "quick-glm54sub-high", "quick-glm54sub-max",
+    "quick-grok47sub-high", "quick-grok47sub-xhigh",
+    "quick-kimi-k3-or", "quick-kimi31-high", "quick-kimi31-max", "quick-luna6-high",
+    "quick-sol61-fast-high", "quick-sol61-fast-low", "quick-sol61-fast-max",
+    "quick-sol61-fast-medium", "quick-sol61-fast-xhigh",
+    "quick-sol61-high", "quick-sol61-low", "quick-sol61-max",
+    "quick-sol61-medium", "quick-sol61-xhigh",
+    "quick-sol62-fast-high", "quick-sol62-fast-low", "quick-sol62-fast-max",
+    "quick-sol62-fast-medium", "quick-sol62-fast-xhigh",
+    "quick-sol62-high", "quick-sol62-low", "quick-sol62-max",
+    "quick-sol62-medium", "quick-sol62-xhigh",
+])
+def test_opencode_quick_descriptions_separate_catalog_body_and_installed_doctrine(name):
+    catalog = tomllib.loads((ROOT / "config/agents.toml").read_text(encoding="utf-8"))
+    entry = catalog["agents"][name]
+    text = entry["description"]
+    assert "agents/prompts/quick_worker.md" in text
+    for required in (
+        "oc.sh seat quick", "agents/prompts/quick_worker_doctrine.md",
+        "opencode_quick_doctrine", "QUICK_WORKER_DIR/AGENTS.md",
+        "--cwd", "actual native Location and effective loading are separate",
+    ):
+        assert required in text
+    assert "whole doctrine" not in text
+    assert "never ~/AGENTS.md" not in text
+    assert entry["backend"] == "opencode"
+    assert entry["install_in_opencode"] is True
+    assert entry["body_template"] == "quick_worker"
+
+
+@pytest.mark.parametrize("name", [
     "quick-fable51-high", "quick-fable51-max", "quick-fable51-medium", "quick-fable51-xhigh",
     "quick-fable52-high", "quick-fable52-max", "quick-fable52-medium", "quick-fable52-xhigh",
     "quick-haiku55-high", "quick-haiku55-low", "quick-haiku55-max",
