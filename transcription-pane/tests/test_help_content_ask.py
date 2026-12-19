@@ -95,6 +95,11 @@ def test_no_summary_help_distinguishes_single_and_compact_expansion():
                     "Single-program", "Compact", "two selected messages",
                     "eight other busy sessions", "four"):
         assert current in field
+    output = strings[strings.index("What comes back") + 1]
+    for current in ("Single-program", "350 characters at each end", "700 and 900",
+                    "Compact", "two selected current messages", "160 and 100",
+                    "four other busy sessions"):
+        assert current in output
 
 
 def test_no_summary_help_keeps_named_scope_and_avoids_fixed_size_or_time_promises():
