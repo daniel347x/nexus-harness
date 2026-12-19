@@ -22,6 +22,42 @@ def test_manager_guide_does_not_claim_automatic_self_fork_reading_packets():
         assert current in " ".join(text.split())
 
 
+def test_reference_fork_reads_distinguishes_library_support_from_launch_delivery():
+    source = (SCRIPTS.parent / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+    text = " ".join(source.split("**Its reads**", 1)[1].split("**Its result.**", 1)[0].split())
+    assert "the call gathers beside the start" not in text
+    for current in ("declared library inventory", "_start_self_fork", "Manager self-fork:",
+                    "Packet.save", "recorded created_at", "unresolved", "fresh reads"):
+        assert current in text
+
+
+def test_reference_fork_report_example_supplies_typed_identity_and_separates_mirror():
+    source = (SCRIPTS.parent / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+    text = " ".join(source.split("**Its result.**", 1)[1].split("**Finding it later.**", 1)[0].split())
+    for current in (
+        "--report-json REPORT_JSON", "--human-file HUMAN_FILE", "manager_session_num",
+        "manager_session_id", "fork_kind", "route_kind", "existing receipt",
+        "does not parse", "authored duty", "empty array", "commit precedes",
+        "mirror failure", "automatic result-page creation", "unresolved",
+    ):
+        assert current in text
+    assert "Before the first message the call makes" not in text
+    assert "refused without it" not in text
+
+
+def test_reference_fork_completion_uses_actual_input_ring_not_a_report_scanner():
+    source = (SCRIPTS.parent / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+    text = source.split("**Completion of the actual fork input**", 1)[-1].split(
+        "A Manager self-fork runs through", 1,
+    )[0]
+    for obsolete in ("oc_seat.fork_wait", "launched_conductors", "idle-only Send",
+                     "still running at `--max`"):
+        assert obsolete not in text
+    for current in ("actual first-input", "covered:", "Room", "not proof of success",
+                    "no final-message parser", "unresolved", "no duplicate"):
+        assert current in text
+
+
 @pytest.mark.parametrize(
     "prefix",
     [
