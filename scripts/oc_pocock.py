@@ -89,9 +89,8 @@ FILES = {
              'Anchor Dock page or Field Notes line the candidate goes against.'),
         ),
         'renames': (
-            ('the `/codebase-design` skill',
+            ('the `codebase-design` skill',
              'the `codebase-design` reference (CODEBASE-DESIGN.md, beside this file)', 2),
-            ('the `/codebase-design` glossary', 'the `codebase-design` glossary', 1),
         ),
     },
     'ARCHITECTURE-REVIEW.md': {
@@ -133,7 +132,7 @@ FILES = {
              'repo, as `architecture-review-<what>-<date>.html`, so each run gets a fresh file. Check that its '
              'address answers, then give the reader the address. Never open a browser window.'),
             ('vocabulary-rule',
-             '**Use GLOSSARY.md vocabulary for the domain, and the `/codebase-design` vocabulary for the '
+             "**Use GLOSSARY.md vocabulary for the domain, and the `codebase-design` skill's vocabulary for the "
              'architecture.** If `GLOSSARY.md` defines "Order,"',
              "**Use the glossary Dock's vocabulary for the domain, and the `codebase-design` vocabulary for the "
              'architecture.** If the glossary defines "Order,"'),
@@ -226,7 +225,7 @@ BORROWED = (
      'the reader either walked in knowing it or met it in an earlier block'),
     ('skills/engineering/research/SKILL.md', 'put it somewhere sensible and say where'),
     ('skills/engineering/research/SKILL.md', 'Follow every claim back to the source that owns it.'),
-    ('skills/in-progress/chief-of-staff/SKILL.md', 'lead with the outcome and anything they must decide'),
+    ('skills/in-progress/ea/SKILL.md', 'lead with the outcome and anything they must decide'),
     ('skills/engineering/domain-modeling/GLOSSARY-FORMAT.md', 'Define what it IS, not what it does.'),
     ('skills/productivity/handoff/SKILL.md', 'Redact any sensitive information'),
     ('.agents/writing-docs.md', 'the count stays honest to the evidence'),
