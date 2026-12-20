@@ -25,7 +25,7 @@ if [ ! -e "$PANE_REMOTE" ] && [ -f "$HERE/../config/pane-remote.json" ]; then
 fi
 
 # 1. Systemd-owned services (synchronous Type=notify start jobs).
-if systemctl start oc-engine.service oc-manager-app.service oc-payload-proxy.service; then
+if sudo -n systemctl start oc-engine.service oc-manager-app.service oc-payload-proxy.service; then
   echo "Systemd services: started (oc-engine.service oc-manager-app.service oc-payload-proxy.service)"
 else
   echo "Systemd services: systemctl start failed (exit $?)" >&2
@@ -70,7 +70,7 @@ else
 fi
 
 # 5. Standing roles recovery through its attested systemd unit (starts no Manager).
-if systemctl start oc-standing-recover.service; then
+if sudo -n systemctl start oc-standing-recover.service; then
   echo "Standing recovery: oc-standing-recover.service started"
 else
   echo "Standing recovery: systemctl start oc-standing-recover.service failed (exit $?)" >&2

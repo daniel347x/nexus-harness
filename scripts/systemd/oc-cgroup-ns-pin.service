@@ -1,0 +1,18 @@
+[Unit]
+Description=Pin PID 1's cgroup namespace for engine identity attestation (opencode-companion oc.sh engine install-ns-pin)
+Documentation=file:@REPO@/docs/REFERENCE.md
+# WSL 3.x runs the distro (systemd included) in a non-initial cgroup namespace whose inode changes per boot,
+# and service users cannot read /proc/1/ns/cgroup. Root writes PID 1's namespace once per boot, before
+# sysinit.target, so every ordinary service and timer job starts after the pin exists.
+# engine/identity.py refuses unless the pin and its directory are root-owned and not group/other-writable.
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'set -eu; d=/run/oc-cgroup-ns-pin; rm -rf "$$d"; install -d -o root -g root -m 0755 "$$d"; readlink /proc/1/ns/cgroup > "$$d/.pin.tmp"; chmod 0644 "$$d/.pin.tmp"; mv -f "$$d/.pin.tmp" "$$d/init-cgroup-ns"'
+
+[Install]
+WantedBy=sysinit.target

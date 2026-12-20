@@ -84,6 +84,7 @@ UNIT_TIMERS: tuple[str, ...] = (
     f"{WINDOWS_WATCH}.timer",
 )
 UNIT_DIR = Path("/etc/systemd/system")
+NS_PIN_UNIT = "oc-cgroup-ns-pin.service"  # root boot pin read by engine.identity.pinned_init_cgroup_ns
 
 SHOWN: tuple[str, ...] = (
     "LoadState",
@@ -283,6 +284,18 @@ def install_commands(
         ["sudo", "-n", "systemctl", "daemon-reload"],
         ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
         *(["sudo", "-n", "systemctl", "enable", "--now", timer_name] for timer_name in UNIT_TIMERS),
+    ]
+
+
+def ns_pin_install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
+    """Exact commands installing, enabling and starting the root cgroup-namespace boot pin unit."""
+    target = unit_dir / NS_PIN_UNIT
+    return [
+        ["sudo", "-n", "tee", str(target)],
+        ["sudo", "-n", "chmod", "0644", str(target)],
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", NS_PIN_UNIT],
+        ["sudo", "-n", "systemctl", "restart", NS_PIN_UNIT],
     ]
 
 
@@ -636,8 +649,7 @@ def _attest_stopped_unit(
         ns_target = os.readlink(ns_path)
     except OSError as err:
         raise identity.IdentityRefused("not_attested", f"cannot read cgroup namespace {ns_path}: {err}") from None
-    if ns_target != identity.INIT_CGROUP_NS:
-        raise identity.IdentityRefused("not_attested", f"non-initial cgroup namespace: {ns_target!r}")
+    identity.require_system_cgroup_ns(ns_target, ns_path)
 
     cg_path = Path(os.fspath(identity.DEFAULT_CGROUP_FILE if cgroup_file is None else cgroup_file))
     try:
@@ -2035,6 +2047,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
     install_p = verbs.add_parser("install", help="install declared Unit 4 systemd units")
     install_p.add_argument("--print", action="store_true", help="print rendered unit texts and commands only")
 
+    pin_p = verbs.add_parser("install-ns-pin", help="install the root boot pin of PID 1's cgroup namespace")
+    pin_p.add_argument("--print", action="store_true", help="print rendered unit text and commands only")
+
     args = parser.parse_args(argv)
 
     if args.verb == "install":
@@ -2065,6 +2080,39 @@ def _main(argv: Sequence[str] | None = None) -> int:
             f"Installed {', '.join(UNITS)}.\n"
             f"Enabled {UNIT}.service (not started) and timers {', '.join(UNIT_TIMERS)}."
         )
+        return 0
+
+    if args.verb == "install-ns-pin":
+        commands = ns_pin_install_commands()
+        if args.print:
+            print(f"# {UNIT_DIR / NS_PIN_UNIT}\n{unit_text(NS_PIN_UNIT)}")
+            for command in commands:
+                print("$ " + " ".join(command))
+            return 0
+        if os.getuid() == 0:
+            print("oc.sh engine install-ns-pin: run as the service user (uses sudo -n itself)", file=sys.stderr)
+            return 2
+        for command in commands:
+            done = subprocess.run(
+                command,
+                input=unit_text(NS_PIN_UNIT) if command[2] == "tee" else None,
+                capture_output=True,
+                text=True,
+            )
+            if done.returncode != 0:
+                print(
+                    f"oc.sh engine install-ns-pin: {' '.join(command)}: {(done.stderr or done.stdout).strip()[:300]}",
+                    file=sys.stderr,
+                )
+                return 2
+        from engine import identity
+
+        try:
+            pinned = identity.pinned_init_cgroup_ns()
+        except identity.IdentityRefused as error:
+            print(f"oc.sh engine install-ns-pin: pin unreadable after start: {error}", file=sys.stderr)
+            return 2
+        print(f"Installed, enabled and started {NS_PIN_UNIT}; pinned PID 1 cgroup namespace {pinned}.")
         return 0
 
     if args.verb == "status":
