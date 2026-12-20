@@ -4,8 +4,9 @@
     oc.sh export run [--sweep]               export every non-opted-out Room program and declared opted-in Dock;
                                              the nightly sweep when due (--sweep: now) also rebuilds STARRED.md and
                                              runs Git housekeeping. Creates the repository the first time.
-    oc.sh export now "[ap:X]" --reason TEXT  bring the repository up to date for everything exported at, above or
-                                             beneath X, now (the checkpoint)
+    oc.sh export now "[ap:X]" --reason TEXT  checkpoint the innermost enclosing program or opted-in Dock;
+                                             with no enclosing unit, select eligible units beneath X, including
+                                             cut-ledger earlier-record Docks; an opted-out innermost program selects nothing
     oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (found by its name when it exists,
                                              else created; printed as a WSL path)
     oc.sh export dock add|remove|list        manage explicitly opted-in non-program Anchor Docks in export.json
@@ -1461,9 +1462,14 @@ class Exporter:
     #   id=oc-export@now,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=oc.sh export now HANDLE --reason, and the checkpoint before an archive's delete: exports every non-opted-out Room program or Settings.docks Dock at, above or beneath the handle (innermost-first opt-out stops immediately), plus cut-ledger earlier-record Docks beneath it; leaving=True marks each commit with an Archive line even when nothing changed. Raises ExportFailed when any fails, failing closed.,
+    #   comment=oc.sh export now HANDLE --reason and the archive checkpoint: select the innermost enclosing Room program or Settings.docks Dock; an opted-out innermost program selects nothing. With no enclosing unit select eligible units beneath the handle including cut-ledger earlier-record Docks. leaving=True adds an Archive line even when nothing changed; any failed outcome raises ExportFailed.,
     # ]
     async def now(self, handle: str, reason: str, *, leaving: bool = False, archive: str | None = None) -> list[Outcome]:
+        """Checkpoint units_for's innermost enclosing selection, or its unenclosed descendant selection.
+
+        An opted-out innermost program selects nothing. Unenclosed descendants include cut-ledger
+        earlier-record Docks; their archive destination is carried into the leaving commit.
+        """
         units = await self.units_for(handle)
         outcomes = []
         for unit in units:
@@ -2380,6 +2386,7 @@ def cmd_run(args, *, settings_file: Path | None = None, status_file: Path | None
 
 def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,
             memory_state_dir: Path | None = None) -> int:
+    """Run the explicit checkpoint and report an empty eligible-unit selection without a coverage claim."""
     settings = load_settings(settings_file)
     repo = open_repo(settings, create=False, settings_file=settings_file)
     mem_state = memory_state_dir if memory_state_dir is not None else _memory_state_for_repo(repo)
@@ -2389,7 +2396,7 @@ def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,
         outcomes = asyncio.run(with_source(repo, settings, body, store=store, room=room, memory_state_dir=mem_state))
         print_outcomes(outcomes)
         if not outcomes:
-            print(f"nothing exported at, above or beneath {args.handle}")
+            print(f"no eligible export unit selected for {args.handle}")
         return 0
 
 
@@ -2554,7 +2561,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="verb", required=True)
     run = sub.add_parser("run", help="export non-opted-out Room programs and opted-in Docks (and sweep when due)")
     run.add_argument("--sweep", action="store_true", help="run the full sweep now")
-    now = sub.add_parser("now", help="the checkpoint: export everything at, above or beneath a handle, now")
+    now = sub.add_parser("now", help="checkpoint the innermost enclosing program or opted-in Dock (opt-out selects nothing); otherwise eligible units beneath the handle")
     now.add_argument("handle")
     prose_flag(now, "--reason", required=True, help="why this checkpoint runs, in your own words")
     folder = sub.add_parser("dir", help="the folder for a page's artifacts and reports")

@@ -67,7 +67,7 @@ oc.sh export relocate [--to PATH] [--apply]
 oc.sh export timer --install|--on|--off|--status
 ```
 
-`run` visits the selected roots. `now` is the explicit checkpoint. `dir` finds the artifact folder by identity; an opted-out inner program cannot leak into an enclosing program's folder. Without an eligible enclosing unit, a standalone report uses `reports/YYYY/MM/AP`.
+`run` visits the selected roots. `now` checkpoints the innermost enclosing Room program or declared Dock; an opted-out innermost program selects nothing. With no enclosing unit, it selects non-opted-out programs, declared Docks and cut-ledger earlier-record Docks beneath the handle. `dir` finds the artifact folder by identity; an opted-out inner program cannot leak into an enclosing program's folder. Without an eligible enclosing unit, a standalone report uses `reports/YYYY/MM/AP`.
 
 The exporter commits exact changed paths, one unit per commit; unchanged content creates no commit. `job:oc-export` reports its own work or failure with an act-2 notice. Every pass records `last_run_at`, `last_ok_at`, `outcome` and `error` in `status.json`; a failed status write is a loud failure, not a successful run with stale status. An unreadable status file is reported as `status_unreadable`.
 
