@@ -5,9 +5,9 @@ Prose is never an adaptation anchor. The fence-agnostic parser has at most two
 frames: a declared block container and one leaf. Strict checks raise typed slot
 faults; live composition uses the contract's non-blocking, text-preserving recovery.
 
-Only the standard library is imported, including under ``python3 -I``. The native
-context appendix stays owned by ``claude_headless/context.py``: a declarative
-assignment part reads its string AST without importing the native host.
+Only the standard library is imported, including under ``python3 -I``. The
+native context prose comes from declared overlay documents in the manifest.
+Assignment parts read literal string assignments without importing a native host.
 """
 from __future__ import annotations
 
