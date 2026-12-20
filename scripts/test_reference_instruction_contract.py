@@ -1100,3 +1100,66 @@ def test_manager_help_counts_its_declared_linux_job_inventory():
     )
     count = len(ast.literal_eval(inventory))
     assert f"the {count} Unit 8 Linux units" in ast.get_docstring(module)
+
+
+def test_now_module_docs_name_room_records_not_retired_local_stores():
+    import ast
+
+    source = (ROOT / "scripts" / "oc_view_now.py").read_text(encoding="utf-8")
+    text = " ".join(ast.get_docstring(ast.parse(source)).split())
+    assert "local 📇 card store" not in text
+    for current in (
+        "Room", "ProgramCards.load", "History", "report_messages",
+        "read_program_records", "--records", "--no-workflowy",
+        "not Workflowy root-note scraping", "not a native-process census",
+    ):
+        assert current in text
+
+
+def test_now_reference_names_current_room_and_message_reading_owners():
+    text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
+    assert "OpenCode's own database read-only" not in text
+    for current in (
+        "Room.open_sessions", "Room.sessions_born", "Room.programs",
+        "ProgramCards.load", "Room.marks", "report_messages",
+        "Room.program", "Room.seat", "Room.reports",
+        "not a Workflowy root-note read", "not a native-process census",
+    ):
+        assert current in text
+    assert "cards, seals and stars from their local stores" not in text
+
+
+def test_now_reference_separates_text_rows_from_observed_json_agent_counts():
+    text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
+    assert "total agents across both backends" not in text
+    for current in (
+        "paused programs first", "running, needs-you and finished",
+        "open Owed", "agentCount", "larger of", "not an exact lifetime union",
+        "does not print that agent count", "--all", "selected window",
+    ):
+        assert current in text
+
+
+def test_now_reference_keeps_no_summary_selection_and_variable_output_explicit():
+    text = " ".join(_section("The boom").split("**Finding a program:", 1)[0].split())
+    assert "deterministic and back in seconds" not in text
+    for current in (
+        "all needs-you programs", "at least three running programs",
+        "current Conductor's newest two selected messages",
+        "whole recorded card projection", "ProgramCards.load",
+        "160 characters", "100 at the end", "up to four other busy sessions",
+        "no fixed time or token-size guarantee", "non-verbose named selector rejects",
+    ):
+        assert current in text
+    assert "cache-only read of each shown root note" not in text
+
+
+def test_now_reference_names_three_source_statuses_and_visible_core_errors():
+    text = " ".join(_section("The boom").split())
+    assert "`sourceStatus` names actual OpenCode and Claude availability." not in text
+    for current in (
+        "`opencode`, `claude` and `antigravity`",
+        "Room-backed NOW observation", "not a direct native-health probe",
+        "core read failure", "error envelope", "not a certified empty inventory",
+    ):
+        assert current in text

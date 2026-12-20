@@ -495,26 +495,37 @@ For burn rather than status, `oc.sh view --usage --since 6h` reads the SQLite le
 or agent. It splits provider spend by named program and Manager lane, gives the window and ledger freshness,
 and takes `--program '[ap:PROG]'` for a role split or `--json` for the same data. See [Burn per program](usage-db.md#commands).
 
-`oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`): every program and Manager job with activity in
-the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs come first, then the programs
-that need Dan (their 📇 card says halted, stuck or kept), then those Dan has paused (⏸, *paused since …*), then the ten newest finished, each with its card's
-first Owed item; idle Manager jobs collapse into one count line (`--all` lists everything), and starred programs
-halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
-API when it cannot be read); cards, seals and stars from their local stores; History's program units, through
-`--find`'s index, keep a program whose conversations were all trimmed in the list under its real name, marked
-`📦 trimmed (in History)` (in `--json`, one of its `markers`); no Workflowy call. The compact and `-v` lines show
-each program's kind, first and last activity in Eastern time, and total agents across both backends (excluding
-parked seat bases, using History's count when larger, and marked `≥` when a source was unreadable).
-Manager jobs show their kind and observed activity range too; JSON keeps `agentCount`, `updatedAt` and `firstAt`,
-and adds `programKind`, `lastAt` (milliseconds), `firstAtEt` and `lastAtEt` (Eastern time strings).
-Live session states come strictly from `Room`'s recorded `shows` field (`starting`, `busy`, `recovering`, `waiting`,
-`idle`, `attention`, `gone`, `unknown`), never from a shell-registry scan or a ten-minute quiet-grace timer; an
-unreadable source is reported as `unknown` with a note, never as idle or live. `--records`
-adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
-`oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Progress | Result | Owed, the records pointers,
-the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
-the previous Conductor's whole closing turn (at least its last three messages) ending with its handoff-turn final,
-the busy sessions, and its **standing account** (`scripts/oc_view_summary.py`), written by the sealed writer from
+`oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`) over the collected Room inventory in the selected
+window, default 48 hours (`--since 6h`, `2d`, `90m`), plus observed busy sessions outside it. It sorts paused
+programs first, then running, needs-you and finished. Needs-you means a halted card or recorded attention when
+the program is not paused, sealed or busy. Needs-you, paused and finished rows show the first open Owed item
+when present; a running row shows the open Owed count. Compact selection keeps the ten newest finished
+programs and collapses idle jobs/sessions into omission counts; `--all` lifts display caps within the selected window,
+not all history. Starred programs needing attention beyond the window get a separate line.
+
+Session inventory comes through `Room.open_sessions` and paged `Room.sessions_born`, with explicit recorded
+session lookups and program-seat reads when needed. `Room.programs` / `Room.program`, `ProgramCards.load`
+and `Room.marks` supply program lifecycle, canonical card/Owed/report and star facts. History supplies labelled
+archived program units, including eligible fully trimmed rows marked `📦 trimmed (in History)`. This is not a
+native-process census. Selected verbose messages use `oc_view_reports.report_messages`, which chooses the
+native reader from the recorded Room engine; busy OpenCode relay markers use proxy status.
+
+Text rows show program kind and observed Eastern activity range. JSON `agentCount` is the larger of the
+collected program member count and History's recorded conversation count, not an exact lifetime union across
+three engines. Text does not print that agent count. JSON also keeps `updatedAt`, `firstAt`, `programKind`,
+`lastAt` (milliseconds), `firstAtEt` and `lastAtEt`. Session display tokens come from Room's recorded `shows`,
+not a shell-registry scan or quiet-grace timer. Unknown remains unknown; read failures stay visible rather than
+certifying idle or completion.
+
+`--records` requests Room pointer lines from `Room.program`, `Room.seat` and `Room.reports`, not a Workflowy
+root-note read. `--no-workflowy` suppresses this branch despite its Room-only implementation; it is not an
+account-generation switch. `-v` expands all needs-you programs plus enough newest running programs to reach
+ten blocks, retaining at least three running programs when available; `--all` expands every collected program.
+All-program text uses compact cards, the current Conductor's newest two selected messages, latest observed
+tool call and up to four other busy sessions. A named `oc.sh view "[ap:PROG]" -v`, whatever its age, uses the
+whole recorded card projection, records pointers, selected current and previous Conductor texts, latest tool
+and up to eight other busy sessions. With generation enabled it also requests the **standing account**
+(`scripts/oc_view_summary.py`), written by the sealed writer from
 the program's records: two or three plain opening sentences (where the program stands, whether anything is
 blocked, what Dan or the Manager must decide, or that nothing needs him, so *what needs my decision?* needs no
 question), then **FOR → THE STORY SO FAR → STATUS**. The journey and
@@ -551,21 +562,29 @@ override or an inference from the title. An unknown target is not implicitly pro
 facts do not prove a program-filtered App cast, finder policy inheritance or automatic model recovery; those
 intended features remain unresolved where their current owner is absent. A running or expanded program's Conductors are
 read whatever their age, so bare `-v` and named `-v` share the program account, not two caches. A
-recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: every program active in
-the last hour with its Conductors' newest words, deterministic and back in seconds (measured 8–10 s, the local
-reads; no quota): the sessions' own histories and states, the local card, seal and star stores, History's program
-list and one cache-only read of each shown root note; no model call, no agent, nothing written or cached (`--json`
-gives the same detail with `summary.status: disabled`); one named program works the same way. **What carries it is
-the 📇 card, printed whole and short by design:** four fields kept with `oc.sh card` (Purpose and Result a
-paragraph each, Progress one line, Owed a few one-line items; each part warns past 700 characters and is refused past 1,400,
-`program_cards.WARN_CHARS`/`MAX_CHARS`), not the program's root note, which can run to hundreds of KB (Signal
-Swarm's about 197 KB); each paragraph prints as one line, up to about 1,000 characters. Each message is cut to its
-first and last 350 characters around `… [middle cropped] …` (`TEXT_CROP`; a short one prints whole), the previous
-Conductor's handoff final to 700 + 900 (`FINAL_CROP`), and up to eight busy sessions show their newest line
-(`WORKER_LINES`): about 1,500–2,500 tokens a program (5–8 KB measured), whatever the program's size.
-`--no-summary` needs `-v`: the compact list never calls a model, so there it changes nothing. One program can be
-boomed three ways: `-v` adds the standing account (written by a model, cached), a question goes to tool mode, and
-`-v --no-summary` is neither, the raw recent record, free and instant.
+recurring check-in that needs what moved runs `oc.sh view -v --since 1h --no-summary`: the same NOW selection
+and compact all-program blocks without account display or generation. Add `--records` for their Room pointer
+lines. A named `oc.sh view "[ap:PROG]" -v --no-summary` uses the whole recorded card projection from
+`ProgramCards.load` and `render_note`, selected current/previous messages and busy-session lines. The card
+retains Purpose, Progress, Result, open Owed, Seal and Reports when recorded; a missing card is explicit.
+Its Workflowy page is a one-way rendering, not the card source. Keep authored prose short: the main prose
+fields and rendered Owed text warn past 700 characters and refuse past 1,400 at write time
+(`program_cards.WARN_CHARS`/`MAX_CHARS`), with Progress normalized to one line. These limits do not bound
+the whole rendered card.
+
+Named blocks keep the current Conductor's newest five selected assistant texts plus its newest observed
+round's texts, and the previous Conductor's selected closing turn with at least its last three texts when
+available. Messages keep 350 characters at each end (`TEXT_CROP`), or 700 and 900 for the previous final
+(`FINAL_CROP`); short messages remain whole. All-program text shows the current Conductor's newest two
+selected messages, cropped further to 160 characters at the start and 100 at the end, and up to four other
+busy sessions instead of eight. Read gaps remain visible. There is no fixed time or token-size guarantee,
+complete-history certificate or new account build on this disabled-summary branch; it pushes no Markdown
+modal. JSON keeps the same collected detail with `summary.status: disabled`.
+
+`--no-summary` belongs to NOW: the compact list already calls no model, while a named program needs
+`-v --no-summary`; the non-verbose named selector rejects this option. Three routes stay distinct: `-v`
+requests the standing account, a question goes to tool mode, and `-v --no-summary` returns selected observed
+material without an account build.
 
 **Finding a program: `oc.sh view --find-file F`** reads the actual question file (`-` reads stdin).
 The finder builds a fresh index from Room programs, cards, live sessions and recorded fork results, with
@@ -1010,8 +1029,11 @@ full-gathering age, while `update.nextAutomaticAt` belongs to the requested key'
 `live` is response-time data; it is included once in ready `summary.text`, or separately on a cold response.
 A summary failure remains data and does not discard a usable card/core snapshot.
 
-`sourceStatus` names actual OpenCode and Claude availability. `status: ok` exits 0; a usable but incomplete
-observation is `partial` and may exit 2; no usable observation is `error`, never a successful empty list.
+`sourceStatus` has `opencode`, `claude` and `antigravity` entries from the Room-backed NOW observation,
+not a direct native-health probe or separate History coverage field. A core read failure stays visible:
+text prints a ValueError with exit 2 or propagates other errors; JSON returns an error envelope,
+not a certified empty inventory. `status: ok` exits 0; a usable but incomplete
+observation is `partial` and exits 2; an unusable or failed observation is `error`, never a successful empty list.
 Warnings stay in `notes`, diagnostics may also use stderr, and unavailable lead status is null. Incomplete
 coverage qualifies counts/groups as observed only, never known zero-running, idle, completion or acceptance.
 
