@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_tripwire.py — the sentinel tripwire: the instant a sentinel file goes, halt every agent, reversibly.
+"""oc_tripwire.py — the sentinel tripwire: record sentinel loss; halt mode freezes existing command scopes for reversible recovery.
 
 Run in WSL through the launcher (the installed copy at /usr/local/lib/oc-tripwire/commits/<commit>/
 pins only stdlib + engine/state/process.py + config/field_ownership.toml; root verbs re-run via sudo -n):
