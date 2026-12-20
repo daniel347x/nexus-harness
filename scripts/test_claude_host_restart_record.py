@@ -848,11 +848,10 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
             ("close_session", {"session_id": "ses_mismatched_claude_id", "generation": 1}),
         ]
 
-        # Real store mutations committed by Unit 2's oc_seat.cmd_close -> sessions.request_close.
+        # Real store mutations committed by the everyday-close door oc_seat.park_session -> sessions.park.
         for closed_sid in ("agy-covered-worker", "cc-covered-worker", "ses_mismatched_claude_id"):
             row = room.session(closed_sid, live=False)["data"]
-            assert row["close_requested_at"] is not None
-            assert row["close_requested_by"] == "cc-caller"
+            assert (row["parked_reason"], row["close_requested_at"]) == ("everyday", None)
         for still_open_sid in (
             "cc-caller",
             "cc-owes-carry",

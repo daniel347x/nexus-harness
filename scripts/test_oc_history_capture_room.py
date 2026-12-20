@@ -38,8 +38,10 @@ def not_found():
 
 
 class Room:
-    def __init__(self, rows=None, names=None, *, open_neon=None, active_purges=None, captures=None, purges=None):
+    def __init__(self, rows=None, names=None, *, open_neon=None, active_purges=None, captures=None, purges=None,
+                 parked_neon=None):
         self.rows = {} if rows is None else rows
+        self.parked_neon = [] if parked_neon is None else list(parked_neon)
         self.names = [] if names is None else names
         self.open_neon = [] if open_neon is None else list(open_neon)
         self.active_purges = [] if active_purges is None else list(active_purges)
@@ -71,6 +73,10 @@ class Room:
         if self.on_open_sessions is not None:
             self.on_open_sessions()
         return answer(items=items)
+
+    def parked_sessions(self, *, reason=None, engine=None, limit=200, cursor=None, live=True):
+        self.calls.append(('parked_sessions', engine, live))
+        return answer(items=list(self.parked_neon) if engine == 'antigravity' else [])
 
     def purges_active(self, *, limit=200, cursor=None):
         self.calls.append(('purges_active', limit, cursor))
@@ -500,12 +506,15 @@ def test_complete_neon_inventory_uses_open_sessions_then_paginated_purges_active
     }
     # Null transcript_path row stays honestly uncaptured with zero error.
     assert row(world, 'antigravity:' + null_path_sid) is None
-    # Verify exact call ordering: open_sessions(engine='antigravity', live=False) BEFORE purges_active.
+    # Verify exact call ordering: logical-open open_sessions(engine='antigravity', live=False), then the parked
+    # read, BEFORE purges_active (the set union of spec [ap:8A9S5O] rev 14).
     call_kinds = [call[0] for call in world.room.calls]
     open_idx = call_kinds.index('open_sessions')
+    parked_idx = call_kinds.index('parked_sessions')
     purge_idx = call_kinds.index('purges_active')
-    assert open_idx < purge_idx
+    assert open_idx < parked_idx < purge_idx
     assert ('open_sessions', 'antigravity', False) in world.room.calls
+    assert ('parked_sessions', 'antigravity', False) in world.room.calls
     # Foreign and Claude purge rows skipped; racing_sid already seen in open_sessions so not re-fetched.
     session_lookups = [call[1] for call in world.room.calls if call[0] == 'session']
     assert closed_sid in session_lookups

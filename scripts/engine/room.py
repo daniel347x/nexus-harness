@@ -32,7 +32,9 @@ from .prog.boom import Boom, BoomAnswerError, TERMINAL_STATES as _BOOM_TERMINAL_
 from .prog.schema import RECORD_KINDS
 from .relay.schema import canon_ap
 from .relay.store import RelayStore
+from .state import sessions as state_sessions
 from .state.process import read_process
+from .state.schema import ACTIVE_PREDICATE, LOGICAL_OPEN_PREDICATE
 from .store import StaleBuildError, Store, StoreError
 
 
@@ -64,6 +66,45 @@ _IN_Q_OVERFLOW = 0x00004000
 _IN_IGNORED = 0x00008000
 _INOTIFY_EVENT_HDR = struct.Struct("iIII")
 _LIBC_INOTIFY: Any = None
+
+
+class IdleParkReader:
+    """Bound in-transaction reads for sessions.park(reason='idle'); Core decides, this only answers."""
+
+    __slots__ = ("_room",)
+
+    def __init__(self, room: "Room") -> None:
+        self._room = room
+
+    def turn(self, tx: Any, row: Any, proc_state: str) -> str:
+        """The existing engine turn answer: Claude status file, Neon messages on `tx`; OpenCode has none."""
+        if row["engine"] == "claude":
+            return _read_claude_turn(row, proc_state)
+        if row["engine"] == "antigravity":
+            return self._room._neon_turn(row, proc_state, reader=tx)[0]
+        return "not known"
+
+    def warm_retained(self, tx: Any, session: str, now: float) -> bool:
+        """True iff `session` has an unreleased warm-base retention reaching past `now`."""
+        ans = self._room.warm_bases(session=session, tx=tx)
+        if not ans.get("ok"):
+            raise StoreError(f"warm_bases read failed: {ans.get('message')}")
+        return any(
+            item["released_at"] is None and item["until"] is not None and float(item["until"]) > float(now)
+            for item in ans["items"]
+        )
+
+    def stood_down(self, tx: Any, row: Any) -> bool:
+        """True iff the row holds a standing seat whose current seat_number has a recorded stand-down."""
+        seat = row["seat"]
+        if row["holds_seat"] != 1 or seat not in Room._F8_STANDING_SEATS:
+            return False
+        ans = self._room.standing_stand_down(seat, tx=tx)
+        if not ans.get("ok"):
+            if ans.get("code") == "not_found":
+                return False
+            raise StoreError(f"standing_stand_down read failed: {ans.get('message')}")
+        return int(ans["data"]["seat_number"]) == row["seat_number"]
 
 
 class RoomWatchError(StoreError):
@@ -776,10 +817,10 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 #   id=engine-room@_project_session_core,
 #   slice_labels=opc-room-api,opc-data-map,
 #   kind=ast,
-#   comment=Project all 51 non-secret session columns, including birth-immutable app_act and current last-stop stop_note, through Room session and session-list reads; never expose binding_sha256 or reconstruct absent facts.,
+#   comment=Project all 55 non-secret session columns, including birth-immutable app_act and current last-stop stop_note, through Room session and session-list reads; never expose binding_sha256 or reconstruct absent facts.,
 # ]
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 51 non-secret session columns, including app_act and stop_note; omit binding_sha256."""
+    """Project all 55 non-secret session columns, including app_act, stop_note and the park columns; omit binding_sha256."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -832,6 +873,10 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "app_act": row["app_act"],
         "pool": row["pool"],
         "pool_read": row["pool_read"],
+        "parked_reason": row["parked_reason"],
+        "parked_generation": row["parked_generation"],
+        "parked_at": row["parked_at"],
+        "idle_at": row["idle_at"],
     }
 
 
@@ -1255,7 +1300,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only authority over core state including 51 non-secret session columns and current last_stop.stop_note; retains core-hook, bounded Desk, supervision, off-transaction live context and all kept subsystem readers. Check reader floors on every call, propagate unlisted schema errors, report stale builds as unknown_coverage, use indexed bounded queries, and never write or synthesize absent facts.,
+#   comment=Strictly read-only authority over core state including 55 non-secret session columns and current last_stop.stop_note; retains core-hook, bounded Desk, supervision, off-transaction live context and all kept subsystem readers. Check reader floors on every call, propagate unlisted schema errors, report stale builds as unknown_coverage, use indexed bounded queries, and never write or synthesize absent facts.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -1493,7 +1538,7 @@ class Room:
         opencode_live_loaded: bool = False,
         opencode_live_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Project 51 non-secret session columns including stop_note, plus existing live and message overlays."""
+        """Project 55 non-secret session columns including stop_note, plus existing live and message overlays."""
         data = _project_session_core(row)
         sid = row["id"]
         engine = row["engine"]
@@ -1806,11 +1851,11 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session by PK with 51 non-secret columns, current stop_note and last_stop.stop_note, excluding binding_sha256. Preserve three-value process, bounded owes_work and message overlays; OpenCode model/context columns remain NULL and live_context/tokens/outcome enrichment stays off-transaction and live-only, without fabricated zeros or absent-row fallback.,
+    #   comment=Read one session by PK with 55 non-secret columns, current stop_note and last_stop.stop_note, excluding binding_sha256. Preserve three-value process, bounded owes_work and message overlays; OpenCode model/context columns remain NULL and live_context/tokens/outcome enrichment stays off-transaction and live-only, without fabricated zeros or absent-row fallback.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
-        """One session by PK with 51 non-secret columns, current last-stop note and existing live overlays."""
+        """One session by PK with 55 non-secret columns, current last-stop note and existing live overlays."""
         sid = _non_empty_str(session_id, "session_id")
         live_enabled = bool(live and tx is None)
 
@@ -1883,7 +1928,7 @@ class Room:
         """Current holder of one seat via idx_sessions_seat_held, or status no_holder."""
         target = _non_empty_str(seat, "seat")
         rows = self._sql_read(
-            "SELECT id, seat, seat_number, engine, program, close_requested_at, seat_input "
+            "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
             "FROM sessions INDEXED BY idx_sessions_seat_held WHERE holds_seat = 1 AND seat = ?",
             (target,),
             tx=tx,
@@ -1900,6 +1945,7 @@ class Room:
                 "engine": row["engine"],
                 "program": row["program"],
                 "close_requested_at": row["close_requested_at"],
+                "parked_reason": row["parked_reason"],
                 "seat_input": row["seat_input"],
             }
         )
@@ -1916,7 +1962,7 @@ class Room:
         if prefix is not None:
             upper = _prefix_upper_bound(prefix)
             rows = self._sql_read(
-                "SELECT id, seat, seat_number, engine, program, close_requested_at, seat_input "
+                "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
                 "FROM sessions INDEXED BY idx_sessions_seat_held "
                 "WHERE holds_seat = 1 AND seat >= ? AND seat < ? ORDER BY seat ASC",
                 (prefix, upper),
@@ -1924,7 +1970,7 @@ class Room:
             )
         else:
             rows = self._sql_read(
-                "SELECT id, seat, seat_number, engine, program, close_requested_at, seat_input "
+                "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
                 "FROM sessions INDEXED BY idx_sessions_seat_held "
                 "WHERE holds_seat = 1 AND seat >= '' ORDER BY seat ASC",
                 (),
@@ -1938,6 +1984,7 @@ class Room:
                 "engine": row["engine"],
                 "program": row["program"],
                 "close_requested_at": row["close_requested_at"],
+                "parked_reason": row["parked_reason"],
                 "seat_input": row["seat_input"],
             }
             for row in rows
@@ -1948,7 +1995,7 @@ class Room:
     #   id=engine-room@Room.seat_by_number,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number, returning 51 non-secret session columns or not_found.,
+    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number, returning 55 non-secret session columns or not_found.,
     # ]
     @_query
     def seat_by_number(self, seat: str, number: int, *, tx: Any = None) -> dict[str, Any]:
@@ -2407,7 +2454,7 @@ class Room:
     #   id=engine-room@Room.open_sessions,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=List all unclosed sessions (close_requested_at IS NULL, adding engine IN ('claude','opencode','antigravity') when engine/parent/socket/program/login are omitted) via core/F1 indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, idx_sessions_socket, idx_sessions_program, sessions_open_login_idx): fetches and Python-sorts every matching row by id with no limit or cursor, defaults to live=True (projecting process, passing, rings, refused, shows, and at most one batched OpenCode active-list call while skipping OpenCode recent messages), excludes binding_sha256, and omits owes_work.,
+    #   comment=The logical-open read (spec [ap:8A9S5O] rev 14): close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle'), so idle-parked rows stay visible and warm-resumable while everyday rows drop out; filters through the logical-open partial indexes (idx_sessions_open_engine_role, idx_sessions_open_parent_role, sessions_open_login_idx) or idx_sessions_socket / idx_sessions_program, Python-sorts by id with no limit, defaults to live=True projections (process, passing, rings, refused, shows, one batched OpenCode active-list call), excludes binding_sha256 and omits owes_work. Inventories, status, overlap holds and asks use it.,
     # ]
     @_query
     def open_sessions(
@@ -2420,10 +2467,141 @@ class Room:
         program: str | None = None,
         prompt_source: str | None = None,
         login: str | None = None,
+        pool: str | None = None,
         tx: Any = None,
         live: bool = True,
     ) -> dict[str, Any]:
-        """Unclosed sessions filtered strictly through core/F1 indexes, with §3.3 shows and batched OpenCode active read."""
+        """Logically open sessions (active plus idle-parked), with §3.3 shows and batched OpenCode active read."""
+        return self._unclosed_sessions(
+            LOGICAL_OPEN_PREDICATE,
+            engine=engine, role=role, parent=parent, socket=socket, program=program,
+            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live,
+        )
+
+    # @beacon[
+    #   id=engine-room@Room.active_sessions,
+    #   slice_labels=opc-room-api,opc-data-map,opc-claude-seats,
+    #   kind=ast,
+    #   comment=The active read (spec [ap:8A9S5O] rev 14): logical-open AND parked_reason IS NULL, the rows still holding a live process or slot, over the same logical-open partial indexes and projection as open_sessions. Caps, the daily/seat/optimizer cutoffs, login failover, live process counts, open_counted, fork pre-checks, close_covered and new idle-park candidates use it; it excludes both idle and everyday parks.,
+    # ]
+    @_query
+    def active_sessions(
+        self,
+        *,
+        engine: str | None = None,
+        role: str | None = None,
+        parent: str | None = None,
+        socket: str | None = None,
+        program: str | None = None,
+        prompt_source: str | None = None,
+        login: str | None = None,
+        pool: str | None = None,
+        tx: Any = None,
+        live: bool = True,
+    ) -> dict[str, Any]:
+        """Active sessions: unclosed and unparked, the rows that hold a process or a slot."""
+        return self._unclosed_sessions(
+            f"{LOGICAL_OPEN_PREDICATE} AND parked_reason IS NULL",
+            engine=engine, role=role, parent=parent, socket=socket, program=program,
+            prompt_source=prompt_source, login=login, pool=pool, tx=tx, live=live,
+        )
+
+    # @beacon[
+    #   id=engine-room@Room.parked_sessions,
+    #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=The parked read (spec [ap:8A9S5O] rev 14): bounded id-keyset page of parked_reason IS NOT NULL rows with optional reason (idle/everyday) and engine, limit 1..500, each projected like Room.session plus stop_owed from Core sessions.park_stop_owed (the stored-fact stop-retry trigger). History capture, the sweep, idle recovery, seal, App parked views and job:oc-park's committed-idle retry read it.,
+    # ]
+    @_query
+    def parked_sessions(
+        self,
+        *,
+        reason: str | None = None,
+        engine: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+        live: bool = True,
+    ) -> dict[str, Any]:
+        """Parked sessions by id keyset, optionally one reason and one engine."""
+        if reason is not None and reason not in ("idle", "everyday"):
+            raise ValueError("reason must be 'idle' or 'everyday'")
+        if engine is not None and engine not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        after_id = self._text_cursor("parked_sessions", cursor)
+        where = ["parked_reason IS NOT NULL"]
+        args: list[Any] = []
+        if reason is not None:
+            where.append("parked_reason = ?")
+            args.append(reason)
+        if engine is not None:
+            where.append("engine = ?")
+            args.append(engine)
+        if after_id is not None:
+            where.append("id > ?")
+            args.append(after_id)
+        sql = f"SELECT * FROM sessions WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?"
+        args.append(limit + 1)
+        live_enabled = bool(live and tx is None)
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(sql, args, tx=reader)
+            more = len(rows) > limit
+            page = rows[:limit]
+            items = []
+            for row in page:
+                item = self._project_session_view(
+                    row, reader=reader, live_enabled=live_enabled, include_opencode_messages=False,
+                )
+                item["stop_owed"] = state_sessions.park_stop_owed(row)
+                items.append(item)
+            next_cursor = _cursor("parked_sessions", page[-1]["id"]) if (more and page) else None
+            return self._answer(items=items, more=more, cursor=next_cursor)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.session_is_closed,
+    #   slice_labels=opc-room-api,opc-data-map,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Public close semantics for a stored or projected session row: delegates to the one Core helper sessions.row_is_closed (flag set or everyday-parked; idle is open). Claims and other callers needing close semantics use it instead of re-deriving the predicate.,
+    # ]
+    @classmethod
+    def session_is_closed(cls, row: Mapping[str, Any]) -> bool:
+        """True iff the row is closed under Core close semantics (flag set or everyday-parked)."""
+        return state_sessions.row_is_closed(row)
+
+    # @beacon[
+    #   id=engine-room@Room.idle_park_reader,
+    #   slice_labels=opc-room-api,opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
+    #   kind=ast,
+    #   comment=The bound idle reader oc_park passes into sessions.park(reason='idle') so Core never imports Room: turn() reuses _read_claude_turn (pid/procStart-verified status file) and Room._neon_turn(reader=tx) on the transaction, warm_retained() reads warm_bases, stood_down() reads the standing stand-down for the holder's seat_number. Core admits only the exact idle answers.,
+    # ]
+    def idle_park_reader(self) -> "IdleParkReader":
+        """Return the bound in-transaction idle reader for sessions.park(reason='idle')."""
+        return IdleParkReader(self)
+
+    def _unclosed_sessions(
+        self,
+        predicate: str,
+        *,
+        engine: str | None,
+        role: str | None,
+        parent: str | None,
+        socket: str | None,
+        program: str | None,
+        prompt_source: str | None,
+        login: str | None,
+        pool: str | None,
+        tx: Any,
+        live: bool,
+    ) -> dict[str, Any]:
         if engine is not None and engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         if role is not None:
@@ -2439,7 +2617,7 @@ class Room:
         if login is not None:
             login = _non_empty_str(login, "login")
 
-        where: list[str] = ["close_requested_at IS NULL"]
+        where: list[str] = [predicate]
         args: list[Any] = []
         if engine is None and parent is None and socket is None and program is None and login is None:
             where.append("engine IN ('claude', 'opencode', 'antigravity')")
@@ -2464,6 +2642,9 @@ class Room:
         if login is not None:
             where.append("login = ?")
             args.append(login)
+        if pool is not None:
+            where.append("pool = ?")
+            args.append(_non_empty_str(pool, "pool"))
 
         sql = "SELECT * FROM sessions WHERE " + " AND ".join(where)
         live_enabled = bool(live and tx is None)
@@ -2676,14 +2857,14 @@ class Room:
     #   id=engine-room@Room.session_by_label,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact lookup of an unclosed labeled session through UNIQUE partial index idx_sessions_open_label, returning 51 non-secret session columns or not_found.,
+    #   comment=Exact lookup of a logically open labeled session (active or idle-parked; everyday frees the label) through UNIQUE partial index idx_sessions_open_label, returning 55 non-secret session columns or not_found.,
     # ]
     @_query
     def session_by_label(self, label: str, *, tx: Any = None) -> dict[str, Any]:
         """Exact lookup of an open session by its unique label via idx_sessions_open_label."""
         target = _non_empty_str(label, "label")
         rows = self._sql_read(
-            "SELECT * FROM sessions WHERE close_requested_at IS NULL AND label = ?",
+            f"SELECT * FROM sessions WHERE {LOGICAL_OPEN_PREDICATE} AND label = ?",
             (target,),
             tx=tx,
         )
@@ -2750,7 +2931,7 @@ class Room:
     #   id=engine-room@Room.sessions_overlapping,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Bounded time-window overlap reader (O27 #3, §3.14.6) executing a disjoint UNION ALL over idx_sessions_open_started_at and idx_sessions_close_requested_at with optional engine/role/program filters, deterministic (started_at ASC, id ASC) ordering, limit<=500, and composite keyset paging (zero table scan on sessions).,
+    #   comment=Bounded time-window overlap reader (O27 #3, §3.14.6) executing a disjoint UNION ALL over the un-narrowed idx_sessions_open_started_at and idx_sessions_close_requested_at: deliberately every un-flag-closed row (active, idle- and everyday-parked) plus flag-closed rows, not either open predicate; optional engine/role/program filters, (started_at ASC, id ASC) ordering, limit<=500, composite keyset paging, zero table scan.,
     # ]
     @_query
     def sessions_overlapping(
@@ -6920,11 +7101,11 @@ class Room:
     #   id=engine-room@Room.open_counted,
     #   slice_labels=opc-room-api,opc-claude-seats,
     #   kind=ast,
-    #   comment=List open counted sessions for an engine (default claude) over core idx_sessions_open_engine_role using strictly config/seat_roles.toml concurrency_capped roles (matching fillers._counted_claude_roles).,
+    #   comment=List active counted sessions (held slots: unclosed and unparked) for an engine (default claude) over idx_sessions_open_engine_role using strictly config/seat_roles.toml concurrency_capped roles (matching fillers._counted_claude_roles).,
     # ]
     @_query
     def open_counted(self, engine: str = "claude", *, tx: Any = None) -> dict[str, Any]:
-        """Open sessions of counted roles (`config/seat_roles.toml` `concurrency_capped`)."""
+        """Active sessions of counted roles (`config/seat_roles.toml` `concurrency_capped`)."""
         import seat_roles
 
         if engine not in _ENGINES:
@@ -6934,7 +7115,7 @@ class Room:
             return self._answer(items=[])
         marks = ", ".join("?" for _ in counted)
         sql = (
-            f"SELECT * FROM sessions WHERE close_requested_at IS NULL "
+            f"SELECT * FROM sessions WHERE {LOGICAL_OPEN_PREDICATE} AND parked_reason IS NULL "
             f"AND engine = ? AND role IN ({marks})"
         )
 
@@ -6952,7 +7133,7 @@ class Room:
     #   id=engine-room@Room.open_forks_for_curation,
     #   slice_labels=opc-room-api,opc-claude-seats,
     #   kind=ast,
-    #   comment=List open manager_fork sessions across all engines whose parent is not primary_id (former primary or sub-session Manager forks) via idx_sessions_open_engine_role, joined with each parent's seat, holds_seat, and close_requested_at.,
+    #   comment=List logically open manager_fork sessions (idle forks stay curatable, everyday forks drop out) across all engines whose parent is not primary_id via idx_sessions_open_engine_role, joined with each parent's seat, holds_seat, and close_requested_at.,
     # ]
     @_query
     def open_forks_for_curation(self, primary_id: str, *, tx: Any = None) -> dict[str, Any]:
@@ -6963,7 +7144,7 @@ class Room:
             forks: list[dict[str, Any]] = []
             for eng in _ENGINES:
                 rows = self._sql_read(
-                    "SELECT * FROM sessions WHERE close_requested_at IS NULL "
+                    f"SELECT * FROM sessions WHERE {LOGICAL_OPEN_PREDICATE} "
                     "AND engine = ? AND role = 'manager_fork'",
                     (eng,),
                     tx=reader,

@@ -329,8 +329,10 @@ def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_stor
 
     dan_unattested = app(store=engine_store, access_verifier=verifier(), host=FakeHost())
     status, reply = dan_unattested.call("POST", "/api/session/close", {"targetRef": closed_sid}, headers=dan_door())
-    assert (status, reply["status"]) == (200, "already_closed")
-    assert reply["session"]["close_requested_at"] == 99.0, "a closed row answers with its recorded close"
+    # Close spec [ap:8A9S5O] rev 14 Defect 3: no early already_closed on a set flag; oc_seat.park_session decides
+    # after attestation (a flagged row is the close_session stop retry, a process not known is refused).
+    assert status == 403 and reply["status"] in ("not_attested", "act_not_listed")
+    assert stored_row(engine_store, closed_sid)["close_requested_at"] == 99.0, "a refused press wrote nothing"
 
     status, reply = dan_unattested.call("POST", "/api/session/close", {"targetRef": CLOSE_SID}, headers=dan_door())
     assert status == 403 and reply["status"] in ("not_attested", "act_not_listed")
@@ -347,10 +349,9 @@ def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_stor
     dan = app(store=engine_store, access_verifier=verifier(), host=FakeHost())
     status, reply = dan.call("POST", "/api/session/close", {"targetRef": CLOSE_SID}, headers=dan_door())
     assert (status, reply["status"]) == (200, "close_requested")
-    assert reply["session"] == CLOSE_SID and reply["changed"] is True
+    assert reply["session"] == CLOSE_SID and reply["changed"] is True and reply["route"] == "park"
     row = stored_row(engine_store, CLOSE_SID)
-    assert row["close_requested_at"] is not None
-    assert row["close_requested_by"] == "app:oc-manager-app"
+    assert (row["parked_reason"], row["close_requested_at"]) == ("everyday", None)  # everyday park; flag unset
     assert host_calls == [("close_session", {"session_id": CLOSE_SID, "generation": 2})]
 
 

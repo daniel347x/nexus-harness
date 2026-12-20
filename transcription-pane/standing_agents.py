@@ -114,6 +114,12 @@ def run_child(argv, cwd):
     return child.returncode, out, err
 
 
+# @beacon[
+#   id=opc-pane@_role_reading,
+#   slice_labels=opc-pane,opc-app-surface,opc-session-lifecycle,
+#   kind=ast,
+#   comment=One held role's seat and holder facts from Room: stopped/closing when Room.session_is_closed holds (the flag or an everyday park), parked when the holder is idle-parked (logically open; Mail wakes it through session recovery), stopped when its process is gone, unknown when not known, else covering.,
+# ]
 def _role_reading(room, name):
     """One held role's seat and holder facts; the status word states only what the core recorded."""
     answer = room.seat('role:' + name)
@@ -137,10 +143,11 @@ def _role_reading(room, name):
         message = (session_answer or {}).get('message') if isinstance(session_answer, dict) else None
         raise StandingError(503, 'unavailable', f'Room.session({holder}) answered: {message or "no reading"}')
     session = session_answer.get('data') or {}
-    closing = session.get('close_requested_at') is not None
     process = session.get('process')
-    if closing:
+    if Room.session_is_closed(session):  # the flag, or an everyday park: closed for routing
         status, reason = 'stopped', 'its holder is closing'
+    elif session['parked_reason'] == 'idle':  # logically open; Mail wakes it through session recovery
+        status, reason = 'parked', 'its holder is idle-parked; a message wakes it'
     elif process == 'gone':
         status, reason = 'stopped', 'its holder process is gone'
     elif process == 'not known':

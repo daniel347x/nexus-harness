@@ -471,7 +471,7 @@ def info(
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Enforce G7 on Room facts then send via real Mail with steering delivery by default and explicit queue preserved; a gone session resumes through oc_seat.resume_session(sid, expect_generation) with the same Store/Room/host/env before the follow-up.,
+#   comment=Enforce G7 on Room facts then send via real Mail with steering delivery by default and explicit queue preserved; a gone or parked session resumes through oc_seat.resume_session(sid, expect_generation) (parked: its stop guard, then next_generation unparks) with the same Store/Room/host/env before the follow-up.,
 # ]
 def follow_up(
     execution_id: str,
@@ -521,7 +521,9 @@ def follow_up(
         guard = enforce_context_guard(eid, row, force=force, profiles_path=profiles_path, out=out)
 
         resumed = False
-        if row.get("process") == "gone":
+        # A parked row (spec [ap:8A9S5O] rev 14) resumes through the same act: its parked stop guard, then the
+        # next_generation that unparks; a gone process resumes as before.
+        if row.get("process") == "gone" or row.get("parked_reason") is not None:
             resume_fn = resumer
             if resume_fn is None:
                 import oc_seat
@@ -630,7 +632,7 @@ def sessions_on_socket(socket: str, *, room: Any = None, store: Any = None) -> l
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Close a non-Manager Claude session under I-3 using composed X6 close modules, durable request_close, and the I-8 passing-message wait before host close_session receives the recorded integer generation and requires structured status already_absent or orphans_ended.,
+#   comment=Everyday-close door for one non-Manager Claude session (spec [ap:8A9S5O] rev 14): refuses role manager, then delegates to the one everyday-close module oc_seat.park_session under I-3 (park everyday committed first, wait_for_no_passing, the owed host stop validated as already_absent/orphans_ended; a flagged row is the Defect-3 close_session stop retry). Never calls request_close itself.,
 # ]
 def cancel(
     execution_id: str,
@@ -642,11 +644,10 @@ def cancel(
     env: Mapping[str, Any] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Compose I-8 close and X6, wait for passing messages, then stop the recorded generation and validate its structured close outcome; never close a Manager."""
-    from engine.state import close_write_modules
+    """Everyday-close one non-Manager Claude session through oc_seat.park_session; never close a Manager."""
     from engine.room import Room
-    from engine.state import sessions as state_sessions
     from engine.store import Store
+    import oc_seat
 
     eid = exact_id(execution_id)
     owned_store = Store.open() if store is None else None
@@ -660,40 +661,13 @@ def cancel(
         row = ans["data"]
         if str(row.get("role") or "").lower() == "manager":
             raise SeatError(f"{eid} is a Manager session; cancel refuses Manager close", EXIT_ERROR, code="manager_refused")
-        with active_store.write(close_write_modules()) as tx:
-            closed_row = state_sessions.request_close(tx, session=eid, by=by, env=env)
-        state_sessions.wait_for_no_passing(active_store, session=eid)
         conn = host if host is not None else connect(wait=True)
-        stop_res = conn.call("close_session", session_id=eid, generation=row["generation"], reason="close")
-        if not isinstance(stop_res, Mapping):
-            raise SeatError(
-                f"Claude host close_session failed for {eid}: "
-                f"status=None code='malformed_close_reply' pids=[] detail={stop_res!r}",
-                EXIT_ERROR,
-                code="malformed_close_reply",
-            )
-        stop_status = stop_res.get("status")
-        if stop_status not in ("already_absent", "orphans_ended"):
-            stop_code = stop_res.get("code")
-            stop_pids = stop_res.get("pids")
-            stop_detail = stop_res.get("detail")
-            err_code = (
-                stop_code.strip()
-                if isinstance(stop_code, str) and stop_code.strip()
-                else (
-                    stop_status
-                    if stop_status in ("not_known", "close_stuck")
-                    else "malformed_close_reply"
-                )
-            )
-            raise SeatError(
-                f"Claude host close_session did not stop {eid}: "
-                f"status={stop_status!r} code={stop_code!r} pids={stop_pids!r} detail={stop_detail!r}",
-                EXIT_ERROR,
-                code=err_code,
-            )
+        try:
+            res = oc_seat.park_session(eid, store=active_store, host=conn, env=env, by=by)
+        except oc_seat.EngineStopFailed as exc:
+            raise SeatError(f"Claude host close_session did not stop {eid}: {exc.code}: {exc}", EXIT_ERROR, code=exc.code) from None
         out(f"🛑 {eid} closed" + (f" ({note.strip()})" if note.strip() else ""))
-        return {"execution_id": eid, "close": closed_row, "stop": stop_res}
+        return {"execution_id": eid, **res}
     finally:
         if owned_store is not None:
             owned_store.close()

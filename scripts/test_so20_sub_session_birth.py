@@ -111,7 +111,7 @@ def _setup_env_and_ownership(
     if with_f5:
         blocks.append(
             '[[extension_fillers]]\npiece = "F5"\nfactory = "engine.supervision.hooks:build_f5_fillers"\n'
-            'interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]\nstore_modules = ["supervision"]\n'
+            'interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n'
         )
     if with_f1:
         blocks.append(

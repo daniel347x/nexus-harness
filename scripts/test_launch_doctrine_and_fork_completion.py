@@ -386,7 +386,12 @@ class TestPhaseB:
             def terminate(sid, generation):
                 data = Room.over(store).session(sid, live=False)["data"]
                 assert data["stop_note"] == note
-                assert data["covered_seq"] == 1 and data["close_requested_at"] is not None
+                # [ap:8A9S5O] rev 14, "Park and unpark": an unsealed closing stop parks before its actuator.
+                assert data["covered_seq"] == 1 and data["close_requested_at"] is None
+                assert data["parked_reason"] == "everyday"
+                assert data["engine"] == "opencode" and data["parked_generation"] is None
+                assert data["generation"] == generation
+                assert data["parked_at"] is not None
                 seen.append(sid)
                 raise RuntimeError("Simulated immediate self termination after commit")
 
@@ -725,15 +730,15 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preserve the completed additive Step 11 migration, app_act, nullable old rows and floors."""
+    """Preserve the completed additive Step 11 migration and app_act through Step 12 (floors 12, close spec [ap:8A9S5O])."""
     assert Path(state_schema.__file__).resolve().parents[2] == SCRIPTS_DIR
     assert Path(engine_store.__file__).resolve().parents[1] == SCRIPTS_DIR
 
     # Step 10 (app_act) stays verbatim at index 9; Step 11 appends stop_note TEXT.
-    assert len(state_schema.STATE_SCHEMA) == 11
+    assert len(state_schema.STATE_SCHEMA) == 12
     assert state_schema.STATE_SCHEMA[9] == ("ALTER TABLE sessions ADD COLUMN app_act TEXT",)
     assert state_schema.STATE_SCHEMA[10] == ("ALTER TABLE sessions ADD COLUMN stop_note TEXT",)
-    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (11, "kept")
+    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (12, "kept")
 
     db_path = tmp_path / "phase_a_upgrade.sqlite3"
     with Store.open(db_path, create=True) as store:
@@ -747,17 +752,17 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
         assert "app_act" in pre_cols
         assert "stop_note" not in pre_cols
 
-        # 2. Manager Act 1 runs state.schema.ensure(store) -> upgrades cleanly to Step 11, floors 9/9.
-        assert state_schema.ensure(store) == 11
-        assert state_schema.ensure(store) == 11  # idempotent
+        # 2. state.schema.ensure(store) upgrades through Step 11 and Step 12 in one transaction, floors 12/12.
+        assert state_schema.ensure(store) == 12
+        assert state_schema.ensure(store) == 12  # idempotent
         row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (11, 9, 9)
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (12, 12, 12)
 
         # Verify stop_note column metadata (nullable TEXT, zero SQL default, zero new index).
         info = {r["name"]: r for r in store.read("PRAGMA table_info(sessions)")}
-        assert len(info) == 52
+        assert len(info) == 56
         sn = info["stop_note"]
         assert sn["type"] == "TEXT" and sn["notnull"] == 0 and sn["dflt_value"] is None and sn["pk"] == 0
         sess_indexes = {r["name"] for r in store.read("PRAGMA index_list(sessions)") if r["origin"] == "c"}
@@ -775,19 +780,20 @@ def test_state_next_step_stop_note_additive_floors_keep_prior_readers_compatible
             _insert_minimal_session(tx, "post-phase-a")
         assert store.read("SELECT stop_note FROM sessions WHERE id = 'post-phase-a'")[0]["stop_note"] is None
 
-    # 3. Prior v10 and v9 residents pass Store.reader floor checks with zero StaleBuildError.
-    for prior_ver in (10, 9):
+    # 3. Step 12 narrows partial indexes, so prior v11, v10 and v9 residents stop at the reader floor check.
+    for prior_ver in (11, 10, 9):
         monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (prior_ver, "kept"))
-        with Store.reader(db_path, raise_on_stale=True) as reader:
-            reader.check_reader_floors()
-            got = reader.read("SELECT id, app_act FROM sessions WHERE id = 'pre-note-writer'")[0]
-            assert (got["id"], got["app_act"]) == ("pre-note-writer", "note_writer")
+        with pytest.raises(engine_store.StaleBuildError):
+            with Store.reader(db_path, raise_on_stale=True) as reader:
+                reader.check_reader_floors()
 
     # 4. Monotonic floor preservation: ensure() never lowers recorded floors.
+    # [ap:8A9S5O] rev 14, "State v12": only the current writer performs the supported migration.
+    monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (12, "kept"))
     with Store.memory() as mem:
-        mem.schema("state", state_schema.STATE_SCHEMA, min_writer_version=11, min_reader_version=11)
-        assert state_schema.ensure(mem) == 11
+        mem.schema("state", state_schema.STATE_SCHEMA[:11], min_writer_version=11, min_reader_version=11)
+        assert state_schema.ensure(mem) == 12
         floor_row = mem.read(
             "SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'"
         )[0]
-        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (11, 11)
+        assert (floor_row["min_writer_version"], floor_row["min_reader_version"]) == (12, 12)

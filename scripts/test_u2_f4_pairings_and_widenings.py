@@ -199,7 +199,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
     """C1/C2 DDL, single-module 'app' prefix ownership, zero new ALLOWED_MODULE_PAIRS, cutover, and TOML rows."""
     assert "app" in MODULES
     assert SCHEMA_CODE_VERSIONS["app"] == (1, "kept")
-    assert SCHEMA_CODE_VERSIONS["state"] == (11, "kept")
+    assert SCHEMA_CODE_VERSIONS["state"] == (12, "kept")
     assert len(ALLOWED_MODULE_PAIRS) == 5
     assert len(ALLOWED_MODULE_COMPOSITIONS) == 17
     assert any(name == "app" for name, _fn in cutover.KEPT_SCHEMA_ENSURERS)
@@ -910,7 +910,9 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Production TOML memory-job attestation + oc_seat.cmd_close/close_session across all 3 engines."""
+    """Production TOML memory-job attestation + the real claims terminal close across all 3 engines."""
+    from memory import claims
+
     store = _open_full_store()
     room = Room.over(store)
     try:
@@ -931,7 +933,8 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
         msg_app, _ = mail.send(kind="notice", body="app notice", key="prod-app-n1", to="role:primary", door="cloudflare_access:dan@example.com", act="mail", env={}, attested_actor=True)
         assert msg_app["sender"] == "app:oc-manager-app" and msg_app["author_kind"] == "app_notice" and msg_app["door"] == "cloudflare_access:dan@example.com"
 
-        # 2. job:oc-mem-claims closes its own started_by_job sessions across Claude, Antigravity, OpenCode via 9e's exact cmd_close call.
+        # 2. [ap:8A9S5O] rev 14, "Claims and terminal cutoffs": the actual claims timeout calls
+        # close_session directly, never cmd_close (the everyday park door), and keeps its job authority.
         _setup_cgroup(tmp_path, monkeypatch, "oc-mem-claims")
         _seed_session(store, "cc-claims-1", engine="claude", generation=2, started_by_job="job:oc-mem-claims")
         _seed_session(store, "agy-claims-1", engine="antigravity", generation=3, started_by_job="job:oc-mem-claims")
@@ -957,18 +960,26 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
         monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (oc_interrupts.append(sid), (200, {"ok": True}))[1])
         host = _Host()
 
-        assert oc_seat.cmd_close(argparse.Namespace(sid="cc-claims-1"), store=store, room=room, host=host, env={}, attested_actor=True) == 0
-        assert oc_seat.cmd_close(argparse.Namespace(sid="agy-claims-1"), store=store, room=room, host=host, env={}, attested_actor=True) == 0
-        assert oc_seat.cmd_close(argparse.Namespace(sid="oc-claims-1"), store=store, room=room, host=host, env={}, attested_actor=True) == 0
+        for sid in ("cc-claims-1", "agy-claims-1", "oc-claims-1"):
+            closed = claims._close_claims_session(sid, store_handle=store, room=room, host=host, env={})
+            assert closed == {
+                "ok": True, "session": sid, "changed": True,
+                "close_requested_at": room.session(sid, live=False)["data"]["close_requested_at"],
+            }
+            row = room.session(sid, live=False)["data"]
+            assert row["close_requested_at"] is not None
+            assert row["close_requested_by"] == "job:oc-mem-claims"
+            assert row["parked_reason"] is None
         assert ("close_session", {"session_id": "cc-claims-1", "generation": 2}) in host_calls
         assert ("antigravity", {"operation": "close", "session_id": "agy-claims-1", "generation": 3}) in host_calls
         assert oc_interrupts == ["oc-claims-1"]
         assert room.session("cc-claims-1", live=False)["data"]["close_requested_by"] == "job:oc-mem-claims"
 
         # Closing another job's session refuses no_authority.
-        with pytest.raises(oc_backend.SeatError) as exc_other:
-            oc_seat.cmd_close(argparse.Namespace(sid="cc-other-1"), store=store, room=room, host=host, env={}, attested_actor=True)
-        assert exc_other.value.code == "no_authority"
+        refused = claims._close_claims_session("cc-other-1", store_handle=store, room=room, host=host, env={})
+        assert refused["ok"] is False and refused["code"] == "no_authority"
+        other = room.session("cc-other-1", live=False)["data"]
+        assert other["close_requested_at"] is None and other["parked_reason"] is None
 
         # 3. app:oc-manager-app close requires Dan door 1 or 2 (refuses loopback and None).
         cfg = _write_test_ownership(tmp_path)

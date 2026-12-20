@@ -66,7 +66,7 @@ def test_app_act_migration_keeps_old_rows_null():
         store.schema("state", STATE_SCHEMA[:9], min_writer_version=9, min_reader_version=9)
         with store.write("state") as tx:
             _insert_session(tx, "old-writer", role="worker")
-        assert ensure(store) == 11
+        assert ensure(store) == 12
         row = store.read("SELECT app_act, stop_note FROM sessions WHERE id = 'old-writer'")[0]
         assert row["app_act"] is None
         assert row["stop_note"] is None
@@ -79,7 +79,7 @@ def test_stop_note_migration_from_step_10_preserves_app_act_and_keeps_old_rows_n
         with store.write("state") as tx:
             _insert_session(tx, "prior-act", role="worker", app_act="note_writer")
             _insert_session(tx, "prior-plain", role="worker")
-        assert ensure(store) == 11
+        assert ensure(store) == 12
         rows = store.read("SELECT id, app_act, stop_note FROM sessions ORDER BY id")
         assert [(r["id"], r["app_act"], r["stop_note"]) for r in rows] == [
             ("prior-act", "note_writer", None),
@@ -87,46 +87,39 @@ def test_stop_note_migration_from_step_10_preserves_app_act_and_keeps_old_rows_n
         ]
 
 
-def test_additive_app_act_keeps_compatible_state_9_readers_and_writers(tmp_path, monkeypatch):
-    path = tmp_path / "compatible.sqlite3"
+def test_state_12_floors_refuse_every_floor_9_to_11_reader_and_writer_before_any_query(tmp_path, monkeypatch):
+    """Step 12 narrows partial indexes, so floors 12/12 stop v9-v11 code at the compatibility check (spec [ap:8A9S5O])."""
+    path = tmp_path / "floors.sqlite3"
     with Store.open(path, create=True) as store:
         ensure(store)
         with store.write("state") as tx:
-            _insert_session(tx, "explicit-writer", app_act="note_writer")
             _insert_session(tx, "ordinary")
-    # The Store API and old columns are unchanged; use the actual old code-version declarations.
-    for prior_version in (9, 10):
+    for prior_version in (9, 10, 11):
         monkeypatch.setitem(engine_store.SCHEMA_CODE_VERSIONS, "state", (prior_version, "kept"))
-        with Store.reader(path, raise_on_stale=True) as reader:
-            reader.check_reader_floors()
-            assert reader.read("SELECT role FROM sessions WHERE id = 'explicit-writer'")[0]["role"] == "worker"
-        with Store.open(path) as old_writer:
-            assert old_writer.schema(
-                "state", STATE_SCHEMA[:prior_version], min_writer_version=9, min_reader_version=9
-            ) == 11
-            with old_writer.write("state") as tx:
-                tx.execute("UPDATE sessions SET label = ? WHERE id = 'explicit-writer'", (f"v{prior_version}",))
-            rows = old_writer.read("SELECT id, app_act, stop_note FROM sessions ORDER BY id")
-            assert [(row["id"], row["app_act"], row["stop_note"]) for row in rows] == [
-                ("explicit-writer", "note_writer", None), ("ordinary", None, None),
-            ]
+        with pytest.raises(StaleBuildError) as reader_exc:
+            with Store.reader(path, raise_on_stale=True) as reader:
+                reader.check_reader_floors()
+        assert reader_exc.value.floor_kind == "reader"
+        with pytest.raises(StaleBuildError):
+            with Store.open(path) as old_writer:
+                old_writer.schema("state", STATE_SCHEMA[:prior_version], min_writer_version=9, min_reader_version=9)
 
 
-def test_additive_ensure_never_lowers_a_recorded_compatibility_floor():
+def test_ensure_raises_both_floors_to_12_in_the_step_12_transaction():
     with Store.memory() as store:
-        store.schema("state", STATE_SCHEMA, min_writer_version=11, min_reader_version=11)
-        assert ensure(store) == 11
-        row = store.read("SELECT min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'")[0]
-        assert (row["min_writer_version"], row["min_reader_version"]) == (11, 11)
+        store.schema("state", STATE_SCHEMA[:11], min_writer_version=9, min_reader_version=9)
+        assert ensure(store) == 12
+        row = store.read("SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name = 'state'")[0]
+        assert (row["version"], row["min_writer_version"], row["min_reader_version"]) == (12, 12, 12)
 
 
 def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 11
-        assert ensure(store) == 11
-        assert ensure(store) == 11  # idempotent
+        assert len(STATE_SCHEMA) == 12
+        assert ensure(store) == 12
+        assert ensure(store) == 12  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -138,7 +131,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 11, 9, 9)
+        ) == ("state", 12, 12, 12)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -168,6 +161,7 @@ def test_three_tables_and_their_indexes():
                 "close_on_done", "label", "excluded_families", "prompt_source",
                 "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
                 "cwd", "effort", "app_act", "stop_note",
+                "parked_reason", "parked_generation", "parked_at", "idle_at",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -182,7 +176,7 @@ def test_three_tables_and_their_indexes():
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 52, 36, 3)
+                 len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 56, 36, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -538,7 +532,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=12, min_writer_version=12, min_reader_version=12 WHERE name='state'"
+            "UPDATE engine_schema SET version=13, min_writer_version=13, min_reader_version=13 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -546,7 +540,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 12 and open_exc.value.code_version == 11
+        assert open_exc.value.disk_floor == 13 and open_exc.value.code_version == 12
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -665,7 +659,7 @@ def test_partial_indexes_on_open_rows():
             r["detail"]
             for r in store.read(
                 "EXPLAIN QUERY PLAN SELECT id FROM sessions "
-                "WHERE engine = 'claude' AND role = 'worker' AND close_requested_at IS NULL"
+                "WHERE engine = 'claude' AND role = 'worker' AND close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle')"
             )
         )
         assert "idx_sessions_open_engine_role" in eqp_engine_role
@@ -674,7 +668,7 @@ def test_partial_indexes_on_open_rows():
             r["detail"]
             for r in store.read(
                 "EXPLAIN QUERY PLAN SELECT id FROM sessions "
-                "WHERE parent = 'cc-1' AND role = 'helper' AND close_requested_at IS NULL"
+                "WHERE parent = 'cc-1' AND role = 'helper' AND close_requested_at IS NULL AND (parked_reason IS NULL OR parked_reason = 'idle')"
             )
         )
         assert "idx_sessions_open_parent_role" in eqp_parent_role
@@ -868,11 +862,12 @@ def test_field_rows_name_each_column_once():
         "oc-export.service": ("job:oc-export", ["own_failure", "notice"]),
         "oc-vitals.service": ("job:oc-vitals", ["own_failure"]),
         "oc-wfsize.service": ("job:oc-wfsize", ["own_failure", "notice"]),
+        "oc-park.service": ("job:oc-park", ["own_failure", "idle_park"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 42
+    assert isinstance(raw_actors, list) and len(raw_actors) == 43
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 42
+    assert len(loaded_actors) == 43
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
@@ -882,7 +877,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 112
+    assert len(fields) == 116
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -901,7 +896,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 22, "sessions": 52, "messages": 36, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 56, "messages": 36, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set

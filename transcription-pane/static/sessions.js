@@ -252,6 +252,13 @@
     function openCodeManagerClaim(row) {
       return !!row && !archived(row) && (row.manager === true || row.is_manager === true || String(row.role || '').toLowerCase() === 'manager' || String(row.role || '').toLowerCase() === 'manager_sub' || String(row.kind || '').toLowerCase() === 'manager');
     }
+    // The stored park reason as a badge (spec [ap:8A9S5O] rev 14): idle is still open (sleeping, its process freed);
+    // everyday is closed for routing yet resumable while its terminal close flag is unset. Never inferred.
+    function parkBadge(reason, closeRequestedAt) {
+      if (reason === 'idle') return 'idle · parked';
+      if (reason === 'everyday') return closeRequestedAt == null ? 'closed · parked, resumable' : 'closed';
+      return null;
+    }
     function openCodeManagerTarget(row) {
       return isOpenCode(row) && !row.managerIdentityChanged && row.target?.backend === 'opencode' &&
         row.target.sessionId === row.id && row.capabilities?.send === true ? row.target : null;
@@ -331,6 +338,7 @@
           title: meta.display_name || meta.title || meta.label || sid,
           sessionLabel: typeof meta.title === 'string' ? meta.title : (typeof meta.label === 'string' ? meta.label : null),
           lifecycle,
+          park: parkBadge(meta.parked_reason, meta.close_requested_at),
           state: typeof meta.state === 'string' ? meta.state : null,
           generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
           process: meta.process ?? null, shows: meta.shows ?? null, turn: meta.turn ?? null, turn_live: meta.turn_live === true,
@@ -339,7 +347,7 @@
           capabilities: {
             nativeInput: canTarget && !closed && !processGone,
             controls: canTarget && eng === 'claude' && !closed,
-            reconnect: canTarget && !closed && processGone,
+            reconnect: canTarget && meta.close_requested_at == null && processGone,
           },
           scopes: [{ label: 'main', scopeRef: 'main' }],
           targetRef: canTarget ? sid : null,
@@ -695,12 +703,16 @@
     }
     function applyOpenCodeManager(session, meta, { autoTarget = false } = {}) {
       const managerRow = isManagerMeta(meta);
-      const open = managerRow && meta.state !== 'closed' && meta.close_requested_at == null;
+      // Send to an everyday-parked OpenCode Manager resumes it through the App's Dan door (stream 2's /api/send),
+      // so Send follows the terminal flag alone; controls need a row that is not closed (Room close semantics).
+      const resumable = managerRow && meta.close_requested_at == null;
+      const open = resumable && meta.state !== 'closed';
       session.manager = { ...meta };
-      session.target = open ? { backend: 'opencode', sessionId: session.id } : null;
+      session.park = parkBadge(meta.parked_reason, meta.close_requested_at);
+      session.target = resumable ? { backend: 'opencode', sessionId: session.id } : null;
       session.capabilities = {
         ...session.capabilities,
-        send: open,
+        send: resumable,
         control: open,
         context: false,
       };
@@ -862,6 +874,7 @@
         role: typeof meta.role === 'string' ? meta.role : null,
         gone: false,
         lifecycle,
+        park: parkBadge(meta.parked_reason, meta.close_requested_at),
         state: typeof meta.shows === 'string' ? meta.shows : null,
         liveState: { process: meta.process ?? null, turn: meta.turn ?? null, shows: meta.shows ?? null, context_tokens: meta.context?.occupancy_tokens ?? null, context_window: meta.context?.window_tokens ?? null, context_at: meta.context?.measured_at ?? null },
       };

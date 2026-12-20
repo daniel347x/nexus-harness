@@ -13,6 +13,9 @@ class EmptyRoom:
     def open_sessions(self, **kwargs):
         return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
 
+    def parked_sessions(self, **kwargs):
+        return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
+
     def purges_active(self, **kwargs):
         return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
 

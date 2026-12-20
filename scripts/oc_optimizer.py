@@ -1578,8 +1578,11 @@ def cmd_resume(
         if sess.get("row") != expected_row:
             print(f"❌ wrong_row: session {session} has row {sess.get('row')!r}, expected {expected_row}")
             return 2
-        if sess.get("close_requested_at") is not None:
-            print(f"❌ close_requested: session {session} already has close requested; start a fresh seat")
+        from engine.room import Room
+
+        if Room.session_is_closed(sess):
+            # An everyday park is a close like the flag; an idle park is not closed and stays warm-resumable.
+            print(f"❌ close_requested: session {session} is closed (close requested or everyday-parked); start a fresh seat")
             return 2
 
         try:
@@ -2235,7 +2238,7 @@ def _default_send_notice(
 #   id=oc-optimizer@cmd_once_over,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.open_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if open < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=seat.get('ladder') or LADDER (exact resolved qualified SeatChoice.ladder).,
+#   comment=oc.sh optimizer once-over [--dry-run] (ExecStart of oc-optimizer.service, attested job:oc-optimizer): reads Room.active_sessions() for started_by_job=='job:oc-optimizer' — exits 0 if active < 1h; if >= 1h (Dan [ap:MGS0KW]), executes listed-job sessions.request_close(..., attested_actor=True) inside active_store.write(close_write_modules()), reads exact closed generation from Room.session(sid, tx=tx, live=False) inside that transaction, stops the engine via oc_interrupt / close_session / antigravity(operation='close') with that generation, and sends one act-2 Mail.send notice keyed optimizer-timed-out:<sid> to role:primary; else requires >= 2 open Room.programs(), resolves role:primary's recorded socket, reads Neon background admission solely through background_seat_policy.neon_allowed, conditionally checks engine.neon_gate.require_open before capture, chooses seat through oc_seat_posture.choose_seat(..., prefer_quick=True), and launches in-process via attested oc_seat.cmd_quick with agent=None and ladder=seat.get('ladder') or LADDER (exact resolved qualified SeatChoice.ladder).,
 # ]
 def cmd_once_over(
     *,
@@ -2251,15 +2254,17 @@ def cmd_once_over(
     host: Any = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> int:
+    """Run the once-over pass, using Room.active_sessions for the existing job and its one-hour cutoff."""
     from engine.msg.vocab import MailError
     from engine.state import StateRefused, close_write_modules, sessions as state_sessions
 
     ts = _now() if now is None else float(now)
     active_store, active_room, owned = _open_store_and_room(store=store, room=room)
     try:
-        open_ans = active_room.open_sessions(live=False)
+        # The one-hour cutoff counts active rows (slot holders); parked rows hold no process (spec [ap:8A9S5O] rev 14).
+        open_ans = active_room.active_sessions(live=False)
         if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
-            print(f"❌ open_sessions unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'open_sessions failed')}")
+            print(f"❌ active_sessions unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'active_sessions failed')}")
             return 1
         once_overs = [s for s in open_ans.get("items") or () if s.get("started_by_job") == ONCE_OVER_JOB]
         if once_overs:

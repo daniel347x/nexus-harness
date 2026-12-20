@@ -485,9 +485,9 @@ def test_wo4_room_close_runs_full_i8_wait_for_no_passing_and_engine_stop(
 
     def _observed_wait(store_arg: Store, *, session: str, **kw: Any) -> None:
         order.append("wait_start")
-        # close_requested_at AND X6 purges row must already be durably committed before wait_for_no_passing.
-        assert Room.over(store_arg).session(session, live=False)["data"]["close_requested_at"] is not None
-        assert store_arg.read("SELECT target, state FROM purges WHERE target = ?", (session,))
+        # The everyday park must already be durably committed before wait_for_no_passing (no purge-pending row).
+        assert Room.over(store_arg).session(session, live=False)["data"]["parked_reason"] == "everyday"
+        assert not store_arg.read("SELECT target, state FROM purges WHERE target = ?", (session,))
 
         def _settle() -> None:
             with Store.open(db_path, create=False) as s2:
@@ -562,7 +562,7 @@ def test_wo4_room_close_surfaces_close_stuck_and_not_known_loudly(
     for token in expected_tokens:
         assert token in out["error"]["message"]
     with Store.open(db_path, create=False) as store:
-        assert Room.over(store).session(sid, live=False)["data"]["close_requested_at"] is not None
+        assert Room.over(store).session(sid, live=False)["data"]["parked_reason"] == "everyday"
 
 
 def test_wo4_room_pause_and_unpause_delegate_through_oc_pause(

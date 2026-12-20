@@ -130,7 +130,7 @@ def _setup_attested_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         '[[message_key_families]]\npiece = "F1"\nprefixes = ["login-expiring:", "signin-age:", "login-config-missing:", "login-recover:", "claude-refusal:"]\n\n'
         '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n\n'
         '[[extension_fillers]]\npiece = "F5"\nfactory = "engine.supervision.hooks:build_f5_fillers"\n'
-        'interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]\nstore_modules = ["supervision"]\n\n'
+        'interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20", "X22"]\nstore_modules = ["supervision"]\n\n'
         '[[extension_fillers]]\npiece = "F1"\nfactory = "engine.login.fillers:build_fillers"\n'
         'interfaces = ["X1", "X3", "X4", "X13", "X15"]\nstore_modules = []\n\n'
         '[[extension_fillers]]\npiece = "F3"\nfactory = "engine.alloc.fillers:build_f3_fillers"\n'

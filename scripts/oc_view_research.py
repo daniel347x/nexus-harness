@@ -1534,7 +1534,7 @@ def seat_process_state(session_row: dict[str, Any]) -> str:
 
 
 def can_retry_seat(session_row: dict[str, Any] | None) -> tuple[bool, str]:
-    """Retry gate: Claude/Neon require I-9 process == 'gone'; OpenCode requires close_requested_at IS NOT NULL."""
+    """Retry gate: Claude/Neon require I-9 process == 'gone'; OpenCode requires a closed row (flag or everyday park)."""
     if session_row is None:
         return True, "no recorded session"
     engine = str(session_row.get("engine") or "").strip().lower()
@@ -1544,9 +1544,11 @@ def can_retry_seat(session_row: dict[str, Any] | None) -> tuple[bool, str]:
             return True, "process gone"
         return False, f"seat_still_active_before_retry: {engine} process is {proc}"
     if engine == "opencode":
-        if session_row.get("close_requested_at") is not None:
-            return True, "close requested"
-        return False, "seat_still_active_before_retry: opencode close_requested_at is null"
+        from engine.room import Room
+
+        if Room.session_is_closed(session_row):
+            return True, "close requested" if session_row.get("close_requested_at") is not None else "everyday-parked"
+        return False, "seat_still_active_before_retry: opencode row is not closed"
     return False, f"seat_still_active_before_retry: unsupported engine {engine!r}"
 
 
@@ -1559,8 +1561,12 @@ def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
     engine = str(session_row.get("engine") or "").strip().lower()
     if engine in ("claude", "antigravity") and seat_process_state(session_row) == "gone":
         return {"phase": "gone", "category": "process_gone"}
-    if engine == "opencode" and session_row.get("close_requested_at") is not None:
-        return {"phase": "gone", "category": "close_requested"}
+    if engine == "opencode":
+        from engine.room import Room
+
+        if Room.session_is_closed(session_row):
+            closed_by = "close_requested" if session_row.get("close_requested_at") is not None else "parked_everyday"
+            return {"phase": "gone", "category": closed_by}
     return None
 
 

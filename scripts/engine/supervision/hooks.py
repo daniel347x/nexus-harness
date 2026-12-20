@@ -2,7 +2,7 @@
 
 Registered in `config/field_ownership.toml` under `piece = "F5"`,
 `factory = "engine.supervision.hooks:build_f5_fillers"`,
-`interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]`,
+`interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20", "X22"]`,
 `store_modules = ["supervision"]`, and `message_key_families` `["deadline:", "base-gone:"]`.
 """
 from __future__ import annotations
@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,opc-session-lifecycle,
 #   kind=ast,
-#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): delegates ordinary deadline destination to Deadlines.issue and seat-aware check_in_seconds (exempting role=base and seat=role:primary from automatic deadlines), retires any previous holder's waiting deadline and any role:primary birth deadline in X2 with returned_why='retired', handles incoming current deadline reports in X5's previous_covered_seq interval before own close/primary exemptions, arms/preserves a deadline in X5 only while owes_work is true and cancels idle stops with returned_why='covered', preserves current reports stranded by recipient close in X6 before own-head retirement, writes Desk D-711/M-208 auto_resume_on_mail birth intent and X1(phase='record') recovered_generations, and keeps Room-backed X20 recovery gate (CQ-K4), X19 seat-cutoff gate (SW-1), and explicit no-op X13.,
+#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): delegates ordinary deadline destination to Deadlines.issue and seat-aware check_in_seconds (exempting role=base and seat=role:primary from automatic deadlines), retires any previous holder's waiting deadline and any role:primary birth deadline in X2 with returned_why='retired', handles incoming current deadline reports in X5's previous_covered_seq interval before own close/primary exemptions, arms/preserves a deadline in X5 only while owes_work is true and cancels idle stops with returned_why='covered', preserves current reports stranded by recipient close in X6 before own-head retirement, writes Desk D-711/M-208 auto_resume_on_mail birth intent and X1(phase='record') recovered_generations, and keeps Room-backed X20 recovery gate (CQ-K4), X19 seat-cutoff gate (SW-1), and explicit no-op X13. Also binds X22 (everyday park): the same routing-close body as X6, without F2's History purge-pending.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
@@ -402,10 +402,10 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         if close:
             return None
         srow = tx.execute(
-            "SELECT role, seat, started_by_job, close_requested_at FROM sessions WHERE id = ?",
+            "SELECT role, seat, started_by_job, close_requested_at, parked_reason FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
-        if srow is None or srow["close_requested_at"] is not None:
+        if srow is None or state_sessions.row_is_closed(srow):
             return None
 
         if owes_work:
@@ -439,14 +439,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 ctx.return_waiting(tx, key=msg["key"], why="covered")
         return None
 
-    def x6_close(
-        tx: Any,
-        *,
-        session: str,
-        closer: str | None,
-        door: str | None,
-        now: float,
-    ) -> None:
+    def _routing_close(tx: Any, session: str, now: float) -> None:
+        """The one F5 routing-close body: re-issue reports stranded at `session`, retire its deadline/base-gone rings."""
         Deadlines.after_recipient_close(
             tx,
             recipient=session,
@@ -465,6 +459,32 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                 if msg is not None:
                     ctx.return_waiting(tx, key=msg["key"], why="session_closed")
         return None
+
+    def x6_close(
+        tx: Any,
+        *,
+        session: str,
+        closer: str | None,
+        door: str | None,
+        now: float,
+    ) -> None:
+        return _routing_close(tx, session, now)
+
+    # @beacon[
+    #   id=engine.supervision.hooks@x22_everyday_park,
+    #   slice_labels=opc-session-lifecycle,opc-mail,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=X22, filled only by F5: the routing-close body X6 already runs (Deadlines.after_recipient_close plus deadline_id/base_gone_id retirement as session_closed), called by sessions.park after an everyday park commits its columns; no History purge-pending, no other side effect, and a repeat finds nothing left to retire.,
+    # ]
+    def x22_everyday_park(
+        tx: Any,
+        *,
+        session: str,
+        parker: str,
+        now: float,
+    ) -> None:
+        _ = parker
+        return _routing_close(tx, session, now)
 
     def x13_host_read(
         tx: Any,
@@ -553,4 +573,5 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         "X13": x13_host_read,
         "X19": x19_seat_cutoff_gate,
         "X20": x20_recovery_gate,
+        "X22": x22_everyday_park,
     }

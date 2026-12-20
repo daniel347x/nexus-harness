@@ -34,6 +34,7 @@ SESSIONS_47 = frozenset({
     "engine_session_id", "program_kind", "transcript_path", "run_dir", "cwd", "effort", "run_scope",
     "drained_generation", "close_on_done", "label", "excluded_families", "prompt_source",
     "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read", "app_act",
+    "parked_reason", "parked_generation", "parked_at", "idle_at",
 })
 
 MESSAGES_36 = frozenset({
@@ -947,6 +948,7 @@ def test_seat_and_seat_holders():
             "engine": "claude",
             "program": None,
             "close_requested_at": None,
+            "parked_reason": None,
             "seat_input": 55,
         }
 

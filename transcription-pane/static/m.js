@@ -150,11 +150,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return data;
   }
 
+  // The stored park reason as a badge (spec [ap:8A9S5O] rev 14): idle is still open (sleeping, its process freed);
+  // everyday is closed for routing yet resumable while its terminal close flag is unset. Never inferred.
+  function parkBadge(reason, closeRequestedAt) {
+    if (reason === 'idle') return 'idle · parked';
+    if (reason === 'everyday') return closeRequestedAt == null ? 'closed · parked, resumable' : 'closed';
+    return null;
+  }
   function selectedSendableManager() {
     const t=state.target;
     if (!t || typeof t !== 'object') return null;
     const id=(typeof t.id === 'string' && t.id) || (typeof t.sessionId === 'string' && t.sessionId) || state.selected || mid(t);
-    if (!id || t.closeRequestedAt != null || t.state === 'closed' || t.archived === true) return null;
+    // The terminal flag alone ends Send: an everyday-parked Manager is closed for routing yet resumable by Send.
+    if (!id || t.closeRequestedAt != null || t.archived === true) return null;
     return {id, title:t.title || id, isPrimary:t.isPrimary === true};
   }
   function shortSessionId(id) {
@@ -819,6 +827,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       t.state === 'open' ? (working === true ? 'Working' : working === false ? 'idle' : 'activity unknown') :
         t.state === 'closed' ? 'closed' : (t.state || 'state not recorded'),
       t.process ? 'process '+t.process : null,
+      parkBadge(t.parkedReason, t.closeRequestedAt),
       Number.isSafeInteger(t.generation) ? 'generation '+t.generation : null,
       t.closeRequestedAt != null ? 'close requested' : null,
       t.model ? formatModelLabel(t.model,engine) : null,
@@ -900,6 +909,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       turnLive:typeof meta.turn_live === 'boolean' ? meta.turn_live : null,
       turn:meta.turn ?? null, process:meta.process ?? null, shows:meta.shows ?? null,
       closeRequestedAt:meta.close_requested_at ?? null,
+      parkedReason:meta.parked_reason ?? null,
       context, model:meta.model || context?.model || null, requestedModel:meta.requested_model || null,
       isManager:meta.is_manager === true || meta.role === 'manager' || meta.role === 'manager_sub',
       account:null, display:null,
@@ -1095,7 +1105,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const fresh=sessionTarget(data.session); if (!fresh) throw new Error('session reply named no session id');
       if (!state.viewing || v2CanonicalId(state.viewing) !== sid) return;
       Object.assign(state.viewing,{title:fresh.title || state.viewing.title,label:state.viewing.label || 'Session',engine:fresh.engine,model:fresh.model,
-        turnLive:fresh.turnLive,state:fresh.state,generation:fresh.generation,closeRequestedAt:fresh.closeRequestedAt,process:fresh.process});
+        turnLive:fresh.turnLive,state:fresh.state,generation:fresh.generation,closeRequestedAt:fresh.closeRequestedAt,parkedReason:fresh.parkedReason,process:fresh.process});
       renderList(); renderState();
     } catch (e) {
       if (!state.viewing || v2CanonicalId(state.viewing) !== sid) return;
