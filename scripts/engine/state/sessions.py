@@ -1467,7 +1467,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 6 authority cases in tx (case 2 on program:P uses unified caller_can_seat_program_case2 admitting role:primary, role:desk Option 3A, attested open non-legacy desk-run via active_desk_run, or role:allocator on gone/closing holder while standing role:* seats stay unchanged; case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6 (admitting attested active desk-run and role:desk on program:* only); and bound X2 receiving caller=caller_actor. The new_row guard refuses a closed row through sessions.row_is_closed (flag or everyday); _holder_cannot_act treats everyday as closed and never treats an idle-parked holder as gone.,
+#   comment=Core seating CAS: checks all 6 authority cases in tx (case 2 on program:P uses unified caller_can_seat_program_case2 admitting role:primary, role:desk Option 3A, attested open non-legacy desk-run via active_desk_run, or role:allocator on gone/closing holder while standing role:* seats stay unchanged; case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6 (admitting attested active desk-run and role:desk on program:* only); and bound X2 receiving caller=caller_actor. The Claude/Neon program-seat ring it emits (key gone:<seat>:<session>, wake gone:<session>, to role:inbox) is returned by programs._seal_attested, not by everyday park. The new_row guard refuses a closed row through sessions.row_is_closed (flag or everyday); _holder_cannot_act treats everyday as closed and never treats an idle-parked holder as gone.,
 # ]
 def seat(
     tx: Any,
@@ -1816,7 +1816,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks (X5 carrying pre-CAS previous_covered_seq). A closing stop (--close, or --done with close_on_done=1) is an everyday park through the sole park writer (X22, flag unset), skipped when the quick-lead seal already sealed; closes lists the caller only when that park changed.,
+#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks (X5 carrying pre-CAS previous_covered_seq). A held lead's kind=done writes programs.stance=done and inserts stop-done to role:inbox; F6 X14 paces that notice to the next role:inbox tick because it is not a ring. A closing stop (--close, or --done with close_on_done=1) is an everyday park through the sole park writer (X22, flag unset), skipped when the quick-lead seal already sealed; closes lists the caller only when that park changed. After park and before X5, a closing kind=done held lead that did not seal returns its waiting program-seat gone ring as session_closed in this same transaction; X22 does not return that ring, and quick seal keeps programs._seal_attested's sealed return.,
 # ]
 def stop(
     store: Any,
@@ -1832,7 +1832,10 @@ def stop(
     now: float | None = None,
     poll_interval: float = 0.02,
 ) -> dict[str, Any]:
-    """Record coverage, outcome and the current last-stop note atomically; retries are total no-ops."""
+    """Record coverage and outcome atomically, discharging a closing lead's done ring after park.
+
+    Preserve the current last-stop note, quick seal's ring return, and total no-op covered retries.
+    """
     from . import messages, programs
 
     if not isinstance(kind, str) or kind not in _VALID_STOP_KINDS:
@@ -2091,6 +2094,14 @@ def stop(
         sealed_in_step_3 = seal_answer is not None and bool(seal_answer["sealed"])
         if closing_self and not sealed_in_step_3:
             own_park = _park_attested(tx, session=caller, reason="everyday", actor=caller, exts=exts, now=ts)
+
+        # This done notice replaces the program-seat gone notice; other close doors still need their ring.
+        if kind == "done" and closing_self and held_program is not None and not sealed_in_step_3:
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = 'session_closed' "
+                "WHERE key = ? AND state = 'waiting'",
+                (f"gone:{caller_seat}:{caller}",),
+            )
 
         # 5. X5 last so F5 R35b-2 sees close_requested_at and F8 CH-W sees holds_seat == 0 on sealing stops.
         still_owes = owes_work(tx, caller)

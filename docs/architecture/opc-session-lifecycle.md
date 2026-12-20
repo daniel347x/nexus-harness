@@ -103,6 +103,34 @@ flowchart LR
     PARK -. "everyday only, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>deadline_id/base_gone_id retired + Deadlines.after_recipient_close<br/>no History purge-pending; a repeat retires nothing"]
 ```
 
+## 2.1 One clean finish, one notice
+
+`sessions.stop` owns the finish (`[ap:LGBC8O]` rev 1): a held lead's closing `kind='done'`
+that did not seal returns the waiting `gone:<program seat>:<caller>` ring as `session_closed`
+after its everyday park and before X5, in the same transaction as coverage, stance and `stop-done`.
+X14 still paces `stop-done` to the next 300s inbox tick. Park and X22 do not return the program-seat
+ring; quick auto-seal retains its existing `sealed` return. OpenCode has no such ring.
+
+For process `gone`, `_session_shows` returns `done` only when stored `stop_kind='done'` and
+`Room.session_is_closed` holds (the flag or everyday park). The process payload stays `gone`.
+Both projection call sites pass the stored stop and close facts; OpenCode's process remains
+`not known`. The unchanged `_program_shows` falls through to the matching lead stance for `done`.
+Non-closing done, other close doors, non-done closes and real deaths keep their existing ring
+behavior. A returned ring is excluded by Mail's waiting-row admission, not by a changed wake predicate.
+
+```mermaid
+flowchart TB
+    DONE["sessions.stop kind=done and closing<br/>full program; not sealed"] --> REC["stop_kind=done, stance=done, stance_by=lead"]
+    REC --> NOTICE["stop-done to role:inbox<br/>X14 at: next 300s tick"]
+    NOTICE --> PARK["everyday park; X22 retires base-gone only; flag unset"]
+    PARK --> RET["same transaction returns gone:program:P:lead<br/>returned_why=session_closed, waiting only"]
+    RET --> ONE["inbox receives stop-done at the tick; the ring is not delivered"]
+    PARK --> SHOW["after process exit: _session_shows returns done<br/>process payload stays gone"]
+    SHOW --> PROG["_program_shows falls through to stance done"]
+    DIE["process gone, no done-close, row not closed"] --> REAL["ring stays waiting; rang_on gone; shows stays gone"]
+    OTHER["seat close or non-done close"] --> KEEP["ring stays waiting; rang_on closed; shows stays gone"]
+```
+
 ## 3. Core session facts & honest engine differences (`a5ee68ab0`)
 
 | Fact | Claude Code | Antigravity (Neon) | OpenCode |

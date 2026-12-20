@@ -1087,7 +1087,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, sessions.row_is_closed (flag or everyday park fires closed), holds an idle-parked target (never gone), then I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
+#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, sessions.row_is_closed (flag or everyday park fires closed), holds an idle-parked target (never gone), then I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'. A still-waiting gone:<session> ring on a flag-closed or everyday-parked target is due at once with rang_on closed; idle does not fire and rings are not paced. A closing done stop returns its program-seat ring after park in that same transaction, so Mail's waiting-row admission never sends that returned ring to this evaluator.,
 # ]
 def evaluate_wake(
     tx: Any,
