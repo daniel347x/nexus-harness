@@ -86,10 +86,15 @@ sequenceDiagram
     D->>R: phase = old_stopped; account CAS or compaction if requested
     D->>R: phase = starting_new
     D->>N: Popen via host_argv, operation id and ready-pipe write fd
-    D->>R: Record captured whole successor witness before ready read
-    N->>R: adopted_drained_streams(operation id); match successor witness when populated
-    N->>N: Adopt recorded generations; start I/O; bind Unix socket
-    N-->>D: Ready-pipe JSON with matching operation id
+    par Driver records witness before reading ready
+        D->>R: Record captured whole successor witness
+        D->>D: Block on ready-pipe read without deadline
+    and Successor initializes concurrently
+        N->>R: adopted_drained_streams(operation id); match successor witness only when populated
+        N->>N: Adopt recorded generations; start I/O; bind Unix socket
+        N-->>D: Ready-pipe JSON, possibly buffered before parent reads
+    end
+    D->>D: Validate ready JSON and matching operation id
     D->>R: phase = completed, or aborted for a retained account-selection refusal
 ```
 
