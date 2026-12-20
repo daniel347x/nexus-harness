@@ -33,6 +33,7 @@ from ..state import (
     messages as state_messages,
     process as state_process,
     require_executable_filler,
+    sessions as state_sessions,
 )
 from ..store import StaleBuildError, Store, Tx
 from .vocab import (
@@ -438,7 +439,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02 + AOSNVP R1 + TDTYRZ R2B) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed) resolving sender targets via state_messages.resolve_sender_notice_target for atomic keyed session-closed:<mid>:<target> notices (excluding warm/self/active covered: rings across carry_of), emits snapshot-prechecked and tx-revalidated program-blocked:<mid>:<holder_token>:<target> notices via inspect_recipient and resolve_sender_notice_target on open holder_closed/no_holder programs when holder closed at/after accept or sender is closed/non-session (leaving original program mail strictly waiting), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02 + AOSNVP R1 + TDTYRZ R2B) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed) resolving sender targets via state_messages.resolve_sender_notice_target for atomic keyed session-closed:<mid>:<target> notices (excluding warm/self/active covered: rings across carry_of), emits snapshot-prechecked and tx-revalidated program-blocked:<mid>:<holder_token>:<target> notices via inspect_recipient and resolve_sender_notice_target on open holder_closed/no_holder programs when holder closed at/after accept or sender is closed/non-session (leaving original program mail strictly waiting), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1. Step 2 returns waiting rows session_closed when the target row is closed through sessions.row_is_closed (flag or everyday park; never idle).,
     # ]
     def step(
         self,
@@ -682,7 +683,7 @@ class Mail:
                         traceback.print_exc(file=sys.stderr)
                         errors.append(f"launch-settle:M-{mid}: {type(exc).__name__}: {exc}")
 
-        # Step 2: Final-fact returns on waiting rows (superseded or session_closed only; NEVER sealed)
+        # Step 2: Final-fact returns on waiting rows (superseded, or session_closed on a closed target: flag or everyday park, never idle; NEVER sealed)
         # and post-acceptance program-blocked notices (leaving program waiting rows strictly waiting).
         return_candidates: list[int] = []
         blocked_candidates: list[int] = []
@@ -699,8 +700,8 @@ class Mail:
                     return_candidates.append(mid)
                     continue
                 if not _is_seat_address(row["to"]):
-                    srows = snap.read("SELECT close_requested_at FROM sessions WHERE id = ?", (row["to"],))
-                    if srows and srows[0]["close_requested_at"] is not None:
+                    srows = snap.read("SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?", (row["to"],))
+                    if srows and state_sessions.row_is_closed(srows[0]):
                         return_candidates.append(mid)
                     continue
                 blocked = _evaluate_program_blocked_notice(
@@ -736,10 +737,10 @@ class Mail:
                     return None
                 if not _is_seat_address(fresh["to"]):
                     srow = cur_tx.execute(
-                        "SELECT close_requested_at FROM sessions WHERE id = ?",
+                        "SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?",
                         (fresh["to"],),
                     ).fetchone()
-                    if srow is not None and srow["close_requested_at"] is not None:
+                    if srow is not None and state_sessions.row_is_closed(srow):
                         cur = cur_tx.execute(
                             "UPDATE messages SET state = 'returned', returned_why = 'session_closed' "
                             "WHERE id = ? AND state = 'waiting'",

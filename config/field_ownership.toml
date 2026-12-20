@@ -24,7 +24,7 @@ store_modules = ["purge"]
 [[extension_fillers]]
 piece = "F5"
 factory = "engine.supervision.hooks:build_f5_fillers"
-interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]
+interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20", "X22"]
 store_modules = ["supervision"]
 
 [[extension_fillers]]
@@ -1194,8 +1194,8 @@ field = "close_requested_at"
 plane = "managed"
 table = "sessions"
 column = "close_requested_at"
-owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed)"
-moment = "once WHERE close_requested_at IS NULL when close is requested (for attested listed job:‹unit› listing \"close\" in config/field_ownership.toml, admitted strictly WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›' for its [ap:MGS0KW] cutoff)"
+owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed); job:oc-history-sweep purge_sweep (everyday-parked target)"
+moment = "once WHERE close_requested_at IS NULL when close is requested; never cleared, and park/unpark never write it (for attested listed job:‹unit› listing \"close\" in config/field_ownership.toml, admitted strictly WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›' for its [ap:MGS0KW] cutoff)"
 
 [[fields]]
 block = "engine.state.sessions"
@@ -1203,7 +1203,7 @@ field = "close_requested_by"
 plane = "managed"
 table = "sessions"
 column = "close_requested_by"
-owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed)"
+owner_script = "oc_seat close; oc_seal.main; oc_card.main; oc_handoff; claude_headless.host; app:oc-manager-app; attested listed job:‹unit› close (\"close\" listed); job:oc-history-sweep purge_sweep (everyday-parked target)"
 moment = "with close_requested_at from attested session caller, claude-host on failed start, app:oc-manager-app, or attested listed job:‹unit› listing \"close\" in config/field_ownership.toml (WHERE close_requested_at IS NULL AND started_by_job = 'job:‹unit›')"
 
 [[fields]]
@@ -1661,6 +1661,51 @@ table = "sessions"
 column = "stop_note"
 owner_script = "engine.state.sessions.stop; oc_card.run_stop"
 moment = "additive nullable current last-stop scalar (zero SQL default, zero index, no backfill); Phase A is schema-only with zero production readers or writers, and Phase B writes/clears it atomically inside sessions.stop's covering-stop CAS ([ap:X7XMQ5] rev 3)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "parked_reason"
+plane = "managed"
+table = "sessions"
+column = "parked_reason"
+owner_script = "engine.state.sessions.park; engine.state.sessions.unpark"
+moment = "written only by sessions.park at the act, committed before any wait or engine stop: 'idle' (hour job, exact idle-turn proof) or 'everyday' (explicit close doors and closing stops); same reason is a no-op, idle -> everyday overwrites, everyday -> idle is refused, refused when close_requested_at is set; cleared only by sessions.unpark (inside next_generation for Claude/Neon, in the OpenCode resume transaction) after the resume-from-parked gates; nullable, no backfill (close spec [ap:8A9S5O] rev 14)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "parked_generation"
+plane = "managed"
+table = "sessions"
+column = "parked_generation"
+owner_script = "engine.state.sessions.park; engine.state.sessions.unpark"
+moment = "written with parked_reason by sessions.park: the parked Claude/Neon generation (CHECK parked_generation = generation), null on OpenCode (CHECK); cleared only by sessions.unpark with parked_reason (close spec [ap:8A9S5O] rev 14)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "parked_at"
+plane = "managed"
+table = "sessions"
+column = "parked_at"
+owner_script = "engine.state.sessions.park; engine.state.sessions.unpark"
+moment = "written with parked_reason by sessions.park (overwritten to now on idle -> everyday, untouched by a same-reason repeat); cleared only by sessions.unpark (close spec [ap:8A9S5O] rev 14)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "idle_at"
+plane = "managed"
+table = "sessions"
+column = "idle_at"
+owner_script = "engine.state.sessions.record_process; engine.state.sessions.record_output"
+moment = "owned by sessions.record_process and sessions.record_output, the host's process and output commits; null until the first such write after state step 12 (no backfill) (close spec [ap:8A9S5O] rev 14)"
+
+[[fields]]
+block = "usage_db_store.ingest_sessions"
+field = "parked_settled_generation"
+plane = "derived"
+table = "ingest_sessions"
+column = "parked_settled_generation"
+owner_script = "usage_db_sources"
+moment = "owned by usage_db_sources, not by sessions.park: the parked generation already read in full; ingest and settle_sessions skip a generation equal to it without calling _finalize_open_rows, read generation g+1, and never clear the permanent settled_at (close spec [ap:8A9S5O] rev 14)"
 
 [[fields]]
 block = "engine.state.sessions"

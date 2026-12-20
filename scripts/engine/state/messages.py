@@ -13,6 +13,7 @@ from .. import identity, store as engine_store
 from ..identity import IdentityRefused
 from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler
 from . import process as state_process
+from .sessions import row_is_closed
 
 STANDING_SEATS: frozenset[str] = frozenset({
     "role:primary",
@@ -553,7 +554,7 @@ def resolve_sender_notice_target(
 
     sender_row = (
         tx.execute(
-            "SELECT id, seat, holds_seat, program, close_requested_at FROM sessions WHERE id = ?",
+            "SELECT id, seat, holds_seat, program, close_requested_at, parked_reason FROM sessions WHERE id = ?",
             (sender,),
         ).fetchone()
         if isinstance(sender, str) and sender
@@ -570,7 +571,7 @@ def resolve_sender_notice_target(
                 target = seat if (prow is not None and prow["lifecycle"] == "open") else "role:primary"
             else:
                 target = seat
-        elif sender_row["close_requested_at"] is None:
+        elif not row_is_closed(sender_row):
             target = str(sender_row["id"])
         elif isinstance(sender_row["program"], str) and sender_row["program"]:
             prow = tx.execute(
@@ -598,7 +599,7 @@ def resolve_sender_notice_target(
 #   id=engine.state.messages@resolve_supervisor_targets,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
 #   kind=ast,
-#   comment=ONE veto-clean cross-runtime failure-supervisor target router using first-class sessions birth columns (role:primary exempt; standing seat/role -> role:primary; coupled Neon message_row carry_of-chain waiting covered: rings with closed/absent waiter normalization; unconditional desk-run -> role:desk, desk-explain/grill/manager_* -> role:primary, conductor -> role:inbox, workers/helpers via sessions.parent -> resolve_sender_notice_target -> open program:P -> role:primary; self-address dropped; zero emit-time down-seat probe, zero uncoupled messages scan, zero deadlines import).,
+#   comment=ONE veto-clean cross-runtime failure-supervisor target router using first-class sessions birth columns (role:primary exempt; standing seat/role -> role:primary; coupled Neon message_row carry_of-chain waiting covered: rings with closed (sessions.row_is_closed: flag or everyday) or absent waiter normalization; unconditional desk-run -> role:desk, desk-explain/grill/manager_* -> role:primary, conductor -> role:inbox, workers/helpers via sessions.parent -> resolve_sender_notice_target -> open program:P -> role:primary; self-address dropped; zero emit-time down-seat probe, zero uncoupled messages scan, zero deadlines import).,
 # ]
 def resolve_supervisor_targets(
     tx: Any,
@@ -658,10 +659,10 @@ def resolve_supervisor_targets(
                 resolved: str | None = raw_to
             else:
                 r_sess = tx.execute(
-                    "SELECT close_requested_at FROM sessions WHERE id = ?",
+                    "SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?",
                     (raw_to,),
                 ).fetchone()
-                if r_sess is None or r_sess["close_requested_at"] is not None:
+                if r_sess is None or row_is_closed(r_sess):
                     resolved = resolve_sender_notice_target(
                         tx,
                         raw_to,
@@ -718,7 +719,7 @@ def resolve_supervisor_targets(
 #   id=engine.state.messages@emit_turn_failure_notice,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-mail,
 #   kind=ast,
-#   comment=ONE committed-close-fenced turn-failure notice emitter shared across OpenCode report_native_turn_failure, Neon record_output, and Claude F1 x13_hook: checks close_requested_at IS NULL and session existence inside tx, resolves targets via resolve_supervisor_targets, and inserts immutable keyed notices (<event_key_prefix>:<target>, kind='notice', delivery='steer', wake=None honoring F6 X14) without advancing covered_seq or auto-closing.,
+#   comment=ONE committed-close-fenced turn-failure notice emitter shared across OpenCode report_native_turn_failure, Neon record_output, and Claude F1 x13_hook: checks session existence and sessions.row_is_closed (flag or everyday park; idle still notifies) inside tx, resolves targets via resolve_supervisor_targets, and inserts immutable keyed notices (<event_key_prefix>:<target>, kind='notice', delivery='steer', wake=None honoring F6 X14) without advancing covered_seq or auto-closing.,
 # ]
 def emit_turn_failure_notice(
     tx: Any,
@@ -742,7 +743,7 @@ def emit_turn_failure_notice(
         raise StateRefused("invalid_argument", "body must be a non-empty string")
 
     sess_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    if sess_row is None or sess_row["close_requested_at"] is not None:
+    if sess_row is None or row_is_closed(sess_row):
         return []
 
     message_row: Any = None
@@ -1086,7 +1087,7 @@ def _call_read_proc(
 #   id=engine.state.messages@evaluate_wake,
 #   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, pre/post-pass close_requested_at, and I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
+#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M> via covered_target_message_id, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, due_waiting_messages, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, sessions.row_is_closed (flag or everyday park fires closed), holds an idle-parked target (never gone), then I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
 # ]
 def evaluate_wake(
     tx: Any,
@@ -1147,7 +1148,7 @@ def evaluate_wake(
         sess = None
         if target["passed_to"] is not None:
             sess = tx.execute(
-                "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at "
+                "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at, parked_reason "
                 "FROM sessions WHERE id = ?",
                 (target["passed_to"],),
             ).fetchone()
@@ -1155,13 +1156,13 @@ def evaluate_wake(
             target_to = target["to"]
             if isinstance(target_to, str) and target_to:
                 sess = tx.execute(
-                    "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at "
+                    "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at, parked_reason "
                     "FROM sessions WHERE id = ?",
                     (target_to,),
                 ).fetchone()
                 if sess is None:
                     sess = tx.execute(
-                        "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at "
+                        "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at, parked_reason "
                         "FROM sessions WHERE seat = ? AND holds_seat = 1",
                         (target_to,),
                     ).fetchone()
@@ -1175,8 +1176,10 @@ def evaluate_wake(
         ):
             stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
             return True, (f"covered:{stop_kind}" if is_ring else None), None
-        if sess["close_requested_at"] is not None:
+        if row_is_closed(sess):
             return True, ("closed" if is_ring else None), None
+        if sess["parked_reason"] == "idle":
+            return False, None, None
         if sess["engine"] in ("claude", "antigravity"):
             pstate = _call_read_proc(
                 eff_read_proc, sess["pid"], sess["pid_start"], sess["boot_id"], eff_boot_path
@@ -1190,13 +1193,15 @@ def evaluate_wake(
         if not target_sid:
             return False, None, None
         sess = tx.execute(
-            "SELECT engine, pid, pid_start, boot_id, close_requested_at FROM sessions WHERE id = ?",
+            "SELECT engine, pid, pid_start, boot_id, close_requested_at, parked_reason FROM sessions WHERE id = ?",
             (target_sid,),
         ).fetchone()
         if sess is None:
             return False, None, None
-        if sess["close_requested_at"] is not None:
+        if row_is_closed(sess):
             return True, ("closed" if is_ring else None), None
+        if sess["parked_reason"] == "idle":
+            return False, None, None
         if sess["engine"] in ("claude", "antigravity"):
             pstate = _call_read_proc(
                 eff_read_proc, sess["pid"], sess["pid_start"], sess["boot_id"], eff_boot_path
@@ -1362,7 +1367,7 @@ def drop_body(
         passed_to = row["passed_to"]
         sess = (
             tx.execute(
-                "SELECT covered_seq, close_requested_at FROM sessions WHERE id = ?",
+                "SELECT covered_seq, close_requested_at, parked_reason FROM sessions WHERE id = ?",
                 (passed_to,),
             ).fetchone()
             if passed_to is not None
@@ -1376,7 +1381,7 @@ def drop_body(
                 eligible = True
             elif tx.execute("SELECT 1 FROM messages WHERE key = ? LIMIT 1", (f"carry:{id}",)).fetchone() is not None:
                 eligible = True
-            elif passed_to is not None and row["to"] == passed_to and sess is not None and sess["close_requested_at"] is not None:
+            elif passed_to is not None and row["to"] == passed_to and sess is not None and row_is_closed(sess):
                 eligible = True
 
     if not eligible:

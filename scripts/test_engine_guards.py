@@ -6239,8 +6239,9 @@ W5B6_COMMON = "scripts/oc_common.py"
 W5B6_MSG_TABLE = re.compile(r"\bmsg_messages\b", re.IGNORECASE)
 
 
-# open_state_watch opens only a kernel inotify fd on state.wake/db-wal, not a SQLite reader.
-W5B6_ROOM_NON_SQLITE_METHODS = frozenset({"open_state_watch"})
+# open_state_watch opens only a kernel inotify fd on state.wake/db-wal, not a SQLite reader. idle_park_reader only
+# returns the bound idle reader: its reads are @_query Room methods or run on the caller's checked write transaction.
+W5B6_ROOM_NON_SQLITE_METHODS = frozenset({"open_state_watch", "idle_park_reader"})
 
 
 def w5b6_room_reader_floor_findings(path: Path) -> list[str]:
