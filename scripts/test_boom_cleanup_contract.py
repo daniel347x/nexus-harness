@@ -394,6 +394,7 @@ def test_saved_answers_survive_cache_and_pipeline_cleanup(world, monkeypatch):
     second = request(world, hint="Same words", refresh=True, now=NOW + 2)
     publish_draft(second, "Second exact answer", NOW + 3)
     assert first["key"] == second["key"] and first["runId"] != second["runId"]
+    assert request(world, hint="Same words", now=NOW + 10)["runId"] == second["runId"]
     for run, text in ((first, "First exact answer"), (second, "Second exact answer")):
         reply = world.room.boom_answer(PROGRAM, run["runId"], root=world.cache.root)
         assert reply["ok"] and reply["data"]["record"]["answer"] == text
@@ -447,6 +448,99 @@ def test_saved_answers_survive_cache_and_pipeline_cleanup(world, monkeypatch):
     assert world.room.boom_answer(PROGRAM, first["runId"], root=world.cache.root)["error"]["code"] == "blob_corrupt"
     old.unlink()
     assert world.room.boom_answer(PROGRAM, first["runId"], root=world.cache.root)["error"]["code"] == "boom_answer_not_found"
+
+
+@pytest.mark.parametrize("confirmed_model", [True, False])
+def test_standing_executor_calls_the_real_shared_writer(tmp_path, monkeypatch, confirmed_model):
+    """Joined T6: actual collector, summary, writer, dispatcher and Host/Core; only transport is controlled."""
+    import functools
+    import importlib.util
+    import oc_view_summary as summary
+    from test_oc_view_story import FakeWF, node, root
+
+    fixture_path = Path(__file__).resolve().parents[1] / "transcription-pane" / "tests" / "test_note_writer.py"
+    spec = importlib.util.spec_from_file_location("boom_native_writer_fixtures", fixture_path)
+    owners = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(owners)
+    config = owners._stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(owners.workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
+    monkeypatch.setattr(owners.identity, "attested_unit", lambda environ=None: ("job", "oc-boom"))
+    monkeypatch.setattr(
+        owners.identity, "attested_peer_unit", lambda _peer, **kwargs: ("job", "oc-boom"),
+    )
+    # Use G2's actual job declaration, never a private expanded grant.
+    ownership = owners.identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8")
+    job = ownership.split('id = "job:oc-boom"', 1)[1].split("[[", 1)[0]
+    assert '"scheduled_start"' in job and '"close"' in job
+    store = owners._open_full_engine(tmp_path)
+    Boom.ensure(store)
+    room, boom = Room(store), Boom(store)
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO programs(id, kind, title, lifecycle, skyview, excluded_families, started_at) "
+            "VALUES (?, 'full', 'Private standing program', 'open', '[ap:SKY001]', '[]', ?)", (PROGRAM, NOW),
+        )
+    record_file = tmp_path / "native-record.json"
+    script = owners._write_fake_writer_cli(
+        tmp_path, omit_get_settings_model=not confirmed_model, record_file=record_file,
+    )
+    builder_calls = []
+    host = owners.host_mod.Host(
+        root=tmp_path / "host", socket_path=tmp_path / "host.sock", engine_store=store,
+        auth_reader=owners._writer_auth_reader, bound_usage_reader=owners._writer_bound_usage_reader,
+        f1_config_path=config,
+        launch_builder=owners._real_build_with_fake_cli(script, seen_builder_kwargs=builder_calls),
+    )
+    connection = owners._SocketpairHostConnection(host)
+    native = owners.note_writer
+    actual_start = native.admitted_start
+    monkeypatch.setattr(native, "admitted_start", functools.partial(
+        actual_start, store=store, room=room, host=connection, env={}, cwd=str(tmp_path),
+        catalog=owners.oc_seat.load_provider_catalog(),
+    ))
+    packet_root = root()
+    packet_root["name"] = f"{PROGRAM} Private standing program"
+    protected = "Whole protected core.\n" * 65_000 + "END OF WHOLE PROTECTED CORE"
+    wf = FakeWF([packet_root, node(2, "SKY001", "SkyView", protected)])
+    cache = cache_mod.Cache(PROGRAM.lower(), root=tmp_path / "content", scratch=tmp_path / "scratch")
+    try:
+        row = boom.enqueue_run(
+            program_uuid=PROGRAM.lower(), program=PROGRAM,
+            account_key=cache_mod.account_key(PROGRAM.lower(), None), is_standing=True,
+            mode="summary", kind="full", config_model=owners.CLAUDE_46, config_effort="high",
+            config_policy=cache_mod.POLICY,
+            detail={"json": True, "target": PROGRAM, "row": {
+                "handle": PROGRAM, "title": "Private standing program", "card": None, "members": [],
+                "conductors": [], "state": "Private controlled execution",
+            }},
+        )["run"]
+        witness = capture_witness(os.getpid())
+        assert boom.claim_run(row["run_id"], witness)["status"] == "claimed"
+        result = asyncio.run(view_run.execute_claimed_run(
+            row["run_id"], witness, cache=cache, wf=wf, boom=boom, room=room,
+        ))
+        assert result["state"] == "ready", result.get("error")
+        assert len(connection.calls) == len(builder_calls) == 1
+        verb, rpc = connection.calls[0]
+        assert verb == "launch" and rpc["attested_job_start"] is True
+        assert rpc["system_prompt"] == summary.SYSTEM
+        assert rpc["program"] is None and rpc["parent"] is None and rpc.get("app_act") is None
+        user = rpc["one_shot_user"]
+        assert protected in user and len(user) > 1_200_000
+        child = json.loads(record_file.read_text())
+        assert [m["message"]["content"] for m in child["received"] if m.get("type") == "user"] == [user]
+        account = room.boom(PROGRAM, body=True)["data"]
+        assert account["body"] == "Refined note text."
+        assert account["account"]["published_model"] == (owners.CLAUDE_46 if confirmed_model else None)
+        run = room.boom_run(row["run_id"])["data"]
+        assert run["writer_kind"] == "sealed_claude" and run["actual_tokens"] == 120
+        assert run["writer_model"] == (owners.CLAUDE_46 if confirmed_model else None)
+        sessions = store.read("SELECT * FROM sessions WHERE started_by_job='job:oc-boom'")
+        assert len(sessions) == 1 and sessions[0]["close_requested_by"] == "job:oc-boom"
+        assert sessions[0]["drained_generation"] == 1 and sessions[0]["app_act"] is None
+    finally:
+        host.close_stores()
+        store.close()
 
 
 def test_core_only_and_migrated_identity(world):
@@ -724,6 +818,36 @@ def test_bare_terminal_reads_but_does_not_ask(world, capsys):
         request(world, hint="A bare-terminal question")
     assert refused.value.code == "no_identity"
     assert world.store.read("SELECT total_changes() AS n")[0]["n"] == before
+    for retired in ("--program", "--programless", "--queue", "--measure"):
+        with pytest.raises(SystemExit) as error:
+            view_run.main(["--run", "never claimed", retired, PROGRAM])
+        assert error.value.code == 2
+    with pytest.raises(SystemExit) as help_result:
+        view_run.main(["--help"])
+    assert help_result.value.code == 0
+    help_text = capsys.readouterr().out
+    assert all(flag not in help_text for flag in ("--program", "--programless", "--queue", "--measure"))
+
+
+def test_standing_summary_keeps_requested_opencode_model_separate(world, monkeypatch):
+    """Real shared writer, default-false call shape and external stateless transport only."""
+    import oc_client
+    import oc_view_summary as summary
+
+    received = []
+
+    def generate(method, path, payload):
+        received.append((method, path, payload))
+        return 200, {"text": "A real stateless writer result"}
+
+    monkeypatch.setattr(oc_client, "oc_request", generate)
+    result = summary.summarize_one("Exact packet\n  spaces  ", "openai/gpt-6.1-sol", "high")
+    assert len(received) == 1
+    assert received[0][1] == "/api/experimental/generate/text"
+    assert received[0][2]["prompt"] == summary.SYSTEM + "\n\n--- User material ---\n\nExact packet\n  spaces  "
+    assert result["text"] == "A real stateless writer result" and result["writer_kind"] == "sealed_opencode"
+    assert result["model"] is None and result["requestedModel"] == "openai/gpt-6.1-sol"
+    assert result["usage"] == {} and result["route"]["usageAvailable"] is False
 
 
 def test_packet_keeps_core_and_drops_oldest_soft_notes():
@@ -753,6 +877,11 @@ def test_packet_keeps_core_and_drops_oldest_soft_notes():
     }]
     assert [item["handle"] for item in omissions] == ["[ap:OLD001]", "[ap:TIE001]"]
     assert cache_mod.opus_tokens(first["text"]) <= cache_mod.BUDGET_TOKENS
+    whole_question = story.select_sources(copy.deepcopy(rows), {"sessions": []}, soft_target=None)
+    assert {item["handle"] for item in whole_question["items"]} >= {
+        "[ap:REPORT]", "[ap:OLD001]", "[ap:TIE001]", "[ap:TIE002]", "[ap:UNKNOWN]",
+    }
+    assert not whole_question["coverage"]["omissions"]
     rows[1]["note"] = "Protected core over the soft target\n" + "R" * 900_000
     over = story.select_sources(rows, {"sessions": []})
     assert "R" * 900_000 in over["text"]

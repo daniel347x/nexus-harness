@@ -801,10 +801,10 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Select deterministic program evidence with whole reports, decisions, FINAL/current PREFIX and leg Results; keep the whole card and recorded orientation, distinguish unknown invocation Briefs, and use the authored ConductorState for active overlays. Finalization drops only oldest soft notes at the 300K-token soft target while preserving protected core, source qualifications and exact packet block identities.,
+#   comment=Select deterministic evidence with whole protected records, recorded orientation and honest source qualifications; standing finalization drops only oldest soft notes at 300K tokens, while a question can retain the whole packet without a soft target.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B",
-                   program_kind=None, policy_data=None):
+                   program_kind=None, policy_data=None, soft_target=LARGE_TOKENS):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
 
     This is the public fixture seam. No hint, clock, I/O, native-session survival
@@ -1119,8 +1119,7 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     # changed identities for selection/cuts when a build is otherwise due.
     changed = None if previous_cut is None else any(versions[identifier]["programRecord"] for identifier in changed_ids)
     changed_reports = {item["conductor"] for item in candidates if item["class"] == "report" and item["id"] in changed_ids}
-    from oc_view_cache import BUDGET_TOKENS
-    target = BUDGET_TOKENS
+    target = soft_target
     selected, omitted = [], []
     total = 0
     for item in sorted(candidates, key=lambda item: (item["priority"], item["order"], item["id"], item["ranges"])):
@@ -1593,7 +1592,8 @@ def _finalize(result, current=None):
         if notices:
             parts.append("## Source qualifications\n\n" + "\n".join(notices))
         result["text"] = "\n\n".join(parts)
-        if opus_tokens(result["text"]) <= result["selectionTargetTokens"] or not soft:
+        target = result["selectionTargetTokens"]
+        if target is None or opus_tokens(result["text"]) <= target or not soft:
             break
         item = soft.pop(0)
         result["items"].remove(item)
@@ -1924,7 +1924,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False,
-                         room=None):
+                         room=None, soft_target=LARGE_TOKENS):
     """Gather one program with whole large responses; never print on success.
 
     ``current`` may be the owner's already-read current_material dictionary. A
@@ -1955,7 +1955,8 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
         async with SealClient() as client:
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current,
-                                        changes_cut=changes_cut, earlier_records=earlier_records, room=room)
+                                        changes_cut=changes_cut, earlier_records=earlier_records, room=room,
+                                        soft_target=soft_target)
     missing, rows, left_out, archive_notes = [], [], [], []
     try:
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
@@ -2041,7 +2042,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                 seen.add(extra["id"])
         index = HandleIndex(rows)
     result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions,
-                            program_kind=program_kind)
+                            program_kind=program_kind, soft_target=soft_target)
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
     if left_out:  # the archived subtrees the live-only read left out, named (Source qualifications: Deliberate omission)

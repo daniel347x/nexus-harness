@@ -316,12 +316,9 @@ def _delta_parts(run: dict, title: str, target: str, prompt: str) -> dict:
 #   comment=Prepare the answering brief clauses and material with the question last, resolving scripts/oc.sh canonically via published_source.stable_entry. Dan receives answer.md, not chat; unchecked.md marks important unchecked work and is shown verbatim. Preserve the writer's rules asking and read-only scope, and the delta's merge-never-append brief. Each fallback has its own output directory.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
-    """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last), or
-    a delta's material (oc_view_summary.delta_prompt) when `run["delta"]` names one; `clauses` the [(handle, text)]
-    read_clauses returns. The brief is the socket's note and the head of the first message; the attachment adds the
-    clauses and the material. Both are written to the run's scratch."""
+    """Prepare one read-only investigation brief, whole-packet locators and its exact attachment."""
     from oc_view_cache import opus_tokens
-    from oc_view_summary import FOCUS_SYSTEM, SYSTEM, THREAD_HEAD
+    from oc_view_summary import FOCUS_SYSTEM, SYSTEM
     from published_source import stable_entry
     scratch = Path(str(run.get("answerScratch") or run["scratch"]))
     if not scratch.is_absolute():
@@ -331,42 +328,26 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     target = str(run.get("target") or run.get("program"))
     title = str(run.get("title") or target)
     launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
-    gathered = run.get("route") == "gathered"
     exclusions = tuple(run.get("exclusions") or ())
     ask_flags = "--wait --max 540"
 
-    held = [("a selection the gatherer made for this question" if gathered else
-             "the program's whole deterministic packet") + f" (about {opus_tokens(prompt):,} tokens)",
-            "the orientation frame (the card whole, its Result and Owed a dated snapshot; the SkyView and the current "
-            "Briefs; then the references block: every Anchor Point, Dock, slice group, parcel and file path the "
-            "program's StageConfiguration or `policy:` block names, and each DECISION that brings in a reference the "
-            "packet neither carries nor names; then the other-sources index: the program's sessions)"]
-    if GATHERED_HEAD in prompt:
-        held.append(f"what the gatherer brought from outside the packet, under `{GATHERED_HEAD}` (its excerpts, its "
-                    "labelled summaries, and the answers it got from the program's agents)")
-    if CURRENT_HEAD in prompt:
-        held.append("the newest Conductor messages in whole rounds")
-    if THREAD_HEAD.splitlines()[0] in prompt:
-        held.append("the earlier questions whose answers this one needs, whole")
-    material = ("**Your material is already in this message**, below `# The material`: " + "; ".join(held)
-                + "; and Dan's question, last. You hold it: do not re-read it, and you need not read your socket, "
-                "which holds this brief.")
-    if gathered and run.get("packetPath"):
-        material += (f" The whole packet is at {run['packetPath']}; search it with `rg -n` before reaching for "
-                     "Workflowy.")
+    material = (
+        "**Your starting material is in this message**, below `# The material`: the complete orientation frame, "
+        "references and sessions index, source qualifications, packet table of contents, saved Q&A locators and "
+        f"the original question last (about {opus_tokens(prompt):,} tokens). The whole deterministic packet is at "
+        f"{run.get('packetPath')}; its exact full table of contents is at {run.get('packetTocPath')}. "
+        "Use the TOC and search the packet with your tools; the size preference does not truncate that file. "
+        "Read relevant saved answers yourself with the supplied --asked and --answer routes. No earlier answer "
+        "has been selected or attached for you. You need not reread your socket, which holds this brief."
+    )
     waiting = waiting_paragraph(run)
     opening = (f"You are a QUICK WORKER answering one question about one program for the boom, with tools. Program: "
                f"{title} ({target}). Run {run.get('runId')}. This is a question, not a task: research, then write the "
                "answer file.")
-    work = ("**Work.** Start from what you hold and what the gatherer found. Look something up only when the answer "
+    work = ("**Work.** Start from the frame and packet TOC. Choose the records and earlier answers that bear on "
+            "the question yourself. Look something up only when the answer "
             "turns on it: a record the material cites, a term it does not define, what the code does now, what a "
             "session said. Stop when the next lookup would not change the answer.")
-    asked, merge = "The gatherer's Q&As are in your material: never re-ask those.", None
-    if isinstance(run.get("delta"), dict):
-        # A question's delta: E2's four tested paragraphs ([ap:10RGBW]); everything else in the brief is the same.
-        parts = _delta_parts(run, title, target, prompt)
-        opening, material, work, asked, merge = (parts[name] for name in ("opening", "material", "work", "asked",
-                                                                           "merge"))
     brief = "\n\n".join([
         opening,
         material,
@@ -378,7 +359,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         f"did; `bash {launcher} view {_quoted(target)} -v --no-summary`.\n"
         f"- **Ask.** Dan, on asking the program's agents: {DAN_ON_ASKING} Ask the Conductor first, or the agent the "
         "sessions index shows did the work when it clearly knows better, and ask again when that helps: one specific "
-        f"question per ask, with handles. {asked} An idle agent: "
+        "question per ask, with handles. An idle agent: "
         "the command below, in the foreground; on exit 2 run its `--wait-on` line again, never resending. A running "
         "agent: ask the Conductor to relay, with the request at the end of this brief. A trimmed agent: read its "
         "history. Label every answer as that agent's word, and check what can be checked.\n"
@@ -388,7 +369,6 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
         "have. Save a usable answer early and update it as you go.\n\n"
         f"How to ask, the question in a quoted heredoc:\n```\nbash {launcher} ask ‹id or {_quoted(target)}› "
         f"{ask_flags} <<'EOF'\n‹the question›\nEOF\n```",
-        *([merge] if merge else []),
         "**Never** write in Workflowy (no `## Result`: the boom records your answer, and `ask` writes its own Q&A); "
         "change code, records or the program; steer or rule; start helpers; run `oc.sh view` with a summary (`-v` "
         "without `--no-summary`, `--hint`, `--tools`, `--refresh`); refresh a map or cache; restart anything; open a "
@@ -418,7 +398,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     paths = {"brief": research._write(scratch / "answer-brief.md", brief),
               "attachment": research._write(scratch / "answer-first-message.md", attachment),
               "log": str(scratch / "answerer.log"), "answer": str(answer_path), "unchecked": str(unchecked_path)}
-    if gathered and run.get("packetPath"):
+    if run.get("packetPath"):
         paths["packet"] = str(run["packetPath"])
     return {"brief": brief, "attachment": attachment, "paths": paths}
 
@@ -941,7 +921,7 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
             row["inputs"] = prepared["paths"]
             row["socket"] = await research._capture_socket(
                 wf,
-                parent or run.get("gathererParent") or run.get("result"),
+                parent or run.get("answerParent") or run.get("result"),
                 "🧰 Boom answer · " + title,
                 prepared["brief"],
             )

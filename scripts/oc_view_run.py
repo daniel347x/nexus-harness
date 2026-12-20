@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Boom run execution, publication convergence, and Room-delegated waiting (Destination 2, U9-P1).
 
-One execution and claim contract across synchronous CLI, queued work (--queue / App press), and
-recover_publish:
+One execution and claim contract for queued requests and retained-generation recovery:
   - Enqueuing writes a ``state = 'queued'`` row with null owner fields through ``Boom.enqueue_run``
     and spawns zero detached processes.
-  - Worker execution (``oc.sh view_run --run <id>`` or synchronous CLI) claims its run inside the
+  - The service worker (``oc.sh view_run --run <id>``) claims its run inside the
     same process under its own I-9 PID witness (``capture_witness(os.getpid())``) via
     ``Boom.claim_run(run_id, witness)``, admitting ``queued -> launching`` (``execute_claimed_run``)
     and ``recover_publish`` (``publish_claimed_run``), and passes that same witness to every
@@ -317,28 +316,11 @@ def _progress(
     boom: Any = None,
     **changes: Any,
 ) -> dict[str, Any]:
-    """Commit gatherer/answerer progress under the owner fence, recording manifest SHA-256 and attempt_key."""
+    """Commit the answerer's real phase, attempt and returned provenance under the owner fence."""
     state = changes.pop("phase", None)
-    path = changes.pop("manifestPath", None) or changes.pop("manifest_path", None)
-    stage: dict[str, Any] = {}
-    if path:
-        target = Path(str(path))
-        if target.is_file():
-            data = target.read_bytes()
-            stage.update(
-                manifest_path=str(target),
-                manifest_sha256=hashlib.sha256(data).hexdigest(),
-                manifest_bytes=len(data),
-                gatherer_state="completed",
-                gatherer_completed_at=(clock() if callable(clock) else time.time()),
-            )
-    if changes.get("sessionId"):
-        stage["gatherer_session"] = changes.pop("sessionId")
-    if changes.get("gathererSocket"):
-        stage["gatherer_socket"] = changes.pop("gathererSocket")
     if state:
-        stage["state"] = state
-    return _stage(cache, run, witness=witness, clock=clock, boom=boom, **stage, **changes)
+        changes["state"] = state
+    return _stage(cache, run, witness=witness, clock=clock, boom=boom, **changes)
 
 
 def _run_view(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -355,12 +337,6 @@ def _run_view(row: Mapping[str, Any]) -> dict[str, Any]:
         "effort": row.get("config_effort"),
         "policy": row.get("config_policy"),
     }
-    if (
-        row.get("mode") == "tools"
-        and row.get("config_model") == "tools"
-        and row.get("config_effort") == "tools"
-    ):
-        configuration = {"mode": "tools", "policy": row.get("config_policy")}
     run_id = row.get("run_id") or row.get("runId")
     view = dict(detail)
     view.update(
@@ -386,7 +362,6 @@ def _run_view(row: Mapping[str, Any]) -> dict[str, Any]:
             "record_id": row.get("record_id"),
             "noGeneration": bool(row.get("no_generation")),
             "quotaRefused": bool(row.get("quota_refused")),
-            "fullOwed": bool(row.get("full_owed") or detail.get("fullOwed")),
             "ownerPid": row.get("owner_pid"),
             "ownerStart": row.get("owner_start"),
             "ownerBootId": row.get("owner_boot_id"),
@@ -404,11 +379,7 @@ def _run_view(row: Mapping[str, Any]) -> dict[str, Any]:
             "errorCode": row.get("error_code"),
             "failedStage": row.get("failed_stage"),
             "publicationState": row.get("publication_state"),
-            "gathererState": row.get("gatherer_state"),
             "writerState": row.get("writer_state"),
-            "sessionId": row.get("gatherer_session"),
-            "manifestPath": row.get("manifest_path"),
-            "gathererSocket": row.get("gatherer_socket"),
             "generation_path": row.get("generation_path"),
             "generation_sha256": row.get("generation_sha256"),
             "keepUnder": detail.get("keepUnder") or detail.get("keep_under") or [],
@@ -491,11 +462,12 @@ def _account_entry(cache, key: str, *, room: Any = None, state=None) -> dict[str
     detail = json.loads(raw_detail) if raw_detail else {}
     if not isinstance(detail, dict):
         raise ValueError(f"prog_boom_accounts.detail_json is not a JSON object for {key!r}")
+    requested_configuration = detail.get("configuration")
     entry: dict[str, Any] = {
         "program": row.get("program") or cache.program_uuid,
         "hint": row.get("hint"),
         "mode": detail.get("mode") or ("tools" if row.get("is_standing") == 0 and row.get("hint") else "summary"),
-        "configuration": {
+        "configuration": dict(requested_configuration) if isinstance(requested_configuration, dict) else {
             "model": row.get("published_model"),
             "effort": row.get("published_effort"),
             "policy": row.get("published_policy"),
@@ -576,9 +548,9 @@ def _tenures(cache, handle: str, *, room: Any = None) -> list[dict[str, Any]]:
 def _failure_stage(run: Mapping[str, Any]) -> tuple[str, str]:
     """(failed_stage, error_code) for one uncaught owner error, by the stage the run had reached."""
     state = run.get("state")
-    if state in ("gathering", "gathered"):
-        return "gatherer", "gatherer_error"
-    if state in ("rendering", "summarizing", "generating"):
+    if state in ("gathering", "rendering"):
+        return "render", "render_error"
+    if state in ("summarizing", "generating"):
         return "writer", "writer_error"
     if state == "publishing":
         return "publication", "publication_error"
@@ -1618,38 +1590,17 @@ def brief_words(text: Any, limit: int = 120) -> str:
 
 
 def _stored_label(stored: Mapping[str, Any] | None, run: Mapping[str, Any] | None, now: float) -> str:
-    from oc_view_cache import UNCHANGED_LINE
-    from oc_view_summary import _asked
-
     stored = stored or {}
     when = stored.get("when") or "its time"
     if run:
-        if run.get("kind") == "delta" and run.get("state") in ("queued", "launching", "gathering"):
-            return (
-                f"Checking whether the program's records changed since this answer ({when}); if they did, it is "
-                f"brought up to date (run {run['runId']})."
-            )
-        if run.get("kind") == "delta":
-            return (
-                f"The program's records have changed since this answer ({when}); it is being brought up to date "
-                f"(run {run['runId']})."
-            )
         reason = str(run.get("reason") or "").strip()
         return f"This answer ({when}) is being rebuilt in full (run {run['runId']})" + (
             f": {reason}" if reason else "."
         )
-    checked = stored.get("checkedAt")
-    if checked:
-        return UNCHANGED_LINE.format(when=when) + (f" Checked {_asked(checked)}." if now - checked > 60 else "")
     return ""
 
 
 def _stored_reason(stored: Mapping[str, Any] | None, run: Mapping[str, Any] | None, now: float) -> str:
-    from oc_view_cache import UNCHANGED_LINE
-
-    stored = stored or {}
-    if stored.get("checkedAt"):
-        return UNCHANGED_LINE.format(when=stored.get("when") or "its time")
     if run and run.get("state") == "failed" and run.get("key") and (run.get("nextAutomaticAt") or 0) > now:
         return (
             "Its update failed: the stored answer is shown, and asking again after the failed attempt's hour tries "
@@ -1684,8 +1635,6 @@ def _keep_now(cache, key: str, stored, run, parents, keeper=None, *, stored_key=
         ]
     chosen_key = stored_key or key
     rec = record_id(chosen_key, stored)
-    if cache.load_question(rec) is None:
-        cache.ensure_question(chosen_key)
     return (keeper or keep_lines)(cache, rec, list(parents))
 
 
@@ -2081,7 +2030,7 @@ def _entry_after(run: Mapping[str, Any], account: dict, bundle: dict) -> dict[st
         "build": build,
         "record": run["runId"] if run.get("hint") else None,
         "asker": run.get("asker"),
-        "promptAuthor": bool(run.get("promptAuthor")),
+        "promptAuthor": bool(run.get("promptAuthor")) and not run.get("humanJoined"),
         "attempt": {
             "state": "ready",
             "at": account.get("at"),
@@ -2098,6 +2047,7 @@ def _entry_detail(entry: Mapping[str, Any]) -> dict[str, Any]:
     patch: dict[str, Any] = {"account_meta": account}
     for name in (
         "build",
+        "configuration",
         "asker",
         "promptAuthor",
         "mode",
@@ -2964,7 +2914,7 @@ async def _delta_generation(
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Run a tool-mode Boom generation under the owner fence with live per-stage Room exclusions, attempt-scoped deliverable folders, typed attempt_key column commits, and Room-routed seat provenance.,
+#   comment=Collect one fresh whole question packet and exact TOC, reference and saved-Q&A locators, then run one answerer with its own tools; no selector, prior-answer merge, gatherer or model trim intervenes.,
 # ]
 async def _tool_generation(
     cache,
@@ -2973,30 +2923,23 @@ async def _tool_generation(
     *,
     witness: Mapping[str, Any],
     gather,
-    researcher,
     answerer,
     sources,
-    quota,
     current_reader,
-    prompt_builder,
     clock,
-    previous,
     boom: Any = None,
     room: Any = None,
 ):
-    from oc_view_answer import run_asker
-    from oc_view_cache import opus_tokens, plan_build
-    from oc_view_research import gather_research, prepare_seats, trim_research
-    from oc_view_summary import thread_block
+    from oc_view_answer import answer, run_asker
+    from oc_view_cache import opus_tokens, tool_numbers
+    from oc_view_story import packet_toc
+    from oc_view_summary import coverage_text, question_head
+    from published_source import stable_entry
+    import shlex
 
-    scratch, numbers = Path(run["scratch"]), run["tools"]
-    await prepare_seats(
-        run,
-        ["answerer", "gatherer"],
-        progress=lambda **changes: _stage(cache, run, witness=witness, clock=clock, boom=boom, **changes),
-        room=room,
-    )
-    _stage(cache, run, witness=witness, clock=clock, boom=boom, state="gathering")
+    scratch = Path(run["scratch"])
+    run["tools"] = run.get("tools") or tool_numbers(None)
+    _stage(cache, run, witness=witness, clock=clock, boom=boom, state="gathering", kind="full", route="direct")
     if not isinstance(run.get("asker"), dict) and str(run.get("hint") or "").strip():
         _stage(
             cache,
@@ -3010,284 +2953,54 @@ async def _tool_generation(
     current = current_reader(_row(run["row"]))
     if asyncio.iscoroutine(current):
         current = await current
-    checked = None
-    if run.get("kind") == "delta":
-        checked = await _delta_generation(
-            cache,
-            run,
-            wf,
-            witness=witness,
-            gather=gather,
-            answerer=answerer,
-            quota=quota,
-            current=current,
-            clock=clock,
-            agent=agent,
-            boom=boom,
-            room=room,
-        )
-        if checked is None or isinstance(checked, tuple):
-            return checked
-    frozen = load_json(scratch / "research-input.json")
-    resuming = bool(
-        frozen
-        and (
-            (run.get("seats") or {}).get("gatherer")
-            or (run.get("sessionId") and run.get("manifestPath") and run.get("gathererSocket"))
-        )
+    packet = await gather(
+        run["target"], wf=wf, card=run["row"].get("card"), sessions=run["row"].get("members"),
+        current=current, earlier_records=True, room=room, soft_target=None,
     )
-    if resuming:
-        packet = frozen["packet"]
-        _stage(cache, run, witness=witness, clock=clock, boom=boom, resumeGatherer=True)
-    else:
-        packet = (checked or {}).get("packet") or await gather(
-            run["target"],
-            wf=wf,
-            card=run["row"].get("card"),
-            sessions=run["row"].get("members"),
-            previous_cut=previous.get("cut"),
-            packet=None,
-            regather=run.get("regather", False),
-            delta=False,
-            current=current,
-            changes_cut=None,
-            earlier_records=True,
-        )
-        packet.pop("changes", None)
-        _fit_frame(cache, run, packet, numbers["ceiling"], witness=witness, clock=clock, boom=boom)
-        if sources is None:
-            from oc_view_sources import other_sources as sources
-        index = await sources(
-            packet,
-            wf=wf,
-            members=_members_now(run["row"].get("members"), room=room),
-            packet_path=str(scratch / "deterministic-packet.txt"),
-        )
-        block = index.get("references") if isinstance(index.get("references"), dict) else {}
-        if block.get("text"):
-            packet["references"] = {key: block.get(key) for key in ("text", "decisions", "measure")}
-            (scratch / "references.md").write_text(block["text"], encoding="utf-8", newline="\n")
-        (scratch / "other-sources.md").write_text(index["text"], encoding="utf-8", newline="\n")
-        write_json(
-            scratch / "other-sources.json",
-            {"entries": index.get("entries") or [], "measure": index.get("measure") or {}},
-        )
-        packet["orientation"] = "\n\n".join(
-            part for part in (packet.get("orientation"), block.get("text"), index["text"]) if part
-        )
-        thread = offer_thread(cache, run, witness=witness, clock=clock, boom=boom)
-        keys, records = _with_base(cache, run, (thread or {}).get("selected") or [])
-        picks = thread_block(_entries(cache), keys, records)["text"] if keys else ""
-        path = scratch / "earlier-questions.md"
-        if picks:
-            path.write_text(picks, encoding="utf-8", newline="\n")
-        _stage(cache, run, witness=witness, clock=clock, boom=boom, threadFile=str(path) if picks else None)
-        direct = prompt_builder(
-            packet,
-            card=run["row"].get("card"),
-            prior=None,
-            current=current,
-            hint=run.get("hint"),
-            now=clock(),
-            state=run["row"].get("state"),
-            **({"thread": picks} if picks else {}),
-            **({"asker": agent} if agent else {}),
-        )
-        plan = plan_build(
-            {"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
-            estimated=opus_tokens(direct),
-            base={},
-            configuration=run["configuration"],
-            now=clock(),
-            budget=numbers["budget"],
-        )
-        if run.get("fullBecause"):
-            plan["reason"] = f"{run['fullBecause']} {plan['reason']}"
-        _stage(
-            cache,
-            run,
-            witness=witness,
-            clock=clock,
-            boom=boom,
-            route=plan["route"],
-            job=plan["job"],
-            kind=plan["kind"],
-            reason=plan["reason"],
-            plan=plan,
-            baseKey=None,
-        )
-    _stage(
-        cache,
-        run,
-        witness=witness,
-        clock=clock,
-        boom=boom,
-        observedCut=packet.get("cut"),
-        gatheringAction=run.get("job"),
+    packet_path, toc_path = scratch / "deterministic-packet.txt", scratch / "packet-toc.md"
+    text = packet["text"].replace("\r\n", "\n").replace("\r", "\n")
+    packet_path.write_text(text, encoding="utf-8", newline="\n")
+    toc = packet_toc(packet, text=text, path=str(packet_path), toc_path=str(toc_path))
+    toc_path.write_text(toc["text"], encoding="utf-8", newline="\n")
+    if sources is None:
+        from oc_view_sources import other_sources as sources
+    index = await sources(
+        packet, wf=wf, members=_members_now(run["row"].get("members"), room=room), packet_path=str(packet_path),
     )
+    references = index.get("references") if isinstance(index.get("references"), dict) else {}
+    (scratch / "references.md").write_text(references.get("text") or "", encoding="utf-8", newline="\n")
+    (scratch / "other-sources.md").write_text(index["text"], encoding="utf-8", newline="\n")
+    launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
+    history = [
+        f"- {record.get('question')} · answered {record.get('answeredAt')} · "
+        f"bash {launcher} view --answer {shlex.quote(record['runId'])}"
+        for record in cache.questions(limit=10)
+    ]
+    prompt = "\n\n".join(part for part in (
+        f"# Program {run['target']} · {run.get('title') or ''}",
+        "## Orientation frame\n" + str(packet.get("orientation") or ""),
+        references.get("text") or "", index["text"],
+        f"## Complete packet and exact table of contents\nPacket: {packet_path}\nTOC: {toc_path}\n"
+        "Choose the relevant records with your own tools. The packet is not truncated to the answerer size preference.\n"
+        + toc["inline"],
+        "## Source coverage\n" + coverage_text(packet.get("coverage")) + "\n"
+        + "\n".join(packet.get("qualifications") or []),
+        f"## Saved question history\nRecent permanent answers:\n" + ("\n".join(history) or "- None recorded") + "\n"
+        + f"Older answers: bash {launcher} view {shlex.quote(run['target'])} --asked --all\n"
+        + f"Read an exact answer: bash {launcher} view --answer RUN",
+        question_head("##", agent) + "\n" + json.dumps(run["hint"], ensure_ascii=True),
+    ) if part)
+    (scratch / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
+    _stage(cache, run, witness=witness, clock=clock, boom=boom, state="rendering",
+           packetPath=str(packet_path), packetTocPath=str(toc_path))
     await _generation_marker(cache, run, wf, witness=witness, clock=clock, boom=boom, room=room)
-    refusal = await _check_answerer_quota(cache, run, quota, witness=witness, clock=clock, boom=boom, room=room)
-    if refusal:
-        with _boom(clock=clock, existing=boom) as authority:
-            _call_fenced(
-                authority,
-                "fail_run",
-                run["runId"],
-                witness=witness,
-                failed_stage="writer",
-                error_code="quota_refused",
-                error_detail=refusal,
-                set_cooldown=True,
-                quota_refused=True,
-                now=clock(),
-            )
-        await complete_markers(cache, run, witness=witness, wf=wf, boom=boom, clock=clock)
-        shutil.rmtree(scratch, ignore_errors=True)
-        return None
-    if not run.get("gathererParent") and wf is not None:
-        _stage(
-            cache,
-            run,
-            witness=witness,
-            clock=clock,
-            boom=boom,
-            gathererParent=await result_parent(wf, run, room=room),
-        )
-    if not resuming:
-        write_json(scratch / "research-input.json", {"packet": packet, "previous": previous, "base": None})
+    if not run.get("answerParent") and wf is not None:
+        _stage(cache, run, witness=witness, clock=clock, boom=boom,
+               answerParent=await result_parent(wf, run, room=room))
 
     async def progress(**changes):
         _progress(cache, run, witness=witness, clock=clock, boom=boom, **changes)
 
-    rendered = await (researcher or gather_research)(run, packet, base=None, wf=wf, progress=progress, room=room)
-    sid = rendered.get("sessionId") or run.get("sessionId")
-    handed = opus_tokens(len(rendered.get("text") or "") + len(rendered.get("outsideText") or ""))
-    asks = await asyncio.to_thread(_gatherer_asks, sid, room=room) if sid else None
-    _stage(
-        cache,
-        run,
-        witness=witness,
-        clock=clock,
-        boom=boom,
-        usage=rendered.get("usage") or {},
-        sessionId=sid,
-        packetPath=(run.get("gathererInputs") or {}).get("packetPath") or str(scratch / "deterministic-packet.txt"),
-        investigator={
-            **(rendered.get("investigator") or run.get("investigator") or {}),
-            "job": run.get("job"),
-            "asks": asks,
-            "handoffTokens": handed,
-        },
-    )
-    latest_row = _row(run["row"])
-    latest_row.registry = packet.get("registry") or []
-    latest_row.quick = packet.get("quick")
-    current = current_reader(latest_row)
-    if asyncio.iscoroutine(current):
-        current = await current
-    if run.get("route") == "direct" and "measurements" in packet:
-        from oc_view_story import _finalize
-
-        packet.setdefault("cut", {})["messages"] = {}
-        packet = _finalize(packet, current)
-    elif isinstance(current, dict):
-        from oc_view_story import _hash
-
-        packet.setdefault("cut", {})["messages"] = {
-            m.get("id") or _hash([m.get("sessionId"), m.get("at"), m.get("text")]): {
-                "sessionId": m.get("sessionId"),
-                "at": m.get("at"),
-                "fingerprint": _hash(m.get("text") or ""),
-                "incorporated": True,
-            }
-            for m in current.get("messages") or []
-        }
-    _stage(cache, run, witness=witness, clock=clock, boom=boom, state="rendering")
-
-    def build(source, material, *, thread=None, gathered=None):
-        return prompt_builder(
-            source,
-            card=run["row"].get("card"),
-            prior=None,
-            current=material,
-            hint=run.get("hint"),
-            now=clock(),
-            state=run["row"].get("state"),
-            thread=thread,
-            gathered=gathered,
-            **({"asker": agent} if agent else {}),
-        )
-
-    handoff = {"packet": packet, "rendered": rendered}
-    trim = None if run["investigator"].get("researchIncomplete") else trim_research
-    prompt, bundle, current = await _within_ceiling(
-        cache,
-        run,
-        None,
-        current,
-        build,
-        witness=witness,
-        trim=trim,
-        wf=wf,
-        progress=progress,
-        ceiling=numbers["ceiling"],
-        handoff=handoff,
-        clock=clock,
-        boom=boom,
-    )
-    packet, rendered, material = handoff["packet"], handoff["rendered"], handoff["material"]
-    thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
-    record = None
-    if thread.get("offered") or material["chosen"]:
-        entries = _entries(cache)
-        dropped = [
-            {
-                "key": key,
-                "hint": (entries.get(key) or {}).get("hint"),
-                "at": ((entries.get(key) or {}).get("account") or {}).get("at"),
-                "reason": "Dropped (oldest first) to fit the answering agent's ceiling",
-            }
-            for key in (run.get("ceiling") or {}).get("earlierDropped") or []
-        ]
-        same = (run.get("base") or {}).get("key") if (run.get("base") or {}).get("sameWords") else None
-        record = {
-            "attached": [],
-            "dropped": [],
-            "missing": [],
-            **material["threadRecord"],
-            "related": [key for key in material["chosen"] if key != same],
-        }
-        record["dropped"] = [*(record.get("dropped") or []), *dropped]
-        if thread.get("offered"):
-            record.update(
-                offered=[
-                    {
-                        **{name: row.get(name) for name in ("n", "key", "question", "at", "characters")},
-                        **({"asker": row["asker"]} if isinstance(row.get("asker"), dict) else {}),
-                        **({"promptAuthor": True} if row.get("promptAuthor") else {}),
-                        **({"older": True, "recordId": row.get("recordId")} if row.get("older") else {}),
-                    }
-                    for row in thread["offered"]
-                ],
-                selectedBy=thread.get("selectedBy"),
-                selected=list(thread.get("selected") or []),
-                bypass=bool(thread.get("bypass")),
-                earlier=list(rendered.get("earlier") or []),
-            )
-    _stage(
-        cache,
-        run,
-        witness=witness,
-        clock=clock,
-        boom=boom,
-        threadRecord=record,
-        handoffTokens=opus_tokens(len(rendered.get("text") or "") + len(rendered.get("outsideText") or "")),
-    )
-    if run.get("route") == "gathered":
-        messages = (bundle.get("cut") or {}).get("messages") or {}
-        bundle["cut"] = _research_cut(packet, bundle, previous)
-        bundle["cut"]["messages"] = messages
-    (scratch / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
     _stage(
         cache,
         run,
@@ -3299,20 +3012,18 @@ async def _tool_generation(
         promptBytes=len(prompt.encode("utf-8")),
         estimatedTokens=opus_tokens(prompt),
     )
-    if answerer is None:
-        from oc_view_answer import answer as answerer
-    account = await answerer(run, prompt, wf=wf, progress=progress, room=room)
+    account = await (answerer or answer)(run, prompt, wf=wf, progress=progress, room=room)
     if account.get("status") != "ready" or not str(account.get("text") or "").strip():
         raise RuntimeError(account.get("error") or "The answering agent returned no useful text.")
     account["runId"] = run["runId"]
-    return account, bundle, packet
+    return account, packet, packet
 
 
 # @beacon[
 #   id=oc_view_run@publish_claimed_run,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Run strictly inside the claiming oc.sh view_run process — synchronous CLI or oc-boom.service awaited child oc.sh view_run --run <id> — after Boom.claim_run returns 'claimed' under that same process's own PID I-9 witness; commits state='publishing' (keeping publication_state='pending'), writes immutable blobs/questions, and commits Boom.publish_account under the owner fence so dead-owner publishing converges cleanly on recover_publish.,
+#   comment=Publish only the claimed run's retained account and coverage: fsync its immutable body and exact per-run question, then commit through Boom.publish_account under the same own-PID fence; recovery never replays generation.,
 # ]
 async def publish_claimed_run(
     run_id: str,
@@ -3434,7 +3145,7 @@ async def publish_claimed_run(
 #   id=oc_view_run@execute_claimed_run,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Run strictly inside the claiming oc.sh view_run process — synchronous CLI or oc-boom.service awaited child oc.sh view_run --run <id> — after Boom.claim_run returns 'claimed' under that same process's own PID I-9 witness; executes gather/write stages under the owner fence with attempt-scoped deliverable folders, commits generation_sha256, and finishes via publish_claimed_run.,
+    #   comment=Execute one claimed full build under its own witness: collect fresh deterministic evidence, call the real shared standing writer once with job intent or one question answerer, fsync account/coverage and publish under the existing fence; retained generation is publication only.,
 # ]
 async def execute_claimed_run(
     run_id: str,
@@ -3445,9 +3156,6 @@ async def execute_claimed_run(
     scratch: Path | str | None = None,
     wf=None,
     gather=None,
-    researcher=None,
-    writer=None,
-    quota=None,
     clock=time.time,
     answerer=None,
     sources=None,
@@ -3459,18 +3167,13 @@ async def execute_claimed_run(
 ) -> dict[str, Any]:
     """Execute one already-claimed Boom run in-process strictly under the claimer's own PID witness."""
     from oc_view_cache import (
-        CEILING_TOKENS,
         ROOT,
         SCRATCH,
         Cache,
-        _usable,
-        account_key,
-        choose_action,
         effective_hint,
         opus_tokens,
-        plan_build,
     )
-    from oc_view_summary import build_prompt, quota_check
+    from oc_view_summary import build_prompt, summarize_one
 
     checked_witness = _require_witness(witness)
     run = run if run is not None else _read_run_view(cache, run_id, room=room, boom=boom)
@@ -3491,8 +3194,7 @@ async def execute_claimed_run(
     async def _run_with_client(active_wf) -> dict[str, Any]:
         watched_wf = _watch_replies(active_wf, cache, run, witness=checked_witness, clock=clock, boom=boom) if active_wf is not None else None
         _stage(cache, run, witness=checked_witness, clock=clock, boom=boom, scratch=str(run_scratch))
-        tool = isinstance(run.get("tools"), dict)
-        draft = _draft(run)
+        tool = not run["is_standing"]
         has_committed_generation = (
             run.get("writerState") == "completed"
             or run.get("writer_state") == "completed"
@@ -3512,14 +3214,11 @@ async def execute_claimed_run(
                 room=room,
                 run=run,
             )
-        if run.get("state") == "summarizing" and not draft and not tool:
+        if run.get("state") == "summarizing" and not tool:
             raise RuntimeError(
                 "The owner stopped during the sealed call and no result was retained. "
                 "The original call was not replayed; its outcome is unobservable."
             )
-        standing_key = account_key(run["program"], None)
-        previous = _entry(cache, run["key"]) or {} if boom is None else {}
-        base = previous if run["key"] == standing_key else {}
         if gather is None:
             from oc_view_story import gather_program as gather_fn
         else:
@@ -3528,8 +3227,6 @@ async def execute_claimed_run(
             from oc_view_story import current_material as read_current
         else:
             read_current = current_reader
-        quota_fn = quota or quota_check
-        bind_quota = quota is None
         prompt_fn = prompt_builder or build_prompt
 
         if tool:
@@ -3539,21 +3236,16 @@ async def execute_claimed_run(
                 watched_wf,
                 witness=checked_witness,
                 gather=gather_fn,
-                researcher=researcher,
                 answerer=answerer,
                 sources=sources,
-                quota=quota_fn,
                 current_reader=read_current,
-                prompt_builder=prompt_fn,
                 clock=clock,
-                previous=previous,
                 boom=boom,
                 room=room,
             )
             if generated is None:
                 return _run_get(cache, run_id, room=room) or run
-            account, bundle, packet, *built_on = generated
-            base = built_on[0] if built_on else base
+            account, bundle, packet = generated
         elif effective_hint(run.get("hint")) is not None:
             raise RuntimeError(
                 "A question is answered in tool mode now; this sealed question build was not started. "
@@ -3565,298 +3257,18 @@ async def execute_claimed_run(
             current = read_current(row_obj)
             if asyncio.iscoroutine(current):
                 current = await current
-            frozen = load_json(run_scratch / "research-input.json")
-            resuming = bool(
-                run.get("route") == "gathered"
-                and frozen
-                and (
-                    (run.get("seats") or {}).get("gatherer")
-                    or (run.get("sessionId") and run.get("manifestPath") and run.get("gathererSocket"))
-                )
-            )
-            if resuming:
-                packet = frozen["packet"]
-                previous = frozen.get("previous") or previous
-                base = frozen.get("base") or {}
-                _stage(cache, run, witness=checked_witness, clock=clock, boom=boom, resumeGatherer=True)
-            else:
-                if run["kind"] == "probe" and gather_fn.__module__ == "oc_view_story":
-                    from oc_view_story import probe_program
-
-                    metadata = await probe_program(
-                        run["target"],
-                        wf=watched_wf,
-                        previous_cut=previous.get("cut"),
-                        purpose_sources=previous.get("purposeSources"),
-                    )
-                    card_purpose_changed = (
-                        previous.get("cardPurpose") is not None
-                        and previous["cardPurpose"] != _purpose(run["row"].get("card"))
-                    )
-                    purpose = True if card_purpose_changed else metadata.get("purposeChanged")
-                    action = choose_action(
-                        previous,
-                        run["configuration"],
-                        probe={"changed": metadata.get("changed"), "purposeChanged": purpose},
-                        refresh=run.get("refresh", False),
-                        now=clock(),
-                    )
-                    if not action.get("kind"):
-                        await complete_markers(cache, run, witness=checked_witness, wf=watched_wf, boom=boom, clock=clock)
-                        next_at = action.get("nextAutomaticAt")
-                        held = None
-                        if next_at:
-                            base_id = (previous.get("build") or {}).get("runId")
-                            base_run = _run_get(cache, base_id, room=room) if base_id else None
-                            built_from = (base_run or {}).get("startedAt") or (previous.get("account") or {}).get("at")
-                            held = _held_changes(metadata, previous.get("cut"), built_from)
-                        return _no_generation(
-                            cache,
-                            run,
-                            run_scratch,
-                            action.get("reason"),
-                            clock,
-                            witness=checked_witness,
-                            boom=boom,
-                            freshness="metadata-only",
-                            nextAutomaticAt=next_at,
-                            heldChanges=held,
-                        )
-                    if action["kind"] != "probe":
-                        _stage(
-                            cache,
-                            run,
-                            witness=checked_witness,
-                            clock=clock,
-                            boom=boom,
-                            kind=action["kind"],
-                            regather=action.get("regather", False),
-                            reason=action.get("reason"),
-                        )
-                packet = await gather_fn(
-                    run["target"],
-                    wf=watched_wf,
-                    card=run["row"].get("card"),
-                    sessions=run["row"].get("members"),
-                    previous_cut=previous.get("cut"),
-                    packet=None,
-                    regather=run.get("regather", False),
-                    delta=False,
-                    current=current,
-                    changes_cut=base.get("cut") if _usable(base) else None,
-                    earlier_records=True,
-                )
-                _fit_frame(cache, run, packet, CEILING_TOKENS, witness=checked_witness, clock=clock, boom=boom)
-                purpose_changed = bool(
-                    previous.get("purposeFingerprint")
-                    and packet.get("purposeFingerprint") != previous["purposeFingerprint"]
-                )
-                if run["kind"] in ("probe", "delta") or (purpose_changed and not run.get("regather")):
-                    action = choose_action(
-                        previous,
-                        run["configuration"],
-                        probe={"changed": packet.get("changed"), "purposeChanged": purpose_changed},
-                        refresh=run.get("refresh", False),
-                        now=clock(),
-                    )
-                    if not action.get("kind") or action["kind"] == "probe":
-                        await complete_markers(cache, run, witness=checked_witness, wf=watched_wf, boom=boom, clock=clock)
-                        return _no_generation(
-                            cache,
-                            run,
-                            run_scratch,
-                            action.get("reason") or "No eligible new program records; the known account was reused.",
-                            clock,
-                            witness=checked_witness,
-                            boom=boom,
-                        )
-                    _stage(
-                        cache,
-                        run,
-                        witness=checked_witness,
-                        clock=clock,
-                        boom=boom,
-                        kind=action["kind"],
-                        regather=action.get("regather", False),
-                        reason=action.get("reason"),
-                    )
-                direct = prompt_fn(
-                    packet,
-                    card=run["row"].get("card"),
-                    prior=None,
-                    current=current,
-                    hint=run.get("hint"),
-                    now=clock(),
-                    state=run["row"].get("state"),
-                )
-                changes = packet.get("changes")
-                plan = plan_build(
-                    {"kind": run["kind"], "regather": run.get("regather"), "reason": run.get("reason")},
-                    estimated=opus_tokens(direct),
-                    base=base,
-                    configuration=run["configuration"],
-                    now=clock(),
-                    changes_estimated=opus_tokens(changes.get("text") or "") if changes else None,
-                )
-                _stage(
-                    cache,
-                    run,
-                    witness=checked_witness,
-                    clock=clock,
-                    boom=boom,
-                    route=plan["route"],
-                    kind=plan["kind"],
-                    reason=plan["reason"],
-                    plan=plan,
-                    baseKey=(standing_key if plan["kind"] == "delta" else None),
-                )
-            _stage(
-                cache,
-                run,
-                witness=checked_witness,
-                clock=clock,
-                boom=boom,
-                observedCut=packet.get("cut"),
-                gatheringAction=run.get("route"),
+            packet = await gather_fn(
+                run["target"], wf=watched_wf, card=run["row"].get("card"),
+                sessions=run["row"].get("members"), current=current, earlier_records=True, room=room,
             )
             await _generation_marker(cache, run, watched_wf, witness=checked_witness, clock=clock, boom=boom, room=room)
-            route = None
-            if writer is None:
-                from oc_view_summary import _writer, summarize_one
-
-                model = run["configuration"]["model"]
-                route = await asyncio.to_thread(
-                    _writer().capture_route,
-                    **({"model": model} if "/" in model else {}),
-                )
-            refusal, quota_line = await asyncio.to_thread(quota_fn, **({"route": route} if bind_quota and route else {}))
-            _stage(cache, run, witness=checked_witness, clock=clock, boom=boom, quota=quota_line)
-            if refusal:
-                with _boom(clock=clock, existing=boom) as authority:
-                    _call_fenced(
-                        authority,
-                        "fail_run",
-                        run_id,
-                        witness=checked_witness,
-                        failed_stage="writer",
-                        error_code="quota_refused",
-                        error_detail=refusal,
-                        set_cooldown=True,
-                        quota_refused=True,
-                        now=clock(),
-                    )
-                await complete_markers(cache, run, witness=checked_witness, wf=watched_wf, boom=boom, clock=clock)
-                shutil.rmtree(run_scratch, ignore_errors=True)
-                return _run_get(cache, run_id, room=room) or run
-            delta = run["kind"] == "delta"
-            bundle, trim = packet, None
-            if run["route"] == "direct":
-                packet.pop("changes", None)
-            if run["route"] == "gathered":
-                from oc_view_research import gather_research, trim_research
-
-                if not run.get("gathererParent") and watched_wf is not None:
-                    _stage(
-                        cache,
-                        run,
-                        witness=checked_witness,
-                        clock=clock,
-                        boom=boom,
-                        gathererParent=await result_parent(watched_wf, run, room=room),
-                    )
-                active_researcher = researcher or gather_research
-                if not resuming:
-                    packet["references"] = await _standing_references(packet, watched_wf, run_scratch)
-                    write_json(
-                        run_scratch / "research-input.json",
-                        {"packet": packet, "previous": previous, "base": base if delta else None},
-                    )
-
-                async def progress(**changes):
-                    _progress(cache, run, witness=checked_witness, clock=clock, boom=boom, **changes)
-
-                selected = await active_researcher(
-                    run,
-                    packet,
-                    base=base if delta else None,
-                    wf=watched_wf,
-                    progress=progress,
-                    room=room,
-                )
-                orientation = packet.get("orientation") or ""
-                if orientation and orientation in selected.get("text", ""):
-                    orientation = ""
-                bundle = {k: v for k, v in packet.items() if k != "changes"}
-                bundle.update(selected, orientation=orientation, history="", overlays="")
-                _stage(
-                    cache,
-                    run,
-                    witness=checked_witness,
-                    clock=clock,
-                    boom=boom,
-                    usage=selected.get("usage") or {},
-                    sessionId=selected.get("sessionId") or run.get("sessionId"),
-                    investigator=selected.get("investigator") or run.get("investigator"),
-                )
-                trim = trim_research
-            latest_row = _row(run["row"])
-            latest_row.registry = packet.get("registry") or []
-            latest_row.quick = packet.get("quick")
-            current = read_current(latest_row)
-            if asyncio.iscoroutine(current):
-                current = await current
-            if run["route"] == "direct" and "measurements" in bundle:
-                from oc_view_story import _finalize
-
-                bundle.setdefault("cut", {})["messages"] = {}
-                bundle = _finalize(bundle, current)
-            elif isinstance(current, dict) and current.get("messages"):
-                from oc_view_story import _hash
-
-                bundle.setdefault("cut", {})["messages"] = {
-                    m.get("id") or _hash([m.get("sessionId"), m.get("at"), m.get("text")]): {
-                        "sessionId": m.get("sessionId"),
-                        "at": m.get("at"),
-                        "fingerprint": _hash(m.get("text") or ""),
-                        "incorporated": True,
-                    }
-                    for m in current.get("messages") or []
-                }
-            _stage(cache, run, witness=checked_witness, clock=clock, boom=boom, state="rendering")
-            prior = base.get("account") if delta else None
-
-            def build(source, material):
-                return prompt_fn(
-                    source,
-                    card=run["row"].get("card"),
-                    prior=prior,
-                    current=material,
-                    hint=run.get("hint"),
-                    now=clock(),
-                    state=run["row"].get("state"),
-                )
-
-            prompt, bundle, current = await _within_ceiling(
-                cache,
-                run,
-                bundle,
-                current,
-                build,
-                witness=checked_witness,
-                trim=trim,
-                wf=watched_wf,
-                clock=clock,
-                boom=boom,
+            bundle = packet
+            _stage(cache, run, witness=checked_witness, clock=clock, boom=boom,
+                   state="rendering", kind="full", route="direct")
+            prompt = prompt_fn(
+                packet, card=run["row"].get("card"), current=current,
+                now=clock(), state=run["row"].get("state"),
             )
-            if run["route"] == "gathered":
-                messages = (bundle.get("cut") or {}).get("messages") or {}
-                bundle["cut"] = _research_cut(
-                    packet,
-                    bundle,
-                    base if delta else previous,
-                    changes=packet.get("changes") if delta else None,
-                )
-                bundle["cut"]["messages"] = messages
             (run_scratch / "prompt.txt").write_text(prompt, encoding="utf-8", newline="\n")
             _stage(
                 cache,
@@ -3865,17 +3277,17 @@ async def execute_claimed_run(
                 clock=clock,
                 boom=boom,
                 state="summarizing",
+                writer_state="running",
+                attempt_key=f"boom:{run_id}:write:1",
                 promptCharacters=len(prompt),
                 promptBytes=len(prompt.encode("utf-8")),
                 estimatedTokens=opus_tokens(prompt),
             )
 
-            def call():
-                with writer_slot(cache.directory.parent):
-                    call_args = (prompt, run["configuration"]["model"], run["configuration"]["effort"])
-                    return writer(*call_args) if writer is not None else summarize_one(*call_args, route=route)
-
-            account = await asyncio.to_thread(call)
+            account = await asyncio.to_thread(
+                summarize_one, prompt, run["configuration"]["model"], run["configuration"]["effort"],
+                attested_job_start=True,
+            )
             if account.get("status") != "ready" or not str(account.get("text") or "").strip():
                 error_code = account.get("error_code") or "writer_failed"
                 error_detail = account.get("error") or "The account writer returned no useful text."
@@ -3920,10 +3332,11 @@ async def execute_claimed_run(
             boom=boom,
             state="generated",
             writer_state="completed",
-            writer_kind=("tool_answerer" if tool else "sealed_opencode"),
+            writer_kind=("tool_answerer" if tool else account["writer_kind"]),
             writer_model=account.get("model"),
             writer_effort=account.get("effort"),
             writer_seconds=account.get("seconds"),
+            actual_tokens=_actual_tokens(account),
             writer_completed_at=clock(),
             generation_path=draft_path,
             generation_sha256=draft_sha,
@@ -4450,28 +3863,20 @@ async def measure(
     return 0, lines
 
 
+# @beacon[
+#   id=oc-view-run@main,
+#   slice_labels=opc-boom,opc-basic,
+#   kind=ast,
+#   comment=Service worker CLI for one recorded run or publication recovery under its own witness; no direct program build, queue producer or manifest-measure route remains.,
+# ]
 def main(argv: list[str] | None = None) -> int:
-    """Boom runner CLI:
-    - ``--run ID`` (worker child or direct claim): claims via Boom.claim_run under own PID witness
-      and runs execute_claimed_run (queued->launching) or publish_claimed_run (recover_publish).
-    - ``--publish-only --run ID``: claims recover_publish under own PID witness and publishes.
-    - ``--queue --program TARGET``: enqueues a queued run via Boom.enqueue_run with zero spawn.
-    - ``--measure ID``: measures a tool-mode gatherer hand-off against the answering ceiling.
-    """
-    from oc_view_cache import POLICY, ROOT, SCRATCH, Cache, account_key, effective_hint, tool_numbers
-    from oc_view_summary import DEFAULT_MODEL, model_choice
+    """Claim a queued worker or publication recovery under this process's own witness."""
+    from oc_view_cache import ROOT, SCRATCH
 
     parser = argparse.ArgumentParser(
-        description="Boom worker runner: claim and execute/publish under own PID witness, queue runs, or measure manifests"
+        description="Boom service worker: claim and execute or recover publication under its own PID witness"
     )
-    parser.add_argument("--program", help="target program handle or recorded session socket")
-    parser.add_argument("--run", help="run id to claim and execute (or recover-publish) in this process")
-    parser.add_argument("--queue", action="store_true", help="enqueue a queued Boom run without spawning a worker")
-    parser.add_argument("--programless", action="store_true", help="explicitly declare a programless Boom run")
-    parser.add_argument("--exclusions", default=None, help="comma-separated excluded model families for --programless")
-    parser.add_argument("--hint", default=None, help="question hint (tool mode)")
-    parser.add_argument("--refresh", action="store_true", help="force full rebuild")
-    parser.add_argument("--operation-id", default=None, help="stable operation id for dedup")
+    parser.add_argument("--run", required=True, help="run id to claim and execute or recover-publish in this process")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--scratch", type=Path, default=SCRATCH)
     parser.add_argument(
@@ -4479,90 +3884,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="claim recover_publish under this process's witness and publish retained generation",
     )
-    parser.add_argument(
-        "--measure",
-        metavar="RUN",
-        help="render RUN's gatherer manifest as the owner will and print its size against ceiling C",
-    )
     args = parser.parse_args(argv)
-
-    if args.measure:
-        async def measured():
-            from oc_seal import SealClient
-
-            async with SealClient() as wf:
-                return await measure(args.measure, root=args.root, wf=wf)
-
-        code, lines = asyncio.run(measured())
-        print("\n".join(lines), file=sys.stderr if code == 2 else sys.stdout)
-        return code
-
-    if args.run:
-        try:
-            outcome = claim_and_run(
-                args.run,
-                root=args.root,
-                scratch=args.scratch,
-                publish_only=bool(args.publish_only),
-            )
-        except Exception as error:
-            if _is_wake_signal_error(error):
-                print(f"boom_wake_signal_failed: {error}", file=sys.stderr)
-                return 1
-            raise
-        if outcome["status"] in ("already_claimed", "not_claimable", "owner_lost", "already_terminal"):
-            print(f"{args.run}: {outcome['status']}")
-            return 0
-        return int(outcome["exit_code"])
-
-    if args.publish_only:
-        parser.error("--publish-only requires --run")
-
-    if not args.program and not args.programless:
-        parser.error("provide --run ID, --measure ID, or --program TARGET (or --programless)")
-
-    hint = effective_hint(args.hint)
-    tool = hint is not None
-    prog_uuid = "programless" if args.programless else canonical_program(args.program, root=args.root)
-    cache = Cache(prog_uuid, root=args.root, scratch=args.scratch)
-    if tool:
-        tools = tool_numbers(None)
-        key = account_key(cache.directory.name, hint, tools=True)
-        configuration = {"mode": "tools", "policy": POLICY}
-        mode = "tools"
-    else:
-        tools = None
-        model, effort = model_choice(DEFAULT_MODEL)
-        key = account_key(cache.directory.name, None)
-        configuration = {"model": model, "effort": effort, "policy": POLICY}
-        mode = "summary"
-
     try:
-        result = request(
-            cache,
-            key=key,
-            configuration=configuration,
-            row={"handle": args.program or "programless", "title": args.program or "programless"},
-            hint=hint,
-            mode=mode,
-            refresh=bool(args.refresh),
-            tools=tools,
-            operation_id=args.operation_id,
-            programless=bool(args.programless),
-            exclusions=args.exclusions,
-            synchronous=not args.queue,
+        outcome = claim_and_run(
+            args.run, root=args.root, scratch=args.scratch, publish_only=bool(args.publish_only),
         )
     except Exception as error:
         if _is_wake_signal_error(error):
             print(f"boom_wake_signal_failed: {error}", file=sys.stderr)
             return 1
         raise
-    if args.queue:
-        if result and result.get("runId"):
-            print(result["runId"])
-            return 0
-        return 1
-    return 0 if result and result.get("state") == "ready" else 1
+    if outcome["status"] in ("already_claimed", "not_claimable", "owner_lost", "already_terminal"):
+        print(f"{args.run}: {outcome['status']}")
+        return 0
+    return int(outcome["exit_code"])
 
 
 if __name__ == "__main__":

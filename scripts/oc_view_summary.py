@@ -604,15 +604,15 @@ def question_head(level, asker, *, dans="Dan's question") -> str:
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=One sealed generation of the standing account on the owner-admitted writer route with zero wall-clock deadline; typed WriterError maps to summary_result while unexpected failures propagate visibly.,
+#   comment=One unchanged shared-writer call with explicit default-false job intent, exact prompts and truthful returned backend/model evidence; typed WriterError remains visible and requested models never become observed models.,
 # ]
-def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
+def summarize_one(prompt: str, model: str, effort: str, *, attested_job_start=False) -> dict:
     """The standing account's one sealed call on the owner-admitted route, with zero wall-clock deadline."""
     native = _writer()
     writer_err = getattr(native, "WriterError", None)
     try:
         answer = native.write(SYSTEM, prompt, model, effort,
-                              **({"route": route} if route is not None else {}))
+                              **({"attested_job_start": True} if attested_job_start else {}))
     except Exception as error:
         if writer_err is not None and isinstance(error, writer_err):
             code = getattr(error, "detail_code", None) or f"writer_{getattr(error, 'status', 'failed')}"
@@ -622,10 +622,15 @@ def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
     if not text:
         return summary_result("unavailable", model=model, effort=effort,
                               error="The summary writer returned no text", error_code="writer_empty_text")
+    route = answer.get("route") if isinstance(answer.get("route"), dict) else {}
+    backend = route.get("backend")
     return {"status": "ready", "error": None, "text": text, "seconds": answer.get("seconds"),
-            "usage": answer.get("usage") or {}, "model": answer.get("model") or model,
-            "effort": answer.get("effort") or effort, "account": answer.get("account"),
-            "route": answer.get("route"), "cached": False, "at": time.time()}
+            "usage": answer.get("usage"),
+            "model": None if route.get("modelEvidence") == "requested" else answer.get("model"),
+            "effort": answer.get("effort"), "account": answer.get("account"),
+            "requestedModel": model, "requestedEffort": effort,
+            "writer_kind": {"claude": "sealed_claude", "opencode": "sealed_opencode"}.get(backend, "none"),
+            "route": route or None, "cached": False, "at": time.time()}
 
 
 def summary_result(status, *, model=None, effort=None, error=None, error_code=None) -> dict:
