@@ -12,6 +12,25 @@ Use OpenCode's declared v2 catalog, exact provider id, endpoint, package and mod
 
 Provider policy belongs in `config/allocator-providers.json`, read by `allocator_providers.py`: maker family, subscription pool, allowed models, exact background-work classifications, refusal codes and published start gates. Transport routes belong in the proxy's `config/transport_routes.json`; OpenCode provider settings belong in `config/opencode.json`.
 
+For proxy refusal handling, author the provider's actual codes and text rules under
+`refusals.providers.<provider id>` in `config/allocator-providers.json`; the existing
+`allocator_providers.proxy_refusal_kind` reads that table. The route's
+`proxy_refusal_mode` selects `429_only`, `all_errors` or null in
+`config/transport_routes.json`; the provider refusal row's `proxy_mode` supplies
+the corresponding classification mode. Keep account-limit and risk-control stop
+signs distinct from transient capacity. A route's `max_retries` and
+`retry_budget_s` set its optional retry cap and time budget. A null retry cap uses
+the shared cap; a null time budget adds no route-specific time limit.
+Connection failures retain the shared retry count and are outside the route's
+status-retry time budget.
+
+The Manager loads published proxy changes with `proxy/oc_payload_proxy.sh reload`
+for warm worker handoff; `restart` is a cold systemd restart. Inspect the reload
+report and actual worker/source identity: source publication is not a
+running-generation receipt. An unmatched path uses the route table's
+`default_upstream`, with its original path unchanged; the current default is
+Anthropic, not an implicit route for a newly added provider.
+
 Catalog providers normally need settings; custom compatible providers declare their package, endpoint and model capabilities. OAuth uses the native login flow; API-key plans use the native credential store. A provider twin for concurrent accounts needs its own declared integration and routes. Public labels and registry references are not credentials.
 
 An agent's model, context limits and effort must match its exact catalog entry. Context profiles live in the declared profile configuration; CAST [ap:DDXU5A] owns the supported helper order and choices. A provider hookup does not change that order.
