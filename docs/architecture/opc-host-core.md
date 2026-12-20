@@ -52,7 +52,7 @@ flowchart TB
     SPAWN["restart._default_spawn_host<br/>sudo -n systemctl start oc-claude-host@id.service<br/>id is the driver's held operation id"]
     UNIT["Type=notify · NotifyAccess=main<br/>Slice=engine-room.slice · KillMode=process<br/>Restart=no · TimeoutStartSec=infinity<br/>ExecStart claude_host.sh --operation-id %i serve"]
     HOST["claude_host.py serve<br/>service_environment('claude-host') across exec keeps NOTIFY_SOCKET<br/>host.lock; adoption; adopted I/O; socket bind; READY=1"]
-    RESULT["One direct unit-state read<br/>ActiveState, SubState, Result, MainPID, InvocationID<br/>capture MainPID witness after notify; record before completion"]
+    RESULT["One direct unit-state read<br/>ActiveState, SubState, Result, MainPID, InvocationID, ControlGroup<br/>match MainPID kernel cgroup to ControlGroup<br/>capture witness after notify; record before completion"]
     CLAUDE["channels.spawn without scoped spawner<br/>Claude child uses setsid, inherits host cgroup<br/>no dedicated Claude generation scope"]
     NEON["Neon scoped spawner<br/>gated child moved to its own engine-room.slice scope<br/>see opc-neon-host.md"]
     ENTRY --> DRIVER --> INSTALL --> SPAWN --> UNIT --> HOST --> RESULT
@@ -60,7 +60,7 @@ flowchart TB
     HOST --> NEON
 ```
 
-The instance's kernel cgroup under `engine-room.slice` is independent of the caller's Neon scope, tools slice or `/init.scope`. The starter checks the one MainPID's cgroup, not a process scan. `host_argv` and `escape_host` remain for non-Claude-host callers only. No production host `Popen`, ready pipe, per-start environment file or phase-based operation lookup remains; `spawn_fn` and the rig's pipe are test-only. A missing `health.operation_id` is a named refusal, not a phase lookup.
+The instance's kernel cgroup under `engine-room.slice` is independent of the caller's Neon scope, tools slice or `/init.scope`. The starter compares the one MainPID's kernel cgroup with that instance's systemd-reported `ControlGroup` from the same unit read, without constructing a slice path or scanning processes. `host_argv` and `escape_host` remain for non-Claude-host callers only. No production host `Popen`, ready pipe, per-start environment file or phase-based operation lookup remains; `spawn_fn` and the rig's pipe are test-only. A missing `health.operation_id` is a named refusal, not a phase lookup.
 
 ## 3. Warm handoff: stop the host, not its native generations
 
@@ -91,7 +91,8 @@ sequenceDiagram
     N->>N: Adopt recorded generations; start I/O; bind Unix socket
     N-->>S: READY=1 through NOTIFY_SOCKET
     S-->>D: Synchronous start job outcome, without deadline
-    D->>S: One read of ActiveState, SubState, Result, MainPID, InvocationID
+    D->>S: One read of ActiveState, SubState, Result, MainPID, InvocationID, ControlGroup
+    D->>K: Match this MainPID's kernel cgroup to the reported ControlGroup
     D->>K: Capture whole witness from this MainPID
     D->>R: record_successor_witness before completion
     D->>R: phase = completed, or aborted for a retained account-selection refusal

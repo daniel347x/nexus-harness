@@ -297,7 +297,7 @@ def _install_host_template() -> None:
 #   id=opc@default_spawn_host,
 #   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Production start only: sudo -n systemctl start oc-claude-host@<held operation_id>.service waits for Type=notify, then one unit-state read supplies MainPID and the start result. The template passes --operation-id %i. No host Popen, ready pipe, phase lookup or tools-slice escape; no timeout or second recovery.,
+#   comment=Production start only: sudo -n systemctl start oc-claude-host@<held operation_id>.service waits for Type=notify, then one unit-state read supplies MainPID, ControlGroup and the start result; that MainPID's kernel cgroup must match systemd's ControlGroup. The template passes --operation-id %i. No host Popen, ready pipe, phase lookup or tools-slice escape; no timeout or second recovery.,
 # ]
 def _default_spawn_host(
     *,
@@ -305,7 +305,7 @@ def _default_spawn_host(
     root: Path,
     socket_path: Path,
 ) -> int:
-    """Start the held operation's instance synchronously; return its notified main PID."""
+    """Start the held instance; return its notified MainPID after matching its kernel cgroup to ControlGroup."""
     import oc_engine
     from memory_cap_exec import cgroup
 
@@ -323,7 +323,7 @@ def _default_spawn_host(
         detail = f"{type(exc).__name__}: {exc}"
 
     after = oc_engine.unit_state(
-        unit, properties=("ActiveState", "SubState", "Result", "MainPID", "InvocationID"),
+        unit, properties=("ActiveState", "SubState", "Result", "MainPID", "InvocationID", "ControlGroup"),
     )
     active = after.get("active_state")
     result = after.get("result")
@@ -333,7 +333,7 @@ def _default_spawn_host(
             actual_cgroup = cgroup(pid)
         except OSError as exc:
             raise RestartError(f"host_container_not_known: {exc}", code="host_container_not_known") from exc
-        if actual_cgroup != f"/engine-room.slice/{unit}":
+        if actual_cgroup != after.get("control_group"):
             raise RestartError(
                 f"host_container_mismatch: {actual_cgroup!r} is not the started instance",
                 code="host_container_mismatch",

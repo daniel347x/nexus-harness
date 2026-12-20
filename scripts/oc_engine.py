@@ -294,7 +294,7 @@ def install_commands(
 #   id=oc-engine@unit_state,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read live systemd unit properties via systemctl show on the unit's owner manager (system or --user, inheriting installed XDG_RUNTIME_DIR with zero code fallback and zero built-in timeout): returns exact LoadState, UnitFileState, ActiveState, SubState, Result, NRestarts, InvocationID (empty -> None), MainPID, ExecMainCode, and ExecMainStatus (absent/0 -> None), or ok=False with error on read failure.,
+#   comment=Read live systemd unit properties via systemctl show on the unit's owner manager (system or --user, inheriting installed XDG_RUNTIME_DIR with zero code fallback and zero built-in timeout): returns exact LoadState, UnitFileState, ActiveState, SubState, Result, NRestarts, InvocationID (empty -> None), MainPID, requested ControlGroup (empty or absent -> None), ExecMainCode, and ExecMainStatus (absent/0 -> None), or ok=False with error on read failure.,
 # ]
 def unit_state(
     name: str = f"{UNIT}.service",
@@ -303,7 +303,7 @@ def unit_state(
     properties: Sequence[str] = SHOWN,
     run: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Read live systemd properties via `systemctl show` on the unit's owner manager (zero timeout of its own)."""
+    """Read live systemd properties, including ControlGroup when requested, on the owner manager with no timeout."""
     cmd = ["systemctl", *(["--user"] if user else []), "show"]
     for prop in properties:
         cmd.extend(["-p", prop])
@@ -358,6 +358,7 @@ def unit_state(
         "n_restarts": int(restarts_raw) if restarts_raw.isdigit() else None,
         "invocation_id": inv_raw if inv_raw else None,
         "main_pid": int(main_raw) if main_raw.isdigit() and int(main_raw) > 0 else None,
+        "control_group": seen.get("ControlGroup") or None,
         "exec_main_code": exec_main_code,
         "exec_main_status": exec_main_status,
         "command": cmd,

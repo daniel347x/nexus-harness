@@ -36,13 +36,17 @@ class Systemd:
         self.calls = []
         self.result, self.active, self.rc = result, active, rc
         self.cgroup = "/engine-room.slice/oc-neon-caller-g1.scope"
+        self.control_group = None
+        self.cgroup_reads = []
         self.unit = None
         self.text = None
         self.starts = 0
         self.reads = 0
         monkeypatch.setattr(restart.subprocess, "run", self.run)
         monkeypatch.setattr(restart.subprocess, "Popen", self.no_popen)
-        monkeypatch.setattr(memory_cap_exec, "cgroup", lambda pid="self": self.cgroup)
+        monkeypatch.setattr(
+            memory_cap_exec, "cgroup", lambda pid="self": self.cgroup_reads.append(pid) or self.cgroup,
+        )
         monkeypatch.setattr(oc_engine, "stable_entry", lambda rel, **kw: HERE.parent / rel)
 
     def no_popen(self, *args, **kwargs):
@@ -58,7 +62,8 @@ class Systemd:
             self.starts += 1
             self.unit = argv[4]
             assert self.text is not None
-            self.cgroup = f"/engine-room.slice/{self.unit}"
+            self.control_group = f"/engine.slice/engine-room.slice/{self.unit}"
+            self.cgroup = self.control_group
             return SimpleNamespace(returncode=self.rc, stdout="", stderr="Misleading message text")
         if argv[:2] == ["systemctl", "show"]:
             self.reads += 1
@@ -69,6 +74,8 @@ class Systemd:
                     f"ActiveState={self.active}\nSubState={'running' if self.active == 'active' else 'failed'}\n"
                     f"Result={self.result}\nMainPID={WITNESS['pid'] if self.active == 'active' else 0}\n"
                     "InvocationID=test-invocation\n"
+                    + (f"ControlGroup={self.control_group}\n"
+                       if "ControlGroup" in argv and self.control_group is not None else "")
                 ),
                 stderr="",
             )
@@ -100,11 +107,66 @@ def test_production_start_from_neon_scope_uses_instance_notify_and_no_pipe(tmp_p
     assert report["new_host"] == WITNESS
     assert report["ready"]["operation_id"] == "the-held-operation"
     assert manager.unit == "oc-claude-host@the-held-operation.service"
-    assert manager.cgroup == f"/engine-room.slice/{manager.unit}"
+    assert manager.cgroup == manager.control_group == f"/engine.slice/engine-room.slice/{manager.unit}"
     assert manager.reads == manager.starts == 1
     assert "--operation-id %i" in manager.text
     assert "--_ready-fd" not in manager.text
     assert restart_record.read_operations(tmp_path / "host", "stranded-start")["phase"] == "starting_new"
+
+
+@pytest.mark.parametrize("kind", ["start", "warm", "account"])
+def test_nested_systemd_control_group_completes_with_successor_witness(tmp_path, monkeypatch, kind):
+    """The real start and unit reader use the manager's path, not a reconstructed slice path."""
+    from test_u3_restart_account_switch import _setup_accounts_fixture
+
+    manager = Systemd(monkeypatch)
+    options = {}
+    engine = None
+    if kind == "account":
+        fixture = _setup_accounts_fixture(tmp_path)
+        engine = fixture["engine_store"]
+        options = {key: fixture[key] for key in (
+            "engine_store", "registry_file", "auth_reader", "profile_reader",
+        )}
+        options.update(account_target="work", expected_active="personal")
+
+    def capture(pid):
+        assert pid == WITNESS["pid"]
+        assert manager.starts == manager.reads == 1
+        row = restart_record.read_operations(tmp_path / "host", "nested-slice-operation")
+        assert row["phase"] == "starting_new" and row["new_host_pid"] is None
+        return dict(WITNESS)
+
+    try:
+        report = restart.run_restart(
+            kind, root=tmp_path / "host", socket_path=tmp_path / "h.sock",
+            operation_id="nested-slice-operation", target_commit="a" * 40,
+            health_fn=lambda: {"host_pid": 42,
+                               "process_witness": {"pid": 42, "pid_start": 7, "boot_id": "old"},
+                               "operation_id": "old-operation"},
+            open_pidfd_fn=lambda *args: ("gone", None),
+            read_process_fn=lambda *args: "gone",
+            capture_witness_fn=capture,
+            **options,
+        )
+    finally:
+        if engine is not None:
+            engine.close()
+    assert report["phase"] == "completed" and report["new_host"] == WITNESS
+    assert report["ready"]["operation_id"] == "nested-slice-operation"
+    row = restart_record.read_operations(tmp_path / "host", "nested-slice-operation")
+    assert row["phase"] == "completed" and row["new_host_pid"] == WITNESS["pid"]
+    assert manager.control_group == manager.cgroup
+    assert manager.cgroup != f"/engine-room.slice/{manager.unit}"
+    assert manager.cgroup_reads == [WITNESS["pid"]]
+    show = [argv for argv, _ in manager.calls if argv[:2] == ["systemctl", "show"]]
+    assert show == [[
+        "systemctl", "show", "-p", "ActiveState", "-p", "SubState", "-p", "Result",
+        "-p", "MainPID", "-p", "InvocationID", "-p", "ControlGroup", manager.unit,
+    ]]
+    assert manager.starts == manager.reads == 1
+    if kind == "account":
+        assert report["selection_answer"] == "committed"
 
 
 def test_install_and_reload_precede_verified_old_main_stop(tmp_path, monkeypatch):
@@ -375,6 +437,7 @@ def test_failed_template_reload_leaves_old_host_untouched(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("wrong", [
     "/init.scope", "/engine-room-tools.slice/a.scope", "/engine-room.slice/oc-neon-other-g1.scope",
+    "/engine-room.slice/oc-claude-host@the-held-operation.service",
 ])
 def test_notified_host_in_wrong_container_is_not_a_successful_escape(tmp_path, monkeypatch, wrong):
     manager = Systemd(monkeypatch)
@@ -384,6 +447,29 @@ def test_notified_host_in_wrong_container_is_not_a_successful_escape(tmp_path, m
     assert raised.value.code == "host_container_mismatch"
     assert raised.value.code not in restart._NEW_HOST_DIED_CODES
     assert manager.starts == 1
+
+
+@pytest.mark.parametrize("reported", [None, ""])
+def test_missing_reported_control_group_does_not_use_a_constructed_path(tmp_path, monkeypatch, reported):
+    manager = Systemd(monkeypatch)
+    run = manager.run
+
+    def omit_group(argv, **kwargs):
+        if argv[:2] == ["systemctl", "show"]:
+            manager.control_group = reported
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(restart.subprocess, "run", omit_group)
+    monkeypatch.setattr(
+        memory_cap_exec, "cgroup", lambda pid: "/engine-room.slice/oc-claude-host@the-held-operation.service",
+    )
+    with pytest.raises(restart.RestartError) as raised:
+        start(tmp_path)
+    assert raised.value.code == "host_container_mismatch"
+    assert raised.value.code not in restart._NEW_HOST_DIED_CODES
+    assert manager.starts == manager.reads == 1
+    row = restart_record.read_operations(tmp_path / "host", "the-held-operation")
+    assert row["phase"] == "failed_uncertain" and row["new_host_pid"] is None
 
 
 @pytest.mark.parametrize(("first_result", "first_active", "starts"), [
