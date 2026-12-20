@@ -9,8 +9,9 @@ and `store_modules = ["alloc"]`.
   - OpenCode `start`/`pre_effect`: validates declared/supplied `pool` and optional `pool_read`;
     enforces Desk D-368's 5-step fail-closed OpenRouter check against `openrouter_min_remaining_usd`
     (zero stored balance, zero code default, zero env override); enforces Kimi R17's
-    `unclosed_sessions` concurrency gate via `allocator_providers.pool_start_gate(pool)` and
-    `sessions_open_pool_idx` (`pool_at_limit`).
+    `unclosed_sessions` gate identifier via `allocator_providers.pool_start_gate(pool)`, counting
+    `Room.active_sessions(engine='opencode', pool)` inside the transaction (`pool_at_limit`).
+  - OpenCode resume from a park rechecks the stored birth pool; idle and everyday parks hold no slot.
 - `X1` (`phase="record"`):
   - OpenCode `mode="start"` only (with non-null `session`): records F3's immutable birth columns
     `sessions.pool` and `sessions.pool_read` inside the enclosing `"state"` transaction. Zero writes
@@ -435,7 +436,7 @@ def _serialize_pool_read(
 #   id=engine.alloc.fillers@build_f3_fillers,
 #   slice_labels=opc-allocator,opc-engine,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=F3 CoreExtensions filler factory binding X1 (H2 Neon start/resume gate via engine.neon_gate.require_open, Desk D-368 fail-closed OpenRouter check, Kimi R17 unclosed-session count over sessions_open_pool_idx on start and pre_effect, and immutable OpenCode birth sessions.{pool,pool_read} recording with zero alloc table writes) and X7 (direct atomic delegation to Allocator.on_program_sealed). The Kimi pool_start_gate counts Room.active_sessions(engine='opencode', pool) and also gates an OpenCode resume-from-parked on the stored birth pool, never rewriting pool/pool_read.,
+#   comment=F3 CoreExtensions filler factory binding X1 (H2 Neon start/resume gate via engine.neon_gate.require_open, Desk D-368 fail-closed OpenRouter check, Kimi R17 active-session count through Room.active_sessions on start and pre_effect, and immutable OpenCode birth sessions.{pool,pool_read} recording with zero alloc table writes) and X7 (direct atomic delegation to Allocator.on_program_sealed). The Kimi pool_start_gate counts Room.active_sessions(engine='opencode', pool) and also gates an OpenCode resume-from-parked on the stored birth pool, never rewriting pool/pool_read.,
 # ]
 def _check_pool_start_gate(tx: Any, pool: str, *, provider_path: str | Path | None) -> None:
     """Kimi R17 pool_start_gate over Room.active_sessions(engine='opencode', pool) (a parked row holds no slot)."""
@@ -453,7 +454,7 @@ def _check_pool_start_gate(tx: Any, pool: str, *, provider_path: str | Path | No
         raise StateRefused(
             "pool_at_limit",
             f"pool {pool!r} has reached concurrency limit {limit}: "
-            f"{len(ids)} open session(s) ({', '.join(ids)})",
+            f"{len(ids)} active session(s) ({', '.join(ids)})",
             details={
                 "pool": pool,
                 "limit": limit,

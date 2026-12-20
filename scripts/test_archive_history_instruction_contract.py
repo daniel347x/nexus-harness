@@ -1,4 +1,4 @@
-"""Source-data checks for archive command shapes and History transaction teaching."""
+"""Source-data checks for archive, History and active-pool instruction wording."""
 
 import ast
 from pathlib import Path
@@ -138,3 +138,38 @@ def test_history_archive_beacon_includes_the_parked_capture_inventory():
     inventory = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_neon_inventory_from_room")
     readers = {node.func.attr for node in ast.walk(inventory) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
     assert {"open_sessions", "parked_sessions", "purges_active", "session"} <= readers
+
+
+def test_subscription_guide_counts_active_pool_rows_not_every_unclosed_row():
+    guide = _text("docs/subscription-providers.md")
+    paragraph = next(line for line in guide.splitlines() if line.startswith("Kimi's R17 gate"))
+    assert "counts active OpenCode rows" in paragraph
+    assert "Both idle and everyday parks leave that count" in paragraph
+    assert "not a count of busy model turns" in paragraph
+
+
+def test_reference_pool_gate_preserves_the_active_inventory():
+    section = _text("docs/REFERENCE.md").split("**Seat choice and posture display", 1)[1].split("Canonical procedure", 1)[0]
+    assert "counts active OpenCode rows" in section
+    assert "idle and everyday parks are excluded" in section
+
+
+def test_f3_documentation_distinguishes_gate_identifier_from_its_reader():
+    source = _text("scripts/engine/alloc/fillers.py")
+    tree = ast.parse(source)
+    assert "Room.active_sessions" in ast.get_docstring(tree)
+    assert "unclosed_sessions" in ast.get_docstring(tree)
+    beacon = source.split("id=engine.alloc.fillers@build_f3_fillers,", 1)[1].split("def _check_pool_start_gate(", 1)[0]
+    assert "unclosed-session count" not in beacon
+    helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_check_pool_start_gate")
+    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and node.func.attr == "active_sessions" for node in ast.walk(helper))
+
+
+def test_pool_limit_message_names_the_rows_it_counted():
+    tree = ast.parse(_text("scripts/engine/alloc/fillers.py"))
+    helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_check_pool_start_gate")
+    literals = " ".join(node.value for node in ast.walk(helper)
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str))
+    assert "active session(s)" in literals
+    assert "open session(s)" not in literals

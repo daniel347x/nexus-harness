@@ -2009,8 +2009,9 @@ usage answer (failed or partial reads are `not known`, never free capacity), hon
 `closed_families`, `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`).
 Background admission uses `background_seat_policy` (`neon_allowed` / `check_launch` over
 `config/allocator-providers.json`'s `background_work` table plus one-hop parent/fork-source `seat` and `row`, zero
-dedicated DB table). Kimi's R17 gate counts unclosed rows for its pool inside the start transaction against the
-declared concurrency limit. Dan's three protections (Claude cap 50, D5 quota admission, Manager fork limit 12) are read
+dedicated DB table). Kimi's R17 gate counts active OpenCode rows for its pool inside the start transaction against the
+declared concurrency limit; idle and everyday parks are excluded. A parked resume rechecks the stored birth pool.
+Dan's three protections (Claude cap 50, D5 quota admission, Manager fork limit 12) are read
 from `scripts/.oc_config.json` at the start act. OpenRouter cash is closed at C7 under Dan `[ap:IS1M0D]`. See
 [subscription-providers.md](subscription-providers.md).
 Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].
