@@ -532,7 +532,7 @@ def compose_seal(
 #   id=oc_seal@finish,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single post-commit seal executor: stop every non-caller pair, keep failed stop and session-read receipts as warnings without skipping one-way account capture or requested board strip and star clear, then attempt the caller's stop last with the same receipt rule. The committed seal stands; already_sealed refuses before finish and is not a re-entry.,
+#   comment=Single post-commit seal executor: stop every non-caller pair, keep every stop exception (including transport and session-read failures) as a failed-receipt warning without skipping one-way account capture or requested board strip and star clear, then attempt the caller's stop last with the same receipt rule. BaseException propagates. The committed seal stands; already_sealed refuses before finish and is not a re-entry.,
 # ]
 async def finish(
     answer: Mapping[str, Any],
@@ -553,7 +553,7 @@ async def finish(
     out_meta: dict[str, Any] | None = None,
     landed_writes: list[str] | None = None,
 ) -> list[str]:
-    """Finish this fresh seal: failed stop receipts warn, one-way writes run, and caller stop is last; no replay."""
+    """Finish this fresh seal: stop exceptions warn, one-way writes run, and caller stop is last; no replay."""
     prog_id, core = _parse_program(program)
     closed_pairs = list(answer["closed"])
     others = [(sid, gen) for sid, gen in closed_pairs if sid != caller]
@@ -563,7 +563,7 @@ async def finish(
     def _stop_pair(sid: str, gen: int | None) -> None:
         try:
             stop_session_engine(store, sid, gen, engine_stop=engine_stop, room=room)
-        except (RuntimeError, StoreError, OSError) as err:
+        except Exception as err:  # noqa: BLE001 — every failed stop receipt must leave the committed seal's writes reachable
             warnings.append(
                 f"engine stop failed for {sid}: status={getattr(err, 'status', None)!r}, "
                 f"code={getattr(err, 'code', None)!r}, pids={getattr(err, 'pids', None)!r}, "
