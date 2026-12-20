@@ -275,7 +275,9 @@ def run_once(
             gen = row.get("generation")
             if row.get("close_requested_at") is not None:
                 continue
-            if row.get("seat") in STANDING_SEATS:
+            # Logical-open already excludes everyday parks. A standing seat stays excluded from crash recovery,
+            # but its idle-parked holder is admitted: this is its one non-crash wake (spec [ap:8A9S5O] rev 14).
+            if row.get("seat") in STANDING_SEATS and row.get("parked_reason") != "idle":
                 continue
             prog = row.get("program")
             if prog is not None:
@@ -359,7 +361,7 @@ def run_once(
 #   id=opc@oc_session_recover.main,
 #   slice_labels=opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Crashed-session continuation act (act 8 / CH-R): scans open Claude and Neon sessions via Room, checks OS I-9 read_process and Room.recovery_work, sends one narrow 3-field recovery resume RPC per candidate as attested job:oc-session-recover so CH-R and X20 decide in core, emits one keyed recover-loop notice to role:inbox on already_auto_recovered, and installs its systemd unit/timer via X-12 oc_tripwire.check_timer_registry_for_enable deriving manager solely from the ONE unit registry.,
+#   comment=Crashed-session continuation act (act 8 / CH-R) and the idle-park wake: scans logical-open Claude and Neon sessions via Room (everyday parks excluded; an idle-parked held standing seat admitted, spec [ap:8A9S5O] rev 14, while unparked standing seats stay excluded), checks OS I-9 read_process and Room.recovery_work, sends one narrow 3-field recovery resume RPC per candidate as attested job:oc-session-recover so CH-R and X20 decide in core, emits one keyed recover-loop notice to role:inbox on already_auto_recovered, and installs its systemd unit/timer via X-12 oc_tripwire.check_timer_registry_for_enable deriving manager solely from the ONE unit registry.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(

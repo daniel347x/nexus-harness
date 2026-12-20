@@ -948,6 +948,7 @@ def test_seat_and_seat_holders():
             "engine": "claude",
             "program": None,
             "close_requested_at": None,
+            "parked_reason": None,
             "seat_input": 55,
         }
 

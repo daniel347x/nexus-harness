@@ -1928,7 +1928,7 @@ class Room:
         """Current holder of one seat via idx_sessions_seat_held, or status no_holder."""
         target = _non_empty_str(seat, "seat")
         rows = self._sql_read(
-            "SELECT id, seat, seat_number, engine, program, close_requested_at, seat_input "
+            "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
             "FROM sessions INDEXED BY idx_sessions_seat_held WHERE holds_seat = 1 AND seat = ?",
             (target,),
             tx=tx,
@@ -1945,6 +1945,7 @@ class Room:
                 "engine": row["engine"],
                 "program": row["program"],
                 "close_requested_at": row["close_requested_at"],
+                "parked_reason": row["parked_reason"],
                 "seat_input": row["seat_input"],
             }
         )
@@ -1961,7 +1962,7 @@ class Room:
         if prefix is not None:
             upper = _prefix_upper_bound(prefix)
             rows = self._sql_read(
-                "SELECT id, seat, seat_number, engine, program, close_requested_at, seat_input "
+                "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
                 "FROM sessions INDEXED BY idx_sessions_seat_held "
                 "WHERE holds_seat = 1 AND seat >= ? AND seat < ? ORDER BY seat ASC",
                 (prefix, upper),
@@ -1969,7 +1970,7 @@ class Room:
             )
         else:
             rows = self._sql_read(
-                "SELECT id, seat, seat_number, engine, program, close_requested_at, seat_input "
+                "SELECT id, seat, seat_number, engine, program, close_requested_at, parked_reason, seat_input "
                 "FROM sessions INDEXED BY idx_sessions_seat_held "
                 "WHERE holds_seat = 1 AND seat >= '' ORDER BY seat ASC",
                 (),
@@ -1983,6 +1984,7 @@ class Room:
                 "engine": row["engine"],
                 "program": row["program"],
                 "close_requested_at": row["close_requested_at"],
+                "parked_reason": row["parked_reason"],
                 "seat_input": row["seat_input"],
             }
             for row in rows

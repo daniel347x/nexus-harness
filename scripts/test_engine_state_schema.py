@@ -862,11 +862,12 @@ def test_field_rows_name_each_column_once():
         "oc-export.service": ("job:oc-export", ["own_failure", "notice"]),
         "oc-vitals.service": ("job:oc-vitals", ["own_failure"]),
         "oc-wfsize.service": ("job:oc-wfsize", ["own_failure", "notice"]),
+        "oc-park.service": ("job:oc-park", ["own_failure", "idle_park"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 42
+    assert isinstance(raw_actors, list) and len(raw_actors) == 43
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 42
+    assert len(loaded_actors) == 43
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",

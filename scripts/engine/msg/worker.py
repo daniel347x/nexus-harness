@@ -101,7 +101,7 @@ def _target_program_lifecycle(tx: Any, to_addr: str, target_session: Mapping[str
 #   id=msg@inspect_recipient,
 #   slice_labels=opc-mail,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Single pure delivery-aware recipient-eligibility evaluator shared by MailWorker.check_claim_predicates and Room.recipient_disposition: validates recipient and messages.delivery strictly, evaluates Priorities 1-14 (programs, seats, sessions, close_requested_at, first_input_gate, generation, I-9 OS process, and 38d5b2e59 delivery-aware Neon prompt holds), and returns closed disposition, blocking_state, deliverable_now, action_needed, and claim_reason.,
+#   comment=Single pure delivery-aware recipient-eligibility evaluator shared by MailWorker.check_claim_predicates and Room.recipient_disposition: validates recipient and messages.delivery strictly, evaluates Priorities 1-14 (programs, seats, sessions, sessions.row_is_closed (flag or everyday park) and the idle-park hold, first_input_gate, generation, I-9 OS process, and 38d5b2e59 delivery-aware Neon prompt holds), and returns closed disposition, blocking_state, deliverable_now, action_needed, and claim_reason.,
 # ]
 def inspect_recipient(
     tx: Any,
@@ -263,8 +263,8 @@ def inspect_recipient(
 
     assert sess is not None
 
-    # Priority 8: close requested on resolved holder / target session.
-    if sess["close_requested_at"] is not None:
+    # Priority 8: closed resolved holder / target session (flag set or everyday park: sessions.row_is_closed).
+    if state_sessions.row_is_closed(sess):
         if target_kind == "program":
             disp, action = "holder_closed", "resume_required"
         elif target_kind == "standing_seat":
@@ -276,6 +276,20 @@ def inspect_recipient(
             deliverable_now=False,
             action_needed=action,
             claim_reason="session_closed",
+            program=prog_id,
+            program_lifecycle=program_lifecycle,
+            holder_row=sess,
+            session=sess,
+        )
+
+    # Priority 8b: an idle-parked holder / target is held, never delivered and never gone: its process and slot are
+    # freed and only the one admitted wake (session recovery / explicit resume -> next_generation) unparks it.
+    if sess["parked_reason"] == "idle":
+        return _result(
+            disposition="parked_idle",
+            deliverable_now=False,
+            action_needed="resume_or_recover",
+            claim_reason="session_parked_idle",
             program=prog_id,
             program_lifecycle=program_lifecycle,
             holder_row=sess,
@@ -552,6 +566,12 @@ def format_delivery_disposition(
         return _pack(
             "neon_prompt_open",
             f"⚠️ neon_prompt_open: {label} to {target}{holder_clause} is waiting (blocking_state={blocking_state})",
+        )
+    if disposition == "parked_idle":
+        return _pack(
+            "parked_idle",
+            f"⚠️ parked_idle: {label} stored (waiting), NOT delivered — {target}{holder_clause} is idle-parked; "
+            "it is delivered after recovery or an explicit resume unparks it",
         )
     if disposition in ("holder_process_gone", "process_gone"):
         return _pack(
@@ -1253,7 +1273,7 @@ def pass_one(
     with store.write("state") as tx:
         if target_session["engine"] == "opencode":
             fresh_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (target_session["id"],)).fetchone()
-            if fresh_row is None or fresh_row["close_requested_at"] is not None:
+            if fresh_row is None or state_sessions.row_is_closed(fresh_row):
                 return {"claimed": True, "outcome": "target_unavailable_before_mark", "message_id": mid}
             fresh_sess = dict(fresh_row)
             exclusions, ex_err = _read_effective_exclusions(tx, fresh_sess)

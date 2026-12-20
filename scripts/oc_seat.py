@@ -46,7 +46,14 @@ from engine.alloc import fillers as f3_fillers  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.refusals.store import record_refusal_after_rollback  # noqa: E402
 from engine.room import Room  # noqa: E402
-from engine.state import StateRefused, close_write_modules, messages as state_messages, sessions as state_sessions  # noqa: E402
+from engine.state import (  # noqa: E402
+    StateRefused,
+    close_write_modules,
+    messages as state_messages,
+    park_write_modules,
+    resume_write_modules,
+    sessions as state_sessions,
+)
 from engine.store import StaleBuildError, Store  # noqa: E402
 
 
@@ -1322,12 +1329,12 @@ def _precheck_opencode_f3(
             raise StateRefused("pool_start_gate_unreadable", str(exc)) from None
         if limit is not None:
             active_room = room if room is not None else Room.over(store)
-            open_ans = active_room.open_sessions(engine="opencode", live=False)
+            open_ans = active_room.active_sessions(engine="opencode", live=False)
             if not isinstance(open_ans, dict) or open_ans.get("ok") is not True:
                 err = (open_ans or {}).get("error") if isinstance(open_ans, dict) else {}
                 raise StateRefused(
                     (err or {}).get("code") or "unknown_coverage",
-                    (err or {}).get("message") or "failed to read open OpenCode sessions for pool start gate",
+                    (err or {}).get("message") or "failed to read active OpenCode sessions for pool start gate",
                 )
             ids = [
                 str(item["id"])
@@ -2103,12 +2110,34 @@ def _attest_app_dan_door(
     return f"app:{bare_unit}"
 
 
+class EngineStopFailed(RuntimeError):
+    """A native stop without a success receipt, carrying the native status, code, pids and detail.
+
+    `code` is the native code when it names one, else `not_known` / `close_stuck` from the status, else
+    `malformed_close_reply`, so every door reports the same structured refusal.
+    """
+
+    def __init__(self, message: str, *, status: Any = None, code: Any = None, pids: Any = None, detail: Any = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.pids = pids
+        self.detail = detail
+        if isinstance(code, str) and code.strip():
+            self.code = code.strip()
+        elif status in ("not_known", "close_stuck"):
+            self.code = str(status)
+        else:
+            self.code = "malformed_close_reply"
+
+
 def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
-    """Require a structured `close_task.stop_generation` success reply; raise RuntimeError visibly otherwise."""
+    """Require a structured `close_task.stop_generation` success reply; raise EngineStopFailed visibly otherwise."""
     if not isinstance(res, Mapping):
-        raise RuntimeError(
+        raise EngineStopFailed(
             f"{engine} engine stop failed for {sid} "
-            f"(status=invalid, code=invalid_reply, pids=[], detail={res!r})"
+            f"(status=invalid, code=invalid_reply, pids=[], detail={res!r})",
+            pids=[],
+            detail=res,
         )
     status = res.get("status")
     if status in ("already_absent", "orphans_ended"):
@@ -2116,9 +2145,13 @@ def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
     code = res.get("code")
     pids = res.get("pids")
     detail = res.get("detail")
-    raise RuntimeError(
+    raise EngineStopFailed(
         f"{engine} engine stop failed for {sid} "
-        f"(status={status!r}, code={code!r}, pids={pids!r}, detail={detail!r})"
+        f"(status={status!r}, code={code!r}, pids={pids!r}, detail={detail!r})",
+        status=status,
+        code=code,
+        pids=pids,
+        detail=detail,
     )
 
 
@@ -3108,11 +3141,13 @@ def launch_manager_session(
         holder_data = _require_room_session(room, holder_id, live=True)
         # Dan's attested press is the hand-over itself (§3.5 case 6): the holder it read is named in the CAS.
         # A terminal launch carries no identity, so it only bootstraps a seat no holder can act on (case 4).
+        # Closed (flag or everyday park) or a gone process; an idle-parked holder is not dead (spec [ap:8A9S5O] rev 14).
         can_replace = attested_app_start or (
-            holder_data.get("close_requested_at") is not None
+            Room.session_is_closed(holder_data)
             or (
                 holder_data.get("engine") in ("claude", "antigravity")
                 and holder_data.get("process") == "gone"
+                and holder_data.get("parked_reason") != "idle"
             )
         )
         if not can_replace:
@@ -3460,6 +3495,18 @@ def launch_manager_sub_session(
 #   kind=ast,
 #   comment=LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork: enforces --before <messageID> and R9 fill check, commits pre_effect_start, forks natively, inherits caller_row.get('effort') strictly (never an untransmitted --variant), forwards explicit row (or None when omitted) in start_args, and inserts the child via sessions.start.,
 # ]
+def _active_manager_forks(store: Store, tx: Any, caller_id: str) -> list[dict[str, Any]]:
+    """The caller's active manager_fork rows inside `tx`, through Room.active_sessions (the held-slot read)."""
+    ans = Room.over(store).active_sessions(parent=caller_id, role="manager_fork", tx=tx, live=False)
+    if not isinstance(ans, dict) or ans.get("ok") is not True:
+        err = (ans or {}).get("error") if isinstance(ans, dict) else {}
+        raise StateRefused(
+            (err or {}).get("code") or "unknown_coverage",
+            (err or {}).get("message") or "failed to read active manager forks",
+        )
+    return list(ans.get("items") or [])
+
+
 def _run_opencode_self_fork(
     *,
     store: Store,
@@ -3595,10 +3642,8 @@ def _run_opencode_self_fork(
                     if not admit["proved"]:
                         raise StateRefused(admit["code"], admit["reason"])
             if fork_role == "manager_fork" and max_forks is not None:
-                open_rows = tx.execute(
-                    "SELECT id FROM sessions WHERE parent = ? AND role = 'manager_fork' AND close_requested_at IS NULL",
-                    (caller_id,),
-                ).fetchall()
+                # Held fork slots are the active read (parked forks hold none; spec [ap:8A9S5O] rev 14).
+                open_rows = _active_manager_forks(store, tx, caller_id)
                 if len(open_rows) >= max_forks:
                     open_ids = ", ".join(r["id"] for r in open_rows)
                     raise StateRefused(
@@ -3676,10 +3721,7 @@ def _run_opencode_self_fork(
         # Check Manager count race inside step 4 transaction as well as inside X1 fillers.
         count_exceeded = False
         if fork_role == "manager_fork" and max_forks is not None:
-            open_rows = tx.execute(
-                "SELECT id FROM sessions WHERE parent = ? AND role = 'manager_fork' AND close_requested_at IS NULL",
-                (caller_id,),
-            ).fetchall()
+            open_rows = _active_manager_forks(store, tx, caller_id)
             open_fork_ids = [r["id"] for r in open_rows]
             count_exceeded = len(open_rows) >= max_forks
 
@@ -4840,11 +4882,75 @@ def cmd_quick(
         _close_if_owned(target_store, owned)
 
 
+def _parked_stop_guard(sid: str, sess: Mapping[str, Any], conn: Any) -> None:
+    """The parked stop guard before any resume of a parked row (spec [ap:8A9S5O] rev 14, 'Stop that did not finish').
+
+    Claude/Neon: a gone process passes; an alive one gets the existing stop retry and passes only on its success
+    receipt (already_absent / orphans_ended); 'not known' refuses with nothing retried. OpenCode: the existing
+    interrupt, whose own answer says whether a turn was live. Writes nothing.
+    """
+    engine = sess["engine"]
+    if engine == "opencode":
+        try:
+            _stop_session_engine("opencode", sid, None, host=conn)
+        except RuntimeError as exc:
+            raise StateRefused("parked_stop_pending", f"parked session {sid!r} interrupt failed: {exc}") from None
+        return
+    process = sess.get("process")
+    if process == "gone":
+        return
+    if process != "alive":
+        raise StateRefused(
+            "process_not_known",
+            f"parked session {sid!r} process is {process!r}; nothing retried, nothing unparked",
+        )
+    try:
+        _stop_session_engine(engine, sid, sess.get("generation"), host=conn)
+    except RuntimeError as exc:
+        raise StateRefused(
+            "parked_stop_pending",
+            f"parked session {sid!r} is still stopping ({exc}); refused until its process is gone",
+        ) from None
+
+
+def _unpark_opencode(
+    sid: str,
+    sess: Mapping[str, Any],
+    *,
+    store: Store,
+    room: Room,
+    host: Any,
+    caller: str | None,
+) -> dict[str, Any]:
+    """OpenCode resume of a parked row: parked stop guard, then Core sessions.unpark in resume_write_modules().
+
+    Not a start: no generation, no X12 birth gate, no birth-column rewrite; the bound X1 resume gate runs inside
+    sessions.unpark while the row is still parked, and a refusal rolls the clear back.
+    """
+    program = sess.get("program")
+    if program is not None:
+        prog = _require_room_program(room, program)
+        if prog.get("lifecycle") != "open":
+            raise StateRefused("program_not_open", f"program {program} lifecycle is {prog.get('lifecycle')!r}")
+    _parked_stop_guard(sid, sess, host)
+    with store.write(resume_write_modules()) as tx:
+        res = state_sessions.unpark(tx, session=sid, caller=caller, generation=None)
+    return {
+        "session": sid,
+        "engine": "opencode",
+        "program": program,
+        "generation": None,
+        "unparked": res["changed"],
+        "previous_reason": res["previous_reason"],
+        "reply": {},
+    }
+
+
 # @beacon[
 #   id=oc-seat@resume_session,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE admitted generation-resume act (D-3 & B2): enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' via F4 is_dan_door refusing dan_door_required on missing/loopback/legacy doors, or attested job:oc-login-watch act 'login_resume' on Claude non-Manager), normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, records post-rollback refusals into refusals_events, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
+#   comment=ONE admitted resume act (D-3 & B2; spec [ap:8A9S5O] rev 14): FIRST enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' via F4 is_dan_door refusing dan_door_required on missing/loopback/legacy doors, or attested job:oc-login-watch act 'login_resume' on Claude non-Manager, refusing session_parked on any parked row); only then OpenCode branches: unparked -> not_offered, parked -> parked stop guard (its interrupt) + Core sessions.unpark in resume_write_modules() (no generation, no birth write). A parked Claude/Neon row passes the parked stop guard (gone passes; alive gets the existing stop retry and proceeds only on its success receipt; not known refuses) before the host resume, whose next_generation unparks in the same tx. Then normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, records post-rollback refusals into refusals_events, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
 # ]
 def resume_session(
     sid: str,
@@ -4878,26 +4984,8 @@ def resume_session(
         eff_pool = sess.get("pool")
         eff_login = sess.get("login")
         eff_model = model if model is not None else sess.get("model")
-        if engine == "opencode":
-            detail = f"session {sid!r} runs on opencode which has no generation resume"
-            _record_seat_refusal(
-                target_store,
-                act="resume",
-                code="not_offered",
-                engine=engine,
-                model=eff_model,
-                pool=eff_pool,
-                login=eff_login,
-                program=sess.get("program"),
-                session=sid,
-                detail=detail,
-            )
-            raise oc_backend.SeatError(
-                f"❌ not_offered: {detail}",
-                oc_backend.EXIT_ERROR,
-                code="not_offered",
-            )
-        if engine not in ("claude", "antigravity"):
+        parked_reason = sess.get("parked_reason")
+        if engine not in ("claude", "antigravity", "opencode"):
             raise oc_backend.SeatError(
                 f"❌ invalid_engine: unsupported engine {engine!r}",
                 oc_backend.EXIT_ERROR,
@@ -4991,6 +5079,27 @@ def resume_session(
                         oc_backend.EXIT_ERROR,
                         code="no_authority",
                     )
+                if parked_reason is not None:
+                    # Login failover moves active work only; a parked row is never login-resumed.
+                    detail = f"job:oc-login-watch never resumes a parked session ({sid!r} is {parked_reason}-parked)"
+                    _record_seat_refusal(
+                        target_store,
+                        act="resume",
+                        code="session_parked",
+                        engine=engine,
+                        model=eff_model,
+                        pool=eff_pool,
+                        login=eff_login,
+                        program=program,
+                        session=sid,
+                        caller=caller_actor,
+                        detail=detail,
+                    )
+                    raise oc_backend.SeatError(
+                        f"❌ session_parked: {detail}",
+                        oc_backend.EXIT_ERROR,
+                        code="session_parked",
+                    )
             else:
                 detail = f"attested actor {unit_kind}:{bare_unit} may not resume sessions"
                 _record_seat_refusal(
@@ -5056,6 +5165,30 @@ def resume_session(
                     oc_backend.EXIT_ERROR,
                     code="no_authority",
                 )
+
+        # Only after authority: OpenCode has no generation resume; a parked OpenCode row is unparked.
+        if engine == "opencode":
+            if parked_reason is None:
+                detail = f"session {sid!r} runs on opencode which has no generation resume"
+                _record_seat_refusal(
+                    target_store,
+                    act="resume",
+                    code="not_offered",
+                    engine=engine,
+                    model=eff_model,
+                    pool=eff_pool,
+                    login=eff_login,
+                    program=program,
+                    session=sid,
+                    caller=caller_actor,
+                    detail=detail,
+                )
+                raise oc_backend.SeatError(
+                    f"❌ not_offered: {detail}",
+                    oc_backend.EXIT_ERROR,
+                    code="not_offered",
+                )
+            return _unpark_opencode(sid, sess, store=target_store, room=target_room, host=host, caller=caller_actor)
 
         # Normalize model & optional explicit effort without forcing --variant.
         explicit_model_arg = model
@@ -5200,6 +5333,10 @@ def resume_session(
 
         exp_gen = sess.get("generation") if expect_generation is None else expect_generation
         conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
+        if parked_reason is not None:
+            # Parked stop guard: a parked generation still alive gets the existing stop retry first (no unpark, no
+            # start); only its success receipt lets the resume proceed, and next_generation unparks in its own tx.
+            _parked_stop_guard(sid, sess, conn)
         if engine == "claude":
             rpc_params: dict[str, Any] = {
                 "execution_id": sid,
@@ -5291,7 +5428,10 @@ def cmd_resume(
             "agent": None,
             "root": res.get("program"),
         })
-    print(f"{a.sid} generation={res['generation']}")
+    if res.get("engine") == "opencode":
+        print(f"{a.sid} unparked (was {res.get('previous_reason')})")
+    else:
+        print(f"{a.sid} generation={res['generation']}")
     return 0
 
 
@@ -5361,10 +5501,86 @@ def close_session(
 
 
 # @beacon[
+#   id=oc-seat@park_session,
+#   slice_labels=opc-seat-lifecycle,opc-session-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=The everyday-close door module (spec [ap:8A9S5O] rev 14) behind oc.sh seat close, oc.sh room close, the App Close button, oc_claude.cancel and oc_agy.close: Dan door 1 or 2 for an attested app unit; Defect 3 first: a row whose flag is already set is the existing close_session stop retry (never a park), except a Claude/Neon process 'not known', which surfaces process_not_known with no write and no stop. Otherwise Core sessions.park(reason='everyday') in Store.write(park_write_modules()) commits first (null or idle -> everyday; X22 retires the deadline heads), then wait_for_no_passing, then the existing stop (_stop_session_engine) only while park_stop_owed says the parked generation is undrained (OpenCode: its interrupt's own answer). Never writes or clears close_requested_at.,
+# ]
+def park_session(
+    sid: str,
+    *,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
+    by: str | None = None,
+) -> dict[str, Any]:
+    """Everyday-close `sid`: the Defect-3 stop retry on a flagged row, else park everyday, then the owed stop."""
+    from engine.app.pairings import is_dan_door
+
+    target_store, target_room, owned = _open_store_and_room(store=store, room=room)
+    try:
+        sess = _require_room_session(target_room, sid, live=False)
+        engine = sess["engine"]
+        if attested_actor:
+            try:
+                unit_kind, bare_unit = identity.attested_unit(environ=env)
+            except IdentityRefused as err:
+                raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
+            if unit_kind == "app" and not is_dan_door(door):
+                raise oc_backend.SeatError(
+                    f"❌ dan_door_required: app:{bare_unit} close requires Dan door 1 or 2, got {door!r}",
+                    oc_backend.EXIT_ERROR,
+                    code="dan_door_required",
+                )
+        if sess.get("close_requested_at") is not None:
+            # Defect 3: an already-requested close is a retry of the terminal close owner, never a park.
+            if engine in ("claude", "antigravity") and sess.get("process") == "not known":
+                raise oc_backend.SeatError(
+                    f"❌ process_not_known: session {sid!r} has close requested and its process is not known; "
+                    "nothing retried, nothing written",
+                    oc_backend.EXIT_ERROR,
+                    code="process_not_known",
+                )
+            res = close_session(
+                sid, store=target_store, room=target_room, host=host, env=env,
+                attested_actor=attested_actor, door=door,
+            )
+            return {**res, "route": "close_retry", "parked_reason": sess.get("parked_reason")}
+        try:
+            with target_store.write(park_write_modules()) as tx:
+                parked = state_sessions.park(
+                    tx, session=sid, reason="everyday", by=by, env=env, attested_actor=attested_actor,
+                )
+        except StateRefused as exc:
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+        state_sessions.wait_for_no_passing(target_store, session=sid)
+        generation = parked["parked_generation"]
+        if parked["stop_owed"]:
+            _stop_session_engine(engine, sid, generation, host=host)
+        return {
+            "session": sid,
+            "engine": engine,
+            "generation": generation if generation is not None else sess.get("generation"),
+            "route": "park",
+            "changed": parked["changed"],
+            "parked_reason": parked["reason"],
+            "previous_reason": parked["previous_reason"],
+            "parked_at": parked["parked_at"],
+            "stopped": bool(parked["stop_owed"]),
+            "close_requested_at": None,
+        }
+    finally:
+        _close_if_owned(target_store, owned)
+
+
+# @beacon[
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=CLI close verb delegating directly to close_session with optional attested_actor and door (serving session callers, job:oc-mem-claims, and app:oc-manager-app through ONE close owner).,
+#   comment=CLI verb of oc.sh seat close: the everyday-close door through park_session (Defect-3 stop retry on a flagged row, else park everyday and the owed stop) with optional attested_actor and door; the terminal close owner close_session stays for the cutoffs, the claims timeout and the History purge doors.,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -5376,9 +5592,9 @@ def cmd_close(
     attested_actor: bool = False,
     door: str | None = None,
 ) -> int:
-    """Close session S through I-8 (`close_session`)."""
+    """Everyday-close session S through `park_session` (the Defect-3 retry goes to `close_session`)."""
     try:
-        res = close_session(
+        res = park_session(
             a.sid,
             store=store,
             room=room,
@@ -5390,7 +5606,10 @@ def cmd_close(
     except RuntimeError as exc:
         print(f"❌ engine_stop_failed: {exc}", file=sys.stderr)
         return oc_backend.EXIT_ERROR
-    print(f"closed {a.sid} ({res['engine']})")
+    if res["route"] == "close_retry":
+        print(f"closed {a.sid} ({res['engine']}) — close already requested, stop retried")
+    else:
+        print(f"closed {a.sid} ({res['engine']}) — parked everyday")
     return 0
 
 

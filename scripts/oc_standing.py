@@ -1008,6 +1008,21 @@ def recover(
                     reason = "close_requested"
                     expect_holder = hid
                     expect_holder_generation = sess.get("generation")
+                elif Room.session_is_closed(sess):
+                    # An everyday park is a close for routing: the holder may be replaced, like the flag.
+                    reason = "parked_everyday"
+                    expect_holder = hid
+                    expect_holder_generation = sess.get("generation")
+                elif sess.get("parked_reason") == "idle":
+                    # Session recovery is the one admitted wake of an idle-parked holder; never race or replace it.
+                    outcomes.append({
+                        "role": r,
+                        "seat": seat,
+                        "status": "noop",
+                        "reason": "parked_idle",
+                        "holder": hid,
+                    })
+                    continue
                 elif sess.get("engine") == "opencode":
                     outcomes.append({
                         "role": r,

@@ -750,16 +750,11 @@ def test_wo3_oc_agy_close_composes_x6_waits_for_passing_and_passes_integer_gener
     try:
         assert waiting.wait(timeout=5)
         assert not failures
-        # Atomic close + X6 purges row MUST already be committed while wait_for_no_passing blocks.
-        assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
-        purge_rows = store.read("SELECT target, engine, engine_session_id, state FROM purges WHERE target = ?", (sid,))
-        assert len(purge_rows) == 1
-        assert dict(purge_rows[0]) == {
-            "target": sid,
-            "engine": "antigravity",
-            "engine_session_id": "native-conv-4",
-            "state": "pending",
-        }
+        # The everyday park MUST already be committed while wait_for_no_passing blocks; X22 retires routing and,
+        # unlike the terminal close's X6, writes no History purge-pending row (spec [ap:8A9S5O] rev 14).
+        data = room.session(sid, live=False)["data"]
+        assert (data["parked_reason"], data["close_requested_at"]) == ("everyday", None)
+        assert store.read("SELECT target FROM purges WHERE target = ?", (sid,)) == []
         # Host stop MUST NOT have been called while the message is still 'passing'.
         assert host.calls == []
         with store.write("state") as tx:
@@ -773,9 +768,8 @@ def test_wo3_oc_agy_close_composes_x6_waits_for_passing_and_passes_integer_gener
     assert not failures
     assert len(results) == 1
     assert results[0]["execution_id"] == sid
-    assert results[0]["close"]["changed"] is True
-    assert results[0]["stop"]["status"] == "orphans_ended"
-    assert host.calls == [("antigravity", {"operation": "close", "execution_id": sid, "generation": 4})]
+    assert (results[0]["route"], results[0]["changed"], results[0]["stopped"]) == ("park", True, True)
+    assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 4})]
     assert type(host.calls[0][1]["generation"]) is int
 
 
@@ -794,11 +788,10 @@ def test_wo3_oc_agy_close_accepts_already_absent_and_orphans_ended(real_union_wo
 
     res = oc_agy.close(sid, store=store, host=host, env=ENV)
     assert res["execution_id"] == sid
-    assert res["close"]["changed"] is True
-    assert res["stop"] == reply
-    assert host.calls == [("antigravity", {"operation": "close", "execution_id": sid, "generation": 2})]
-    assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
-    assert store.read("SELECT state FROM purges WHERE target = ?", (sid,))[0]["state"] == "pending"
+    assert (res["route"], res["changed"], res["parked_reason"]) == ("park", True, "everyday")
+    assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 2})]
+    assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
+    assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []  # X22, not X6: no purge-pending
 
 
 @pytest.mark.parametrize(
@@ -885,7 +878,7 @@ def test_wo3_oc_agy_close_refuses_not_known_close_stuck_and_malformed_replies(
     for token in expected_tokens:
         assert token in str(err)
 
-    # Durable I-8 close + X6 purge row remain committed even when engine stop fails.
-    assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
-    assert store.read("SELECT state FROM purges WHERE target = ?", (sid,))[0]["state"] == "pending"
-    assert host.calls == [("antigravity", {"operation": "close", "execution_id": sid, "generation": 5})]
+    # The durable everyday park remains committed even when the engine stop fails; no purge-pending row (X22).
+    assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
+    assert store.read("SELECT state FROM purges WHERE target = ?", (sid,)) == []
+    assert host.calls == [("antigravity", {"operation": "close", "session_id": sid, "generation": 5})]

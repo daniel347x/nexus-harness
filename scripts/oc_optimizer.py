@@ -1578,8 +1578,11 @@ def cmd_resume(
         if sess.get("row") != expected_row:
             print(f"❌ wrong_row: session {session} has row {sess.get('row')!r}, expected {expected_row}")
             return 2
-        if sess.get("close_requested_at") is not None:
-            print(f"❌ close_requested: session {session} already has close requested; start a fresh seat")
+        from engine.room import Room
+
+        if Room.session_is_closed(sess):
+            # An everyday park is a close like the flag; an idle park is not closed and stays warm-resumable.
+            print(f"❌ close_requested: session {session} is closed (close requested or everyday-parked); start a fresh seat")
             return 2
 
         try:
@@ -2257,9 +2260,10 @@ def cmd_once_over(
     ts = _now() if now is None else float(now)
     active_store, active_room, owned = _open_store_and_room(store=store, room=room)
     try:
-        open_ans = active_room.open_sessions(live=False)
+        # The one-hour cutoff counts active rows (slot holders); parked rows hold no process (spec [ap:8A9S5O] rev 14).
+        open_ans = active_room.active_sessions(live=False)
         if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
-            print(f"❌ open_sessions unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'open_sessions failed')}")
+            print(f"❌ active_sessions unreadable: {_room_error(open_ans if isinstance(open_ans, Mapping) else {}, 'active_sessions failed')}")
             return 1
         once_overs = [s for s in open_ans.get("items") or () if s.get("started_by_job") == ONCE_OVER_JOB]
         if once_overs:

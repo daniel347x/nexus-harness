@@ -208,7 +208,7 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
     try:
         waiting.wait()
         assert not failures
-        assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
+        assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
         assert host.calls == []
         with store.write("state") as tx:
             tx.execute("UPDATE messages SET state = 'passed' WHERE id = ?", (msg["id"],))
@@ -218,8 +218,8 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
             tx.execute("UPDATE messages SET state = 'passed' WHERE id = ?", (msg["id"],))
         thread.join()
     assert not failures
-    assert result[0]["close"]["changed"] is True
-    assert host.calls == [("close_session", {"session_id": sid, "generation": 3, "reason": "close"})]
+    assert (result[0]["route"], result[0]["changed"]) == ("park", True)
+    assert host.calls == [("close_session", {"session_id": sid, "generation": 3})]
     assert type(host.calls[0][1]["generation"]) is int
 
 
@@ -249,7 +249,7 @@ def test_cancel_accepts_already_absent_and_orphans_ended(world, reply):
     host = _HostTransport(store, close_reply=reply)
     lines = []
     res = oc_claude.cancel(sid, "done", store=store, host=host, env=ENV, out=lines.append)
-    assert res["stop"] == reply
+    assert (res["route"], res["stopped"]) == ("park", True)
     assert lines == [f"🛑 {sid} closed (done)"]
 
 
@@ -309,7 +309,7 @@ def test_cancel_raises_seat_error_without_printing_closed_on_unestablished_stop(
     for token in expected_tokens:
         assert token in msg
     assert lines == []
-    assert room.session(sid, live=False)["data"]["close_requested_at"] is not None
+    assert room.session(sid, live=False)["data"]["parked_reason"] == "everyday"
 
 
 def test_cancel_cli_exits_nonzero_on_close_stuck(world, monkeypatch, capsys):

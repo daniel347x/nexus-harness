@@ -402,10 +402,10 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         if close:
             return None
         srow = tx.execute(
-            "SELECT role, seat, started_by_job, close_requested_at FROM sessions WHERE id = ?",
+            "SELECT role, seat, started_by_job, close_requested_at, parked_reason FROM sessions WHERE id = ?",
             (caller,),
         ).fetchone()
-        if srow is None or srow["close_requested_at"] is not None:
+        if srow is None or state_sessions.row_is_closed(srow):
             return None
 
         if owes_work:

@@ -2678,7 +2678,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core or F1, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}. Recovery refuses an everyday-parked row (parked_everyday) and admits an idle-parked held standing seat; a parked row's X1 resume gate runs through sessions.unpark while still parked, which clears the park in this same transaction before the generation CAS.,
+#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core or F1, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}. Recovery refuses an everyday-parked row (parked_everyday) and admits an idle-parked held standing seat; a parked row's X1 resume gate runs through sessions.unpark while still parked, which clears the park in this same transaction before the generation CAS. The crash-recovery peer (X20 gate, X1-record recovered_generations) is passed only for an unparked row: an idle wake is not a crash recovery.,
 # ]
 def next_generation(
     tx: Any,
@@ -2844,11 +2844,15 @@ def next_generation(
 
     new_gen = expected_generation + 1
 
+    # Crash-recovery mechanics (the X20 gate and X1-record recovered_generations) apply to unparked rows only: the
+    # recovery job waking an idle park is the non-crash wake, not a crash recovery (spec [ap:8A9S5O] rev 14).
+    crash_peer = attested_peer if (is_recovery and row["parked_reason"] is None) else None
+
     # Resume-from-parked gates while the row is still parked, then clears the park in this same transaction;
     # an ordinary resume of an unparked row keeps its existing X1 resume gate.
     gate_args = dict(
         generation=new_gen,
-        caller=attested_peer,
+        caller=crash_peer,
         requested_model=eff_req_model,
         requested_ladder=eff_req_ladder,
         requested_rung=eff_req_rung,
@@ -2861,7 +2865,7 @@ def next_generation(
     else:
         _x1_resume_gate(tx, exts, row, **gate_args)
 
-    if is_recovery:
+    if crash_peer is not None:
         for _piece, hook in exts.hooks_for("X20"):
             hook(
                 tx,
@@ -2941,7 +2945,7 @@ def next_generation(
             parent=row["parent"],
             program=row["program"],
             seat=row["seat"],
-            caller=attested_peer,
+            caller=crash_peer,
             start_args=start_args,
             native_source=None,
             preflight=preflight,
@@ -2982,7 +2986,7 @@ def clear_run_scope_after_drain(tx: Any, *, session: str, generation: int) -> bo
 #   id=engine.state.sessions@record_process,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host spawn CAS: never writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, and optional engine_session_id or run_scope under generation + pid IS NULL (+ run_scope IS NULL on Neon).,
+#   comment=Core host spawn CAS and one of the two idle_at writers (spec [ap:8A9S5O] rev 14): never writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, idle_at=now (a spawned or resumed generation starts its idle clock) and optional engine_session_id or run_scope under generation + pid IS NULL (+ run_scope IS NULL on Neon). Its close_requested answer treats any park like the flag, so the host stops a process spawned onto a row parked in the gap.,
 # ]
 def record_process(
     tx: Any,
@@ -2994,8 +2998,13 @@ def record_process(
     spool: str,
     engine_session_id: str | None = None,
     run_scope: str | None = None,
+    now: float | None = None,
 ) -> dict[str, bool]:
-    """Record a spawned generation's process witness, new `spool`, and `read_offset = 0`; never writes `boot_id`."""
+    """Record a spawned generation's process witness, new `spool`, `read_offset = 0` and `idle_at`; never writes `boot_id`.
+
+    `close_requested` is True when the flag is set or the row is parked (any reason): either way the host ends the
+    process it just recorded.
+    """
     row = tx.execute(
         "SELECT engine, close_requested_at FROM sessions WHERE id = ?",
         (session,),
@@ -3008,8 +3017,9 @@ def record_process(
         "pid_start = ?",
         "spool = ?",
         "read_offset = 0",
+        "idle_at = ?",
     ]
-    params: list[Any] = [pid, pid_start, spool]
+    params: list[Any] = [pid, pid_start, spool, time.time() if now is None else float(now)]
 
     if engine_session_id is not None:
         set_clauses.append("engine_session_id = CASE WHEN engine_session_id IS NULL THEN ? ELSE engine_session_id END")
@@ -3025,12 +3035,13 @@ def record_process(
 
     cur = tx.execute(f"UPDATE sessions SET {', '.join(set_clauses)} {where}", params)
     latest = tx.execute(
-        "SELECT close_requested_at FROM sessions WHERE id = ?",
+        "SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?",
         (session,),
     ).fetchone()
     return {
         "updated": cur.rowcount == 1,
-        "close_requested": latest is not None and latest["close_requested_at"] is not None,
+        "close_requested": latest is not None
+        and (latest["close_requested_at"] is not None or latest["parked_reason"] is not None),
     }
 
 
@@ -3038,7 +3049,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation (when committed close_requested_at IS NOT NULL and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open-session Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
+#   comment=Core host output-commit CAS and one of the two idle_at writers (spec [ap:8A9S5O] rev 14), enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, idle_at=now only when the host reports turn_ended (the native turn-completion frame: Claude result, Neon session/prompt reply), and coupled Neon replies pinned by passed_to+generation (when the committed row is closed or parked, any reason, and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open unparked Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -3053,13 +3064,22 @@ def record_output(
     clear_claude_model: bool = False,
     neon_replies: Sequence[tuple[str, float | None, str | None]] = (),
     wire_refusal: Mapping[str, Any] | None = None,
+    turn_ended: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13."""
+    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13.
+
+    `turn_ended` is the host's native turn-completion fact for this frame; only then does the commit write `idle_at`.
+    A closed or parked row (any reason) gets the committed-close reply fence and no turn-failure notice.
+    """
     from . import messages
 
+    ts = time.time() if now is None else float(now)
     set_clauses = ["read_offset = ?"]
     params: list[Any] = [read_offset]
+    if turn_ended:
+        set_clauses.append("idle_at = ?")
+        params.append(ts)
     if context_tokens is not None:
         set_clauses.append("context_tokens = ?")
         params.append(context_tokens)
@@ -3088,13 +3108,13 @@ def record_output(
     if cur.rowcount == 0:
         return {"updated": False, "neon_replies_updated": 0}
 
-    ts = time.time() if now is None else float(now)
     exts = identity.load_extension_fillers()
     sess_row = tx.execute(
-        "SELECT role, close_requested_at FROM sessions WHERE id = ?",
+        "SELECT role, close_requested_at, parked_reason FROM sessions WHERE id = ?",
         (session,),
     ).fetchone()
-    close_requested = sess_row["close_requested_at"] is not None
+    # Any park is treated like the flag here: a parked generation's error reply is its stop, not a turn failure.
+    close_requested = sess_row["close_requested_at"] is not None or sess_row["parked_reason"] is not None
 
     neon_replies_updated = 0
     for native_id, replied_at, reply_error in neon_replies:

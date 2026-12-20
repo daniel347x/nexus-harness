@@ -314,12 +314,27 @@ kind = "job"
 unit = "oc-wfsize.service"
 acts = ["own_failure", "notice"]
 
+# The hourly idle park: spec [ap:8A9S5O] rev 14 (oc_park.py; sessions.park(reason='idle') admits only act idle_park).
+[[non_session_actors]]
+id = "job:oc-park"
+kind = "job"
+unit = "oc-park.service"
+acts = ["own_failure", "idle_park"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "oc-optimizer.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-park.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-park.timer"
 halt_class = "pause"
 
 [[units]]

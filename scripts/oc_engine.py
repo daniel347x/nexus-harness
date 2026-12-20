@@ -1464,10 +1464,11 @@ def daily(
     target_store = Store.open() if owned else store
     cutoffs: list[dict[str, Any]] = []
     try:
-        # Read open daily rows strictly via Room.open_sessions(live=False) for the 1-hour cutoff only;
-        # concurrency admission (open and close-requested-but-alive rows) is owned solely by core I-16 sessions.start.
+        # Read active daily rows strictly via Room.active_sessions(live=False) for the 1-hour cutoff only (parked rows
+        # hold no process or slot, spec [ap:8A9S5O] rev 14); concurrency admission (open and close-requested-but-alive
+        # rows) is owned solely by core I-16 sessions.start.
         room = Room.over(target_store)
-        open_ans = room.open_sessions(live=False)
+        open_ans = room.active_sessions(live=False)
         if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
             err_info = open_ans.get("error") if isinstance(open_ans, Mapping) else {}
             return {
@@ -1629,7 +1630,7 @@ def daily(
 #   id=oc-engine@seat_cutoff,
 #   slice_labels=opc-engine,opc-mail,
 #   kind=ast,
-#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A standing seats via Room.seat and Cohort B desk-run rows via Room.open_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules() while reading generation in-tx via Room.session, stops the engine outside SQLite tx via shared oc_seat._stop_session_engine, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
+#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A active standing-seat holders via Room.seat (flag unset, unparked) and Cohort B desk-run rows via Room.active_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules() while reading generation in-tx via Room.session, stops the engine outside SQLite tx via shared oc_seat._stop_session_engine, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
 # ]
 def seat_cutoff(
     store: Any,
@@ -1670,7 +1671,12 @@ def seat_cutoff(
             continue
         data = ans.get("data") or {}
         holder = data.get("holder")
-        if data.get("status") == "held" and holder and data.get("close_requested_at") is None:
+        if (
+            data.get("status") == "held"
+            and holder
+            and data.get("close_requested_at") is None
+            and data.get("parked_reason") is None
+        ):
             sid = str(holder)
             if sid not in seen_ids:
                 seen_ids.add(sid)
@@ -1684,7 +1690,7 @@ def seat_cutoff(
                     }
                 )
 
-    desk_ans = room.open_sessions(role="desk-run", live=False)
+    desk_ans = room.active_sessions(role="desk-run", live=False)
     if not desk_ans.get("ok"):
         err_info = desk_ans.get("error") or {}
         errors.append(
@@ -1692,7 +1698,7 @@ def seat_cutoff(
                 "cohort": "B",
                 "role": "desk-run",
                 "code": str(err_info.get("code") or "room_read_failed"),
-                "message": str(err_info.get("message") or "Room.open_sessions failed"),
+                "message": str(err_info.get("message") or "Room.active_sessions failed"),
             }
         )
     else:
