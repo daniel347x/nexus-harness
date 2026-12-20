@@ -1103,7 +1103,15 @@ The account reader tracks shared budgets of 24 calls and 64 KiB of returned UTF-
 note read using max_lines 24. It retains both excerpt ends, but has no 4.5-second deadline or subprocess
 timeout; budget, Workflowy and framing errors propagate rather than guaranteeing a fallback or elapsed bound.
 Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
-`--workers current|all|N` changes the recent worker selection (live workers remain included).
+`--workers current|all|N` has branch-specific projection rules. The non-verbose named report renderer retains
+all rows classified non-idle, then selects at most one newest remaining worker for `current`, every remaining
+worker for `all`, or N remaining workers. Its printed LIVE label is not a liveness certificate:
+the predicate is status not equal to idle. This compact report renderer reads selected worker histories
+for message excerpts, with a socket human account when available.
+The detail roster selects one row for `current`, from its narrower live set when present, otherwise the newest worker;
+`all` or `--full` selects its whole worker list, and N selects its newest N rows.
+Lean recent rows do not consult `--workers`; they pass all collected entry members.
+These are downstream source rules, not successful invocation proof past the selector mismatch.
 `--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
 `--full` requests a `--bytes` tail for each collected entry member not already emitted, without parked-base filtering.
 The intended parked-base treatment remains required; this downstream capability does not repair the selector mismatch.

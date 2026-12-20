@@ -1277,3 +1277,14 @@ def test_view_reference_keeps_room_shows_distinct_from_lifecycle_overlays():
     ):
         assert current in text
     assert "status (`busy`, `waiting`, `starting`, `recovering`" not in text
+
+
+def test_worker_reference_distinguishes_named_detail_and_lean_projection():
+    text = " ".join(_section("The boom").split())
+    assert "Lean recent rows do not consult `--workers`" in text
+    for current in (
+        "all rows classified non-idle", "at most one newest remaining worker",
+        "not a liveness certificate", "reads selected worker histories",
+        "detail roster selects one row", "selector mismatch",
+    ):
+        assert current in text
