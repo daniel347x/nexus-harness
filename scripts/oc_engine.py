@@ -59,6 +59,7 @@ SEAT_CUTOFF_SKIPPABLE_CODES: frozenset[str] = frozenset({
     "cutoff_not_elapsed",
     "passing_claim_in_flight",
 })
+NS_PIN_UNIT = "oc-cgroup-ns-pin.service"  # root boot pin read by engine.identity.pinned_init_cgroup_ns
 UNITS: tuple[str, ...] = (
     f"{UNIT}.service",
     f"{ALERT}.service",
@@ -74,6 +75,7 @@ UNITS: tuple[str, ...] = (
     f"{WORKFLOWY_TAB}.timer",
     f"{WINDOWS_WATCH}.service",
     f"{WINDOWS_WATCH}.timer",
+    NS_PIN_UNIT,
 )
 UNIT_TIMERS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
@@ -84,7 +86,6 @@ UNIT_TIMERS: tuple[str, ...] = (
     f"{WINDOWS_WATCH}.timer",
 )
 UNIT_DIR = Path("/etc/systemd/system")
-NS_PIN_UNIT = "oc-cgroup-ns-pin.service"  # root boot pin read by engine.identity.pinned_init_cgroup_ns
 
 SHOWN: tuple[str, ...] = (
     "LoadState",
@@ -256,14 +257,18 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build the exact Destination 2 installation commands for all 14 declared Unit 4 units (oc-engine.service, oc-engine-alert.service, oc-infra-watch, oc-engine-daily, oc-seat-cutoff, oc-access-heal, oc-workflowy-tab, oc-windows-watch), verifying all 6 timers against config/field_ownership.toml [[units]] (system manager) with zero sudoers preflight.,
+#   comment=Build the exact Destination 2 installation commands for all 15 declared Unit 4 units (oc-engine.service, oc-engine-alert.service, oc-infra-watch, oc-engine-daily, oc-seat-cutoff, oc-access-heal, oc-workflowy-tab, oc-windows-watch, and the root boot pin oc-cgroup-ns-pin.service), verifying all 6 timers against config/field_ownership.toml [[units]] (system manager) with zero sudoers preflight; after daemon-reload it runs enable --now on the pin (a no-op on an already-active oneshot), and the install verb then reads the pin back through engine.identity.pinned_init_cgroup_ns and exits 2 on refusal.,
 # ]
 def install_commands(
     unit_dir: Path = UNIT_DIR,
     *,
     config_path: str | os.PathLike[str] | None = None,
 ) -> list[list[str]]:
-    """Return exact install commands for all 14 declared Unit 4 units after verifying timer rows in `[[units]]`."""
+    """Return exact install commands for all 15 declared Unit 4 units after verifying timer rows in `[[units]]`.
+
+    The root cgroup-namespace boot pin is enabled and started with `enable --now`: a fresh install writes the pin,
+    and an already-active oneshot is left as it is, so the pin never disappears during an install.
+    """
     rows = _load_unit_registry_rows(config_path=config_path)
     timer_managers = {
         row["timer"]: row["manager"]
@@ -282,20 +287,9 @@ def install_commands(
         commands.append(["sudo", "-n", "chmod", "0644", str(target)])
     return commands + [
         ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", NS_PIN_UNIT],
         ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
         *(["sudo", "-n", "systemctl", "enable", "--now", timer_name] for timer_name in UNIT_TIMERS),
-    ]
-
-
-def ns_pin_install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
-    """Exact commands installing, enabling and starting the root cgroup-namespace boot pin unit."""
-    target = unit_dir / NS_PIN_UNIT
-    return [
-        ["sudo", "-n", "tee", str(target)],
-        ["sudo", "-n", "chmod", "0644", str(target)],
-        ["sudo", "-n", "systemctl", "daemon-reload"],
-        ["sudo", "-n", "systemctl", "enable", NS_PIN_UNIT],
-        ["sudo", "-n", "systemctl", "restart", NS_PIN_UNIT],
     ]
 
 
@@ -2047,9 +2041,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
     install_p = verbs.add_parser("install", help="install declared Unit 4 systemd units")
     install_p.add_argument("--print", action="store_true", help="print rendered unit texts and commands only")
 
-    pin_p = verbs.add_parser("install-ns-pin", help="install the root boot pin of PID 1's cgroup namespace")
-    pin_p.add_argument("--print", action="store_true", help="print rendered unit text and commands only")
-
     args = parser.parse_args(argv)
 
     if args.verb == "install":
@@ -2076,43 +2067,18 @@ def _main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-        print(
-            f"Installed {', '.join(UNITS)}.\n"
-            f"Enabled {UNIT}.service (not started) and timers {', '.join(UNIT_TIMERS)}."
-        )
-        return 0
-
-    if args.verb == "install-ns-pin":
-        commands = ns_pin_install_commands()
-        if args.print:
-            print(f"# {UNIT_DIR / NS_PIN_UNIT}\n{unit_text(NS_PIN_UNIT)}")
-            for command in commands:
-                print("$ " + " ".join(command))
-            return 0
-        if os.getuid() == 0:
-            print("oc.sh engine install-ns-pin: run as the service user (uses sudo -n itself)", file=sys.stderr)
-            return 2
-        for command in commands:
-            done = subprocess.run(
-                command,
-                input=unit_text(NS_PIN_UNIT) if command[2] == "tee" else None,
-                capture_output=True,
-                text=True,
-            )
-            if done.returncode != 0:
-                print(
-                    f"oc.sh engine install-ns-pin: {' '.join(command)}: {(done.stderr or done.stdout).strip()[:300]}",
-                    file=sys.stderr,
-                )
-                return 2
         from engine import identity
 
         try:
             pinned = identity.pinned_init_cgroup_ns()
         except identity.IdentityRefused as error:
-            print(f"oc.sh engine install-ns-pin: pin unreadable after start: {error}", file=sys.stderr)
+            print(f"oc.sh engine install: {NS_PIN_UNIT} pin unreadable after enable --now: {error}", file=sys.stderr)
             return 2
-        print(f"Installed, enabled and started {NS_PIN_UNIT}; pinned PID 1 cgroup namespace {pinned}.")
+        print(
+            f"Installed {', '.join(UNITS)}.\n"
+            f"Enabled and started {NS_PIN_UNIT}; pinned PID 1 cgroup namespace {pinned}.\n"
+            f"Enabled {UNIT}.service (not started) and timers {', '.join(UNIT_TIMERS)}."
+        )
         return 0
 
     if args.verb == "status":

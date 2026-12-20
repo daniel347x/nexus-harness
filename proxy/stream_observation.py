@@ -1897,7 +1897,7 @@ class ObservationStore:
     #   id=opc-stream@sync_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Reads peer worker epoch snapshots strictly from systemd's current supervisor.json record and I-9 read_process liveness without locks, mtime checks, or a live observation socket.,
+    #   comment=Reads peer worker epoch snapshots strictly from the supervisor.json record of the invocation the supervisor handed this worker (--invocation-id; no systemctl per tick) and I-9 read_process liveness without locks, mtime checks, or a live observation socket.,
     # ]
     def _sync_epochs(self):
         live_view = read_live_epochs(

@@ -4,8 +4,12 @@
 # Commands:
 #   install [--unit-dir DIR] [--no-systemctl] [--systemctl BIN]
 #                                               Write oc-payload-proxy.service and enable it.
-#   start | stop | restart (cold) | status      Delegate to systemctl oc-payload-proxy.service.
-#   reload                                      Warm handoff via systemctl reload; report systemd + supervisor.json + I-9.
+#   start | stop | restart (cold)               Delegate to sudo -n systemctl oc-payload-proxy.service.
+#   status                                      systemctl status (unprivileged read) + supervisor.json + I-9.
+#   reload                                      Warm handoff via sudo -n systemctl reload; report systemd + supervisor.json + I-9.
+#   The acting verbs (start, stop, restart, reload) run `sudo -n` because polkit refuses a bare systemctl
+#   from the service user ([ap:KHJSJP]); the reads (show, status) stay unprivileged. --systemctl BIN swaps
+#   the systemctl binary only.
 #   log [N]                                     Tail the request summary log.
 #   tail [N]                                    Show recent journalctl lines for oc-payload-proxy.service.
 set -euo pipefail
@@ -168,7 +172,7 @@ PY
 
   reload_rc=0
   reload_detail=""
-  reload_detail="$("$ctl" reload "$UNIT" 2>&1)" || reload_rc=$?
+  reload_detail="$(sudo -n "$ctl" reload "$UNIT" 2>&1)" || reload_rc=$?
   s1="$(_read_invocation_id "$ctl")"
 
   python3 "$PROXY_PY" report-reload \
@@ -214,7 +218,7 @@ cmd_simple_ctl() {
         echo "$verb: unknown option: $1" >&2; exit 2 ;;
     esac
   done
-  "$ctl" "$verb" "$UNIT"
+  sudo -n "$ctl" "$verb" "$UNIT"
 }
 
 case "${1:-status}" in

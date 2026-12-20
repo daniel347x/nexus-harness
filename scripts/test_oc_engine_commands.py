@@ -182,6 +182,7 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-workflowy-tab.timer",
         "oc-windows-watch.service",
         "oc-windows-watch.timer",
+        "oc-cgroup-ns-pin.service",
     )
     cmds = oc_engine.install_commands(unit_dir=tmp_path)
     joined = [" ".join(c) for c in cmds]
@@ -203,6 +204,55 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-windows-watch.timer",
     ):
         assert ["sudo", "-n", "systemctl", "enable", "--now", timer_name] in cmds
+    # The root cgroup-namespace boot pin rides the one install path: tee + chmod, then enable --now after daemon-reload.
+    pin = str(tmp_path / "oc-cgroup-ns-pin.service")
+    assert ["sudo", "-n", "tee", pin] in cmds and ["sudo", "-n", "chmod", "0644", pin] in cmds
+    pin_enable = ["sudo", "-n", "systemctl", "enable", "--now", "oc-cgroup-ns-pin.service"]
+    assert cmds.index(pin_enable) > cmds.index(["sudo", "-n", "systemctl", "daemon-reload"])
+    assert not any("restart" in line for line in joined)
+
+
+def _run_install(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pinned: Any) -> tuple[int, list[list[str]], str]:
+    """Drive `oc.sh engine install` with every sudo command succeeding and the pin readback answering `pinned`."""
+    ran: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        ran.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def _readback(*_a: Any, **_kw: Any) -> str:
+        if isinstance(pinned, Exception):
+            raise pinned
+        return pinned
+
+    monkeypatch.setattr(oc_engine, "unit_text", lambda name="": f"# {name}\n")
+    monkeypatch.setattr(oc_engine.subprocess, "run", _fake_run)
+    monkeypatch.setattr(identity, "pinned_init_cgroup_ns", _readback)
+    monkeypatch.setattr(oc_engine.os, "getuid", lambda: 1000)
+    rc = oc_engine.main(["install"])
+    return rc, ran, capsys.readouterr().err
+
+
+def test_install_reads_the_pin_back_and_exits_two_on_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc, ran, _err = _run_install(monkeypatch, capsys, "cgroup:[4026532210]")
+    assert rc == 0
+    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-cgroup-ns-pin.service"] in ran
+
+    refused = identity.IdentityRefused("not_attested", "cannot open cgroup namespace pin")
+    rc, ran, err = _run_install(monkeypatch, capsys, refused)
+    assert rc == 2
+    assert ran == oc_engine.install_commands()
+    assert "pin unreadable" in err and "cannot open cgroup namespace pin" in err
+
+
+def test_install_ns_pin_verb_is_gone() -> None:
+    assert not hasattr(oc_engine, "ns_pin_install_commands")
+    with pytest.raises(SystemExit) as exc:
+        oc_engine.main(["install-ns-pin"])
+    assert exc.value.code == 2
 
 
 def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_explicit_start_stop_abort_deadlines() -> None:

@@ -243,11 +243,11 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     desktop App answers at `http://127.0.0.1:9911`, and `/m` opens on the phone
     if configured.
 
-11. **WSL · system units and timers (42 declared system units in `config/field_ownership.toml`: 36 timers, 3 continuous services, 3 watchdog daemons, plus `oc-engine-alert.service` = 79 unit files).**
+11. **WSL · system units and timers (44 declared system units in `config/field_ownership.toml`: 37 timers, 4 continuous services, 3 watchdog daemons, plus `oc-engine-alert.service` = 82 unit files).**
     First install the validated `scripts/sudoers/91-wsl-backup` sudoers rule from
     [Backup → Installation](backup.md#installation) for the setup user
     and applicable local paths. There is no mail-worker sudoers rule (`oc.sh
-    engine install` runs zero sudoers preflight). All 42 declared units in
+    engine install` runs zero sudoers preflight). All 44 declared units in
     `config/field_ownership.toml` are **system** units under
     `/etc/systemd/system/` (zero user timers), and every timer installer validates each timer against
     `config/field_ownership.toml` through `oc_tripwire.check_timer_registry_for_enable`
@@ -297,16 +297,18 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc-opencode-restart.{service,timer}` (stop-gated OpenCode restarts) without
       calling `systemctl`, so run the `daemon-reload` and `enable --now` lines
       right after it.
-    - `oc engine install` writes all 14 declared Unit 4 system unit files:
+    - `oc engine install` writes all 15 declared Unit 4 system unit files:
       `oc-engine.service` (the single-job Mail delivery loop, enabled at boot
       and started via `sudo -n systemctl start oc-engine`, with
       `RestartPreventExitStatus=75`), `oc-engine-alert.service` (the
-      `OnFailure=` escalation handler), and the 6 system timer pairs
+      `OnFailure=` escalation handler), the 6 system timer pairs
       `oc-infra-watch` (declared-unit infrastructure watch), `oc-engine-daily`
       (daily act-5 check-over), `oc-seat-cutoff` (standing-seat cutoff),
-      `oc-access-heal`, `oc-workflowy-tab`, and `oc-windows-watch`, enabling and
-      starting all 6 timers. Check with `oc engine status`; preview daily with
-      `oc engine daily --dry-run`.
+      `oc-access-heal`, `oc-workflowy-tab`, and `oc-windows-watch`, and the root
+      boot pin `oc-cgroup-ns-pin.service` (PID 1's cgroup namespace for unit
+      attestation), enabling and starting the pin and all 6 timers; it reads the
+      pin back and exits 2 if it is unreadable. Check with `oc engine status`;
+      preview daily with `oc engine daily --dry-run`.
     - `oc export run` creates the `nexus-data` repository ([nexus-data](nexus-data.md));
       `oc export timer --install` writes `oc-export.{service,timer}` **off**
       (enabled by `oc export timer --on` on Dan's word).
@@ -327,7 +329,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc-allocator-check-in`, `oc-boom`, `oc-engine-retention`, and `oc-wfsize`
       (with `oc-manager-app.service` in step 10, `oc-payload-proxy.service` in
       step 8, `oc-memory-cap-watch.service` in step 12, and `oc-tripwire.service`
-      in step 13 completing all 42 declared `[[units]]` rows). Render their
+      in step 13 completing all 44 declared `[[units]]` rows). Render their
       templates into `/etc/systemd/system/` and enable their timers:
 
       ```bash
