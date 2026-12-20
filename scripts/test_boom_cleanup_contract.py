@@ -978,11 +978,13 @@ def test_selected_stage_reaches_dispatch_once(tmp_path, monkeypatch):
 
         # An injected real catalog is used even when the default loader's file is absent.
         path.unlink()
-        injected = research._start_one(
+        from oc_view_find import launch_finder
+        injected, forwarded = launch_finder(
             launch, socket="[ap:SOCK82]", title="Injected catalog", log_path=tmp_path / "native.log",
-            launcher="oc_view.find", default_row="MGR_TOOL.finder", exclusions=("rule:no_chinese",),
+            exclusions=("rule:no_chinese",),
             producer_key="boom:selected:injected:1", catalog=catalog,
         )
+        assert forwarded is launch
         assert injected == "ses_selected_2" and len(created) == 2
         with pytest.raises(oc_backend.SeatError) as missing:
             research._start_one(
