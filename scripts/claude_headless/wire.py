@@ -90,13 +90,13 @@ async def read_packet(reader):
 #   id=opc@write_packet,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=Serializes one bounded JSON reply synchronously before framed writes and asynchronous drain, returning payload bytes for the core metrics boundary.,
+#   comment=Serializes one bounded JSON reply synchronously before framed writes and asynchronous drain, returning payload bytes for the core metrics boundary; an oversized payload raises before writing any frame.,
 # ]
 async def write_packet(writer, value):
-    """Write one framed packet; answers its payload size in bytes (the core's metrics hook reads it)."""
+    """Write one framed packet and return its payload size; an oversized payload raises before the frame is written."""
     payload = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     if len(payload) > IPC_LIMIT:
-        raise ValueError('IPC response exceeds 64 MiB; use raw slice reads')
+        raise ValueError('IPC response exceeds 64 MiB')
     writer.write(struct.pack('!Q', len(payload)))
     writer.write(payload)
     await writer.drain()
