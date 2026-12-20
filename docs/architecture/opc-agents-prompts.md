@@ -1,7 +1,7 @@
 # Agents, Models, Capabilities, and Three-Runtime Prompt Assembly
 
 **Beacon tag:** `opc-agents-prompts`.
-**Related diagrams:** [Desk](opc-desk.md) (`opc-desk-delivery`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [Manager](opc-manager.md) (`opc-manager`), [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [seat allocator](opc-allocator.md) (`opc-allocator`), [data map](opc-data-map.md) (`opc-data-map`).
+**Related diagrams:** [Desk](opc-desk.md) (`opc-desk-delivery`), [runtime code](opc-runtime-code.md) (`opc-runtime-code`), [Manager](opc-manager.md) (`opc-manager`), [Claude host sessions](opc-claude-host-sessions.md) (`opc-claude-host-sessions`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [seat allocator](opc-allocator.md) (`opc-allocator`), [data map](opc-data-map.md) (`opc-data-map`), [context module](opc-context-module.md) (context profiles, measurements, tools and G7).
 **Status:** Launch Phase B After view for `[ap:X7XMQ5]` revision 3 over `061241482`: shared non-home quick carrier, explicit OpenCode directories, native InstructionEntry carriage, and unchanged native prompt attestation and Desk v4 contracts. Existing catalog, composition, capability and role boundaries are preserved. This source view does not attest installation or activation. Separate seam `B1 C3` (`transcription-pane/note_writer.py`) remains owned by its existing changed-dependency check.
 
 One owner exists for each catalog and prompt authority: `config/models.json` (read by `scripts/model_catalog.py` and `plugins/companion-schema.ts`), `config/agents.toml` (145 agents, 2 permission profiles `manager`/`worker`, 5 body templates, read by `scripts/agent_catalog.py`), and `config/prompt_slots.toml` + `agents/prompts/**` + `agents/memory/{desk,proxy}.md` (16 declarative profiles across OpenCode, Claude Code, and Antigravity, composed by `scripts/prompt_composer.py`).
@@ -12,14 +12,14 @@ One owner exists for each catalog and prompt authority: `config/models.json` (re
 flowchart LR
     subgraph CFG["Single-Source Model & Capability Catalog"]
         MOD["config/models.json (models-catalog/1)<br/>efforts · claude_max · antigravity (+ context_reference)<br/>chatgpt_login · gpt_readable_prose · refine · read_aloud"]
-        ML["scripts/model_catalog.py<br/>stat-cached stdlib json · fail-closed<br/>app_metadata_projection() · neon_context_reference()"]
+        ML["scripts/model_catalog.py<br/>stat-cached stdlib json · fail-closed<br/>app_metadata_projection() · launch and capability readers"]
         TS["plugins/companion-schema.ts<br/>loadModelsCatalog() (Bun + Node)"]
         PR["config/prompt_rules.json<br/>rule & reminder only"]
     end
 
     subgraph PY_CLI["Python CLI, Host & Usage Readers"]
         UDL["scripts/usage_db_login.py · chatgpt_accounts.py<br/>chatgpt_public_models()"]
-        UNN["scripts/oc_usage_neon.py · agy_context.py<br/>neon_transcript_models() · neon_context_reference()"]
+        UNN["scripts/oc_usage_neon.py<br/>neon_transcript_models()"]
         CH_L["scripts/claude_headless/launch.py · oc_preflight.py<br/>claude_max_families · canonical_efforts · is_valid_claude_max_model"]
         ALLOC["scripts/oc_seat_posture.py · background_seat_policy.py<br/>oc_allocator_compile.py · oc_backend.py · oc_provider_check.py"]
     end
@@ -39,6 +39,13 @@ flowchart LR
     PR --> RP
     PANE_PY --> PANE_JS
 ```
+
+The catalog still validates and carries Antigravity `context_reference`, including
+its copy in `agent_catalog.native_quick_workers_projection`. It is not a live
+context denominator: `neon_context_reference` has no production caller and
+`agy_context.py` is absent. The [context module](opc-context-module.md) draws
+these unused data paths alongside the actual bound Room tool, profile mirror,
+G7 decisions and display readers; this catalog view does not define context policy.
 
 ## 2. Declarative agent catalog (`config/agents.toml`) and 16-profile prompt assembly (`config/prompt_slots.toml`)
 

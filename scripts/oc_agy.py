@@ -157,10 +157,10 @@ def _open_room(room: Any = None) -> tuple[Any, Any]:
 #   id=oc-agy@context_of,
 #   slice_labels=opc-neon-host,opc-claude-seats,
 #   kind=ast,
-#   comment=Read one Neon session's host-written context columns strictly from Room.session(S) with zero host context RPC and zero hardcoded default windows or fractions.,
+#   comment=Read one Neon session's host-written context columns through Room.session: context_window is the recorded engine size, not G7's profile cap; context_line divides by that size and can show the stamped target. No host context RPC or default window supplies missing facts.,
 # ]
 def context_of(execution_id: str, *, room: Any = None) -> dict[str, Any]:
-    """Read one Antigravity session's stored context facts strictly from Room.session(S)."""
+    """Read one Neon session's recorded engine size and context facts from Room, without G7 math."""
     eid = exact_id(execution_id)
     if eid is None:
         raise SeatError(f"invalid Antigravity execution id: {execution_id!r}", EXIT_ERROR, code="invalid_handle")
@@ -213,7 +213,7 @@ def context_of(execution_id: str, *, room: Any = None) -> dict[str, Any]:
 
 
 def context_line(ctx: Mapping[str, Any] | None) -> str:
-    """Format one concise Room context summary line without hardcoded default windows or targets."""
+    """Format recorded tokens over recorded engine size, plus a stamp if present; do not apply G7."""
     if not isinstance(ctx, Mapping) or ctx.get("state") != "measured":
         reason = (ctx or {}).get("reason") if isinstance(ctx, Mapping) else None
         return f"context: not known ({reason or 'no reading'})"

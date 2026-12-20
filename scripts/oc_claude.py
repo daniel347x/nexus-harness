@@ -124,14 +124,14 @@ def _format_context_at(value: Any) -> str:
 #   id=oc-claude@load_strict_context_profile,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Strict exact-ids lookup in config/context_profiles.json for G7 (§3.7 item 5): matches case-insensitive membership in row['ids'] on non-fallback rows only, forbidding match regexes, fallback:true rows, and code defaults.,
+#   comment=Read config/context_profiles.json for each G7 lookup and match the supplied model by exact case-insensitive ids on non-fallback rows; no regex, variant stripping, fallback row or code default supplies a policy.,
 # ]
 def load_strict_context_profile(
     model: str | None,
     *,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Look up `model` strictly by exact case-insensitive membership in non-fallback `row['ids']`."""
+    """Read G7 policy by exact non-fallback ids; do not normalize variants or use regex defaults."""
     if not isinstance(model, str) or not model.strip():
         return None
     needle = model.strip().casefold()
@@ -160,14 +160,19 @@ def load_strict_context_profile(
 #   id=oc-claude@evaluate_context_guard,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Evaluate G7 from confirmed Room.session(S) context facts with strict exact-ids profiles and full seat_roles.toml role-aware thresholds: OpenCode reads live_context and divides unconditionally by live_context.window (zero static profile.window cap), while Claude/Neon preserve stored columns and min(window, profile.window); missing facts read not_known.,
+#   comment=Evaluate G7 from Room facts and exact-ids profiles: OpenCode uses live_context.window without a cap; Claude/Neon use min(recorded window, positive profile.window). Compose stamped targets by role, collapse Conductor warning/refusal onto one line, then refuse at land_by before warning at handoff; missing required facts stay not_known.,
 # ]
 def evaluate_context_guard(
     session_row: Mapping[str, Any],
     *,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute G7 from confirmed context facts; OpenCode divides by native live_context.window without static profile.window capping."""
+    """Compute G7's effective window and role-composed warning/refusal lines from confirmed facts.
+
+    OpenCode uses its live denominator; Claude/Neon may be capped by the profile.
+    Conductors share one warning/refusal line, while other roles compose a stamped
+    target differently. Return a refusal at land_by before testing the warning line.
+    """
     is_opencode = str(session_row.get("engine") or "").strip().lower() == "opencode"
     role = str(session_row.get("role") or "").strip().lower()
     context_target = _valid_fraction(session_row.get("context_target"))
@@ -284,6 +289,12 @@ def evaluate_context_guard(
     return {**base, "state": "ok", "reason": None}
 
 
+# @beacon[
+#   id=oc-claude@enforce_context_guard,
+#   slice_labels=opc-claude-seats,opc-basic,
+#   kind=ast,
+#   comment=Apply evaluate_context_guard for Claude follow_up: obey its refuse state with context_target_crossed exit 3 unless --force, print the composed land_by in the refusal and crossed_line for warnings, and let not_known send; unlike oc_ask.context_guard this adapter does not repeat threshold math.,
+# ]
 def enforce_context_guard(
     eid: str,
     session_row: Mapping[str, Any],
@@ -292,7 +303,7 @@ def enforce_context_guard(
     profiles_path: str | os.PathLike[str] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Apply G7 send-time context guard on `eid`; never refuses `not_known`."""
+    """Apply the evaluator's state, without another threshold comparison; not_known never refuses."""
     reading = evaluate_context_guard(session_row, profiles_path=profiles_path)
     state = reading["state"]
     if state == "not_known":

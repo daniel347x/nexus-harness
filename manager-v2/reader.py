@@ -185,8 +185,14 @@ def _public_tool(tool_id: Any, name: Any, status: Any, input_value: Any, input_b
     }
 
 
+# @beacon[
+#   id=opc-v2@session_context,
+#   slice_labels=opc-v2-reader,
+#   kind=ast,
+#   comment=Project the recorded session context for App readers: absent context_at means not recorded; otherwise window_tokens is raw sessions.context_window, with no G7 cap or planning_reference field. Desktop and phone therefore receive recorded size, not the guard's effective denominator.,
+# ]
 def session_context(row: dict[str, Any]) -> dict[str, Any]:
-    """The session's own recorded context measurement, or its honest absence."""
+    """Project raw recorded context, without a G7 denominator or planning_reference."""
     if row.get("context_at") is None:
         return {"state": "not recorded"}
     return {
@@ -222,10 +228,10 @@ def _pick_recorded(candidates: list[tuple[str, Any]], *, pick: str = "max") -> t
 #   id=opc-v2@session_meta,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-programs,
 #   kind=ast,
-#   comment=Project one Room session dict for /api/v2 endpoints: carries id, runtime, role, verbatim sessions.row (or None), seat, seat_number, holds_seat, is_primary (seat == 'role:primary' and holds_seat is True), state, process, turn, turn_live, context, raw engine-confirmed model (never sourced from session_context), requested_model, effort, started_at/started_ms, stopped_at, stop_kind, context_at, close_requested_at, last_recorded_at/ms/basis, label/title, generation, marks, is_manager, and display_name.,
+#   comment=Project one Room session for /api/v2 with recorded identity, row, seat, lifecycle, time, marks and raw engine-confirmed model; context comes from session_context with the recorded window_tokens and no planning_reference, never G7's effective cap. The top-level model is not sourced from the context projection.,
 # ]
 def session_meta(row: dict[str, Any], marks: dict[str, Any] | None = None) -> dict[str, Any]:
-    """One Room session row projected for the App: recorded facts only, runtime named by its engine."""
+    """Project recorded Room facts for the App, including raw context size rather than G7's cap."""
     sid = str(row.get("id") or "")
     entry = marks if isinstance(marks, dict) else {}
     name = entry.get("name") if isinstance(entry.get("name"), str) and entry["name"].strip() else None

@@ -127,6 +127,12 @@ function clockReading(): ClockReading {
   return formatInstant(new Date())
 }
 
+// @beacon[
+//   id=opc-context@CONTEXT_PROFILES,
+//   slice_labels=opc-basic,opc-proxy-plugins,
+//   kind=ast,
+//   comment=Module-load mirror of config/context_profiles.json for advisory targets: omit fallback rows and window, retain role fractions and optional token targets, and index exact ids; this is a projection of the shared file rather than another policy table.,
+// ]
 const CONTEXT_PROFILES: readonly IndexedProfile[] = (loadContextProfiles().profiles as ContextProfile[])
   .filter((row) => row.fallback !== true)
   .map((row) => ({
@@ -743,7 +749,7 @@ export function setupContextStatus(ctx: any, options: ContextStatusOptions = {})
 //   id=auto-beacon@ContextStatusPlugin-sv9x,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Effect-native OpenCode context_status tool reading Room session facts solely through oc.sh room session <id> --json via runScopedJSON and stableEntry (live_context on OpenCode, stored columns on non-OpenCode, full seat_roles.toml roles, standing handover wording, and failed last_turn_outcome display), reporting absent facts honestly as not known, refusing door/argument errors via Tool.Error, and applying exact-ids config/context_profiles.json target policy beside UTC and New York clocks.,
+//   comment=Register advisory context_status over one oc.sh room session door: live OpenCode or stored other-engine window, never profile.window; target argument then stored target then exact-ids role policy. Report LAND/HANDOFF advice, clocks, failed turn outcome and unknown facts; only door/argument errors refuse, not context fill.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",

@@ -2731,7 +2731,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation (when committed close_requested_at IS NOT NULL and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open-session Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
+#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation. context_window stays the host-supplied engine size, never a profile cap. When committed close_requested_at IS NOT NULL and reply_error is not None, update only state != 'passed' rows to preserve passing/not-known reply evidence and emit zero notices; open-session Neon error replies delegate to messages.emit_turn_failure_notice. Forward exact read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -2748,7 +2748,7 @@ def record_output(
     wire_refusal: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13."""
+    """Commit spool progress, raw engine usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13."""
     from . import messages
 
     set_clauses = ["read_offset = ?"]

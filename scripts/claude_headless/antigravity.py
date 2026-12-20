@@ -2121,10 +2121,10 @@ class Native:
     #   id=opc-neon-host@Native.stdout,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Tail Neon stdout.bin from committed read_offset and commit read_offset, context metrics, and coupled session/prompt replies atomically via sessions.record_output under R32-1's two-case generation fence; log and propagate any commit or reader failure without advancing offset or checkpoint so Native.exited withholds record_drained.,
+    #   comment=Tail Neon stdout.bin through _project_frame: usage_update.used and size become recorded tokens and engine window without profile math. Commit them with spool offset and coupled prompt replies via sessions.record_output under R32-1; reader/commit failures propagate without advancing the checkpoint or proving drain.,
     # ]
     async def stdout(self) -> None:
-        """Continuously tail stdout.bin and commit each JSON line via sessions.record_output; fail closed on commit errors."""
+        """Commit stdout frames and reported engine sizes via sessions.record_output; errors do not prove drain."""
         buffer = bytearray()
         offset = self.process.stdout.offset
         try:
