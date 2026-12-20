@@ -1208,3 +1208,28 @@ def test_fork_result_view_hints_do_not_certify_a_recorded_session_as_live():
         "the page alone does not establish a current recipient",
     ):
         assert current in text
+
+
+def test_named_recent_reference_preserves_the_unrepaired_window_contract():
+    text = " ".join(_section("The boom").split())
+    assert "window.failed" in text
+    for current in (
+        "status_ok", "before session rendering", "modal request can precede",
+        "complete named/recent visualization remains required",
+        "not the authored root-note registry", "not successful runtime proof",
+        "programless sessions remain separate entries",
+    ):
+        assert current in text
+
+
+def test_running_verification_and_account_reference_do_not_invent_root_deadlines():
+    text = " ".join(_section("The boom").split())
+    assert "cache-only records read replaces its live enrichment" not in text
+    for current in (
+        "Room.programs(running=True)", "up to four", "Room.program",
+        "no Workflowy root-note byte/deadline plan",
+        "24 calls", "64 KiB", "max_lines 24",
+        "no 4.5-second deadline", "errors propagate",
+    ):
+        assert current in text
+    assert "count/byte/deadline bounded" not in text

@@ -1037,18 +1037,19 @@ observation is `partial` and exits 2; an unusable or failed observation is `erro
 Warnings stay in `notes`, diagnostics may also use stderr, and unavailable lead status is null. Incomplete
 coverage qualifies counts/groups as observed only, never known zero-running, idle, completion or acceptance.
 
-`oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
-positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking (deduplicating redundant `conductor/conductor`,
-parent program/job title, duplicate socket and routine busy phase prose, with no `Peek a session:` or pure-read
-doorbell footer). Each running row carries the session's pool
+`oc.sh view --running` selects collected Room rows whose exact `shows` is running, prompt open,
+waiting (requires action), waiting on a named item, or not known. Text keeps their recorded wording,
+omits rows with recorded role manager, and groups by recorded program or standalone session.
+Lean rows carry SID, shows, role, model, available label/seat number and socket, without histories or a
+modal. Each running row also carries the session's pool
 beside its model: `claude:‹login›` and `neon:‹login›` (the public account Room projects for that session), `chatgpt:‹active›`
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
-or reports and pushes no modal. Every session read uses fully paged Room questions, never native inventories or the
-usage ledger. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
-Room program-name verification (not with `--no-workflowy`; with `--records`, `--verify-programs` is not entered
-because the cache-only records read replaces its live enrichment, printing `records: unknown` for an unreadable root).
+or reports and pushes no modal. Session and explicit parent-ownership reads use Room, not native
+inventories or the usage ledger. `--verify-programs` reads paged `Room.programs(running=True)` and up to four
+matching `Room.program` rows, with no Workflowy root-note byte/deadline plan. It cannot combine with
+`--no-workflowy`. With `--records`, the text path instead reads Room pointer lines and does not enter
+verification; Room read errors remain visible rather than promising an unknown-root fallback.
 Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
 `oc.sh view --running --json` projects the same observation as one JSON envelope for the seat allocator: every
 active session with its `pool` (and `follows_active` on ChatGPT rows), typed `model`/`provider`/`agent`,
@@ -1060,26 +1061,26 @@ and `chatgpt_active`. OpenCode `context_tokens` and unavailable call timestamps 
 from a stale usage row. Unknown stays null; `status` is `partial` with named `notes` when a source was
 down; an unreadable active list is the
 explicit error envelope with exit 2. No model call.
-`oc.sh view --recent [N]` (or `--r [N]`, default 15, ending with `+M more older entries · --recent N` when more exist)
-selects **N logical entries by latest observed update/activity,
-not creation**: all observed conductors and owned workers/helpers of one program count once; each
-independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
-Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
-remain job provenance, not conversation summaries. Explicit `--title` / `--sid` still select Managers,
-including alongside `--recent N` without consuming its slots. Grouping/deduplication happens
-before limiting, across the complete session inventory. Title-only identity says **Group (unverified)**;
-registry/explicit metadata establishes program ownership. Unclassified/conflicting ownership remains visible.
-Recent makes only bounded small-root identity/registry checks (up to four roots); `--no-workflowy` skips
-even those. It does not load reports, program state or push a modal unless program roots are explicitly named.
+`oc.sh view --recent [N]` (or `--r [N]`, default 15) declares selection by latest recorded activity,
+not creation. Sessions with one recorded program group together; programless sessions remain separate entries.
+Recorded Manager conversations are excluded before selecting N. Explicit title/SID selectors are separate
+inputs. Grouping uses Room links, not the authored root-note registry, title-derived program ownership or an
+automatic small-root Workflowy verification pass. The current named/recent selector has an unresolved source
+seam: `run_selected` reads `window.failed`, while the returned `Window` supplies `status_ok` and no `failed`
+field. Reaching that access raises AttributeError before session rendering. An earlier named-program modal
+request can precede the failure; complete named/recent visualization remains required.
 
-Running and recent share a lean entry header and one line per selected session: SID, live status,
-role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
-up to two newest workers when none are active. It fetches no histories. Program headers use the
-same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
-at most one relay marker per busy session from one proxy status batch (a footer line explains it), without
-acquiring history reads; the exact proxy inventory is at `/_proxy/status?session=SID` on the configured proxy.
-`oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
-the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
+The declared lean projection uses an entry header and one line per selected session. A recent entry passes
+its collected members to `render_lean_entry`, not an active-or-two-newest-worker filter. The lean renderer
+does not fetch histories; proxy markers are separate observations. The exact proxy inventory is at
+`/_proxy/status?session=SID` on the configured proxy. These downstream projection rules are not successful
+runtime proof past the selector seam above.
+
+The non-verbose `oc.sh view "[ap:PROG]"` loader reads Room program, kind, seat, report and collected tenure
+facts, not authored ConductorState fields. A declared Ledger handle can select a separate Workflowy Ledger
+read. Its report renderer declares the latest three collected tenure rows (`--conductors N`), without an
+always-shown -001 or ignition. The following describes that projection, not a working invocation past the
+current selector mismatch.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
 the last assistant text before the first later incoming non-assistant message (a return or steer).
 If the conductor was already idle when the successor was created, it falls back to the last
@@ -1088,7 +1089,9 @@ Human report accounts retain both ends, cropping the middle.
 The current conductor shows ten recent first-line messages (`--lines N`). Workers are program-wide:
 five newest finished/idle workers (`--finished K`) plus every live one, with human accounts or last-assistant
 fallbacks, dispatch conductor and activity age. Idle is observation, not proof of accepted completion.
-Report/account reads are guarded and count/byte/deadline bounded; unavailable reads use visible fallbacks.
+The account reader tracks shared budgets of 24 calls and 64 KiB of returned UTF-8 text, with a guarded
+note read using max_lines 24. It retains both excerpt ends, but has no 4.5-second deadline or subprocess
+timeout; budget, Workflowy and framing errors propagate rather than guaranteeing a fallback or elapsed bound.
 Accounts served from export archives remain readable and are labelled `(archived)`; the modal shows the live part only.
 `--workers current|all|N` changes the recent worker selection (live workers remain included).
 `--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
