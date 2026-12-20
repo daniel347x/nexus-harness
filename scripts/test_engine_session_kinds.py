@@ -44,6 +44,7 @@ def test_catalog_contains_exact_initial_kinds_and_valid_default_rows():
     )
     assert sk.get_kind("standing").default_row is None
     assert sk.get_kind("seat").default_row is None
+    assert sk.get_kind("proxy").default_row == "MGR_TOOL.desk"
     assert sk.get_kind("conductor_fork").is_conductor and sk.get_kind("conductor_fork").is_fork
     assert sk.get_kind("manager_fork").lifetime_class == "job"
     assert "oc_stamp" not in sys.modules

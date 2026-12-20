@@ -1555,14 +1555,14 @@ def test_room_seat_latest_number_functional_and_covering_index_plan() -> None:
     assert "TEMP B-TREE" not in details
 
 
-# ------------------------------------------------------------------ 17. packet-r7-pool declarative Desk-on-Neon
+# ------------------------------------------------------------------ 17. declarative Desk standing seats admit Neon
 
 
 def test_declarative_desk_on_neon_standing_hand_over_adopt_and_recover(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """packet-r7-pool (R7): role:desk uses row=MGR_TOOL.desk and admits Neon declaratively; inbox & allocator stay refused."""
+    """role:desk uses row=MGR_TOOL.desk and admits Neon declaratively; inbox & allocator stay refused."""
     roles = oc_standing.load_standing_roles()
     assert roles["desk"].row == "MGR_TOOL.desk"
     assert roles["inbox"].row == "MGR_TOOL.inbox"

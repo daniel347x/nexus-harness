@@ -42,13 +42,19 @@ def test_the_file_carries_the_contract_shape():
         "role:allocator": True,
     }
     assert data["background_work"]["rows"]["MGR_TOOL.desk"] is False
+    assert data["background_work"]["rows"]["MGR_TOOL.desk_report"] is False
     assert data["background_work"]["rows"]["MGR_TOOL"] is True
     assert data["background_work"]["launchers"]["memory.desk"] is False
     assert data["background_work"]["launchers"]["oc_desk.run"] is False
     assert data["background_work"]["launchers"]["oc_standing.start"] is False
     assert data["background_work"]["launchers"]["oc_standing.adopt"] is False
-    assert data["background_work"]["launchers"]["oc_desk.explain"] is True
-    assert data["background_work"]["launchers"]["oc_desk.grill"] is True
+    assert data["background_work"]["launchers"]["memory.desk_report"] is False
+    assert data["background_work"]["launchers"]["memory.proxy"] is False
+    assert data["background_work"]["launchers"]["oc_desk.explain"] is False
+    assert data["background_work"]["launchers"]["oc_desk.grill"] is False
+    assert data["background_work"]["launchers"]["memory.claim-writer"] is True
+    assert data["background_work"]["launchers"]["memory.engine-daily"] is True
+    assert data["background_work"]["launchers"]["oc_engine.daily"] is True
     assert data["background_work"]["launchers"]["oc_standing.watch"] is True
     assert set(data["peak_clocks"]) == {"zai", "opencode-go"}
     assert data["go_peak_models"] == ["deepseek-v4.1-flash", "deepseek-v4-pro"]

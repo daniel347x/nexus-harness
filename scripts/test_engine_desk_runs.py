@@ -3147,7 +3147,7 @@ def test_cmd_mode_bootstraps_empty_desk_modes_and_partial_or_rule_fail_closed(tm
 
 
 def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path, monkeypatch, capsys):
-    """packet-r7-pool (R7): Desk.start_run admits Neon for role:desk and refuses role:inbox; explain & grill refuse Neon before capture/dispatch."""
+    """Desk seats admit Neon declaratively: start_run admits role:desk and refuses role:inbox; explain and grill start Neon writers."""
     store, room, desk, cfg = _open_world(tmp_path)
     try:
         with store.write("state") as tx:
@@ -3230,30 +3230,45 @@ def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path,
             now=315.0,
         )
 
-        # (c) oc_desk.cmd_explain with a Neon writer refuses neon_forbidden_for_background BEFORE capture_page and dispatch_fn.
+        # (c) oc_desk.cmd_explain with a Neon writer captures the page and dispatches the Neon writer.
         explain_side_effects = {"captured": 0, "dispatched": 0}
         neon_explain_cfg = {
             **cfg,
             "desk_reports": {**cfg["desk_reports"], "writer": "quick-neon-xhigh"},
         }
-        rc_exp_ref = oc_desk.cmd_explain(
+        explain_dispatches: list[dict[str, Any]] = []
+
+        def _neon_explain_capture(*_a: Any) -> str:
+            explain_side_effects["captured"] += 1
+            return "[ap:R7EXP1]"
+
+        def _neon_explain_dispatch(**kw: Any) -> dict[str, Any]:
+            explain_side_effects["dispatched"] += 1
+            explain_dispatches.append(kw)
+            return {"session": "agy-exp-r7", "message_id": 701, "deduped": False}
+
+        rc_exp_neon = oc_desk.cmd_explain(
             argparse.Namespace(rulings=[ruling["id"]], write_report=True, start=False, owed=False, again=False, json=True),
             neon_explain_cfg,
-            capture_page=lambda *_a: (explain_side_effects.__setitem__("captured", explain_side_effects["captured"] + 1), "[ap:BAD001]")[1],
-            dispatch_fn=lambda **_kw: (explain_side_effects.__setitem__("dispatched", explain_side_effects["dispatched"] + 1), {"session": "agy-bad"})[1],
+            capture_page=_neon_explain_capture,
+            dispatch_fn=_neon_explain_dispatch,
             catalog=_CATALOG,
             env=_env("ses_desk"),
             now=320.0,
             desk=desk,
         )
-        assert rc_exp_ref == 1
-        err_exp = json.loads(capsys.readouterr().out)
-        assert err_exp["ok"] is False and err_exp["error"]["code"] == "neon_forbidden_for_background"
-        assert explain_side_effects == {"captured": 0, "dispatched": 0}
-        assert room.desk_ruling(ruling["id"])["data"]["report_ap"] is None
+        assert rc_exp_neon == 0, capsys.readouterr()
+        exp_payload = json.loads(capsys.readouterr().out)
+        assert exp_payload["results"][0]["session"] == "agy-exp-r7"
+        assert explain_side_effects == {"captured": 1, "dispatched": 1}
+        assert len(explain_dispatches) == 1
+        assert explain_dispatches[0]["engine"] == "antigravity"
+        assert explain_dispatches[0]["row"] == "MGR_TOOL.desk_report"
+        assert explain_dispatches[0]["agent"] == "quick-neon-xhigh"
+        assert room.desk_ruling(ruling["id"])["data"]["report_ap"] == "[ap:R7EXP1]"
 
         # OpenCode explain passes row='MGR_TOOL.desk_report' to dispatch_fn.
-        explain_dispatches: list[dict[str, Any]] = []
+        explain_dispatches = []
         rc_exp_ok = oc_desk.cmd_explain(
             argparse.Namespace(rulings=[ruling["id"]], write_report=True, start=False, owed=False, again=False, json=True),
             cfg,
@@ -3270,7 +3285,7 @@ def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path,
         assert len(explain_dispatches) == 1
         assert explain_dispatches[0]["row"] == "MGR_TOOL.desk_report"
 
-        # (d) oc_desk.cmd_ask_proxy with a Neon proxy refuses neon_forbidden_for_background BEFORE dispatch_fn.
+        # (d) OpenCode grill passes row='MGR_TOOL.desk' to dispatch_fn and starts the proxy session cleanly.
         round_file = tmp_path / "r7-round-1.yaml"
         round_file.write_text(
             yaml.safe_dump(
@@ -3279,36 +3294,14 @@ def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path,
                     "bar": [1, 2],
                     "program": "[ap:PRGOPN]",
                     "context": "Check R7 grill policy.",
-                    "questions": [{"n": 1, "q": "Does Neon grill refuse?", "recommended": "Yes"}],
+                    "questions": [{"n": 1, "q": "Does the grill start?", "recommended": "Yes"}],
                 },
                 sort_keys=False,
             ),
             encoding="utf-8",
         )
-        neon_grill_cfg = {
-            **cfg,
-            "seats": {
-                **cfg["seats"],
-                "proxy": {"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon", "effort": "xhigh", "context_target": 0.6},
-            },
-        }
         grill_dispatches: list[dict[str, Any]] = []
-        rc_grill_ref = oc_desk.cmd_ask_proxy(
-            argparse.Namespace(run="DK-20261216-000503", round_file=str(round_file), collect=False, round=None, proxy_session=None, json=True),
-            neon_grill_cfg,
-            caller=w_sid,
-            dispatch_fn=lambda **kw: (grill_dispatches.append(kw), {"session": "agy-bad-grill"})[1],
-            catalog=_CATALOG,
-            env=_env(w_sid),
-            now=325.0,
-            desk=desk,
-        )
-        assert rc_grill_ref == 1
-        err_grill = json.loads(capsys.readouterr().out)
-        assert err_grill["ok"] is False and err_grill["error"]["code"] == "neon_forbidden_for_background"
-        assert grill_dispatches == []
 
-        # OpenCode grill passes row='MGR_TOOL' to dispatch_fn and starts the proxy session cleanly.
         def _spy_grill_dispatch(**kw: Any) -> dict[str, Any]:
             grill_dispatches.append(kw)
             return oc_seat.dispatch_two_tx(**kw)
@@ -3327,6 +3320,72 @@ def test_desk_run_explain_and_grill_enforce_declarative_r7_neon_policy(tmp_path,
         assert rc_grill_ok == 0
         capsys.readouterr()
         assert len(grill_dispatches) == 1
-        assert grill_dispatches[0]["row"] == "MGR_TOOL"
+        assert grill_dispatches[0]["row"] == "MGR_TOOL.desk"
+
+        # (e) oc_desk.cmd_ask_proxy with a Neon proxy dispatches the Neon proxy on the Desk row.
+        mid_ok2 = _insert_passed_message(
+            store, key="notice:r7:ok2", kind="notice", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=3
+        )
+        run2 = desk.start_run(
+            "ses_desk",
+            [mid_ok2],
+            run_id="DK-20261216-000504",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env=_env("ses_desk"),
+            catalog=_CATALOG,
+            now=326.5,
+        )
+        w_sid2 = run2["desk_session"]
+        neon_round_file = tmp_path / "r7-round-neon-1.yaml"
+        neon_round_file.write_text(
+            yaml.safe_dump(
+                {
+                    "round": 1,
+                    "bar": [1, 2],
+                    "program": "[ap:PRGOPN]",
+                    "context": "Check Neon grill policy.",
+                    "questions": [{"n": 1, "q": "Does Neon grill run?", "recommended": "Yes"}],
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        neon_grill_cfg = {
+            **cfg,
+            "seats": {
+                **cfg["seats"],
+                "proxy": {"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon", "effort": "xhigh", "context_target": 0.6},
+            },
+        }
+        neon_grill_dispatches: list[dict[str, Any]] = []
+
+        def _fake_neon_grill_dispatch(**kw: Any) -> dict[str, Any]:
+            neon_grill_dispatches.append(kw)
+            with store.write("state") as tx:
+                tx.execute(
+                    """INSERT INTO sessions
+                       (id, engine, role, row, program, program_kind, seat, holds_seat, close_on_done, covered_seq, started_at)
+                       VALUES ('agy-grill-r7', 'antigravity', 'desk-grill', 'MGR_TOOL.desk', NULL, 'freestanding', NULL, 0, 0, 0, 100.0)"""
+                )
+            return {"session": "agy-grill-r7", "message_id": 702}
+
+        rc_grill_neon = oc_desk.cmd_ask_proxy(
+            argparse.Namespace(run="DK-20261216-000504", round_file=str(neon_round_file), collect=False, round=None, proxy_session=None, json=True),
+            neon_grill_cfg,
+            caller=w_sid2,
+            dispatch_fn=_fake_neon_grill_dispatch,
+            catalog=_CATALOG,
+            env=_env(w_sid2),
+            now=327.0,
+            desk=desk,
+        )
+        assert rc_grill_neon == 0, capsys.readouterr()
+        grill_out = json.loads(capsys.readouterr().out)
+        assert grill_out["proxy_session"] == "agy-grill-r7"
+        assert len(neon_grill_dispatches) == 1
+        assert neon_grill_dispatches[0]["engine"] == "antigravity"
+        assert neon_grill_dispatches[0]["row"] == "MGR_TOOL.desk"
+        assert neon_grill_dispatches[0]["agent"] == "quick-neon-xhigh"
     finally:
         store.close()
