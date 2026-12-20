@@ -172,6 +172,39 @@ def _check_held_generation_one_input(
         )
 
 
+def _active_session_ids(tx: Any, *, role_in: tuple[str, ...] | None = None, **filters: Any) -> list[str]:
+    """Ids of Room.active_sessions rows (held slots) for the cap counts; F1 keeps no second open-row reader."""
+    room, reader_tx = _room_for_tx(tx)
+    ans = room.active_sessions(tx=reader_tx, live=False, **filters)
+    if not ans["ok"]:
+        raise StateRefused(str(ans["code"]), str(ans["message"]))
+    return sorted(str(r["id"]) for r in ans["items"] if role_in is None or r["role"] in role_in)
+
+
+def _stored_session(tx: Any, session: str) -> dict[str, Any]:
+    room, reader_tx = _room_for_tx(tx)
+    sess_ans = room.session(session, tx=reader_tx, live=False)
+    if not sess_ans["ok"]:
+        if sess_ans["code"] == "not_found":
+            raise StateRefused("not_found", f"session {session!r} not found")
+        raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
+    if sess_ans["data"]["id"] != session:
+        raise StateRefused("not_found", f"session {session!r} not found")
+    return sess_ans["data"]
+
+
+def _check_manager_fork_limit(tx: Any, *, parent: str | None, config_path: str | Path | None) -> None:
+    """max_live_manager_forks over the parent's active manager_fork rows (a parked fork holds no slot)."""
+    limit = read_config_int("max_live_manager_forks", config_path=config_path)
+    ids = _active_session_ids(tx, parent=parent, role="manager_fork")
+    if len(ids) >= limit:
+        raise StateRefused(
+            "manager_fork_limit_reached",
+            f"Manager {parent} already has {len(ids)} open manager_fork sessions (limit {limit}): {', '.join(ids)}",
+            details={"parent": parent, "count": len(ids), "limit": limit, "sessions": ids},
+        )
+
+
 def _check_fork_gate(
     tx: Any,
     *,
@@ -217,20 +250,7 @@ def _check_fork_gate(
             )
 
     if role == "manager_fork":
-        limit = read_config_int("max_live_manager_forks", config_path=config_path)
-        open_forks = tx.execute(
-            """SELECT id FROM sessions
-               WHERE parent = ? AND role = 'manager_fork' AND close_requested_at IS NULL
-               ORDER BY id ASC""",
-            (parent,),
-        ).fetchall()
-        if len(open_forks) >= limit:
-            ids = [r["id"] for r in open_forks]
-            raise StateRefused(
-                "manager_fork_limit_reached",
-                f"Manager {parent} already has {len(ids)} open manager_fork sessions (limit {limit}): {', '.join(ids)}",
-                details={"parent": parent, "count": len(ids), "limit": limit, "sessions": ids},
-            )
+        _check_manager_fork_limit(tx, parent=parent, config_path=config_path)
 
     if not bool(args.get("override_context", False)):
         ctx_limit = read_config_fraction("fork_context_limit", config_path=config_path)
@@ -279,15 +299,7 @@ def _check_claude_gate(
 
     existing: dict[str, Any] | None = None
     if mode == "resume":
-        room, reader_tx = _room_for_tx(tx)
-        sess_ans = room.session(session, tx=reader_tx, live=False)
-        if not sess_ans["ok"]:
-            if sess_ans["code"] == "not_found":
-                raise StateRefused("not_found", f"Claude session {session!r} not found")
-            raise StateRefused(str(sess_ans["code"]), str(sess_ans["message"]))
-        if sess_ans["data"]["id"] != session:
-            raise StateRefused("not_found", f"Claude session {session!r} not found")
-        existing = sess_ans["data"]
+        existing = _stored_session(tx, session)
         expect_login = args.get("expect_login")
         if expect_login is not None and existing["login"] != expect_login:
             raise StateRefused(
@@ -306,19 +318,13 @@ def _check_claude_gate(
         if pre.get("scope_mismatch"):
             raise StateRefused("scope_mismatch", str(pre.get("scope_mismatch")))
 
-    # 1. Claude seat cap (new starts of counted roles only; resumes already hold a seat).
-    if mode == "start" and role in _counted_claude_roles():
+    # 1. Claude seat cap over active rows: new starts and resume-from-parked of counted roles (the parked target is
+    # not active, so it never counts against itself); an ordinary resume of an unparked row already holds its seat.
+    resume_from_parked = existing is not None and existing["parked_reason"] is not None
+    if (mode == "start" or resume_from_parked) and role in _counted_claude_roles():
         cap = read_config_int("claude_max_seats", config_path=config_path)
-        counted = _counted_claude_roles()
-        marks = ", ".join("?" for _ in counted)
-        open_rows = tx.execute(
-            f"""SELECT id FROM sessions
-                WHERE engine = 'claude' AND role IN ({marks}) AND close_requested_at IS NULL
-                ORDER BY id ASC""",
-            counted,
-        ).fetchall()
-        if len(open_rows) >= cap:
-            ids = [r["id"] for r in open_rows]
+        ids = _active_session_ids(tx, engine="claude", role_in=tuple(_counted_claude_roles()))
+        if len(ids) >= cap:
             raise StateRefused(
                 "claude_seat_cap_reached",
                 f"Claude seat cap reached: {len(ids)} open counted sessions >= cap {cap} ({', '.join(ids)})",
@@ -404,7 +410,7 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,opc-data-map,
 #   kind=ast,
-#   comment=Builds F1 bound fillers for seat/fork caps, the shared role/act subscription admission policy, birth-immutable row/context_target/app_act and login facts; resumes read stored identity through Room, X3/X4/X15 preserve held-generation inputs, X4 verifies initialize account/scope, and X13 delegates refusal notices to messages.emit_turn_failure_notice (same-tx committed-close fence, claude-refusal:<sid>:<gen>:<offset>:<target>, wake=None).,
+#   comment=Builds F1 bound fillers for seat/fork caps, the shared role/act subscription admission policy, birth-immutable row/context_target/app_act and login facts; resumes read stored identity through Room, X3/X4/X15 preserve held-generation inputs, X4 verifies initialize account/scope, and X13 delegates refusal notices to messages.emit_turn_failure_notice (same-tx committed-close fence, claude-refusal:<sid>:<gen>:<offset>:<target>, wake=None). Seat cap and Manager fork limit count Room.active_sessions (no raw open-row SQL) and apply to start OR resume-from-parked, decided by the stored parked_reason; the parked target never counts against itself.,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
     """Build F1's bound fillers, including close-fenced X13 refusal notices via `messages.emit_turn_failure_notice`."""
@@ -453,6 +459,10 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
                     pre=pre,
                     config_path=config_path,
                 )
+            elif mode == "resume" and role == "manager_fork":
+                # Resume-from-parked re-checks the fork limit (start OR resume-from-parked, spec [ap:8A9S5O] rev 14).
+                if _stored_session(tx, session)["parked_reason"] is not None:
+                    _check_manager_fork_limit(tx, parent=parent, config_path=config_path)
             if engine == "claude":
                 _check_claude_gate(
                     tx,

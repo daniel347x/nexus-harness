@@ -970,6 +970,7 @@ class NativeSession:
         context_at: float | None = None,
         clear_claude_model: bool = False,
         wire_refusal: Mapping[str, Any] | None = None,
+        turn_ended: bool = False,
     ) -> dict[str, Any]:
         if self.host.engine_store is None:
             return {"updated": False}
@@ -985,6 +986,7 @@ class NativeSession:
                 context_at=context_at,
                 clear_claude_model=clear_claude_model,
                 wire_refusal=wire_refusal,
+                turn_ended=turn_ended,
             )
 
     def _send_delete_denial_notice(
@@ -1339,6 +1341,8 @@ class NativeSession:
             context_at=context_at,
             clear_claude_model=clear_model,
             wire_refusal=wire_refusal,
+            # The main-chain result frame is Claude's native turn completion: it starts the idle clock.
+            turn_ended=typ == "result" and not is_sidechain,
         )
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)

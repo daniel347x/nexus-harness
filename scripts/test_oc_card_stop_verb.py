@@ -809,8 +809,9 @@ def test_stop_with_close_requests_close_and_stops_engine(tmp_path: Path) -> None
         )
         assert rc == 0
         assert stopped == [("ses_w2", 1)]
-        row = store.read("SELECT close_requested_at FROM sessions WHERE id = ?", ("ses_w2",))[0]
-        assert row["close_requested_at"] is not None
+        # The closing stop commits an everyday park (close flag unset) before the engine stop (spec [ap:8A9S5O] rev 14).
+        row = store.read("SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?", ("ses_w2",))[0]
+        assert (row["close_requested_at"], row["parked_reason"]) == (None, "everyday")
     finally:
         store.close()
 

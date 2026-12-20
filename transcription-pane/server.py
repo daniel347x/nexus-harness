@@ -2715,7 +2715,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._send_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-mail,
     #   kind=ast,
-    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): accepts role:primary, role:inbox, role:desk, or session:<sid>; validates stripped bare <sid> through engine.msg.vocab.parse_recipient before Room.session lookup (400 invalid_target), refuses already-closed exact sessions with 409 target_closed before resume or insert, preserves gone Claude/Neon oc_seat.resume_session before Mail insertion, translates session:<sid> to canonical bare <sid> for Mail.send, and normalizes explicit null delivery to steer.,
+    #   comment=POST /api/send Class B HTTP-to-Mail adapter (MUTATION_PATHS, F4 X14 provenance with author_kind dan_app on a verified Dan door, idempotent messageUuid): accepts role:primary, role:inbox, role:desk, or session:<sid>; validates stripped bare <sid> through engine.msg.vocab.parse_recipient before Room.session lookup (400 invalid_target), refuses flag-closed exact sessions with 409 target_closed before resume or insert, routes every parked exact session (spec [ap:8A9S5O] rev 14: idle or everyday, any engine) and every gone Claude/Neon session through the Dan-door oc_seat.resume_session before Mail insertion (parked + alive: the stop retry, then its honest refusal; parked + gone: next_generation unparks; parked OpenCode: sessions.unpark), translates session:<sid> to canonical bare <sid> for Mail.send, and normalizes explicit null delivery to steer.,
     # ]
     def _send_route(self, query):
         args = self._json_args(query)
@@ -2743,9 +2743,12 @@ class Handler(BaseHTTPRequestHandler):
         if target.startswith("session:"):
             with request_room(self) as room:
                 row = room_value(room.session(mail_to))
+            # The flag is the terminal close. An everyday park is closed for routing (Room.session_is_closed) yet
+            # resumable by Dan's door, so a parked target goes through resume_session, never a silent refusal.
             if row["close_requested_at"] is not None:
                 raise ReaderError(409, "target_closed", f"session {mail_to} is closed")
-            if row["process"] == "gone" and row["engine"] in ("claude", "antigravity"):
+            parked = row.get("parked_reason") is not None
+            if parked or (row["process"] == "gone" and row["engine"] in ("claude", "antigravity")):
                 import oc_backend
                 import oc_seat
                 resumer = getattr(self.server, "resume_session", None) or oc_seat.resume_session
@@ -2775,7 +2778,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@close_press,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=Dan's explicit close delegates strictly to F4's ONE close owner (oc_seat.close_session) with its verified Dan door and own-process attestation; an already closed row answers with its recorded close.,
+    #   comment=Dan's explicit close is an everyday-close door (spec [ap:8A9S5O] rev 14): delegates strictly to oc_seat.park_session with its verified Dan door and own-process attestation; park_session owns the Defect-3 dispatch, so a row whose flag is already set is the close_session stop retry and never answers already_closed merely because the flag is set.,
     # ]
     def _close_press(self, query):
         door = self._admit_write("/api/session/close")
@@ -2784,12 +2787,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(sid, str) or not sid:
             raise ReaderError(400, "schema", "targetRef required")
         with request_room(self) as room:
-            row = room_value(room.session(sid))
-        if row["close_requested_at"] is not None:
-            return self._json(200, {"status": "already_closed", "session": row})
+            room_value(room.session(sid))
         import oc_backend
         import oc_seat
-        closer = getattr(self.server, "close_session", None) or oc_seat.close_session
+        closer = getattr(self.server, "park_session", None) or oc_seat.park_session
         with request_store(self) as store:
             room = getattr(self.server, "room", None) or Room.over(store)
             try:

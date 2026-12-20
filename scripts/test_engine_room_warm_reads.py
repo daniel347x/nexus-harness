@@ -73,7 +73,7 @@ def test_seat_holders_carry_seat():
         ]
         for item in all_res["items"]:
             assert set(item.keys()) == {
-                "seat", "holder", "seat_number", "engine", "program", "close_requested_at", "seat_input",
+                "seat", "holder", "seat_number", "engine", "program", "close_requested_at", "parked_reason", "seat_input",
             }
             assert item["seat"] and item["holder"]
 

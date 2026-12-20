@@ -394,7 +394,7 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             env=env,
         ) == 0
         assert interrupted == ["cc-actually-opencode"]
-        assert room.session("cc-actually-opencode", live=False)["data"]["close_requested_at"] is not None
+        assert room.session("cc-actually-opencode", live=False)["data"]["parked_reason"] == "everyday"
 
         assert oc_seat.cmd_close(
             argparse.Namespace(sid="ses_actually_claude"),
@@ -404,7 +404,7 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             env=env,
         ) == 0
         assert host.calls == [("close_session", {"session_id": "ses_actually_claude", "generation": 3})]
-        assert room.session("ses_actually_claude", live=False)["data"]["close_requested_at"] is not None
+        assert room.session("ses_actually_claude", live=False)["data"]["parked_reason"] == "everyday"
 
         host.calls.clear()
         assert oc_seat.cmd_close(
@@ -415,7 +415,7 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
             env=env,
         ) == 0
         assert host.calls == [("antigravity", {"operation": "close", "session_id": "cc-actually-neon", "generation": 2})]
-        assert room.session("cc-actually-neon", live=False)["data"]["close_requested_at"] is not None
+        assert room.session("cc-actually-neon", live=False)["data"]["parked_reason"] == "everyday"
     finally:
         store.close()
 

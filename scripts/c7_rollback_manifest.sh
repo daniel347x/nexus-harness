@@ -87,6 +87,8 @@ PRE_C7_SYSTEM_UNITS = (
     ("oc-vitals.timer", "unit"),
     ("oc-optimizer.service", "unit"),
     ("oc-optimizer.timer", "unit"),
+    ("oc-park.service", "unit"),
+    ("oc-park.timer", "unit"),
     ("wsl-backup-15m.service", "unit"),
     ("wsl-backup-15m.timer", "unit"),
     ("wsl-backup-1h.service", "unit"),

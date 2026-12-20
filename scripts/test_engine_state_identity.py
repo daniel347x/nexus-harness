@@ -140,9 +140,10 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-export": ("job", ["own_failure", "notice"]),
         "oc-vitals": ("job", ["own_failure"]),
         "oc-wfsize": ("job", ["own_failure", "notice"]),
+        "oc-park": ("job", ["own_failure", "idle_park"]),
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 42
+    assert len(raw_prod["non_session_actors"]) == 43
     assert set(actors.keys()) == {f"{u}.service" for u in expected_actors}
     for bare, (kind, acts) in expected_actors.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")

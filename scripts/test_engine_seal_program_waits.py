@@ -94,7 +94,8 @@ def test_generalized_write_modules_helpers_and_16_tuple_compositions(
     assert seal_write_modules() == ("alloc", "operations", "state")
     assert stop_write_modules(kind="done") == ("alloc", "operations", "state", "supervision")
     assert stop_write_modules(kind="pause") == ("operations", "state", "supervision")
-    assert stop_write_modules(kind="pause", close=True) == ("alloc", "operations", "state", "supervision")
+    # A closing stop is an everyday park (X5 + X22), not an X6 close, so F3's X6 'alloc' is not needed.
+    assert stop_write_modules(kind="pause", close=True) == ("operations", "state", "supervision")
     assert start_write_modules() == ("alloc", "operations", "purge", "state", "supervision")
     assert seat_write_modules() == ("alloc", "purge", "state", "supervision")
     assert close_write_modules() == ("alloc", "state")

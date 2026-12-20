@@ -965,7 +965,8 @@ def _room_close(room: Room, a: dict, *, env=None, host=None) -> dict:
     import oc_seat
 
     try:
-        res = oc_seat.close_session(
+        # oc.sh room close is an everyday-close door: park everyday, or the Defect-3 retry on a flagged row.
+        res = oc_seat.park_session(
             a["target"],
             store=room.store,
             room=room,

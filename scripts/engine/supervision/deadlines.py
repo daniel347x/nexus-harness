@@ -205,7 +205,7 @@ def _evaluate_adoption_candidate(
         return None
 
     # Condition 1: open, not automatically primary-exempt, and actually owes work.
-    if subject["close_requested_at"] is not None:
+    if state_sessions.row_is_closed(subject):
         return None
     if subject["seat"] == "role:primary":
         return None
@@ -498,7 +498,7 @@ class Deadlines:
                 continue
             seen_subjects.add(subject_id)
 
-            if subject["close_requested_at"] is not None:
+            if state_sessions.row_is_closed(subject):
                 continue
             if subject["seat"] == "role:primary":
                 continue
@@ -572,7 +572,7 @@ class Deadlines:
             if subject_id in seen_subjects:
                 continue
 
-            if subject["close_requested_at"] is not None:
+            if state_sessions.row_is_closed(subject):
                 continue
             if subject["seat"] == "role:primary":
                 continue

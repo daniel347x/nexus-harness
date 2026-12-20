@@ -37,6 +37,7 @@ from engine.state import (  # noqa: E402
     drain_write_modules,
     failed_start_write_modules,
     pre_effect_write_modules,
+    park_write_modules,
     reopen_write_modules,
     resume_write_modules,
     schema as state_schema,
@@ -279,7 +280,8 @@ def test_all_write_module_selectors_canonical_against_production_toml() -> None:
     expected_prod = {
         "seal": (seal_write_modules(), ("alloc", "operations", "purge", "state", "supervision")),
         "stop_done": (stop_write_modules(kind="done"), ("alloc", "operations", "purge", "state", "supervision")),
-        "stop_close": (stop_write_modules(kind="blocked", close=True), ("operations", "purge", "state", "supervision")),
+        "stop_close": (stop_write_modules(kind="blocked", close=True), ("operations", "state", "supervision")),
+        "park": (park_write_modules(), ("state", "supervision")),
         "stop_plain": (stop_write_modules(kind="blocked", close=False), ("operations", "state", "supervision")),
         "start": (start_write_modules(), ("alloc", "operations", "purge", "state", "supervision")),
         "seat": (seat_write_modules(), ("purge", "state", "supervision")),

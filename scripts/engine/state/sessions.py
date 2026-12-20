@@ -21,6 +21,7 @@ from . import (
     stop_write_modules,
 )
 from .process import read_process
+from .schema import ACTIVE_PREDICATE, LOGICAL_OPEN_PREDICATE
 
 _AP_ID_RE = re.compile(r"^\[ap:[A-Za-z0-9]{3,}\]$")
 _VALID_ENGINES = frozenset({"claude", "opencode", "antigravity"})
@@ -28,6 +29,9 @@ _STANDING_SEATS = frozenset({"role:primary", "role:inbox", "role:desk", "role:al
 _RECOVERABLE_STANDING_SEATS = frozenset({"role:inbox", "role:desk", "role:allocator"})
 _VALID_STOP_KINDS = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
 _STOP_STANCE_KINDS = frozenset({"done", "halted", "waiting"})
+_PARK_REASONS = frozenset({"idle", "everyday"})
+# The exact engine turn answers that admit an idle park (spec [ap:8A9S5O] rev 14); every other answer refuses.
+_IDLE_TURN: Mapping[str, str] = {"claude": "idle", "antigravity": "no prompt open"}
 
 _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
     "id",
@@ -170,7 +174,7 @@ def _read_effective_exclusions_for_session(tx: Any, row: Mapping[str, Any]) -> l
 #   id=engine.state.sessions@check_caller,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=In-transaction caller attestation: resolves session_identity when omitted, checks explicit session_id against env when provided, enforces an open sessions row plus Claude and Neon generation and SHA256 binding verification.,
+#   comment=In-transaction caller attestation: resolves session_identity when omitted, checks explicit session_id against env when provided, enforces an open sessions row plus Claude and Neon generation and SHA256 binding verification. Refuses a parked caller (idle or everyday) as caller_parked, like the close flag: a parked session cannot act.,
 # ]
 def check_caller(
     tx: Any,
@@ -204,6 +208,8 @@ def check_caller(
         raise StateRefused("no_session_row", f"session {sid!r} has no row")
     if row["close_requested_at"] is not None:
         raise StateRefused("close_requested", f"session {sid!r} has close requested")
+    if row["parked_reason"] is not None:
+        raise StateRefused("caller_parked", f"session {sid!r} is parked ({row['parked_reason']}); a parked session cannot act")
 
     check_env = os.environ if env is None else env
     engine = row["engine"]
@@ -243,6 +249,17 @@ def holds(tx: Any, session_id: str, seat: str) -> bool:
         (seat,),
     ).fetchone()
     return row is not None and row["id"] == session_id
+
+
+# @beacon[
+#   id=engine.state.sessions@row_is_closed,
+#   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,opc-room-api,
+#   kind=ast,
+#   comment=The one stored-row close-semantics helper (spec [ap:8A9S5O] rev 14): closed iff close_requested_at is set or parked_reason = 'everyday'; idle alone is not a close. Room.session_is_closed delegates here, and Core writer guards (seat new_row, OpenCode model switch, messages.drop_body) and routing reads use it.,
+# ]
+def row_is_closed(row: Mapping[str, Any]) -> bool:
+    """True iff the stored row is closed: the close flag is set or it is everyday-parked (idle is still open)."""
+    return row["close_requested_at"] is not None or row["parked_reason"] == "everyday"
 
 
 class _SnapshotCursor:
@@ -736,10 +753,10 @@ def pre_effect_start(
 
 
 _DAILY_COUNTED_SESSIONS_SQL: str = (
-    "SELECT id, engine, pid, pid_start, boot_id, close_requested_at "
+    "SELECT id, engine, pid, pid_start, boot_id, close_requested_at, parked_reason "
     "FROM sessions INDEXED BY idx_sessions_daily_counted "
     "WHERE started_by_job = 'job:oc-engine-daily' "
-    "AND (close_requested_at IS NULL "
+    f"AND (({ACTIVE_PREDICATE}) "
     "OR (engine IN ('claude', 'antigravity') "
     "AND (drained_generation IS NULL OR generation IS NULL OR drained_generation < generation))) "
     "ORDER BY id"
@@ -750,7 +767,7 @@ _DAILY_COUNTED_SESSIONS_SQL: str = (
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (44 core cols incl. D-3 cwd/effort and stop_note, which must be None and is inserted NULL; rejects 7 F1/F3 piece cols incl. row in core_row and forwards start_args to bound X1 gate/record hooks across all 3 engines): validates Claude/Neon absolute cwd + required canonical effort and OpenCode optional canonical effort (null when unrecorded/variantless; generation/boot_id/binding_sha256/run_dir/cwd null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 via Rule 7 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
+#   comment=Core sessions.start writer (44 core cols incl. D-3 cwd/effort and stop_note, which must be None and is inserted NULL; rejects 7 F1/F3 piece cols incl. row in core_row and forwards start_args to bound X1 gate/record hooks across all 3 engines): validates Claude/Neon absolute cwd + required canonical effort and OpenCode optional canonical effort (null when unrecorded/variantless; generation/boot_id/binding_sha256/run_dir/cwd null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 via Rule 7 on Claude/manager_fork, runs D-2 X11, bounded I-16 daily_session_counted concurrency admission via partial index idx_sessions_daily_counted (open rows on any engine refuse without /proc; close-requested undrained Claude/Neon rows honor Design §3.1:38 boot-change proof for pid/pid_start IS NULL via process._read_boot_id and otherwise require I-9 process.read_process == gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key). Label uniqueness is logical-open (idle keeps its label); the daily-counted open arm is the active predicate, and a parked undrained Claude/Neon daily row takes the process-gone proof.,
 # ]
 def start(
     tx: Any,
@@ -1015,7 +1032,7 @@ def start(
             raise StateRefused("invalid_argument", "label must be a non-empty string when given")
         if (
             tx.execute(
-                "SELECT 1 FROM sessions WHERE label = ? AND close_requested_at IS NULL LIMIT 1",
+                f"SELECT 1 FROM sessions WHERE label = ? AND {LOGICAL_OPEN_PREDICATE} LIMIT 1",
                 (label,),
             ).fetchone()
             is not None
@@ -1049,7 +1066,7 @@ def start(
             for drow in daily_rows:
                 if drow["id"] == sid:
                     continue
-                if drow["close_requested_at"] is None:
+                if drow["close_requested_at"] is None and drow["parked_reason"] is None:
                     raise StateRefused(
                         "daily_session_counted",
                         f"daily session {drow['id']} is open",
@@ -1069,7 +1086,7 @@ def start(
                     if proc_state != "gone":
                         raise StateRefused(
                             "daily_session_counted",
-                            f"daily session {drow['id']} is close-requested but {proc_state}",
+                            f"daily session {drow['id']} is closed or parked but {proc_state}",
                         )
 
         if native_source is not None and engine in ("claude", "antigravity"):
@@ -1254,7 +1271,7 @@ def start(
 #   id=engine.state.sessions@begin_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx1: validates OpenCode and unclosed row, checks core X11 admission, and clears requested_* and effort to NULL before HTTP with zero witness or journal.,
+#   comment=OpenCode two-tx model switch Tx1: validates OpenCode and unclosed row, checks core X11 admission, and clears requested_* and effort to NULL before HTTP with zero witness or journal. Refuses a closed row through sessions.row_is_closed (flag or everyday); an idle row stays eligible, and the clear CAS matches the logical-open predicate.,
 # ]
 def begin_opencode_model_switch(
     tx: Any,
@@ -1277,8 +1294,8 @@ def begin_opencode_model_switch(
         raise StateRefused("no_session_row", f"session {session!r} has no row")
     if row["engine"] != "opencode":
         raise StateRefused("invalid_argument", f"model switch is OpenCode-only, got engine={row['engine']!r}")
-    if row["close_requested_at"] is not None:
-        raise StateRefused("close_requested", f"session {session!r} has close requested")
+    if row_is_closed(row):
+        raise StateRefused("close_requested", f"session {session!r} is closed")
 
     exclusions = _read_effective_exclusions_for_session(tx, row)
     if exclusions is not None and len(exclusions) > 0:
@@ -1292,9 +1309,9 @@ def begin_opencode_model_switch(
             raise StateRefused(admit["code"], admit["reason"])
 
     cur = tx.execute(
-        """UPDATE sessions
+        f"""UPDATE sessions
            SET requested_model = NULL, requested_ladder = NULL, requested_rung = NULL, effort = NULL
-           WHERE id = ? AND engine = 'opencode' AND close_requested_at IS NULL""",
+           WHERE id = ? AND engine = 'opencode' AND {LOGICAL_OPEN_PREDICATE}""",
         (session,),
     )
     return {"cleared": cur.rowcount == 1}
@@ -1304,7 +1321,7 @@ def begin_opencode_model_switch(
 #   id=engine.state.sessions@complete_opencode_model_switch,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=OpenCode two-tx model switch Tx2: writes requested_* and validated canonical effort (or NULL) strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure.,
+#   comment=OpenCode two-tx model switch Tx2: writes requested_* and validated canonical effort (or NULL) strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure. The CAS matches the logical-open predicate, so a closed (flag or everyday) row is never updated; idle stays eligible.,
 # ]
 def complete_opencode_model_switch(
     tx: Any,
@@ -1329,9 +1346,9 @@ def complete_opencode_model_switch(
                 f"opencode model switch requires effort to be None or canonical effort in {efforts}, got {effort!r}",
             )
     cur = tx.execute(
-        """UPDATE sessions
+        f"""UPDATE sessions
            SET requested_model = ?, requested_ladder = ?, requested_rung = ?, effort = ?
-           WHERE id = ? AND engine = 'opencode' AND close_requested_at IS NULL""",
+           WHERE id = ? AND engine = 'opencode' AND {LOGICAL_OPEN_PREDICATE}""",
         (requested_model, requested_ladder, requested_rung, effort, session),
     )
     return {"updated": cur.rowcount == 1}
@@ -1433,8 +1450,10 @@ def _holder_cannot_act(
 ) -> bool:
     if holder is None:
         return True
-    if holder["close_requested_at"] is not None:
+    if row_is_closed(holder):
         return True
+    if holder["parked_reason"] == "idle":
+        return False
     if holder["engine"] == "opencode":
         return False
     if expect_holder_generation is None or isinstance(expect_holder_generation, bool):
@@ -1448,7 +1467,7 @@ def _holder_cannot_act(
 #   id=engine.state.sessions@seat,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core seating CAS: checks all 6 authority cases in tx (case 2 on program:P uses unified caller_can_seat_program_case2 admitting role:primary, role:desk Option 3A, attested open non-legacy desk-run via active_desk_run, or role:allocator on gone/closing holder while standing role:* seats stay unchanged; case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6 (admitting attested active desk-run and role:desk on program:* only); and bound X2 receiving caller=caller_actor.,
+#   comment=Core seating CAS: checks all 6 authority cases in tx (case 2 on program:P uses unified caller_can_seat_program_case2 admitting role:primary, role:desk Option 3A, attested open non-legacy desk-run via active_desk_run, or role:allocator on gone/closing holder while standing role:* seats stay unchanged; case 3 requires attested caller via check_caller so caller_actor is None strictly in case 4; case 6 is the attested App's new_manager act binding role:primary over any holder the CAS names, caller app:oc-manager-app), program_mismatch, close_requested, core X11, X2/X12/X6 tx.modules, and X12 session_fence; bounded O(log N) seat_number; inserts first_input; carries uncovered seat-addressed passed messages; emits gone: ring or OpenCode superseded return; optional handoff_close_outgoing -> X6 (admitting attested active desk-run and role:desk on program:* only); and bound X2 receiving caller=caller_actor. The new_row guard refuses a closed row through sessions.row_is_closed (flag or everyday); _holder_cannot_act treats everyday as closed and never treats an idle-parked holder as gone.,
 # ]
 def seat(
     tx: Any,
@@ -1487,8 +1506,8 @@ def seat(
     new_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
     if new_row is None:
         raise StateRefused("no_session_row", f"new holder session {session!r} has no row")
-    if new_row["close_requested_at"] is not None:
-        raise StateRefused("close_requested", f"new holder session {session!r} has close requested")
+    if row_is_closed(new_row):
+        raise StateRefused("close_requested", f"new holder session {session!r} is closed")
     if new_row["seat"] not in (None, seat):
         raise StateRefused(
             "seat_mismatch",
@@ -1797,7 +1816,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks (X5 carrying pre-CAS previous_covered_seq).,
+#   comment=Core stop returns covered_seq/changed/closes/seal after the no-timeout Room passing wait. Inside the existing covering CAS, atomically persist normalized optional stance_note as current sessions.stop_note for every session, clearing on omission; already-covered retries remain total no-ops. Preserve caller/generation fencing, Neon waiting_mail_pending full rollback, lead stance, next-pause notice, quick auto-seal, close_on_done and ordered X5/X6/X7 hooks (X5 carrying pre-CAS previous_covered_seq). A closing stop (--close, or --done with close_on_done=1) is an everyday park through the sole park writer (X22, flag unset), skipped when the quick-lead seal already sealed; closes lists the caller only when that park changed.,
 # ]
 def stop(
     store: Any,
@@ -1926,7 +1945,7 @@ def stop(
 
         exts = identity.load_extension_fillers()
         closing_self = bool(close or (kind == "done" and caller_row["close_on_done"] == 1))
-        stop_ifaces = ("X5", "X6", "X7") if kind == "done" else (("X5", "X6") if closing_self else ("X5",))
+        stop_ifaces = ("X5", "X6", "X7", "X22") if kind == "done" else (("X5", "X22") if closing_self else ("X5",))
         check_tx_modules(tx, exts, stop_ifaces)
 
         # Compute quick-lead auto-seal predicate once (preserving loud keep-mark errors) before B2 guard & step 2.
@@ -2066,10 +2085,12 @@ def stop(
                 exts=exts,
             )
 
-        # 4. Own close (--close or close_on_done=1 at --done); no-op if quick-lead seal already closed caller.
-        own_close: dict[str, Any] | None = None
-        if closing_self:
-            own_close = _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
+        # 4. Own close (--close or close_on_done=1 at --done) is an everyday park, committed before the engine stop;
+        # skipped when Step 3 sealed (the seal wrote the flag, and park refuses a flagged row).
+        own_park: dict[str, Any] | None = None
+        sealed_in_step_3 = seal_answer is not None and bool(seal_answer["sealed"])
+        if closing_self and not sealed_in_step_3:
+            own_park = _park_attested(tx, session=caller, reason="everyday", actor=caller, exts=exts, now=ts)
 
         # 5. X5 last so F5 R35b-2 sees close_requested_at and F8 CH-W sees holds_seat == 0 on sealing stops.
         still_owes = owes_work(tx, caller)
@@ -2093,7 +2114,7 @@ def stop(
             seal_out = None
             closes = (
                 [(caller, caller_row["generation"])]
-                if (closing_self and own_close is not None and own_close["changed"])
+                if (closing_self and own_park is not None and own_park["changed"])
                 else []
             )
 
@@ -2109,7 +2130,7 @@ def stop(
 #   id=engine.state.sessions@request_close,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core close writer: enforces failed_start_by_host 'claude-host', attested app:* or listed job:* (started_by_job match for 'close'), CH-CUT sole cutoff evaluator (seat_cutoff=True for attested job:oc-seat-cutoff act 'seat_cutoff_close' with seat_roles.seat_cutoff_seconds() >= 3600, Cohort A requiring F5 X19 + idx_messages_owes_work, Cohort B desk-run), or check_caller session + optional expect_seat CAS, once-only close_requested_at/by, and X6.,
+#   comment=Core close writer: enforces failed_start_by_host 'claude-host', attested app:* or listed job:* (started_by_job match for 'close'), CH-CUT sole cutoff evaluator (seat_cutoff=True for attested job:oc-seat-cutoff act 'seat_cutoff_close' with seat_roles.seat_cutoff_seconds() >= 3600, Cohort A requiring F5 X19 + idx_messages_owes_work, Cohort B desk-run), or check_caller session + optional expect_seat CAS, once-only close_requested_at/by, and X6. purge_sweep=True explicitly admits attested job:oc-history-sweep listing act purge_sweep for a target whose stored parked_reason is 'everyday', read in this transaction, without generic act close or started_by_job equality.,
 # ]
 def request_close(
     tx: Any,
@@ -2122,9 +2143,16 @@ def request_close(
     failed_start_by_host: bool = False,
     attested_actor: bool = False,
     seat_cutoff: bool = False,
+    purge_sweep: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Request close on `session` under core close actors or CH-CUT (`seat_cutoff=True`) + optional `expect_seat`."""
+    """Request close on `session` under core close actors, CH-CUT (`seat_cutoff=True`), or the History sweep's explicit
+    `purge_sweep` admission of an everyday-parked target, plus optional `expect_seat`."""
+    if purge_sweep and (not attested_actor or seat_cutoff or failed_start_by_host or expect_seat is not None):
+        raise StateRefused(
+            "invalid_argument",
+            "purge_sweep=True requires attested_actor=True and combines with no other close form",
+        )
     if seat_cutoff:
         if not attested_actor:
             raise StateRefused("invalid_argument", "seat_cutoff=True requires attested_actor=True")
@@ -2241,6 +2269,29 @@ def request_close(
         except IdentityRefused as err:
             raise StateRefused(err.code, err.message) from None
         actor_row = actors.get(f"{bare_unit}.service")
+        if purge_sweep:
+            if (unit_kind, bare_unit) != ("job", "oc-history-sweep"):
+                raise StateRefused(
+                    "no_authority",
+                    f"only job:oc-history-sweep may close under purge_sweep, got {unit_kind}:{bare_unit}",
+                )
+            if actor_row is None or "purge_sweep" not in actor_row["acts"]:
+                raise StateRefused(
+                    "act_not_listed",
+                    "job:oc-history-sweep does not list act 'purge_sweep' in config/field_ownership.toml",
+                )
+            # The target's stored reason, read in this transaction, is the admission (never the sweep's pre-selection).
+            swept = tx.execute("SELECT parked_reason FROM sessions WHERE id = ?", (session,)).fetchone()
+            if swept is None:
+                raise StateRefused("no_session_row", f"session {session!r} has no row")
+            if swept["parked_reason"] != "everyday":
+                raise StateRefused(
+                    "not_parked_everyday",
+                    f"purge_sweep admits only an everyday-parked target; {session!r} has parked_reason={swept['parked_reason']!r}",
+                )
+            return _close_session_attested(
+                tx, session=session, actor="job:oc-history-sweep", door=None, now=now
+            )
         if actor_row is None or "close" not in actor_row["acts"]:
             raise StateRefused(
                 "act_not_listed",
@@ -2300,6 +2351,262 @@ def request_close(
 
 
 # @beacon[
+#   id=engine.state.sessions@park_stop_owed,
+#   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The committed-park progress trigger on stored facts only: a parked Claude/Neon row owes a stop retry until drained_generation reaches parked_generation; a parked OpenCode row always offers its interrupt, whose own answer says whether a turn was live. Never a timer, liveness guess or park rewrite.,
+# ]
+def park_stop_owed(row: Mapping[str, Any]) -> bool:
+    """True iff a parked row's stop is not yet proved finished, so the same attested door retries the existing stop."""
+    if row["parked_reason"] is None:
+        return False
+    if row["engine"] == "opencode":
+        return True
+    drained = row["drained_generation"]
+    return drained is None or drained < row["parked_generation"]
+
+
+def _park_answer(row: Mapping[str, Any], *, changed: bool, previous: str | None) -> dict[str, Any]:
+    return {
+        "session": row["id"],
+        "reason": row["parked_reason"],
+        "previous_reason": previous,
+        "changed": changed,
+        "parked_at": row["parked_at"],
+        "parked_generation": row["parked_generation"],
+        "stop_owed": park_stop_owed(row),
+    }
+
+
+def _require_idle_park_proof(tx: Any, row: Mapping[str, Any], idle_reader: Any, now: float) -> None:
+    """In-transaction idle eligibility: no owed work, waiting ring, warm retention, stand-down, message or live turn."""
+    sid = row["id"]
+    if idle_reader is None:
+        raise StateRefused("invalid_argument", "an idle park requires the bound idle reader (Room.idle_park_reader)")
+    if owes_work(tx, sid):
+        raise StateRefused("owes_work", f"session {sid!r} owes work; an idle park is refused")
+    addresses = [sid]
+    if row["holds_seat"] == 1 and isinstance(row["seat"], str) and row["seat"]:
+        addresses.append(row["seat"])
+    marks = ", ".join("?" for _ in addresses)
+    ring = tx.execute(
+        f'SELECT id FROM messages WHERE "to" IN ({marks}) AND state = \'waiting\' AND kind = \'ring\' ORDER BY id LIMIT 1',
+        addresses,
+    ).fetchone()
+    if ring is not None:
+        raise StateRefused("waiting_ring", f"session {sid!r} has waiting ring M-{ring['id']}; an idle park is refused")
+    if idle_reader.warm_retained(tx, sid, now):
+        raise StateRefused("warm_base_retained", f"session {sid!r} is a retained warm base; an idle park is refused")
+    if idle_reader.stood_down(tx, row):
+        raise StateRefused("stood_down", f"session {sid!r} is being stood down; an idle park is refused")
+    want = _IDLE_TURN.get(row["engine"])
+    proc_state = read_process(row["pid"], row["pid_start"], row["boot_id"]) if want is not None else "not known"
+    if want is None or proc_state != "alive":
+        raise StateRefused(
+            "idle_turn_not_proved",
+            f"session {sid!r} ({row['engine']}, process {proc_state}) has no exact idle-turn proof",
+        )
+    in_flight = tx.execute(
+        "SELECT id FROM messages WHERE passed_to = ? AND generation = ? AND state IN ('passing', 'not known') LIMIT 1",
+        (sid, row["generation"]),
+    ).fetchone()
+    turn = idle_reader.turn(tx, row, proc_state) if in_flight is None else "not known"
+    if turn != want:
+        raise StateRefused(
+            "idle_turn_not_proved",
+            f"session {sid!r} turn is {turn!r}, not exactly {want!r}; an idle park is refused",
+        )
+
+
+def _park_attested(
+    tx: Any,
+    *,
+    session: str,
+    reason: str,
+    actor: str,
+    idle_reader: Any = None,
+    exts: CoreExtensions | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Sole writer of the park columns, after the caller's admission (sessions.park, or sessions.stop's own close)."""
+    if reason not in _PARK_REASONS:
+        raise StateRefused("invalid_argument", f"park reason must be 'idle' or 'everyday', got {reason!r}")
+    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    if row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"session {session!r} has close requested; park never touches the flag")
+    previous = row["parked_reason"]
+    if previous == reason:
+        return _park_answer(row, changed=False, previous=previous)
+    if previous == "everyday":
+        raise StateRefused("park_reason_downgrade", f"session {session!r} is everyday-parked; it cannot become idle")
+    ts = time.time() if now is None else float(now)
+    loaded_exts: CoreExtensions | None = None
+    if reason == "idle":
+        _require_idle_park_proof(tx, row, idle_reader, ts)
+    else:
+        loaded_exts = identity.load_extension_fillers() if exts is None else exts
+        check_tx_modules(tx, loaded_exts, ("X22",))
+    parked_generation = None if row["engine"] == "opencode" else row["generation"]
+    cur = tx.execute(
+        """UPDATE sessions SET parked_reason = ?, parked_generation = ?, parked_at = ?
+           WHERE id = ? AND close_requested_at IS NULL AND parked_reason IS ?""",
+        (reason, parked_generation, ts, session, previous),
+    )
+    if cur.rowcount != 1:
+        raise StateRefused("park_moved", f"session {session!r} changed under the park transaction")
+    if loaded_exts is not None:
+        for _piece, hook in loaded_exts.hooks_for("X22"):
+            hook(tx, session=session, parker=actor, now=ts)
+    fresh = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+    return _park_answer(fresh, changed=True, previous=previous)
+
+
+# @beacon[
+#   id=engine.state.sessions@park,
+#   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole park writer (spec [ap:8A9S5O] rev 14), committed at the act before any wait or engine stop. Admits a session caller (I-3) or an attested unit listing 'close' (everyday) / 'idle_park' (idle); refuses a set close flag and never clears it. Same reason is idempotent with no rewrite; idle -> everyday overwrites reason and parked_at; everyday -> idle is refused. Idle re-checks owed work, waiting rings to the session or held seat, warm retention, stand-down, in-flight messages and the exact bound idle-turn proof (Claude 'idle', Neon 'no prompt open'). Everyday then calls the F5-only X22 routing-close hook. Returns stop_owed from park_stop_owed so the door retries the existing stop.,
+# ]
+def park(
+    tx: Any,
+    *,
+    session: str,
+    reason: str,
+    by: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    idle_reader: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Park `session` idle (hour job only) or everyday (explicit close doors) after admitting the actor."""
+    if reason not in _PARK_REASONS:
+        raise StateRefused("invalid_argument", f"park reason must be 'idle' or 'everyday', got {reason!r}")
+    if attested_actor:
+        try:
+            unit_kind, bare_unit = identity.attested_unit(environ=env)
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+        act = "idle_park" if reason == "idle" else "close"
+        actor_row = actors.get(f"{bare_unit}.service")
+        if actor_row is None or act not in actor_row["acts"]:
+            raise StateRefused(
+                "act_not_listed",
+                f"{unit_kind}:{bare_unit} does not list act {act!r} in config/field_ownership.toml",
+            )
+        actor = f"{unit_kind}:{bare_unit}"
+    else:
+        if reason == "idle":
+            raise StateRefused("no_authority", "an idle park is admitted only for an attested unit listing 'idle_park'")
+        actor = check_caller(tx, by, env)["id"]
+    return _park_attested(tx, session=session, reason=reason, actor=actor, idle_reader=idle_reader, now=now)
+
+
+def _x1_resume_gate(
+    tx: Any,
+    exts: CoreExtensions,
+    row: Mapping[str, Any],
+    *,
+    generation: int | None,
+    caller: str | None,
+    requested_model: str | None,
+    requested_ladder: str | None,
+    requested_rung: str | None,
+    start_args: Mapping[str, Any] | None,
+    preflight: Mapping[str, Any] | None,
+    now: float,
+) -> None:
+    """Bound X1(phase='gate', mode='resume') with the stored session/role/parent/program/seat; never a start."""
+    for _piece, hook in exts.hooks_for("X1"):
+        hook(
+            tx,
+            phase="gate",
+            mode="resume",
+            engine=row["engine"],
+            role=row["role"],
+            session=row["id"],
+            generation=generation,
+            model=None,
+            requested_model=requested_model,
+            requested_ladder=requested_ladder,
+            requested_rung=requested_rung,
+            parent=row["parent"],
+            program=row["program"],
+            seat=row["seat"],
+            caller=caller,
+            start_args=start_args,
+            native_source=None,
+            preflight=preflight,
+            start_key=None,
+            now=now,
+        )
+
+
+# @beacon[
+#   id=engine.state.sessions@unpark,
+#   slice_labels=opc-data-map,opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sole park clear (spec [ap:8A9S5O] rev 14): refuses a set close flag and never clears it; while the row is still parked runs bound X1(phase='gate', mode='resume') with the stored role/parent/program/seat, start_key=None and generation None (OpenCode, Store.write(resume_write_modules())) or the advancing generation (Claude/Neon, only inside sessions.next_generation), so F1/F3 active counts exclude the target; only then clears the three park columns. No X12 birth gate, no generation or birth-column write; a refusal rolls back the clear.,
+# ]
+def unpark(
+    tx: Any,
+    *,
+    session: str,
+    caller: str | None = None,
+    generation: int | None = None,
+    requested_model: str | None = None,
+    requested_ladder: str | None = None,
+    requested_rung: str | None = None,
+    start_args: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    exts: CoreExtensions | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Clear the park on `session` after the resume-from-parked cap gates admit it; a no-op when not parked."""
+    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    if row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"session {session!r} has close requested; unpark never clears the flag")
+    previous = row["parked_reason"]
+    if previous is None:
+        return {"session": session, "changed": False, "previous_reason": None}
+    if row["engine"] == "opencode":
+        if generation is not None:
+            raise StateRefused("invalid_argument", "OpenCode unpark is not a generation advance; pass generation=None")
+    elif isinstance(generation, bool) or not isinstance(generation, int):
+        raise StateRefused(
+            "invalid_argument",
+            "Claude/Neon unpark runs inside sessions.next_generation with the advancing generation",
+        )
+    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    check_tx_modules(tx, loaded_exts, ("X1",))
+    _x1_resume_gate(
+        tx,
+        loaded_exts,
+        row,
+        generation=generation,
+        caller=caller,
+        requested_model=requested_model if requested_model is not None else row["requested_model"],
+        requested_ladder=requested_ladder,
+        requested_rung=requested_rung,
+        start_args=start_args,
+        preflight=preflight,
+        now=time.time() if now is None else float(now),
+    )
+    cur = tx.execute(
+        """UPDATE sessions SET parked_reason = NULL, parked_generation = NULL, parked_at = NULL
+           WHERE id = ? AND close_requested_at IS NULL AND parked_reason IS ?""",
+        (session, previous),
+    )
+    if cur.rowcount != 1:
+        raise StateRefused("park_moved", f"session {session!r} changed under the unpark transaction")
+    return {"session": session, "changed": True, "previous_reason": previous}
+
+
+# @beacon[
 #   id=engine.state.sessions@wait_for_no_passing,
 #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
 #   kind=ast,
@@ -2338,7 +2645,7 @@ def wait_for_no_passing(
 #   id=engine.state.sessions@recovery_work,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-source recovery work evaluator (CH-R; shared with Room.recovery_work and sessions.next_generation): checks owes_work first ('owed'), then messages.due_waiting_messages(..., limit=1) over [session_id] plus held non-standing seat (program:[ap:P] or role:primary, excluding job:oc-base-warm while keeping NULL sender) returning {'status': 'owed'|'due'|'none', 'message_id': int|None}.,
+#   comment=Single-source recovery work evaluator (CH-R; shared with Room.recovery_work and sessions.next_generation): checks owes_work first ('owed'), then messages.due_waiting_messages(..., limit=1) over [session_id] plus held non-standing seat (program:[ap:P] or role:primary, excluding job:oc-base-warm while keeping NULL sender) returning {'status': 'owed'|'due'|'none', 'message_id': int|None}. An idle-parked holder of a recoverable standing seat also adds its held seat address (CH-R crash recovery unchanged for unparked rows).,
 # ]
 def recovery_work(
     tx: Any,
@@ -2349,14 +2656,16 @@ def recovery_work(
     """Evaluate whether `session_id` has owed or due recovery work on core facts only."""
     from . import messages
 
-    row = tx.execute("SELECT id, seat, holds_seat FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    row = tx.execute("SELECT id, seat, holds_seat, parked_reason FROM sessions WHERE id = ?", (session_id,)).fetchone()
     if row is None:
         raise StateRefused("no_session_row", f"session {session_id!r} has no row")
     if owes_work(tx, session_id):
         return {"status": "owed", "message_id": None}
     addresses = [session_id]
     seat_val = row["seat"]
-    if row["holds_seat"] == 1 and seat_val is not None and seat_val not in _RECOVERABLE_STANDING_SEATS:
+    if row["holds_seat"] == 1 and seat_val is not None and (
+        seat_val not in _RECOVERABLE_STANDING_SEATS or row["parked_reason"] == "idle"
+    ):
         addresses.append(seat_val)
     ts = time.time() if now is None else float(now)
     due = messages.due_waiting_messages(tx, addresses, now=ts, exclude_warm=True, limit=1)
@@ -2369,7 +2678,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core or F1, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}.,
+#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, passes start_args to X1(mode='resume') without mutating row in Core or F1, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}. Recovery refuses an everyday-parked row (parked_everyday) and admits an idle-parked held standing seat; a parked row's X1 resume gate runs through sessions.unpark while still parked, which clears the park in this same transaction before the generation CAS. The crash-recovery peer (X20 gate, X1-record recovered_generations) is passed only for an unparked row: an idle wake is not a crash recovery.,
 # ]
 def next_generation(
     tx: Any,
@@ -2448,7 +2757,12 @@ def next_generation(
                 "generation_end_not_known",
                 f"generation {expected_generation} of {session!r} is neither drained nor proved ended on a later boot",
             )
-        if row["seat"] in _RECOVERABLE_STANDING_SEATS:
+        if row["parked_reason"] == "everyday":
+            raise StateRefused(
+                "parked_everyday",
+                f"session {session!r} is everyday-parked; automatic recovery wakes only idle parks",
+            )
+        if row["seat"] in _RECOVERABLE_STANDING_SEATS and row["parked_reason"] != "idle":
             raise StateRefused(
                 "standing_seat_excluded",
                 f"standing seat {row['seat']!r} is excluded from automatic session recovery",
@@ -2530,31 +2844,28 @@ def next_generation(
 
     new_gen = expected_generation + 1
 
-    for _piece, hook in exts.hooks_for("X1"):
-        hook(
-            tx,
-            phase="gate",
-            mode="resume",
-            engine=engine,
-            role=row["role"],
-            session=session,
-            generation=new_gen,
-            model=None,
-            requested_model=eff_req_model,
-            requested_ladder=eff_req_ladder,
-            requested_rung=eff_req_rung,
-            parent=row["parent"],
-            program=row["program"],
-            seat=row["seat"],
-            caller=attested_peer,
-            start_args=start_args,
-            native_source=None,
-            preflight=preflight,
-            start_key=None,
-            now=ts,
-        )
+    # Crash-recovery mechanics (the X20 gate and X1-record recovered_generations) apply to unparked rows only: the
+    # recovery job waking an idle park is the non-crash wake, not a crash recovery (spec [ap:8A9S5O] rev 14).
+    crash_peer = attested_peer if (is_recovery and row["parked_reason"] is None) else None
 
-    if is_recovery:
+    # Resume-from-parked gates while the row is still parked, then clears the park in this same transaction;
+    # an ordinary resume of an unparked row keeps its existing X1 resume gate.
+    gate_args = dict(
+        generation=new_gen,
+        caller=crash_peer,
+        requested_model=eff_req_model,
+        requested_ladder=eff_req_ladder,
+        requested_rung=eff_req_rung,
+        start_args=start_args,
+        preflight=preflight,
+        now=ts,
+    )
+    if row["parked_reason"] is not None:
+        unpark(tx, session=session, exts=exts, **gate_args)
+    else:
+        _x1_resume_gate(tx, exts, row, **gate_args)
+
+    if crash_peer is not None:
         for _piece, hook in exts.hooks_for("X20"):
             hook(
                 tx,
@@ -2634,7 +2945,7 @@ def next_generation(
             parent=row["parent"],
             program=row["program"],
             seat=row["seat"],
-            caller=attested_peer,
+            caller=crash_peer,
             start_args=start_args,
             native_source=None,
             preflight=preflight,
@@ -2675,7 +2986,7 @@ def clear_run_scope_after_drain(tx: Any, *, session: str, generation: int) -> bo
 #   id=engine.state.sessions@record_process,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host spawn CAS: never writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, and optional engine_session_id or run_scope under generation + pid IS NULL (+ run_scope IS NULL on Neon).,
+#   comment=Core host spawn CAS and one of the two idle_at writers (spec [ap:8A9S5O] rev 14): never writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, idle_at=now (a spawned or resumed generation starts its idle clock) and optional engine_session_id or run_scope under generation + pid IS NULL (+ run_scope IS NULL on Neon). Its close_requested answer treats any park like the flag, so the host stops a process spawned onto a row parked in the gap.,
 # ]
 def record_process(
     tx: Any,
@@ -2687,8 +2998,13 @@ def record_process(
     spool: str,
     engine_session_id: str | None = None,
     run_scope: str | None = None,
+    now: float | None = None,
 ) -> dict[str, bool]:
-    """Record a spawned generation's process witness, new `spool`, and `read_offset = 0`; never writes `boot_id`."""
+    """Record a spawned generation's process witness, new `spool`, `read_offset = 0` and `idle_at`; never writes `boot_id`.
+
+    `close_requested` is True when the flag is set or the row is parked (any reason): either way the host ends the
+    process it just recorded.
+    """
     row = tx.execute(
         "SELECT engine, close_requested_at FROM sessions WHERE id = ?",
         (session,),
@@ -2701,8 +3017,9 @@ def record_process(
         "pid_start = ?",
         "spool = ?",
         "read_offset = 0",
+        "idle_at = ?",
     ]
-    params: list[Any] = [pid, pid_start, spool]
+    params: list[Any] = [pid, pid_start, spool, time.time() if now is None else float(now)]
 
     if engine_session_id is not None:
         set_clauses.append("engine_session_id = CASE WHEN engine_session_id IS NULL THEN ? ELSE engine_session_id END")
@@ -2718,12 +3035,13 @@ def record_process(
 
     cur = tx.execute(f"UPDATE sessions SET {', '.join(set_clauses)} {where}", params)
     latest = tx.execute(
-        "SELECT close_requested_at FROM sessions WHERE id = ?",
+        "SELECT close_requested_at, parked_reason FROM sessions WHERE id = ?",
         (session,),
     ).fetchone()
     return {
         "updated": cur.rowcount == 1,
-        "close_requested": latest is not None and latest["close_requested_at"] is not None,
+        "close_requested": latest is not None
+        and (latest["close_requested_at"] is not None or latest["parked_reason"] is not None),
     }
 
 
@@ -2731,7 +3049,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, and coupled Neon replies pinned by passed_to+generation (when committed close_requested_at IS NOT NULL and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open-session Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
+#   comment=Core host output-commit CAS and one of the two idle_at writers (spec [ap:8A9S5O] rev 14), enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, idle_at=now only when the host reports turn_ended (the native turn-completion frame: Claude result, Neon session/prompt reply), and coupled Neon replies pinned by passed_to+generation (when the committed row is closed or parked, any reason, and reply_error is not None, updates only state != 'passed' rows to preserve passing/not-known reply evidence and emits zero notices; open unparked Neon error replies delegate strictly to messages.emit_turn_failure_notice), forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -2746,13 +3064,22 @@ def record_output(
     clear_claude_model: bool = False,
     neon_replies: Sequence[tuple[str, float | None, str | None]] = (),
     wire_refusal: Mapping[str, Any] | None = None,
+    turn_ended: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13."""
+    """Commit spool progress, usage and Neon replies under R32-1, delegating error notices to `messages.emit_turn_failure_notice` and forwarding the exact offset to X13.
+
+    `turn_ended` is the host's native turn-completion fact for this frame; only then does the commit write `idle_at`.
+    A closed or parked row (any reason) gets the committed-close reply fence and no turn-failure notice.
+    """
     from . import messages
 
+    ts = time.time() if now is None else float(now)
     set_clauses = ["read_offset = ?"]
     params: list[Any] = [read_offset]
+    if turn_ended:
+        set_clauses.append("idle_at = ?")
+        params.append(ts)
     if context_tokens is not None:
         set_clauses.append("context_tokens = ?")
         params.append(context_tokens)
@@ -2781,13 +3108,13 @@ def record_output(
     if cur.rowcount == 0:
         return {"updated": False, "neon_replies_updated": 0}
 
-    ts = time.time() if now is None else float(now)
     exts = identity.load_extension_fillers()
     sess_row = tx.execute(
-        "SELECT role, close_requested_at FROM sessions WHERE id = ?",
+        "SELECT role, close_requested_at, parked_reason FROM sessions WHERE id = ?",
         (session,),
     ).fetchone()
-    close_requested = sess_row["close_requested_at"] is not None
+    # Any park is treated like the flag here: a parked generation's error reply is its stop, not a turn failure.
+    close_requested = sess_row["close_requested_at"] is not None or sess_row["parked_reason"] is not None
 
     neon_replies_updated = 0
     for native_id, replied_at, reply_error in neon_replies:
@@ -3056,7 +3383,7 @@ def declare_socket(
 #   id=engine.state.sessions@declare_label,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Declares sessions.label once for role='manager_sub' via CAS WHERE label IS NULL AND close_requested_at IS NULL after check_caller by self only; enforces open-label uniqueness (label_in_use via idx_sessions_open_label) and invokes no extension hook.,
+#   comment=Declares sessions.label once for role='manager_sub' via CAS WHERE label IS NULL AND close_requested_at IS NULL after check_caller by self only; enforces open-label uniqueness (label_in_use via idx_sessions_open_label) and invokes no extension hook. Label uniqueness uses the logical-open predicate: an idle row keeps its label, an everyday-closed label is free.,
 # ]
 def declare_label(
     tx: Any,
@@ -3089,7 +3416,7 @@ def declare_label(
         )
     if row["label"] is None and (
         tx.execute(
-            "SELECT 1 FROM sessions WHERE label = ? AND close_requested_at IS NULL AND id != ? LIMIT 1",
+            f"SELECT 1 FROM sessions WHERE label = ? AND {LOGICAL_OPEN_PREDICATE} AND id != ? LIMIT 1",
             (clean_label, session),
         ).fetchone()
         is not None
@@ -3097,7 +3424,7 @@ def declare_label(
         raise StateRefused("label_in_use", f"open session label {clean_label!r} is already in use")
     try:
         cur = tx.execute(
-            "UPDATE sessions SET label = ? WHERE id = ? AND label IS NULL AND close_requested_at IS NULL",
+            f"UPDATE sessions SET label = ? WHERE id = ? AND label IS NULL AND {LOGICAL_OPEN_PREDICATE}",
             (clean_label, session),
         )
     except sqlite3.IntegrityError as err:

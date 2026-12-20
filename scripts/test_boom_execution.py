@@ -699,7 +699,7 @@ def test_launcher_exit_before_writeback_marks_failed_honestly(monkeypatch, tmp_p
 
 
 def test_retry_only_after_gone_or_close() -> None:
-    """Claude/Neon retry strictly requires I-9 process=='gone'; OpenCode strictly requires close_requested_at."""
+    """Claude/Neon retry strictly requires I-9 process=='gone'; OpenCode strictly requires a closed row (flag or everyday)."""
     ok, why = research.can_retry_seat({"id": "cc-1", "engine": "claude", "process": "alive"})
     assert not ok and "seat_still_active_before_retry" in why
 
@@ -715,11 +715,17 @@ def test_retry_only_after_gone_or_close() -> None:
     ok, _ = research.can_retry_seat({"id": "agy-2", "engine": "antigravity", "process": "gone"})
     assert ok
 
-    ok, why = research.can_retry_seat({"id": "ses_1", "engine": "opencode", "close_requested_at": None})
+    ok, why = research.can_retry_seat({"id": "ses_1", "engine": "opencode", "close_requested_at": None, "parked_reason": None})
     assert not ok and "seat_still_active_before_retry" in why
 
-    ok, _ = research.can_retry_seat({"id": "ses_2", "engine": "opencode", "close_requested_at": 1_700_000_500.0})
+    ok, why = research.can_retry_seat({"id": "ses_1i", "engine": "opencode", "close_requested_at": None, "parked_reason": "idle"})
+    assert not ok and "seat_still_active_before_retry" in why
+
+    ok, _ = research.can_retry_seat({"id": "ses_2", "engine": "opencode", "close_requested_at": 1_700_000_500.0, "parked_reason": None})
     assert ok
+
+    ok, why = research.can_retry_seat({"id": "ses_3", "engine": "opencode", "close_requested_at": None, "parked_reason": "everyday"})
+    assert ok and why == "everyday-parked"
 
 
 def test_attempt_reads_only_its_own_folder(monkeypatch, tmp_path: Path) -> None:

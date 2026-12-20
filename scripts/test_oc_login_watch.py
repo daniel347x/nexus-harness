@@ -521,7 +521,7 @@ def test_default_login_resume_uses_real_seat_and_enqueues_recovery_text(tmp_path
         assert messages[0]["to"] == sid and messages[0]["delivery"] == "steer"
 
 
-@pytest.mark.parametrize("reader", ["login_signins", "login_selection", "open_sessions"])
+@pytest.mark.parametrize("reader", ["login_signins", "login_selection", "active_sessions"])
 def test_room_read_failure_is_loud(tmp_path, monkeypatch, reader):
     from engine.state import StateRefused
 
