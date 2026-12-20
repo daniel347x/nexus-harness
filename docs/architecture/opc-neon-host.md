@@ -3,6 +3,7 @@
 **Beacon tags:** `opc-neon-host`, `opc-host-store`.
 **Related diagrams:** [host store](opc-host-store.md) (`opc-host-store`), [host core](opc-host-core.md) (`opc-host-core`), [Neon usage](opc-neon-usage.md) (`opc-neon-usage`), [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [trim and History](opc-trim.md) (`opc-trim`).
 **Status:** Replaced whole against `[ap:AOSNVP]` Item 1A + integrated Item 2 (`a60a642a0`) source (`scripts/engine/neon_gate/{schema,store}.py`, `scripts/oc_neon_switch.py`, `scripts/claude_headless/{antigravity,host,agy_hooks,agy_delivery,close_task}.py`, `config/native_surface.toml`, `scripts/engine/alloc/fillers.py` `X1`, `scripts/engine/state/sessions.py`, `scripts/agy_records.py`; `H2`, `H4 C2a/C2b`, `H7` delete-guard denial sender & `call_id`, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, Cut 6 `[ap:CDRNX9]`, `[ap:AOSNVP]` Item 1A and Item 2 applied).
+**Lifecycle Before:** Scope creation, stop and population reads checked at `8dca464c6`, matching these paths on `origin/main` at `cebc92e86`. The finished-session close integration `d2/followup-close-integration` at `01c60d583` is a pending baseline, not current main behavior. Context edges from the `8dca464c6` base are retained.
 
 Each Antigravity (Neon) session generation is owned by one OS process (`agy acp --process-per-session`) managed by `claude_headless/antigravity.py` inside a dedicated transient systemd scope directly under `engine-room.slice` (session-level scope only; per-command Neon tool wrapper and fabricated Neon interrupt are cut by Dan Cut 6 `[ap:CDRNX9]`). All managed session facts (`state` v9: `sessions` 50 cols, `messages` 36 cols) and the explicit start gate (`neon_gate`) live strictly in `engine.sqlite3` (`Room` is the sole read path); `host.sqlite3` holds zero `agy_*` or `meta` rows. ACP JSON-RPC wire frames are spooled to `run_dir/g<gen>/stdout.bin` (with `system-prompt.txt` at `run_dir/` root and oversized tool bodies under `run_dir/retained/`), while Antigravity's native conversation transcript lives at `~/.gemini/antigravity-cli/brain/<cid>/.system_generated/logs/transcript_full.jsonl` alongside `conversations/<cid>.db{,-wal,-shm}` and `annotations/<cid>.pbtxt` (purge-only per `[ap:TNKX15]`). `_materialize_workspace_hooks` always writes `<session_dir>/workspace/.agents/hooks.json` with `PreInvocation` (flat handler list) beside `PreToolUse(run_command)` without touching external working directories, and `Runtime.launch` / `Runtime._attach` pass `--add-dir <private_ws>` through `build_launch` whenever resolved `eff_cwd` differs from resolved `private_ws`. `Runtime._handle_hook` validates and records `sessions.transcript_path` via `sessions.record_transcript_path` CAS strictly on matching `conversationId == sess.engine_session_id`, handles same-generation conflicts via synchronous `live.closing = True` + keyed `close_task.stop_generation(..., reason='close')` (leaving `close_requested_at` NULL), and `Host.drain_and_exit` excludes closing streams from `known_streams`. Landed Item 2 fences `sessions.record_output` so late error replies after committed `close_requested_at` do not overwrite settled `passed` messages or emit false `neon-reply-error:` notices.
 
@@ -20,7 +21,8 @@ flowchart TB
         LAUNCH["Runtime.launch / fork / _attach<br/>_materialize_workspace_hooks: ALWAYS writes private workspace/.agents/hooks.json<br/>(PreInvocation flat handler + PreToolUse run_command; never writes into external cwd)<br/>resolved eff_cwd != resolved private_ws -> build_launch appends --add-dir &lt;private_ws&gt;<br/>spawns transient scope under engine-room.slice via sudo -n /usr/bin/busctl --system StartTransientUnit"]
         HOOKS["agy_hooks.py -> Runtime._handle_hook (operation='_hook')<br/>verifies (execution_id, generation, binding) via hmac.compare_digest; tracks _active_hook_events<br/>PreInvocation / PreToolUse on conversationId == engine_session_id:<br/>validates transcriptPath inside artifactDirectoryPath (no symlinks/escape, transcript_full.jsonl)<br/>per-gen memo (None on adopted) -> sessions.record_transcript_path CAS in 'state' tx<br/>child subagent conversationId skips path recording while keeping PreToolUse delete_guard<br/>confirmed same-gen conflict -> strict protojson terminate/deny + _schedule_conflict_stop:<br/>sets live.closing = True synchronously -> best-effort yield -> keyed _conflict_stop_tasks<br/>stop_generation(reason='close', close_requested_at NULL)"]
         SEND["Native.send · I-12 native steering through overlapping session/prompt<br/>explicit queue waits for all same-generation outstanding replies; no prompt shadow<br/>Native._project_frame -> sessions.record_output under R32-1 2-case generation fence<br/>exact native_id + generation + passed_to couple read_offset, context_*, replied_at<br/>committed close preserves settled passed rows on error and suppresses false notices"]
-        STOP["Runtime.close / drain / Host.drain_and_exit -> close_task.stop_generation<br/>reason='close' (I-8 / conflict) or reason='replace' (admitted replacement)<br/>await_hook_threads drains pending futures, tasks, _active_hook_events, _conflict_stop_tasks<br/>Host.drain_and_exit excludes sess.closing from known_streams (distinct from Process._exited reap)<br/>clears run_scope post-drain ONLY WHERE close_requested_at IS NULL<br/>(tripwire interrupt reports honest not_available [ap:CDRNX9])"]
+        STOP["Runtime.close / explicitly named Runtime.drain / conflict stop<br/>-> close_task.stop_generation(reason='close')<br/>admitted live replacement uses reason='replace'<br/>pidfd SIGTERM -> direct cgroup.kill + remaining frontend SIGKILL<br/>returns result; writes no close flag or drained_generation"]
+        WARM["Host.drain_and_exit: separate warm-host handoff<br/>await started frames and await_hook_threads, without deadline<br/>exclude sess.closing from known_streams; mark stopping operation<br/>leave native generations running; no generation stop"]
     end
 
     subgraph STORES["One State Store, Host run_dir, and Antigravity Native Store"]
@@ -34,7 +36,7 @@ flowchart TB
     LAUNCH -->|"engine.state.sessions.*"| EDB
     HOOKS -->|"sessions.record_transcript_path CAS & PreToolUse denial notice"| EDB
     SEND -->|"sessions.record_output"| EDB
-    STOP -->|"I-8 close / drain"| EDB
+    EDB -->|"recorded generation, process witness and run_scope"| STOP
     LAUNCH -. "ACP wire I/O & hooks.json" .-> RDIR
     SEND -. "ACP wire spool append" .-> RDIR
     LAUNCH -. "session/new|fork|resume|load" .-> NATIVE
@@ -45,7 +47,46 @@ An ACP `session/prompt` sent during a running turn natively steers that turn at 
 
 A superseded prompt RPC can resolve before the running turn finishes. `Native._project_frame` records each exact request id through `sessions.record_output`; only the remaining outstanding rows determine whether an explicit queue can pass. Native RPC completion is not a correlated answer: an ask stays owed until its `answer:<root_id>` message is recorded.
 
-## 2. Verified ground truth & retired legacy Neon host paths
+## 2. Scope creation, generation stop and the sole population reader
+
+```mermaid
+flowchart TB
+    L["Runtime.launch / _attach<br/>channels.spawn with scoped spawner"]
+    G["spawn_in_transient_scope<br/>Popen gated Python child with setsid<br/>native exec waits for one gate byte"]
+    SUB["Subscribe to unprivileged system D-Bus JobRemoved<br/>before sudo -n /usr/bin/busctl --system StartTransientUnit"]
+    UNIT["StartTransientUnit(scope, fail)<br/>Slice = engine-room.slice; PIDs = gated child pid<br/>CollectMode = inactive-or-failed"]
+    JOB["Match returned job path; await JobRemoved result = done<br/>no polling or busctl timeout"]
+    ATTEST["read_attested_run_scope from /proc/pid/cgroup<br/>require exact parent slice and scope suffix<br/>then release exec gate"]
+    REC[("sessions.record_process in engine.sqlite3<br/>whole process witness + attested run_scope")]
+    STOP["Runtime.close or admitted replacement<br/>close_task.stop_generation: boot check + verified frontend pidfd"]
+    READ["census.scope_emptied: initial stop population read<br/>emptied / populated / not_known"]
+    TERM["Frontend pidfd SIGTERM; await up to 10 s<br/>then read scope again"]
+    KILL["If still needed: write 1 directly to run_scope/cgroup.kill<br/>SIGKILL remaining verified frontend<br/>await pidfd + cgroup.events epoll, up to 10 s"]
+    FINAL["Re-read via census.scope_emptied after each wait<br/>require frontend gone and scope emptied for success"]
+    ANSWER["Return already_absent / orphans_ended / not_known / close_stuck<br/>no lifecycle-state writes"]
+    EXIT["Native.exited<br/>verified process exit + successful stdout/stderr readers + pgrp ESRCH"]
+    DREAD["census.scope_emptied: separate drain-time call<br/>same sole population rule, not the actuator's result"]
+    DRAIN["sessions.record_drained<br/>only when readers succeeded and scope_emptied says emptied"]
+    L --> G --> SUB --> UNIT --> JOB --> ATTEST --> REC
+    REC --> STOP --> READ
+    READ -->|"not_known, or emptied with no live frontend"| ANSWER
+    READ -->|"otherwise; SIGTERM only if frontend alive"| TERM --> FINAL
+    FINAL -->|"frontend gone and scope emptied, or population not_known"| ANSWER
+    FINAL -->|"still populated or frontend alive after TERM"| KILL --> FINAL
+    FINAL -->|"still populated or frontend alive after KILL"| ANSWER
+    REC --> EXIT --> DREAD
+    DREAD -->|"emptied"| DRAIN
+```
+
+Scope setup failure before gate release kills and reaps the gated child, and marks `before_process_ran=True`. Only after the systemd job is `done` and `/proc/<pid>/cgroup` attests placement can native exec proceed; `sessions.record_process` subsequently stores the witness and `run_scope`. The scope contains descendants too, including any host started there without a tools-slice escape and that host's later unscoped Claude children. Scope population is not proof that every member belongs to the intended Neon generation.
+
+`census.scope_emptied` is the one population rule: unreadable boot identity, invalid scope path, unreadable events or malformed population data remain `not_known`. A missing scope proves empty only with its immediate parent present. No `cgroup.procs` scan or service-health guess supplies an alternate answer. `close_task._await_scope_emptied` subscribes to `cgroup.events` with epoll integrated through `loop.add_reader`; waits yield the shared host loop. The current escalation writes `cgroup.kill` directly as the host user, not through systemd `KillUnit`; an access error returns `not_known`.
+
+Stop success is not a drain receipt. `Native.exited` waits for process exit and both output readers, requires the process group to be absent and the recorded scope to be emptied, then calls `sessions.record_drained`. Reader failure withholds that write. `Runtime._attach` clears the prior `run_scope` only after proved drain and while `close_requested_at IS NULL`, before recording the new generation's scope.
+
+**Main versus pending close:** Current main commits `sessions.request_close`, waits for no passing writes, then invokes `Runtime.close`; transcript conflicts invoke the same generation actuator without writing the close flag. Pending `d2/followup-close-integration` at `01c60d583` makes ordinary close an everyday park through `oc_seat.park_session` / `sessions.park` and makes closing `sessions.stop` use that writer. Its stored `park_stop_owed` obligation reuses the same stop until `drained_generation` reaches `parked_generation`. It does not change `Runtime.close`, scope creation, direct `cgroup.kill`, `census.scope_emptied` or final drain ownership. See [host core](opc-host-core.md) for the separate host warm-handoff sequence.
+
+## 3. Verified ground truth & retired legacy Neon host paths
 
 - **Landed H2, H4, H7 & `[ap:AOSNVP]` Item 1A / Item 2 seams:** `scripts/engine/neon_gate/{schema,store}.py` (`set_gate`, `require_open`), `scripts/oc_neon_switch.py`, `scripts/engine/alloc/fillers.py` (`X1`), `scripts/claude_headless/antigravity.py` (always-materialized private `hooks.json` with `PreInvocation` + `PreToolUse`, resolved-path `--add-dir` via `build_launch` and `_call_builder`, conversation-scoped `sessions.record_transcript_path` CAS + per-generation memo, R2 synchronous `live.closing = True` + keyed `_conflict_stop_tasks` + `await_hook_threads`), `scripts/claude_headless/host.py` (`Host.drain_and_exit` excluding `sess.closing` from `known_streams`), `config/native_surface.toml` (`--add-dir` consumed), and `scripts/engine/state/sessions.py` (`record_output` committed-close error-reply fence from Item 2 at `a60a642a0`).
 - **Tolerated operational boundaries (`[ap:T4PUTX]` §6):** best-effort `asyncio.sleep(0)` scheduling courtesy before conflict `SIGTERM` (no peer-receipt barrier); in-flight pre-fix warm-adopted generations keep `transcript_path = NULL` until a new generation or close; unobserved `Runtime._attach(live_replacement=True)` `-32603` error reply (`close_requested_at IS NULL`); benign `watermark_not_advanced` warning on duplicate live-fork `PreInvocation`.
