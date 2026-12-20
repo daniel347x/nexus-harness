@@ -66,6 +66,21 @@ flowchart TB
     PARK["sessions.park (sole park writer)"] -. "everyday, after the park columns change" .-> X22["X22 · everyday park · sole filler F5<br/>_routing_close: deadline_id/base_gone_id + Deadlines.after_recipient_close<br/>F2 declares no X22: no History purge-pending"]
 ```
 
+How schema steps run today, and the foreign keys that point into `messages(id)`. This block describes the unpublished `d2/followup-close-integration` at `01c60d583`: state v12, floors 12. It is the Before for the `messages` kind carrier (state v13).
+
+```mermaid
+flowchart TB
+    OPEN["Store.open: per connection PRAGMA foreign_keys=ON · WAL · synchronous FULL"] --> SCH
+    SCH["Store.schema(name, steps, floors)<br/>pending steps run inside the module's one write transaction (BEGIN IMMEDIATE)<br/>_in_schema admits DDL only on the module's own tables (state: programs, sessions, messages, cutover)<br/>floors raised in the same transaction; already-current fast path<br/>no foreign-key-off or transient-table rebuild path"] --> MSG
+    MSG[("state.messages · id INTEGER PRIMARY KEY · 36 columns · 12 indexes<br/>kind CHECK: steer · ask · answer · ring · notice · carry<br/>declares zero foreign keys")]
+    SS["supervision.session_supervision<br/>deadline_id UNIQUE · base_gone_id"] -->|"REFERENCES messages(id)"| MSG
+    UN["supervision.unit_notices<br/>message_id NOT NULL"] -->|"REFERENCES messages(id)"| MSG
+    BD["operations.backup_deadlines<br/>message_id NOT NULL UNIQUE"] -->|"REFERENCES messages(id)"| MSG
+    ACT["Live application of kept schemas: cutover 7a (KEPT_SCHEMA_ENSURERS)<br/>or a coordinated floor activation (Floor-12: stop residents, run the step once, start new residents)<br/>no resident applies state steps at start"] --> SCH
+```
+
+SQLite cannot change a `CHECK` constraint in place, and `PRAGMA foreign_keys` cannot change inside a transaction. These are the two facts the carrier has to work with.
+
 ## 2. Kept `SCHEMA_CODE_VERSIONS` inventory (`scripts/engine/store.py` at `2a578068a`)
 
 | Write module (`MODULES`) | Kept schema key(s) & version | Owned tables (`_EXACT_MODULE_TABLES` or `<module>_*`) |
