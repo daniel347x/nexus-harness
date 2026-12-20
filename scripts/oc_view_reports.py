@@ -125,10 +125,15 @@ def last_worker_text(session, messages):
 def _recorded_time(session: dict[str, Any]) -> float:
     """Recorded session timestamp in milliseconds from Room's row or session dict (never inferred)."""
     t = session.get("time") or {}
-    for val in (t.get("updated"), t.get("created"), session.get("updated_at"), session.get("started_at")):
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-            return float(val * 1000 if val < 1e11 else val)
-    return 0.0
+    values = [t.get("updated"), t.get("created")]
+    values.extend(session.get(field) for field in (
+        "started_at", "stopped_at", "context_at", "close_requested_at", "idle_since", "passing_since",
+    ))
+    return max(
+        (float(val * 1000 if val < 1e11 else val) for val in values
+         if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0),
+        default=0.0,
+    )
 
 
 def _recorded_parent(session: dict[str, Any]) -> list[str]:
@@ -150,8 +155,10 @@ def _row_session_id(row: dict[str, Any]) -> str | None:
 
 
 def selected_workers(inventory, entry, status_ok, status, finished=5, workers=None):
+    from oc_view_now import phase_live
+
     rows = sorted(inventory.workers(entry), key=lambda s: (-_recorded_time(s), s["id"]))
-    live = [s for s in rows if status_ok and status.get(s["id"], "idle") != "idle"]
+    live = [s for s in rows if status_ok and phase_live(status.get(s["id"]))]
     rest = [s for s in rows if s not in live]
     if workers == "all":
         chosen = rest
@@ -427,7 +434,7 @@ def report_messages(sid: str, *, room=None, session: dict[str, Any] | None = Non
 #   id=oc-view@program_reports,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Project conductors and workers from Room.program, Room.seat, Room.reports, and engine-routed conversation readers (opencode_records/claude_records/agy_records) with visible named read errors and no wall-clock deadlines.,
+#   comment=Render actual tenure identities and Room model/effort with the shared exact phase vocabulary; native conversation decoders and source-qualified report/account reads retain their named errors and no wall-clock deadline.,
 # ]
 async def program_reports(inventory, entry, info, args, status_ok, status, messages, ago, wf=None, *, room=None):
     from oc_claude_view import phase_note
@@ -485,7 +492,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
         label = f"-{int(number):03d}" if number is not None else "-???"
         current = row is rows[-1]
         s = inventory.by_id.get(sid)
-        st = status.get(sid, "idle") if status_ok and s else "not known"
+        st = status.get(sid, "not known") if status_ok and s else "not known"
         note = phase_note(s) if s else ""
         lines.append(f"  {label} · {ids.get(sid, sid or 'unbound')} · {st} · {'current' if current else 'handed off'}"
                      + (f" · {brief(note, 120)}" if note else ""))
@@ -520,8 +527,11 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
     lines.append(f"  Workers across program: {len(workers)} shown · live first, then newest recorded timestamp (not acceptance)")
     for worker in workers:
         sid = worker["id"]
-        st = ("LIVE" if status.get(sid, "idle") != "idle" else "finished/idle") if status_ok else "not known"
-        agent = worker.get("agent") or _meta(worker).get("agent") or "not recorded"
+        from oc_view_now import phase_live
+        st = ("LIVE" if phase_live(status.get(sid)) else status.get(sid, "not known")) if status_ok else "not known"
+        agent = str(worker.get("model") or "model not recorded")
+        if worker.get("effort"):
+            agent += "#" + worker["effort"]
         note = phase_note(worker)
         lines.append(f"  {ids[sid]} · {st} · {brief(agent, 32)} · {brief(worker.get('title'), 85)} · dispatched {dispatch_number(inventory, entry, worker)} · {ago(_recorded_time(worker))}"
                      + (f" · {brief(note, 100)}" if note else ""))

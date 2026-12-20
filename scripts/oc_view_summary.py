@@ -118,32 +118,31 @@ def _writer():
 #   id=oc-view-summary@quota_check,
 #   slice_labels=opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=Admit a writer route using Room.login_watch_health (F1) without _annual_guard_snapshot or silent error swallows; OpenCode stateless calls skip Claude quota.,
+#   comment=Display selected Claude login health from real Room selection and nested account rows as advisory information only; explicit OpenCode skips this read and native admission remains decisive.,
 # ]
-def quota_check(*, route=None, room=None) -> tuple[str | None, str]:
-    """Check Claude writer quota strictly via Room.login_watch_health (no _annual_guard_snapshot, no silent swallows)."""
-    if getattr(route, "backend", None) == "opencode":
-        return None, "OpenCode stateless writer; Claude quota is not used"
+def quota_check(*, backend=None, room=None) -> tuple[str | None, str]:
+    """Display advisory login health without adding another admission decision."""
+    if backend == "opencode":
+        return None, "OpenCode stateless writer; Claude login health is not used"
     owned = False
     if room is None:
         from engine.room import Room
-        if not hasattr(Room, "login_watch_health"):
-            return None, "Claude quota check: Room.login_watch_health pending Unit 2 F1"
         room = Room.open()
         owned = True
     try:
-        if not hasattr(room, "login_watch_health"):
-            return None, "Claude quota check: Room.login_watch_health pending Unit 2 F1"
-        ans = room.login_watch_health()
-        if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
-            err = ans.get("error") if isinstance(ans, dict) else ans
-            raise RuntimeError(f"Room.login_watch_health unreadable: {err}")
-        data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
-        status = str(data.get("status") or "unknown").strip().lower()
-        detail = str(data.get("detail") or "").strip()
-        line = f"🔋 Claude login health: {status}" + (f" ({detail})" if detail else "")
-        if status == "exhausted":
-            return "the Claude login quota is exhausted; no summary sent", line
+        selected = room.login_selection()
+        health = room.login_watch_health()
+        for verb, answer in (("login_selection", selected), ("login_watch_health", health)):
+            if answer.get("ok") is False or answer.get("error"):
+                raise RuntimeError(f"Room.{verb} unreadable: {answer.get('error')}")
+        label = (selected.get("data") or {}).get("label")
+        data = health["data"]
+        account = next((row for row in data["accounts"] if row["label"] == label), None)
+        status = account["status"] if account else "not known"
+        detail = account.get("detail") if account else data.get("detail")
+        line = f"🔋 Claude login health ({label or 'not known'}): {status}"
+        if detail:
+            line += f" ({detail})"
         return None, line
     finally:
         if owned:
@@ -855,36 +854,25 @@ def state_text(row, window) -> str:
 #   comment=Return requested or labelled accounts via oc_view_run.observe with visible error propagation.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
-                   json_mode=False, research_agent=None, wait=False, standalone=False, tools=None,
-                   answer_agent=None, helper_agent=None, combiner_model=None, collected=None,
+                   json_mode=False, wait=False, standalone=False, tools=None,
+                   answer_agent=None, collected=None,
                    prompt_author=False, keep_under=None, operation_id=None, programless=False,
                    exclusions=None) -> dict:
     """Delegate per-program Boom account observation to oc_view_run.observe without swallowing failures."""
     from oc_view_cache import effective_hint
     from oc_view_run import observe
-    from oc_view_research import helper_agent_choice
-    import inspect
-    obs_params = inspect.signature(observe).parameters
-    operation = {}
-    if operation_id is not None and "operation_id" in obs_params:
-        operation["operation_id"] = operation_id
-    if programless and "programless" in obs_params:
-        operation["programless"] = True
-    if exclusions is not None and "exclusions" in obs_params:
-        operation["exclusions"] = exclusions
+    operation = {"operation_id": operation_id, "programless": programless, "exclusions": exclusions}
     model, effort = model_choice(model)
     extra = {}
     if tools or effective_hint(hint) is not None:
         from oc_view_cache import tool_numbers
         extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(tools if tools and tools is not True else None),
-                 "answer_agent": answer_agent,
-                 "helper_agent": helper_agent_choice(helper_agent),
-                 "combiner_model": combiner_model}
+                  "answer_agent": answer_agent}
     out = {}
     for row in rows:
         out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
                                   mode="tools" if extra else "summary", refresh=refresh,
-                                  json_mode=json_mode or wait, research_agent=research_agent, standalone=standalone,
+                                  json_mode=json_mode or wait, standalone=standalone,
                                   **extra,
                                   **({"collected": collected} if collected else {}),
                                   **({"prompt_author": True} if prompt_author and extra else {}),

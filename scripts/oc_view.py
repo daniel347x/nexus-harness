@@ -708,7 +708,7 @@ def program_records(
         owned = room is None
         active_room = Room.open() if owned else room
         try:
-            p_ans = active_room.program(program, live=False)
+            p_ans = active_room.program(program, live=True)
             if _room_error_code(p_ans) in ("not_found", "invalid_argument"):
                 return "records: not recorded"
             _require_room_ok(p_ans, f"Room.program({program})")
@@ -741,9 +741,6 @@ def program_records(
     notes_ap = _record_handle(data.get("notes_ap"))
     if notes_ap:
         parts.append(f"notes {notes_ap}")
-    ledger_ap = _record_handle(data.get("ledger"))
-    if ledger_ap:
-        parts.append(f"ledger {ledger_ap}")
     holder = (seat_data or {}).get("holder") or data.get("lead")
     if isinstance(holder, str) and holder.strip():
         parts.append(f"lead {holder.strip()}")
@@ -779,24 +776,17 @@ def record_for(records: dict[str, str], handle: str) -> str:
 #   id=oc-view@all_room_tenures,
 #   slice_labels=opc-basic,opc-room-api,opc-addressing,
 #   kind=ast,
-#   comment=Project one program's Conductor/lead history strictly from Room (Room.program, Room.seat, Room.reports, Room.open_sessions, PK Room.session), oldest seat number first, failing visibly on any Room error.,
+#   comment=The one Room-backed tenure builder: current/open members and indexed seat_latest_number/seat_by_number history, with actual stop/close/hold facts and no HTML report or invented invocation Brief rows.,
 # ]
 def _all_room_tenures(program: str, *, room: Any = None) -> list[dict]:
-    """Conductor/lead rows for one program from Room.seat, Room.reports, and Room.open_sessions."""
+    """Current and historical Conductor rows from Room seats and sessions, never HTML reports."""
     from engine.room import Room
 
     owned = room is None
     active_room = Room.open() if owned else room
     try:
-        p_ans = active_room.program(program, live=False)
-        pdata: dict[str, Any] = {}
-        if _room_error_code(p_ans) not in ("not_found", "invalid_argument"):
-            _require_room_ok(p_ans, f"Room.program({program})")
-            pdata = p_ans.get("data") if isinstance(p_ans.get("data"), dict) else {}
         s_ans = _require_room_ok(active_room.seat(f"program:{program}"), f"Room.seat(program:{program})")
         seat_data = s_ans.get("data") if isinstance(s_ans.get("data"), dict) else {}
-        r_ans = _require_room_ok(active_room.reports(program=program, limit=200), f"Room.reports({program})")
-        report_items = [r for r in (r_ans.get("items") or ()) if isinstance(r, dict)]
         o_ans = _require_room_ok(active_room.open_sessions(program=program), f"Room.open_sessions({program})")
         open_items = [s for s in (o_ans.get("items") or ()) if isinstance(s, dict)]
 
@@ -808,7 +798,7 @@ def _all_room_tenures(program: str, *, room: Any = None) -> list[dict]:
             number: int,
             session: str | None,
             report: str | None = None,
-            state: str = "stopped",
+            state: str = "not known",
             engine: str | None = None,
             model: str | None = None,
             briefs: list[str] | None = None,
@@ -863,48 +853,43 @@ def _all_room_tenures(program: str, *, room: Any = None) -> list[dict]:
             h_num = seat_data.get("seat_number") if isinstance(seat_data.get("seat_number"), int) else 0
             h_engine = seat_data.get("engine")
             h_model = None
-            h_state = "running"
+            h_state = "not known"
             if holder not in by_sid:
-                pk = active_room.session(holder, live=False)
+                pk = active_room.session(holder, live=True)
                 if _room_error_code(pk) != "not_found":
                     _require_room_ok(pk, f"Room.session({holder})")
                     pk_data = pk.get("data") if isinstance(pk.get("data"), dict) else {}
                     h_engine = pk_data.get("engine") or h_engine
                     h_model = pk_data.get("model")
-                    h_state = str(pk_data.get("shows") or "running")
+                    h_state = str(pk_data.get("shows") or "not known")
             _add_row(number=h_num, session=holder, state=h_state, engine=h_engine, model=h_model)
 
-        for rep in report_items:
-            rep_ap = rep.get("report_ap") if isinstance(rep.get("report_ap"), str) else None
-            rep_sid = rep.get("session_id") or rep.get("writer_session_id")
-            rep_sid = rep_sid if isinstance(rep_sid, str) and rep_sid else None
-            raw_num = rep.get("seat_number") if isinstance(rep.get("seat_number"), int) else rep.get("conductor_n")
-            rep_num = raw_num if isinstance(raw_num, int) else 0
+        seat_name = f"program:{program}"
+        latest = _require_room_ok(
+            active_room.seat_latest_number(seat_name), f"Room.seat_latest_number({seat_name})",
+        )["data"]["seat_number"]
+        for number in range(1, (latest or 0) + 1):
+            answer = active_room.seat_by_number(seat_name, number)
+            if _room_error_code(answer) == "not_found":
+                continue
+            data = _require_room_ok(answer, f"Room.seat_by_number({seat_name}, {number})")["data"]
+            if data["id"] in by_sid:
+                continue
+            held = data["holds_seat"]
+            state = f"holds seat: {'not known' if held is None else 'yes' if held else 'no'} · "
+            state += " · ".join(
+                f"{label}: {data[field] if data[field] is not None else 'not known'}"
+                for field, label in (
+                    ("stopped_at", "stopped at"), ("stop_kind", "stop kind"),
+                    ("close_requested_at", "close requested at"),
+                )
+            )
             _add_row(
-                number=rep_num,
-                session=rep_sid,
-                report=rep_ap,
-                state=str(rep.get("state") or "landed"),
+                number=number, session=data["id"], state=state,
+                engine=data["engine"], model=data["model"],
             )
 
         ordered = sorted(by_key.values(), key=lambda row: (int(row.get("number") or 0), str(row.get("session") or "")))
-        prog_brief = _record_handle(pdata.get("brief"))
-        if prog_brief:
-            if ordered:
-                ordered[-1]["briefs"] = list(dict.fromkeys([*(ordered[-1].get("briefs") or []), prog_brief]))
-            else:
-                ordered.append({
-                    "number": 0,
-                    "session": None,
-                    "session_id": None,
-                    "report": None,
-                    "briefs": [prog_brief],
-                    "authority": None,
-                    "entry_action": None,
-                    "human_present": None,
-                    "state": "not recorded",
-                    "execution": None,
-                })
         return ordered
     finally:
         if owned:
@@ -1071,7 +1056,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 #   role=load_program,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Read one program's state, kind, seat holder, reports, and declared Ledger handle strictly from Room (Room.program, Room.program_kind, Room.seat, Room.reports), failing visibly on Room/Workflowy errors with zero YAML/tag/seal-ledger discovery.,
+#   comment=Read one program's actual Room state, Brief/SkyView pointers, kind, holder, tenures and HTML reports; unmanaged Ledger content stays with its authored owner, never an absent Room field.,
 # ]
 async def load_program(
     wf: Workflowy | None,
@@ -1101,7 +1086,7 @@ async def load_program(
         owned = room is None
         active_room = Room.open() if owned else room
         try:
-            p_ans = active_room.program(program, live=False)
+            p_ans = active_room.program(program, live=True)
             if _room_error_code(p_ans) == "not_found":
                 raise RuntimeError(f"program not recorded in Room: {program}")
             _require_room_ok(p_ans, f"Room.program({program})")
@@ -1165,17 +1150,6 @@ async def load_program(
             f"latest report: {top.get('report_ap') or 'not recorded'} (state={top.get('state') or 'not recorded'})"
         )
 
-    if compact:
-        led_handle = _record_handle(pdata.get("ledger"))
-        if led_handle and wf is not None:
-            read_name, led_note = await wf.read_note(led_handle)
-            total, held, need = ledger_counts(led_note)
-            shown = _handle_of(led_handle[:8], read_name or led_handle)
-            info["pointers"].append(f"Ledger {shown}: {total} items, {held} held, {need} need a fate")
-        elif not led_handle:
-            info["pointers"].append(
-                f"Ledger: not recorded (declare with oc.sh room program-meta set {program} --ledger [ap:L])"
-            )
     if compact and pointers and wf is not None:
         for tag, want, excl, n, label in (
             ("prog-report", "Conductor Report", "For the human", 1, "newest Conductor Report"),
@@ -1586,11 +1560,9 @@ async def run(args: argparse.Namespace, *, room: Any = None) -> int:
 
 
 def _session_activity_ms(session: dict[str, Any]) -> float:
-    t = session.get("time") or {}
-    for val in (t.get("updated"), t.get("created"), session.get("updated_at"), session.get("started_at")):
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-            return float(val * 1000 if val < 1e11 else val)
-    return 0.0
+    from oc_view_reports import _recorded_time
+
+    return _recorded_time(session)
 
 
 def _row_sid(row: dict[str, Any]) -> str | None:
@@ -1630,9 +1602,9 @@ class _RoomViewInventory:
         for key, members in grouped.items():
             ordered = sorted(members, key=lambda s: (-_session_activity_ms(s), s["id"]))
             conductors = [s for s in ordered if str(s.get("role") or "").lower() == "conductor"]
-            conductors.sort(key=lambda s: (s.get("number") if isinstance(s.get("number"), int) else 0, s["id"]))
+            conductors.sort(key=lambda s: (s.get("seat_number") if isinstance(s.get("seat_number"), int) else 0, s["id"]))
             numbers = {
-                s["id"]: (s.get("number") if isinstance(s.get("number"), int) else s.get("seat_number"))
+                s["id"]: s.get("seat_number")
                 for s in conductors
             }
             kind, ident = key
@@ -1663,7 +1635,7 @@ class _RoomViewInventory:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Room-only selector view for named programs, --title, --sid (resolved via Room.session/Room.session_by_prefix with zero prefix heuristics), and --recent N; renders via oc_running.render_lean_entry and oc_view_reports.program_reports.,
+#   comment=Room-only selector view using Window.status_ok, live exact/prefix session projections and shared phase predicates; preserve ambiguous_prefix errors, actual seat/model/effort and native message rendering.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, room: Any = None) -> int:
     """Project selected programs/sessions strictly from Room (zero host stores, zero prefix routing)."""
@@ -1704,19 +1676,19 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
         window = window_inventory(0.0, programs=programs, room=active_room)
         sessions = list(window.sessions)
         status = display_status(window)
-        status_ok = not window.failed
+        status_ok = bool(window.status_ok)
 
         raw_sids = list(getattr(args, "sid", None) or [])
         explicit_sids: list[str] = []
         sid_failure_rc = 0
         by_id: dict[str, dict[str, Any]] = {s["id"]: s for s in sessions if isinstance(s, dict) and s.get("id")}
-        from oc_view_now import _session_from_room
+        from oc_view_now import _session_from_room, phase_live, phase_token
 
         for raw_sid in raw_sids:
             sid_text = str(raw_sid or "").strip()
             if not sid_text:
                 continue
-            exact = active_room.session(sid_text, live=False)
+            exact = active_room.session(sid_text, live=True)
             code = _room_error_code(exact)
             if code is None and isinstance(exact.get("data"), dict):
                 row = _session_from_room(exact["data"])
@@ -1733,12 +1705,14 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
             p_code = _room_error_code(pref)
             if p_code is not None:
                 print(f"  (note: --sid {raw_sid}: {pref.get('error')})")
-                sid_failure_rc = max(sid_failure_rc, 1 if p_code in ("not_found", "ambiguous", "invalid_argument") else 2)
+                sid_failure_rc = max(sid_failure_rc, 1 if p_code in ("not_found", "ambiguous_prefix", "invalid_argument") else 2)
                 continue
             pdata = pref.get("data")
             pitems = pref.get("items") or ([pdata] if isinstance(pdata, dict) else [])
             if len(pitems) == 1 and isinstance(pitems[0], dict) and pitems[0].get("id"):
-                row = _session_from_room(pitems[0])
+                projected = active_room.session(pitems[0]["id"], live=True)
+                _require_room_ok(projected, f"Room.session({pitems[0]['id']})")
+                row = _session_from_room(projected["data"])
                 by_id[row["id"]] = row
                 if row.get("shows"):
                     status[row["id"]] = str(row["shows"])
@@ -1781,7 +1755,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
                 print(indent + text)
 
             workers = sorted(workers, key=lambda w: (-_session_activity_ms(w), w["id"]))
-            live = [w for w in workers if status_ok and st_of(w["id"]) not in ("idle", "gone", "not known")]
+            live = [w for w in workers if status_ok and phase_live(st_of(w["id"]))]
             emit(f"  workers/helpers: {len(workers)} total, {len(live) if status_ok else 'not known'} live")
             if args.workers == "all" or args.full:
                 chosen = workers
@@ -1799,7 +1773,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
                 parent = w.get("parent") or w.get("parentID")
                 emit(
                     f"    · {w['id']} · {st_of(w['id']):7} · {ago((w.get('time') or {}).get('updated')):>8} · "
-                    f"{brief(w.get('role') or 'worker', 20)}/{brief(w.get('agent') or 'not recorded', 35)} · "
+                    f"{brief(w.get('role') or 'worker', 20)}/{brief(w.get('model') or 'model not recorded', 35)}"
+                    + (f"#{w['effort']}" if w.get("effort") else "") + " · "
                     f"{brief(w.get('title'), 180)}"
                     + (f" ← {brief(parent, 36)}" if parent else "")
                     + (f" · {brief(phase_note(w), 80)}" if phase_note(w) else "")
@@ -1922,7 +1897,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
 
             proxy = proxy_states()
         ids = short_ids(by_id)
-        active_set = {sid for sid, st in status.items() if st not in ("idle", "gone")}
+        active_set = {sid for sid, st in status.items() if phase_live(st)}
         children_map = live_children(by_id, active_set)
 
         for idx, (key, why) in enumerate(selected.items()):
@@ -1983,7 +1958,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="", *, r
                 shown = (
                     rows
                     if args.full
-                    else [s for s in rows if s in rows[:1] + rows[-5:] or (status_ok and st_of(s["id"]) != "idle")]
+                    else [s for s in rows if s in rows[:1] + rows[-5:] or (status_ok and phase_live(st_of(s["id"])))]
                 )
                 omitted = [s for s in rows if s not in shown]
                 print(f"  conductors: {len(rows)} observed, {len(shown)} message summaries; ascending seat order")
@@ -2196,9 +2171,6 @@ def route_history(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: l
     sys.exit(show_asked(args.program[0], since=since, limit=limit, json_mode=args.json))
 
 
-BOOM_SEAT_LAUNCHERS = ("oc_view.answer", "oc_view.research", "boom_answerer", "boom_gatherer", "boom_finder")
-
-
 def boom_seat_caller(env=None, *, room: Any = None) -> str | None:
     """Identify whether the calling process is a Boom seat strictly via I-3 session_identity + Room.session(S)."""
     from engine.identity import IdentityRefused, session_identity
@@ -2219,9 +2191,10 @@ def boom_seat_caller(env=None, *, room: Any = None) -> str | None:
     finally:
         if owned:
             active_room.store.close()
-    for candidate in (data.get("launcher"), data.get("role")):
-        if isinstance(candidate, str) and candidate in BOOM_SEAT_LAUNCHERS:
-            return candidate
+    if data.get("row") in ("MGR_TOOL.boom", "MGR_TOOL.finder"):
+        return data["row"]
+    if data.get("started_by_job") == "job:oc-boom":
+        return "job:oc-boom"
     return None
 
 
@@ -2231,18 +2204,6 @@ def _tool_size(value):
 
     try:
         return tool_numbers(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from None
-
-
-def _combiner_model(value):
-    """--combiner-model MODEL[:EFFORT] -> 'model:effort'."""
-    from oc_view_summary import combiner_choice
-
-    try:
-        if not str(value or "").strip():
-            raise ValueError("a Claude model id is required, e.g. claude-opus-5-5:xhigh")
-        return ":".join(combiner_choice(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from None
 
@@ -2261,7 +2222,7 @@ def _sealed_model(ap, value, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh view: routes usage, history, find, NOW, running, recent, and named views strictly over Room with --programless/--exclusions Boom scope flags and explicit answering/gatherer agent requests; zero legacy env overrides or pre-cutover gates.,
+#   comment=CLI entry point for Room-backed observation, standing full-build requests, managed own-key questions and retained finder/history; no gatherer, helper or selector options, and the existing standalone no-op stays unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route usage, selectors and accounts through Room/Boom, with live stage-agent requests."""
@@ -2273,7 +2234,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(run_usage(argv))
 
     from oc_view_cache import TOOL_DEFAULT_SIZE, TOOL_MAX_TOKENS, TOOL_MIN_TOKENS, TOOL_SIZES, tool_numbers
-    from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
+    from oc_view_summary import DEFAULT_MODEL
 
     ap = argparse.ArgumentParser(
         usage="oc.sh view [program ...] [-v] [--running | --recent [N] | --find Q | --asked | --answer RUN | --usage] [options]",
@@ -2296,10 +2257,6 @@ def main(argv: list[str] | None = None) -> None:
         help=f"tool budget (-v): {sizes}; {TOOL_MIN_TOKENS // 1000}K-{TOOL_MAX_TOKENS // 1000}K",
     )
     ap.add_argument("--answer-agent", metavar="AGENT", default=None, help="request answering agent (live stage choice)")
-    ap.add_argument("--research-agent", metavar="AGENT", default=None, help="request gatherer agent (live stage choice)")
-    ap.add_argument("--helper-agent", metavar="AGENT", default=None, help="gatherer helper override")
-    ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
-                    help=f"question selector (default {TOOL_COMBINER_MODEL})")
     ap.add_argument("--programless", action="store_true",
                     help="explicitly declare a programless Boom/research run")
     ap.add_argument("--exclusions", metavar="FAMILIES", default=None,
@@ -2393,9 +2350,7 @@ def main(argv: list[str] | None = None) -> None:
         args.prompt_author = bool(runs[0].get("promptAuthor"))
         args.tools = runs[0]["tools"] if isinstance(runs[0].get("tools"), dict) else None
         if args.tools:
-            args.research_agent = runs[0].get("researchAgent")
-            args.answer_agent, args.helper_agent = runs[0].get("answerAgent"), runs[0].get("helperAgent")
-            args.combiner_model = runs[0].get("combinerModel")
+            args.answer_agent = runs[0].get("answerAgent")
         args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
     from oc_view_cache import effective_hint
 
@@ -2411,8 +2366,6 @@ def main(argv: list[str] | None = None) -> None:
         flag
         for flag, given in (
             ("--answer-agent", args.answer_agent),
-            ("--helper-agent", args.helper_agent),
-            ("--combiner-model", args.combiner_model),
         )
         if given is not None
     ]
@@ -2425,10 +2378,8 @@ def main(argv: list[str] | None = None) -> None:
             ap.error("a question goes to one program: name it (or declare --programless)")
         if args.summary_model is not None:
             ap.error(
-                "--summary-model names the standing account's writer, which a question never calls: the combiner "
-                "has --combiner-model"
+                "--summary-model names the standing account's writer, which a question never calls"
             )
-        args.combiner_model = _sealed_model(ap, args.combiner_model, _combiner_model, TOOL_COMBINER_MODEL)
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
     if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
         ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")
@@ -2445,7 +2396,6 @@ def main(argv: list[str] | None = None) -> None:
             ("--all", args.all and not args.program),
             ("--no-summary", not args.summary),
             ("--summary-model", args.summary_model),
-            ("--research-agent", args.research_agent),
             ("--programless", args.programless),
             ("--exclusions", args.exclusions),
             ("--hint", args.hint),
@@ -2498,8 +2448,8 @@ def main(argv: list[str] | None = None) -> None:
         if classic:
             ap.error(
                 f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                "--json, --records, --no-summary, --summary-model, --tools, --answer-agent, --research-agent, "
-                "--helper-agent, --combiner-model, --programless, --exclusions, --hint, --hint-file, "
+                "--json, --records, --no-summary, --summary-model, --tools, --answer-agent, "
+                "--programless, --exclusions, --hint, --hint-file, "
                 "--keep-under, --prompt-author, --refresh, --wait, --wait-on and --no-workflowy"
             )
         if args.verbose and args.summary:

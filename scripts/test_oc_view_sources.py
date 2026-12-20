@@ -716,8 +716,8 @@ def test_parse_render_prefers_structured_payload_before_markdown_heading():
     assert V.parse_render(json.dumps(structured), ["[ap:PXM001]", "[ap:ZZZZZ9]", "deadbeef"]) == found
 @pytest.mark.parametrize("phase", ["attention", "done"])
 def test_lg19_terminal_work_does_not_fall_through_to_live_busy(phase):
-    assert V._liveness({"id": "ses_attention1", "status": phase}) == "live idle"
+    assert V._liveness({"id": "ses_attention1", "status": phase}) == "not known"
     answer = V.session_lines([{"id": "ses_attention1", "status": phase}], [])
-    assert answer["rows"][0]["fields"][0]["qualifiers"]["liveness"] == "live idle"
+    assert answer["rows"][0]["fields"][0]["qualifiers"]["liveness"] == "not known"
     assert all("live busy" not in line for line in answer["lines"])
 

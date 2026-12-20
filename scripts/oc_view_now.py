@@ -112,16 +112,18 @@ def _room_pages(fetch, verb: str) -> list[dict]:
     """Drain every cursor page of a Room list verb, failing loudly on any error."""
     out: list[dict] = []
     cursor = None
+    seen = set()
     while True:
         ans = _require_room_ok(fetch(cursor), verb)
         for item in ans.get("items") or ():
             if isinstance(item, dict):
                 out.append(item)
-        if not ans.get("more") and not ans.get("has_more"):
+        if not ans["has_more"]:
             break
-        nxt = ans.get("cursor") or ans.get("next_cursor")
-        if not nxt or nxt == cursor:
-            break
+        nxt = ans["next_cursor"]
+        if not nxt or nxt in seen:
+            raise RuntimeError(f"{verb}: invalid or repeated Room cursor")
+        seen.add(nxt)
         cursor = nxt
     return out
 
@@ -232,68 +234,70 @@ class Window:
         return self.claude
 
 
-BUSY_STATES = frozenset({"busy", "running", "retry", "starting", "recovering", "bg-wait", "waiting"})
-
-
 def _epoch_ms(value) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         return 0
     return int(value * 1000) if value < 1e11 else int(value)
 
 
-SHOWS_TOKENS = {
-    "starting": "starting",
-    "running": "busy",
-    "busy": "busy",
-    "recovering": "recovering",
-    "waiting": "bg-wait",
-    "bg-wait": "bg-wait",
-    "prompt_open": "idle",
-    "idle": "idle",
-    "attention": "attention",
-    "done": "idle",
-    "gone": "gone",
-    "closed": "gone",
-    "unknown": "unknown",
-    "not_known": "unknown",
-}
 ROOM_PAGE = 200
 
 
+# @beacon[
+#   id=oc-view-now@phase_token,
+#   slice_labels=opc-boom,opc-room-api,
+#   kind=ast,
+#   comment=Shared pure view projection of exact Room shows phrases, with closed only for an explicit close request; running and prompt open alone mean native busy, recorded waits stay waits and missing facts stay unknown.,
+# ]
 def phase_token(shows) -> str | None:
-    """Display token strictly from Room's recorded `shows` field (never inferred)."""
+    """Preserve Room's wording; a recorded close is not inferred from absent activity."""
+    if isinstance(shows, dict):
+        if shows.get("shows") is None and shows.get("close_requested_at") is not None:
+            return "closed"
+        shows = shows.get("shows")
     if shows in (None, ""):
         return None
-    return SHOWS_TOKENS.get(str(shows).strip().lower(), "unknown")
+    return str(shows).strip()
+
+
+def phase_live(shows) -> bool:
+    """Actual busy or recorded wait, without treating an idle or absent fact as live work."""
+    token = phase_token(shows)
+    return _busy(token) or token == "waiting (requires action)" or bool(token and token.startswith("waiting on "))
 
 
 def _session_from_room(item: dict) -> dict:
     """Project one Room session row into NOW's display session shape using recorded Room fields only."""
     engine = str(item.get("engine") or item.get("backend") or "").strip().lower() or None
     role = item.get("role")
-    md = {key: item.get(key) for key in ("program", "socket", "role", "kind", "launched_by") if item.get(key)}
+    md = {key: item.get(key) for key in ("program", "socket", "role") if item.get(key)}
     if engine:
         md["engine"] = engine
         md["backend"] = engine
     if item.get("parent"):
         md["parent_seat"] = item["parent"]
-    if role == "conductor" and item.get("number") is not None:
-        md["conductor_n"] = item["number"]
-    created = _epoch_ms(item.get("started_at") or item.get("created") or (item.get("time") or {}).get("created"))
-    updated = _epoch_ms(item.get("updated_at") or item.get("recency") or (item.get("time") or {}).get("updated") or created)
+    if role == "conductor" and item.get("seat_number") is not None:
+        md["conductor_n"] = item["seat_number"]
+    created = _epoch_ms(item.get("started_at"))
+    updated = max(_epoch_ms(item.get(field)) for field in (
+        "started_at", "stopped_at", "context_at", "close_requested_at", "idle_since", "passing_since",
+    ))
     return {
         "id": item["id"],
         "engine": engine,
         "backend": engine,
         "role": role,
-        "shows": item.get("shows"),
+        "shows": phase_token(item),
         "program": item.get("program"),
         "socket": item.get("socket"),
         "parent": item.get("parent"),
         "parentID": item.get("parent"),
         "title": item.get("title") or item.get("label") or "",
-        "agent": item.get("agent"),
         "model": item.get("model"),
+        "effort": item.get("effort"),
+        "row": item.get("row"),
+        "seat_number": item.get("seat_number"),
+        "started_by_job": item.get("started_by_job"),
         "metadata": md or None,
         "time": {"created": created, "updated": updated},
         "transcript_path": item.get("transcript_path"),
@@ -304,10 +308,10 @@ def _session_from_room(item: dict) -> dict:
 #   id=oc-view-now@room_inventory,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Read NOW's session inventory strictly from Room.open_sessions() and Room.sessions_born(since, until), never Room.sessions() or engine databases; Room errors propagate visibly.,
+#   comment=Read open and window-overlapping sessions through Room, preserving exact shows phrases and source errors; recency comes only from recorded session clocks.,
 # ]
 def room_inventory(cut_ms=None, *, room=None) -> dict:
-    """Room's canonical inventory for NOW from Room.open_sessions() + Room.sessions_born(since, until)."""
+    """Room's open and overlapping session inventory for NOW."""
     from engine.room import Room
     owned = room is None
     opened = Room.open() if owned else room
@@ -316,19 +320,19 @@ def room_inventory(cut_ms=None, *, room=None) -> dict:
         ans = _require_room_ok(opened.open_sessions(), "Room.open_sessions")
         for item in ans.get("items") or ():
             if isinstance(item, dict) and item.get("id"):
-                tok = phase_token(item.get("shows")) or "unknown"
+                tok = phase_token(item) or "not known"
                 out["tokens"][item["id"]] = tok
-                if tok in BUSY_STATES:
+                if _busy(tok):
                     out["active"][item["id"]] = item
         if cut_ms is not None:
             since = float(cut_ms) / 1000.0
             born = _room_pages(
-                lambda cursor: opened.sessions_born(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
-                "Room.sessions_born",
+                lambda cursor: opened.sessions_overlapping(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
+                "Room.sessions_overlapping",
             )
             for item in born:
                 if item.get("id"):
-                    out["tokens"].setdefault(item["id"], phase_token(item.get("shows")) or "unknown")
+                    out["tokens"].setdefault(item["id"], phase_token(item) or "not known")
         out["ok"] = True
         return out
     finally:
@@ -345,7 +349,7 @@ def _agy_session_from_room(data: dict) -> dict:
 #   id=oc-view-now@agy_inventory,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Read canonical Neon sessions strictly from Room.open_sessions(engine='antigravity') and Room.sessions_born; Room errors propagate visibly.,
+#   comment=Read canonical Neon sessions through Room open and overlap queries, preserving recorded waits separately from native busy and propagating real errors.,
 # ]
 def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool = False,
                   room=None) -> dict:
@@ -362,8 +366,8 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
         if not live_only and cut_ms is not None:
             since = float(cut_ms) / 1000.0
             for row in _room_pages(
-                lambda cursor: opened.sessions_born(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
-                "Room.sessions_born",
+                lambda cursor: opened.sessions_overlapping(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
+                "Room.sessions_overlapping",
             ):
                 if row.get("id") and str(row.get("engine") or "").lower() == "antigravity":
                     by_id.setdefault(row["id"], row)
@@ -371,13 +375,13 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
         sessions_map: dict[str, dict] = {}
         status_map: dict[str, str] = {}
         for sid, data in by_id.items():
-            tok = phase_token(data.get("shows")) or "unknown"
-            if live_only and tok not in BUSY_STATES:
+            tok = phase_token(data) or "not known"
+            if live_only and not phase_live(tok):
                 continue
             s = _agy_session_from_room(data)
             updated = (s.get("time") or {}).get("updated") or 0
             in_prog = (program_handle(data.get("program")) or data.get("program")) in prog_set
-            if not live_only and cut_ms is not None and updated < cut_ms and tok not in BUSY_STATES and not in_prog:
+            if not live_only and cut_ms is not None and updated < cut_ms and not phase_live(tok) and not in_prog:
                 continue
             sessions_map[sid] = s
             status_map[sid] = tok
@@ -414,6 +418,8 @@ def _pk_sessions(opened, sids: list[str]) -> dict[str, dict]:
                 continue
             raise RuntimeError(f"Room.session({sid}): {_room_error(ans)}")
         data = ans.get("data")
+        if isinstance(data, dict) and data.get("close_requested_at") is None:
+            data = _require_room_ok(opened.session(sid, live=True), f"Room.session({sid})")["data"]
         if isinstance(data, dict) and data.get("id"):
             found[sid] = data
     return found
@@ -423,7 +429,7 @@ def _pk_sessions(opened, sids: list[str]) -> dict[str, dict]:
 #   id=oc-view-now@program_sessions,
 #   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Read program member sessions strictly from Room.open_sessions(program=H), Room.seat('program:H'), and explicit primary-key Room.session(sid) lookups; Room errors propagate visibly.,
+#   comment=Read open program members and indexed current/previous seat holders through Room; preserve actual seat_number, live display projection and errors without invented seat history.,
 # ]
 def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, room=None) -> list[dict]:
     """Every Room-recorded open or seat-held session for the listed programs via Room only."""
@@ -444,27 +450,34 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, ro
             seat_ans = opened.seat(f"program:{h}")
             if isinstance(seat_ans, dict) and seat_ans.get("ok") is not False and not seat_ans.get("error"):
                 sdata = seat_ans.get("data") if isinstance(seat_ans.get("data"), dict) else {}
-                for holder_key in ("holder", "session_id", "session"):
-                    sid = sdata.get(holder_key)
-                    if isinstance(sid, str) and sid and sid not in canonical:
-                        holder_ids.append(sid)
-                for ten in sdata.get("tenures") or ():
-                    if isinstance(ten, dict):
-                        sid = ten.get("session_id") or ten.get("session")
-                        if isinstance(sid, str) and sid and sid not in canonical:
-                            holder_ids.append(sid)
+                sid = sdata.get("holder")
+                if isinstance(sid, str) and sid and sid not in canonical:
+                    holder_ids.append(sid)
             elif _room_error_code(seat_ans) not in (None, "not_found"):
                 raise RuntimeError(f"Room.seat(program:{h}): {_room_error(seat_ans)}")
+            latest = _require_room_ok(
+                opened.seat_latest_number(f"program:{h}"), f"Room.seat_latest_number(program:{h})",
+            )["data"]["seat_number"]
+            if latest is not None:
+                for number in range(max(1, latest - 1), latest + 1):
+                    answer = opened.seat_by_number(f"program:{h}", number)
+                    if _room_error_code(answer) == "not_found":
+                        continue
+                    data = _require_room_ok(answer, f"Room.seat_by_number(program:{h}, {number})")["data"]
+                    if data["id"] not in canonical:
+                        holder_ids.append(data["id"])
         if holder_ids:
             canonical.update(_pk_sessions(opened, holder_ids))
         out: list[dict] = []
         for sid, data in canonical.items():
-            tok = phase_token(data.get("shows")) or "unknown"
+            tok = phase_token(data) or "not known"
             if window is not None:
                 window.status[sid] = tok
                 room_tokens = (getattr(window, "room", None) or {}).get("tokens")
                 if isinstance(room_tokens, dict):
                     room_tokens[sid] = tok
+                if _busy(tok):
+                    window.room["active"][sid] = data
             out.append(_session_from_room(data))
         return out
     finally:
@@ -476,7 +489,7 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None, ro
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Build the three-backend NOW window strictly from Room.open_sessions(), Room.sessions_born(since, until), and explicit PK Room.session(sid) lookups; Room errors propagate visibly.,
+#   comment=Build the three-backend NOW window from Room open sessions, real indexed time overlap and explicit live PK reads; preserve exact phases, actual clocks and Room failures.,
 # ]
 def window_inventory(cut_ms: float, *, programs=(), room=None) -> Window:
     """Canonical recent and open sessions across all three engines strictly from Room."""
@@ -491,8 +504,8 @@ def window_inventory(cut_ms: float, *, programs=(), room=None) -> Window:
                 canonical[row["id"]] = row
         since = float(cut_ms) / 1000.0
         for row in _room_pages(
-            lambda cursor: opened.sessions_born(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
-            "Room.sessions_born",
+            lambda cursor: opened.sessions_overlapping(since, time.time(), limit=ROOM_PAGE, cursor=cursor),
+            "Room.sessions_overlapping",
         ):
             if row.get("id"):
                 canonical.setdefault(row["id"], row)
@@ -505,15 +518,14 @@ def window_inventory(cut_ms: float, *, programs=(), room=None) -> Window:
         active: dict[str, dict] = {}
         tokens: dict[str, str] = {}
         for sid, data in canonical.items():
-            tok = phase_token(data.get("shows")) or "unknown"
+            tok = phase_token(data) or "not known"
             status[sid] = tok
             tokens[sid] = tok
-            if tok in BUSY_STATES:
+            if _busy(tok):
                 active[sid] = data
 
         every = {sid: _session_from_room(data) for sid, data in canonical.items()}
-        sessions = [s for sid, s in every.items()
-                    if ((s.get("time") or {}).get("updated") or 0) >= cut_ms or _busy(status.get(sid))]
+        sessions = list(every.values())
         cc_sessions = [s for s in every.values() if s.get("engine") == "claude"]
         agy_sessions = [s for s in every.values() if s.get("engine") == "antigravity"]
         room_info = {
@@ -571,7 +583,7 @@ class Row:
 
 
 def _busy(state) -> bool:
-    return state in BUSY_STATES
+    return state in ("running", "prompt open")
 
 
 def _name(label: str) -> str:
@@ -642,32 +654,16 @@ def fill_kinds(rows, *, room=None) -> None:
             opened.store.close()
 
 
-def launchers(sessions) -> set:
-    """Every session a Conductor in this snapshot names as its recorded `launched_by`."""
-    found = set()
-    for s in sessions:
-        if not isinstance(s, dict):
-            continue
-        md = _meta(s)
-        by = s.get("launched_by") or md.get("launched_by")
-        role = str(s.get("role") or md.get("role") or md.get("kind") or "").lower()
-        if isinstance(by, str) and by and "conductor" in role:
-            found.add(by)
-    return found
-
-
 # @beacon[
 #   id=oc-view-now@_program_execution,
 #   slice_labels=opc-addressing,
 #   kind=ast,
-#   comment=Read program rows and conductor seats strictly from Room.programs / Room.program / Room.seat_holders with visible error propagation.,
+#   comment=Read program metadata, recorded started_by attribution and current seat facts through Room without absent active_sessions fields or launcher inference.,
 # ]
 def _program_execution(handles: list[str], *, room=None) -> dict[str, dict]:
     """Room's canonical program and seat rows; Room errors propagate visibly."""
     from engine.room import Room
     handles = [h for h in dict.fromkeys(handles) if h]
-    if not handles:
-        return {}
     owned = room is None
     opened = Room.open() if owned else room
     try:
@@ -687,7 +683,7 @@ def _program_execution(handles: list[str], *, room=None) -> dict[str, dict]:
             if seat_name.startswith("program:"):
                 holders[seat_name.removeprefix("program:")] = hrow
         out: dict[str, dict] = {}
-        for h in handles:
+        for h in dict.fromkeys([*by_handle, *handles]):
             data = by_handle.get(h)
             if data is None:
                 ans = opened.program(h, live=True)
@@ -706,7 +702,7 @@ def _program_execution(handles: list[str], *, room=None) -> dict[str, dict]:
                 "title": data.get("title") or data.get("name"),
                 "kind": data.get("kind"),
                 "holder": hrow,
-                "active_sessions": tuple(data.get("active_sessions") or ()),
+                "started_by": data.get("started_by"),
             }
         return out
     finally:
@@ -718,48 +714,30 @@ def job_kind(lead, launched=frozenset()) -> str:
     return "forklift" if lead and lead.get("id") in launched else "quick worker"
 
 
-def _launched_by(lead_ids, *, room=None) -> set:
-    """Every job lead ID named as `launched_by` by an open conductor in Room."""
-    from engine.room import Room
-    ids = {sid for sid in (lead_ids or ()) if isinstance(sid, str) and sid}
-    if not ids:
-        return set()
-    owned = room is None
-    opened = Room.open() if owned else room
-    try:
-        ans = _require_room_ok(opened.open_sessions(role="conductor"), "Room.open_sessions(conductor)")
-        return {row["launched_by"] for row in ans.get("items") or ()
-                if isinstance(row, dict) and row.get("launched_by") in ids}
-    finally:
-        if owned:
-            opened.store.close()
-
-
 def _classify_program(info: dict | None, card: dict | None, *, busy: list, now_s: float) -> tuple[str, str]:
     lifecycle = str((info or {}).get("lifecycle") or "").strip().lower()
-    paused_until = (info or {}).get("paused_until")
-    if lifecycle == "paused" or (isinstance(paused_until, (int, float)) and paused_until > now_s):
-        return "paused", "paused"
     if lifecycle == "sealed":
         return "finished", "sealed"
     shows = str((info or {}).get("shows") or "").strip().lower()
-    if busy or shows in ("running", "busy", "starting", "recovering"):
+    if shows == "paused":
+        return "paused", "paused"
+    if shows == "waiting (requires action)":
+        return "needs_you", shows
+    if busy or _busy(shows) or shows.startswith("waiting on "):
         return "running", shows or "running"
     res_state = str(((card or {}).get("result") or {}).get("state") or "").strip().lower()
-    if res_state == "halted":
-        return "needs_you", res_state
-    if shows == "attention":
-        return "needs_you", "attention"
+    if res_state == "halted" or shows == "halted":
+        return "needs_you", res_state or shows
     if info is None:
         return "finished", res_state or "no program row"
-    return "finished", res_state or lifecycle or shows or "idle"
+    return "finished", res_state or shows or lifecycle or "not known"
 
 
 # @beacon[
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Classify NOW rows strictly from Room.programs, Room.program, Room.seat_holders, Room.open_sessions, Room.session, and ProgramCards.load (open Owed only) with visible error propagation.,
+#   comment=Classify NOW rows from exact Room program phases, recorded started_by/seat_number and native-busy session facts; preserve ProgramCards and open Owed without launcher, pause or activity inference.,
 # ]
 def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
     """Classify logical entries strictly from Room facts; Room/MarkStore errors propagate visibly."""
@@ -787,8 +765,7 @@ def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
 
         prog_handles = sorted(prog_groups)
         execution = _program_execution(prog_handles, room=shared)
-        lead_ids = [s["id"] for s in standalone]
-        launched = _launched_by(lead_ids, room=shared)
+        launched = {info["started_by"] for info in execution.values() if info["started_by"]}
 
         rows: list[Row] = []
         for handle in prog_handles:
@@ -796,9 +773,9 @@ def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
             info = execution.get(handle)
             card = ProgramCards().load(handle, room=shared, program=None if info is None else info["program"])
             holder = (info or {}).get("holder") or {}
-            cid = holder.get("holder") or holder.get("session_id") or holder.get("session")
+            cid = holder.get("holder")
             conductors = [s for s in members if str(s.get("role") or _meta(s).get("role") or "").lower() == "conductor"]
-            numbers = {s["id"]: (_meta(s).get("conductor_n") or s.get("number")) for s in conductors}
+            numbers = {s["id"]: s.get("seat_number") for s in conductors}
             members_by_id = {s["id"]: s for s in members}
             lead = members_by_id.get(cid) or by_id.get(cid) if cid else None
             if lead is None and cid:
@@ -806,13 +783,12 @@ def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
                 lead = _session_from_room(pk) if pk else None
             if lead is None:
                 lead = conductors[-1] if conductors else (members[0] if members else None)
-            number = holder.get("number") or (numbers.get(lead["id"]) if lead else None)
+            number = holder.get("seat_number") or (numbers.get(lead["id"]) if lead else None)
             if isinstance(number, str) and number.isdigit():
                 number = int(number)
             elif not isinstance(number, int):
                 number = None
-            active = set((info or {}).get("active_sessions") or ()) | room_active
-            busy = [s for s in members if s["id"] in active]
+            busy = [s for s in members if s["id"] in room_active]
             times = [((s.get("time") or {}).get("updated") or 0) for s in members]
             if lead:
                 times.append((lead.get("time") or {}).get("updated") or 0)
@@ -832,7 +808,10 @@ def program_rows(window: Window, *, now_ms=None, room=None) -> list[Row]:
             sid = s["id"]
             busy = [s] if sid in room_active else []
             role = str(s.get("role") or _meta(s).get("role") or "").lower()
-            is_job = role in ("quick", "quick_worker", "fork", "manager_fork", "helper")
+            is_job = role in (
+                "worker", "helper", "manager_fork", "desk-run", "desk-explain", "desk-grill",
+                "relay-leg", "relay-auditor",
+            )
             label = s.get("title") or sid
             updated = (s.get("time") or {}).get("updated") or 0
             entry = _Entry(("job" if is_job else "session", sid), label, [s], [], [s], {}, updated)
@@ -1036,7 +1015,7 @@ def starred_beyond(rows: list[Row], *, room=None) -> list[str]:
             if core in listed:
                 continue
             handle = f"[ap:{core}]"
-            ans = opened.program(handle, live=False)
+            ans = opened.program(handle, live=True)
             if (
                 isinstance(ans, dict)
                 and ans.get("ok") is True
@@ -1266,7 +1245,8 @@ def program_detail(row: Row, window: Window, *, records=None, summary=None) -> P
             newest = next((msg_text(m) for m in newest_messages(s["id"], limit=60) if msg_text(m).strip()), "")
         except Exception as error:  # noqa: BLE001 — record failure explicitly instead of hiding it
             newest, latest_error = "", brief(error, 160) or type(error).__name__
-        busy.append({"sid": s["id"], "title": s.get("title") or "", "agent": s.get("agent"),
+        busy.append({"sid": s["id"], "title": s.get("title") or "", "agent": None,
+                     "model": s.get("model"), "effort": s.get("effort"),
                      "role": s.get("role") or _meta(s).get("kind") or "worker", "status": session_status(window, s["id"]),
                      "updatedAt": wire_time((s.get("time") or {}).get("updated")),
                      "latestText": first_line(newest, 120) if newest else None,
@@ -1346,7 +1326,8 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
             for s in shown_busy:
                 tail = (f" · “{brief(s['latestText'], 80)}”" if s["latestText"]
                         else " · messages unavailable" if s.get("latestError") else "")
-                lines.append(f"   {s['sid'][:12]} · {s['status'] or 'UNKNOWN'} · {s['agent'] or s['role'] or '?'}"
+                who = str(s.get("model") or "model not recorded") + (f"#{s['effort']}" if s.get("effort") else "")
+                lines.append(f"   {s['sid'][:12]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{who}"
                              f" · {brief(s['title'], 65)}" + tail)
         else:
             omitted_busy = detail.omitted_busy
@@ -1354,7 +1335,8 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
             for s in detail.busy:
                 tail = (f" · “{s['latestText']}”" if s["latestText"]
                         else f" · messages unavailable: {brief(s['latestError'], 120)}" if s.get("latestError") else "")
-                lines.append(f"   {s['sid'][:14]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{s['agent'] or '?'}"
+                who = str(s.get("model") or "model not recorded") + (f"#{s['effort']}" if s.get("effort") else "")
+                lines.append(f"   {s['sid'][:14]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{who}"
                              f" · {brief(s['title'], 90)}" + tail)
         if omitted_busy:
             lines.append("   " + cap_line(omitted_busy, flag="--all", noun="busy"))
@@ -1382,7 +1364,7 @@ def _named_row(handle: str, *, room=None) -> Row:
     owned = room is None
     opened = Room.open() if owned else room
     try:
-        ans = opened.program(handle, live=False)
+        ans = opened.program(handle, live=True)
         if (
             isinstance(ans, dict)
             and ans.get("ok") is True
@@ -1426,6 +1408,9 @@ def history_sources(*, room=None) -> tuple[dict, dict, str | None]:
                 "title": r.get("title") or r.get("name") or "",
                 "kind": r.get("kind"),
                 "lifecycle": r.get("lifecycle"),
+                "shows": r.get("shows"),
+                "paused_until": r.get("paused_until"),
+                "pause_why": r.get("pause_why"),
             }
             for r in prog_rows if (r.get("program") or r.get("handle") or r.get("id"))
         }
@@ -1532,7 +1517,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build one shared NOW snapshot strictly from one opened Room (Room.open_sessions, Room.sessions_born, Room.programs, ProgramCards.load, Room.marks) plus History (labelled historical) with visible error propagation.,
+#   comment=Build one shared NOW snapshot from real Room open/overlap queries, program/card/mark facts and labelled History; account requests delegate to the own-key observer and errors remain visible.,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation strictly from Room and History."""
@@ -1588,13 +1573,10 @@ async def build_now(args) -> NowSnapshot:
             structured=True, hint=getattr(args, "hint", None),
             refresh=getattr(args, "refresh", False),
             json_mode=getattr(args, "json", False),
-            research_agent=getattr(args, "research_agent", None),
             wait=getattr(args, "wait", None) is not None,
             standalone=getattr(args, "standalone", False),
             tools=getattr(args, "tools", None),
             answer_agent=getattr(args, "answer_agent", None),
-            helper_agent=getattr(args, "helper_agent", None),
-            combiner_model=getattr(args, "combiner_model", None),
             **({"collected": args.collected_standing} if getattr(args, "collected_standing", None) else {}),
             **({"prompt_author": True} if getattr(args, "prompt_author", False) else {}),
             keep_under=getattr(args, "keep_under", None),

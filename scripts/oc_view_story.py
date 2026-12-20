@@ -225,7 +225,7 @@ def _require_room_ok(answer, verb: str) -> dict:
 #   id=oc-view-story@room_brief_tenures,
 #   slice_labels=opc-basic,opc-room-api,opc-boom,
 #   kind=ast,
-#   comment=Read one program's Conductor tenure rows strictly through Room (oc_view._all_room_tenures plus Room.seat_latest_number/Room.seat_by_number for historical seat holders); backfilled state prints only Room's holds_seat, stopped_at, stop_kind and close_requested_at facts with null facts not known and no inferred lifecycle; clears any programs.brief fallback and marks every Room-backed tenure Briefs as not known (zero message prose parsing or Room.messages Brief sweeps) while failing loudly on any unexpected Room error.,
+#   comment=Use oc_view._all_room_tenures as the single Room tenure builder, preserving actual state facts while marking invocation Briefs not known without message/root-note reconstruction or a second historical-seat walk.,
 # ]
 def _room_brief_tenures(program: str, *, room) -> list[dict]:
     """Build Room-backed Conductor rows with direct facts for backfilled state and honest Briefs: not known.
@@ -234,7 +234,6 @@ def _room_brief_tenures(program: str, *, room) -> list[dict]:
     none is interpreted as a session lifecycle label. Null facts read `not known`.
     Room-backed tenures carry no prose-parsed Briefs (`briefs: []`, `briefs_known: False`).
     """
-    seat_name = f"program:{program}"
     raw_tenures = [
         dict(row)
         for row in _all_room_tenures(program, room=room)
@@ -246,67 +245,6 @@ def _room_brief_tenures(program: str, *, room) -> list[dict]:
             and not row.get("report")
         )
     ]
-
-    latest_ans = _require_room_ok(room.seat_latest_number(seat_name), f"Room.seat_latest_number({seat_name})")
-    latest_data = latest_ans.get("data") if isinstance(latest_ans.get("data"), dict) else {}
-    latest_num = latest_data.get("seat_number")
-
-    by_sid: dict[str, dict] = {}
-    by_num: dict[int, dict] = {}
-    for row in raw_tenures:
-        sid = row.get("session") or row.get("session_id")
-        if isinstance(sid, str) and sid:
-            by_sid[sid] = row
-        num = row.get("number")
-        if isinstance(num, int) and num > 0 and num not in by_num:
-            by_num[num] = row
-
-    if isinstance(latest_num, int) and not isinstance(latest_num, bool) and latest_num >= 1:
-        for num in range(1, latest_num + 1):
-            existing = by_num.get(num)
-            if existing is not None and (existing.get("session") or existing.get("session_id")):
-                continue
-            sb_ans = room.seat_by_number(seat_name, num)
-            if _room_error_code(sb_ans) == "not_found":
-                continue
-            _require_room_ok(sb_ans, f"Room.seat_by_number({seat_name}, {num})")
-            sdata = sb_ans.get("data") if isinstance(sb_ans.get("data"), dict) else {}
-            sid = sdata.get("id")
-            if not isinstance(sid, str) or not sid:
-                continue
-            if sid in by_sid:
-                if not by_sid[sid].get("number"):
-                    by_sid[sid]["number"] = num
-                continue
-            holds_seat = sdata.get("holds_seat")
-            state = f"holds seat: {'not known' if holds_seat is None else 'yes' if holds_seat else 'no'}"
-            for field, label in (("stopped_at", "stopped at"), ("stop_kind", "stop kind"),
-                                 ("close_requested_at", "close requested at")):
-                value = sdata.get(field)
-                state += f" · {label}: {value if value is not None else 'not known'}"
-            execution = {"engine": sdata.get("engine"), "id": sid, "model": sdata.get("model")}
-            if existing is not None:
-                existing["session"] = sid
-                existing["session_id"] = sid
-                existing["execution"] = execution
-                existing["state"] = state
-                by_sid[sid] = existing
-            else:
-                added = {
-                    "number": num,
-                    "session": sid,
-                    "session_id": sid,
-                    "report": None,
-                    "briefs": [],
-                    "authority": None,
-                    "entry_action": None,
-                    "human_present": None,
-                    "state": state,
-                    "execution": execution,
-                }
-                raw_tenures.append(added)
-                by_sid[sid] = added
-                by_num[num] = added
 
     ordered = sorted(
         raw_tenures,
@@ -863,7 +801,7 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; for Room-backed tenure rows reports Briefs honestly as not known on a full program (zero prose parsing or body-mention promotion, preserving pure fixture briefs when briefs_source is absent); the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the live StageConfiguration (Room's stage_config_handle when the caller passes policy_data, else the live ConductorState's record), guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row; the boom's 🧾 Answer nodes and anything under them are never selected or counted as changes (without_answers).,
+#   comment=Select deterministic program evidence with whole reports, decisions, FINAL/current PREFIX and leg Results; keep the whole card and recorded orientation, distinguish unknown invocation Briefs, and use the authored ConductorState for active overlays. Finalization drops only oldest soft notes at the 300K-token soft target while preserving protected core, source qualifications and exact packet block identities.,
 # ]
 def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B",
                    program_kind=None, policy_data=None):
@@ -883,8 +821,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     The current record overlays are the program's live ones: a plan, scope, Ledger or ConductorState from an
     earlier-record Dock, an archive or outside the program (or a completed plan or scope) is history, labelled not
     current; the one live ConductorState is the root's direct child carrying that record, every other copy soft
-    history. The live StageConfiguration is a guaranteed overlay (Room's stage_config_handle when the caller passes
-    policy_data; else the live ConductorState's record), Dan's Authorization guaranteed history. Each selected item
+    history. The live StageConfiguration is a guaranteed overlay from the authored live ConductorState,
+    and Dan's Authorization is guaranteed history. Each selected item
     gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the first field of
     its heading.
     """
@@ -933,10 +871,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     live_state = ((_state_record(root, rows)["node"] or {}).get("id")) if root else None
     # Read by reference, a record is current only when the seed or the live ConductorState declares it.
     live_record = _block(index.rows[live_state].get("note"), "conductor_state") if live_state in index.rows else {}
-    # Room's stage_config_handle is the live authority; without it the live ConductorState names it. The root's
+    # The authored live ConductorState names the active configuration. The root's
     # program_interface seed is history and is never re-promoted to the active StageConfiguration.
-    stage_handle = (_record_handle(policy_data.get("stage_config_handle")) if isinstance(policy_data, dict)
-                    else _record_handle(live_record.get("stage_configuration")))
+    stage_handle = _record_handle(live_record.get("stage_configuration"))
     declared = seed_ids | {hit["id"] for key in ("master_spec", "ledger") for handle in _references(live_record.get(key))
                            if (hit := index.resolve(handle))}
 
@@ -994,6 +931,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
 
     if skyview:
         reference(skyview, "skyview", "orientation")
+    recorded_brief = _record_handle(seed.get("brief"))
+    if recorded_brief and recorded_brief not in (newest.get("briefs") or []):
+        reference(recorded_brief, "brief", "orientation", attribution="recorded program Brief")
     for handle in newest.get("briefs") or []:
         reference(handle, "brief", "orientation", number=newest["number"], attribution="current Brief")
     job_handle = (_record_handle(((policy_data or {}).get("policy") or policy).get("job"))
@@ -1179,11 +1119,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     # changed identities for selection/cuts when a build is otherwise due.
     changed = None if previous_cut is None else any(versions[identifier]["programRecord"] for identifier in changed_ids)
     changed_reports = {item["conductor"] for item in candidates if item["class"] == "report" and item["id"] in changed_ids}
-    all_size = sum(len(_render(item)) for item in candidates if item["eligible"] and item["text"] is not None)
-    clocks = [clock for version in versions.values() for clock in [version["createdAt"], version["modifiedAt"]]]
-    clocks = [clock for clock in clocks if clock is not None]
-    complex_program = (clocks and max(clocks) - min(clocks) >= 7 * 86400) or sum(item["class"] in {"decision", "scope", "consolidation"} for item in candidates) >= 100
-    target = SMALL_TOKENS if all_size <= SMALL_TOKENS * 4 else LARGE_TOKENS if complex_program else STORY_TOKENS
+    from oc_view_cache import BUDGET_TOKENS
+    target = BUDGET_TOKENS
     selected, omitted = [], []
     total = 0
     for item in sorted(candidates, key=lambda item: (item["priority"], item["order"], item["id"], item["ranges"])):
@@ -1201,8 +1138,6 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
                                                     and item.get("conductor") in changed_reports):
                 reason = "Unchanged since the base account; the base retains this evidence"
         size = len(_render(item))
-        if reason is None and item["priority"] >= 2 and total + size > target * 4:
-            reason = "Secondary explanation/working-note fallback omitted before the primary chronological spine at the soft input target"
         if reason:
             omitted.append({"id": item["id"], "handle": item["handle"], "class": item["class"], "ranges": item["ranges"],
                             "reason": reason, **_measure(_render(item))})
@@ -1591,6 +1526,9 @@ def _apply_packet(result, packet, regather):
 
 
 def _finalize(result, current=None):
+    """Rebuild exact packet text and measurements, dropping only oldest soft notes at the soft target."""
+    from oc_view_cache import opus_tokens
+
     result["measurements"].pop("framing", None)
     old_render = _measure(result.get("text") or "")
     current = current or {"text": "", "messages": [], "errors": []}
@@ -1616,25 +1554,63 @@ def _finalize(result, current=None):
         f"{', '.join(entry['briefs']) if entry['briefs'] else ('not known' if entry.get('briefs_known') is False else 'none')}"
         for entry in result["registry"]
     ]
-    parts = [heading, mapping]
-    if registry_lines:
-        parts.append("## Registry spine\n\n" + "\n".join(registry_lines))
-    for name, title in (("orientation", "Orientation"), ("history", "Chronological history"), ("overlays", "Plan and current record overlays")):
-        if result.get(name):
-            parts.append(f"## {title}\n\n{result[name]}")
-    if current_text:
-        parts.append("## Current Conductor/primary-worker material\n\n" + current_text)
-    notices = list(result.get("qualifications") or [])
-    notices.extend(f"Pending unread: {item.get('handle') or item.get('id') or item.get('class')} · {item['reason']}"
-                   for item in result["coverage"]["missing"])
-    notices.extend(f"Deliberate omission: {item['handle']} · {item['class']} · {item['reason']}" for item in result["coverage"]["omissions"])
-    for item in result["items"]:
-        if not item["full"]:
-            notices.append(f"Selected windows: {item['handle']} · {item['ranges']} of {item['lineCount']} lines; "
-                           f"omitted ranges: {_missing_ranges(item['ranges'], item['lineCount'])}")
-    if notices:
-        parts.append("## Source qualifications\n\n" + "\n".join(notices))
-    result["text"] = "\n\n".join(parts)
+    soft = sorted(
+        (item for item in result["items"] if item["section"] == "history"
+         and (item["class"] in {"working", "human"}
+              or item["class"] == "state" and item["priority"] >= 2)),
+        key=lambda item: (
+            item["createdAt"] if item["createdAt"] is not None else math.inf,
+            item["order"], item["id"],
+        ),
+    )
+    while True:
+        parts = [heading, mapping]
+        if registry_lines:
+            parts.append("## Registry spine\n\n" + "\n".join(registry_lines))
+        for name, title in (
+            ("orientation", "Orientation"), ("history", "Chronological history"),
+            ("overlays", "Plan and current record overlays"),
+        ):
+            if result.get(name):
+                parts.append(f"## {title}\n\n{result[name]}")
+        if current_text:
+            parts.append("## Current Conductor/primary-worker material\n\n" + current_text)
+        notices = list(result.get("qualifications") or [])
+        notices.extend(
+            f"Pending unread: {item.get('handle') or item.get('id') or item.get('class')} · {item['reason']}"
+            for item in result["coverage"]["missing"]
+        )
+        notices.extend(
+            f"Deliberate omission: {item['handle']} · {item['class']} · {item['reason']}"
+            for item in result["coverage"]["omissions"]
+        )
+        for item in result["items"]:
+            if not item["full"]:
+                notices.append(
+                    f"Selected windows: {item['handle']} · {item['ranges']} of {item['lineCount']} lines; "
+                    f"omitted ranges: {_missing_ranges(item['ranges'], item['lineCount'])}"
+                )
+        if notices:
+            parts.append("## Source qualifications\n\n" + "\n".join(notices))
+        result["text"] = "\n\n".join(parts)
+        if opus_tokens(result["text"]) <= result["selectionTargetTokens"] or not soft:
+            break
+        item = soft.pop(0)
+        result["items"].remove(item)
+        result["coverage"]["trimmed"] = True
+        result["coverage"]["omissions"].append({
+            "id": item["id"], "handle": item["handle"], "class": item["class"], "ranges": item["ranges"],
+            "reason": "Oldest soft working note or explanation omitted at the soft input target",
+            **_measure(_render(item)),
+        })
+        result["history"] = "\n\n".join(_render(item) for item in result["items"] if item["section"] == "history")
+        for entry in result["inventory"]:
+            if entry["id"] == item["id"] and entry["ranges"] == item["ranges"]:
+                entry["selected"] = False
+        measured = result["measurements"][item["class"]]["selected"]
+        measured["items"] -= 1
+        for field, value in _measure(_render(item)).items():
+            measured[field] -= value
     result["coverage"].update(_measure(result["text"]), status="partial" if result["coverage"]["missing"] else "complete")
     result["estimatedTokens"] = result["coverage"]["estimatedTokens"]
     if "fullSelection" in result:
@@ -2030,7 +2006,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                 active_room.store.close()
 
     program_kind, pdata, tenures = await asyncio.to_thread(read_room_facts)
-    seed = {k: pdata[k] for k in ("skyview", "ledger", "notes_ap") if pdata.get(k)}
+    seed = {k: pdata[k] for k in ("skyview", "brief", "notes_ap") if pdata.get(k)}
     interface = {"sessions": tenures, "seed": seed}
     earlier, earlier_notes = [], []
     if earlier_records and rows:

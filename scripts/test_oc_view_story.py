@@ -302,16 +302,18 @@ def test_full_program_leg_results_past_the_old_soft_target_are_all_whole_in_hist
     for number in range(9):
         conductor = number // 3 + 1
         rows.append(node(300 + number, f"LEG{number:03d}", f"RESULT · U{number:02d} · Leg {number % 3 + 1} · done · conductor -{conductor:03d}",
-                         f"WORKER PROMPT {number}\n" + "p" * 5000 + f"\n\n## Result\nLEG RESULT {number} " + "r" * 60_000 + f" END {number}\n",
+                         f"WORKER PROMPT {number}\n" + "p" * 5000 + f"\n\n## Result\nLEG RESULT {number} " + "r" * 80_000 + f" END {number}\n",
                          parent=40 + conductor, tags=["prog-result"], created=NOW - 4000 + number))
     rows += [node(40 + conductor, f"UNIT{conductor:02d}", f"📁 Unit U{conductor} · the unit's work", parent=1) for conductor in (1, 2, 3)]
     rows.append(node(50, "SCRTCH", "Unreferenced scratch", "Scratch prose " * 10_000))
     result = S.select_sources(rows, interface)
-    # 540K characters of leg Results: the old soft target dropped legs past about 400K (priority 2/3 working notes).
-    assert result["selectionTargetTokens"] * 4 < sum(len(row["note"]) for row in rows if "#prog-result" in row["name"])
+    # Protected leg Results alone exceed the soft target and must still remain whole.
+    from oc_view_cache import CHARS_PER_TOKEN
+    assert result["selectionTargetTokens"] * CHARS_PER_TOKEN < sum(
+        len(row["note"]) for row in rows if "#prog-result" in row["name"])
     text = result["text"]
     for number in range(9):
-        assert text.count(f"LEG RESULT {number} " + "r" * 60_000 + f" END {number}\n") == 1
+        assert text.count(f"LEG RESULT {number} " + "r" * 80_000 + f" END {number}\n") == 1
         assert f"WORKER PROMPT {number}" not in text  # the prompt above stays a soft working note
     positions = [text.index(marker) for marker in ("REPORT BODY 1", "LEG RESULT 0", "LEG RESULT 2", "REPORT BODY 2",
                                                     "LEG RESULT 3", "LEG RESULT 5", "REPORT BODY 3", "LEG RESULT 6", "LEG RESULT 8")]
@@ -362,7 +364,7 @@ def test_every_final_is_whole_and_guaranteed_in_history_order_and_an_open_scope_
         node(90, "SCRTCH", "Unreferenced scratch", "Scratch prose " * 30_000)]
     result = S.select_sources(rows, interface)
     # 500K characters of FINALs: the old soft target kept the first and dropped the second (priority 2 working notes).
-    assert result["selectionTargetTokens"] * 4 < 500_000
+    assert result["selectionTargetTokens"] == 300_000
     text = result["text"]
     for body in ("FINAL ONE " + "f" * 250_000 + " END ONE\n", "FINAL TWO " + "g" * 250_000 + " END TWO\n",
                  "CHAIN FINAL BODY\n", "CURRENT UNIT THREE PREFIX"):
@@ -530,7 +532,7 @@ CARD_PARTS = ("Keep the proxy's handoff gapless.", "Unit 2 landed; the soak is s
 
 # Room's policy envelope for a full program whose live StageConfiguration is [ap:STAGE1] (P6: Room's
 # stage_config_handle is the one live authority; the root's program_interface seed is history, never re-promoted).
-STAGE_POLICY = {"kind": "full", "stage_config_handle": {"handle": "[ap:STAGE1]"}}
+STAGE_POLICY = {"kind": "full"}
 
 
 def test_the_whole_card_heads_the_frame_in_the_packet_and_on_the_direct_prompt():
@@ -1362,8 +1364,9 @@ def test_the_room_stage_configuration_is_a_guaranteed_overlay_and_dans_authoriza
     rows, interface = program(2)
     interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
     rows[0] = root(interface)
-    filler = [node(200 + n, f"WK{n:04d}", f"Working note {n}", "w" * 30_000) for n in range(20)]
-    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+    filler = [node(200 + n, f"WK{n:04d}", f"Working note {n}", "w" * 40_000) for n in range(20)]
+    rows += [node(49, "STATE1", "⚙️ ConductorState", "```yaml\nconductor_state:\n  stage_configuration: '[ap:STAGE1]'\n```\n"),
+             node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
              node(51, "AUTH01", "✅ Authorization · Dan approves the program", "Go."),
              node(52, "AUTH02", "🔏 AUTHORIZATION — the second wave", "Go again."), *filler]
     packet = S.select_sources(rows, interface, card=CARD, policy_data=STAGE_POLICY)
@@ -1379,7 +1382,8 @@ def toc_program():
     rows, interface = program(3)
     interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
     rows[0] = root(interface)
-    rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
+    rows += [node(49, "STATE1", "⚙️ ConductorState", "```yaml\nconductor_state:\n  stage_configuration: '[ap:STAGE1]'\n```\n"),
+             node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
              node(60, "DEC001", "⚖️ DECISION · " + "a long reason " * 20, "We chose [ap:OUT002].",
                   tags=["prog-decision"], created=NOW - 9500),
              *(node(300 + n, f"HU{n:04d}", f"🗣️ For the human · {n}", "h" * 200, parent=101, tags=["prog-human"])
@@ -1684,9 +1688,7 @@ def _seed_conductor(store, sid, *, prog_id="[ap:PROG01]", seat_number=1, holds_s
 
 
 def test_room_briefs_never_promote_steer_prose_ignition_or_ref_mentions_and_never_sweep_messages():
-    """WO-R1 + WO-R2 (D-902 rev 1 Option A): steer bodies mentioning #prog-brief handles ('superseding [ap:OLD]' /
-    'compare [ap:OLD]'), ignition Brief: clauses, --about refs, and stale programs.brief are NEVER promoted into
-    current_briefs or orientation; Room.messages is never swept; Room-backed tenures report Briefs: not known."""
+    """Message mentions never become invocation Briefs; the actual program Brief is labelled separately."""
     import oc_launch
 
     store, real_room = _memory_room()
@@ -1735,8 +1737,10 @@ def test_room_briefs_never_promote_steer_prose_ignition_or_ref_mentions_and_neve
         assert result["registry"][-1]["briefs_source"] == "room"
         assert result["registry"][-1]["briefs"] == []
         assert result["registry"][-1]["briefs_known"] is False
-        assert not [item for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
-        for forbidden in ("Old superseded brief body.", "Primary brief body.", "Stale program brief body.",
+        briefs = [item for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
+        assert len(briefs) == 1 and briefs[0]["text"] == "Stale program brief body."
+        assert "recorded program Brief" in result["orientation"]
+        for forbidden in ("Old superseded brief body.", "Primary brief body.",
                           "External ignition body.", "External ref body."):
             assert forbidden not in result["orientation"]
         assert "Conductor -322 · cc-322 · report: none · Briefs: not known" in result["text"]
@@ -1784,7 +1788,8 @@ def test_room_briefs_multi_tenure_handoff_reports_not_known_honestly_without_pro
         assert [entry["number"] for entry in result["registry"]] == [1, 2]
         assert result["registry"][0]["briefs"] == [] and result["registry"][0]["briefs_known"] is False
         assert result["registry"][1]["briefs"] == [] and result["registry"][1]["briefs_known"] is False
-        assert "Superseded wave 1 brief." not in result["orientation"]
+        assert "Superseded wave 1 brief." in result["orientation"]
+        assert "recorded program Brief" in result["orientation"]
         assert "Active wave 2 brief." not in result["orientation"]
         assert "Conductor -001 · cc-001 · report: none · Briefs: not known" in result["text"]
         assert "Conductor -002 · cc-002 · report: none · Briefs: not known" in result["text"]
@@ -1828,8 +1833,8 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
         assert answer["data"]["stopped_at"] == stopped_at
         assert answer["data"]["stop_kind"] == stop_kind
         assert answer["data"]["close_requested_at"] == close_requested_at
-        # No current holder or report supplies this row: exercise the historical backfill.
-        assert S._all_room_tenures("[ap:PROG01]", room=room) == []
+        # The single shared tenure owner supplies historical holders without an HTML report.
+        assert len(S._all_room_tenures("[ap:PROG01]", room=room)) == 1
         result = asyncio.run(S.gather_program(
             "[ap:PROG01]", wf=FakeWF([root({"sessions": []})]), room=room,
             current={"text": "", "messages": [], "errors": []},
@@ -1870,7 +1875,7 @@ def test_room_briefs_honest_not_known_on_full_program_and_quiet_on_quick_program
         assert "Current Briefs: not known" in result["orientation"]
         assert any("Current Briefs: not known" in q for q in result["qualifications"])
         assert "Never sent to holder." not in result["orientation"]
-        assert "STALE9" not in result["text"]
+        assert any(item["handle"] == "[ap:STALE9]" for item in result["coverage"]["missing"])
     finally:
         store.close()
 

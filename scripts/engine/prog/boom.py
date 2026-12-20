@@ -902,43 +902,6 @@ class Boom:
         return {**meta, "record": read_question_record(path)}
 
     @staticmethod
-    def read_account_entry(
-        store: Any,
-        program_uuid: str,
-        account_key: str,
-        *,
-        verify_blobs: bool = True,
-        root: Path | None = None,
-    ) -> dict | None:
-        """Read an account row, release SQLite, then verify its published body/cut; never fabricate ready text."""
-        rows = store.read(
-            "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
-            (program_uuid, account_key),
-        )
-        if not rows:
-            return None
-        row = dict(rows[0])
-        if verify_blobs and any(
-            row.get(field) for field in ("body_path", "body_sha256", "cut_path", "cut_sha256", "published_run_id")
-        ):
-            verified = Boom.verify_and_load_answer(
-                {**Boom._answer_meta(row, None, account_key), "is_standing": 1},
-                root=root,
-            )
-            row["text"] = verified["text"]
-            if "cut" in verified:
-                row["cut"] = verified["cut"]
-        return row
-
-    @staticmethod
-    def read_program_accounts(store: Any, program_uuid: str) -> list[dict]:
-        """SQLite-only account rows for one program."""
-        return [
-            dict(row)
-            for row in store.read("SELECT * FROM prog_boom_accounts WHERE program_uuid = ?", (program_uuid,))
-        ]
-
-    @staticmethod
     def read_run(store: Any, run_id: str) -> dict | None:
         """SQLite-only run by primary key, preserving all typed columns including attempt_key and detail_dropped_at."""
         rows = store.read("SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
@@ -970,46 +933,13 @@ class Boom:
             )
         ]
 
-    @staticmethod
-    def account_published_run(store: Any, program_uuid: str, account_key: str) -> str | None:
-        """SQLite-only published run identity for the cached-operation binding path."""
-        rows = store.read(
-            "SELECT published_run_id FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
-            (program_uuid, account_key),
-        )
-        return rows[0]["published_run_id"] if rows else None
-
-    @staticmethod
-    def has_recoverable_publish(
-        store: Any,
-        program_uuid: str,
-        account_key: str,
-        *,
-        config_model: str,
-        config_effort: str,
-        config_policy: str,
-        refresh: bool = False,
-    ) -> str | None:
-        """SQLite-only kind of the newest unpublished completed generation compatible with this request."""
-        sql = (
-            "SELECT kind FROM prog_boom_runs WHERE program_uuid = ? AND account_key = ? "
-            "AND writer_state = 'completed' AND publication_state = 'pending' "
-            "AND generation_sha256 IS NOT NULL AND state IN ('failed', 'generated', 'publishing') "
-        )
-        args: list[Any] = [program_uuid, account_key]
-        if not refresh:
-            sql += "AND config_model = ? AND config_effort = ? AND config_policy = ? "
-            args.extend([config_model, config_effort, config_policy])
-        rows = store.read(sql + "ORDER BY started_at DESC, run_id DESC LIMIT 1", tuple(args))
-        return rows[0]["kind"] if rows else None
-
     # ------------------------------------------------------------------ identity
 
     # @beacon[
     #   id=prog-boom@Boom.register_program,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Register one canonical program (lowercase UUID) and its aliases in ONE BEGIN IMMEDIATE transaction, raising AliasConflictError before any write when an alias belongs to another UUID, auto-claiming the unique 8-hex prefix, and cascading program-string renames atomically.,
+    #   comment=Register one canonical lowercase Boom key and its aliases atomically, preserving visible alias conflicts and cascading renames; add a short alias only for an actual UUID key.,
     # ]
     def register_program(
         self,
@@ -1048,7 +978,10 @@ class Boom:
                     raise AliasConflictError(
                         f"alias {text!r} is already registered to program {row['program_uuid']}"
                     )
-            short = puuid[:8] if len(puuid) >= 8 else ""
+            try:
+                short = uuid.UUID(puuid).hex[:8]
+            except ValueError:
+                short = ""
             if short:
                 row = self._fetch(cur, "SELECT program_uuid FROM prog_boom_aliases WHERE alias_norm = ?", (short,))
                 if row is None or row["program_uuid"] == puuid:
@@ -1094,7 +1027,7 @@ class Boom:
     #   id=prog-boom@Boom.enqueue_run,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Enqueue one state='queued' Boom run (null owner, fenced by prog_boom_runs_one_active, never joining an active run) in ONE BEGIN IMMEDIATE transaction: durable operation_id dedup/conflict by request_sha256, cooldown check (bypassed only by refresh), and Room-backed model-family exclusions with zero stored legacy exclusion column.,
+    #   comment=Register a resolved identity and enqueue null-owner work in one existing transaction after Room scope reads; preserve operation deduplication, active-run conflicts and cooldown, then ring boom.wake only after commit.,
     # ]
     def enqueue_run(
         self,
@@ -1189,7 +1122,7 @@ class Boom:
                     code="active_run_exists",
                 )
             if self._fetch(tx, "SELECT program_uuid FROM prog_boom_programs WHERE program_uuid = ?", (puuid,)) is None:
-                raise BoomError(f"unknown program {puuid!r}: register_program first")
+                self.register_program(puuid, prog, now=ts, tx=tx)
             rid = run_id or uuid.uuid4().hex
             tx.execute(
                 "INSERT INTO prog_boom_runs("
@@ -1263,7 +1196,8 @@ class Boom:
             result: dict[str, Any] = {"action": "queued", "run": self._run_dict(row)}
             if resolved_exclusions is not None:
                 result["exclusions"] = list(resolved_exclusions)
-            return result
+        self._touch_boom_wake()
+        return result
 
     # @beacon[
     #   id=prog-boom@Boom.claim_run,

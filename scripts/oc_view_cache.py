@@ -142,27 +142,11 @@ def effective_hint(text):
 #   id=oc-view-cache@account_key,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The one identity of a boom answer: SHA-256 of program and question, plus a follow-up's attached earlier-question keys in order; a tool-mode answer ends with the tools marker (so the ordinary answer to the same words is never a tool question's hit, and the size never splits a key) and its thread may be the bypass's all-offered keys; ordinary keys are byte-identical to before tool mode.,
+#   comment=The pure account identity: SHA-256 of compact UTF-8 JSON containing only the canonical program key and normalized question, with no model, size, mode or thread discriminator.,
 # ]
-def account_key(program_uuid, hint, thread=None, tools=False):
-    """One account per program x question: full SHA-256 of compact UTF-8 JSON, independent of the
-    writer and of how the account is built (direct or gathered). The empty question is the standing key.
-    A follow-up's key adds the keys of the earlier questions attached to it, in order, so the same words
-    in another thread never share an answer; with none attached it is the question's own key.
-
-    A tool-mode answer (`tools` truthy: True or the run's tool_numbers) ends with the "tools" marker:
-    [program, question, "tools"] (none attached, or the combiner failed), [program, question, keys, "tools"]
-    (selected), [program, question, {"all": keys}, "tools"] (the bypass: every candidate offered, so the key
-    never depends on what the gatherer later picks). Without it the ordinary answer to the same words would be
-    a hit for a tool question. The size is not part of any key; ordinary keys are unchanged."""
-    if isinstance(thread, dict):
-        if set(thread) != {"all"}:
-            raise ValueError("a bypass thread is {'all': [the offered keys]}")
-        keys = list(thread["all"] or [])
-        attached = [{"all": keys}] if keys else []
-    else:
-        attached = [list(thread)] if thread else []
-    value = [program_uuid, effective_hint(hint)] + attached + (["tools"] if tools else [])
+def account_key(program_uuid, hint):
+    """One account per canonical program and exact normalized question."""
+    value = [program_uuid, effective_hint(hint)]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -648,29 +632,18 @@ def find_question(record, *, root=None, program=None):
 #   id=oc-view-cache@choose_action,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt cooldown first (an explicit nextAutomaticAt is the sole authority when the attempt carries the key — None means an immediate retry, a number waits until it; only a keyless attempt falls back to failed_at + one hour), then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) asked again is decided by question_action instead (its hour, then a delta when its records changed); request consults this for a question only when it has no earlier answer to build on, or on --refresh. Age or messages alone never spend a call.,
+#   comment=Pure full-build cadence over actual account facts: explicit refresh bypasses, failed attempts retain their recorded cooldown, and compatible published accounts retain their successful-generation hour; every due request is full-only.,
 # ]
-def choose_action(entry, configuration, probe=None, refresh=False, now=None):
-    """Choose work without mutating account, cut, attempt, or successful counters.
-
-    `probe.changed` means changed program records only. Native messages and
-    outside dependencies are current context/provenance, not change triggers.
-    A `probe` action asks the background owner to establish cheap freshness; it
-    is not permission to invent a changed result or start a model full build.
-    A `delta` here means "an update is due"; the owner measures the packet and
-    plan_build decides whether it really runs as a delta or as a full rebuild.
-    A question is always a tool question: one asked again, or a near-repeat, is
-    decided by question_action; request asks this only about a question with no
-    earlier answer to build on (its first build, a failed key's hour) and --refresh.
-    """
+def choose_action(entry, configuration, refresh=False, now=None):
+    """Choose a full build or an existing hourly/cooldown hold without mutating state."""
     now = time.time() if now is None else now
-    entry, probe = entry or {}, probe or {}
+    entry = entry or {}
 
-    def action(kind, reason, regather=False, next_at=None):
-        return {"kind": kind, "reason": reason, "regather": regather, "nextAutomaticAt": next_at}
+    def action(kind, reason, next_at=None):
+        return {"kind": kind, "reason": reason, "nextAutomaticAt": next_at}
 
     if refresh:
-        return action("full", "Explicit refresh rebuilds from current sources.", True)
+        return action("full", "Explicit refresh rebuilds from current sources.")
 
     attempt = entry.get("attempt") or {}
     failed_at = _number(attempt.get("at"))
@@ -685,36 +658,19 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
             return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
                           next_at=failed_at + HOUR)
 
-    previous = entry.get("configuration") or {}
-    policy_changed = (probe.get("policyChanged") is True
-                      or (_usable(entry) and previous.get("policy") != configuration.get("policy")))
-    if probe.get("purposeChanged") is True:
-        return action("full", "The purpose, Brief, or assignment changed; rebuild the source gathering.", True)
-    if policy_changed:
-        return action("full", "The collection policy changed; rebuild the source gathering.", True)
     if not _usable(entry):
-        return action("focus", "The requested account is missing; reuse or supplement the program gathering.")
+        return action("full", "The requested account is missing; build it from current sources.")
+    previous = entry.get("configuration") or {}
     if any(previous.get(key) != configuration.get(key) for key in ("model", "effort", "policy")):
-        return action("focus", "The requested writer configuration needs its own compatible account.")
+        return action("full", "The requested writer configuration needs a compatible full account.")
 
     generated_at = _number(entry["account"].get("at"))
     if generated_at is None:
-        return action("focus", "The requested account has no usable generation clock; build a compatible account.")
+        return action("full", "The requested account has no recorded generation clock; build a full account.")
     if now < generated_at + HOUR:
         return action(None, "The account is inside its successful-generation hour; program changes wait.",
                       next_at=generated_at + HOUR)
-    if probe.get("changed") is False:
-        return action(None, "No new program-record material is eligible; account age alone needs no call.")
-    if probe.get("changed") is not True:
-        return action("probe", "Program freshness is unknown; establish changes in the background without a speculative model call.")
-
-    # Drift recovery: the next due update after three deltas or a day is a full rebuild.
-    if (_number(entry.get("deltaCount")) or 0) >= MAX_DELTAS:
-        return action("full", "Three successful deltas have accumulated; the next due update is a full rebuild.", True)
-    last_full_at = _number(entry.get("lastFullAt"))
-    if last_full_at is not None and now >= last_full_at + DAY:
-        return action("full", "The last full account is at least 24 hours old and program records changed.", True)
-    return action("delta", "At least one hour has passed and program records changed; an update is due.")
+    return action("full", "The successful-generation hour has elapsed; build from current sources.")
 
 
 def full_owed(base, configuration, now=None):

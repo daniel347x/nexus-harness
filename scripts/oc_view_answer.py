@@ -823,25 +823,39 @@ def seat_provenance(sid: str, model: str | None = None, *, room: Any = None) -> 
 
 def _minutes(seconds) -> str:
     if not isinstance(seconds, (int, float)):
-        return "? min"
+        return "not known"
     return f"{round(seconds)} s" if seconds < 60 else f"{round(seconds / 60)} min"
 
 
 def _count(value: int) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "not known"
     return f"{value / 1e6:.1f}M" if value >= 1_000_000 else f"{round(value / 1000)}K" if value >= 1000 else str(value)
 
 
+# @beacon[
+#   id=oc-view-answer@answerer_line,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Display actual answerer backend/model/effort and usage without requested-as-actual substitution; an agent-only backend lookup is explicitly declared, unknown values stay not known and no nudge/retry story remains.,
+# ]
 def answerer_line(answerer) -> str:
     """The tool answer's provenance header: `🧰 Answer · … · context in use: 155K input tokens (largest single call;
     15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`."""
     info = answerer if isinstance(answerer, dict) else {}
     model, effort, agent = info.get("model"), info.get("effort"), info.get("agent")
-    pinned = f"{model}:{effort}" if model and effort else str(model or agent or "?")
-    backend = info.get("backend") or (seat.seat_backend(agent, None) if agent else None)
-    where = {"claude": "on Max", "antigravity": "on Antigravity"}.get(backend, "on OpenCode")
+    pinned = f"{model}:{effort}" if model and effort else str(model or "model not known")
+    backend = info.get("backend")
+    where = {"claude": "on Max", "antigravity": "on Antigravity", "opencode": "on OpenCode"}.get(
+        backend, "backend not known",
+    )
+    if backend is None and agent:
+        from oc_backend import backend_for
+        where += f" (declared backend: {backend_for(agent)})"
     usage = info.get("usage") or {}
-    read = sum(usage.get(key) or 0 for key in ("input", "cacheRead", "cacheWrite"))
-    calls, asks = info.get("toolCalls") or 0, info.get("asks") or 0
+    inputs = [usage.get(key) for key in ("input", "cacheRead", "cacheWrite")]
+    read = sum(inputs) if all(isinstance(value, (int, float)) for value in inputs) else None
+    calls, asks = info.get("toolCalls"), info.get("asks")
     model_calls = info.get("modelCalls")
     span = ("1 model call" if model_calls == 1 else
             f"all {model_calls} model calls" if model_calls is not None else "all model calls")
@@ -851,9 +865,9 @@ def answerer_line(answerer) -> str:
         share = f"; {peak / window:.1%} of a {_count(window)} window" if window else ""
         context = f"{_count(peak)} input tokens (largest single call{share})"
     line = (f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
-            f"{calls} tool call{'' if calls == 1 else 's'} · {asks} ask{'' if asks == 1 else 's'} · "
+             f"{_count(calls)} tool call{'' if calls == 1 else 's'} · {_count(asks)} ask{'' if asks == 1 else 's'} · "
             f"{_minutes(info.get('seconds'))} · context in use: {context} · "
-             f"total input: {_count(read)} tokens summed over {span} · {_count(usage.get('output') or 0)} out")
+              f"total input: {_count(read)} tokens summed over {span} · {_count(usage.get('output'))} out")
     if info.get("usageUnavailable"):
         reason = info["usageUnavailable"]
         detail = "native usage unavailable" if reason == "unavailable" else f"native usage unavailable: {reason}"
@@ -863,16 +877,6 @@ def answerer_line(answerer) -> str:
             f"🧰 Answer · {pinned}{f' ({agent})' if agent and agent != pinned else ''} {where} · "
             f"{when} · {detail}"
         )
-    if info.get("completionTurn"):
-        line += " · written after one nudge for a missing or unusable answer file"
-    if info.get("fallback"):
-        previous = info["seats"][0]
-        end = previous.get("end") or {}
-        line += f" · after {previous['agent']} ended {end.get('phase') or 'unknown'}"
-        if end.get("category"):
-            line += f" ({end['category']})"
-        if previous.get("reasons"):
-            line += ": " + "; ".join(previous["reasons"])
     if (info.get("end") or {}).get("phase") in ("attention", "gone"):
         line += f" · incomplete ({info['end'].get('category') or info['end']['phase']})"
         if info.get("reasons"):
@@ -906,13 +910,11 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
                 answerSocket=row["socket"],
                 answerPath=row["deliverable"],
                 uncheckedPath=row.get("unchecked"),
-                answerCompletionSocket=row.get("nudgeSocket"),
             )
             facts.update(
                 agent=row["agent"],
                 sessionId=row["session"],
                 socket=row["socket"],
-                completionTurn=row["nudged"],
                 end=row["end"],
                 reasons=row["reasons"],
                 seats=rows,
@@ -944,8 +946,8 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
                 prepared["brief"],
             )
 
-        def start(row, allocated):
-            model_id = str(row["model"]).partition("#")[0]
+        def start(row):
+            model_id = row["model"]
             window = model_window(model_id, catalog_path=catalog_path)
             ceiling = (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"]
             target = seat_target(window, ceiling)
@@ -954,15 +956,12 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
                 socket=row["socket"],
                 title="Boom answer · " + title,
                 log_path=log,
-                allocated=allocated,
                 launcher=LAUNCHER,
                 default_row=DEFAULT_ROW,
                 target=target,
-                socket_result=False,
-                kind="boom",
-                program=(None if run.get("programless") else run.get("program")),
                 exclusions=run.get("exclusions") or (),
                 producer_key=row["attemptKey"],
+                attested_job_start=True,
                 attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"),
             )
 
@@ -988,16 +987,16 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
         sid, socket = row["session"], row["socket"]
         session_row = await asyncio.to_thread(_read_session_row, sid, room=room)
         engine = str(session_row.get("engine") or "not recorded").strip().lower()
-        model_raw = str(session_row.get("model") or row["model"]).partition("#")[0]
+        model_raw = session_row.get("model")
         launch = {
             "agent": row["agent"],
-            "model": model_raw.split("/", 1)[-1] if engine == "claude" and "/" in model_raw else model_raw,
-            "effort": session_row.get("variant") or row["variant"],
+            "model": model_raw.split("/", 1)[-1] if model_raw and engine == "claude" and "/" in model_raw else model_raw,
+            "effort": session_row.get("effort"),
             "backend": engine,
         }
         account = session_row.get("login")
         native_window = session_row.get("context_window")
-        declared_window = model_window(model_raw, catalog_path=catalog_path)
+        declared_window = model_window(model_raw, catalog_path=catalog_path) if model_raw else None
 
         try:
             messages = await asyncio.to_thread(read_conversation, sid, room=room, session=session_row)
@@ -1034,8 +1033,9 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None, room: Any = 
             messages=message_count,
             seconds=seconds_val,
             seats=run["seats"]["answerer"],
-            fallback=row["rung"] > 0,
             requested=run["seats"]["answerer"][0]["agent"],
+            requestedModel=row["model"],
+            requestedEffort=row["variant"],
         )
         partial = (
             "unchecked"

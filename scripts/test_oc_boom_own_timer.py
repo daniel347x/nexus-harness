@@ -754,7 +754,8 @@ def test_publication_recorded_after_external_write_repeat_converges(tmp_path: Pa
         assert final_run["publication_state"] == "published"
         assert final_run["error_code"] is None
         assert final_run["owner_pid"] == W2["pid"]
-        assert Boom.account_published_run(store, PROG_UUID, "standing") == "r-conv"
+        from engine.room import Room
+        assert Room(store).boom(PROG_UUID, account_key="standing")["data"]["account"]["published_run_id"] == "r-conv"
 
         # Late Worker 1 attempt is refused already_terminal
         late = boom.publish_account(
@@ -1207,7 +1208,8 @@ def test_real_store_oc_view_run_integration(tmp_path: Path):
         assert final_row["owner_pid"] == my_witness["pid"]
         assert final_row["attempt_key"] == f"boom:{run_id}:write:1"
         assert (tmp_path / "boom.wake").exists()
-        assert Boom.account_published_run(store, PROG_UUID, "standing") == run_id
+        from engine.room import Room
+        assert Room(store).boom(PROG_UUID, account_key="standing")["data"]["account"]["published_run_id"] == run_id
     finally:
         store.close()
 

@@ -162,7 +162,7 @@ def read_program_exclusions(program: str, *, room: Any = None) -> tuple[str, ...
 #   id=oc-view-research@resolve_boom_scope,
 #   slice_labels=opc-boom,opc-program-core,
 #   kind=ast,
-#   comment=Enforce Boom's three-fact scope gate once at entry: Room.resolve_boom_program(target), recorded session socket/id relation in Room, or explicit --programless; anything else refuses unknown_target_program or exclusions_not_recorded.,
+#   comment=Resolve migrated or core-only programs through the shared read-only identity helper, then recorded session/socket relations or explicit programless scope; read real exclusions without registration.,
 # ]
 def resolve_boom_scope(
     target: str | None,
@@ -173,6 +173,7 @@ def resolve_boom_scope(
 ) -> BoomScope:
     """Resolve Boom scope strictly from three recorded facts; never treat an unknown handle as programless."""
     from engine.room import Room
+    from oc_view_run import _resolve_program
 
     owned = room is None
     active_room = Room.open() if owned else room
@@ -180,14 +181,9 @@ def resolve_boom_scope(
         clean_target = str(target or "").strip() or None
         if clean_target:
             # Fact 1: Room.resolve_boom_program(target) names a program P.
-            resolved = active_room.resolve_boom_program(clean_target)
-            r_code = _room_error_code(resolved)
-            if r_code is None and isinstance(resolved, dict) and isinstance(resolved.get("data"), dict):
-                prog = (
-                    resolved["data"].get("program")
-                    or resolved["data"].get("id")
-                    or resolved["data"].get("program_handle")
-                )
+            resolved = _resolve_program(clean_target, room=active_room)
+            if resolved is not None:
+                prog = resolved["program"]
                 if isinstance(prog, str) and prog.strip():
                     if programless:
                         raise ScopeError(
@@ -199,10 +195,8 @@ def resolve_boom_scope(
                         program=prog.strip(),
                         programless=False,
                         exclusions=prog_exclusions,
-                        source="program",
+                        source=resolved["source"],
                     )
-            elif r_code not in (None, "not_found", "unresolved", "invalid_argument"):
-                _require_room_ok(resolved, f"Room.resolve_boom_program({clean_target})")
 
             # Fact 2: target is the socket of a recorded session (or a recorded session id) whose program names P.
             found_program: str | None = None
@@ -1533,23 +1527,6 @@ def seat_process_state(session_row: dict[str, Any]) -> str:
     )
 
 
-def can_retry_seat(session_row: dict[str, Any] | None) -> tuple[bool, str]:
-    """Retry gate: Claude/Neon require I-9 process == 'gone'; OpenCode requires close_requested_at IS NOT NULL."""
-    if session_row is None:
-        return True, "no recorded session"
-    engine = str(session_row.get("engine") or "").strip().lower()
-    if engine in ("claude", "antigravity"):
-        proc = seat_process_state(session_row)
-        if proc == "gone":
-            return True, "process gone"
-        return False, f"seat_still_active_before_retry: {engine} process is {proc}"
-    if engine == "opencode":
-        if session_row.get("close_requested_at") is not None:
-            return True, "close requested"
-        return False, "seat_still_active_before_retry: opencode close_requested_at is null"
-    return False, f"seat_still_active_before_retry: unsupported engine {engine!r}"
-
-
 def _seat_terminal_end(session_row: dict[str, Any]) -> dict[str, Any] | None:
     """Derive a stage seat's completion strictly from Room.session(S) facts (stop_kind, close_requested_at, I-9)."""
     stop_kind = session_row.get("stop_kind")
@@ -1600,7 +1577,7 @@ def await_stage_seat(sid: str, *, room: Any = None) -> dict[str, Any]:
 #   id=oc-view-research@run_stage_seat,
 #   slice_labels=opc-boom,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Execute one Boom stage seat with live per-stage Room exclusions, attempt-scoped deliverable folder, producer key boom:<run_id>:<stage>:<attempt>, launcher_exited_before_writeback recovery, I-9/I-8 retry gating, and Room.session/open_state_watch completion observation.,
+#   comment=Record one selected Boom stage attempt with its unmodified model/pool/ladder/rung facts before start, persist the actual returned session and inspect only that attempt's deliverable after real Room completion; no second seat, nudge or native replay.,
 # ]
 async def run_stage_seat(
     run: dict[str, Any],
@@ -1613,196 +1590,119 @@ async def run_stage_seat(
     log: str,
     progress=None,
     room: Any = None,
-    start_only: bool = False,
 ):
-    """Run one Boom stage (gatherer, answerer, finder) under Destination 2's execution contract."""
-    from engine.room import Room
+    """Run one recorded selected attempt, preserving failures rather than selecting another seat."""
 
     run_id = str(run.get("runId") or "run")
-    program = None if run.get("programless") else run.get("program")
+    program = None if run.get("programless") else run.get("programHandle") or run.get("program")
     rows = run.setdefault("seats", {}).setdefault(role, [])
 
     async def save(**extra) -> None:
         await _notify(progress, seats=copy.deepcopy({**run["seats"], role: rows}), **extra)
 
-    def _read_session(sid: str) -> dict[str, Any] | None:
-        owned = room is None
-        active_room = Room.open() if owned else room
+    row = rows[-1] if rows else None
+    if row is None:
+        run["exclusions"] = list(read_stage_exclusions(run, room=room))
+        pick = await asyncio.to_thread(
+            choose_boom_seat, role, program=program, agent=run.get(STAGE_LADDERS[role][1]), room=room,
+        )
+        a_key = attempt_key(run_id, role, 1)
+        a_dir = attempt_folder(run["scratch"], role, 1)
+        row = {
+            **{name: getattr(pick, name, None) for name in (
+                "agent", "model", "variant", "pool", "pool_read", "ladder", "rung",
+            )},
+            "attempt": 1, "attemptKey": a_key, "attemptDir": str(a_dir),
+            "session": None, "socket": None, "startedAt": None, "end": None,
+            "deliverable": None, "reasons": [],
+        }
+        await prepare(row, None)
+        rows.append(row)
+        run["exclusions"] = list(read_stage_exclusions(run, room=room))
+        row["startedAt"] = time.time()
+        await save(attemptKey=a_key, attemptDir=str(a_dir))
         try:
-            ans = active_room.session(sid, live=False)
-            if _room_error_code(ans) == "not_found":
-                return None
-            _require_room_ok(ans, f"Room.session({sid})")
-            return ans.get("data") if isinstance(ans.get("data"), dict) else None
-        finally:
-            if owned:
-                active_room.store.close()
-
-    while True:
-        # Always re-read live exclusions before starting any new stage attempt.
-        live_exclusions = read_stage_exclusions(run, room=room)
-        run["exclusions"] = list(live_exclusions)
-
-        row = rows[-1] if rows else None
-
-        # Reclaiming owner observes an attempt whose launcher crashed before writing session_id back.
-        if row is not None and not row.get("failed") and row.get("startedAt") is not None and not row.get("session"):
+            row["session"] = await asyncio.to_thread(start, row)
+        except (SystemExit, Exception) as error:
             row.update(
-                failed=True,
-                end={"phase": "gone", "category": "launcher_exited_before_writeback"},
-                deliverableError="launcher_exited_before_writeback: owner exited before recording session_id",
+                failed=True, end={"phase": "attention", "category": getattr(error, "code", None) or "start_failed"},
+                deliverableError=f"{type(error).__name__}: {error}",
             )
-            row.setdefault("reasons", []).append("launcher_exited_before_writeback")
+            row["reasons"].append(row["deliverableError"])
             await save()
-
-        if row is None or row.get("failed"):
-            # Gate retry on prior recorded seat ending (Claude/Neon process=='gone'; OpenCode close_requested_at).
-            if row is not None and row.get("session"):
-                prev_sess = await asyncio.to_thread(_read_session, row["session"])
-                allowed, why = can_retry_seat(prev_sess)
-                if not allowed:
-                    raise ResearchError(why, code="seat_still_active_before_retry", seats=run["seats"])
-            if len(rows) >= 2:
-                detail = "; ".join(
-                    f"{r.get('agent')} ended {r.get('end')}: {r.get('deliverableError')}; "
-                    + "; ".join(r.get("reasons") or [])
-                    for r in rows
-                )
-                raise ResearchError(
-                    f"Boom {role} has no usable deliverable and no next open rung. {detail}",
-                    code="stage_exhausted",
-                    seats=run["seats"],
-                )
-            refused = [
-                {"agent": r.get("agent"), "model": _model_text(r.get("model")), "variant": r.get("variant")}
-                for r in rows
-            ]
-            requested = run.get(STAGE_LADDERS[role][1]) if not rows else None
-            pick = await asyncio.to_thread(
-                choose_boom_seat,
-                role,
-                program=program,
-                agent=requested,
-                refused=refused,
-                room=room,
-            )
-            attempt = len(rows) + 1
-            a_key = attempt_key(run_id, role, attempt)
-            a_dir = attempt_folder(run["scratch"], role, attempt)
-            agent_name = pick.agent or STAGE_LADDERS[role][2]
-            row = {
-                "rung": len(rows),
-                "attempt": attempt,
-                "attemptKey": a_key,
-                "attemptDir": str(a_dir),
-                "agent": agent_name,
-                "model": f"{pick.model}#{pick.variant}" if pick.variant else pick.model,
-                "variant": pick.variant,
-                "session": None,
-                "socket": None,
-                "startedAt": None,
-                "end": None,
-                "deliverable": None,
-                "nudged": False,
-                "reasons": [],
-            }
-            await prepare(row, rows[0]["socket"] if rows else None)
-            rows.append(row)
-            # Record attempt under the owner fence BEFORE dispatch.
-            row["startedAt"] = time.time()
-            await save(attemptKey=a_key, attemptDir=str(a_dir))
-
-            def allocated(**identity) -> None:
-                sid = identity.get("session")
-                if sid:
-                    row["session"] = sid
-
-            try:
-                row["session"] = await asyncio.to_thread(start, row, allocated)
-            except (SystemExit, Exception) as error:
-                row.setdefault("reasons", []).append(f"{type(error).__name__}: {error}")
-                if not row.get("session"):
-                    row.update(
-                        failed=True,
-                        end={"phase": "attention", "category": getattr(error, "code", "start_failed")},
-                        deliverableError=f"{type(error).__name__}: {error}",
-                    )
-                await save()
-                continue
-            await save()
-
-        if start_only:
-            return row, None
-
-        if not row.get("end"):
-            end = await asyncio.to_thread(await_stage_seat, row["session"], room=room)
-            row["end"] = end
-            await save()
-
-        # Read deliverable ONLY from this recorded attempt's folder.
-        try:
-            value = await check(row)
-            row.update(usable=True, deliverableError=None)
-        except (OSError, ValueError, ResearchError) as error:
-            value = None
-            row.update(usable=False, deliverableError=f"{type(error).__name__}: {error}")
+            raise ResearchError(
+                row["deliverableError"], code=getattr(error, "code", None) or "start_failed",
+                seats=run["seats"],
+            ) from error
         await save()
-        if row["usable"]:
-            return row, value
-        row["failed"] = True
+    elif row.get("failed") or not row.get("session"):
+        error = row.get("deliverableError") or "launcher_exited_before_writeback"
+        row.update(failed=True, deliverableError=error)
         await save()
+        raise ResearchError(error, code="stage_failed", seats=run["seats"])
+
+    if not row.get("end"):
+        row["end"] = await asyncio.to_thread(await_stage_seat, row["session"], room=room)
+        await save()
+    try:
+        value = await check(row)
+    except (OSError, ValueError, ResearchError) as error:
+        row.update(usable=False, failed=True, deliverableError=f"{type(error).__name__}: {error}")
+        await save()
+        raise ResearchError(row["deliverableError"], code="stage_unusable", seats=run["seats"]) from error
+    row.update(usable=True, deliverableError=None)
+    await save()
+    return row, value
 
 
+# @beacon[
+#   id=oc-view-research@start_one,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Dispatch one carried selected stage through actual prepared launch inputs and the existing native owner, with real provider catalog, explicit exclusions, point-of-use row/launcher and job intent; return the actual session without reselection or replay.,
+# ]
 def _start_one(
     launch,
     *,
     socket,
     title,
     log_path,
-    allocated,
-    launcher="oc_view.research",
-    default_row="MGR_TOOL.boom",
+    launcher,
+    default_row,
     attachment=None,
     target=None,
-    socket_result=True,
-    kind="boom",
-    program=None,
     exclusions=(),
-    producer_key=None,
+    producer_key,
+    attested_job_start=False,
+    catalog=None,
 ):
-    """Start one Boom stage seat via oc_seat.start_quick with producer key and scope facts."""
-    from engine.state.sessions import native_quick_worker
+    """Forward one selected choice, the real builder result and provider catalog unchanged."""
+    from background_seat_policy import Classification, check_launch
 
-    extra: dict[str, Any] = {
-        key: value
-        for key, value in (
-            ("attachment", attachment),
-            ("target", target),
-            ("producer_key", producer_key),
-            ("excluded_families", list(exclusions) if exclusions else None),
-        )
-        if value is not None
-    }
-    if not socket_result:
-        extra["socket_result"] = False
-    if not native_quick_worker(launch["agent"]):
-        extra.update(model=launch["model"], variant=launch["variant"])
-    return _quiet_call(
-        log_path,
-        seat.start_quick,
-        allocated=allocated,
-        agent=launch["agent"],
-        socket=socket,
-        program=program,
-        parent_seat=None,
-        lookup_conductor=False,
-        map_handles=[],
-        title=title,
-        launcher=launcher,
-        default_row=default_row,
-        kind=kind,
-        **extra,
+    eff_catalog = seat.load_provider_catalog() if catalog is None else catalog
+    engine = seat._route_once(launch["agent"], launch["model"])
+    prepared = seat.prepare_launch_inputs(
+        engine, mode="quick", agent=launch["agent"], model=launch["model"], variant=launch["variant"],
     )
+    check_launch(backend=engine, own=Classification(row=default_row, launcher=launcher))
+    body = f"Quick worker for socket {socket}"
+    if attachment is not None:
+        body += "\n" + attachment
+    store, room, owned = seat._open_store_and_room()
+    try:
+        result = _quiet_call(
+            log_path, seat.dispatch_two_tx, store=store, room=room, engine=engine, role="worker",
+            program=None, parent=None, socket=socket, title=title, row=default_row, target=target, body=body,
+            agent=prepared["agent"], model=prepared["model"], requested_model=prepared["requested_model"],
+            variant=prepared["variant"], cwd=prepared["cwd"], system_prompt=prepared["system_prompt"],
+            requested_ladder=launch["ladder"], requested_rung=launch["rung"],
+            pool=launch["pool"], pool_read=launch["pool_read"],
+            excluded_families=list(exclusions), catalog=eff_catalog, m1_key=producer_key,
+            close_on_done=1, no_wait=True, attested_job_start=attested_job_start,
+        )
+    finally:
+        seat._close_if_owned(store, owned)
+    return result["session"]
 
 
 def _existing_inputs(run: dict) -> dict:

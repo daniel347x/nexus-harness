@@ -444,47 +444,49 @@ def _run_get(cache, run_id: str, *, room: Any = None) -> dict[str, Any] | None:
 
 
 def _read_run_view(cache, run_id: str, *, room: Any = None, boom: Any = None) -> dict[str, Any] | None:
-    """Read one Boom run via Room (or an injected Boom double when room is omitted)."""
-    if room is not None or boom is None:
-        return _run_get(cache, run_id, room=room)
-    getter = getattr(boom, "get_run", None)
-    if callable(getter):
-        row = getter(run_id)
-        return _run_view(row) if isinstance(row, Mapping) else None
-    return _run_get(cache, run_id, room=None)
+    """Read one Boom run through the same Room authority in production and private tests."""
+    del boom
+    return _run_get(cache, run_id, room=room)
 
 
 def _latest_run(cache, key: str | None = None, *, room: Any = None, boom: Any = None) -> dict[str, Any] | None:
-    """The newest non-fixture run for the account via Room.boom_runs."""
-    if room is None and boom is not None and not hasattr(boom, "store"):
-        return None
+    """The actual newest account run from its keyed Room projection."""
+    del boom
+    data = _account_state(cache, key, room=room)
+    row = data.get("latest_run")
+    return _run_view(row) if row is not None else None
+
+
+def _account_state(cache, key: str | None = None, *, room: Any = None) -> dict[str, Any]:
+    """Read actual account metadata through Room, never infer it from historical runs."""
     with _room(room) as active_room:
-        answer = active_room.boom_runs(cache.program_uuid, limit=50)
-    code, msg = _room_error(answer)
+        answer = active_room.boom(cache.program_uuid, account_key=key, body=False)
+        code, msg = _room_error(answer)
+        if code == "unknown_coverage" and active_room.store.reader_stale_error is not None:
+            raise active_room.store.reader_stale_error
     if code == "not_found":
-        return None
+        return {}
     if code is not None:
-        raise RuntimeError(f"Room.boom_runs({cache.program_uuid}): {code}: {msg}")
-    for row in answer.get("items") or ():
-        if not isinstance(row, Mapping):
-            continue
-        if key is not None and row.get("account_key") != key:
-            continue
-        view = _run_view(row)
-        if not view.get("fixture"):
-            return view
-    return None
+        raise RuntimeError(f"Room.boom({cache.program_uuid}): {code}: {msg}")
+    return dict(answer["data"])
 
 
-def _account_entry(cache, key: str, *, store: Any = None) -> dict[str, Any] | None:
-    """One internal cadence entry from Boom's fail-closed, off-lock body/cut read."""
-    from engine.prog.boom import Boom
-    from engine.store import Store
-
-    with contextlib.nullcontext(store) if store is not None else Store.reader() as reader:
-        row = Boom.read_account_entry(reader, cache.program_uuid, key, verify_blobs=True, root=cache.root)
+def _account_entry(cache, key: str, *, room: Any = None, state=None) -> dict[str, Any] | None:
+    """Transform the detached Room account and its one verified content result for display."""
+    data = _account_state(cache, key, room=room) if state is None else state
+    row = data.get("account")
     if row is None:
         return None
+    verified = None
+    if row.get("published_run_id"):
+        with _room(room) as active_room:
+            answer = active_room.boom_answer(
+                cache.program_uuid, row["published_run_id"], root=cache.root,
+            )
+        code, msg = _room_error(answer)
+        if code is not None:
+            raise RuntimeError(f"Room.boom_answer({row['published_run_id']}): {code}: {msg}")
+        verified = answer["data"]
     raw_detail = row.get("detail_json")
     detail = json.loads(raw_detail) if raw_detail else {}
     if not isinstance(detail, dict):
@@ -498,13 +500,11 @@ def _account_entry(cache, key: str, *, store: Any = None) -> dict[str, Any] | No
             "effort": row.get("published_effort"),
             "policy": row.get("published_policy"),
         },
-        "deltaCount": int(row.get("delta_count") or 0),
-        "lastFullAt": row.get("last_full_at"),
-        "purposeFingerprint": row.get("purpose_fingerprint"),
         "record": row.get("record_id"),
         "recordId": row.get("record_id"),
         "is_standing": int(row.get("is_standing") or 0),
         "retry_eligible_at": row.get("retry_eligible_at"),
+        "published_run_id": row.get("published_run_id"),
         "lastUseAt": row.get("last_used_at"),
         "attempt": {
             "state": row.get("last_attempt_state"),
@@ -520,7 +520,6 @@ def _account_entry(cache, key: str, *, store: Any = None) -> dict[str, Any] | No
         entry["coverage"] = json.loads(row["coverage_detail_json"])
     for name in (
         "build",
-        "thread",
         "asker",
         "cardPurpose",
         "investigator",
@@ -528,25 +527,21 @@ def _account_entry(cache, key: str, *, store: Any = None) -> dict[str, Any] | No
         "purposeSources",
         "reportVersions",
         "watermark",
-        "manifest",
-        "dependencies",
         "estimatedTokens",
         "localPublished",
         "previousAt",
         "standalone",
         "promptAuthor",
-        "delta",
         "markers",
         "readRetries",
     ):
         if name in detail:
             entry[name] = detail[name]
-    if detail.get("checked_at") is not None:
-        entry["checked"] = {"at": detail.get("checked_at"), "runId": detail.get("checked_run_id")}
-    if "text" in row:
+    if verified is not None:
+        text = verified["body"] if row["is_standing"] else verified["record"]["answer"]
         meta = detail.get("account_meta") if isinstance(detail.get("account_meta"), dict) else {}
         account = {k: v for k, v in meta.items() if k not in ("text", "status")}
-        account.update({"status": "ready", "text": row["text"], "at": meta.get("at", row.get("published_at"))})
+        account.update({"status": "ready", "text": text, "at": meta.get("at", row.get("published_at"))})
         for field, value in (
             ("model", row.get("published_model")),
             ("effort", row.get("published_effort")),
@@ -555,82 +550,19 @@ def _account_entry(cache, key: str, *, store: Any = None) -> dict[str, Any] | No
             if value is not None:
                 account[field] = value
         entry["account"] = account
-        if "cut" in row:
-            entry["cut"] = row["cut"]
     return entry
 
 
-def _entries(cache, *, store: Any = None) -> dict[str, dict[str, Any]]:
-    """Every account of the program as internal entries, failing visibly on store errors."""
-    from engine.prog.boom import Boom
-    from engine.store import Store
-
-    with contextlib.nullcontext(store) if store is not None else Store.reader() as reader:
-        rows = Boom.read_program_accounts(reader, cache.program_uuid)
-        return {
-            row["account_key"]: entry
-            for row in rows
-            if (entry := _account_entry(cache, row["account_key"], store=reader)) is not None
-        }
-
-
-def _entry(cache, key: str, *, store: Any = None) -> dict[str, Any] | None:
-    return _account_entry(cache, key, store=store)
-
-
-def _display(cache, key: str, entries: dict[str, dict[str, Any]] | None = None):
-    """The requested usable account, else the newest standing/usable fallback."""
-    from oc_view_cache import _fallback, _usable
-
-    entries = _entries(cache) if entries is None else entries
-    requested = entries.get(key)
-    if _usable(requested):
-        return key, requested
-    fallback = _fallback(entries)
-    return (fallback, entries[fallback]) if fallback is not None else (None, None)
+def _entry(cache, key: str, *, room: Any = None) -> dict[str, Any] | None:
+    return _account_entry(cache, key, room=room)
 
 
 def _program_meta(cache, handle: str | None = None, *, room: Any = None) -> dict[str, Any]:
-    """Read canonical program identity strictly from Room.resolve_boom_program (zero swallows)."""
+    """Read the shared recorded program identity, without registration or fallback writes."""
     target = handle or getattr(cache, "program_uuid", None)
     if not target:
         return {}
-    with _room(room) as active_room:
-        answer = active_room.resolve_boom_program(str(target))
-    code, msg = _room_error(answer)
-    if code in ("not_found", "unresolved"):
-        return {}
-    if code is not None:
-        raise RuntimeError(f"Room.resolve_boom_program({target}): {code}: {msg}")
-    data = answer.get("data")
-    return dict(data) if isinstance(data, Mapping) else {}
-
-
-_BOOM_REGISTERED_SOURCES = frozenset({"aliases", "programs"})
-
-
-def _ensure_program(cache, program: str, *, room: Any = None, boom: Any = None) -> str:
-    """Resolve the program through Room or register its Boom identity once (zero swallows)."""
-    from engine.prog.boom import AliasConflictError
-
-    meta = _program_meta(cache, room=room)
-    if meta.get("program") and meta.get("source") in _BOOM_REGISTERED_SOURCES:
-        return str(meta["program"])
-    prog_str = str(meta.get("program") or program)
-    aliases = [
-        str(cache.program_uuid),
-        str(program),
-        prog_str,
-        *[str(a) for a in (meta.get("aliases") or []) if a],
-    ]
-    try:
-        with _boom(existing=boom) as authority:
-            authority.register_program(cache.program_uuid, prog_str, aliases=aliases)
-    except AliasConflictError:
-        with _boom(existing=boom) as authority:
-            authority.register_program(cache.program_uuid, str(cache.program_uuid), aliases=[str(cache.program_uuid)])
-        return str(cache.program_uuid)
-    return prog_str
+    return _resolve_program(str(target), room=room) or {}
 
 
 def _tenures(cache, handle: str, *, room: Any = None) -> list[dict[str, Any]]:
@@ -697,29 +629,42 @@ def _normal(handle: Any) -> str:
     return value.upper() if re.fullmatch(r"\[ap:[a-z0-9]+\]", value, re.I) else value.lower()
 
 
+def _resolve_program(handle: str, *, room: Any = None) -> dict[str, Any] | None:
+    """Resolve migrated Boom aliases first, then an actual core-only program on a clean miss."""
+    with _room(room) as active_room:
+        answer = active_room.resolve_boom_program(handle)
+        code, msg = _room_error(answer)
+        if code == "not_found":
+            answer = active_room.program(handle, live=False)
+            code, msg = _room_error(answer)
+            if code in ("not_found", "invalid_argument"):
+                return None
+            if code is None:
+                program = answer["data"]["id"]
+                return {"program": program, "id": program, "source": "core"}
+    if code is not None:
+        raise RuntimeError(f"Room program resolution ({handle}): {code}: {msg}")
+    return dict(answer["data"])
+
+
+# @beacon[
+#   id=oc-view-run@canonical_program,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Resolve existing Boom aliases before core-only Room.program identity; return the recorded lowercase key without writes or invented UUIDs.,
+# ]
 def canonical_program(handle: str, *, root: Path | str | None = None, room: Any = None) -> str:
-    """Resolve canonical program_uuid strictly through Room.resolve_boom_program (zero Workflowy fallback)."""
+    """Return the recorded canonical Boom key; a read never registers a program."""
     del root
     from oc_view_research import ScopeError
 
-    with _room(room) as active_room:
-        answer = active_room.resolve_boom_program(handle)
-    code, msg = _room_error(answer)
-    if code in ("not_found", "unresolved", "invalid_argument"):
+    data = _resolve_program(handle, room=room)
+    if data is None:
         raise ScopeError(
-            f"unknown_target_program: {handle!r} is not a recorded Boom program in Room",
+            f"unknown_target_program: {handle!r} is not a recorded program in Room",
             code="unknown_target_program",
         )
-    if code is not None:
-        raise RuntimeError(f"Room.resolve_boom_program({handle}): {code}: {msg}")
-    data = answer.get("data") if isinstance(answer.get("data"), Mapping) else {}
-    puuid = data.get("program_uuid") or data.get("id") or data.get("program")
-    if not isinstance(puuid, str) or not puuid.strip():
-        raise ScopeError(
-            f"unknown_target_program: Room.resolve_boom_program({handle!r}) returned no canonical identifier",
-            code="unknown_target_program",
-        )
-    return puuid.strip().lower()
+    return str(data.get("program_uuid") or data["id"]).strip().lower()
 
 
 def _purpose(card: Any) -> str:
@@ -861,44 +806,24 @@ def _record_cached_operation(
     cache,
     *,
     operation_id: str | None,
-    latest: dict[str, Any] | None,
-    base: dict[str, Any] | None,
+    run_id: str,
     key: str,
     program: str,
     mode: str,
     configuration: Mapping[str, Any],
     hint: str | None,
     answer_agent: str | None,
-    research_agent: str | None,
     now: float,
     boom: Any = None,
     room: Any = None,
-) -> None:
-    """Durably bind operation_id to an existing cached run in prog_boom_operations."""
+) -> dict[str, Any] | None:
+    """Bind the exact Room publication or retained-run identity using the existing operation owner."""
     if not operation_id:
-        return
-    from engine.prog.boom import Boom
-    from engine.store import Store
-
-    candidates: list[str] = []
-    if latest and latest.get("runId") and latest.get("state") == "ready":
-        candidates.append(str(latest["runId"]))
-    for k in dict.fromkeys(x for x in (key, (base or {}).get("key") if isinstance(base, dict) else None) if x):
-        with Store.reader() as store:
-            published = Boom.account_published_run(store, cache.program_uuid, k)
-        if published:
-            candidates.append(str(published))
-    if isinstance(base, dict) and base.get("recordId"):
-        candidates.append(str(base["recordId"]))
-    if latest and latest.get("runId"):
-        candidates.append(str(latest["runId"]))
-    target_run_id = next((rid for rid in dict.fromkeys(candidates) if _run_row(rid, room=room) is not None), None)
-    if not target_run_id:
-        return
+        return None
     with _boom(clock=lambda: now, existing=boom) as authority:
-        authority.record_operation(
+        mapping = authority.record_operation(
             operation_id,
-            target_run_id,
+            run_id,
             program_uuid=cache.program_uuid,
             program=program,
             account_key=key,
@@ -908,39 +833,53 @@ def _record_cached_operation(
             config_policy=configuration["policy"],
             hint=hint,
             answer_agent=answer_agent,
-            research_agent=research_agent,
             now=now,
         )
+    return _run_get(cache, mapping["run_id"], room=room)
 
 
-def _has_recoverable_publish(
+def _eligible_run(
     cache,
     key: str,
     configuration: Mapping[str, Any],
     *,
     refresh: bool = False,
-) -> str | None:
-    """Return the kind of an unpublished completed generation eligible for recover_publish, or None."""
-    from engine.prog.boom import Boom
-    from engine.store import Store
-
-    with Store.reader() as store:
-        return Boom.has_recoverable_publish(
-            store,
-            cache.program_uuid,
-            key,
-            config_model=configuration["model"],
-            config_effort=configuration["effort"],
-            config_policy=configuration["policy"],
-            refresh=refresh,
-        )
+    room: Any = None,
+) -> dict[str, Any] | None:
+    """Page actual run facts to find active work or retained publication recovery, never account facts."""
+    cursor = None
+    recoverable = None
+    with _room(room) as active_room:
+        while True:
+            answer = active_room.boom_runs(cache.program_uuid, limit=50, cursor=cursor)
+            code, msg = _room_error(answer)
+            if code == "not_found":
+                return None
+            if code is not None:
+                raise RuntimeError(f"Room.boom_runs({cache.program_uuid}): {code}: {msg}")
+            for row in answer["items"]:
+                if row["account_key"] != key or any(
+                    row["config_" + field] != configuration[field] for field in ("model", "effort", "policy")
+                ):
+                    continue
+                if row["state"] not in TERMINAL:
+                    return _run_view(row)
+                if (
+                    not refresh and recoverable is None and row["state"] == "failed"
+                    and row["writer_state"] == "completed" and row["publication_state"] == "pending"
+                    and row["generation_sha256"]
+                ):
+                    recoverable = _run_view(row)
+            if not answer["has_more"]:
+                return recoverable
+            cursor = answer["next_cursor"]
 
 
 # @beacon[
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Enforces Boom's three-fact scope gate once at entry and queues one run through Boom.enqueue_run (state='queued', null owner, zero detached spawn); when synchronous=True, claims and executes inside the same process via claim_and_run under capture_witness(os.getpid()). Keeps operation_id deduplication and drops active-run join, detached spawn, and no-Chinese env/column logic.,
+#   comment=Request one own-key full build from Room account facts, preserving hourly reuse/cooldown and exact cached-operation mappings; report actual active/recovery runs and enqueue immediately without selector or native work.,
 # ]
 def request(
     cache,
@@ -951,43 +890,29 @@ def request(
     hint: str | None = None,
     mode: str = "summary",
     refresh: bool = False,
-    probe: Mapping[str, Any] | None = None,
     json_mode: bool = False,
     now: float | None = None,
-    check_unknown: bool = False,
-    research_agent: str | None = None,
-    thread: dict[str, Any] | None = None,
-    standalone: bool = False,
     tools: dict[str, Any] | None = None,
     answer_agent: str | None = None,
-    helper_agent: str | None = None,
-    combiner_model: str | None = None,
     prompt_author: bool = False,
     keep_under: Sequence[str] | None = None,
-    base: dict[str, Any] | None = None,
     operation_id: str | None = None,
     programless: bool = False,
     exclusions: Sequence[str] | str | None = None,
-    synchronous: bool = False,
     boom: Any = None,
     room: Any = None,
-    wf: Any = None,
-    gather=None,
-    researcher=None,
-    writer=None,
-    quota=None,
-    answerer=None,
-    sources=None,
 ):
-    """Resolve immutable Boom scope once at entry and enqueue via Boom.enqueue_run (zero detached spawn).
-
-    When ``synchronous=True``, claims the queued run in this exact process via ``Boom.claim_run`` under
-    ``capture_witness(os.getpid())`` and executes it in-process.
-    """
-    from oc_view_cache import POLICY, SCRATCH, choose_action, effective_hint, question_action, tool_numbers
+    """Read one account, then return its real run or atomically enqueue one full build."""
+    from engine.identity import IdentityRefused
+    from engine.prog.boom import BoomConflictError
+    from oc_view_cache import POLICY, SCRATCH, choose_action, effective_hint, tool_numbers
     from oc_view_research import resolve_boom_scope
 
     now = time.time() if now is None else now
+    hint = effective_hint(hint)
+    caller_runtime, caller_session = _caller_now(room=room)
+    if hint is not None and caller_session is None:
+        raise IdentityRefused("no_identity", "A Boom question requires an actual managed caller.")
     target_handle = str(row.get("handle") or "").strip() or None
     scope = resolve_boom_scope(
         target_handle,
@@ -996,7 +921,7 @@ def request(
         room=room,
     )
     configuration = dict(configuration or {})
-    if effective_hint(hint) is not None and not (tools or mode == "tools"):
+    if hint is not None and not (tools or mode == "tools"):
         raise ValueError("a question is answered in tool mode: request it with tools (observe does)")
     tool = bool(tools) or mode == "tools"
     if tool:
@@ -1007,70 +932,36 @@ def request(
             "effort": str(configuration.get("effort") or "tools"),
             "policy": str(configuration.get("policy") or POLICY),
         }
-    program_label = scope.program if scope.program else (target_handle or "programless")
-    program = _ensure_program(cache, program_label, room=room, boom=boom) if not scope.programless else program_label
-    entry = _entry(cache, key) or {} if boom is None else {}
-    latest = _latest_run(cache, key, room=room, boom=boom)
-    decided = question_action(base, refresh=refresh, now=now) if tool and hint is not None else None
-    attempt = entry.get("attempt") or {}
-    waiting = attempt.get("state") in ("failed", "quota_refused") and (attempt.get("nextAutomaticAt") or 0) > now
-    if decided and decided["kind"] is None:
-        _record_cached_operation(
-            cache,
-            operation_id=operation_id,
-            latest=latest,
-            base=base,
-            key=key,
-            program=program,
-            mode=mode,
-            configuration=configuration,
-            hint=hint,
-            answer_agent=answer_agent,
-            research_agent=research_agent,
-            now=now,
-            boom=boom,
-            room=room,
-        )
-        return latest
-    if decided and decided["kind"] == "delta" and not waiting:
-        action = {"kind": "delta", "regather": False, "reason": decided["reason"]}
-    else:
-        action = choose_action(entry, configuration, probe=probe, refresh=refresh, now=now)
-        if decided and action.get("kind") and not refresh:
-            action["reason"] = decided["reason"]
-    retrying = bool(attempt.get("nextAutomaticAt", 0) and attempt["nextAutomaticAt"] > now)
-    if not action.get("kind") and check_unknown and not retrying and (probe or {}).get("changed") is None:
-        action = {
-            "kind": "probe",
-            "regather": False,
-            "reason": "Known account shown immediately; checking program metadata in the background.",
-        }
-    if not action.get("kind") and boom is None:
-        recover_kind = _has_recoverable_publish(cache, key, configuration, refresh=bool(refresh))
-        if recover_kind:
-            action = {
-                "kind": recover_kind,
-                "regather": False,
-                "reason": "Recovering retained unpublished generation.",
-            }
+    program = scope.program or "programless"
+    operation_args = dict(
+        operation_id=operation_id, key=key, program=program, mode=mode,
+        configuration=configuration, hint=hint, answer_agent=answer_agent,
+        now=now, boom=boom, room=room,
+    )
+    if operation_id:
+        existing = _run_row(operation_id, room=room)
+        if existing is not None:
+            return _record_cached_operation(cache, run_id=existing["run_id"], **operation_args)
+    state = _account_state(cache, key, room=room)
+    entry = _account_entry(cache, key, room=room, state=state)
+    latest = state.get("latest_run")
+    active = _eligible_run(cache, key, configuration, refresh=refresh, room=room)
+    if active is not None:
+        if active["state"] in TERMINAL and operation_id:
+            return _record_cached_operation(cache, run_id=active["runId"], **operation_args)
+        return active
+    action = choose_action(entry, configuration, refresh=refresh, now=now)
     if not action.get("kind"):
-        _record_cached_operation(
-            cache,
-            operation_id=operation_id,
-            latest=latest,
-            base=base,
-            key=key,
-            program=program,
-            mode=mode,
-            configuration=configuration,
-            hint=hint,
-            answer_agent=answer_agent,
-            research_agent=research_agent,
-            now=now,
-            boom=boom,
-            room=room,
-        )
-        return latest
+        published = (state.get("account") or {}).get("published_run_id")
+        if published:
+            mapped = _record_cached_operation(cache, run_id=published, **operation_args)
+            if mapped is not None:
+                return mapped
+            retry_at = state["account"]["retry_eligible_at"]
+            if retry_at is not None and now < retry_at and state["account"]["last_attempt_run_id"]:
+                return _run_get(cache, state["account"]["last_attempt_run_id"], room=room)
+            return _run_get(cache, published, room=room)
+        return _run_view(latest) if latest else None
     identifier = uuid.uuid4().hex
     scratch = Path(getattr(cache, "scratch", SCRATCH)) / identifier
     detail: dict[str, Any] = {
@@ -1078,25 +969,19 @@ def request(
         "title": row.get("title"),
         "row": dict(row),
         "json": json_mode,
-        "researchAgent": research_agent,
         "hint": hint,
         "mode": mode,
-        "kind": action["kind"],
-        "regather": action.get("regather", False),
+        "kind": "full",
         "reason": action.get("reason"),
         "refresh": bool(refresh),
         "scratch": str(scratch),
         "scratch_dir": str(scratch),
-        "previousAt": (entry.get("account") or {}).get("at"),
+        "previousAt": ((entry or {}).get("account") or {}).get("at"),
         "programHandle": scope.program,
         "programless": scope.programless,
         "exclusions": list(scope.exclusions),
         "scopeSource": scope.source,
     }
-    if thread:
-        detail["thread"] = thread
-    if standalone:
-        detail["standalone"] = True
     if prompt_author and hint is not None:
         detail["promptAuthor"] = True
     if tool:
@@ -1104,61 +989,42 @@ def request(
             {
                 "tools": tools,
                 "answerAgent": answer_agent,
-                "helperAgent": helper_agent,
-                "combinerModel": combiner_model,
             }
         )
-    if tool and isinstance(base, dict) and (base.get("usable") or base.get("recordId")):
-        detail["base"] = dict(base)
     if hint is not None:
         _keep_under(detail, keep_under)
-    caller_runtime, caller_session = _caller_now(room=room)
-    with _boom(clock=lambda: now, existing=boom) as authority:
-        enqueued = authority.enqueue_run(
-            program_uuid=cache.program_uuid,
-            program=program,
-            account_key=key,
-            is_standing=not tool,
-            mode=mode,
-            kind=action["kind"],
-            config_model=configuration["model"],
-            config_effort=configuration["effort"],
-            config_policy=configuration["policy"],
-            refresh=bool(refresh),
-            hint=hint,
-            answer_agent=answer_agent,
-            research_agent=research_agent,
-            operation_id=operation_id,
-            caller_session=caller_session,
-            caller_runtime=caller_runtime,
-            detail=detail,
-            run_id=identifier,
-            now=now,
-        )
+    try:
+        with _boom(clock=lambda: now, existing=boom) as authority:
+            enqueued = authority.enqueue_run(
+                program_uuid=cache.program_uuid,
+                program=program,
+                account_key=key,
+                is_standing=not tool,
+                mode=mode,
+                kind="full",
+                config_model=configuration["model"],
+                config_effort=configuration["effort"],
+                config_policy=configuration["policy"],
+                refresh=bool(refresh),
+                hint=hint,
+                answer_agent=answer_agent,
+                operation_id=operation_id,
+                caller_session=caller_session,
+                caller_runtime=caller_runtime,
+                detail=detail,
+                run_id=identifier,
+                now=now,
+            )
+    except BoomConflictError as error:
+        if error.code != "active_run_exists":
+            raise
+        active = _eligible_run(cache, key, configuration, refresh=True, room=room)
+        if active is None or active["state"] in TERMINAL:
+            raise
+        return active
     if isinstance(enqueued, Mapping) and enqueued.get("action") == "cooldown":
         return None
-    raw_run = enqueued.get("run") if isinstance(enqueued, Mapping) and isinstance(enqueued.get("run"), Mapping) else enqueued
-    run = _run_view(raw_run) if isinstance(raw_run, Mapping) else {"runId": identifier, "state": "queued"}
-    run_id = str(run.get("runId") or identifier)
-    if synchronous:
-        outcome = claim_and_run(
-            run_id,
-            cache=cache,
-            root=getattr(cache, "root", None),
-            scratch=getattr(cache, "scratch", SCRATCH),
-            boom=boom,
-            room=room,
-            wf=wf,
-            gather=gather,
-            researcher=researcher,
-            writer=writer,
-            quota=quota,
-            answerer=answerer,
-            sources=sources,
-            clock=(lambda: now),
-        )
-        return outcome.get("run") or run
-    return _read_run_view(cache, run_id, room=room, boom=boom) or run
+    return _read_run_view(cache, enqueued["run"]["run_id"], room=room)
 
 
 def update_wire(run: Mapping[str, Any] | None, *, json_mode: bool = False) -> dict[str, Any] | None:
@@ -1556,7 +1422,7 @@ def _same_words(entries: Mapping[str, dict] | None, hint: str | None):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serve the requested Boom account or stand-in and live Room messages, enforcing the three-fact scope gate and queueing new builds strictly through Boom.enqueue_run (zero detached spawn, zero no-Chinese heuristics, zero Room swallows).,
+#   comment=Observe the own-key Room account and verified content, with an explicitly labelled standing display during question work; enqueue due full builds without selector, delta or direct Store reads.,
 # ]
 def observe(
     row,
@@ -1570,16 +1436,11 @@ def observe(
     json_mode: bool = False,
     cache=None,
     now: float | None = None,
-    probe: Mapping[str, Any] | None = None,
     live_reader=None,
     marker=None,
-    research_agent: str | None = None,
-    combiner=None,
     standalone: bool = False,
     tools: dict[str, Any] | None = None,
     answer_agent: str | None = None,
-    helper_agent: str | None = None,
-    combiner_model: str | None = None,
     collected: Mapping[str, str] | None = None,
     prompt_author: bool = False,
     keep_under: Sequence[str] | None = None,
@@ -1591,14 +1452,14 @@ def observe(
     room: Any = None,
 ):
     """Foreground Boom account observation strictly on Room + Boom.enqueue_run (zero detached spawn)."""
-    from oc_view_cache import Cache, POLICY, account_key, effective_hint, newest_standing, tool_numbers
+    from oc_view_cache import Cache, POLICY, account_key, effective_hint, tool_numbers
     from oc_view_research import resolve_boom_scope
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
 
     now = time.time() if now is None else now
     hint = effective_hint(hint)
-    standalone = bool(standalone) and hint is not None
+    del standalone
     prompt_author = bool(prompt_author) and hint is not None
     authored = {"prompt_author": True} if prompt_author else {}
     scope = resolve_boom_scope(
@@ -1614,59 +1475,25 @@ def observe(
     mode = "tools" if tool else "summary"
     if tool:
         tools = tools if isinstance(tools, dict) else tool_numbers(None)
-        thread = (
-            follow_up(
-                cache,
-                hint,
-                title=getattr(row, "title", None),
-                now=now,
-                combiner=combiner,
-                combiner_model=combiner_model,
-                room=room,
-                **authored,
-            )
-            if hint is not None and not standalone
-            else None
-        )
-        related = list((thread or {}).get("related") or [])
-        key = follow_up_key(cache.directory.name, hint, thread, tools=True)
         configuration: dict[str, Any] = {"mode": "tools", "policy": POLICY}
-        carried = thread if thread and not thread.get("error") and (related or thread.get("tools")) else None
-        base = question_base(cache, key, hint, thread) if hint is not None and not standalone else None
     else:
-        thread, related, carried, base = None, [], None, None
-        key = account_key(cache.directory.name, None)
         configuration = {"model": model, "effort": effort, "policy": POLICY}
-    stored = base if base and base["sameWords"] and base["usable"] else None
-    entries = _entries(cache) if boom is None else {}
-    requested = entries.get(key)
-    displayed_key, displayed = _display(cache, key, entries)
-    if stored and stored["key"] != key:
-        displayed_key, displayed = stored["key"], entries.get(stored["key"])
-    elif tool and displayed_key != key:
-        stand_in = newest_standing(entries)
-        near = (base["key"], entries.get(base["key"])) if base and not base["sameWords"] and base["usable"] else None
-        displayed_key, displayed = (
-            near
-            if near and near[1]
-            else _same_words(entries, hint) or ((stand_in, entries[stand_in]) if stand_in else (None, None))
-        )
+    key = account_key(cache.program_uuid, hint)
+    state = _account_state(cache, key, room=room)
+    requested = _account_entry(cache, key, room=room, state=state)
+    displayed_key, displayed = (key, requested) if (requested or {}).get("account") else (None, None)
+    if displayed is None and tool:
+        standing = _account_state(cache, room=room)
+        standing_key = (standing.get("account") or {}).get("account_key")
+        if standing_key:
+            displayed = _account_entry(cache, standing_key, room=room, state=standing)
+            displayed_key = standing_key
     live = (live_reader or recent_messages)(
         row,
         registry=_tenures(cache, row.handle, room=room),
         now=now,
         since_account=((displayed or {}).get("account") or {}).get("at"),
     )
-    purpose_changed = bool(
-        requested
-        and requested.get("cardPurpose") is not None
-        and requested["cardPurpose"] != _purpose(getattr(row, "card", None))
-    )
-    probe_state = {
-        **(probe or {}),
-        "changed": (probe or {}).get("changed"),
-        "purposeChanged": purpose_changed or (probe or {}).get("purposeChanged", False),
-    }
     receipt = (collected or {}).get(cache.directory.name) if not tool else None
     run = _run_get(cache, receipt, room=room) if receipt else None
     if not run or run.get("key") != key:
@@ -1678,13 +1505,8 @@ def observe(
             hint=hint,
             mode=mode,
             refresh=refresh,
-            probe=probe_state,
             json_mode=json_mode,
             now=now,
-            check_unknown=probe_state.get("changed") is None,
-            research_agent=research_agent,
-            thread=carried,
-            standalone=standalone,
             programless=scope.programless,
             exclusions=scope.exclusions,
             boom=boom,
@@ -1696,9 +1518,6 @@ def observe(
                 {
                     "tools": tools,
                     "answer_agent": answer_agent,
-                    "helper_agent": helper_agent,
-                    "combiner_model": combiner_model,
-                    "base": base,
                 }
                 if tool
                 else {}
@@ -1708,12 +1527,11 @@ def observe(
         marker is not None
         and not json_mode
         and run
-        and run.get("kind") != "probe"
         and run.get("state") not in TERMINAL
         and not run.get("markers")
     ):
         run = marker(cache, run)
-    own = bool(displayed and (displayed_key == key or (stored and displayed_key == stored["key"])))
+    own = bool(displayed and displayed_key == key)
     kept = (
         _keep_now(cache, key, displayed if own else None, run, keep_under, keeper, stored_key=displayed_key)
         if keep_under and hint is not None
@@ -1725,59 +1543,19 @@ def observe(
     if account:
         result = {**account, "status": "ready", "error": None, "cached": True}
         label = ""
-        if own and tool and hint is not None:
-            label = _stored_label(stored, run if updating else None, now)
-        elif not own and tool and base and not base["sameWords"] and displayed_key == base["key"]:
-            label = (
-                f"Showing the stored answer to an earlier question this one nearly repeats (answered {base['when']}: "
-                + json.dumps(brief_words(base.get("question")), ensure_ascii=False)
-                + "); the answer to this question, brought up to date from it, is not ready yet."
-            )
+        if not own:
+            label = "Showing the standing account; the answer to this question is not ready yet."
             notes.append(label)
-        elif not own and tool and hint is not None and effective_hint(displayed.get("hint")) == hint:
-            label = (
-                "Showing the ordinary answer to these same words (the sealed writer's); the tool answer to this "
-                "question is not ready yet."
-            )
-            notes.append(label)
-        elif not own:
-            shown = "the standing account" if displayed.get("hint") is None else "the answer to another question"
-            if (displayed.get("configuration") or {}).get("policy") != POLICY:
-                shown = "an earlier boom's " + (
-                    "standing account" if displayed.get("hint") is None else "answer to another question"
-                )
-            wanted = "the tool answer to this question" if tool else "the current standing account"
-            label = f"Showing {shown}; {wanted} is not ready yet."
-            notes.append(label)
-        elif not tool and run and run.get("previousAt") == account.get("at"):
-            from oc_view_now import clock
-
-            delta = run.get("heldChanges")
-            if delta:
-                eligible = clock(run["nextAutomaticAt"] * 1000)
-                label = (
-                    f"Cached standing account. Program records may have changed since its source cut; "
-                    f"ordinary changes can trigger a rebuild on a look from {eligible} ET.\n\n"
-                    "**New or revised records to check** (metadata only):\n"
-                    + "\n".join(f"- {h} · {t}" for h, t in delta["records"])
-                )
-                if delta["omitted"]:
-                    label += f"\n- {delta['omitted']} more candidate records."
-            elif run.get("state") == "failed":
-                label = "Cached standing account; its replacement failed. Check the latest program records."
+        elif run and run.get("runId") != displayed.get("published_run_id"):
+            if run.get("state") == "failed":
+                label = "Saved account; its replacement failed. Check the latest program records."
             elif run.get("state") == "cancelled":
-                label = "Cached standing account; its replacement was cancelled."
+                label = "Saved account; its replacement was cancelled."
             elif run.get("state") not in TERMINAL:
-                label = (
-                    "Cached standing account; checking for newer program records."
-                    if run.get("kind") == "probe"
-                    else "Cached standing account; its replacement is still being prepared."
-                )
+                label = "Saved account; its full replacement is still being prepared."
         result["text"] = (label + "\n\n" if label else "") + account["text"]
         if live.get("text"):
             result["text"] += "\n\n" + live["text"]
-        if isinstance((displayed or {}).get("investigator"), dict):
-            result["investigator"] = displayed["investigator"]
     else:
         failed = run and run.get("state") in ("failed", "cancelled")
         quota = bool(((requested or {}).get("attempt") or {}).get("quotaRefused"))
@@ -1792,37 +1570,11 @@ def observe(
             effort=effort,
             error=(run.get("error") if failed else waiting),
         )
-    if (thread or {}).get("error"):
-        notes.append(
-            f"The question selector was unavailable ({thread['error']}); this question is answered on its own."
-        )
-    elif related and not own:
-        notes.append(
-            f"This question draws on {len(related)} earlier question(s), attached with their answers: "
-            + "; ".join(
-                json.dumps(q[:120] + ("…" if len(q) > 120 else ""), ensure_ascii=False)
-                for q in thread.get("questions") or []
-            )
-            + "."
-        )
-    elif tool and (thread or {}).get("bypass") and not own:
-        notes.append(
-            f"Its {len(thread.get('offered') or [])} earlier questions are too long together for the question "
-            "selector; the gatherer chooses which of them this question needs."
-        )
     if run and run.get("warning"):
         notes.append(run["warning"])
     if run and run.get("error"):
         notes.append("The requested update failed; the displayed account, if any, retains its original provenance.")
-    if prompt_author and not _caller_now(room=room)[1]:
-        notes.append(
-            "--prompt-author: this session's id is not set in its environment, so the boom's agents are told only "
-            "that the program's prompt author is waiting, not which session it is."
-        )
-    packet = _packet_metadata(cache)
     at = (account or {}).get("at")
-    if account and isinstance((displayed or {}).get("thread"), dict):
-        result["thread"] = displayed["thread"]
     if kept:
         result["kept"] = kept
     result.update(
@@ -1844,38 +1596,19 @@ def observe(
                 else "none"
             ),
             "reason": (
-                _stored_reason(stored, run, now)
-                if tool and account and own and not updating
-                else (run or {}).get("reason") or "Known account; no eligible replacement requested."
+                (run or {}).get("reason") or "Known account; no eligible replacement requested."
             ),
             "focusMatched": own if account else None,
             **({"updating": True} if updating else {}),
-            **({"checkedAt": stored["checkedAt"]} if tool and stored and stored.get("checkedAt") else {}),
             "displayed": {"mode": displayed.get("mode"), "hint": displayed.get("hint")} if account else None,
             "watermark": (displayed or {}).get("watermark"),
             "ageSeconds": max(0, now - at) if at else None,
-            "lastFullAt": (displayed or {}).get("lastFullAt"),
-            "deltaCount": (displayed or {}).get("deltaCount"),
-            "freshness": "observed" if probe_state.get("changed") is not None else "unknown",
-            "pendingChanges": None if probe_state.get("changed") is None else bool(probe_state["changed"]),
-            "gatheringAt": packet.get("gatheredAt"),
-            "gatheringAction": (run or {}).get("gatheringAction"),
         },
     )
-    if boom is None:
-        cache.touch(
-            displayed_key,
-            now=now,
-            claim=own and hint is not None and not standalone,
-            human=own and hint is not None and not standalone and not prompt_author,
-        )
-    retry_at = (displayed or {}).get("retry_eligible_at")
-    result["retryEligibility"] = {
-        "automatic_eligible": retry_at is None or now >= retry_at,
-        "retry_eligible_at": retry_at,
-        "failed_cooldown_active": retry_at is not None and now < retry_at,
-        "explicit_refresh_allowed": True,
-    }
+    if displayed_key and displayed and not displayed["is_standing"]:
+        with _boom(existing=boom) as authority:
+            authority.touch(cache.program_uuid, displayed_key, at=now)
+    result["retryEligibility"] = state.get("retry_eligibility")
     return result
 
 
@@ -4468,7 +4201,7 @@ def find_run(run_id: str, *, root: Path | str | None = None, program: str | None
         if (
             isinstance(answer, Mapping)
             and (answer.get("error") or {}).get("code") == "unknown_coverage"
-            and (answer.get("coverage") or {}).get("store") == "stale_build"
+            and active_room.store.reader_stale_error is not None
         ):
             raise active_room.store.reader_stale_error
     code, msg = _room_error(answer)
@@ -4567,7 +4300,7 @@ def show_answer(
                 if (
                     isinstance(answer, Mapping)
                     and (answer.get("error") or {}).get("code") == "unknown_coverage"
-                    and (answer.get("coverage") or {}).get("store") == "stale_build"
+            and active_room.store.reader_stale_error is not None
                 ):
                     raise active_room.store.reader_stale_error
     except StaleBuildError:

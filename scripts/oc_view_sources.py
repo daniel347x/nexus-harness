@@ -390,20 +390,22 @@ def _ms(value):
 #   id=oc-view-sources@_liveness,
 #   slice_labels=opc-room-api,opc-boom,
 #   kind=ast,
-#   comment=Project collected boom status without I/O: gone or ended is ended and never busy, explicit canonical unknown stays unknown, and only a trimmed row is labelled trimmed; attention and done are idle rather than busy turns while absent-status wording stays unchanged.,
+#   comment=Project exact Room phases through the shared view vocabulary: only running/prompt open are busy, recorded waits remain idle work, closed/gone are ended and unknown never becomes busy.,
 # ]
 def _liveness(session):
     """Display canonical work strictly from Room's shows/status fields (never by update recency)."""
     if session.get("trimmed"):
         return "trimmed"
-    state = session.get("shows") if "shows" in session else session.get("status")
-    if state is None:
-        return "not known"
-    if state in ("unknown", "UNKNOWN", "not known", "not_known"):
-        return "not known"
-    if state in ("gone", "ended", "not_found", "closed"):
+    from oc_view_now import _busy, phase_live, phase_token
+
+    state = phase_token(session) if "shows" in session else phase_token(session.get("status"))
+    if state in ("gone", "closed"):
         return "ended"
-    return "live idle" if state in ("idle", "idle?", "bg-wait", "attention", "done", "waiting", "prompt_open") else "live busy"
+    if _busy(state):
+        return "live busy"
+    if phase_live(state) or state in ("idle", "no prompt open"):
+        return "live idle"
+    return "not known"
 
 
 def _usage_rows(path, ids):
@@ -431,22 +433,20 @@ def _usage_rows(path, ids):
 
 
 def _who(session, usage):
-    """The agent (a registered quick agent's own name) or model#level."""
-    agent = session.get("agent") or usage.get("agent")
-    if agent and agent not in GENERIC_AGENTS:
-        return str(agent)
-    model = session.get("model") if isinstance(session.get("model"), dict) else {}
-    name, level = model.get("id") or usage.get("model"), model.get("variant") or usage.get("level")
+    """Actual Room model/effort, or separately recorded usage when no Room model is present."""
+    name, level = session.get("model"), session.get("effort")
+    if not name:
+        name, level = usage.get("model"), usage.get("level")
     if name and name != "?":
         return f"{name}#{level}" if level else str(name)
-    return str(agent) if agent else "model unknown"
+    return "model not known"
 
 
 # @beacon[
 #   id=oc-view-sources@session_lines,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Part B of the other-sources index: the program's sessions from Room and registry-only Conductors (trimmed), listed strictly by Room's shows/role/socket and ledger counts with no recency heuristics.,
+#   comment=Part B lists actual Room session phases, seat_number, role, model/effort and socket plus explicitly labelled usage and registry-only history; no absent agent column or recency-based liveness.,
 # ]
 def session_lines(members, registry, *, usage_db=None, now=None, program=None):
     """Part B: {"lines", "rows" (the JSON twin's part-B rows), "counts"} strictly from Room fields and the ledger."""
@@ -468,7 +468,7 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
         sid, md, known = session["id"], _metadata(session), usage.get(session["id"], {})
         raw_role = str(session.get("role") or md.get("role") or md.get("kind") or "").strip().lower()
         conductor = sid in numbers or raw_role == "conductor"
-        number = numbers.get(sid) or session.get("number") or md.get("conductor_n")
+        number = numbers.get(sid) or session.get("seat_number") or md.get("conductor_n")
         try:
             number = int(number) if conductor and number is not None else None
         except (TypeError, ValueError):
@@ -746,6 +746,8 @@ async def _stage_source(packet, wf, index, notes, *, room=None):
             if isinstance(k_ans, dict) and k_ans.get("ok") is not False and not k_ans.get("error"):
                 kdata = k_ans.get("data")
                 kind = kdata.get("kind") if isinstance(kdata, dict) else (kdata if isinstance(kdata, str) else None)
+            elif (k_ans.get("error") or {}).get("code") not in ("no_program", "not_recorded"):
+                raise RuntimeError(f"Room.program_kind({prog_handle}): {k_ans.get('error')}")
             kind = kind or pdata.get("kind")
         except Exception as error:
             msg = f"Room.program({prog_handle}) unreadable ({type(error).__name__}: {_crop(error, 160)})"
@@ -753,7 +755,7 @@ async def _stage_source(packet, wf, index, notes, *, room=None):
             return _parsed(None, "stage_configuration", (), msg), None
     if kind == "quick":
         return policy_entries(root_note), None
-    handle = _handle(pdata.get("stage_configuration") or pdata.get("stage_config_handle"))
+    handle = None
     if not handle:
         for item in (packet or {}).get("items") or []:
             if item.get("class") == "state" and isinstance(item.get("text"), str):
